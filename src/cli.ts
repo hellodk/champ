@@ -845,6 +845,20 @@ async function runCompactCommand(
   controller: AgentController | undefined,
   sessionLog: SessionLog | null | undefined,
 ): Promise<{ ok: boolean; message: string }> {
+  // If the user explicitly placed an uncompacted /checkpoint, compact the
+  // session log to that exact boundary and sync live in-memory history to it.
+  if (sessionLog?.checkpoint && sessionLog.checkpoint.upTo > 0) {
+    const label = sessionLog.checkpoint.label;
+    await sessionLog.compact();
+    if (controller) {
+      controller.setHistory(resumedHistory(sessionLog.replay()));
+    }
+    return {
+      ok: true,
+      message: `compacted ${sessionLog.id} to checkpoint "${label}"`,
+    };
+  }
+
   let live: Awaited<ReturnType<AgentController["compactHistory"]>> | undefined;
   try {
     live = controller ? await controller.compactHistory() : undefined;
@@ -854,9 +868,8 @@ async function runCompactCommand(
       message: err instanceof Error ? err.message : String(err),
     };
   }
-  let prunedLog = false;
-  if (sessionLog) {
-    if (live?.compacted) {
+  if (live?.compacted) {
+    if (sessionLog) {
       // Bound the checkpoint before the kept tail so resume restores the
       // summary plus exactly the messages still in live context.
       await sessionLog.markCheckpoint({
@@ -865,20 +878,19 @@ async function runCompactCommand(
         upTo: Math.max(0, sessionLog.messageCount - (live.kept ?? 0)),
       });
       await sessionLog.compact();
-      prunedLog = true;
-    } else if (sessionLog.checkpoint) {
-      const label = sessionLog.checkpoint.label;
-      await sessionLog.compact();
-      return {
-        ok: true,
-        message: `compacted ${sessionLog.id} to checkpoint "${label}"`,
-      };
     }
-  }
-  if (live?.compacted) {
+    const target = sessionLog ? `${sessionLog.id} ` : "";
     return {
       ok: true,
-      message: `compacted ${live.elided} message(s) (${live.beforeCount} → ${live.afterCount} in context)${prunedLog ? " and pruned session log" : ""}`,
+      message: `compacted ${target}(${live.elided} message(s), ${live.beforeCount} → ${live.afterCount} in context)`,
+    };
+  }
+  if (sessionLog?.checkpoint) {
+    const label = sessionLog.checkpoint.label;
+    await sessionLog.compact();
+    return {
+      ok: true,
+      message: `compacted ${sessionLog.id} to checkpoint "${label}"`,
     };
   }
   const count = live?.beforeCount ?? 0;
