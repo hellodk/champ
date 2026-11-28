@@ -248,6 +248,18 @@ export async function setConfigValue(
   return `${options.key} = ${String(value)}`;
 }
 
+/** Persist a TUI transcript verbosity change without coupling callers to YAML. */
+export async function persistTranscriptVerbosity(
+  configPath: string,
+  verbosity: "low" | "medium" | "high",
+): Promise<void> {
+  await setConfigValue({
+    configPath,
+    key: "tui.transcript.verbosity",
+    value: verbosity,
+  });
+}
+
 export async function getConfigValue(
   options: ConfigFileOptions & { endpoint?: ConfigEndpointTarget },
 ): Promise<string> {

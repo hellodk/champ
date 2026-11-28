@@ -349,4 +349,40 @@ describe("Ink TUI", () => {
       expect(frame).toContain("aborted");
     });
   });
+
+  it("persists verbosity changes from /verbosity and Ctrl+T (#220)", async () => {
+    const onVerbosityChange = vi.fn(async () => {});
+    const adapter = runtime({ onVerbosityChange });
+    const view = render(<App runtime={adapter} />);
+    await waitReady(view);
+
+    view.stdin.write("/verbosity high");
+    view.stdin.write("\r");
+    await vi.waitFor(() => {
+      expect(onVerbosityChange).toHaveBeenCalledWith("high");
+    });
+
+    view.stdin.write("\u0014"); // Ctrl-T
+    await vi.waitFor(() => {
+      expect(onVerbosityChange).toHaveBeenCalledWith("low");
+    });
+  });
+
+  it("keeps in-memory verbosity when persistence fails (#220)", async () => {
+    const adapter = runtime({
+      onVerbosityChange: vi.fn(async () => {
+        throw new Error("disk full");
+      }),
+    });
+    const view = render(<App runtime={adapter} />);
+    await waitReady(view);
+
+    view.stdin.write("/verbosity high");
+    view.stdin.write("\r");
+    await vi.waitFor(() => {
+      const frame = view.lastFrame() ?? "";
+      expect(frame).toContain("verbosity: high");
+      expect(frame).toContain("Verbosity not saved");
+    });
+  });
 });
