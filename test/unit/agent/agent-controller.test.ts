@@ -209,6 +209,32 @@ describe("AgentController", () => {
     expect(textChunks).toContain("Hello");
   });
 
+  it("attaches provider metadata to done deltas and estimates final context (#221)", async () => {
+    mockProvider = createMockProvider([
+      [
+        { type: "text", text: "Hello" },
+        { type: "done", usage: { inputTokens: 5, outputTokens: 2 } },
+      ],
+    ]);
+    mockToolRegistry = createMockToolRegistry();
+    controller = new AgentController(mockProvider, mockToolRegistry);
+
+    const doneDeltas: StreamDelta[] = [];
+    controller.onStreamDelta((delta) => {
+      if (delta.type === "done") doneDeltas.push(delta);
+    });
+
+    const result = await controller.processMessage("Hi");
+
+    expect(doneDeltas).toHaveLength(1);
+    expect(doneDeltas[0]).toMatchObject({
+      type: "done",
+      provider: "mock",
+      model: "test",
+    });
+    expect(result.contextUsed).toBeGreaterThan(0);
+  });
+
   describe("prompt-based tool calling fallback", () => {
     /**
      * Build a provider that mimics a non-tool-calling local model:
