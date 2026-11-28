@@ -59,4 +59,102 @@ describe("reconstructTurnsFromHistory (#212)", () => {
     expect(toolRecords.p1?.result?.success).toBe(true);
     expect(toolRecords.p1?.result?.output).toContain("src/");
   });
+
+  it("keeps a completed tool call as done when its result is found (#219)", () => {
+    const history: LLMMessage[] = [
+      { role: "user", content: "Fix auth" },
+      {
+        role: "assistant",
+        content: "",
+        toolCalls: [{ id: "c1", name: "read_file", arguments: {} }],
+      },
+      {
+        role: "tool",
+        toolCallId: "c1",
+        content: [{ type: "tool_result", toolUseId: "c1", content: "ok" }],
+      },
+    ];
+
+    const { turns } = reconstructTurnsFromHistory(history);
+    const entry = turns[0].items
+      .flatMap((item) => (item.kind === "activity_group" ? item.group.entries : []))
+      .find((entry) => entry.toolId === "c1");
+    expect(entry?.status).toBe("done");
+  });
+
+  it("marks a failed tool call as failed when its result reports an error (#219)", () => {
+    const history: LLMMessage[] = [
+      { role: "user", content: "Run tests" },
+      {
+        role: "assistant",
+        content: "",
+        toolCalls: [{ id: "c1", name: "run_tests", arguments: {} }],
+      },
+      {
+        role: "tool",
+        toolCallId: "c1",
+        content: [
+          {
+            type: "tool_result",
+            toolUseId: "c1",
+            content: "boom",
+            isError: true,
+          },
+        ],
+      },
+    ];
+
+    const { turns } = reconstructTurnsFromHistory(history);
+    const entry = turns[0].items
+      .flatMap((item) => (item.kind === "activity_group" ? item.group.entries : []))
+      .find((entry) => entry.toolId === "c1");
+    expect(entry?.status).toBe("failed");
+  });
+
+  it("marks an unresolved tool call as interrupted (#219)", () => {
+    const history: LLMMessage[] = [
+      { role: "user", content: "Fix auth" },
+      {
+        role: "assistant",
+        content: "",
+        toolCalls: [{ id: "c1", name: "read_file", arguments: {} }],
+      },
+    ];
+
+    const { turns, toolRecords } = reconstructTurnsFromHistory(history);
+    const entry = turns[0].items
+      .flatMap((item) => (item.kind === "activity_group" ? item.group.entries : []))
+      .find((entry) => entry.toolId === "c1");
+    expect(entry?.status).toBe("interrupted");
+    expect(toolRecords.c1?.result).toBeUndefined();
+  });
+
+  it("matches prompt-based <tool_result> to the correct tool and interrupts the rest (#219)", () => {
+    const history: LLMMessage[] = [
+      { role: "user", content: "Check files" },
+      {
+        role: "assistant",
+        content: "",
+        toolCalls: [
+          { id: "p1", name: "list_directory", arguments: {} },
+          { id: "p2", name: "read_file", arguments: {} },
+        ],
+      },
+      {
+        role: "user",
+        content:
+          '<tool_result tool="read_file" status="error">\nnot found\n</tool_result>',
+      },
+    ];
+
+    const { turns, toolRecords } = reconstructTurnsFromHistory(history);
+    const entries = turns[0].items.flatMap((item) =>
+      item.kind === "activity_group" ? item.group.entries : [],
+    );
+    const p1 = entries.find((entry) => entry.toolId === "p1");
+    const p2 = entries.find((entry) => entry.toolId === "p2");
+    expect(p1?.status).toBe("interrupted");
+    expect(p2?.status).toBe("failed");
+    expect(toolRecords.p2?.result?.success).toBe(false);
+  });
 });

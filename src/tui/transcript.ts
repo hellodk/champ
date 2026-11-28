@@ -235,7 +235,7 @@ export interface TurnTranscriptLine {
   kind: TurnTranscriptLineKind;
   text: string;
   segments?: MarkdownSegment[];
-  status?: "running" | "done" | "failed";
+  status?: "running" | "done" | "failed" | "interrupted";
   meta?: string;
   expanded?: boolean;
 }
