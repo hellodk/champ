@@ -359,4 +359,21 @@ describe("activity categorization and formatting", () => {
     expect(nextVerbosity("medium")).toBe("high");
     expect(nextVerbosity("high")).toBe("low");
   });
+
+  it("renders interrupted activity distinctly from failed activity (#218)", () => {
+    const entry: ActivityEntry = {
+      ...toolEntry("a1", "read_file", "done"),
+      status: "interrupted" as unknown as ActivityEntry["status"],
+    };
+
+    const step = formatActivityStep(entry, {});
+    expect(step.status).toBe("interrupted");
+    expect(step.icon).toBe("!");
+    expect(step.label).toContain("Interrupted");
+
+    const summary = summarizeActivityGroup({ id: "g1", entries: [entry] }, {});
+    expect(summary.interruptedCount).toBe(1);
+    expect(summary.failedCount).toBe(0);
+    expect(summary.summary).toContain("interrupted");
+  });
 });
