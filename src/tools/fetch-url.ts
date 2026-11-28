@@ -12,7 +12,7 @@ import {
   type WebSource,
 } from "./web-sources";
 import type { Tool, ToolResult, ToolExecutionContext } from "./types";
-import { validatePublicHttpUrl } from "../utils/url-guard";
+import { validatePublicHttpUrlAsync } from "../utils/url-guard";
 
 const MAX_BYTES = 20_000;
 const TIMEOUT_MS = 15_000;
@@ -62,8 +62,8 @@ export function createFetchUrlTool(options: FetchUrlToolOptions = {}): Tool {
     ): Promise<ToolResult> {
       const url = args.url as string;
 
-      // Shared SSRF guard: scheme, loopback, mDNS and private-range rules.
-      const verdict = validatePublicHttpUrl(url);
+      // Shared SSRF guard: scheme, loopback, mDNS, private-range and DNS resolution rules.
+      const verdict = await validatePublicHttpUrlAsync(url);
       if (!verdict.ok) {
         return { success: false, output: `Error: ${verdict.reason}` };
       }

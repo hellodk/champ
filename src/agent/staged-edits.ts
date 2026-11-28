@@ -71,28 +71,73 @@ export class StagedEdits {
 
   /**
    * Write all staged changes to disk atomically.
+   * If any file fails to write, all previously written files are rolled
+   * back to their original content to prevent inconsistent partial state.
    * Returns an array of changes for diff-overlay display.
-   * Clears the staging buffer after flushing.
+   * Clears the staging buffer after a successful flush.
    */
   async flush(): Promise<StagedFileChange[]> {
+    const applied: Array<{
+      absolutePath: string;
+      relativePath: string;
+      original: string;
+      current: string;
+      existedBefore: boolean;
+    }> = [];
+
     const changes: StagedFileChange[] = [];
-    for (const [absolutePath, { original, current, relativePath }] of this
-      .staged) {
-      try {
+
+    try {
+      for (const [absolutePath, { original, current, relativePath }] of this
+        .staged) {
+        let existedBefore = false;
+        try {
+          await fs.access(absolutePath);
+          existedBefore = true;
+        } catch {
+          existedBefore = false;
+        }
+
         await fs.mkdir(path.dirname(absolutePath), { recursive: true });
         await fs.writeFile(absolutePath, current, "utf-8");
+
+        applied.push({
+          absolutePath,
+          relativePath,
+          original,
+          current,
+          existedBefore,
+        });
         changes.push({
           absolutePath,
           relativePath,
           oldContent: original,
           newContent: current,
         });
-      } catch (err) {
-        console.error(`StagedEdits: failed to flush ${absolutePath}:`, err);
       }
+
+      this.staged.clear();
+      return changes;
+    } catch (err) {
+      console.error("StagedEdits: flush failed, rolling back changes:", err);
+      // Rollback in reverse order
+      for (let i = applied.length - 1; i >= 0; i--) {
+        const item = applied[i];
+        try {
+          if (item.existedBefore) {
+            await fs.writeFile(item.absolutePath, item.original, "utf-8");
+          } else {
+            await fs.unlink(item.absolutePath);
+          }
+        } catch (rollbackErr) {
+          console.error(
+            `StagedEdits: rollback failed for ${item.absolutePath}:`,
+            rollbackErr,
+          );
+        }
+      }
+      throw err;
     }
-    this.staged.clear();
-    return changes;
   }
 
   /** Discard all staged changes without writing to disk. */

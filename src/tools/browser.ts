@@ -13,7 +13,7 @@ import type {
   ToolPreview,
 } from "./types";
 import type { ToolParameterSchema } from "../providers/types";
-import { validatePublicHttpUrl } from "../utils/url-guard";
+import { validatePublicHttpUrlAsync } from "../utils/url-guard";
 import { createBrowserAdapter, type BrowserAdapter } from "./browser-adapters";
 
 /**
@@ -127,7 +127,7 @@ export const browserTool: Tool = {
       switch (action) {
         case "goto": {
           const url = String(args.url || "");
-          const verdict = validatePublicHttpUrl(url);
+          const verdict = await validatePublicHttpUrlAsync(url);
           if (!verdict.ok) {
             return failure(`Invalid URL: ${url}. ${verdict.reason}`);
           }

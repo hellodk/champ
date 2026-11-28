@@ -49,6 +49,26 @@ describe("SecretScanner", () => {
     expect(result.hasSecrets).toBe(true);
   });
 
+  it("should detect JSON formatted secrets", () => {
+    const text = '{\n  "apiKey": "supersecretkey123456",\n  "name": "app"\n}';
+    const result = scanner.scan(text);
+    expect(result.hasSecrets).toBe(true);
+    expect(result.redacted).not.toContain("supersecretkey123456");
+    expect(result.redacted).toContain('"name": "app"');
+  });
+
+  it("should not false-positive on random short sk- prefixes", () => {
+    const text = "sk-abc and sk-proj-12 are short model aliases, not keys";
+    const result = scanner.scan(text);
+    expect(result.hasSecrets).toBe(false);
+  });
+
+  it("should detect high-entropy API tokens", () => {
+    const text = "token = 8f9b2c3d4e5f6a7b8c9d0e1f2a3b4c5d6e7f8a9b";
+    const result = scanner.scan(text);
+    expect(result.hasSecrets).toBe(true);
+  });
+
   it("should pass through text without secrets", () => {
     const text = 'const x = 1;\nfunction hello() { return "world"; }';
     const result = scanner.scan(text);

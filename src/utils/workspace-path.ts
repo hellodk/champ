@@ -8,6 +8,54 @@
 import * as path from "path";
 import * as fs from "fs";
 
+// Cache canonical root paths by absolute root and mtime to avoid repeated disk I/O on hot paths
+const canonicalRootCache = new Map<
+  string,
+  { mtime: number; realRoot: string }
+>();
+
+function getCanonicalRoot(root: string): string {
+  try {
+    const stat = fs.statSync(root);
+    const cached = canonicalRootCache.get(root);
+    if (cached && cached.mtime === stat.mtimeMs) {
+      return cached.realRoot;
+    }
+    const realRoot = fs.realpathSync(root);
+    canonicalRootCache.set(root, { mtime: stat.mtimeMs, realRoot });
+    return realRoot;
+  } catch {
+    return root;
+  }
+}
+
+function normalizeDriveLetter(p: string): string {
+  // Normalize Windows drive letter to lowercase (e.g. C:\ -> c:\)
+  if (/^[A-Za-z]:[/\\]/.test(p)) {
+    return p.charAt(0).toLowerCase() + p.slice(1);
+  }
+  return p;
+}
+
+function isInsideBoundary(
+  target: string,
+  boundaryRoot: string,
+  caseInsensitive: boolean,
+): boolean {
+  let normTarget = normalizeDriveLetter(path.normalize(target));
+  let normRoot = normalizeDriveLetter(path.normalize(boundaryRoot));
+
+  if (caseInsensitive) {
+    normTarget = normTarget.toLowerCase();
+    normRoot = normRoot.toLowerCase();
+  }
+
+  const boundaryWithSep = normRoot.endsWith(path.sep)
+    ? normRoot
+    : normRoot + path.sep;
+  return normTarget === normRoot || normTarget.startsWith(boundaryWithSep);
+}
+
 /**
  * Resolve a user-supplied relative path against the workspace root and
  * verify it stays within the workspace. Returns null if the path would
@@ -22,27 +70,46 @@ export function resolveInWorkspace(
   // Resolve the relative path against the root (string-only, no I/O).
   const resolved = path.resolve(root, relativePath);
 
+  const isCaseInsensitive =
+    process.platform === "darwin" || process.platform === "win32";
+
   // String-level boundary check — catches plain traversal like ../../etc.
-  const rootWithSep = root.endsWith(path.sep) ? root : root + path.sep;
-  if (resolved !== root && !resolved.startsWith(rootWithSep)) {
+  if (!isInsideBoundary(resolved, root, isCaseInsensitive)) {
     return null;
   }
 
   // Symlink check: resolve the real path on disk and re-verify the boundary.
   // This blocks symlinks inside the workspace pointing outside it.
-  // If the path doesn't exist yet (new file), realpathSync will throw —
-  // in that case the string check above is sufficient.
   try {
-    const real = fs.realpathSync(resolved);
-    const realRoot = fs.realpathSync(root);
-    const realRootWithSep = realRoot.endsWith(path.sep)
-      ? realRoot
-      : realRoot + path.sep;
-    if (real !== realRoot && !real.startsWith(realRootWithSep)) {
-      return null;
+    const realRoot = getCanonicalRoot(root);
+
+    // If the path exists on disk, check its realpath
+    if (fs.existsSync(resolved)) {
+      const real = fs.realpathSync(resolved);
+      if (!isInsideBoundary(real, realRoot, isCaseInsensitive)) {
+        return null;
+      }
+    } else {
+      // For paths that do not exist yet (e.g. create_file target),
+      // verify that none of the existing ancestor directories are symlinks
+      // pointing outside the workspace root.
+      let current = path.dirname(resolved);
+      while (current !== root && current.length >= root.length) {
+        if (fs.existsSync(current)) {
+          const realAncestor = fs.realpathSync(current);
+          if (!isInsideBoundary(realAncestor, realRoot, isCaseInsensitive)) {
+            return null;
+          }
+          break;
+        }
+        const parent = path.dirname(current);
+        if (parent === current) break;
+        current = parent;
+      }
     }
   } catch {
-    // Path doesn't exist yet — string check is sufficient.
+    // If verification encounters an unresolvable I/O error, fail closed
+    return null;
   }
 
   return resolved;

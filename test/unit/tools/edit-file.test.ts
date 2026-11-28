@@ -127,4 +127,34 @@ describe("edit_file tool", () => {
     );
     expect(result.success).toBe(false);
   });
+
+  it("should reject content exceeding size limit", async () => {
+    const huge = "a".repeat(11 * 1024 * 1024);
+    const result = await editFileTool.execute(
+      { path: "test.ts", old_content: huge, new_content: "y" },
+      context,
+    );
+    expect(result.success).toBe(false);
+    expect(result.output).toContain("exceeds the 10MB limit");
+  });
+
+  it("should refuse fuzzy matching on excessively large snippets", async () => {
+    const largeOld = "line;\n".repeat(400); // 2400 chars > MAX_FUZZY_TARGET_CHARS
+    const mockDoc = {
+      getText: () => "const a = 1;\n",
+      uri: vscode.Uri.file("/test-workspace/large.ts"),
+    };
+    (
+      vscode.workspace.openTextDocument as ReturnType<typeof vi.fn>
+    ).mockResolvedValue(mockDoc);
+
+    const result = await editFileTool.execute(
+      { path: "large.ts", old_content: largeOld, new_content: "replaced" },
+      context,
+    );
+    expect(result.success).toBe(false);
+    expect(result.output).toContain(
+      "Fuzzy matching disabled for large target snippets",
+    );
+  });
 });

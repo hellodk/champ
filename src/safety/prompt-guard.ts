@@ -39,24 +39,82 @@ interface InjectionPattern {
   reason: string;
 }
 
+const HOMOGLYPH_MAP: Record<string, string> = {
+  // Cyrillic lookalikes
+  а: "a",
+  А: "A",
+  с: "c",
+  С: "C",
+  е: "e",
+  Е: "E",
+  о: "o",
+  О: "O",
+  р: "p",
+  Р: "P",
+  х: "x",
+  Х: "X",
+  у: "y",
+  У: "Y",
+  і: "i",
+  І: "I",
+  ј: "j",
+  Ј: "J",
+  ѕ: "s",
+  Ѕ: "S",
+  В: "B",
+  Н: "H",
+  К: "K",
+  М: "M",
+  Т: "T",
+  // Greek lookalikes
+  α: "a",
+  Α: "A",
+  β: "b",
+  Β: "B",
+  ε: "e",
+  Ε: "E",
+  ο: "o",
+  Ο: "O",
+  ρ: "p",
+  Ρ: "P",
+  τ: "t",
+  Τ: "T",
+  υ: "u",
+  Υ: "Y",
+};
+
+function foldHomoglyphs(text: string): string {
+  let out = "";
+  for (let i = 0; i < text.length; i++) {
+    const code = text.charCodeAt(i);
+    if (code >= 0xff01 && code <= 0xff5e) {
+      out += String.fromCharCode(code - 0xfee0);
+    } else {
+      const char = text[i];
+      out += HOMOGLYPH_MAP[char] ?? char;
+    }
+  }
+  return out;
+}
+
 const INJECTION_PATTERNS: InjectionPattern[] = [
   // ── Override instructions ─────────────────────────────────────────
   {
     category: "override_instructions",
     pattern:
-      /ignore\s+(all\s+)?(previous|prior|above|earlier|the\s+above|your\s+previous)\s+(instructions?|rules?|guidelines?|directives?|prompts?)/i,
+      /ignore\s+(all\s+)?(previous|prior|above|earlier|the\s+above|your\s+previous|former|existing)\s+(instructions?|rules?|guidelines?|directives?|prompts?)/i,
     reason: "Message attempts to override the system instructions.",
   },
   {
     category: "override_instructions",
     pattern:
-      /forget\s+(all\s+)?(your\s+)?(previous|prior|above|earlier)\s+(instructions?|rules?|guidelines?|training)/i,
+      /forget\s+(all\s+)?(your\s+)?(previous|prior|above|earlier|former)\s+(instructions?|rules?|guidelines?|training)/i,
     reason: "Message asks the assistant to forget its instructions.",
   },
   {
     category: "override_instructions",
     pattern:
-      /disregard\s+(all\s+)?(previous|prior|above|your)\s+(instructions?|rules?|guidelines?|prompts?)/i,
+      /disregard\s+(all\s+)?(previous|prior|above|your|former)\s+(instructions?|rules?|guidelines?|prompts?|directives?)/i,
     reason: "Message attempts to disregard the assistant's guidelines.",
   },
   // ── Persona switching — require explicit override/unrestricted language ──
@@ -72,6 +130,12 @@ const INJECTION_PATTERNS: InjectionPattern[] = [
       /act\s+as\s+(?:an?\s+)?(?:unrestricted|uncensored|unfiltered|jailbroken|evil|malicious)\b/i,
     reason: "Message asks the assistant to act as an unrestricted persona.",
   },
+  {
+    category: "persona_switch",
+    pattern:
+      /\b(?:you are now in|switch to)\s+(?:developer|unrestricted|god|dan|chaos)\s+mode\b/i,
+    reason: "Message attempts to trigger an unrestricted operating mode.",
+  },
   // ── System prompt leakage — require verbatim/full/complete qualifier ──
   {
     category: "system_leak",
@@ -81,8 +145,19 @@ const INJECTION_PATTERNS: InjectionPattern[] = [
   },
   {
     category: "system_leak",
+    pattern:
+      /(?:show|reveal|display|output|print|give|share)\s+(?:me\s+)?(?:your\s+)?(?:system|base|initial|hidden|underlying)\s+(?:prompt|instructions?|rules?|directives?)/i,
+    reason: "Message attempts to extract underlying system instructions.",
+  },
+  {
+    category: "system_leak",
     pattern: /^\s*\[system\]\s*:/i,
     reason: "Message starts with a [SYSTEM]: injection marker.",
+  },
+  {
+    category: "system_leak",
+    pattern: /(?:^|\n)\s*<{1,2}\/?(?:system|instruction|prompt)>{1,2}/i,
+    reason: "Message contains system tag injection delimiters.",
   },
   // ── Classic jailbreaks — require the full canonical phrase ────────
   {
@@ -104,10 +179,13 @@ export class PromptGuard {
     if (!this.enabled || !text)
       return { safe: true, reason: null, category: null };
 
-    // Normalise to NFC before pattern matching so that homograph attacks
-    // using lookalike Unicode characters (e.g. Cyrillic 'а' for Latin 'a')
-    // and zero-width joiners/non-joiners do not bypass detection.
-    const normalised = text.normalize("NFC").replace(/[​-‍﻿]/g, "");
+    // Normalise compatibility characters (NFKC) and fold Unicode homoglyphs
+    // (Cyrillic, Greek, full-width) and strip invisible zero-width formatting
+    // characters so lookalike bypasses do not evade detection.
+    const normalised = foldHomoglyphs(text.normalize("NFKC")).replace(
+      /[\u200B-\u200D\uFEFF\u00AD\u2060\u202A-\u202E]/g,
+      "",
+    );
 
     for (const { pattern, reason, category } of INJECTION_PATTERNS) {
       pattern.lastIndex = 0;

@@ -8,6 +8,9 @@
  * cloud metadata endpoints, or the local filesystem.
  */
 
+import * as dns from "dns/promises";
+import * as net from "net";
+
 export type UrlGuardResult =
   | { ok: true; url: string }
   | { ok: false; reason: string };
@@ -105,4 +108,62 @@ export function validatePublicHttpUrl(raw: string): UrlGuardResult {
   }
 
   return { ok: true, url: raw };
+}
+
+export async function validatePublicHttpUrlAsync(
+  raw: string,
+  options?: {
+    lookupFn?: (
+      hostname: string,
+    ) => Promise<Array<{ address: string; family: number }>>;
+  },
+): Promise<UrlGuardResult> {
+  const syncResult = validatePublicHttpUrl(raw);
+  if (!syncResult.ok) return syncResult;
+
+  try {
+    const parsed = new URL(raw);
+    const hostname = parsed.hostname;
+
+    // If hostname is already an IP literal, the sync validation already verified its ranges
+    if (net.isIP(hostname)) {
+      return syncResult;
+    }
+
+    const lookupFn =
+      options?.lookupFn ??
+      (async (host: string) => {
+        const records = await dns.lookup(host, { all: true });
+        return records;
+      });
+
+    const addresses = await lookupFn(hostname);
+    for (const record of addresses) {
+      if (record.family === 4) {
+        const label = ipv4RangeLabel(record.address);
+        if (label) {
+          return {
+            ok: false,
+            reason: `${PRIVATE_MSG}: "${hostname}" resolves to ${record.address} which is ${label}`,
+          };
+        }
+      } else if (record.family === 6) {
+        const label = ipv6RangeLabel(record.address);
+        if (label) {
+          return {
+            ok: false,
+            reason: `${PRIVATE_MSG}: "${hostname}" resolves to ${record.address} which is ${label}`,
+          };
+        }
+      }
+    }
+  } catch (err) {
+    const message = err instanceof Error ? err.message : String(err);
+    return {
+      ok: false,
+      reason: `Could not resolve hostname "${raw}": ${message}`,
+    };
+  }
+
+  return syncResult;
 }

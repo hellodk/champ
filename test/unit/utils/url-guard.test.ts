@@ -1,5 +1,8 @@
 import { describe, it, expect } from "vitest";
-import { validatePublicHttpUrl } from "@/utils/url-guard";
+import {
+  validatePublicHttpUrl,
+  validatePublicHttpUrlAsync,
+} from "@/utils/url-guard";
 
 describe("validatePublicHttpUrl", () => {
   describe("allows public http(s) URLs", () => {
@@ -82,6 +85,46 @@ describe("validatePublicHttpUrl", () => {
       const result = validatePublicHttpUrl("not-a-url");
       expect(result.ok).toBe(false);
       if (!result.ok) expect(result.reason.length).toBeGreaterThan(0);
+    });
+  });
+
+  describe("validatePublicHttpUrlAsync with DNS resolution", () => {
+    it("blocks domains that resolve to private IP addresses (SSRF / DNS rebinding)", async () => {
+      const mockLookup = async () => [
+        { address: "169.254.169.254", family: 4 },
+      ];
+      const result = await validatePublicHttpUrlAsync(
+        "https://evil-domain.com",
+        {
+          lookupFn: mockLookup,
+        },
+      );
+      expect(result.ok).toBe(false);
+      if (!result.ok) {
+        expect(result.reason).toContain("link-local");
+      }
+    });
+
+    it("blocks domains that resolve to loopback (127.0.0.1)", async () => {
+      const mockLookup = async () => [{ address: "127.0.0.1", family: 4 }];
+      const result = await validatePublicHttpUrlAsync(
+        "https://spoofed-local.com",
+        {
+          lookupFn: mockLookup,
+        },
+      );
+      expect(result.ok).toBe(false);
+      if (!result.ok) {
+        expect(result.reason).toContain("loopback");
+      }
+    });
+
+    it("allows domains that resolve to public IPs", async () => {
+      const mockLookup = async () => [{ address: "93.184.216.34", family: 4 }];
+      const result = await validatePublicHttpUrlAsync("https://example.com", {
+        lookupFn: mockLookup,
+      });
+      expect(result.ok).toBe(true);
     });
   });
 });

@@ -6,13 +6,16 @@
  */
 import * as vscode from "vscode";
 import * as path from "path";
+import * as fs from "fs";
 import type { Tool, ToolResult, ToolExecutionContext } from "./types";
 import { resolveInWorkspace } from "../utils/workspace-path";
+
+const MAX_FILE_SIZE_BYTES = 10 * 1024 * 1024; // 10 MB
 
 export const createFileTool: Tool = {
   name: "create_file",
   description:
-    "Create a new file with the given content. Parent directories are created if needed.",
+    "Create a new file with the given content. Parent directories are created if needed. Fails if the file already exists unless overwrite is true.",
   parameters: {
     type: "object",
     properties: {
@@ -23,6 +26,11 @@ export const createFileTool: Tool = {
       content: {
         type: "string",
         description: "Content to write to the new file",
+      },
+      overwrite: {
+        type: "boolean",
+        description:
+          "Whether to overwrite if the file already exists (default: false)",
       },
     },
     required: ["path", "content"],
@@ -36,12 +44,45 @@ export const createFileTool: Tool = {
   ): Promise<ToolResult> {
     const relativePath = args.path as string;
     const content = args.content as string;
+    const overwrite = args.overwrite === true;
+
+    if (typeof content !== "string") {
+      return {
+        success: false,
+        output: 'Failed: "content" must be a string.',
+      };
+    }
+
+    if (Buffer.byteLength(content, "utf-8") > MAX_FILE_SIZE_BYTES) {
+      return {
+        success: false,
+        output: `Refused: Content size (${Buffer.byteLength(content, "utf-8")} bytes) exceeds the 10MB limit.`,
+      };
+    }
 
     const resolved = resolveInWorkspace(context.workspaceRoot, relativePath);
     if (!resolved) {
       return {
         success: false,
         output: `Refused: "${relativePath}" is outside workspace`,
+      };
+    }
+
+    // Protection against unintended overwrite
+    let fileExists = false;
+    try {
+      fileExists = fs.existsSync(resolved);
+    } catch {
+      fileExists = false;
+    }
+    if (!fileExists && context.stagedEdits?.has(resolved)) {
+      fileExists = true;
+    }
+
+    if (fileExists && !overwrite) {
+      return {
+        success: false,
+        output: `Refused: File "${relativePath}" already exists. Set overwrite: true if you intended to replace it.`,
       };
     }
 

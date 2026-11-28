@@ -20,6 +20,9 @@ import {
   formatNotFoundError,
 } from "../utils/edit-match";
 
+const MAX_EDIT_SIZE_BYTES = 10 * 1024 * 1024; // 10 MB
+const MAX_FUZZY_TARGET_CHARS = 2000;
+
 export const editFileTool: Tool = {
   name: "edit_file",
   description:
@@ -61,6 +64,23 @@ export const editFileTool: Tool = {
     const oldContent = args.old_content as string;
     const newContent = args.new_content as string;
 
+    if (typeof oldContent !== "string" || typeof newContent !== "string") {
+      return {
+        success: false,
+        output: 'Failed: "old_content" and "new_content" must be strings.',
+      };
+    }
+
+    if (
+      Buffer.byteLength(oldContent, "utf-8") > MAX_EDIT_SIZE_BYTES ||
+      Buffer.byteLength(newContent, "utf-8") > MAX_EDIT_SIZE_BYTES
+    ) {
+      return {
+        success: false,
+        output: "Refused: Edit content exceeds the 10MB limit.",
+      };
+    }
+
     const resolved = resolveInWorkspace(context.workspaceRoot, relativePath);
     if (!resolved) {
       return {
@@ -95,6 +115,15 @@ export const editFileTool: Tool = {
       let fuzzyWarning: string | undefined;
 
       if (firstIdx === -1) {
+        if (oldContent.length > MAX_FUZZY_TARGET_CHARS) {
+          return {
+            success: false,
+            output:
+              formatNotFoundError(relativePath, text, oldContent) +
+              `\n\n(Fuzzy matching disabled for large target snippets > ${MAX_FUZZY_TARGET_CHARS} chars to prevent unintended edits.)`,
+          };
+        }
+
         const fuzzyMatch = findFuzzyMatch(text, oldContent);
         if (fuzzyMatch === null) {
           return {
@@ -126,6 +155,13 @@ export const editFileTool: Tool = {
         // Immediate mode (no staging): write through VS Code's document model.
         const uri = vscode.Uri.file(resolved);
         const doc = await vscode.workspace.openTextDocument(uri);
+        // Concurrency check: verify document has not changed since reading
+        if (doc.getText() !== text) {
+          return {
+            success: false,
+            output: `Refused: File ${relativePath} was modified concurrently. Please re-read and retry.`,
+          };
+        }
         const startPos = doc.positionAt(matchStart);
         const endPos = doc.positionAt(matchEnd);
         const wsEdit = new vscode.WorkspaceEdit();
