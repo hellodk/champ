@@ -80,6 +80,23 @@ describe("activity categorization and formatting", () => {
     ).toBe('"expired_token"');
   });
 
+  it("redacts embedded secrets from command and URL targets (#222)", () => {
+    const command = extractToolTarget(
+      "run_terminal_cmd",
+      JSON.stringify({
+        command: "AWS_SECRET_ACCESS_KEY=supersecret curl https://example.com",
+      }),
+    );
+    expect(command).not.toContain("supersecret");
+
+    const url = extractToolTarget(
+      "fetch_url",
+      JSON.stringify({ url: "https://alice:hunter2@example.com/path" }),
+    );
+    expect(url).not.toContain("hunter2");
+    expect(url).toContain("[redacted]@example.com");
+  });
+
   it("summarizes grouped activities in natural execution categories", () => {
     const toolRecords: Record<string, ToolRecord> = {
       t1: {

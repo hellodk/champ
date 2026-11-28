@@ -34,6 +34,34 @@ describe("structured tool events", () => {
     expect(redactToolText("password: hunter2")).toContain("[redacted]");
   });
 
+  it("redacts environment-style, quoted, URL, and legacy secrets (#222)", () => {
+    expect(redactToolText("AWS_SECRET_ACCESS_KEY=supersecret")).not.toContain(
+      "supersecret",
+    );
+    expect(redactToolText('MY_API_KEY="quoted-secret"')).not.toContain(
+      "quoted-secret",
+    );
+    expect(redactToolText("https://alice:hunter2@example.com")).not.toContain(
+      "hunter2",
+    );
+    expect(redactToolText("Bearer abcdefghijklmnop")).toContain("[redacted]");
+    expect(redactToolText("api_key=sk-abcdefghijklmnop")).not.toContain(
+      "sk-abcdef",
+    );
+    expect(redactToolText("password: hunter2")).toContain("[redacted]");
+  });
+
+  it("redacts secrets from tool summaries (#222)", () => {
+    const withSecret: ToolRecord = {
+      ...record,
+      result: {
+        ...record.result!,
+        output: "Authorization: Bearer abcdefghijklmnop\nline two",
+      },
+    };
+    expect(toolSummary(withSecret, 120)).not.toContain("abcdefghijklmnop");
+  });
+
   it("retains full output in the record while the summary stays short", () => {
     expect(record.result?.output.length).toBeGreaterThan(80);
     expect(toolSummary(record, 80).length).toBeLessThanOrEqual(80);
