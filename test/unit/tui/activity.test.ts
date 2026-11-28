@@ -293,6 +293,67 @@ describe("activity categorization and formatting", () => {
     expect(highVerbosity).toContain("TTFT=310ms");
   });
 
+  it("never renders (0 failed) when run_tests fails before running tests (#215)", () => {
+    const records: Record<string, ToolRecord> = {
+      t1: {
+        start: { id: "t1", name: "run_tests", args: "{}" },
+        result: {
+          id: "t1",
+          name: "run_tests",
+          output: "FAILED — npm",
+          success: false,
+          exitCode: 1,
+          testsSummary: { passed: 0, failed: 0, skipped: 0 },
+        },
+      },
+      t2: {
+        start: { id: "t2", name: "run_tests", args: "{}" },
+        result: {
+          id: "t2",
+          name: "run_tests",
+          output: "No supported test runner detected",
+          success: false,
+        },
+      },
+    };
+    const e1: ActivityEntry = {
+      id: "a1",
+      kind: "tool",
+      category: "test",
+      toolId: "t1",
+      toolName: "run_tests",
+      startedAt: "2026-11-28T10:00:00.000Z",
+      status: "failed",
+    };
+    const e2: ActivityEntry = {
+      id: "a2",
+      kind: "tool",
+      category: "test",
+      toolId: "t2",
+      toolName: "run_tests",
+      startedAt: "2026-11-28T10:00:01.000Z",
+      status: "failed",
+    };
+
+    const step1 = formatActivityStep(e1, records);
+    expect(step1.label).toBe("Tests failed (exit 1)");
+    expect(step1.label).not.toContain("0 failed");
+
+    const sum1 = summarizeActivityGroup({ id: "g1", entries: [e1] }, records);
+    expect(sum1.testHighlight).toEqual({
+      passed: false,
+      text: "✗ Tests failed (exit 1)",
+    });
+
+    const step2 = formatActivityStep(e2, records);
+    expect(step2.label).toBe("Tests failed");
+    const sum2 = summarizeActivityGroup({ id: "g2", entries: [e2] }, records);
+    expect(sum2.testHighlight).toEqual({
+      passed: false,
+      text: "✗ Tests failed",
+    });
+  });
+
   it("cycles verbosity low -> medium -> high -> low", () => {
     expect(nextVerbosity("low")).toBe("medium");
     expect(nextVerbosity("medium")).toBe("high");

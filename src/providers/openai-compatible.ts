@@ -334,23 +334,25 @@ export class OpenAICompatibleProvider implements LLMProvider {
       }
     }.bind(this);
 
-    const first: StreamDelta[] = [];
-    let visibleOutput = false;
+    // Stream deltas immediately for live rendering, accurate TTFT, and
+    // accurate reasoning duration. Hold only the final "done" frame so a
+    // truly blank 200 SSE response (zero text/reasoning/tool calls/errors)
+    // can still be retried once cleanly without emitting duplicate deltas.
+    let emittedContent = false;
+    let heldDone: StreamDelta | undefined;
     for await (const delta of attempt()) {
-      first.push(delta);
-      if (
-        delta.type === "text" ||
-        delta.type === "tool_call_start" ||
-        delta.type === "error"
-      ) {
-        visibleOutput = true;
+      if (delta.type === "done") {
+        heldDone = delta;
+        continue;
       }
+      emittedContent = true;
+      yield delta;
     }
-    if (!visibleOutput && !options?.abortSignal?.aborted) {
+    if (!emittedContent && !options?.abortSignal?.aborted) {
       // Blank response — retry once before giving up.
       yield* attempt();
-    } else {
-      for (const delta of first) yield delta;
+    } else if (heldDone) {
+      yield heldDone;
     }
   }
 
@@ -674,8 +676,7 @@ export class OpenAICompatibleProvider implements LLMProvider {
                 if (
                   json.usage.prompt_tokens_details?.cached_tokens !== undefined
                 ) {
-                  cachedTokens =
-                    json.usage.prompt_tokens_details.cached_tokens;
+                  cachedTokens = json.usage.prompt_tokens_details.cached_tokens;
                 }
                 if (
                   json.usage.completion_tokens_details?.reasoning_tokens !==

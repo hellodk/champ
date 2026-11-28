@@ -307,4 +307,38 @@ describe("turn-based transcript reducer (#212)", () => {
     s = tuiReducer(s, { type: "verbosity/set", verbosity: "high" });
     expect(s.transcriptConfig.verbosity).toBe("high");
   });
+
+  it("preserves aborted and failed turn status after onDone completes (#215)", () => {
+    let s = tuiReducer(start(), { type: "input/set", value: "create rust" });
+    s = tuiReducer(s, { type: "turn/start" });
+    s = tuiReducer(s, {
+      type: "turn/complete",
+      status: "completed",
+      summary: {
+        tools: 2,
+        inputTokens: 4000,
+        outputTokens: 200,
+        durationMs: 3000,
+        model: "Qwen3-4B",
+      },
+    });
+    s = tuiReducer(s, { type: "turn/complete", status: "aborted" });
+    expect(s.turns[0].status).toBe("aborted");
+    expect(s.turns[0].summary?.tools).toBe(2);
+
+    s = tuiReducer(s, { type: "input/set", value: "retry" });
+    s = tuiReducer(s, { type: "turn/start" });
+    s = tuiReducer(s, {
+      type: "turn/complete",
+      status: "completed",
+      summary: {
+        tools: 0,
+        inputTokens: 100,
+        outputTokens: 10,
+        durationMs: 500,
+      },
+    });
+    s = tuiReducer(s, { type: "turn/complete", status: "failed" });
+    expect(s.turns[1].status).toBe("failed");
+  });
 });

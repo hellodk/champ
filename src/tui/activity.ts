@@ -346,6 +346,25 @@ function verbForTool(name: string, running: boolean): string {
   }
 }
 
+function formatTestOutcome(
+  success: boolean,
+  summary?: { passed: number; failed: number; skipped: number },
+  exitCode?: number,
+): string {
+  if (success) {
+    return summary && summary.passed > 0
+      ? `Tests passed (${summary.passed})`
+      : "Tests passed";
+  }
+  if (summary && summary.failed > 0) {
+    return `Tests failed (${summary.failed} failed${summary.passed > 0 ? `, ${summary.passed} passed` : ""})`;
+  }
+  if (exitCode !== undefined && exitCode !== 0) {
+    return `Tests failed (exit ${exitCode})`;
+  }
+  return "Tests failed";
+}
+
 export function formatActivityStep(
   entry: ActivityEntry,
   toolRecords: Record<string, ToolRecord>,
@@ -377,11 +396,12 @@ export function formatActivityStep(
     : verbForTool(name, running);
   if (running) label = `${label}…`;
 
-  if (!running && name === "run_tests" && record?.result?.testsSummary) {
-    const summary = record.result.testsSummary;
-    label = record.result.success
-      ? `Tests passed (${summary.passed})`
-      : `Tests failed (${summary.failed} failed${summary.passed > 0 ? `, ${summary.passed} passed` : ""})`;
+  if (!running && name === "run_tests" && record?.result) {
+    label = formatTestOutcome(
+      record.result.success,
+      record.result.testsSummary,
+      record.result.exitCode,
+    );
   }
 
   const metaParts: string[] = [];
@@ -477,20 +497,15 @@ export function summarizeActivityGroup(
         break;
       case "test": {
         testCount += 1;
-        if (entry.status !== "running") {
-          const ts = record?.result?.testsSummary;
-          if (ts) {
-            testHighlight = record?.result?.success
-              ? { passed: true, text: `✓ Tests passed (${ts.passed})` }
-              : {
-                  passed: false,
-                  text: `✗ Tests failed (${ts.failed} failed${ts.passed > 0 ? `, ${ts.passed} passed` : ""})`,
-                };
-          } else if (record?.result) {
-            testHighlight = record.result.success
-              ? { passed: true, text: "✓ Tests passed" }
-              : { passed: false, text: "✗ Tests failed" };
-          }
+        if (entry.status !== "running" && record?.result) {
+          const outcome = formatTestOutcome(
+            record.result.success,
+            record.result.testsSummary,
+            record.result.exitCode,
+          );
+          testHighlight = record.result.success
+            ? { passed: true, text: `✓ ${outcome}` }
+            : { passed: false, text: `✗ ${outcome}` };
         }
         break;
       }

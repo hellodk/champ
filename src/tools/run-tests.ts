@@ -13,7 +13,11 @@ import type { Tool, ToolResult, ToolExecutionContext } from "./types";
 
 const execFileAsync = promisify(execFile);
 
-function detectRunner(workspaceRoot: string): { cmd: string; args: string[] } {
+const NPM_UNCONFIGURED_TEST_SCRIPT = /no test specified/i;
+
+export function detectRunner(
+  workspaceRoot: string,
+): { cmd: string; args: string[] } | null {
   const pkgPath = path.join(workspaceRoot, "package.json");
 
   if (fs.existsSync(pkgPath)) {
@@ -34,7 +38,10 @@ function detectRunner(workspaceRoot: string): { cmd: string; args: string[] } {
     if (deps?.jest) {
       return { cmd: "npx", args: ["jest", "--ci", "--verbose"] };
     }
-    if (pkg.scripts?.test) {
+    if (
+      pkg.scripts?.test &&
+      !NPM_UNCONFIGURED_TEST_SCRIPT.test(pkg.scripts.test)
+    ) {
       return { cmd: "npm", args: ["test", "--", "--ci"] };
     }
   }
@@ -54,7 +61,26 @@ function detectRunner(workspaceRoot: string): { cmd: string; args: string[] } {
     return { cmd: "cargo", args: ["test"] };
   }
 
-  return { cmd: "npm", args: ["test"] };
+  return null;
+}
+
+function missingRunnerMessage(workspaceRoot: string): string {
+  try {
+    const entries = fs.readdirSync(workspaceRoot);
+    if (entries.some((name) => name.endsWith(".rs"))) {
+      return (
+        "No test runner detected in workspace: found standalone Rust file(s) without Cargo.toml. " +
+        "Do not run npm; compile and run directly with rustc or initialize a Cargo project."
+      );
+    }
+  } catch {
+    // Fall through to generic guidance when directory cannot be listed.
+  }
+  return (
+    "No supported test runner detected in workspace " +
+    "(expected package.json with a configured test script, pyproject.toml/pytest.ini, go.mod, or Cargo.toml). " +
+    "Do not run npm install; verify directly with the language's compiler or interpreter if needed."
+  );
 }
 
 interface ParsedCounts {
@@ -178,7 +204,14 @@ export const runTestsTool: Tool = {
     const timeoutMs =
       ((args.timeout_seconds as number | undefined) ?? 60) * 1000;
 
-    const { cmd, args: cmdArgs } = detectRunner(context.workspaceRoot);
+    const detected = detectRunner(context.workspaceRoot);
+    if (!detected) {
+      return {
+        success: false,
+        output: missingRunnerMessage(context.workspaceRoot),
+      };
+    }
+    const { cmd, args: cmdArgs } = detected;
     const fullArgs = pattern ? [...cmdArgs, pattern] : [...cmdArgs];
 
     const runner = cmd === "npx" ? fullArgs[0] : cmd;

@@ -33,6 +33,7 @@ export interface TuiHeader {
   workspace: string;
   sessionId?: string;
   routingMode?: string;
+  mode?: string;
 }
 
 export interface TuiTurnSummary {
