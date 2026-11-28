@@ -240,7 +240,7 @@ export type TuiAction =
   | { type: "screen/set"; screen: TuiScreen }
   | { type: "screen/next" }
   | { type: "input/set"; value: string }
-  | { type: "turn/start" }
+  | { type: "turn/start"; text?: string; keepInput?: boolean }
   | {
       type: "turn/complete";
       summary?: TuiTurnSummary;
@@ -525,8 +525,10 @@ function appendMessage(
 }
 
 function activeTurnIndex(turns: readonly TranscriptTurn[]): number {
-  const last = turns[turns.length - 1];
-  return last && last.status === "running" ? turns.length - 1 : -1;
+  for (let i = turns.length - 1; i >= 0; i -= 1) {
+    if (turns[i].status === "running") return i;
+  }
+  return -1;
 }
 
 function updateTurnAt(
@@ -854,7 +856,7 @@ function appendItemToActiveOrStandaloneTurn(
 ): TranscriptTurn[] {
   const timestamp = now();
   const index = activeTurnIndex(turns);
-  if (item.kind === "error" && index !== -1) {
+  if (index !== -1) {
     return updateTurnAt(turns, index, (turn) => ({
       ...turn,
       items: [...turn.items, { id: nextId("item"), ...item }],
@@ -975,7 +977,7 @@ export function tuiReducer(state: TuiState, action: TuiAction): TuiState {
         draftInput: action.value,
       };
     case "turn/start": {
-      const submitted = state.input.trim();
+      const submitted = (action.text ?? state.input).trim();
       const timestamp = now();
       const nextTurn: TranscriptTurn = {
         id: nextId("turn"),
@@ -990,11 +992,17 @@ export function tuiReducer(state: TuiState, action: TuiAction): TuiState {
         status: "Thinking…",
         turns: [...state.turns, nextTurn].slice(-MAX_TURNS),
         messages: appendMessage(state, "user", submitted, false),
-        input: "",
-        composer: emptyComposer(),
-        draftInput: "",
-        historyCursor: null,
-        history: submitted ? [...state.history, submitted] : state.history,
+        ...(action.keepInput
+          ? {}
+          : {
+              input: "",
+              composer: emptyComposer(),
+              draftInput: "",
+              historyCursor: null,
+              history: submitted
+                ? [...state.history, submitted]
+                : state.history,
+            }),
         truncated:
           state.truncated ||
           state.messages.length >= MAX_MESSAGES ||
