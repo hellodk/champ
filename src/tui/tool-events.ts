@@ -39,7 +39,11 @@ const REDACTIONS: ReadonlyArray<[RegExp, string]> = [
   [/\bsk-[A-Za-z0-9_-]{8,}/g, "[redacted]"],
   [/\bBearer\s+[A-Za-z0-9._~+/=-]{6,}/gi, "Bearer [redacted]"],
   [
-    /\b(api[_-]?key|token|secret|password)\s*[:=]\s*(?:"[^"]*"|'[^']*'|[^\s,}]+)/gi,
+    /\b([a-z][a-z0-9+.-]*:\/\/)[^\s/@:]+:[^\s/@]+@/gi,
+    "$1[redacted]@",
+  ],
+  [
+    /\b((?:[A-Za-z_][A-Za-z0-9_]*_)?(?:TOKEN|SECRET|PASSWORD|KEY|API[_-]?KEY)|api[_-]?key)\b\s*[:=]\s*(?:"[^"]*"|'[^']*'|[^\s,}]+)/gi,
     "$1: [redacted]",
   ],
 ];
@@ -64,8 +68,9 @@ function truncate(text: string, width: number): string {
 export function toolSummary(record: ToolRecord, width: number): string {
   const prefix = `${record.start.name}${record.result?.output ? " → " : ""}`;
   const firstLine = record.result?.output.trim().split("\n")[0] ?? "";
-  const summary = `${prefix}${truncate(firstLine, Math.max(0, width - prefix.length))}`;
-  return truncate(summary, width);
+  const safeFirstLine = redactToolText(firstLine);
+  const summary = `${prefix}${truncate(safeFirstLine, Math.max(0, width - prefix.length))}`;
+  return truncate(redactToolText(summary), width);
 }
 
 export function toolDetailLines(record: ToolRecord): ToolDetailLine[] {

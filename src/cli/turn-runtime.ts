@@ -13,7 +13,12 @@ import {
   createExecutionCorrelation,
   type ExecutionCorrelation,
 } from "../observability/trace-context";
-import type { StreamDelta, ToolCall, TokenUsage } from "../providers/types";
+import type {
+  ProviderRequestMeta,
+  StreamDelta,
+  ToolCall,
+  TokenUsage,
+} from "../providers/types";
 
 /** The smallest controller surface a turn needs. */
 export type TurnController = Pick<
@@ -76,7 +81,7 @@ export interface TurnEvents {
   onTool?: (call: ToolCall) => void;
   onToolResult?: (result: ToolCompletionEvent) => void;
   onError?: (message: string) => void;
-  onUsage?: (usage: TokenUsage) => void;
+  onUsage?: (usage: TokenUsage, meta: ProviderRequestMeta) => void;
   onDone?: (summary: TurnSummary) => void;
   onPersistError?: (message: string) => void;
 }
@@ -254,9 +259,19 @@ export async function executeTurn({
             (usage.cacheWriteTokens ?? 0) + delta.usage.cacheWriteTokens;
         }
         // Context window occupancy reflects the latest request, not the sum of
-        // all iterations in a multi-tool turn.
+        // all iterations in a multi-tool turn. The controller can supply a
+        // better estimate of the full history; see `contextUsed` below.
         latestContextUsed = delta.usage.inputTokens + delta.usage.outputTokens;
-        events.onUsage?.(delta.usage);
+        events.onUsage?.(delta.usage, {
+          ...(delta.provider !== undefined
+            ? { provider: delta.provider }
+            : {}),
+          ...(delta.model !== undefined ? { model: delta.model } : {}),
+          ...(delta.requestId !== undefined
+            ? { requestId: delta.requestId }
+            : {}),
+          ...(delta.context !== undefined ? { context: delta.context } : {}),
+        });
         break;
       default:
         break;
@@ -299,7 +314,7 @@ export async function executeTurn({
     const providerName = result.actualProvider ?? providerObj?.name;
     const contextWindow =
       result.contextWindow ?? providerObj?.modelInfo().contextWindow ?? 0;
-    const contextUsed = latestContextUsed;
+    const contextUsed = result.contextUsed ?? latestContextUsed;
     const contextRemaining = Math.max(0, contextWindow - contextUsed);
     const percentUsed =
       contextWindow > 0

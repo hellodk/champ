@@ -122,6 +122,7 @@ function renderMarkdownSegments(
 }
 
 function renderTurnLine(line: TurnTranscriptLine, palette: Palette): ReactNode {
+  const errorStatus = line.status === "failed" || line.status === "interrupted";
   switch (line.kind) {
     case "spacer":
       return <Text key={line.id}> </Text>;
@@ -158,10 +159,7 @@ function renderTurnLine(line: TurnTranscriptLine, palette: Palette): ReactNode {
       );
     case "activity_summary":
       return (
-        <Text
-          key={line.id}
-          color={line.status === "failed" ? palette.error : palette.muted}
-        >
+        <Text key={line.id} color={errorStatus ? palette.error : palette.muted}>
           {`  ${line.expanded ? "▾" : "▸"} ${line.text}`}
           {line.meta ? (
             <Text color={palette.muted}>{`  ${line.meta}`}</Text>
@@ -173,7 +171,7 @@ function renderTurnLine(line: TurnTranscriptLine, palette: Palette): ReactNode {
         <Text
           key={line.id}
           bold
-          color={line.status === "failed" ? palette.error : palette.success}
+          color={errorStatus ? palette.error : palette.success}
         >
           {`    ${line.text}`}
         </Text>
@@ -183,7 +181,7 @@ function renderTurnLine(line: TurnTranscriptLine, palette: Palette): ReactNode {
         <Text
           key={line.id}
           color={
-            line.status === "failed"
+            errorStatus
               ? palette.error
               : line.status === "running"
                 ? palette.warning
@@ -198,10 +196,7 @@ function renderTurnLine(line: TurnTranscriptLine, palette: Palette): ReactNode {
       );
     case "activity_detail":
       return (
-        <Text
-          key={line.id}
-          color={line.status === "failed" ? palette.error : palette.muted}
-        >
+        <Text key={line.id} color={errorStatus ? palette.error : palette.muted}>
           {`      ${line.text}`}
         </Text>
       );
@@ -670,6 +665,7 @@ export function App({ runtime }: { runtime: TuiRuntime }) {
       activeTurn.current = { id, sessionId: session };
       if (taskId) dispatch({ type: "tasks/start", sessionId: session });
       dispatch({ type: "turn/start", text, keepInput });
+      let taskStatus: "done" | "failed" | "cancelled" = "done";
       try {
         const result = await runtime.submit(
           text,
@@ -795,9 +791,11 @@ export function App({ runtime }: { runtime: TuiRuntime }) {
             }),
         );
         if (result.aborted) {
+          taskStatus = "cancelled";
           dispatch({ type: "turn/complete", status: "aborted" });
           dispatch({ type: "status/set", text: "Aborted" });
         } else if (result.error) {
+          taskStatus = "failed";
           dispatch({ type: "turn/complete", status: "failed" });
           dispatch({
             type: "status/set",
@@ -805,16 +803,19 @@ export function App({ runtime }: { runtime: TuiRuntime }) {
           });
         }
       } catch (err) {
+        const message = err instanceof Error ? err.message : String(err);
+        taskStatus = "failed";
+        dispatch({ type: "turn/complete", status: "failed" });
+        dispatch({ type: "message/add", role: "error", text: message });
         dispatch({
-          type: "message/add",
-          role: "error",
-          text: err instanceof Error ? err.message : String(err),
+          type: "status/set",
+          text: `Error: ${truncate(message, 90)}`,
         });
       } finally {
         activeTurn.current = null;
         queuedPrompts.current.delete(id);
         if (taskId) {
-          dispatch({ type: "tasks/finish", id, status: "done" });
+          dispatch({ type: "tasks/finish", id, status: taskStatus });
         }
         dispatch({ type: "turn/stop" });
       }

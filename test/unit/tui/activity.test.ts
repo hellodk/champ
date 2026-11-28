@@ -80,6 +80,23 @@ describe("activity categorization and formatting", () => {
     ).toBe('"expired_token"');
   });
 
+  it("redacts embedded secrets from command and URL targets (#222)", () => {
+    const command = extractToolTarget(
+      "run_terminal_cmd",
+      JSON.stringify({
+        command: "AWS_SECRET_ACCESS_KEY=supersecret curl https://example.com",
+      }),
+    );
+    expect(command).not.toContain("supersecret");
+
+    const url = extractToolTarget(
+      "fetch_url",
+      JSON.stringify({ url: "https://alice:hunter2@example.com/path" }),
+    );
+    expect(url).not.toContain("hunter2");
+    expect(url).toContain("[redacted]@example.com");
+  });
+
   it("summarizes grouped activities in natural execution categories", () => {
     const toolRecords: Record<string, ToolRecord> = {
       t1: {
@@ -358,5 +375,22 @@ describe("activity categorization and formatting", () => {
     expect(nextVerbosity("low")).toBe("medium");
     expect(nextVerbosity("medium")).toBe("high");
     expect(nextVerbosity("high")).toBe("low");
+  });
+
+  it("renders interrupted activity distinctly from failed activity (#218)", () => {
+    const entry: ActivityEntry = {
+      ...toolEntry("a1", "read_file", "done"),
+      status: "interrupted" as unknown as ActivityEntry["status"],
+    };
+
+    const step = formatActivityStep(entry, {});
+    expect(step.status).toBe("interrupted");
+    expect(step.icon).toBe("!");
+    expect(step.label).toContain("Interrupted");
+
+    const summary = summarizeActivityGroup({ id: "g1", entries: [entry] }, {});
+    expect(summary.interruptedCount).toBe(1);
+    expect(summary.failedCount).toBe(0);
+    expect(summary.summary).toContain("interrupted");
   });
 });

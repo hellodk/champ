@@ -166,6 +166,8 @@ export interface ProcessMessageResult {
   actualModel?: string;
   actualProvider?: string;
   contextWindow?: number;
+  /** Estimated tokens in the full conversation history after the turn. */
+  contextUsed?: number;
   fallbacks?: number;
   compactions?: number;
 }
@@ -876,6 +878,13 @@ export class AgentController {
       const repoMap = await this.getRepoMap();
       // Context window manager — created once per message, reused across iterations.
       const contextManager = new ContextWindowManager(activeProvider);
+      const estimateHistoryTokens = (): number | undefined => {
+        try {
+          return contextManager.estimateTokens(this.history);
+        } catch {
+          return undefined;
+        }
+      };
 
       // Analytics tracking — optional; must not affect message processing if it fails.
       const toolStartTimes = new Map<string, number>();
@@ -1252,7 +1261,23 @@ export class AgentController {
                   messagesToSend,
                   delta.usage.inputTokens,
                 );
-                this.emit(delta);
+                const requestInfo = activeProvider.modelInfo();
+                this.emit({
+                  ...delta,
+                  provider: activeProvider.name,
+                  model: requestInfo.id ?? requestInfo.name,
+                  ...(routeDecision?.requestId !== undefined
+                    ? { requestId: routeDecision.requestId }
+                    : {}),
+                  ...(Number.isFinite(fittedEstimate)
+                    ? {
+                        context: {
+                          usedTokens: fittedEstimate,
+                          limit: requestInfo.contextWindow,
+                        },
+                      }
+                    : {}),
+                });
                 emittedInAttempt = true;
                 break;
               } else if (delta.type === "error") {
@@ -1369,6 +1394,7 @@ export class AgentController {
             actualModel: executedInfo.id ?? executedInfo.name,
             actualProvider: activeProvider.name,
             contextWindow: executedInfo.contextWindow,
+            contextUsed: estimateHistoryTokens(),
             ...(totalFailovers > 0 ? { fallbacks: totalFailovers } : {}),
             ...(compactionsCount > 0 ? { compactions: compactionsCount } : {}),
           };
@@ -1784,6 +1810,7 @@ export class AgentController {
         actualModel: executedInfo.id ?? executedInfo.name,
         actualProvider: activeProvider.name,
         contextWindow: executedInfo.contextWindow,
+        contextUsed: estimateHistoryTokens(),
         ...(totalFailovers > 0 ? { fallbacks: totalFailovers } : {}),
         ...(compactionsCount > 0 ? { compactions: compactionsCount } : {}),
       };
