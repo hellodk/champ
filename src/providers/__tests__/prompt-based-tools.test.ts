@@ -46,6 +46,23 @@ describe("parseToolCallsFromText", () => {
     expect(calls[0].name).toBe("read_file");
   });
 
+  it("parses Gemma 4 <|channel>tool_call format with </tool_call> or <|/channel>", () => {
+    const text = `<|channel>tool_call
+<name>web_search</name>
+<arguments>{"query": "champ cli"}</arguments>
+</tool_call>
+<|channel>tool_call
+<name>read_file</name>
+<arguments>{"path": "README.md"}</arguments>
+<|/channel>`;
+    const calls = parseToolCallsFromText(text);
+    expect(calls).toHaveLength(2);
+    expect(calls[0].name).toBe("web_search");
+    expect(calls[0].arguments).toEqual({ query: "champ cli" });
+    expect(calls[1].name).toBe("read_file");
+    expect(calls[1].arguments).toEqual({ path: "README.md" });
+  });
+
   it("returns empty array for plain text", () => {
     expect(parseToolCallsFromText("Hello world")).toHaveLength(0);
   });
@@ -66,6 +83,15 @@ describe("extractPreToolText", () => {
 <arguments>{"path": "a.ts"}</arguments>
 </tool_call>`;
     expect(extractPreToolText(text)).toBe("Let me check.");
+  });
+
+  it("returns text before Gemma 4 <|channel>tool_call marker", () => {
+    const text = `Checking now.
+<|channel>tool_call
+<name>web_search</name>
+<arguments>{"query": "test"}</arguments>
+</tool_call>`;
+    expect(extractPreToolText(text)).toBe("Checking now.");
   });
 
   it("returns full text when no tool call", () => {
@@ -91,6 +117,15 @@ describe("extractTextContent", () => {
 {}
 \`\`\`
 <｜tool▁call▁end｜><｜tool▁calls▁end｜>`;
+    expect(extractTextContent(text)).toBe("Hello");
+  });
+
+  it("strips Gemma 4 <|channel>tool_call blocks", () => {
+    const text = `Hello
+<|channel>tool_call
+<name>web_search</name>
+<arguments>{"query": "test"}</arguments>
+</tool_call>`;
     expect(extractTextContent(text)).toBe("Hello");
   });
 });

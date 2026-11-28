@@ -448,12 +448,16 @@ export class SessionLog {
    * re-summarising; without one, pre-checkpoint turns are simply elided.
    */
   async markCheckpoint(
-    init: { label?: string; summary?: string } = {},
+    init: { label?: string; summary?: string; upTo?: number } = {},
   ): Promise<SessionCheckpoint> {
+    const upTo =
+      init.upTo === undefined
+        ? this.messages.length
+        : Math.max(0, Math.min(init.upTo, this.messages.length));
     const checkpoint: SessionCheckpoint = {
       seq: ++this.records,
       at: Date.now(),
-      upTo: this.messages.length,
+      upTo,
       label: init.label?.trim() ? init.label.trim() : "checkpoint",
       ...optional("summary", init.summary),
     };
