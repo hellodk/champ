@@ -311,4 +311,42 @@ describe("Ink TUI", () => {
       expect(frame).not.toContain("Approval Required");
     });
   });
+
+  it("renders left-rail prompt with mode badge and aborted footer (#215)", async () => {
+    const adapter = runtime({
+      header: {
+        version: "2.7.0",
+        model: "/models/Qwen3-4B-Q4_K_M.gguf",
+        workspace: "/repo",
+        sessionId: "sess_1",
+        routingMode: "auto",
+        mode: "plan",
+      },
+      submit: vi.fn(async (_text, hooks) => {
+        hooks.onError?.("Request aborted");
+        hooks.onDone?.({
+          tools: 1,
+          inputTokens: 1000,
+          outputTokens: 50,
+          durationMs: 2500,
+          model: "/models/Qwen3-4B-Q4_K_M.gguf",
+        });
+        return { text: "", aborted: true };
+      }),
+    });
+    const view = render(<App runtime={adapter} />);
+    await waitReady(view);
+    const initial = view.lastFrame() ?? "";
+    expect(initial).toContain("┃");
+    expect(initial).toContain("Plan");
+    expect(initial).toContain("Qwen3-4B-Q4_K_M");
+
+    view.stdin.write("hello");
+    view.stdin.write("\r");
+    await vi.waitFor(() => {
+      const frame = view.lastFrame() ?? "";
+      expect(frame).toContain("Request aborted");
+      expect(frame).toContain("aborted");
+    });
+  });
 });

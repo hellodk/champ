@@ -537,3 +537,101 @@ describe("OpenAICompatibleProvider HTTP error detail (#180)", () => {
     expect(JSON.stringify(deltas)).not.toContain("sk-should-not-leak");
   });
 });
+
+describe("OpenAICompatibleProvider live streaming (#215)", () => {
+  it("yields reasoning and text deltas incrementally before the SSE stream closes", async () => {
+    const encoder = new TextEncoder();
+    let streamController: ReadableStreamDefaultController<Uint8Array> | null =
+      null;
+    const sseStream = new ReadableStream<Uint8Array>({
+      start(controller) {
+        streamController = controller;
+        controller.enqueue(
+          encoder.encode(
+            'data: {"choices":[{"delta":{"reasoning_content":"Thinking..."}}]}\n\n',
+          ),
+        );
+      },
+    });
+
+    mockFetch.mockReset();
+    mockFetch.mockImplementation(async (url: string) => {
+      if (String(url).endsWith("/chat/completions")) {
+        return { ok: true, status: 200, statusText: "OK", body: sseStream };
+      }
+      return new Response("{}", { status: 404 });
+    });
+
+    const provider = new OpenAICompatibleProvider({
+      provider: "openai-compatible",
+      model: "qwen3-4b",
+      baseUrl: "http://localhost:9000/v1",
+      maxTokens: 512,
+      temperature: 0.7,
+    });
+
+    const iter = provider
+      .chat([{ role: "user", content: "hi" }])
+      [Symbol.asyncIterator]();
+
+    // First delta must arrive BEFORE the stream emits content or closes.
+    const first = await iter.next();
+    expect(first.done).toBe(false);
+    expect(first.value).toEqual({ type: "reasoning", text: "Thinking..." });
+
+    streamController!.enqueue(
+      encoder.encode(
+        'data: {"choices":[{"delta":{"content":"Hello!"}}]}\n\n' +
+          'data: {"choices":[{"delta":{},"finish_reason":"stop"}],"usage":{"prompt_tokens":10,"completion_tokens":4}}\n\n' +
+          "data: [DONE]\n\n",
+      ),
+    );
+    streamController!.close();
+
+    const rest: StreamDelta[] = [];
+    for (let step = await iter.next(); !step.done; step = await iter.next()) {
+      rest.push(step.value);
+    }
+    expect(rest).toContainEqual({ type: "text", text: "Hello!" });
+    expect(rest.find((d) => d.type === "done")).toMatchObject({
+      type: "done",
+      usage: { inputTokens: 10, outputTokens: 4 },
+    });
+  });
+
+  it("retries once when a 200 SSE stream closes without any content", async () => {
+    let chatAttempts = 0;
+    mockFetch.mockReset();
+    mockFetch.mockImplementation(async (url: string) => {
+      if (!String(url).endsWith("/chat/completions")) {
+        return new Response("{}", { status: 404 });
+      }
+      chatAttempts += 1;
+      if (chatAttempts === 1) {
+        return new Response("data: [DONE]\n\n", { status: 200 });
+      }
+      return new Response(
+        'data: {"choices":[{"delta":{"content":"Recovered"}}]}\n\ndata: [DONE]\n\n',
+        { status: 200 },
+      );
+    });
+
+    const provider = new OpenAICompatibleProvider({
+      provider: "openai-compatible",
+      model: "qwen3-4b",
+      baseUrl: "http://localhost:9000/v1",
+      maxTokens: 512,
+      temperature: 0.7,
+    });
+
+    const deltas: StreamDelta[] = [];
+    for await (const delta of provider.chat([
+      { role: "user", content: "hi" },
+    ])) {
+      deltas.push(delta);
+    }
+    expect(chatAttempts).toBe(2);
+    expect(deltas.filter((d) => d.type === "done")).toHaveLength(1);
+    expect(deltas).toContainEqual({ type: "text", text: "Recovered" });
+  });
+});

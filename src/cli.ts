@@ -2095,6 +2095,7 @@ async function main(): Promise<number> {
           workspace,
           sessionId: sessionLog?.id,
           routingMode: registryChoice?.routingMode ?? "auto",
+          mode: controller.getMode(),
         },
         initialEndpoints,
         initialSelection,

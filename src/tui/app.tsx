@@ -317,6 +317,12 @@ function Panel({
   );
 }
 
+function formatModeBadge(mode: string): string {
+  const trimmed = mode.trim();
+  if (!trimmed) return "Agent";
+  return trimmed.charAt(0).toUpperCase() + trimmed.slice(1).toLowerCase();
+}
+
 export function App({ runtime }: { runtime: TuiRuntime }) {
   const { exit } = useApp();
   const [state, dispatch] = useReducer(tuiReducer, undefined, () => {
@@ -395,6 +401,9 @@ export function App({ runtime }: { runtime: TuiRuntime }) {
     }
   }, [transcriptLines, state.totalLines, state.viewportLines, viewportLines]);
   const [approval, setApproval] = useState<ApprovalRequest | null>(null);
+  const [activeMode, setActiveMode] = useState<string>(
+    () => runtime.header.mode ?? "agent",
+  );
   const [setupField, setSetupField] = useState<SetupField>("name");
   const [doctorLines, setDoctorLines] = useState<string[]>([]);
   const [completionIndex, setCompletionIndex] = useState(0);
@@ -792,6 +801,10 @@ export function App({ runtime }: { runtime: TuiRuntime }) {
             : text;
           const output = await runtime.command(commandText);
           if (output !== null) {
+            if (canonical === "/mode") {
+              const modeMatch = /^mode=(\S+)/.exec(output.trim());
+              if (modeMatch) setActiveMode(modeMatch[1]);
+            }
             dispatch({ type: "input/set", value: "" });
             dispatch({ type: "message/add", role: "system", text: output });
             return;
@@ -2025,52 +2038,11 @@ export function App({ runtime }: { runtime: TuiRuntime }) {
               ))}
             </Panel>
           )}
-          {approval && (
-            <Box
-              flexDirection="column"
-              borderStyle="round"
-              borderColor={palette.warning}
-              paddingX={1}
-            >
-              <Text bold color={palette.warning}>
-                Approval Required
-              </Text>
-              <Text color={palette.text}>
-                {truncate(approval.description, 200)}
-              </Text>
-              <Text bold color={palette.accent}>
-                Press [y] Approve · [n/Esc] Deny
-              </Text>
-            </Box>
-          )}
-          <Box borderStyle="round" borderColor={palette.border} paddingX={1}>
-            <Text color={state.busy ? palette.muted : palette.text}>
-              <Text color={palette.accent}>{"› "}</Text>
-              {state.busy
-                ? "working…"
-                : state.input === ""
-                  ? "type a message"
-                  : composerLine(state.composer.lines[0], 0)}
-            </Text>
-            {!state.busy &&
-              state.composer.lines.slice(1).map((line, index) => (
-                <Text key={index} color={palette.text}>
-                  {composerLine(line, index + 1)}
-                </Text>
-              ))}
-            {[...queuedPrompts.current.values()].some(
-              (entry) => entry.status === "queued",
-            ) && (
-              <Text color={palette.warning}>
-                {`queued: ${[...queuedPrompts.current.values()].filter((entry) => entry.status === "queued").length}`}
-              </Text>
-            )}
-          </Box>
           {suggestions.length > 0 && (
             <Box
               flexDirection="column"
               borderStyle="round"
-              borderColor={palette.border}
+              borderColor={palette.accent}
               paddingX={1}
             >
               <Text bold color={palette.panelTitle}>
@@ -2089,6 +2061,81 @@ export function App({ runtime }: { runtime: TuiRuntime }) {
               ))}
             </Box>
           )}
+          {approval && (
+            <Box flexDirection="column" paddingX={1} marginTop={1}>
+              <Text bold color={palette.warning}>
+                {"┃ ⚠ Approval Required"}
+              </Text>
+              <Text color={palette.text}>
+                <Text color={palette.warning}>{"┃ "}</Text>
+                {truncate(approval.description, 200)}
+              </Text>
+              <Text bold color={palette.accent}>
+                <Text color={palette.warning}>{"┃ "}</Text>
+                {"Press [y] Approve · [n/Esc] Deny"}
+              </Text>
+            </Box>
+          )}
+          {(() => {
+            const promptRailColor =
+              approval || state.busy ? palette.warning : palette.accent;
+            const queuedCount = [...queuedPrompts.current.values()].filter(
+              (entry) => entry.status === "queued",
+            ).length;
+            return (
+              <Box flexDirection="column" paddingX={1} marginTop={1}>
+                <Text
+                  color={
+                    state.busy || state.input === ""
+                      ? palette.muted
+                      : palette.text
+                  }
+                >
+                  <Text bold color={promptRailColor}>
+                    {"┃ "}
+                  </Text>
+                  <Text bold color={promptRailColor}>
+                    {"› "}
+                  </Text>
+                  {state.busy
+                    ? "working…  (Esc to stop)"
+                    : state.input === ""
+                      ? "type a message"
+                      : composerLine(state.composer.lines[0], 0)}
+                </Text>
+                {!state.busy &&
+                  state.composer.lines.slice(1).map((line, index) => (
+                    <Text key={index} color={palette.text}>
+                      <Text bold color={promptRailColor}>
+                        {"┃   "}
+                      </Text>
+                      {composerLine(line, index + 1)}
+                    </Text>
+                  ))}
+                <Box justifyContent="space-between">
+                  <Box marginRight={1} flexShrink={0}>
+                    <Text color={promptRailColor}>{"┃ "}</Text>
+                    <Text bold color={palette.accent}>
+                      {formatModeBadge(activeMode)}
+                    </Text>
+                    <Text color={palette.muted}>
+                      {` · ${displayModel} · ${state.transcriptConfig.verbosity}`}
+                    </Text>
+                    {queuedCount > 0 && (
+                      <Text color={palette.warning}>
+                        {` · queued: ${queuedCount}`}
+                      </Text>
+                    )}
+                  </Box>
+                  <Text color={palette.muted}>
+                    {state.busy
+                      ? "Esc stop · ^E activity · ^T verbosity"
+                      : "Enter send · / commands · ^T verbosity"}
+                  </Text>
+                </Box>
+              </Box>
+            );
+          })()}
         </Box>
       )}
 
@@ -2617,8 +2664,9 @@ export function App({ runtime }: { runtime: TuiRuntime }) {
         </Box>
         <Box marginRight={1}>
           <Text color={palette.muted}>
-            {displayModel} · {runtime.header.routingMode ?? "auto"} ·{" "}
-            {session ?? "no session"}
+            {state.screen === "chat"
+              ? `${runtime.header.routingMode ?? "auto"} · ${session ?? "no session"}`
+              : `${displayModel} · ${runtime.header.routingMode ?? "auto"} · ${session ?? "no session"}`}
           </Text>
         </Box>
         <Text color={palette.accent}>{FOOTER_HINTS[state.screen]}</Text>

@@ -878,13 +878,20 @@ function finalizeActiveTurn(
 ): TranscriptTurn[] {
   const index = activeTurnIndex(turns);
   const targetIndex =
-    index !== -1 ? index : summary && turns.length > 0 ? turns.length - 1 : -1;
+    index !== -1
+      ? index
+      : (summary || status !== "completed") && turns.length > 0
+        ? turns.length - 1
+        : -1;
   if (targetIndex === -1) return [...turns];
 
   const timestamp = now();
   return updateTurnAt(turns, targetIndex, (turn) => ({
     ...turn,
-    status: turn.status === "running" ? status : turn.status,
+    status:
+      turn.status === "running" || status !== "completed"
+        ? status
+        : turn.status,
     finishedAt: turn.finishedAt ?? timestamp,
     ...(summary ? { summary } : {}),
     items: turn.items.map((item) => {
