@@ -42,10 +42,16 @@ import { PromptGuard, PromptInjectionError } from "../safety/prompt-guard";
 import type { SmartRouter, TaskType } from "../providers/smart-router";
 import type { ToolRegistry } from "../tools/registry";
 import type { ToolExecutionContext, ToolResult } from "../tools/types";
-import { ContextWindowManager } from "../providers/context-manager";
+import {
+  atomicGroups,
+  ContextWindowManager,
+} from "../providers/context-manager";
 import { executionStatus, type ExecutionStatus } from "./execution-status";
 
-import { createContextSummariser } from "../providers/context-summariser";
+import {
+  createContextSummariser,
+  EMPTY_SUMMARY,
+} from "../providers/context-summariser";
 import { truncateToolOutput } from "../utils/tool-output-budget";
 import type { MemoryBank } from "../memory/memory-bank";
 import {
@@ -534,6 +540,85 @@ export class AgentController {
   /** Remove all history entries at index >= from. */
   truncateHistory(from: number): void {
     this.history.splice(from);
+  }
+
+  /**
+   * Compact the live in-memory conversation history by summarising older
+   * atomic groups and keeping the newest recent groups intact.
+   *
+   * Never splits an assistant tool-call from its tool-result messages, and
+   * falls back gracefully if the provider summariser call fails.
+   */
+  async compactHistory(options?: {
+    keepRecentGroups?: number;
+    abortSignal?: AbortSignal;
+  }): Promise<{
+    compacted: boolean;
+    beforeCount: number;
+    afterCount: number;
+    elided: number;
+    /** Messages kept verbatim after the summary (all already persisted). */
+    kept?: number;
+    summary?: string;
+  }> {
+    if (this._isProcessing) {
+      throw new Error("cannot compact while a turn is running");
+    }
+    const beforeCount = this.history.length;
+    const groups = atomicGroups(this.history);
+    const keepGroups = Math.max(1, options?.keepRecentGroups ?? 2);
+    // A short conversation (fewer groups than keepGroups) still compacts on
+    // explicit request by keeping only the newest group.
+    const effectiveKeep = groups.length > keepGroups ? keepGroups : 1;
+    if (groups.length <= effectiveKeep) {
+      return {
+        compacted: false,
+        beforeCount,
+        afterCount: beforeCount,
+        elided: 0,
+      };
+    }
+
+    const dropped = groups.slice(0, groups.length - effectiveKeep).flat();
+    const kept = groups.slice(groups.length - effectiveKeep).flat();
+    let summary: string;
+    try {
+      const summarize = createContextSummariser(
+        this.provider,
+        options?.abortSignal,
+      );
+      summary = await summarize(dropped);
+    } catch {
+      summary = EMPTY_SUMMARY;
+    }
+
+    // A leading system message is merged into the system prompt by
+    // SystemPromptBuilder — the same shape session resume injects.
+    const summaryMessage: LLMMessage = {
+      role: "system",
+      content: `Summary of earlier conversation: ${summary}`,
+    };
+    this.history = [summaryMessage, ...kept];
+    for (const listener of this.historyCompactedListeners) listener();
+    return {
+      compacted: true,
+      beforeCount,
+      afterCount: this.history.length,
+      elided: dropped.length,
+      kept: kept.length,
+      summary,
+    };
+  }
+
+  private readonly historyCompactedListeners = new Set<() => void>();
+
+  /**
+   * Notified after compactHistory() replaces the history, so append-only
+   * recorders can rebase their persisted-message counter.
+   */
+  onHistoryCompacted(listener: () => void): () => void {
+    this.historyCompactedListeners.add(listener);
+    return () => this.historyCompactedListeners.delete(listener);
   }
 
   /**
