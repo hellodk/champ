@@ -687,6 +687,13 @@ function createSessionRecorder(
   log: SessionLog | null,
 ): () => Promise<void> {
   let persisted = controller.getHistory().length;
+  // After /compact the history shrinks to [summary, ...kept]; every kept
+  // message is already on disk and the summary lives in the checkpoint, so
+  // rebase the counter instead of mistaking the shrink for a reset (which
+  // would drop the next turn's messages).
+  controller.onHistoryCompacted(() => {
+    persisted = controller.getHistory().length;
+  });
   return async (): Promise<void> => {
     if (!log) return;
     const history = controller.getHistory();
@@ -830,6 +837,70 @@ function createLineQueue(rl: Readline): {
   };
 }
 
+/**
+ * Compact both live in-memory conversation history (summarising older turns
+ * so the active context window actually shrinks immediately) and, when a
+ * session log is present, prune the on-disk JSONL log as well.
+ */
+async function runCompactCommand(
+  controller: AgentController | undefined,
+  sessionLog: SessionLog | null | undefined,
+): Promise<{ ok: boolean; message: string }> {
+  // If the user explicitly placed an uncompacted /checkpoint, compact the
+  // session log to that exact boundary and sync live in-memory history to it.
+  if (sessionLog?.checkpoint && sessionLog.checkpoint.upTo > 0) {
+    const label = sessionLog.checkpoint.label;
+    await sessionLog.compact();
+    if (controller) {
+      controller.setHistory(resumedHistory(sessionLog.replay()));
+    }
+    return {
+      ok: true,
+      message: `compacted ${sessionLog.id} to checkpoint "${label}"`,
+    };
+  }
+
+  let live: Awaited<ReturnType<AgentController["compactHistory"]>> | undefined;
+  try {
+    live = controller ? await controller.compactHistory() : undefined;
+  } catch (err) {
+    return {
+      ok: false,
+      message: err instanceof Error ? err.message : String(err),
+    };
+  }
+  if (live?.compacted) {
+    if (sessionLog) {
+      // Bound the checkpoint before the kept tail so resume restores the
+      // summary plus exactly the messages still in live context.
+      await sessionLog.markCheckpoint({
+        label: "compact",
+        summary: live.summary,
+        upTo: Math.max(0, sessionLog.messageCount - (live.kept ?? 0)),
+      });
+      await sessionLog.compact();
+    }
+    const target = sessionLog ? `${sessionLog.id} ` : "";
+    return {
+      ok: true,
+      message: `compacted ${target}(${live.elided} message(s), ${live.beforeCount} → ${live.afterCount} in context)`,
+    };
+  }
+  if (sessionLog?.checkpoint) {
+    const label = sessionLog.checkpoint.label;
+    await sessionLog.compact();
+    return {
+      ok: true,
+      message: `compacted ${sessionLog.id} to checkpoint "${label}"`,
+    };
+  }
+  const count = live?.beforeCount ?? 0;
+  return {
+    ok: false,
+    message: `nothing to compact — history has ${count} message(s) and no /checkpoint`,
+  };
+}
+
 async function runRepl(
   controller: AgentController,
   opts: SessionOptions,
@@ -958,17 +1029,8 @@ async function runRepl(
           break;
         }
         case "/compact": {
-          const checkpoint = opts.log?.checkpoint;
-          if (!opts.log || !checkpoint) {
-            process.stderr.write(
-              "[champ] nothing to compact — record a /checkpoint first\n",
-            );
-            break;
-          }
-          await opts.log.compact();
-          process.stderr.write(
-            `[champ] compacted ${opts.log.id} to checkpoint "${checkpoint.label}"\n`,
-          );
+          const result = await runCompactCommand(controller, opts.log);
+          process.stderr.write(`[champ] ${result.message}\n`);
           break;
         }
         case "/model":
@@ -1880,20 +1942,15 @@ async function main(): Promise<number> {
             };
           }
           if (command === "/compact") {
-            if (!sessionLog?.checkpoint) {
-              events.onError?.(
-                "nothing to compact — record a /checkpoint first",
-              );
-              return {
-                text: "",
-                aborted: false,
-                status: "success" as TurnStatus,
-              };
-            }
-            await sessionLog.compact();
-            events.onText?.(
-              `[champ] compacted ${sessionLog.id} to "${sessionLog.checkpoint.label}"\n`,
+            const result = await runCompactCommand(
+              liveController ?? controller,
+              sessionLog,
             );
+            if (result.ok) {
+              events.onText?.(`[champ] ${result.message}\n`);
+            } else {
+              events.onError?.(result.message);
+            }
             return {
               text: "",
               aborted: false,
@@ -2303,11 +2360,11 @@ async function main(): Promise<number> {
               return `checkpoint "${cp.label}" at ${cp.upTo} messages`;
             }
             case "/compact": {
-              const cp = sessionLog?.checkpoint;
-              if (!sessionLog || !cp)
-                return "nothing to compact — record a /checkpoint first";
-              await sessionLog.compact();
-              return `compacted to "${cp.label}"`;
+              const result = await runCompactCommand(
+                liveController ?? controller,
+                sessionLog,
+              );
+              return result.message;
             }
             case "/mode": {
               const mode = args[0];
