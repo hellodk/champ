@@ -61,6 +61,8 @@ To call a tool, output EXACTLY this XML (no backticks, no code fence):
    file paths, line numbers, or function names.
 3. **One tool call per action.** After a tool call, wait for the
    <tool_result> in the next user turn before calling more tools.
+4. **Only call tools when needed.** For greetings, general chat, or unclear
+   input, reply directly in plain text without calling any tool.
 
 ## Worked examples
 
@@ -171,9 +173,10 @@ export function parseToolCallsFromText(
     });
   };
 
-  // Format 1: XML <tool_call> blocks.
+  // Format 1: XML <tool_call> blocks (including Gemma 4's <|channel>tool_call
+  // prefix and optional <|/channel> closing tag).
   const xmlRegex =
-    /<tool_call>\s*<name>([\s\S]*?)<\/name>\s*<arguments>([\s\S]*?)<\/arguments>\s*<\/tool_call>/g;
+    /(?:<tool_call>|<\|channel>tool_call)\s*<name>([\s\S]*?)<\/name>\s*<arguments>([\s\S]*?)<\/arguments>\s*(?:<\/tool_call>|<\|\/channel>)/g;
   let match: RegExpExecArray | null;
   while ((match = xmlRegex.exec(text)) !== null) {
     const name = match[1].trim();
@@ -319,6 +322,7 @@ function extractFilename(context: string, lang: string): string | null {
 export function extractPreToolText(text: string): string {
   const TOOL_CALL_MARKERS = [
     "<tool_call>",
+    "<|channel>tool_call",
     "<｜tool▁calls▁begin｜>",
     "<｜tool▁call▁begin｜>",
   ];
@@ -339,7 +343,10 @@ export function extractPreToolText(text: string): string {
  */
 export function extractTextContent(text: string): string {
   return text
-    .replace(/<tool_call>[\s\S]*?<\/tool_call>/g, "")
+    .replace(
+      /(?:<tool_call>|<\|channel>tool_call)[\s\S]*?(?:<\/tool_call>|<\|\/channel>)/g,
+      "",
+    )
     .replace(/<｜tool▁calls▁begin｜>[\s\S]*?<｜tool▁calls▁end｜>/g, "")
     .replace(/<｜tool▁call▁begin｜>[\s\S]*?<｜tool▁call▁end｜>/g, "")
     .replace(/<｜tool▁outputs▁begin｜>[\s\S]*?<｜tool▁outputs▁end｜>/g, "")

@@ -7,6 +7,7 @@ import { parseCliArgs } from "@/cli/args";
 import {
   CONFIG_KEYS,
   getConfigValue,
+  persistTranscriptVerbosity,
   setConfigValue,
 } from "@/cli/config-editor";
 
@@ -158,5 +159,18 @@ describe("headless config editing (#149)", () => {
         value: "verbose",
       }),
     ).rejects.toThrow();
+  });
+
+  it("persists transcript verbosity through the shared helper (#220)", async () => {
+    const configPath = join(
+      await mkdtemp(join(tmpdir(), "champ-config-")),
+      "config.yaml",
+    );
+
+    await persistTranscriptVerbosity(configPath, "high");
+
+    expect(
+      await getConfigValue({ configPath, key: "tui.transcript.verbosity" }),
+    ).toBe("high");
   });
 });

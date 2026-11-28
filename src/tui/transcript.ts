@@ -452,7 +452,12 @@ function buildActivityGroupLines(
       groupId: group.id,
       kind: "activity_summary",
       text: `Activity (${summary.totalCount} ${summary.totalCount === 1 ? "step" : "steps"}${dur})`,
-      status: summary.failedCount > 0 ? "failed" : "done",
+      status:
+        summary.failedCount > 0
+          ? "failed"
+          : summary.interruptedCount > 0
+            ? "interrupted"
+            : "done",
       expanded: true,
     });
     for (const entry of group.entries) {
@@ -482,7 +487,12 @@ function buildActivityGroupLines(
       groupId: group.id,
       kind: "activity_summary",
       text: `Activity (${summary.totalCount} ${summary.totalCount === 1 ? "step" : "steps"}${dur})`,
-      status: summary.failedCount > 0 ? "failed" : "done",
+      status:
+        summary.failedCount > 0
+          ? "failed"
+          : summary.interruptedCount > 0
+            ? "interrupted"
+            : "done",
       meta: isLatest ? "Ctrl-E to collapse" : undefined,
       expanded: true,
     });
@@ -529,7 +539,12 @@ function buildActivityGroupLines(
           groupId: group.id,
           kind: "activity_summary",
           text: sub.summary,
-          status: sub.failedCount > 0 ? "failed" : "done",
+          status:
+            sub.failedCount > 0
+              ? "failed"
+              : sub.interruptedCount > 0
+                ? "interrupted"
+                : "done",
           meta: isLatest && foldIdx === 0 ? "Ctrl-E to expand" : undefined,
           expanded: false,
         });
@@ -592,7 +607,12 @@ function buildActivityGroupLines(
     groupId: group.id,
     kind: "activity_summary",
     text: summary.summary,
-    status: summary.failedCount > 0 ? "failed" : "done",
+    status:
+      summary.failedCount > 0
+        ? "failed"
+        : summary.interruptedCount > 0
+          ? "interrupted"
+          : "done",
     meta: isLatest ? "Ctrl-E to expand" : undefined,
     expanded: false,
   });

@@ -54,6 +54,7 @@ import { CliReviewStore } from "./cli/review-store";
 import {
   CONFIG_KEYS,
   getConfigValue,
+  persistTranscriptVerbosity,
   setConfigValue,
 } from "./cli/config-editor";
 import { canonicalChatCommand, CHAT_COMMAND_HELP } from "./cli/commands";
@@ -141,7 +142,11 @@ import {
   type SessionReplay,
 } from "./session/session-log";
 import { isValidSessionId, newSessionId } from "./session/ids";
-import type { LLMMessage, TokenUsage } from "./providers/types";
+import type {
+  LLMMessage,
+  ProviderRequestMeta,
+  TokenUsage,
+} from "./providers/types";
 import { runTui } from "./tui/app";
 import { dedupeEndpointSummaries, resolveTuiSelection } from "./tui/endpoints";
 import type { EndpointSummary } from "./tui/state";
@@ -149,7 +154,7 @@ import type { TuiRuntime, TuiTurnEvents } from "./tui/runtime";
 import {
   mapMcpStatus,
   toolResultFromCompletion,
-  usageFromSummary,
+  usageFromRequest,
 } from "./tui/runtime-mapping";
 import { reconstructTurnsFromHistory } from "./tui/session-resume";
 
@@ -686,6 +691,13 @@ function createSessionRecorder(
   log: SessionLog | null,
 ): () => Promise<void> {
   let persisted = controller.getHistory().length;
+  // After /compact the history shrinks to [summary, ...kept]; every kept
+  // message is already on disk and the summary lives in the checkpoint, so
+  // rebase the counter instead of mistaking the shrink for a reset (which
+  // would drop the next turn's messages).
+  controller.onHistoryCompacted(() => {
+    persisted = controller.getHistory().length;
+  });
   return async (): Promise<void> => {
     if (!log) return;
     const history = controller.getHistory();
@@ -829,6 +841,70 @@ function createLineQueue(rl: Readline): {
   };
 }
 
+/**
+ * Compact both live in-memory conversation history (summarising older turns
+ * so the active context window actually shrinks immediately) and, when a
+ * session log is present, prune the on-disk JSONL log as well.
+ */
+async function runCompactCommand(
+  controller: AgentController | undefined,
+  sessionLog: SessionLog | null | undefined,
+): Promise<{ ok: boolean; message: string }> {
+  // If the user explicitly placed an uncompacted /checkpoint, compact the
+  // session log to that exact boundary and sync live in-memory history to it.
+  if (sessionLog?.checkpoint && sessionLog.checkpoint.upTo > 0) {
+    const label = sessionLog.checkpoint.label;
+    await sessionLog.compact();
+    if (controller) {
+      controller.setHistory(resumedHistory(sessionLog.replay()));
+    }
+    return {
+      ok: true,
+      message: `compacted ${sessionLog.id} to checkpoint "${label}"`,
+    };
+  }
+
+  let live: Awaited<ReturnType<AgentController["compactHistory"]>> | undefined;
+  try {
+    live = controller ? await controller.compactHistory() : undefined;
+  } catch (err) {
+    return {
+      ok: false,
+      message: err instanceof Error ? err.message : String(err),
+    };
+  }
+  if (live?.compacted) {
+    if (sessionLog) {
+      // Bound the checkpoint before the kept tail so resume restores the
+      // summary plus exactly the messages still in live context.
+      await sessionLog.markCheckpoint({
+        label: "compact",
+        summary: live.summary,
+        upTo: Math.max(0, sessionLog.messageCount - (live.kept ?? 0)),
+      });
+      await sessionLog.compact();
+    }
+    const target = sessionLog ? `${sessionLog.id} ` : "";
+    return {
+      ok: true,
+      message: `compacted ${target}(${live.elided} message(s), ${live.beforeCount} → ${live.afterCount} in context)`,
+    };
+  }
+  if (sessionLog?.checkpoint) {
+    const label = sessionLog.checkpoint.label;
+    await sessionLog.compact();
+    return {
+      ok: true,
+      message: `compacted ${sessionLog.id} to checkpoint "${label}"`,
+    };
+  }
+  const count = live?.beforeCount ?? 0;
+  return {
+    ok: false,
+    message: `nothing to compact — history has ${count} message(s) and no /checkpoint`,
+  };
+}
+
 async function runRepl(
   controller: AgentController,
   opts: SessionOptions,
@@ -957,17 +1033,8 @@ async function runRepl(
           break;
         }
         case "/compact": {
-          const checkpoint = opts.log?.checkpoint;
-          if (!opts.log || !checkpoint) {
-            process.stderr.write(
-              "[champ] nothing to compact — record a /checkpoint first\n",
-            );
-            break;
-          }
-          await opts.log.compact();
-          process.stderr.write(
-            `[champ] compacted ${opts.log.id} to checkpoint "${checkpoint.label}"\n`,
-          );
+          const result = await runCompactCommand(controller, opts.log);
+          process.stderr.write(`[champ] ${result.message}\n`);
           break;
         }
         case "/model":
@@ -1879,20 +1946,15 @@ async function main(): Promise<number> {
             };
           }
           if (command === "/compact") {
-            if (!sessionLog?.checkpoint) {
-              events.onError?.(
-                "nothing to compact — record a /checkpoint first",
-              );
-              return {
-                text: "",
-                aborted: false,
-                status: "success" as TurnStatus,
-              };
-            }
-            await sessionLog.compact();
-            events.onText?.(
-              `[champ] compacted ${sessionLog.id} to "${sessionLog.checkpoint.label}"\n`,
+            const result = await runCompactCommand(
+              liveController ?? controller,
+              sessionLog,
             );
+            if (result.ok) {
+              events.onText?.(`[champ] ${result.message}\n`);
+            } else {
+              events.onError?.(result.message);
+            }
             return {
               text: "",
               aborted: false,
@@ -1968,6 +2030,35 @@ async function main(): Promise<number> {
             );
           },
           onError: events.onError,
+          onUsage: (usage: TokenUsage, meta: ProviderRequestMeta) => {
+            const activeCtrl = liveController ?? controller;
+            const liveProvider = activeCtrl.getProvider();
+            const liveInfo = liveProvider.modelInfo();
+            const model =
+              meta.model ??
+              liveInfo.id ??
+              liveInfo.name ??
+              initialSelection.model ??
+              provider.config.model;
+            const providerName =
+              meta.provider ??
+              liveProvider.name ??
+              String(registryChoice?.endpoint.provider ?? "config");
+            const usageRecord = usageFromRequest(usage, {
+              at: new Date().toISOString(),
+              model,
+              provider: providerName,
+              latencyMs: Date.now() - turnStartedAt,
+              ...(meta.requestId === undefined
+                ? {}
+                : { requestId: meta.requestId }),
+              ...(meta.context?.usedTokens === undefined
+                ? {}
+                : { contextUsedTokens: meta.context.usedTokens }),
+            });
+            usageHistory.push(usageRecord);
+            events.onUsage?.(usageRecord);
+          },
           onDone: (summary: TurnSummary) => {
             const activeCtrl = liveController ?? controller;
             const liveProvider = activeCtrl.getProvider();
@@ -1982,17 +2073,6 @@ async function main(): Promise<number> {
               summary.provider ??
               liveProvider.name ??
               String(registryChoice?.endpoint.provider ?? "config");
-            const usageRecord = usageFromSummary(summary.usage, {
-              at: new Date().toISOString(),
-              model: resolvedModel,
-              provider: resolvedProvider,
-              latencyMs: summary.durationMs ?? Date.now() - turnStartedAt,
-              costUsd: summary.cost ? summary.cost.usd : null,
-              costKnown: summary.cost ? summary.cost.known : false,
-              costSource: summary.cost ? summary.cost.source : "unknown",
-            });
-            usageHistory.push(usageRecord);
-            events.onUsage?.(usageRecord);
 
             events.onDone?.({
               tools: summary.tools,
@@ -2101,6 +2181,9 @@ async function main(): Promise<number> {
         initialSelection,
         theme: flags.theme,
         transcriptConfig: config.tui?.transcript,
+        onVerbosityChange: async (verbosity) => {
+          await persistTranscriptVerbosity(configPath(), verbosity);
+        },
         initialScreen: initialEndpoints.length === 0 ? "providers" : "chat",
         submit: submitFromTui,
         abort: () => {
@@ -2299,11 +2382,11 @@ async function main(): Promise<number> {
               return `checkpoint "${cp.label}" at ${cp.upTo} messages`;
             }
             case "/compact": {
-              const cp = sessionLog?.checkpoint;
-              if (!sessionLog || !cp)
-                return "nothing to compact — record a /checkpoint first";
-              await sessionLog.compact();
-              return `compacted to "${cp.label}"`;
+              const result = await runCompactCommand(
+                liveController ?? controller,
+                sessionLog,
+              );
+              return result.message;
             }
             case "/mode": {
               const mode = args[0];

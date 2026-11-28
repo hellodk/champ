@@ -30,6 +30,7 @@ import {
   isTranscriptVerbosity,
   nextVerbosity,
   shortModelName,
+  type TranscriptVerbosity,
 } from "./activity";
 import {
   buildTurnTranscriptLines,
@@ -121,6 +122,7 @@ function renderMarkdownSegments(
 }
 
 function renderTurnLine(line: TurnTranscriptLine, palette: Palette): ReactNode {
+  const errorStatus = line.status === "failed" || line.status === "interrupted";
   switch (line.kind) {
     case "spacer":
       return <Text key={line.id}> </Text>;
@@ -157,10 +159,7 @@ function renderTurnLine(line: TurnTranscriptLine, palette: Palette): ReactNode {
       );
     case "activity_summary":
       return (
-        <Text
-          key={line.id}
-          color={line.status === "failed" ? palette.error : palette.muted}
-        >
+        <Text key={line.id} color={errorStatus ? palette.error : palette.muted}>
           {`  ${line.expanded ? "▾" : "▸"} ${line.text}`}
           {line.meta ? (
             <Text color={palette.muted}>{`  ${line.meta}`}</Text>
@@ -172,7 +171,7 @@ function renderTurnLine(line: TurnTranscriptLine, palette: Palette): ReactNode {
         <Text
           key={line.id}
           bold
-          color={line.status === "failed" ? palette.error : palette.success}
+          color={errorStatus ? palette.error : palette.success}
         >
           {`    ${line.text}`}
         </Text>
@@ -182,7 +181,7 @@ function renderTurnLine(line: TurnTranscriptLine, palette: Palette): ReactNode {
         <Text
           key={line.id}
           color={
-            line.status === "failed"
+            errorStatus
               ? palette.error
               : line.status === "running" || line.status === "interrupted"
                 ? palette.warning
@@ -197,10 +196,7 @@ function renderTurnLine(line: TurnTranscriptLine, palette: Palette): ReactNode {
       );
     case "activity_detail":
       return (
-        <Text
-          key={line.id}
-          color={line.status === "failed" ? palette.error : palette.muted}
-        >
+        <Text key={line.id} color={errorStatus ? palette.error : palette.muted}>
           {`      ${line.text}`}
         </Text>
       );
@@ -289,6 +285,40 @@ function sanitizePaste(text: string): string {
   return text.replace(/[\x00-\x08\x0B-\x1F\x7F]/g, "").replace(/\r?\n/g, " ");
 }
 
+/**
+ * Parse SGR (`\x1b[<btn;col;rowM`) or X10 (`\x1b[M<btn><col><row>`) mouse
+ * wheel escape sequences after Ink strips the leading ESC and sets `meta`.
+ * Returns a line scroll delta (negative = scroll up, positive = scroll down),
+ * `0` for non-wheel mouse events that should be ignored, or `null` if not a
+ * mouse sequence.
+ */
+export function parseMouseScrollDelta(
+  input: string,
+  meta: boolean,
+): number | null {
+  if (!meta) return null;
+  // A fast wheel flick can deliver several events in one stdin chunk. Ink
+  // strips only the first ESC, so later events keep their \x1b prefix.
+  const sgrChunk = /^(?:\x1b?\[<\d+;\d+;\d+[Mm])+$/;
+  if (sgrChunk.test(input)) {
+    let delta = 0;
+    for (const match of input.matchAll(/\[<(\d+);\d+;\d+[Mm]/g)) {
+      delta += wheelDelta(Number(match[1]));
+    }
+    return delta;
+  }
+  if (input.startsWith("[M") && input.length >= 5) {
+    return wheelDelta(input.charCodeAt(2) - 32);
+  }
+  return null;
+}
+
+/** Lines per wheel notch: -3 up, +3 down, 0 for clicks/drags/horizontal tilt. */
+function wheelDelta(button: number): number {
+  if ((button & 66) !== 64) return 0;
+  return (button & 1) === 0 ? -3 : 3;
+}
+
 function Panel({
   title,
   children,
@@ -358,8 +388,24 @@ export function App({ runtime }: { runtime: TuiRuntime }) {
     };
   });
 
-  const transcriptWidth = Math.max(20, (process.stdout.columns ?? 80) - 6);
-  const viewportLines = computeTranscriptViewportLines(process.stdout.rows);
+  const [termSize, setTermSize] = useState(() => ({
+    columns: process.stdout.columns ?? 80,
+    rows: process.stdout.rows,
+  }));
+  useEffect(() => {
+    if (!process.stdout.isTTY) return;
+    const onResize = () =>
+      setTermSize({
+        columns: process.stdout.columns ?? 80,
+        rows: process.stdout.rows,
+      });
+    process.stdout.on("resize", onResize);
+    return () => {
+      process.stdout.off("resize", onResize);
+    };
+  }, []);
+  const transcriptWidth = Math.max(20, termSize.columns - 6);
+  const viewportLines = computeTranscriptViewportLines(termSize.rows);
   const expandedGroupsSet = useMemo(
     () => new Set(state.expandedActivityGroups),
     [state.expandedActivityGroups],
@@ -455,9 +501,35 @@ export function App({ runtime }: { runtime: TuiRuntime }) {
   const legacyToolQueues = useRef(new Map<string, string[]>());
   const planSteps = useRef<PlanStepInput[]>([]);
   const runTurnRef = useRef<
-    | ((text: string, taskId?: string, sessionId?: string) => Promise<void>)
+    | ((
+        text: string,
+        taskId?: string,
+        sessionId?: string,
+        keepInput?: boolean,
+      ) => Promise<void>)
     | null
   >(null);
+  const verbosityRef = useRef<TranscriptVerbosity>(
+    state.transcriptConfig.verbosity,
+  );
+
+  const changeVerbosity = useCallback(
+    (verbosity: TranscriptVerbosity) => {
+      verbosityRef.current = verbosity;
+      dispatch({ type: "verbosity/set", verbosity });
+      try {
+        const result = runtime.onVerbosityChange?.(verbosity);
+        if (result && typeof (result as Promise<void>).then === "function") {
+          void (result as Promise<void>).catch(() => {
+            dispatch({ type: "status/set", text: "Verbosity not saved" });
+          });
+        }
+      } catch {
+        dispatch({ type: "status/set", text: "Verbosity not saved" });
+      }
+    },
+    [runtime],
+  );
 
   useEffect(() => {
     let alive = true;
@@ -582,12 +654,18 @@ export function App({ runtime }: { runtime: TuiRuntime }) {
   );
 
   const runTurn = useCallback(
-    async (text: string, taskId?: string, sessionId?: string) => {
+    async (
+      text: string,
+      taskId?: string,
+      sessionId?: string,
+      keepInput = false,
+    ) => {
       const id = taskId ?? `task-${(taskSequence.current += 1)}`;
       const session = sessionId ?? "main";
       activeTurn.current = { id, sessionId: session };
       if (taskId) dispatch({ type: "tasks/start", sessionId: session });
-      dispatch({ type: "turn/start" });
+      dispatch({ type: "turn/start", text, keepInput });
+      let taskStatus: "done" | "failed" | "cancelled" = "done";
       try {
         const result = await runtime.submit(
           text,
@@ -713,9 +791,11 @@ export function App({ runtime }: { runtime: TuiRuntime }) {
             }),
         );
         if (result.aborted) {
+          taskStatus = "cancelled";
           dispatch({ type: "turn/complete", status: "aborted" });
           dispatch({ type: "status/set", text: "Aborted" });
         } else if (result.error) {
+          taskStatus = "failed";
           dispatch({ type: "turn/complete", status: "failed" });
           dispatch({
             type: "status/set",
@@ -723,15 +803,19 @@ export function App({ runtime }: { runtime: TuiRuntime }) {
           });
         }
       } catch (err) {
+        const message = err instanceof Error ? err.message : String(err);
+        taskStatus = "failed";
+        dispatch({ type: "turn/complete", status: "failed" });
+        dispatch({ type: "message/add", role: "error", text: message });
         dispatch({
-          type: "message/add",
-          role: "error",
-          text: err instanceof Error ? err.message : String(err),
+          type: "status/set",
+          text: `Error: ${truncate(message, 90)}`,
         });
       } finally {
         activeTurn.current = null;
+        queuedPrompts.current.delete(id);
         if (taskId) {
-          dispatch({ type: "tasks/finish", id, status: "done" });
+          dispatch({ type: "tasks/finish", id, status: taskStatus });
         }
         dispatch({ type: "turn/stop" });
       }
@@ -752,6 +836,10 @@ export function App({ runtime }: { runtime: TuiRuntime }) {
           return;
         }
         if (text === "/clear") {
+          queuedPrompts.current.clear();
+          if (state.busy || activeTurn.current) {
+            runtime.abort();
+          }
           dispatch({ type: "input/set", value: "" });
           dispatch({ type: "messages/clear" });
           return;
@@ -781,8 +869,7 @@ export function App({ runtime }: { runtime: TuiRuntime }) {
             });
             return;
           }
-          dispatch({ type: "verbosity/set", verbosity: arg });
-          runtime.onVerbosityChange?.(arg);
+          changeVerbosity(arg);
           return;
         }
         if (text === "/providers" || canonical === "/model") {
@@ -830,6 +917,10 @@ export function App({ runtime }: { runtime: TuiRuntime }) {
         queuedPrompts.current.get(id)!.status = "running";
         await runTurn(text, id, sessionId);
       } else {
+        if (!override) {
+          dispatch({ type: "history/push", value: text });
+          dispatch({ type: "input/set", value: "" });
+        }
         const waiting = [...queuedPrompts.current.values()].filter(
           (entry) => entry.status === "queued",
         ).length;
@@ -845,6 +936,7 @@ export function App({ runtime }: { runtime: TuiRuntime }) {
       runTurn,
       state.activeSessionId,
       state.activeSessionTab,
+      state.busy,
       state.input,
       state.sessionTabs,
       state.transcriptConfig.verbosity,
@@ -856,7 +948,7 @@ export function App({ runtime }: { runtime: TuiRuntime }) {
     for (const [id, entry] of queuedPrompts.current) {
       if (entry.status === "queued") {
         entry.status = "running";
-        void runTurnRef.current?.(entry.text, id, entry.sessionId);
+        void runTurnRef.current?.(entry.text, id, entry.sessionId, true);
         return;
       }
     }
@@ -1429,6 +1521,13 @@ export function App({ runtime }: { runtime: TuiRuntime }) {
     }
 
     if (state.screen === "chat") {
+      const mouseDelta = parseMouseScrollDelta(input, key.meta);
+      if (mouseDelta !== null) {
+        if (mouseDelta !== 0) {
+          dispatch({ type: "transcript/scroll", delta: mouseDelta });
+        }
+        return;
+      }
       if (key.pageUp) {
         dispatch({
           type: "transcript/scroll",
@@ -1441,6 +1540,29 @@ export function App({ runtime }: { runtime: TuiRuntime }) {
           type: "transcript/scroll",
           delta: viewportLines,
         });
+        return;
+      }
+      if (key.ctrl && input === "u") {
+        dispatch({
+          type: "transcript/scroll",
+          delta: -Math.max(1, Math.floor(viewportLines / 2)),
+        });
+        return;
+      }
+      if (key.ctrl && input === "d") {
+        dispatch({
+          type: "transcript/scroll",
+          delta: Math.max(1, Math.floor(viewportLines / 2)),
+        });
+        return;
+      }
+      // Shift+Up / Shift+Down scroll the transcript even when the composer has text.
+      if (key.meta && input === "[1;2A") {
+        dispatch({ type: "transcript/scroll", delta: -3 });
+        return;
+      }
+      if (key.meta && input === "[1;2B") {
+        dispatch({ type: "transcript/scroll", delta: 3 });
         return;
       }
       // Ink 3's key object has no home/end flags and strips the leading ESC,
@@ -1458,9 +1580,7 @@ export function App({ runtime }: { runtime: TuiRuntime }) {
         return;
       }
       if (key.ctrl && input === "t") {
-        const next = nextVerbosity(state.transcriptConfig.verbosity);
-        dispatch({ type: "verbosity/cycle" });
-        runtime.onVerbosityChange?.(next);
+        changeVerbosity(nextVerbosity(verbosityRef.current));
         return;
       }
       if (key.ctrl && input === "o" && runtime.openExternalEditor) {
@@ -1487,11 +1607,14 @@ export function App({ runtime }: { runtime: TuiRuntime }) {
         }
         return;
       }
-      if (key.backspace) {
+      // In Ink 3, terminals send \x7f for Backspace, which sets key.delete
+      // with key.meta === false, whereas forward Delete (\x1b[3~) sets
+      // key.delete with key.meta === true.
+      if (key.backspace || (key.delete && !key.meta)) {
         dispatch({ type: "composer/backspace" });
         return;
       }
-      if (key.delete) {
+      if (key.delete && key.meta) {
         dispatch({ type: "composer/delete" });
         return;
       }
@@ -1520,7 +1643,6 @@ export function App({ runtime }: { runtime: TuiRuntime }) {
         return;
       }
       if (
-        state.busy ||
         input.length === 0 ||
         key.ctrl ||
         key.meta ||
@@ -1869,6 +1991,7 @@ export function App({ runtime }: { runtime: TuiRuntime }) {
       } else if (input.toLowerCase() === "a" && selected) {
         dispatch({ type: "tasks/start", sessionId: selected.sessionId });
       } else if (input.toLowerCase() === "x" && selected) {
+        queuedPrompts.current.delete(selected.id);
         dispatch({
           type: "tasks/finish",
           id: selected.id,
@@ -2084,34 +2207,27 @@ export function App({ runtime }: { runtime: TuiRuntime }) {
             ).length;
             return (
               <Box flexDirection="column" paddingX={1} marginTop={1}>
-                <Text
-                  color={
-                    state.busy || state.input === ""
-                      ? palette.muted
-                      : palette.text
-                  }
-                >
+                <Text color={state.input === "" ? palette.muted : palette.text}>
                   <Text bold color={promptRailColor}>
                     {"┃ "}
                   </Text>
                   <Text bold color={promptRailColor}>
                     {"› "}
                   </Text>
-                  {state.busy
-                    ? "working…  (Esc to stop)"
-                    : state.input === ""
-                      ? "type a message"
-                      : composerLine(state.composer.lines[0], 0)}
+                  {state.input === ""
+                    ? state.busy
+                      ? "working… type to queue next message (Esc to stop)"
+                      : "type a message"
+                    : composerLine(state.composer.lines[0], 0)}
                 </Text>
-                {!state.busy &&
-                  state.composer.lines.slice(1).map((line, index) => (
-                    <Text key={index} color={palette.text}>
-                      <Text bold color={promptRailColor}>
-                        {"┃   "}
-                      </Text>
-                      {composerLine(line, index + 1)}
+                {state.composer.lines.slice(1).map((line, index) => (
+                  <Text key={index} color={palette.text}>
+                    <Text bold color={promptRailColor}>
+                      {"┃   "}
                     </Text>
-                  ))}
+                    {composerLine(line, index + 1)}
+                  </Text>
+                ))}
                 <Box justifyContent="space-between">
                   <Box marginRight={1} flexShrink={0}>
                     <Text color={promptRailColor}>{"┃ "}</Text>
@@ -2121,6 +2237,9 @@ export function App({ runtime }: { runtime: TuiRuntime }) {
                     <Text color={palette.muted}>
                       {` · ${displayModel} · ${state.transcriptConfig.verbosity}`}
                     </Text>
+                    {state.busy && (
+                      <Text color={palette.warning}>{" · working…"}</Text>
+                    )}
                     {queuedCount > 0 && (
                       <Text color={palette.warning}>
                         {` · queued: ${queuedCount}`}
@@ -2129,8 +2248,8 @@ export function App({ runtime }: { runtime: TuiRuntime }) {
                   </Box>
                   <Text color={palette.muted}>
                     {state.busy
-                      ? "Esc stop · ^E activity · ^T verbosity"
-                      : "Enter send · / commands · ^T verbosity"}
+                      ? "Enter queue · Esc stop · ^E activity · ^T verbosity"
+                      : "Enter send · / commands · ^U/^D scroll · ^T verbosity"}
                   </Text>
                 </Box>
               </Box>
@@ -2676,13 +2795,24 @@ export function App({ runtime }: { runtime: TuiRuntime }) {
 }
 
 export async function runTui(runtime: TuiRuntime): Promise<void> {
-  // Use alternate screen buffer (\x1b[?1049h) so terminal scrollback is preserved
-  process.stdout.write("\x1b[?1049h\x1b[2J\x1b[H\x1b[?25l");
+  // Alternate screen buffer (\x1b[?1049h). Mouse wheel reporting
+  // (\x1b[?1000h + SGR \x1b[?1006h) lets the wheel scroll the transcript;
+  // most terminals still allow text selection with Shift+drag. Opt out with
+  // CHAMP_TUI_MOUSE=0 to keep plain click-drag selection.
+  const mouse = process.env.CHAMP_TUI_MOUSE !== "0";
+  const mouseOn = mouse ? "\x1b[?1000h\x1b[?1006h" : "";
+  const mouseOff = mouse ? "\x1b[?1006l\x1b[?1000l" : "";
+  // Restore the terminal even on an abrupt exit, otherwise the shell keeps
+  // receiving mouse escape codes.
+  const restoreOnExit = () => process.stdout.write(`${mouseOff}\x1b[?25h`);
+  process.once("exit", restoreOnExit);
+  process.stdout.write(`\x1b[?1049h\x1b[2J\x1b[H\x1b[?25l${mouseOn}`);
   const instance = render(<App runtime={runtime} />);
   try {
     await instance.waitUntilExit();
   } finally {
     instance.clear();
-    process.stdout.write("\x1b[?25h\x1b[?1049l");
+    process.off("exit", restoreOnExit);
+    process.stdout.write(`${mouseOff}\x1b[?25h\x1b[?1049l`);
   }
 }

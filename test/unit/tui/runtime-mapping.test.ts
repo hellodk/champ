@@ -2,6 +2,7 @@ import { describe, expect, it } from "vitest";
 import {
   mapMcpStatus,
   toolResultFromCompletion,
+  usageFromRequest,
   usageFromSummary,
 } from "@/tui/runtime-mapping";
 
@@ -80,5 +81,40 @@ describe("runtime event mapping", () => {
       costKnown: false,
       costSource: "unknown",
     });
+  });
+
+  it("computes each usage record's cost from its own model and provider (#221)", () => {
+    const usage = { inputTokens: 1000, outputTokens: 100 };
+    const openai = usageFromRequest(usage, {
+      at: "now",
+      model: "gpt-4o",
+      provider: "openai",
+      latencyMs: 120,
+      requestId: "req-1",
+    });
+    const anthropic = usageFromRequest(usage, {
+      at: "later",
+      model: "claude-3-5-sonnet-20241022",
+      provider: "anthropic",
+      latencyMs: 90,
+      requestId: "req-2",
+    });
+
+    expect(openai).toMatchObject({
+      model: "gpt-4o",
+      provider: "openai",
+      requestId: "req-1",
+      costKnown: true,
+      costSource: "table",
+    });
+    expect(anthropic).toMatchObject({
+      model: "claude-3-5-sonnet-20241022",
+      provider: "anthropic",
+      requestId: "req-2",
+      costKnown: true,
+      costSource: "table",
+    });
+    expect(openai.costUsd).toBeCloseTo(0.0065);
+    expect(anthropic.costUsd).toBeCloseTo(0.0045);
   });
 });

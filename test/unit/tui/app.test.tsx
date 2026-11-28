@@ -1,7 +1,7 @@
 import React from "react";
 import { render } from "ink-testing-library";
 import { describe, expect, it, vi } from "vitest";
-import { App } from "@/tui/app";
+import { App, parseMouseScrollDelta } from "@/tui/app";
 import type { TuiRuntime } from "@/tui/runtime";
 
 function runtime(overrides: Partial<TuiRuntime> = {}): TuiRuntime {
@@ -46,6 +46,13 @@ async function waitReady(view: ReturnType<typeof render>): Promise<void> {
   // Ink attaches the stdin listener in an effect that runs after the first
   // frame is painted; let it settle so the first keystroke is not dropped.
   await new Promise((resolve) => setTimeout(resolve, 50));
+}
+
+async function openTasksScreen(view: ReturnType<typeof render>): Promise<void> {
+  for (let i = 0; i < 6; i += 1) {
+    view.stdin.write("\t");
+    await new Promise((resolve) => setTimeout(resolve, 20));
+  }
 }
 
 describe("Ink TUI", () => {
@@ -349,4 +356,221 @@ describe("Ink TUI", () => {
       expect(frame).toContain("aborted");
     });
   });
+
+  it("deletes previous character on terminal Backspace (\\x7f) and forward-deletes on \\x1b[3~", async () => {
+    const adapter = runtime();
+    const view = render(<App runtime={adapter} />);
+    await waitReady(view);
+
+    view.stdin.write("abc");
+    await vi.waitFor(() => {
+      expect(view.lastFrame()).toContain("abc▌");
+    });
+
+    // Linux/macOS Backspace sends \x7f (Ink maps this to key.delete with meta=false)
+    view.stdin.write("\x7f");
+    await vi.waitFor(() => {
+      expect(view.lastFrame()).toContain("ab▌");
+      expect(view.lastFrame()).not.toContain("abc▌");
+    });
+
+    // Move left once and press Forward Delete (\x1b[3~, Ink maps to key.delete with meta=true)
+    view.stdin.write("\x1b[D");
+    await vi.waitFor(() => {
+      expect(view.lastFrame()).toContain("a▌b");
+    });
+    view.stdin.write("\x1b[3~");
+    await vi.waitFor(() => {
+      expect(view.lastFrame()).toContain("a▌");
+      expect(view.lastFrame()).not.toContain("a▌b");
+    });
+  });
+
+  it("allows typing and queueing follow-up messages while a turn is running", async () => {
+    let releaseFirst!: () => void;
+    const submitted: string[] = [];
+    const adapter = runtime({
+      submit: vi.fn(async (text, hooks) => {
+        submitted.push(text);
+        if (submitted.length === 1) {
+          await new Promise<void>((resolve) => {
+            releaseFirst = resolve;
+          });
+        }
+        hooks.onText?.(`reply:${text}`);
+        hooks.onDone?.({ tools: 0, inputTokens: 10, outputTokens: 5 });
+        return { text: `reply:${text}`, aborted: false };
+      }),
+    });
+    const view = render(<App runtime={adapter} />);
+    await waitReady(view);
+
+    view.stdin.write("first task");
+    view.stdin.write("\r");
+    await vi.waitFor(() => {
+      expect(submitted).toEqual(["first task"]);
+      expect(view.lastFrame()).toContain("working…");
+    });
+
+    // User types a follow-up while the first turn is still running
+    view.stdin.write("second task");
+    await vi.waitFor(() => {
+      expect(view.lastFrame()).toContain("second task▌");
+    });
+
+    // Submitting queues it and clears the composer
+    view.stdin.write("\r");
+    await vi.waitFor(() => {
+      expect(view.lastFrame()).toContain("queued: 1");
+    });
+
+    // Finishing the first turn automatically runs the queued follow-up
+    releaseFirst();
+    await vi.waitFor(() => {
+      expect(submitted).toEqual(["first task", "second task"]);
+      expect(view.lastFrame()).toContain("reply:second task");
+    });
+  });
+
+  it("scrolls transcript with mouse wheel and Ctrl-U / Ctrl-D", async () => {
+    const longReply = Array.from(
+      { length: 40 },
+      (_, idx) => `Transcript line ${idx + 1}`,
+    ).join("\n");
+    const adapter = runtime({
+      submit: vi.fn(async (_text, hooks) => {
+        hooks.onText?.(longReply);
+        hooks.onDone?.({ tools: 0, inputTokens: 10, outputTokens: 100 });
+        return { text: longReply, aborted: false };
+      }),
+    });
+    const view = render(<App runtime={adapter} />);
+    await waitReady(view);
+
+    view.stdin.write("show log");
+    view.stdin.write("\r");
+    await vi.waitFor(() => {
+      expect(view.lastFrame()).toContain("Transcript line 40");
+    });
+
+    // SGR mouse wheel up (\x1b[<64;10;10M) scrolls up into earlier lines
+    view.stdin.write("\x1b[<64;10;10M");
+    await vi.waitFor(() => {
+      expect(view.lastFrame()).toContain("(scrolled)");
+    });
+
+    // Ctrl-D scrolls back down toward the bottom
+    view.stdin.write("\x04");
+    await vi.waitFor(() => {
+      expect(view.lastFrame()).not.toContain("(scrolled)");
+    });
+  });
+
+  it("parseMouseScrollDelta parses SGR and X10 wheel events", () => {
+    expect(parseMouseScrollDelta("[<64;12;5M", true)).toBe(-3);
+    expect(parseMouseScrollDelta("[<65;12;5M", true)).toBe(3);
+    expect(parseMouseScrollDelta("[<66;12;5M", true)).toBe(0);
+    expect(parseMouseScrollDelta("[<67;12;5M", true)).toBe(0);
+    expect(parseMouseScrollDelta("[<0;12;5M", true)).toBe(0);
+    expect(parseMouseScrollDelta("[M`!!", true)).toBe(-3);
+    expect(parseMouseScrollDelta("[Ma!!", true)).toBe(3);
+    expect(parseMouseScrollDelta("abc", false)).toBeNull();
+    // Several wheel notches coalesced into one chunk
+    expect(
+      parseMouseScrollDelta("[<64;1;1M\x1b[<64;1;1M\x1b[<64;1;1M", true),
+    ).toBe(-9);
+    expect(parseMouseScrollDelta("[1;2A", true)).toBeNull();
+  });
+
+  it("marks a thrown turn as failed and its task as failed (#218)", async () => {
+    const adapter = runtime({
+      submit: vi.fn(async (_text, hooks) => {
+        hooks.onDone?.({
+          tools: 0,
+          inputTokens: 10,
+          outputTokens: 5,
+          durationMs: 100,
+        });
+        throw new Error("boom");
+      }),
+    });
+    const view = render(<App runtime={adapter} />);
+    await waitReady(view);
+    view.stdin.write("hello");
+    view.stdin.write("\r");
+    await vi.waitFor(() => {
+      const frame = view.lastFrame() ?? "";
+      expect(frame).toContain("boom");
+      expect(frame).toContain("failed");
+    });
+
+    await openTasksScreen(view);
+    await vi.waitFor(() => {
+      expect(view.lastFrame() ?? "").toContain("[failed]");
+    });
+  });
+
+  it("marks an aborted task as cancelled (#218)", async () => {
+    const adapter = runtime({
+      submit: vi.fn(async (_text, hooks) => {
+        hooks.onDone?.({
+          tools: 0,
+          inputTokens: 10,
+          outputTokens: 5,
+          durationMs: 100,
+        });
+        return { text: "", aborted: true };
+      }),
+    });
+    const view = render(<App runtime={adapter} />);
+    await waitReady(view);
+    view.stdin.write("hello");
+    view.stdin.write("\r");
+    await vi.waitFor(() => {
+      expect(view.lastFrame() ?? "").toContain("aborted");
+    });
+
+    await openTasksScreen(view);
+    await vi.waitFor(() => {
+      expect(view.lastFrame() ?? "").toContain("[cancelled]");
+    });
+  });
+
+
+  it("persists verbosity changes from /verbosity and Ctrl+T (#220)", async () => {
+    const onVerbosityChange = vi.fn(async () => {});
+    const adapter = runtime({ onVerbosityChange });
+    const view = render(<App runtime={adapter} />);
+    await waitReady(view);
+
+    view.stdin.write("/verbosity high");
+    view.stdin.write("\r");
+    await vi.waitFor(() => {
+      expect(onVerbosityChange).toHaveBeenCalledWith("high");
+    });
+
+    view.stdin.write("\u0014"); // Ctrl-T
+    await vi.waitFor(() => {
+      expect(onVerbosityChange).toHaveBeenCalledWith("low");
+    });
+  });
+
+  it("keeps in-memory verbosity when persistence fails (#220)", async () => {
+    const adapter = runtime({
+      onVerbosityChange: vi.fn(async () => {
+        throw new Error("disk full");
+      }),
+    });
+    const view = render(<App runtime={adapter} />);
+    await waitReady(view);
+
+    view.stdin.write("/verbosity high");
+    view.stdin.write("\r");
+    await vi.waitFor(() => {
+      const frame = view.lastFrame() ?? "";
+      expect(frame).toContain("verbosity: high");
+      expect(frame).toContain("Verbosity not saved");
+    });
+  });
+
 });

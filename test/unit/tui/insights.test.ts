@@ -60,6 +60,31 @@ describe("context and usage", () => {
     ).toEqual(["2026-01-01T00:00:00.000Z", "later"]);
   });
 
+  it("sums per-request records with different models and providers (#221)", () => {
+    const second: UsageRecord = {
+      ...record,
+      provider: "anthropic",
+      model: "claude-3-5-haiku-20241022",
+      inputTokens: 400,
+      outputTokens: 80,
+      cacheReadTokens: 30,
+      cacheWriteTokens: 5,
+      costUsd: 0.0009,
+      requestId: "req-2",
+      contextUsedTokens: 1200,
+    };
+    const totals = usageTotals([record, second]);
+
+    expect(totals).toMatchObject({
+      turns: 2,
+      inputTokens: 500,
+      outputTokens: 130,
+      cacheReadTokens: 50,
+      cacheWriteTokens: 10,
+    });
+    expect(totals.costUsd).toBeCloseTo(0.0021);
+  });
+
   it("handles unknown nullable costs without fabricating zero", () => {
     const unknownRecord: UsageRecord = {
       ...record,
