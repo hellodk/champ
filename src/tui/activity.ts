@@ -68,7 +68,7 @@ export interface ActivityEntry {
   startedAt: string;
   finishedAt?: string;
   durationMs?: number;
-  status: "running" | "done" | "failed";
+  status: "running" | "done" | "failed" | "interrupted";
 }
 
 export interface ActivityGroup {
@@ -79,7 +79,7 @@ export interface ActivityGroup {
 export interface FormattedActivityStep {
   icon: string;
   label: string;
-  status: "running" | "done" | "failed";
+  status: "running" | "done" | "failed" | "interrupted";
   meta?: string;
   errorPreview?: string;
 }
@@ -88,6 +88,7 @@ export interface ActivityGroupSummary {
   summary: string;
   runningLabel?: string;
   failedCount: number;
+  interruptedCount: number;
   totalCount: number;
   durationMs: number;
   testHighlight?: { passed: boolean; text: string };
@@ -376,8 +377,20 @@ export function formatActivityStep(
         ? formatCompactDuration(entry.durationMs)
         : undefined;
     return {
-      icon: entry.status === "running" ? "⠋" : "·",
-      label: entry.status === "running" ? "Thinking…" : "Thought",
+      icon:
+        entry.status === "running"
+          ? "⠋"
+          : entry.status === "failed"
+            ? "✗"
+            : entry.status === "interrupted"
+              ? "!"
+              : "·",
+      label:
+        entry.status === "running"
+          ? "Thinking…"
+          : entry.status === "interrupted"
+            ? "Interrupted"
+            : "Thought",
       status: entry.status,
       ...(duration ? { meta: duration } : {}),
     };
@@ -389,12 +402,20 @@ export function formatActivityStep(
     ? extractToolTarget(name, record.start.args, Math.max(20, maxWidth - 24))
     : "";
   const running = entry.status === "running";
-  const icon = running ? "⠋" : entry.status === "failed" ? "✗" : "✓";
+  const interrupted = entry.status === "interrupted";
+  const icon = running
+    ? "⠋"
+    : entry.status === "failed"
+      ? "✗"
+      : interrupted
+        ? "!"
+        : "✓";
 
   let label = target
     ? `${verbForTool(name, running)} ${target}`
     : verbForTool(name, running);
   if (running) label = `${label}…`;
+  if (interrupted) label = `Interrupted: ${label}`;
 
   if (!running && name === "run_tests" && record?.result) {
     label = formatTestOutcome(
@@ -459,12 +480,14 @@ export function summarizeActivityGroup(
   let thinkingCount = 0;
   let thinkingMs = 0;
   let failedCount = 0;
+  let interruptedCount = 0;
   let durationMs = 0;
   let runningEntry: ActivityEntry | undefined;
   let testHighlight: { passed: boolean; text: string } | undefined;
 
   for (const entry of group.entries) {
     if (entry.status === "failed") failedCount += 1;
+    if (entry.status === "interrupted") interruptedCount += 1;
     if (entry.status === "running") runningEntry = entry;
 
     const record = entry.toolId ? toolRecords[entry.toolId] : undefined;
@@ -556,6 +579,9 @@ export function summarizeActivityGroup(
   if (failedCount > 0) {
     parts.push(`${failedCount} failed`);
   }
+  if (interruptedCount > 0) {
+    parts.push(`${interruptedCount} interrupted`);
+  }
 
   const runningLabel = runningEntry
     ? formatActivityStep(runningEntry, toolRecords).label
@@ -565,6 +591,7 @@ export function summarizeActivityGroup(
     summary: parts.join(" · ") || "Activity",
     ...(runningLabel ? { runningLabel } : {}),
     failedCount,
+    interruptedCount,
     totalCount: group.entries.length,
     durationMs,
     ...(testHighlight ? { testHighlight } : {}),

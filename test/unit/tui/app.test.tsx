@@ -48,6 +48,13 @@ async function waitReady(view: ReturnType<typeof render>): Promise<void> {
   await new Promise((resolve) => setTimeout(resolve, 50));
 }
 
+async function openTasksScreen(view: ReturnType<typeof render>): Promise<void> {
+  for (let i = 0; i < 6; i += 1) {
+    view.stdin.write("\t");
+    await new Promise((resolve) => setTimeout(resolve, 20));
+  }
+}
+
 describe("Ink TUI", () => {
   it("moves back through transcript lines with PageUp and returns on End", async () => {
     const adapter = runtime({
@@ -474,4 +481,59 @@ describe("Ink TUI", () => {
     ).toBe(-9);
     expect(parseMouseScrollDelta("[1;2A", true)).toBeNull();
   });
+
+  it("marks a thrown turn as failed and its task as failed (#218)", async () => {
+    const adapter = runtime({
+      submit: vi.fn(async (_text, hooks) => {
+        hooks.onDone?.({
+          tools: 0,
+          inputTokens: 10,
+          outputTokens: 5,
+          durationMs: 100,
+        });
+        throw new Error("boom");
+      }),
+    });
+    const view = render(<App runtime={adapter} />);
+    await waitReady(view);
+    view.stdin.write("hello");
+    view.stdin.write("\r");
+    await vi.waitFor(() => {
+      const frame = view.lastFrame() ?? "";
+      expect(frame).toContain("boom");
+      expect(frame).toContain("failed");
+    });
+
+    await openTasksScreen(view);
+    await vi.waitFor(() => {
+      expect(view.lastFrame() ?? "").toContain("[failed]");
+    });
+  });
+
+  it("marks an aborted task as cancelled (#218)", async () => {
+    const adapter = runtime({
+      submit: vi.fn(async (_text, hooks) => {
+        hooks.onDone?.({
+          tools: 0,
+          inputTokens: 10,
+          outputTokens: 5,
+          durationMs: 100,
+        });
+        return { text: "", aborted: true };
+      }),
+    });
+    const view = render(<App runtime={adapter} />);
+    await waitReady(view);
+    view.stdin.write("hello");
+    view.stdin.write("\r");
+    await vi.waitFor(() => {
+      expect(view.lastFrame() ?? "").toContain("aborted");
+    });
+
+    await openTasksScreen(view);
+    await vi.waitFor(() => {
+      expect(view.lastFrame() ?? "").toContain("[cancelled]");
+    });
+  });
+
 });

@@ -913,7 +913,12 @@ function finalizeActiveTurn(
               );
               return {
                 ...entry,
-                status: status === "completed" ? "done" : "failed",
+                status:
+                  status === "completed"
+                    ? "done"
+                    : status === "aborted"
+                      ? "interrupted"
+                      : "failed",
                 finishedAt: timestamp,
                 durationMs:
                   entry.durationMs ?? (Number.isNaN(elapsed) ? 0 : elapsed),

@@ -341,4 +341,39 @@ describe("turn-based transcript reducer (#212)", () => {
     s = tuiReducer(s, { type: "turn/complete", status: "failed" });
     expect(s.turns[1].status).toBe("failed");
   });
+
+  it("marks running activity as interrupted when a turn is aborted (#218)", () => {
+    let s = tuiReducer(start(), { type: "input/set", value: "inspect" });
+    s = tuiReducer(s, { type: "turn/start" });
+    s = tuiReducer(s, {
+      type: "tool/start",
+      event: { id: "t1", name: "read_file", args: '{"path":"a.ts"}' },
+    });
+    s = tuiReducer(s, { type: "turn/complete", status: "aborted" });
+
+    expect(s.turns[0].status).toBe("aborted");
+    const item = s.turns[0].items[0];
+    expect(item.kind).toBe("activity_group");
+    if (item.kind === "activity_group") {
+      expect(item.group.entries[0].status).toBe("interrupted");
+      expect(item.group.entries[0].finishedAt).toBeDefined();
+    }
+  });
+
+  it("marks running activity as failed when a turn fails (#218)", () => {
+    let s = tuiReducer(start(), { type: "input/set", value: "inspect" });
+    s = tuiReducer(s, { type: "turn/start" });
+    s = tuiReducer(s, {
+      type: "tool/start",
+      event: { id: "t1", name: "read_file", args: '{"path":"a.ts"}' },
+    });
+    s = tuiReducer(s, { type: "turn/complete", status: "failed" });
+
+    const item = s.turns[0].items[0];
+    expect(item.kind).toBe("activity_group");
+    if (item.kind === "activity_group") {
+      expect(item.group.entries[0].status).toBe("failed");
+      expect(item.group.entries[0].finishedAt).toBeDefined();
+    }
+  });
 });
