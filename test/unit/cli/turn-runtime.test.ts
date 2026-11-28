@@ -370,4 +370,100 @@ describe("executeTurn", () => {
       }),
     );
   });
+
+  it("emits one usage event per provider request while keeping the aggregate summary (#221)", async () => {
+    let emit: ((delta: StreamDelta) => void) | undefined;
+    const controller = {
+      onStreamDelta(listener: (delta: StreamDelta) => void) {
+        emit = listener;
+        return () => {
+          emit = undefined;
+        };
+      },
+      async processMessage() {
+        emit?.({
+          type: "done",
+          usage: { inputTokens: 10, outputTokens: 2 },
+          provider: "openai",
+          model: "gpt-4o-mini",
+          requestId: "req-1",
+          context: { usedTokens: 100, limit: 8000 },
+        });
+        emit?.({
+          type: "done",
+          usage: { inputTokens: 20, outputTokens: 3 },
+          provider: "anthropic",
+          model: "claude-3-5-haiku-20241022",
+          requestId: "req-2",
+          context: { usedTokens: 200, limit: 200000 },
+        });
+        return {
+          text: "done",
+          toolCalls: [],
+          contextUsed: 777,
+          contextWindow: 8000,
+        };
+      },
+    };
+    const onUsage = vi.fn();
+    const onDone = vi.fn();
+
+    await executeTurn({
+      controller,
+      text: "hi",
+      events: { onUsage, onDone },
+    });
+
+    expect(onUsage).toHaveBeenCalledTimes(2);
+    expect(onUsage.mock.calls[0][0]).toEqual({
+      inputTokens: 10,
+      outputTokens: 2,
+    });
+    expect(onUsage.mock.calls[0][1]).toMatchObject({
+      provider: "openai",
+      model: "gpt-4o-mini",
+      requestId: "req-1",
+      context: { usedTokens: 100, limit: 8000 },
+    });
+    expect(onUsage.mock.calls[1][1]).toMatchObject({
+      provider: "anthropic",
+      model: "claude-3-5-haiku-20241022",
+      requestId: "req-2",
+    });
+    expect(onDone).toHaveBeenCalledWith(
+      expect.objectContaining({
+        usage: { inputTokens: 30, outputTokens: 5 },
+        context: expect.objectContaining({ used: 777, window: 8000 }),
+      }),
+    );
+  });
+
+  it("falls back to the last request token count when no controller estimate is available (#221)", async () => {
+    const base = fakeController({}, [
+      {
+        type: "done",
+        usage: { inputTokens: 30, outputTokens: 7 },
+        provider: "ollama",
+        model: "qwen3:8b",
+      },
+    ]);
+    const controller = {
+      ...base,
+      getProvider: () => ({
+        name: "ollama",
+        modelInfo: () => ({
+          id: "qwen3:8b",
+          name: "qwen3:8b",
+          contextWindow: 8192,
+        }),
+      }),
+    };
+    const onDone = vi.fn();
+
+    await executeTurn({ controller, text: "hi", events: { onDone } });
+
+    expect(onDone).toHaveBeenCalledWith(
+      expect.objectContaining({ context: expect.objectContaining({ used: 37 }) }),
+    );
+  });
 });

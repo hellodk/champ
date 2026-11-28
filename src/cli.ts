@@ -141,7 +141,11 @@ import {
   type SessionReplay,
 } from "./session/session-log";
 import { isValidSessionId, newSessionId } from "./session/ids";
-import type { LLMMessage, TokenUsage } from "./providers/types";
+import type {
+  LLMMessage,
+  ProviderRequestMeta,
+  TokenUsage,
+} from "./providers/types";
 import { runTui } from "./tui/app";
 import { dedupeEndpointSummaries, resolveTuiSelection } from "./tui/endpoints";
 import type { EndpointSummary } from "./tui/state";
@@ -149,7 +153,7 @@ import type { TuiRuntime, TuiTurnEvents } from "./tui/runtime";
 import {
   mapMcpStatus,
   toolResultFromCompletion,
-  usageFromSummary,
+  usageFromRequest,
 } from "./tui/runtime-mapping";
 import { reconstructTurnsFromHistory } from "./tui/session-resume";
 
@@ -2025,6 +2029,35 @@ async function main(): Promise<number> {
             );
           },
           onError: events.onError,
+          onUsage: (usage: TokenUsage, meta: ProviderRequestMeta) => {
+            const activeCtrl = liveController ?? controller;
+            const liveProvider = activeCtrl.getProvider();
+            const liveInfo = liveProvider.modelInfo();
+            const model =
+              meta.model ??
+              liveInfo.id ??
+              liveInfo.name ??
+              initialSelection.model ??
+              provider.config.model;
+            const providerName =
+              meta.provider ??
+              liveProvider.name ??
+              String(registryChoice?.endpoint.provider ?? "config");
+            const usageRecord = usageFromRequest(usage, {
+              at: new Date().toISOString(),
+              model,
+              provider: providerName,
+              latencyMs: Date.now() - turnStartedAt,
+              ...(meta.requestId === undefined
+                ? {}
+                : { requestId: meta.requestId }),
+              ...(meta.context?.usedTokens === undefined
+                ? {}
+                : { contextUsedTokens: meta.context.usedTokens }),
+            });
+            usageHistory.push(usageRecord);
+            events.onUsage?.(usageRecord);
+          },
           onDone: (summary: TurnSummary) => {
             const activeCtrl = liveController ?? controller;
             const liveProvider = activeCtrl.getProvider();
@@ -2039,17 +2072,6 @@ async function main(): Promise<number> {
               summary.provider ??
               liveProvider.name ??
               String(registryChoice?.endpoint.provider ?? "config");
-            const usageRecord = usageFromSummary(summary.usage, {
-              at: new Date().toISOString(),
-              model: resolvedModel,
-              provider: resolvedProvider,
-              latencyMs: summary.durationMs ?? Date.now() - turnStartedAt,
-              costUsd: summary.cost ? summary.cost.usd : null,
-              costKnown: summary.cost ? summary.cost.known : false,
-              costSource: summary.cost ? summary.cost.source : "unknown",
-            });
-            usageHistory.push(usageRecord);
-            events.onUsage?.(usageRecord);
 
             events.onDone?.({
               tools: summary.tools,

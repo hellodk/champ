@@ -79,6 +79,20 @@ export interface ToolDefinition {
   parameters: ToolParameterSchema;
 }
 
+/** Context occupancy measured for one provider request. */
+export interface ProviderRequestContext {
+  usedTokens: number;
+  limit: number;
+}
+
+/** Metadata attached to a `done` delta by the agent that executed the request. */
+export interface ProviderRequestMeta {
+  provider?: string;
+  model?: string;
+  requestId?: string;
+  context?: ProviderRequestContext;
+}
+
 /**
  * Streaming delta emitted by a provider during chat/completion.
  */
@@ -100,7 +114,7 @@ export type StreamDelta =
       approval?: "approved" | "denied" | "auto";
       testsSummary?: { passed: number; failed: number; skipped: number };
     }
-  | { type: "done"; usage: TokenUsage }
+  | ({ type: "done"; usage: TokenUsage } & ProviderRequestMeta)
   | { type: "error"; error: string }
   | {
       type: "terminal_chunk";

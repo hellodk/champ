@@ -46,6 +46,10 @@ export interface UsageRecord {
   costKnown?: boolean;
   costSource?: "local" | "table" | "unknown";
   latencyMs: number;
+  /** Provider request id when the runtime supplies one. */
+  requestId?: string;
+  /** Context occupancy measured for this request, when available. */
+  contextUsedTokens?: number;
 }
 
 export interface UsageTotals {
