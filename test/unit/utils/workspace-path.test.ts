@@ -105,4 +105,20 @@ describe("resolveInWorkspace", () => {
     const result = resolveInWorkspace(root, "alias.ts");
     expect(result).not.toBeNull();
   });
+
+  it("rejects non-existent file inside a symlinked directory pointing outside workspace", () => {
+    const outsideDir = fs.mkdtempSync(
+      path.join(os.tmpdir(), "ws-path-outside-create-"),
+    );
+    try {
+      fs.symlinkSync(outsideDir, path.join(root, "sym_dir"));
+      const result = resolveInWorkspace(
+        root,
+        path.join("sym_dir", "new-file.txt"),
+      );
+      expect(result).toBeNull();
+    } finally {
+      fs.rmSync(outsideDir, { recursive: true, force: true });
+    }
+  });
 });

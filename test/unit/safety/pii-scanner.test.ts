@@ -75,9 +75,19 @@ describe("PiiScanner — email still works", () => {
   });
 });
 
-describe("PiiScanner — SSN still works", () => {
+describe("PiiScanner — SSN and National ID still work", () => {
   it("redacts SSN", () => {
     const r = scanner.scan("SSN: 123-45-6789");
     expect(r.redacted).toContain("[REDACTED:ssn]");
+  });
+
+  it("redacts US EIN", () => {
+    const r = scanner.scan("Employer ID: 12-3456789");
+    expect(r.redacted).toContain("[REDACTED:national_id]");
+  });
+
+  it("does NOT redact version string formatted like dotted quad", () => {
+    const r = scanner.scan("running kernel version 6.1.0.12 or v1.2.3.4");
+    expect(r.hasFindings).toBe(false);
   });
 });

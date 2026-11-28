@@ -31,39 +31,58 @@ export interface SandboxCheckResult {
 /** Built-in patterns for commands that should never run. */
 const DEFAULT_DENY_PATTERNS: Array<{ pattern: RegExp; reason: string }> = [
   {
-    pattern: /\brm\s+(-[rRf]+\s+|--recursive\s+|--force\s+)+(\/|~|\$HOME|\*)/,
-    reason: "rm -rf on root, home, or wildcard is dangerous",
+    pattern:
+      /\brm\s+(-[a-zA-Z]*[rRf][a-zA-Z]*\s+|--recursive\s+|--force\s+)+(\/|~|\$HOME|\*|\.\/|\.\.\/|\.\.($|\s)|\.($|\s))/,
+    reason: "rm -rf on root, home, current directory, or wildcard is dangerous",
   },
   {
-    pattern: /\brm\s+-[rRf]+\s*$/,
+    pattern:
+      /\brm\s+(-[a-zA-Z]*[rRf][a-zA-Z]*\s+|--recursive\s+|--force\s+)*\s*$/,
     reason: "rm -rf without explicit target is suspicious",
+  },
+  {
+    pattern: /\bfind\s+.*-(?:delete|exec\s+rm)\b/,
+    reason: "find with delete or exec rm is dangerous",
+  },
+  {
+    pattern:
+      /\bpython[0-9.]*\s+-c\s+.*(?:shutil\.rmtree|os\.remove|os\.unlink)/,
+    reason: "inline script executing recursive deletion is dangerous",
   },
   {
     pattern: /\bmkfs(\.|_|\s)/,
     reason: "filesystem formatting commands are dangerous",
   },
   {
+    pattern: /\b(fdisk|parted|mkswap|wipefs)\b/,
+    reason: "partition and disk wipe tools are dangerous",
+  },
+  {
     pattern: /\bdd\s+.*of=\/dev\//,
     reason: "dd to a block device can destroy data",
   },
   {
-    pattern: /curl\s+[^|]*\|\s*(bash|sh|zsh|fish)/,
-    reason: "piping curl output to a shell executes untrusted code",
+    pattern:
+      /(?:curl|wget)\s+[^|]*\|\s*(?:bash|sh|zsh|fish|eval|python[0-9.]*|perl|ruby|node|\/bin\/(?:ba)?sh)/,
+    reason: "piping download to shell or interpreter executes untrusted code",
   },
   {
-    pattern: /wget\s+[^|]*\|\s*(bash|sh|zsh|fish)/,
-    reason: "piping wget output to a shell executes untrusted code",
+    pattern:
+      /(?:base64\s+-(?:d|-decode)|openssl\s+enc\s+-d)[^|]*\|\s*(?:bash|sh|zsh|fish|eval)/,
+    reason: "piping decoded payload to shell executes untrusted code",
   },
   {
-    pattern: /\bsudo\s+/,
-    reason: "sudo is disabled by default; use allowlistOnly if you need it",
+    pattern: /\b(sudo|doas|pkexec)\b|\bsu\s+([-\w]+)?/,
+    reason:
+      "privilege escalation (sudo/su/doas/pkexec) is disabled by default; use allowlistOnly if needed",
   },
   {
-    pattern: /:\(\)\s*\{\s*:\|:&\s*\}/,
+    pattern:
+      /(?::\(\)\s*\{\s*:\|:&\s*(?:;\s*)?\}|(?:\b\w+\(\)\s*\{\s*\w+\s*\|\s*\w+\s*&(?:\s*;)?\s*(?:\}\s*;\s*\w+|\w+\s*\})))/,
     reason: "fork bomb",
   },
   {
-    pattern: /\bchmod\s+-R\s+777\s+\//,
+    pattern: /\bchmod\s+(-[a-zA-Z]*R[a-zA-Z]*\s+)?777\s+\//,
     reason: "recursive chmod 777 on root is dangerous",
   },
 ];

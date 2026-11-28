@@ -28,6 +28,7 @@ export interface AgentControllerLike {
   injectSystemMessage(message: string): Promise<void>;
   runAgentLoop(): Promise<void>;
   postMessageToUI(message: { type: string; message?: string }): void;
+  isBudgetExceeded?(): boolean;
 }
 
 const DEFAULT_MAX_ITERATIONS = 3;
@@ -42,6 +43,7 @@ export class AutoFixService {
   constructor(
     private readonly agent: AgentControllerLike,
     private readonly maxIterations: number = DEFAULT_MAX_ITERATIONS,
+    private readonly settleDelayMs: number = LSP_SETTLE_DELAY_MS,
   ) {}
 
   /**
@@ -87,6 +89,15 @@ export class AutoFixService {
     let errors: FileErrors[] = initialErrors;
 
     for (let attempt = 1; attempt <= this.maxIterations; attempt++) {
+      if (this.agent.isBudgetExceeded?.()) {
+        this.agent.postMessageToUI({
+          type: "error",
+          message:
+            "Auto-fix loop stopped: session budget or token limit exceeded.",
+        });
+        return;
+      }
+
       const current = this.checkForErrors(filePaths);
 
       if (current.length > 0) {
@@ -107,7 +118,7 @@ export class AutoFixService {
       await this.agent.runAgentLoop();
 
       // Give the LSP a moment to re-analyze before the next iteration.
-      await new Promise((resolve) => setTimeout(resolve, LSP_SETTLE_DELAY_MS));
+      await new Promise((resolve) => setTimeout(resolve, this.settleDelayMs));
     }
 
     // All iterations exhausted — if errors still linger, notify the UI.

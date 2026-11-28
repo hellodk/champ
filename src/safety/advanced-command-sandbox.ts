@@ -13,6 +13,7 @@ import * as fs from "fs";
 import * as os from "os";
 import * as path from "path";
 import { spawn } from "child_process";
+import * as yaml from "js-yaml";
 
 export interface SandboxConfig {
   /** Path to audit log file */
@@ -105,17 +106,25 @@ export class AdvancedCommandSandbox {
     const trimmed = command.trim();
 
     if (this.config.allowlist.length > 0) {
-      const matched = this.config.allowlist.some((p) =>
-        new RegExp(p).test(trimmed),
-      );
+      const matched = this.config.allowlist.some((p) => {
+        try {
+          return new RegExp(p).test(trimmed);
+        } catch {
+          return false;
+        }
+      });
       if (!matched) {
         return { allowed: false, reason: "command not in allowlist" };
       }
     }
 
     for (const pattern of this.config.denylist) {
-      if (new RegExp(pattern).test(trimmed)) {
-        return { allowed: false, reason: "blocked by denylist" };
+      try {
+        if (new RegExp(pattern).test(trimmed)) {
+          return { allowed: false, reason: "blocked by denylist" };
+        }
+      } catch {
+        // Invalid regex pattern is treated as non-matching
       }
     }
 
@@ -150,17 +159,34 @@ export class AdvancedCommandSandbox {
   validatePath(command: string): SandboxCheckResult {
     // Extract potential file paths from command
     const pathPatterns = [
-      /(?:^|\s)(?:cat|less|vim|nano|emacs|cp|mv|rm|ls|mkdir|rmdir|chmod|chown)\s+([^\s|&;$]+)/,
+      /(?:^|\s)(?:cat|less|vim|nano|emacs|cp|mv|rm|ls|mkdir|rmdir|chmod|chown|head|tail|grep|find|touch|tee|python|node|bash|sh|tar|zip|gzip|sed|awk|truncate|dd)\s+([^\s|&;$]+)/,
       /(?:^|\s)(?:cd|pushd|popd)\s+([^\s|&;$]+)/,
     ];
 
     for (const pattern of pathPatterns) {
       const match = command.match(pattern);
       if (match && match[1]) {
-        const targetPath = match[1];
+        let targetPath = match[1].trim();
 
-        // Check for directory traversal
-        if (targetPath.includes("../")) {
+        // Strip surrounding quotes
+        if (
+          (targetPath.startsWith('"') && targetPath.endsWith('"')) ||
+          (targetPath.startsWith("'") && targetPath.endsWith("'"))
+        ) {
+          targetPath = targetPath.slice(1, -1).trim();
+        }
+
+        // Expand home directory if present
+        if (targetPath.startsWith("~/") || targetPath === "~") {
+          targetPath = path.join(os.homedir(), targetPath.slice(1));
+        }
+
+        // Check for directory traversal (POSIX and Windows)
+        if (
+          targetPath.includes("../") ||
+          targetPath.includes("..\\") ||
+          targetPath === ".."
+        ) {
           return {
             allowed: false,
             reason: "directory traversal attempt detected",
@@ -183,17 +209,35 @@ export class AdvancedCommandSandbox {
           };
         }
 
-        // For absolute paths outside workspace, block
-        if (
-          targetPath.startsWith("/") &&
-          !this.config.allowedWorkspacePaths.some((p) =>
-            targetPath.startsWith(p),
-          )
-        ) {
-          return {
-            allowed: false,
-            reason: "access outside allowed workspace paths",
-          };
+        // For paths starting with / or absolute paths, or resolved paths
+        const resolvedTarget = path.isAbsolute(targetPath)
+          ? path.resolve(targetPath)
+          : path.resolve(this.config.workspacePath, targetPath);
+
+        // If target was explicitly specified with an absolute root or outside allowed paths
+        const isAbsolute =
+          targetPath.startsWith("/") ||
+          targetPath.startsWith("\\") ||
+          /^[a-zA-Z]:[/\\]/.test(targetPath);
+
+        if (isAbsolute) {
+          const isAllowed = this.config.allowedWorkspacePaths.some((p) => {
+            const resolvedAllowed = path.resolve(p);
+            const withSep = resolvedAllowed.endsWith(path.sep)
+              ? resolvedAllowed
+              : resolvedAllowed + path.sep;
+            return (
+              resolvedTarget === resolvedAllowed ||
+              resolvedTarget.startsWith(withSep)
+            );
+          });
+
+          if (!isAllowed) {
+            return {
+              allowed: false,
+              reason: "access outside allowed workspace paths",
+            };
+          }
         }
       }
     }
@@ -317,17 +361,24 @@ export class AdvancedCommandSandbox {
   }
 
   /**
+   * Normalize command key for approval cache to prevent whitespace evasion.
+   */
+  private normalizeCommandKey(command: string): string {
+    return command.trim().replace(/\s+/g, " ");
+  }
+
+  /**
    * Record user approval for a command.
    */
   recordApproval(command: string, approved: boolean): void {
-    this.approvalCache.set(command, approved);
+    this.approvalCache.set(this.normalizeCommandKey(command), approved);
   }
 
   /**
    * Check if approval is cached (true=approved, false=denied, null=not cached).
    */
   isApprovalCached(command: string): boolean | null {
-    const cached = this.approvalCache.get(command);
+    const cached = this.approvalCache.get(this.normalizeCommandKey(command));
     return cached ?? null;
   }
 
@@ -343,35 +394,12 @@ export class AdvancedCommandSandbox {
    */
   static loadConfigFromYaml(filePath: string): Partial<SandboxConfig> | null {
     try {
-      // Simple YAML parser for basic key-value structure
       const content = fs.readFileSync(filePath, "utf-8");
-      const config: Record<string, unknown> = {};
-
-      const lines = content.split("\n");
-      let currentSection = "";
-
-      for (const line of lines) {
-        const trimmed = line.trim();
-        if (!trimmed || trimmed.startsWith("#")) continue;
-
-        if (trimmed.endsWith(":")) {
-          currentSection = trimmed.slice(0, -1);
-          config[currentSection] = [];
-        } else if (trimmed.startsWith("- ")) {
-          const value = trimmed.slice(2);
-          if (currentSection) {
-            const arr = config[currentSection] as string[] | undefined;
-            if (Array.isArray(arr)) {
-              arr.push(value);
-            }
-          }
-        } else if (trimmed.includes(":")) {
-          const [key, value] = trimmed.split(":").map((s) => s.trim());
-          config[key] = value;
-        }
+      const loaded = yaml.load(content);
+      if (typeof loaded === "object" && loaded !== null) {
+        return loaded as Partial<SandboxConfig>;
       }
-
-      return config as Partial<SandboxConfig>;
+      return null;
     } catch (err) {
       console.error("Failed to load YAML config:", err);
       return null;

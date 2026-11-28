@@ -80,15 +80,15 @@ const PII_PATTERNS: PiiPattern[] = [
   },
   {
     type: "ip_address",
-    // IPv4 only. Excludes obvious non-IPs like version strings (1.0.0.1 still matches,
-    // which is conservative but safer than missing real IPs).
+    // IPv4 address with lookbehind/lookahead to prevent matching version numbers (v1.2.3.4) or semver extensions.
     pattern:
-      /\b(?:(?:25[0-5]|2[0-4]\d|[01]?\d\d?)\.){3}(?:25[0-5]|2[0-4]\d|[01]?\d\d?)\b/g,
+      /(?<![vV]|version\s+|\d\.)\b(?:(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]\d|\d)\.){3}(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]\d|\d)\b(?!\.\d|-[a-zA-Z])/g,
   },
   {
     type: "national_id",
-    // UK National Insurance: XX 99 99 99 X
-    pattern: /\b[A-CEGHJ-PR-TW-Z]{2}\s?\d{2}\s?\d{2}\s?\d{2}\s?[A-D]\b/gi,
+    // UK National Insurance: XX 99 99 99 X, US EIN: XX-XXXXXXX, Spanish DNI/NIE: X9999999X
+    pattern:
+      /\b(?:[A-CEGHJ-PR-TW-Z]{2}\s?\d{2}\s?\d{2}\s?\d{2}\s?[A-D]|\d{2}-\d{7}|[XYZ]?\d{7,8}[A-Z])\b/gi,
   },
 ];
 

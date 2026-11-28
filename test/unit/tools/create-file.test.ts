@@ -48,4 +48,45 @@ describe("create_file tool", () => {
     );
     expect(result.success).toBe(false);
   });
+
+  it("should refuse to overwrite an existing staged file without overwrite: true", async () => {
+    context.stagedEdits = {
+      has: vi.fn().mockReturnValue(true),
+    } as any;
+
+    const result = await createFileTool.execute(
+      { path: "src/existing.ts", content: "new content" },
+      context,
+    );
+
+    expect(result.success).toBe(false);
+    expect(result.output).toContain("already exists");
+  });
+
+  it("should allow overwriting an existing file when overwrite: true is provided", async () => {
+    context.stagedEdits = {
+      has: vi.fn().mockReturnValue(true),
+    } as any;
+    (
+      vscode.workspace.fs.writeFile as ReturnType<typeof vi.fn>
+    ).mockResolvedValue(undefined);
+
+    const result = await createFileTool.execute(
+      { path: "src/existing.ts", content: "new content", overwrite: true },
+      context,
+    );
+
+    expect(result.success).toBe(true);
+    expect(vscode.workspace.fs.writeFile).toHaveBeenCalled();
+  });
+
+  it("should reject content exceeding size limit", async () => {
+    const hugeContent = "x".repeat(11 * 1024 * 1024); // 11 MB
+    const result = await createFileTool.execute(
+      { path: "src/huge.ts", content: hugeContent },
+      context,
+    );
+    expect(result.success).toBe(false);
+    expect(result.output).toContain("exceeds the 10MB limit");
+  });
 });
