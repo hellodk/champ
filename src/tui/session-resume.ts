@@ -221,7 +221,9 @@ export function reconstructTurnsFromHistory(messages: readonly LLMMessage[]): {
           toolName: call.name,
           startedAt: now,
           finishedAt: now,
-          status: "done",
+          // A resumed tool call has no live result until a matching tool message
+          // is found below. Keep it visibly unfinished until then (#219).
+          status: "interrupted",
         });
       }
     }

@@ -183,7 +183,7 @@ function renderTurnLine(line: TurnTranscriptLine, palette: Palette): ReactNode {
           color={
             errorStatus
               ? palette.error
-              : line.status === "running"
+              : line.status === "running" || line.status === "interrupted"
                 ? palette.warning
                 : palette.text
           }
