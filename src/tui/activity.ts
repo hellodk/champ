@@ -186,7 +186,7 @@ function stringProp(
   for (const key of keys) {
     const value = obj[key];
     if (typeof value === "string" && value.trim()) {
-      return redactToolText(value.trim());
+      return value.trim();
     }
   }
   return undefined;
@@ -197,11 +197,15 @@ export function extractToolTarget(
   argsJson: string,
   maxLength = MAX_TARGET_LENGTH,
 ): string {
+  const finish = (value: string) =>
+    clampText(redactToolText(value), maxLength);
   const obj = parseArgsObject(argsJson);
   if (!obj) {
-    const raw = redactToolText(argsJson).trim();
-    return raw && raw !== "{}" ? clampText(raw, maxLength) : "";
+    const raw = argsJson.trim();
+    return raw && raw !== "{}" ? finish(raw) : "";
   }
+
+  let target = "";
 
   if (name === "read_file") {
     const filePath = stringProp(obj, ["path", "filePath", "file_path"]);
@@ -214,71 +218,52 @@ export function extractToolTarget(
           ? `:${start}-${end}`
           : `:${start}`
         : "";
-    return clampText(`${filePath}${range}`, maxLength);
-  }
-
-  if (
+    target = `${filePath}${range}`;
+  } else if (
     name === "list_directory" ||
     name === "edit_file" ||
     name === "create_file" ||
     name === "delete_file" ||
     name === "write_file"
   ) {
-    return clampText(
-      stringProp(obj, ["path", "filePath", "file_path", "directory"]) ?? "",
-      maxLength,
-    );
-  }
-
-  if (name === "generate_doc" || name === "generate_diagram") {
-    return clampText(stringProp(obj, ["filename", "title"]) ?? "", maxLength);
-  }
-
-  if (
+    target =
+      stringProp(obj, ["path", "filePath", "file_path", "directory"]) ?? "";
+  } else if (name === "generate_doc" || name === "generate_diagram") {
+    target = stringProp(obj, ["filename", "title"]) ?? "";
+  } else if (
     name === "grep_search" ||
     name === "file_search" ||
     name === "codebase_search" ||
     name === "web_search"
   ) {
     const query = stringProp(obj, ["query", "pattern"]);
-    return query ? clampText(`"${query}"`, maxLength) : "";
-  }
-
-  if (COMMAND_TOOLS.has(name)) {
-    return clampText(stringProp(obj, ["command", "cmd"]) ?? "", maxLength);
-  }
-
-  if (name === "run_tests") {
-    return clampText(stringProp(obj, ["pattern"]) ?? "", maxLength);
-  }
-
-  if (name === "git") {
-    const action = stringProp(obj, ["action"]);
-    const detail = stringProp(obj, ["message", "title", "type"]);
-    const combined = [action, detail].filter(Boolean).join(" ");
-    return clampText(combined, maxLength);
-  }
-
-  if (name === "fetch_url") {
-    return clampText(stringProp(obj, ["url"]) ?? "", maxLength);
-  }
-
-  if (name === "browser") {
-    const action = stringProp(obj, ["action"]);
-    const detail = stringProp(obj, ["url", "selector"]);
-    return clampText([action, detail].filter(Boolean).join(" "), maxLength);
-  }
-
-  if (DELEGATE_TOOLS.has(name)) {
+    target = query ? `"${query}"` : "";
+  } else if (COMMAND_TOOLS.has(name)) {
+    target = stringProp(obj, ["command", "cmd"]) ?? "";
+  } else if (name === "run_tests") {
+    target = stringProp(obj, ["pattern"]) ?? "";
+  } else if (name === "git") {
+    target = [stringProp(obj, ["action"]), stringProp(obj, ["message", "title", "type"])]
+      .filter(Boolean)
+      .join(" ");
+  } else if (name === "fetch_url") {
+    target = stringProp(obj, ["url"]) ?? "";
+  } else if (name === "browser") {
+    target = [stringProp(obj, ["action"]), stringProp(obj, ["url", "selector"])]
+      .filter(Boolean)
+      .join(" ");
+  } else if (DELEGATE_TOOLS.has(name)) {
     const task = stringProp(obj, ["task", "prompt"]);
-    return task ? clampText(`"${task}"`, maxLength) : "";
+    target = task ? `"${task}"` : "";
+  } else {
+    target =
+      Object.values(obj).find(
+        (value): value is string =>
+          typeof value === "string" && value.trim() !== "",
+      ) ?? "";
   }
 
-  const first = Object.values(obj).find(
-    (value): value is string =>
-      typeof value === "string" && value.trim() !== "",
-  );
-  return first ? clampText(redactToolText(first), maxLength) : "";
+  return finish(target);
 }
 
 export function formatCompactDuration(ms: number): string {
