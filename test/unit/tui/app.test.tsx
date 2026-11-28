@@ -1,8 +1,15 @@
 import React from "react";
 import { render } from "ink-testing-library";
-import { describe, expect, it, vi } from "vitest";
+import { beforeEach, describe, expect, it, vi } from "vitest";
 import { App, parseMouseScrollDelta } from "@/tui/app";
+import { writeToClipboard } from "@/tui/clipboard";
 import type { TuiRuntime } from "@/tui/runtime";
+
+vi.mock("@/tui/clipboard", async () => {
+  const actual =
+    await vi.importActual<typeof import("@/tui/clipboard")>("@/tui/clipboard");
+  return { ...actual, writeToClipboard: vi.fn(async () => "osc52" as const) };
+});
 
 function runtime(overrides: Partial<TuiRuntime> = {}): TuiRuntime {
   return {
@@ -46,6 +53,19 @@ async function waitReady(view: ReturnType<typeof render>): Promise<void> {
   // Ink attaches the stdin listener in an effect that runs after the first
   // frame is painted; let it settle so the first keystroke is not dropped.
   await new Promise((resolve) => setTimeout(resolve, 50));
+}
+
+/** Locate a rendered string in the frame as 1-based terminal coordinates. */
+function findCell(
+  frame: string,
+  needle: string,
+): { row: number; column: number } {
+  const rows = frame.split("\n");
+  for (let row = 0; row < rows.length; row += 1) {
+    const column = rows[row].indexOf(needle);
+    if (column >= 0) return { row: row + 1, column: column + 1 };
+  }
+  throw new Error(`"${needle}" not found in frame`);
 }
 
 async function openTasksScreen(view: ReturnType<typeof render>): Promise<void> {
@@ -536,7 +556,6 @@ describe("Ink TUI", () => {
     });
   });
 
-
   it("persists verbosity changes from /verbosity and Ctrl+T (#220)", async () => {
     const onVerbosityChange = vi.fn(async () => {});
     const adapter = runtime({ onVerbosityChange });
@@ -573,4 +592,101 @@ describe("Ink TUI", () => {
     });
   });
 
+  describe("transcript clipboard (#231)", () => {
+    beforeEach(() => {
+      vi.mocked(writeToClipboard).mockClear();
+    });
+
+    async function withReply(text: string) {
+      const adapter = runtime({
+        submit: vi.fn(async (_text, hooks) => {
+          hooks.onText?.(text);
+          return { text, aborted: false };
+        }),
+      });
+      const view = render(<App runtime={adapter} />);
+      await waitReady(view);
+      view.stdin.write("go");
+      view.stdin.write("\r");
+      await vi.waitFor(() => {
+        expect(view.lastFrame()).toContain("gamma");
+      });
+      return view;
+    }
+
+    it("copies a mouse-dragged selection on release", async () => {
+      const view = await withReply("alpha\nbeta\ngamma");
+      const { row, column } = findCell(view.lastFrame() ?? "", "alpha");
+      view.stdin.write(`\x1b[<0;${column};${row}M`);
+      view.stdin.write(`\x1b[<32;${column + 3};${row}M`);
+      await vi.waitFor(() => {
+        expect(view.lastFrame()).toContain("Selected 3 chars");
+      });
+      view.stdin.write(`\x1b[<0;${column + 3};${row}m`);
+      await vi.waitFor(() => {
+        expect(writeToClipboard).toHaveBeenCalledWith("alp");
+      });
+      expect(view.lastFrame()).toContain("Copied");
+    });
+
+    it("copies the active selection with Ctrl+Shift+C", async () => {
+      const view = await withReply("alpha\nbeta\ngamma");
+      const { row, column } = findCell(view.lastFrame() ?? "", "beta");
+      view.stdin.write(`\x1b[<0;${column};${row}M`);
+      view.stdin.write(`\x1b[<32;${column + 2};${row}M`);
+      await vi.waitFor(() => {
+        expect(view.lastFrame()).toContain("Selected 2 chars");
+      });
+      view.stdin.write("\x1b[202;6u");
+      await vi.waitFor(() => {
+        expect(writeToClipboard).toHaveBeenCalledWith("be");
+      });
+    });
+
+    it("keeps the selection while new transcript lines stream in", async () => {
+      const view = await withReply("alpha\nbeta\ngamma");
+      const { row, column } = findCell(view.lastFrame() ?? "", "alpha");
+      view.stdin.write(`\x1b[<0;${column};${row}M`);
+      view.stdin.write(`\x1b[<32;${column + 3};${row}M`);
+      await vi.waitFor(() => {
+        expect(view.lastFrame()).toContain("Selected 3 chars");
+      });
+      view.stdin.write("again");
+      view.stdin.write("\r");
+      await vi.waitFor(() => {
+        expect(view.lastFrame()).toContain("gamma");
+      });
+      view.stdin.write("\x1b[202;6u");
+      await vi.waitFor(() => {
+        expect(writeToClipboard).toHaveBeenCalledWith("alp");
+      });
+    });
+
+    it("clears the selection on a click outside the transcript", async () => {
+      const view = await withReply("alpha\nbeta\ngamma");
+      const { row, column } = findCell(view.lastFrame() ?? "", "alpha");
+      view.stdin.write(`\x1b[<0;${column};${row}M`);
+      view.stdin.write(`\x1b[<32;${column + 3};${row}M`);
+      await vi.waitFor(() => {
+        expect(view.lastFrame()).toContain("Selected 3 chars");
+      });
+      view.stdin.write("\x1b[<0;1;1M");
+      await vi.waitFor(() => {
+        expect(view.lastFrame()).not.toContain("Selected 3 chars");
+      });
+      view.stdin.write("\x1b[202;6u");
+      expect(writeToClipboard).not.toHaveBeenCalled();
+    });
+
+    it("does not leak wheel escape codes into the composer", async () => {
+      const view = await withReply("alpha\nbeta\ngamma");
+      view.stdin.write("draft");
+      view.stdin.write("\x1b[<64;10;10M");
+      await vi.waitFor(() => {
+        const frame = view.lastFrame() ?? "";
+        expect(frame).toContain("draft");
+        expect(frame).not.toContain("[<64");
+      });
+    });
+  });
 });
