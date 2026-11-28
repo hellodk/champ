@@ -15,7 +15,7 @@ import {
   useState,
   type ReactNode,
 } from "react";
-import { Box, render, Text, useApp, useInput } from "ink";
+import { Box, render, Text, useApp, useInput, useStdout } from "ink";
 import {
   initialTuiState,
   tuiReducer,
@@ -37,6 +37,19 @@ import {
   computeTranscriptViewportLines,
   type TurnTranscriptLine,
 } from "./transcript";
+import {
+  isLeftButton,
+  isWheelButton,
+  parseTuiMouseEvents,
+  wheelDelta,
+} from "./mouse-selection";
+import {
+  extractSelection,
+  positionFromScreen,
+  splitLineSelection,
+  type TextSelection,
+} from "./selection";
+import { isCopyShortcut, writeToClipboard } from "./clipboard";
 import { shouldSubmitOnEnter } from "./composer";
 import {
   contextBudget,
@@ -121,7 +134,52 @@ function renderMarkdownSegments(
   ));
 }
 
-function renderTurnLine(line: TurnTranscriptLine, palette: Palette): ReactNode {
+/** Plain text as painted for a transcript line, used for selection offsets. */
+function lineDisplayText(line: TurnTranscriptLine): string {
+  const body =
+    line.segments?.map((segment) => segment.text).join("") ?? line.text;
+  switch (line.kind) {
+    case "spacer":
+      return " ";
+    case "user_prompt":
+      return `❯ ${body}`;
+    case "user_continuation":
+      return `  ${body}`;
+    case "assistant_first":
+      return `◆ ${body}`;
+    case "activity_running":
+      return `  ⠋ ${body}${line.meta ? `  ${line.meta}` : ""}`;
+    case "activity_summary":
+      return `  ${line.expanded ? "▾" : "▸"} ${body}${line.meta ? `  ${line.meta}` : ""}`;
+    case "activity_highlight":
+      return `    ${body}`;
+    case "activity_item":
+      return `    ${body}${line.meta ? ` (${line.meta})` : ""}`;
+    case "activity_detail":
+    case "reasoning":
+      return `      ${body}`;
+    case "turn_footer":
+    case "error":
+    case "notice":
+    default:
+      return line.kind === "error" ? `  ! ${body}` : `  ${body}`;
+  }
+}
+
+function renderTurnLine(
+  line: TurnTranscriptLine,
+  palette: Palette,
+  span?: ReturnType<typeof splitLineSelection>,
+): ReactNode {
+  if (span) {
+    return (
+      <Text key={line.id}>
+        {span.before}
+        <Text inverse>{span.selected}</Text>
+        {span.after}
+      </Text>
+    );
+  }
   const errorStatus = line.status === "failed" || line.status === "interrupted";
   switch (line.kind) {
     case "spacer":
@@ -285,6 +343,25 @@ function sanitizePaste(text: string): string {
   return text.replace(/[\x00-\x08\x0B-\x1F\x7F]/g, "").replace(/\r?\n/g, " ");
 }
 
+const ANSI_STYLE = /\x1b\[[0-9;?]*[ -/]*[@-~]/g;
+
+/**
+ * Locate the Session panel's content origin in the last painted frame. The tab
+ * strip can wrap on narrow terminals, so a fixed row offset is not reliable.
+ */
+function transcriptGeometry(rows: string[]): {
+  startRow: number;
+  startColumn: number;
+} | null {
+  // "Sessions" also appears in the tab strip, so require the panel border.
+  const title = rows.findIndex((row) => row.includes("│ Session"));
+  if (title < 0) return null;
+  const border = rows[title]?.indexOf("│") ?? -1;
+  if (border < 0) return null;
+  // Title row (1-based = index + 1), then the first content row.
+  return { startRow: title + 2, startColumn: border + 3 };
+}
+
 /**
  * Parse SGR (`\x1b[<btn;col;rowM`) or X10 (`\x1b[M<btn><col><row>`) mouse
  * wheel escape sequences after Ink strips the leading ESC and sets `meta`.
@@ -296,27 +373,13 @@ export function parseMouseScrollDelta(
   input: string,
   meta: boolean,
 ): number | null {
-  if (!meta) return null;
-  // A fast wheel flick can deliver several events in one stdin chunk. Ink
-  // strips only the first ESC, so later events keep their \x1b prefix.
-  const sgrChunk = /^(?:\x1b?\[<\d+;\d+;\d+[Mm])+$/;
-  if (sgrChunk.test(input)) {
-    let delta = 0;
-    for (const match of input.matchAll(/\[<(\d+);\d+;\d+[Mm]/g)) {
-      delta += wheelDelta(Number(match[1]));
-    }
-    return delta;
+  const events = parseTuiMouseEvents(input, meta);
+  if (!events) return null;
+  let delta = 0;
+  for (const event of events) {
+    if (isWheelButton(event.button)) delta += wheelDelta(event.button);
   }
-  if (input.startsWith("[M") && input.length >= 5) {
-    return wheelDelta(input.charCodeAt(2) - 32);
-  }
-  return null;
-}
-
-/** Lines per wheel notch: -3 up, +3 down, 0 for clicks/drags/horizontal tilt. */
-function wheelDelta(button: number): number {
-  if ((button & 66) !== 64) return 0;
-  return (button & 1) === 0 ? -3 : 3;
+  return delta;
 }
 
 function Panel({
@@ -404,6 +467,36 @@ export function App({ runtime }: { runtime: TuiRuntime }) {
       process.stdout.off("resize", onResize);
     };
   }, []);
+
+  // Capture the last painted frame to map mouse coordinates onto transcript
+  // rows even when the tab strip wraps. The nudge renders once after the
+  // observer is installed so geometry is available before the first click.
+  const { stdout } = useStdout();
+  const frameRowsRef = useRef<string[]>([]);
+  const [, nudgeFrame] = useState(0);
+  useEffect(() => {
+    if (!stdout) return;
+    const originalWrite = stdout.write;
+    const write = originalWrite.bind(stdout);
+    const observed: typeof stdout.write = ((
+      chunk: string | Uint8Array,
+      ...rest: unknown[]
+    ) => {
+      if (typeof chunk === "string") {
+        const plain = chunk.replace(ANSI_STYLE, "");
+        if (plain.includes("Session") && plain.includes("│")) {
+          frameRowsRef.current = plain.split("\n");
+        }
+      }
+      return write(chunk, ...(rest as []));
+    }) as typeof stdout.write;
+    stdout.write = observed;
+    nudgeFrame((value) => value + 1);
+    return () => {
+      stdout.write = originalWrite;
+    };
+  }, [stdout]);
+
   const transcriptWidth = Math.max(20, termSize.columns - 6);
   const viewportLines = computeTranscriptViewportLines(termSize.rows);
   const expandedGroupsSet = useMemo(
@@ -426,6 +519,11 @@ export function App({ runtime }: { runtime: TuiRuntime }) {
       state.toolRecords,
     ],
   );
+  // Mouse reports arrive through useInput, whose handler is recreated on every
+  // render. Refs keep fast drag bursts consistent even before React repaints.
+  const transcriptTextRef = useRef<string[]>([]);
+  transcriptTextRef.current = transcriptLines.map(lineDisplayText);
+  const transcriptViewRef = useRef({ firstLineIndex: 0, visibleCount: 0 });
   const previousLineCount = useRef(transcriptLines.length);
   useEffect(() => {
     const addedLines = Math.max(
@@ -454,6 +552,12 @@ export function App({ runtime }: { runtime: TuiRuntime }) {
   const [doctorLines, setDoctorLines] = useState<string[]>([]);
   const [completionIndex, setCompletionIndex] = useState(0);
   const [advancedHelp, setAdvancedHelp] = useState(false);
+  const [selection, setSelectionState] = useState<TextSelection | null>(null);
+  const selectionRef = useRef<TextSelection | null>(null);
+  const setSelection = useCallback((next: TextSelection | null) => {
+    selectionRef.current = next;
+    setSelectionState(next);
+  }, []);
   const [editingEndpointId, setEditingEndpointId] = useState<string | null>(
     null,
   );
@@ -1285,6 +1389,29 @@ export function App({ runtime }: { runtime: TuiRuntime }) {
     }
   }, [runtime, configDraft]);
 
+  const copySelection = useCallback(async () => {
+    const text = extractSelection(
+      transcriptTextRef.current,
+      selectionRef.current,
+    );
+    if (text.length === 0) {
+      dispatch({ type: "status/set", text: "No transcript selection to copy" });
+      return;
+    }
+    try {
+      await writeToClipboard(text);
+      dispatch({
+        type: "status/set",
+        text: `Copied ${text.length} chars to clipboard`,
+      });
+    } catch (err) {
+      dispatch({
+        type: "status/set",
+        text: `Clipboard copy failed: ${err instanceof Error ? err.message : String(err)}`,
+      });
+    }
+  }, []);
+
   const visibleSessions = useMemo(
     () => filterSessions(state.sessions, state.sessionFilter),
     [state.sessions, state.sessionFilter],
@@ -1314,6 +1441,52 @@ export function App({ runtime }: { runtime: TuiRuntime }) {
       } else {
         runtime.exit();
         exit();
+      }
+      return;
+    }
+
+    if (isCopyShortcut(input, key.meta, { ctrl: key.ctrl, shift: key.shift })) {
+      void copySelection();
+      return;
+    }
+
+    const mouseEvents = parseTuiMouseEvents(input, key.meta);
+    if (mouseEvents) {
+      for (const event of mouseEvents) {
+        if (isWheelButton(event.button)) {
+          const delta = wheelDelta(event.button);
+          if (delta !== 0 && state.screen === "chat") {
+            dispatch({ type: "transcript/scroll", delta });
+          }
+          continue;
+        }
+        if (state.screen !== "chat" || !isLeftButton(event.button)) continue;
+        const geometry = transcriptGeometry(frameRowsRef.current) ?? undefined;
+        const position = positionFromScreen(
+          event.row,
+          event.column,
+          transcriptViewRef.current.firstLineIndex,
+          transcriptViewRef.current.visibleCount,
+          geometry,
+        );
+        if (!position) {
+          if (selectionRef.current) setSelection(null);
+          continue;
+        }
+        const current = selectionRef.current;
+        const dragging = (event.button & 32) !== 0;
+        if (!event.pressed && current) {
+          const next = { anchor: current.anchor, head: position };
+          setSelection(next);
+          if (extractSelection(transcriptTextRef.current, next).length > 0) {
+            void copySelection();
+          }
+        } else if (event.pressed) {
+          setSelection({
+            anchor: dragging && current ? current.anchor : position,
+            head: position,
+          });
+        }
       }
       return;
     }
@@ -1418,6 +1591,10 @@ export function App({ runtime }: { runtime: TuiRuntime }) {
     }
 
     if (key.escape) {
+      if (selectionRef.current) {
+        setSelection(null);
+        return;
+      }
       if (modelPicker.open) {
         setModelPicker({ open: false, endpointId: "", filter: "", cursor: 0 });
         return;
@@ -1521,13 +1698,6 @@ export function App({ runtime }: { runtime: TuiRuntime }) {
     }
 
     if (state.screen === "chat") {
-      const mouseDelta = parseMouseScrollDelta(input, key.meta);
-      if (mouseDelta !== null) {
-        if (mouseDelta !== 0) {
-          dispatch({ type: "transcript/scroll", delta: mouseDelta });
-        }
-        return;
-      }
       if (key.pageUp) {
         dispatch({
           type: "transcript/scroll",
@@ -2079,6 +2249,18 @@ export function App({ runtime }: { runtime: TuiRuntime }) {
     transcriptStart + viewportLines,
   );
   const visible = transcriptLines.slice(transcriptStart, transcriptEnd);
+  transcriptViewRef.current = {
+    firstLineIndex: transcriptStart,
+    visibleCount: visible.length,
+  };
+  const selectedChars = extractSelection(
+    transcriptTextRef.current,
+    selection,
+  ).length;
+  const statusText = truncate(
+    `${state.status}${selectedChars > 0 ? ` · Selected ${selectedChars} chars (Ctrl+Shift+C to copy)` : ""}`,
+    100,
+  );
   const endpoint = state.endpoints[state.cursor];
   const session = runtime.header.sessionId;
   const displayModel = shortModelName(
@@ -2139,7 +2321,17 @@ export function App({ runtime }: { runtime: TuiRuntime }) {
                 Ask anything. Type /help for commands.
               </Text>
             ) : (
-              visible.map((line) => renderTurnLine(line, palette))
+              visible.map((line, index) =>
+                renderTurnLine(
+                  line,
+                  palette,
+                  splitLineSelection(
+                    transcriptStart + index,
+                    lineDisplayText(line),
+                    selection,
+                  ),
+                ),
+              )
             )}
             <Text color={palette.muted}>
               {`${
@@ -2687,6 +2879,10 @@ export function App({ runtime }: { runtime: TuiRuntime }) {
                 PgUp/PgDn — scroll transcript · Home/End — oldest/newest
               </Text>
               <Text color={palette.muted}>
+                Drag in Session — select text (release copies) · Ctrl+Shift+C —
+                copy selection
+              </Text>
+              <Text color={palette.muted}>
                 Up/Down — transcript scroll or prompt history
               </Text>
               <Text color={palette.muted}>
@@ -2779,7 +2975,7 @@ export function App({ runtime }: { runtime: TuiRuntime }) {
 
       <Box justifyContent="space-between" paddingX={1}>
         <Box marginRight={1} flexShrink={0}>
-          <Text color={palette.muted}>{truncate(state.status, 60)}</Text>
+          <Text color={palette.muted}>{statusText}</Text>
         </Box>
         <Box marginRight={1}>
           <Text color={palette.muted}>
