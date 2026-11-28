@@ -54,6 +54,7 @@ import { CliReviewStore } from "./cli/review-store";
 import {
   CONFIG_KEYS,
   getConfigValue,
+  persistTranscriptVerbosity,
   setConfigValue,
 } from "./cli/config-editor";
 import { canonicalChatCommand, CHAT_COMMAND_HELP } from "./cli/commands";
@@ -2180,6 +2181,9 @@ async function main(): Promise<number> {
         initialSelection,
         theme: flags.theme,
         transcriptConfig: config.tui?.transcript,
+        onVerbosityChange: async (verbosity) => {
+          await persistTranscriptVerbosity(configPath(), verbosity);
+        },
         initialScreen: initialEndpoints.length === 0 ? "providers" : "chat",
         submit: submitFromTui,
         abort: () => {

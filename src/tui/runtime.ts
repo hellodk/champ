@@ -134,7 +134,7 @@ export interface TuiRuntime {
   /** Transcript presentation defaults loaded from `~/.champ/config.yaml`. */
   transcriptConfig?: Partial<TranscriptDisplayConfig>;
   /** Optional callback to persist verbosity changes if desired. */
-  onVerbosityChange?: (verbosity: TranscriptVerbosity) => void;
+  onVerbosityChange?: (verbosity: TranscriptVerbosity) => void | Promise<void>;
   /** Run a turn (or slash/skill command) through the shared agent runtime. */
   submit(
     text: string,

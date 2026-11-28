@@ -30,6 +30,7 @@ import {
   isTranscriptVerbosity,
   nextVerbosity,
   shortModelName,
+  type TranscriptVerbosity,
 } from "./activity";
 import {
   buildTurnTranscriptLines,
@@ -508,6 +509,27 @@ export function App({ runtime }: { runtime: TuiRuntime }) {
       ) => Promise<void>)
     | null
   >(null);
+  const verbosityRef = useRef<TranscriptVerbosity>(
+    state.transcriptConfig.verbosity,
+  );
+
+  const changeVerbosity = useCallback(
+    (verbosity: TranscriptVerbosity) => {
+      verbosityRef.current = verbosity;
+      dispatch({ type: "verbosity/set", verbosity });
+      try {
+        const result = runtime.onVerbosityChange?.(verbosity);
+        if (result && typeof (result as Promise<void>).then === "function") {
+          void (result as Promise<void>).catch(() => {
+            dispatch({ type: "status/set", text: "Verbosity not saved" });
+          });
+        }
+      } catch {
+        dispatch({ type: "status/set", text: "Verbosity not saved" });
+      }
+    },
+    [runtime],
+  );
 
   useEffect(() => {
     let alive = true;
@@ -847,8 +869,7 @@ export function App({ runtime }: { runtime: TuiRuntime }) {
             });
             return;
           }
-          dispatch({ type: "verbosity/set", verbosity: arg });
-          runtime.onVerbosityChange?.(arg);
+          changeVerbosity(arg);
           return;
         }
         if (text === "/providers" || canonical === "/model") {
@@ -1559,9 +1580,7 @@ export function App({ runtime }: { runtime: TuiRuntime }) {
         return;
       }
       if (key.ctrl && input === "t") {
-        const next = nextVerbosity(state.transcriptConfig.verbosity);
-        dispatch({ type: "verbosity/cycle" });
-        runtime.onVerbosityChange?.(next);
+        changeVerbosity(nextVerbosity(verbosityRef.current));
         return;
       }
       if (key.ctrl && input === "o" && runtime.openExternalEditor) {
