@@ -65,6 +65,14 @@ describe("packaging + repo hygiene (#102)", () => {
     expect(leaked).toEqual([]);
   });
 
+  it("does not track the npm lockfile in the repository", () => {
+    const tracked = execFileSync("git", ["ls-files"], {
+      cwd: ROOT,
+      encoding: "utf8",
+    }).split("\n");
+    expect(tracked).not.toContain("package-lock.json");
+  });
+
   it(".gitignore lists all runtime/internal directories", () => {
     const lines = readLines(".gitignore");
     for (const entry of [
@@ -84,6 +92,7 @@ describe("packaging + repo hygiene (#102)", () => {
       ".champ/**",
       ".superpowers/**",
       ".worktrees/**",
+      "deprecated/**",
       "docs/**",
       "test-reports/**",
       "examples/**",
