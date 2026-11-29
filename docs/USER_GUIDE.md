@@ -20,10 +20,10 @@ Complete guide for the **Champ VS Code extension** and the **headless `champ` CL
 
 ### Champ CLI (Linux / macOS rootless one-liner)
 
-Requires `node >= 20`, `npm`, and `git` (installs into `~/.local`, safe to re-run to upgrade):
+Requires `node >= 20`, `corepack`, and `git` (installs into `~/.local`, safe to re-run to upgrade):
 
 ```bash
-tmp=$(mktemp -d) && git clone --depth 1 https://github.com/hellodk/champ.git "$tmp/champ" && (cd "$tmp/champ" && npm install --ignore-scripts --no-audit --no-fund --no-package-lock && node esbuild.mjs --production && npm pack --ignore-scripts && npm install -g --prefix "${CHAMP_PREFIX:-$HOME/.local}" --force --ignore-scripts --no-audit --no-fund ./champ-*.tgz) && rm -rf "$tmp" && export PATH="${CHAMP_PREFIX:-$HOME/.local}/bin:$PATH" && hash -r && champ --version
+tmp=$(mktemp -d) && prefix="${CHAMP_PREFIX:-$HOME/.local}" && git clone --depth 1 https://github.com/hellodk/champ.git "$tmp/champ" && (cd "$tmp/champ" && corepack pnpm install --frozen-lockfile --ignore-scripts && node esbuild.mjs --production && corepack pnpm pack --pack-destination .) && PATH="$prefix/bin:$PATH" corepack pnpm add -g --global-dir "$prefix/pnpm-global" --global-bin-dir "$prefix/bin" "$tmp/champ"/champ-*.tgz && rm -rf "$tmp" && export PATH="$prefix/bin:$PATH" && hash -r && champ --version
 ```
 
 Add `~/.local/bin` to `~/.bashrc` or `~/.zshrc` if not already on your `PATH`:
@@ -42,15 +42,15 @@ champ update --force --ref <branch/tag>  # force reinstall from a specific branc
 
 From an existing checkout:
 
-- **`npm link`** (after `node esbuild.mjs`) for local development.
-- **Tarball**: `node esbuild.mjs --production && npm pack --ignore-scripts && npm install -g --force ./champ-<version>.tgz`.
+- **Store link**: `pnpm link --global` (after `node esbuild.mjs`) for local development.
+- **Tarball**: `node esbuild.mjs --production && pnpm pack --pack-destination . && pnpm add -g --global-dir "$prefix/pnpm-global" --global-bin-dir "$prefix/bin" ./champ-<version>.tgz`.
 - **No install**: `node dist/cli.js --cwd /path/to/project -y "List the files"`.
 
 ### VS Code Extension
 
 - From VSIX: `code --install-extension champ-<version>.vsix` (or `Extensions: Install from VSIX...`).
 - From a local checkout: `scripts/champ install` (latest GitHub release) or `scripts/champ install build` (local build).
-- From source: `pnpm install && pnpm run compile && npx @vscode/vsce package --no-dependencies`.
+- From source: `pnpm install && pnpm run compile && pnpm dlx @vscode/vsce package --no-dependencies`.
 
 ---
 

@@ -39,10 +39,10 @@ User ─▶ VS Code / CLI ─▶ AgentController ─┬─▶ EndpointRegistry (
 
 Champ ships as a standalone CLI (`champ`) for terminals, CI, and remote machines without VS Code. The bundle inlines its runtime dependencies and only requires **Node.js 20+** (no root access needed).
 
-**One-liner (Linux / macOS — rootless install into `~/.local`, requires `node >= 20`, `npm`, and `git`; safe to re-run to upgrade):**
+**One-liner (Linux / macOS — rootless install into `~/.local`, requires `node >= 20`, `corepack`, and `git`; safe to re-run to upgrade):**
 
 ```bash
-tmp=$(mktemp -d) && git clone --depth 1 https://github.com/hellodk/champ.git "$tmp/champ" && (cd "$tmp/champ" && npm install --ignore-scripts --no-audit --no-fund --no-package-lock && node esbuild.mjs --production && npm pack --ignore-scripts && npm install -g --prefix "${CHAMP_PREFIX:-$HOME/.local}" --force --ignore-scripts --no-audit --no-fund ./champ-*.tgz) && rm -rf "$tmp" && export PATH="${CHAMP_PREFIX:-$HOME/.local}/bin:$PATH" && hash -r && champ --version
+tmp=$(mktemp -d) && prefix="${CHAMP_PREFIX:-$HOME/.local}" && git clone --depth 1 https://github.com/hellodk/champ.git "$tmp/champ" && (cd "$tmp/champ" && corepack pnpm install --frozen-lockfile --ignore-scripts && node esbuild.mjs --production && corepack pnpm pack --pack-destination .) && PATH="$prefix/bin:$PATH" corepack pnpm add -g --global-dir "$prefix/pnpm-global" --global-bin-dir "$prefix/bin" "$tmp/champ"/champ-*.tgz && rm -rf "$tmp" && export PATH="$prefix/bin:$PATH" && hash -r && champ --version
 ```
 
 Once installed, you can also update anytime with `champ update`. Add `~/.local/bin` to `~/.bashrc` or `~/.zshrc` if not already on your `PATH`:
@@ -54,9 +54,10 @@ export PATH="$HOME/.local/bin:$PATH"
 **From an existing local checkout:**
 
 ```bash
-node esbuild.mjs --production          # builds dist/cli.js (standalone, vscode-free)
-npm pack --ignore-scripts              # creates champ-<version>.tgz (CLI payload only)
-npm install -g --force ./champ-*.tgz   # or: npm link
+node esbuild.mjs --production              # builds dist/cli.js (standalone, vscode-free)
+pnpm pack --pack-destination .             # creates champ-<version>.tgz (CLI payload only)
+prefix="${CHAMP_PREFIX:-$HOME/.local}"
+PATH="$prefix/bin:$PATH" pnpm add -g --global-dir "$prefix/pnpm-global" --global-bin-dir "$prefix/bin" ./champ-*.tgz
 champ --version
 ```
 
@@ -75,7 +76,7 @@ Or build from source:
 ```bash
 pnpm install
 pnpm run compile
-npx @vscode/vsce package --no-dependencies
+pnpm dlx @vscode/vsce package --no-dependencies
 code --install-extension champ-<version>.vsix
 ```
 
@@ -234,7 +235,7 @@ pnpm run watch
 pnpm run test:unit
 pnpm run check-types && pnpm run lint
 pnpm run compile
-npx @vscode/vsce package --no-dependencies
+pnpm dlx @vscode/vsce package --no-dependencies
 ```
 
 ---

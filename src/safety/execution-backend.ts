@@ -622,6 +622,18 @@ export interface ExecutionBackendOptions extends BubblewrapBackendOptions {
   requireIsolation?: "none" | "os";
 }
 
+/**
+ * Fleet/CI override. When CHAMP_REQUIRE_OS_ISOLATION=1 the process must fail
+ * closed rather than silently falling back to the unsandboxed local backend.
+ */
+export function executionBackendOptionsFromEnv(
+  env: Record<string, string | undefined> = process.env,
+): ExecutionBackendOptions {
+  return {
+    requireIsolation: env.CHAMP_REQUIRE_OS_ISOLATION === "1" ? "os" : "none",
+  };
+}
+
 export function createExecutionBackend(
   opts: ExecutionBackendOptions = {},
 ): ExecutionBackend {

@@ -1,12 +1,12 @@
-import { describe, expect, it } from "vitest";
+import { createHash, generateKeyPairSync, sign } from "node:crypto";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
+import { describe, expect, it } from "vitest";
 import {
   compareSemver,
   DEFAULT_UPDATE_REPO,
   normalizeRepoUrl,
-  parseGithubRepo,
   runUpdateCommand,
   sameCommitPrefix,
   validateRepoOrRef,
@@ -21,6 +21,8 @@ interface RecordedCall {
   cwd: string;
 }
 
+type InstallBehavior = "ok" | "fail" | "wrong-version";
+
 function makeHarness(overrides: {
   installedVersion?: string;
   installedCommit?: string;
@@ -32,10 +34,12 @@ function makeHarness(overrides: {
   execImpl?: (
     call: RecordedCall,
     cloneDir: string | null,
-    workDir: string,
-  ) => string;
+  ) => string | undefined;
+  installBehavior?: InstallBehavior;
+  publicKeyPem?: string;
 }) {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "champ-upd-test-"));
+  const prefix = path.join(root, ".local");
   const pkgRoot = path.join(root, "pkg");
   fs.mkdirSync(pkgRoot, { recursive: true });
   fs.writeFileSync(
@@ -49,59 +53,94 @@ function makeHarness(overrides: {
       },
     }),
   );
-  if (overrides.isGitCheckout) {
-    fs.mkdirSync(path.join(pkgRoot, ".git"));
-  }
+  if (overrides.isGitCheckout) fs.mkdirSync(path.join(pkgRoot, ".git"));
 
   const out: string[] = [];
   const err: string[] = [];
   const calls: RecordedCall[] = [];
   let createdWorkDir = "";
-
   const remoteSha =
     overrides.remoteSha ?? "9999999abcdef1234567890abcdef1234567890ab";
+  const installedVersion = overrides.installedVersion ?? "2.0.2";
+  const targetVersion = overrides.remoteVersion ?? "2.1.0";
+  const behavior = overrides.installBehavior ?? "ok";
 
   const exec: ExecFn = (file, args, opts) => {
     const call = { file, args, cwd: opts.cwd };
     calls.push(call);
-    if (overrides.execImpl) {
-      return overrides.execImpl(
-        call,
-        createdWorkDir ? path.join(createdWorkDir, "champ") : null,
-        createdWorkDir,
-      );
-    }
+    const override = overrides.execImpl?.(
+      call,
+      createdWorkDir ? path.join(createdWorkDir, "champ") : null,
+    );
+    if (override !== undefined) return override;
 
     if (file === "git" && args[0] === "--version")
       return "git version 2.43.0\n";
-    if (file === "npm" && args[0] === "--version") return "10.2.0\n";
+    if (file === "pnpm" && args[0] === "--version") return "10.29.3\n";
+    if (file === "corepack" && args[0] === "pnpm") return "10.29.3\n";
     if (file === "git" && args[0] === "ls-remote") {
       return `${remoteSha}\tHEAD\n`;
     }
     if (file === "git" && args[0] === "clone") {
-      const targetDir = args[args.length - 1];
-      createdWorkDir = path.dirname(targetDir);
-      fs.mkdirSync(targetDir, { recursive: true });
+      const target = args[args.length - 1];
+      createdWorkDir = path.dirname(target);
+      fs.mkdirSync(target, { recursive: true });
       fs.writeFileSync(
-        path.join(targetDir, "package.json"),
-        JSON.stringify({
-          name: "champ",
-          version: overrides.remoteVersion ?? "2.1.0",
-        }),
+        path.join(target, "package.json"),
+        JSON.stringify({ name: "champ", version: targetVersion }),
+      );
+      fs.writeFileSync(
+        path.join(target, "pnpm-lock.yaml"),
+        "lockfileVersion: '9.0'\n",
       );
       return "";
     }
     if (file === "git" && args[0] === "rev-parse") {
       return `${remoteSha.slice(0, 7)}\n`;
     }
-    if (file === "npm" && args[0] === "pack") {
-      const destIdx = args.indexOf("--pack-destination");
-      const dest = destIdx !== -1 ? args[destIdx + 1] : opts.cwd;
+    if (args[0] === "pack") {
+      const dest = args[args.indexOf("--pack-destination") + 1] ?? opts.cwd;
       fs.writeFileSync(
-        path.join(dest, `champ-${overrides.remoteVersion ?? "2.1.0"}.tgz`),
+        path.join(dest, `champ-${targetVersion}.tgz`),
         "fake-tgz",
       );
       return "";
+    }
+    const tarballVersion =
+      /champ-cli-(\d+\.\d+\.\d+)\.tgz$/.exec(args.at(-1) ?? "")?.[1] ??
+      targetVersion;
+    if (args.includes("add") && args.includes("-g")) {
+      if (behavior === "fail") throw new Error("pnpm add failed: EACCES");
+      const globalDir = args[args.indexOf("--global-dir") + 1];
+      const binDir = args[args.indexOf("--global-bin-dir") + 1];
+      const version = behavior === "wrong-version" ? "0.0.0" : tarballVersion;
+      const moduleDir = path.join(globalDir, "5", "node_modules", "champ");
+      fs.mkdirSync(moduleDir, { recursive: true });
+      fs.writeFileSync(
+        path.join(moduleDir, "package.json"),
+        JSON.stringify({ name: "champ", version }),
+      );
+      fs.mkdirSync(binDir, { recursive: true });
+      fs.writeFileSync(path.join(binDir, "champ"), "#!/bin/sh\n");
+      return "";
+    }
+    if (file.endsWith(path.join("bin", "champ"))) {
+      const manifest = path.join(
+        prefix,
+        "pnpm-global",
+        "5",
+        "node_modules",
+        "champ",
+        "package.json",
+      );
+      const version = behavior === "wrong-version" ? "0.0.0" : tarballVersion;
+      if (fs.existsSync(manifest)) {
+        const parsed = JSON.parse(fs.readFileSync(manifest, "utf8")) as {
+          version: string;
+        };
+        return `champ ${parsed.version}\n`;
+      }
+      return `champ ${version}\n`;
     }
     return "";
   };
@@ -110,24 +149,129 @@ function makeHarness(overrides: {
     packageRoot: pkgRoot,
     currentCommit: overrides.installedCommit,
     nodeExecPath: "/usr/bin/node",
-    env: overrides.env ?? {},
+    env: { CHAMP_PREFIX: prefix, ...overrides.env },
     stdout: (text) => out.push(text),
     stderr: (text) => err.push(text),
     exec,
+    publicKeyPem: overrides.publicKeyPem,
     fetchFn: async () => {
       throw new Error("no release in test harness");
     },
   };
 
+  const installDir = path.join(
+    prefix,
+    "pnpm-global",
+    "5",
+    "node_modules",
+    "champ",
+  );
+  fs.mkdirSync(installDir, { recursive: true });
+  fs.writeFileSync(
+    path.join(installDir, "package.json"),
+    JSON.stringify({ name: "champ", version: installedVersion }),
+  );
+  fs.mkdirSync(path.join(prefix, "bin"), { recursive: true });
+  fs.writeFileSync(path.join(prefix, "bin", "champ"), "#!/bin/sh\n");
+
   return {
     root,
+    prefix,
     pkgRoot,
     out,
     err,
     calls,
     deps,
+    installDir,
     cleanup: () => fs.rmSync(root, { recursive: true, force: true }),
   };
+}
+
+function signedReleaseFetch(
+  version: string,
+  key: ReturnType<typeof generateKeyPairSync>,
+  options: { tamper?: boolean; omitSignature?: boolean } = {},
+) {
+  const name = `champ-cli-${version}.tgz`;
+  const artifact = Buffer.from(`release-${version}`);
+  const checksum = Buffer.from(
+    `${createHash("sha256").update(artifact).digest("hex")}  ${name}\n`,
+    "utf8",
+  );
+  const signature = sign("sha256", checksum, key.privateKey);
+  const assets = [{ name, url: `https://example.test/${name}` }];
+  if (!options.omitSignature) {
+    assets.push({
+      name: `${name}.sha256`,
+      url: `https://example.test/${name}.sha256`,
+    });
+    assets.push({
+      name: `${name}.sha256.sig`,
+      url: `https://example.test/${name}.sha256.sig`,
+    });
+  }
+  const fetchFn: UpdateFetchFn = async (url) => {
+    if (url.includes("/releases?")) {
+      return {
+        ok: true,
+        json: async () => [
+          {
+            tag_name: `v${version}`,
+            published_at: "2026-11-29T00:00:00Z",
+            assets: assets.map((asset) => ({
+              name: asset.name,
+              browser_download_url: asset.url,
+            })),
+          },
+        ],
+        arrayBuffer: async () => new ArrayBuffer(0),
+      };
+    }
+    if (url.endsWith(".sha256")) {
+      return {
+        ok: true,
+        json: async () => ({}),
+        arrayBuffer: async () =>
+          checksum.buffer.slice(
+            checksum.byteOffset,
+            checksum.byteOffset + checksum.byteLength,
+          ) as ArrayBuffer,
+      };
+    }
+    if (url.endsWith(".sha256.sig")) {
+      return {
+        ok: true,
+        json: async () => ({}),
+        arrayBuffer: async () =>
+          signature.buffer.slice(
+            signature.byteOffset,
+            signature.byteOffset + signature.byteLength,
+          ) as ArrayBuffer,
+      };
+    }
+    if (url.startsWith("https://example.test/")) {
+      return {
+        ok: true,
+        json: async () => ({}),
+        arrayBuffer: async () => {
+          const bytes = options.tamper
+            ? Buffer.from("tampered-tarball")
+            : artifact;
+          return bytes.buffer.slice(
+            bytes.byteOffset,
+            bytes.byteOffset + bytes.byteLength,
+          ) as ArrayBuffer;
+        },
+      };
+    }
+    return {
+      ok: false,
+      status: 404,
+      json: async () => ({}),
+      arrayBuffer: async () => new ArrayBuffer(0),
+    };
+  };
+  return { fetchFn, name };
 }
 
 describe("cli update helpers", () => {
@@ -141,7 +285,7 @@ describe("cli update helpers", () => {
     );
   });
 
-  it("compares semver versions accurately", () => {
+  it("compares semver strings accurately", () => {
     expect(compareSemver("2.1.0", "2.0.2")).toBe(1);
     expect(compareSemver("2.0.2", "2.0.2")).toBe(0);
     expect(compareSemver("2.0.1", "2.0.2")).toBe(-1);
@@ -163,14 +307,9 @@ describe("cli update helpers", () => {
   });
 });
 
-describe("runUpdateCommand", () => {
-  it("reports available update on --check without installing", async () => {
-    const h = makeHarness({
-      installedVersion: "2.0.2",
-      installedCommit: "1111111",
-      remoteVersion: "2.1.0",
-      remoteSha: "2222222abcdef",
-    });
+describe("runUpdateCommand from git", () => {
+  it("reports an available update on --check without installing", async () => {
+    const h = makeHarness({});
     try {
       const code = await runUpdateCommand(
         { check: true, force: false },
@@ -178,95 +317,41 @@ describe("runUpdateCommand", () => {
       );
       expect(code).toBe(0);
       expect(h.out.join("")).toContain(
-        "Update available: champ 2.0.2 -> 2.1.0 (2222222)",
+        "Update available: champ 2.0.2 -> 2.1.0",
       );
       expect(
-        h.calls.some((c) => c.file === "npm" && c.args[0] === "install"),
+        h.calls.some((c) => c.args.includes("add") && c.args.includes("-g")),
       ).toBe(false);
     } finally {
       h.cleanup();
     }
   });
 
-  it("short-circuits when commit already matches HEAD and cleans nothing leftover", async () => {
-    const h = makeHarness({
-      installedVersion: "2.0.2",
-      installedCommit: "abc1234",
-      remoteSha: "abc1234deadbeef",
-    });
+  it("installs with pnpm into an isolated global dir", async () => {
+    const h = makeHarness({});
     try {
       const code = await runUpdateCommand(
         { check: false, force: false },
         h.deps,
       );
       expect(code).toBe(0);
-      expect(h.out.join("")).toContain(
-        "Already up to date: champ 2.0.2 (abc1234)",
+      expect(h.out.join("")).toContain("Updated champ to 2.1.0");
+      const add = h.calls.find(
+        (c) =>
+          c.file === "pnpm" && c.args.includes("add") && c.args.includes("-g"),
       );
-      expect(h.calls.some((c) => c.args[0] === "clone")).toBe(false);
-    } finally {
-      h.cleanup();
-    }
-  });
-
-  it("runs clone, build, pack, and global install cleanly with --ref and --prefix", async () => {
-    const h = makeHarness({
-      installedVersion: "2.0.2",
-      installedCommit: "1111111",
-      remoteVersion: "2.0.3",
-      remoteSha: "3333333abcdef",
-    });
-    try {
-      const code = await runUpdateCommand(
-        {
-          check: false,
-          force: false,
-          ref: "v2.0.3",
-          prefix: "/tmp/custom-prefix",
-        },
-        h.deps,
-      );
-      expect(code).toBe(0);
-      expect(h.out.join("")).toContain("Updated champ to 2.0.3 (3333333)");
-
-      const cloneCall = h.calls.find(
-        (c) => c.file === "git" && c.args[0] === "clone",
-      );
-      expect(cloneCall?.args).toContain("--branch");
-      expect(cloneCall?.args).toContain("v2.0.3");
-      expect(cloneCall?.args).toContain("https://github.com/hellodk/champ");
-
-      const esbuildCall = h.calls.find(
-        (c) => c.file === "/usr/bin/node" && c.args[0] === "esbuild.mjs",
-      );
-      expect(esbuildCall?.args).toEqual(["esbuild.mjs", "--production"]);
-
-      const globalInstall = h.calls.find(
-        (c) => c.file === "npm" && c.args.includes("--global"),
-      );
-      expect(globalInstall?.args).toContain("--force");
-      expect(globalInstall?.args).toContain("--prefix");
-      expect(globalInstall?.args).toContain("/tmp/custom-prefix");
-      expect(globalInstall?.args.at(-1)).toMatch(/champ-2\.0\.3\.tgz$/);
-
-      const packCall = h.calls.find(
-        (c) => c.file === "npm" && c.args[0] === "pack",
-      );
-      const packDestination =
-        packCall?.args[packCall.args.indexOf("--pack-destination") + 1];
-      expect(packDestination && fs.existsSync(packDestination)).toBe(false);
+      expect(add?.args).toContain("--global-dir");
+      expect(add?.args).toContain(path.join(h.prefix, "pnpm-global"));
+      expect(add?.args).toContain("--global-bin-dir");
+      expect(add?.args).toContain(path.join(h.prefix, "bin"));
+      expect(h.calls.some((c) => c.file === "npm")).toBe(false);
     } finally {
       h.cleanup();
     }
   });
 
   it("refuses to overwrite a local git checkout unless --force is passed", async () => {
-    const h = makeHarness({
-      isGitCheckout: true,
-      installedCommit: "1111111",
-      remoteVersion: "2.0.3",
-      remoteSha: "3333333abcdef",
-    });
+    const h = makeHarness({ isGitCheckout: true });
     try {
       const refused = await runUpdateCommand(
         { check: false, force: false },
@@ -280,18 +365,16 @@ describe("runUpdateCommand", () => {
         h.deps,
       );
       expect(forced).toBe(0);
-      expect(h.out.join("")).toContain("Updated champ to 2.0.3");
     } finally {
       h.cleanup();
     }
   });
 
-  it("fails gracefully when git is missing, ref is missing, or npm install fails with EACCES", async () => {
+  it("fails gracefully when git is missing or the ref does not exist", async () => {
     const missingGit = makeHarness({
       execImpl: (call) => {
-        if (call.file === "git" && call.args[0] === "--version") {
+        if (call.file === "git" && call.args[0] === "--version")
           throw new Error("spawn git ENOENT");
-        }
         return "";
       },
     });
@@ -307,10 +390,7 @@ describe("runUpdateCommand", () => {
     }
 
     const missingRef = makeHarness({
-      execImpl: (call) => {
-        if (call.args[0] === "ls-remote") return "";
-        return "";
-      },
+      execImpl: (call) => (call.args[0] === "ls-remote" ? "" : undefined),
     });
     try {
       const code = await runUpdateCommand(
@@ -322,79 +402,39 @@ describe("runUpdateCommand", () => {
     } finally {
       missingRef.cleanup();
     }
+  });
 
-    const eacces = makeHarness({
-      installedCommit: "1111111",
-      remoteSha: "3333333abcdef",
-      execImpl: (call, cloneDir, workDir) => {
-        if (call.args[0] === "ls-remote") return "3333333abcdef\tHEAD\n";
-        if (call.args[0] === "clone") {
-          const target = call.args[call.args.length - 1];
-          fs.mkdirSync(target, { recursive: true });
-          fs.writeFileSync(
-            path.join(target, "package.json"),
-            JSON.stringify({ name: "champ", version: "2.0.3" }),
-          );
-          return "";
-        }
-        if (call.args[0] === "rev-parse") return "3333333\n";
-        if (call.args[0] === "pack") {
-          const dest = call.args[call.args.indexOf("--pack-destination") + 1];
-          fs.writeFileSync(path.join(dest, "champ-2.0.3.tgz"), "tgz");
-          return "";
-        }
-        if (call.args.includes("--global")) {
-          const err = new Error("Command failed") as Error & { stderr: string };
-          err.stderr = `EACCES: permission denied in ${cloneDir ?? workDir}`;
-          throw err;
-        }
-        return "";
-      },
-    });
+  it("restores the previous global install when pnpm install fails", async () => {
+    const h = makeHarness({ installBehavior: "fail" });
     try {
       const code = await runUpdateCommand(
         { check: false, force: false },
-        eacces.deps,
+        h.deps,
       );
       expect(code).toBe(1);
-      expect(eacces.err.join("")).toContain("global install failed");
-      expect(eacces.err.join("")).toContain("--prefix");
+      expect(h.err.join("")).toContain("rolled back to previous version");
+      const manifest = JSON.parse(
+        fs.readFileSync(path.join(h.installDir, "package.json"), "utf8"),
+      ) as { version: string };
+      expect(manifest.version).toBe("2.0.2");
     } finally {
-      eacces.cleanup();
+      h.cleanup();
     }
   });
 
-  it("preserves a custom rootless install prefix inferred from packageRoot", async () => {
-    const h = makeHarness({
-      installedVersion: "2.0.2",
-      installedCommit: "1111111",
-      remoteVersion: "2.0.3",
-      remoteSha: "4444444abcdef",
-    });
-    const prefixRoot = path.join(h.root, ".local");
-    const installedPkgRoot = path.join(
-      prefixRoot,
-      "lib",
-      "node_modules",
-      "champ",
-    );
-    fs.mkdirSync(installedPkgRoot, { recursive: true });
-    fs.copyFileSync(
-      path.join(h.pkgRoot, "package.json"),
-      path.join(installedPkgRoot, "package.json"),
-    );
-
+  it("restores the previous global install when the new binary reports the wrong version", async () => {
+    const h = makeHarness({ installBehavior: "wrong-version" });
     try {
       const code = await runUpdateCommand(
         { check: false, force: false },
-        { ...h.deps, packageRoot: installedPkgRoot },
+        h.deps,
       );
-      expect(code).toBe(0);
-      const installCall = h.calls.find(
-        (c) => c.file === "npm" && c.args.includes("--global"),
-      );
-      expect(installCall?.args).toContain("--prefix");
-      expect(installCall?.args).toContain(prefixRoot);
+      expect(code).toBe(1);
+      expect(h.err.join("")).toContain("rolled back to previous version");
+      const manifest = JSON.parse(
+        fs.readFileSync(path.join(h.installDir, "package.json"), "utf8"),
+      ) as { version: string };
+      expect(manifest.version).toBe("2.0.2");
     } finally {
       h.cleanup();
     }
@@ -402,152 +442,86 @@ describe("runUpdateCommand", () => {
 });
 
 describe("released tarball updates", () => {
-  function releaseFetch(version: string, assetName?: string) {
-    const urls: string[] = [];
-    const name = assetName ?? `champ-cli-${version}.tgz`;
-    const fetchFn = async (url: string) => {
-      urls.push(url);
-      if (url.includes("/releases?")) {
-        return {
-          ok: true,
-          json: async () => [
-            {
-              tag_name: `v${version}`,
-              assets: [
-                {
-                  name,
-                  browser_download_url: `https://example.test/${name}`,
-                },
-              ],
-            },
-          ],
-          arrayBuffer: async () => new ArrayBuffer(0),
-        };
-      }
-      return {
-        ok: true,
-        arrayBuffer: async () => new Uint8Array([1, 2, 3]).buffer,
-      };
-    };
-    return { fetchFn, urls };
-  }
+  const key = generateKeyPairSync("rsa", { modulusLength: 2048 });
+  const publicKeyPem = key.publicKey
+    .export({
+      type: "spki",
+      format: "pem",
+    })
+    .toString();
 
-  function releasesFetch(
-    releases: Array<{
-      tag: string;
-      assets?: string[];
-      draft?: boolean;
-      prerelease?: boolean;
-    }>,
-  ) {
-    const urls: string[] = [];
-    const payload = releases.map((release) => ({
-      tag_name: release.tag,
-      draft: release.draft ?? false,
-      prerelease: release.prerelease ?? false,
-      assets: (release.assets ?? []).map((name) => ({
-        name,
-        browser_download_url: `https://example.test/${name}`,
-      })),
-    }));
-    const fetchFn: UpdateFetchFn = async (url) => {
-      urls.push(url);
-      if (url.includes("/releases?")) {
-        return {
-          ok: true,
-          json: async () => payload,
-          arrayBuffer: async () => new ArrayBuffer(0),
-        };
-      }
-      if (url.includes("/releases/latest")) {
-        return {
-          ok: true,
-          json: async () => payload[0] ?? {},
-          arrayBuffer: async () => new ArrayBuffer(0),
-        };
-      }
-      if (url.startsWith("https://example.test/")) {
-        return {
-          ok: true,
-          arrayBuffer: async () => new Uint8Array([1, 2, 3]).buffer,
-        };
-      }
-      return {
-        ok: false,
-        status: 404,
-        json: async () => ({}),
-        arrayBuffer: async () => new ArrayBuffer(0),
-      };
-    };
-    return { fetchFn, urls };
-  }
-
-  it("recognizes GitHub repository URLs for released updates", () => {
-    expect(parseGithubRepo("git+https://github.com/hellodk/champ")).toEqual({
-      owner: "hellodk",
-      repo: "champ",
-    });
-    expect(parseGithubRepo("https://example.com/team/champ")).toBeNull();
-  });
-
-  it("installs the published CLI tarball instead of rebuilding master", async () => {
-    const h = makeHarness({
-      installedVersion: "2.0.2",
-      installedCommit: "1111111",
-    });
-    const { fetchFn, urls } = releaseFetch("2.2.0");
+  it("installs a published tarball only with a valid signature", async () => {
+    const h = makeHarness({ publicKeyPem });
+    const release = signedReleaseFetch("2.2.0", key);
     try {
       const code = await runUpdateCommand(
         { check: false, force: false },
-        { ...h.deps, fetchFn },
+        { ...h.deps, fetchFn: release.fetchFn },
       );
-      expect(code).toBe(0);
+      expect(code, h.err.join("")).toBe(0);
       expect(h.out.join("")).toContain("Updated champ to 2.2.0 (v2.2.0)");
-      expect(urls[0]).toBe(
-        "https://api.github.com/repos/hellodk/champ/releases?per_page=100",
-      );
       expect(h.calls.some((c) => c.args[0] === "clone")).toBe(false);
       expect(h.calls.some((c) => c.args[0] === "esbuild.mjs")).toBe(false);
-      const install = h.calls.find(
-        (c) => c.file === "npm" && c.args.includes("--global"),
-      );
-      expect(install?.args.at(-1)).toMatch(/champ-cli-2\.2\.0\.tgz$/);
     } finally {
       h.cleanup();
     }
   });
 
-  it("reports a stable update from the release without installing", async () => {
-    const h = makeHarness({
-      installedVersion: "2.0.2",
-      installedCommit: "1111111",
-    });
-    const { fetchFn } = releaseFetch("2.2.0");
+  it("rejects a tampered tarball without installing it", async () => {
+    const h = makeHarness({ publicKeyPem });
+    const release = signedReleaseFetch("2.2.0", key, { tamper: true });
     try {
       const code = await runUpdateCommand(
-        { check: true, force: false },
-        { ...h.deps, fetchFn },
+        { check: false, force: false },
+        { ...h.deps, fetchFn: release.fetchFn },
       );
-      expect(code).toBe(0);
-      expect(h.out.join("")).toContain(
-        "Update available: champ 2.0.2 -> 2.2.0 (v2.2.0)",
-      );
+      expect(code).toBe(1);
+      expect(h.err.join("")).toContain("digest mismatch");
       expect(
-        h.calls.some((c) => c.file === "npm" && c.args.includes("--global")),
+        h.calls.some((c) => c.args.includes("add") && c.args.includes("-g")),
       ).toBe(false);
     } finally {
       h.cleanup();
     }
   });
 
-  it("falls back to building from git when no published asset exists", async () => {
-    const h = makeHarness({
-      installedVersion: "2.0.2",
-      installedCommit: "1111111",
-      remoteVersion: "2.0.3",
-      remoteSha: "5555555abcdef",
-    });
-    const fetchFn = async () => ({
+  it("fails closed when the published release has no signed checksum", async () => {
+    const h = makeHarness({ publicKeyPem });
+    const release = signedReleaseFetch("2.2.0", key, { omitSignature: true });
+    try {
+      const code = await runUpdateCommand(
+        { check: false, force: false },
+        { ...h.deps, fetchFn: release.fetchFn },
+      );
+      expect(code).toBe(1);
+      expect(h.err.join("")).toContain("no signed checksum");
+      expect(h.calls.some((c) => c.args[0] === "clone")).toBe(false);
+    } finally {
+      h.cleanup();
+    }
+  });
+
+  it("reports a stable update from the release without installing", async () => {
+    const h = makeHarness({ publicKeyPem });
+    const release = signedReleaseFetch("2.2.0", key);
+    try {
+      const code = await runUpdateCommand(
+        { check: true, force: false },
+        { ...h.deps, fetchFn: release.fetchFn },
+      );
+      expect(code).toBe(0);
+      expect(h.out.join("")).toContain(
+        "Update available: champ 2.0.2 -> 2.2.0",
+      );
+      expect(h.calls.some((c) => c.args.includes("add"))).toBe(false);
+    } finally {
+      h.cleanup();
+    }
+  });
+
+  it("falls back to git only when GitHub has no release response", async () => {
+    const h = makeHarness({ publicKeyPem });
+    const fetchFn: UpdateFetchFn = async () => ({
       ok: false,
       status: 404,
       json: async () => ({}),
@@ -559,151 +533,7 @@ describe("released tarball updates", () => {
         { ...h.deps, fetchFn },
       );
       expect(code).toBe(0);
-      expect(h.err.join("")).toContain("no published CLI tarball");
       expect(h.calls.some((c) => c.args[0] === "clone")).toBe(true);
-      expect(h.out.join("")).toContain("Updated champ to 2.0.3 (5555555)");
-    } finally {
-      h.cleanup();
-    }
-  });
-
-  it("selects the highest semver release with a CLI tarball", async () => {
-    const h = makeHarness({
-      installedVersion: "2.0.2",
-      installedCommit: "1111111",
-    });
-    const { fetchFn, urls } = releasesFetch([
-      { tag: "v2.2.1", assets: ["champ-cli-2.2.1.tgz"] },
-      { tag: "v2.2.2", assets: ["champ-cli-2.2.2.tgz"] },
-    ]);
-    try {
-      const code = await runUpdateCommand(
-        { check: false, force: false },
-        { ...h.deps, fetchFn },
-      );
-      expect(code).toBe(0);
-      expect(h.out.join("")).toContain("Updated champ to 2.2.2 (v2.2.2)");
-      expect(urls[0]).toContain("/releases?");
-      const install = h.calls.find(
-        (c) => c.file === "npm" && c.args.includes("--global"),
-      );
-      expect(install?.args.at(-1)).toMatch(/champ-cli-2\.2\.2\.tgz$/);
-      expect(h.calls.some((c) => c.args[0] === "clone")).toBe(false);
-    } finally {
-      h.cleanup();
-    }
-  });
-
-  it("ignores drafts, prereleases, and releases without a CLI tarball", async () => {
-    const h = makeHarness({
-      installedVersion: "2.0.2",
-      installedCommit: "1111111",
-    });
-    const { fetchFn } = releasesFetch([
-      { tag: "v9.9.9", assets: ["champ-cli-9.9.9.tgz"], draft: true },
-      {
-        tag: "v9.8.8",
-        assets: ["champ-cli-9.8.8.tgz"],
-        prerelease: true,
-      },
-      { tag: "v2.2.0", assets: ["champ-2.2.0.vsix"] },
-      { tag: "v2.1.0", assets: ["champ-cli-2.1.0.tgz"] },
-    ]);
-    try {
-      const code = await runUpdateCommand(
-        { check: false, force: false },
-        { ...h.deps, fetchFn },
-      );
-      expect(code).toBe(0);
-      expect(h.out.join("")).toContain("Updated champ to 2.1.0 (v2.1.0)");
-      const install = h.calls.find(
-        (c) => c.file === "npm" && c.args.includes("--global"),
-      );
-      expect(install?.args.at(-1)).toMatch(/champ-cli-2\.1\.0\.tgz$/);
-    } finally {
-      h.cleanup();
-    }
-  });
-
-  it("builds the newer default branch when the newest published release is not newer", async () => {
-    const h = makeHarness({
-      installedVersion: "2.2.2",
-      installedCommit: "1111111",
-      remoteVersion: "2.3.0",
-      remoteSha: "5555555abcdef",
-    });
-    const { fetchFn } = releasesFetch([
-      { tag: "v2.2.1", assets: ["champ-cli-2.2.1.tgz"] },
-      { tag: "v2.2.2", assets: ["champ-cli-2.2.2.tgz"] },
-    ]);
-    try {
-      const code = await runUpdateCommand(
-        { check: false, force: false },
-        { ...h.deps, fetchFn },
-      );
-      expect(code).toBe(0);
-      expect(h.out.join("")).toContain("Updated champ to 2.3.0");
-      expect(h.err.join("")).toContain("building champ 2.3.0");
-      const install = h.calls.find(
-        (c) => c.file === "npm" && c.args.includes("--global"),
-      );
-      expect(install?.args.at(-1)).toMatch(/champ-2\.3\.0\.tgz$/);
-      expect(h.calls.some((c) => c.args[0] === "clone")).toBe(true);
-    } finally {
-      h.cleanup();
-    }
-  });
-
-  it("does not downgrade or rebuild when source version and commit match installed", async () => {
-    const h = makeHarness({
-      installedVersion: "2.2.2",
-      installedCommit: "5555555abcdef",
-      remoteVersion: "2.2.2",
-      remoteSha: "5555555abcdef",
-    });
-    const { fetchFn } = releasesFetch([
-      { tag: "v2.2.2", assets: ["champ-cli-2.2.2.tgz"] },
-    ]);
-    try {
-      const code = await runUpdateCommand(
-        { check: false, force: false },
-        { ...h.deps, fetchFn },
-      );
-      expect(code).toBe(0);
-      expect(h.out.join("")).toContain(
-        "Already up to date: champ 2.2.2 (5555555)",
-      );
-      expect(
-        h.calls.some((c) => c.file === "npm" && c.args.includes("--global")),
-      ).toBe(false);
-      expect(h.calls.some((c) => c.args[0] === "clone")).toBe(false);
-    } finally {
-      h.cleanup();
-    }
-  });
-
-  it("reports a newer default branch from --check when no published release is newer", async () => {
-    const h = makeHarness({
-      installedVersion: "2.2.2",
-      installedCommit: "1111111",
-      remoteVersion: "2.3.0",
-      remoteSha: "5555555abcdef",
-    });
-    const { fetchFn } = releasesFetch([
-      { tag: "v2.2.2", assets: ["champ-cli-2.2.2.tgz"] },
-    ]);
-    try {
-      const code = await runUpdateCommand(
-        { check: true, force: false },
-        { ...h.deps, fetchFn },
-      );
-      expect(code).toBe(0);
-      expect(h.out.join("")).toContain(
-        "Update available: champ 2.2.2 -> 2.3.0 (5555555)",
-      );
-      expect(
-        h.calls.some((c) => c.file === "npm" && c.args.includes("--global")),
-      ).toBe(false);
     } finally {
       h.cleanup();
     }

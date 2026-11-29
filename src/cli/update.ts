@@ -11,6 +11,7 @@ import { execFileSync } from "node:child_process";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
+import { verifySignedChecksum } from "./update-signing";
 
 declare const __CHAMP_BUILD_COMMIT__: string | undefined;
 
@@ -24,10 +25,15 @@ export interface UpdateCommandOptions {
   prefix?: string;
 }
 
+export interface ExecOptions {
+  cwd: string;
+  env?: Record<string, string | undefined>;
+}
+
 export type ExecFn = (
   file: string,
   args: string[],
-  opts: { cwd: string },
+  opts: ExecOptions,
 ) => string;
 
 export interface UpdateFetchResponse {
@@ -59,6 +65,9 @@ export interface UpdateDeps {
     opts: { recursive: boolean; force: boolean },
   ) => void;
   tmpdir?: () => string;
+  homedir?: () => string;
+  renameSync?: (from: string, to: string) => void;
+  publicKeyPem?: string;
 }
 
 interface PackageManifest {
@@ -111,22 +120,30 @@ interface ReleaseTarget {
   version: string;
   assetName: string;
   assetUrl: string;
+  checksumUrl: string;
+  signatureUrl: string;
+}
+
+interface ReleaseLookup {
+  target: ReleaseTarget | null;
+  /** GitHub returned releases, but none carried a signed checksum. */
+  unsigned: boolean;
 }
 
 async function fetchReleaseTarget(
   repo: { owner: string; repo: string },
   fetchFn: UpdateFetchFn,
-): Promise<ReleaseTarget | null> {
+): Promise<ReleaseLookup> {
   // `/releases/latest` follows GitHub's "latest" marker, which is not semver
   // ordered. Select the highest stable release that actually carries a CLI
   // tarball so a stale marker cannot hide a newer published artifact.
   const response = await fetchFn(
     `https://api.github.com/repos/${repo.owner}/${repo.repo}/releases?per_page=100`,
   );
-  if (!response.ok) return null;
+  if (!response.ok) return { target: null, unsigned: false };
 
   const payload = await response.json();
-  if (!Array.isArray(payload)) return null;
+  if (!Array.isArray(payload)) return { target: null, unsigned: false };
 
   const candidates: Array<ReleaseTarget & { publishedAt: number }> = [];
   for (const item of payload) {
@@ -143,19 +160,21 @@ async function fetchReleaseTarget(
     const version = tag.replace(/^v/, "");
     if (!/^\d+\.\d+\.\d+/.test(version)) continue;
 
-    const assets = Array.isArray(release.assets) ? release.assets : [];
+    const assets: Array<{ name: string; browser_download_url: string }> =
+      Array.isArray(release.assets)
+        ? release.assets.filter(
+            (asset): asset is { name: string; browser_download_url: string } =>
+              Boolean(
+                asset &&
+                typeof asset === "object" &&
+                typeof (asset as { name?: unknown }).name === "string" &&
+                typeof (asset as { browser_download_url?: unknown })
+                  .browser_download_url === "string",
+              ),
+          )
+        : [];
     const candidate = assets
-      .filter(
-        (asset): asset is { name: string; browser_download_url: string } =>
-          Boolean(
-            asset &&
-            typeof asset === "object" &&
-            typeof (asset as { name?: unknown }).name === "string" &&
-            /\.(tgz|tar\.gz)$/.test((asset as { name: string }).name) &&
-            typeof (asset as { browser_download_url?: unknown })
-              .browser_download_url === "string",
-          ),
-      )
+      .filter((asset) => /\.(tgz|tar\.gz)$/.test(asset.name))
       .sort((a, b) =>
         a.name.startsWith("champ-cli-") === b.name.startsWith("champ-cli-")
           ? 0
@@ -165,6 +184,14 @@ async function fetchReleaseTarget(
       )[0];
     if (!candidate) continue;
 
+    const checksum = assets.find(
+      (asset) => asset.name === `${candidate.name}.sha256`,
+    );
+    const signature = assets.find(
+      (asset) => asset.name === `${candidate.name}.sha256.sig`,
+    );
+    if (!checksum || !signature) continue;
+
     const parsed = Date.parse(
       typeof release.published_at === "string" ? release.published_at : "",
     );
@@ -173,6 +200,8 @@ async function fetchReleaseTarget(
       version,
       assetName: candidate.name,
       assetUrl: candidate.browser_download_url,
+      checksumUrl: checksum.browser_download_url,
+      signatureUrl: signature.browser_download_url,
       publishedAt: Number.isFinite(parsed) ? parsed : 0,
     });
   }
@@ -182,12 +211,28 @@ async function fetchReleaseTarget(
       compareSemver(b.version, a.version) || b.publishedAt - a.publishedAt,
   );
   const best = candidates[0];
-  if (!best) return null;
+  if (!best) {
+    return {
+      target: null,
+      unsigned: payload.some(
+        (item) =>
+          item &&
+          typeof item === "object" &&
+          (item as { draft?: unknown }).draft !== true &&
+          (item as { prerelease?: unknown }).prerelease !== true,
+      ),
+    };
+  }
   return {
-    tag: best.tag,
-    version: best.version,
-    assetName: best.assetName,
-    assetUrl: best.assetUrl,
+    target: {
+      tag: best.tag,
+      version: best.version,
+      assetName: best.assetName,
+      assetUrl: best.assetUrl,
+      checksumUrl: best.checksumUrl,
+      signatureUrl: best.signatureUrl,
+    },
+    unsigned: false,
   };
 }
 
@@ -278,13 +323,10 @@ function formatExecError(err: unknown): string {
   return String(err);
 }
 
-function defaultExec(
-  file: string,
-  args: string[],
-  opts: { cwd: string },
-): string {
+function defaultExec(file: string, args: string[], opts: ExecOptions): string {
   return execFileSync(file, args, {
     cwd: opts.cwd,
+    env: opts.env ?? process.env,
     encoding: "utf8",
     stdio: ["ignore", "pipe", "pipe"],
   });
@@ -295,6 +337,101 @@ function inferInstallPrefix(packageRoot: string): string | undefined {
     path.resolve(packageRoot),
   );
   return match?.[1] || undefined;
+}
+
+function resolvePnpmCommand(exec: ExecFn, cwd: string): string[] {
+  try {
+    exec("pnpm", ["--version"], { cwd });
+    return ["pnpm"];
+  } catch {
+    return ["corepack", "pnpm"];
+  }
+}
+
+interface GlobalInstallInput {
+  exec: ExecFn;
+  exists: (target: string) => boolean;
+  rename: (from: string, to: string) => void;
+  rm: (target: string, opts: { recursive: boolean; force: boolean }) => void;
+  env: NodeJS.ProcessEnv;
+  packageRoot: string;
+  prefix: string;
+  tarballPath: string;
+  targetVersion: string;
+  stdout: (text: string) => void;
+  stderr: (text: string) => void;
+}
+
+/**
+ * Install into an isolated pnpm global dir. The previous global dir is held as
+ * a sibling and restored if the new binary cannot report the target version.
+ */
+function installWithRollback(input: GlobalInstallInput): void {
+  const {
+    exec,
+    exists,
+    rename,
+    rm,
+    env,
+    packageRoot,
+    prefix,
+    tarballPath,
+    targetVersion,
+    stderr,
+  } = input;
+  const globalDir = path.join(prefix, "pnpm-global");
+  const binDir = path.join(prefix, "bin");
+  const backupDir = `${globalDir}.rollback`;
+  const failedDir = `${globalDir}.failed`;
+  const hadInstall = exists(globalDir);
+  const childEnv: Record<string, string | undefined> = {
+    ...env,
+    PATH: `${binDir}${path.delimiter}${env.PATH ?? ""}`,
+  };
+  const opts = { cwd: packageRoot, env: childEnv };
+  const pnpm = resolvePnpmCommand(exec, packageRoot);
+
+  if (exists(backupDir)) rm(backupDir, { recursive: true, force: true });
+  if (hadInstall) rename(globalDir, backupDir);
+
+  try {
+    exec(
+      pnpm[0],
+      [
+        ...pnpm.slice(1),
+        "add",
+        "-g",
+        "--global-dir",
+        globalDir,
+        "--global-bin-dir",
+        binDir,
+        "--ignore-scripts",
+        tarballPath,
+      ],
+      opts,
+    );
+    const binary = path.join(binDir, "champ");
+    if (exists(binary)) {
+      const version = exec(binary, ["--version"], opts);
+      if (!version.includes(targetVersion)) {
+        throw new Error(
+          `installed version mismatch: ${version.trim() || "(no output)"}`,
+        );
+      }
+    }
+    if (hadInstall) rm(backupDir, { recursive: true, force: true });
+  } catch (err) {
+    if (hadInstall) {
+      if (exists(failedDir)) rm(failedDir, { recursive: true, force: true });
+      if (exists(globalDir)) rename(globalDir, failedDir);
+      rename(backupDir, globalDir);
+      rm(failedDir, { recursive: true, force: true });
+    }
+    stderr(
+      `champ: global install failed${hadInstall ? "; rolled back to previous version" : ""}: ${formatExecError(err)}\n`,
+    );
+    throw err;
+  }
 }
 
 /** Check prerequisites and update (or report status for) the global CLI install. */
@@ -312,6 +449,8 @@ export async function runUpdateCommand(
   const mkdtemp = deps.mkdtempSync ?? fs.mkdtempSync;
   const rm = deps.rmSync ?? fs.rmSync;
   const tmpdir = deps.tmpdir ?? os.tmpdir;
+  const homedir = deps.homedir ?? os.homedir;
+  const rename = deps.renameSync ?? fs.renameSync;
   const env = deps.env ?? process.env;
   const nodeExecPath = deps.nodeExecPath ?? process.execPath;
   const packageRoot = deps.packageRoot ?? path.resolve(__dirname, "..");
@@ -369,11 +508,19 @@ export async function runUpdateCommand(
               "User-Agent": "champ-cli",
             },
           }));
-      let target: ReleaseTarget | null = null;
+      let lookup: ReleaseLookup = { target: null, unsigned: false };
       try {
-        target = await fetchReleaseTarget(githubRepo, fetchFn);
+        lookup = await fetchReleaseTarget(githubRepo, fetchFn);
       } catch {
-        target = null;
+        lookup = { target: null, unsigned: false };
+      }
+      const target = lookup.target;
+
+      if (lookup.unsigned && !options.check) {
+        stderr(
+          "champ: published release has no signed checksum; refusing to install an unsigned artifact.\n",
+        );
+        return 1;
       }
 
       if (
@@ -397,21 +544,46 @@ export async function runUpdateCommand(
             throw new Error(`download failed with HTTP ${download.status}`);
           }
           const tarballPath = path.join(releaseDir, target.assetName);
-          writeFile(tarballPath, Buffer.from(await download.arrayBuffer()));
+          const artifact = Buffer.from(await download.arrayBuffer());
+          writeFile(tarballPath, artifact);
+
+          const [checksumResponse, signatureResponse] = await Promise.all([
+            fetchFn(target.checksumUrl),
+            fetchFn(target.signatureUrl),
+          ]);
+          if (!checksumResponse.ok || !signatureResponse.ok) {
+            throw new Error(
+              `signed checksum download failed (${checksumResponse.status ?? "?"}/${signatureResponse.status ?? "?"})`,
+            );
+          }
+          const verified = verifySignedChecksum({
+            artifact,
+            checksum: Buffer.from(await checksumResponse.arrayBuffer()),
+            signature: Buffer.from(await signatureResponse.arrayBuffer()),
+            publicKeyPem: deps.publicKeyPem,
+          });
+          if (!verified.ok) {
+            throw new Error(verified.error ?? "signature verification failed");
+          }
 
           const resolvedPrefix =
-            options.prefix ?? inferInstallPrefix(packageRoot);
-          const installArgs = [
-            "install",
-            "--global",
-            "--force",
-            "--ignore-scripts",
-            "--no-audit",
-            "--no-fund",
-            ...(resolvedPrefix ? ["--prefix", resolvedPrefix] : []),
+            options.prefix ??
+            inferInstallPrefix(packageRoot) ??
+            env.CHAMP_PREFIX ??
+            path.join(homedir(), ".local");
+          installWithRollback({
+            exec,
+            exists,
+            rename,
+            rm,
+            env,
+            packageRoot: releaseDir,
+            prefix: resolvedPrefix,
             tarballPath,
-          ];
-          exec("npm", installArgs, { cwd: releaseDir });
+            targetVersion: target.version,
+            stdout,
+            stderr,
+          });
           stdout(`Updated champ to ${target.version} (${target.tag}).\n`);
           return 0;
         } catch (err) {
@@ -430,13 +602,11 @@ export async function runUpdateCommand(
     }
   }
 
-  for (const tool of ["git", "npm"] as const) {
-    try {
-      exec(tool, ["--version"], { cwd: packageRoot });
-    } catch {
-      stderr(`champ: missing required tool '${tool}' on PATH.\n`);
-      return 1;
-    }
+  try {
+    exec("git", ["--version"], { cwd: packageRoot });
+  } catch {
+    stderr("champ: missing required tool 'git' on PATH.\n");
+    return 1;
   }
 
   const targetRef = options.ref ?? "HEAD";
@@ -538,19 +708,14 @@ export async function runUpdateCommand(
       `[champ] building champ ${targetVersion} (${headShort}) [${currentVersion} -> ${targetVersion}]...\n`,
     );
     try {
+      const pnpm = resolvePnpmCommand(exec, cloneDir);
       exec(
-        "npm",
-        [
-          "install",
-          "--ignore-scripts",
-          "--no-audit",
-          "--no-fund",
-          "--no-package-lock",
-        ],
+        pnpm[0],
+        [...pnpm.slice(1), "install", "--frozen-lockfile", "--ignore-scripts"],
         { cwd: cloneDir },
       );
       exec(nodeExecPath, ["esbuild.mjs", "--production"], { cwd: cloneDir });
-      exec("npm", ["pack", "--ignore-scripts", "--pack-destination", workDir], {
+      exec(pnpm[0], [...pnpm.slice(1), "pack", "--pack-destination", workDir], {
         cwd: cloneDir,
       });
     } catch (err) {
@@ -560,33 +725,34 @@ export async function runUpdateCommand(
 
     const tgzName = readdir(workDir).find((name) => name.endsWith(".tgz"));
     if (!tgzName) {
-      stderr(`champ: npm pack did not produce a .tgz archive in ${workDir}.\n`);
+      stderr(
+        `champ: pnpm pack did not produce a .tgz archive in ${workDir}.\n`,
+      );
       return 1;
     }
     const tarballPath = path.join(workDir, tgzName);
 
-    const resolvedPrefix = options.prefix ?? inferInstallPrefix(packageRoot);
-    const installArgs = [
-      "install",
-      "--global",
-      "--force",
-      "--ignore-scripts",
-      "--no-audit",
-      "--no-fund",
-      ...(resolvedPrefix ? ["--prefix", resolvedPrefix] : []),
-      tarballPath,
-    ];
+    const resolvedPrefix =
+      options.prefix ??
+      inferInstallPrefix(packageRoot) ??
+      env.CHAMP_PREFIX ??
+      path.join(homedir(), ".local");
     stderr(`[champ] installing ${tgzName}...\n`);
     try {
-      exec("npm", installArgs, { cwd: workDir });
-    } catch (err) {
-      const msg = formatExecError(err);
-      stderr(`champ: global install failed: ${msg}\n`);
-      if (/EACCES|permission denied/i.test(msg)) {
-        stderr(
-          `champ: hint — pass --prefix <writable-dir> or configure a user npm prefix (npm config set prefix ~/.npm-global).\n`,
-        );
-      }
+      installWithRollback({
+        exec,
+        exists,
+        rename,
+        rm,
+        env,
+        packageRoot: workDir,
+        prefix: resolvedPrefix,
+        tarballPath,
+        targetVersion,
+        stdout,
+        stderr,
+      });
+    } catch {
       return 1;
     }
 
