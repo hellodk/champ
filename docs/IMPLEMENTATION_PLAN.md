@@ -6,8 +6,8 @@ No capability work starts until this document is committed.
 
 ## 1. Scope and priorities
 
-The goal is a production-quality standalone `champ` CLI that is competitive with
-Claude Code, OpenCode, Pi, Aider and Cline while preserving the VS Code extension.
+The goal is a production-quality standalone `champ` CLI while preserving the
+VS Code extension.
 The non-negotiable priorities are:
 
 1. Coding reliability.

@@ -18,8 +18,30 @@ export interface TraceContext {
 
 const TRACEPARENT_RE = /^00-([0-9a-f]{32})-([0-9a-f]{16})-([0-9a-f]{2})$/;
 
+/** Explicit runId → traceId correlation; never derive IDs from runId text. */
+const runTraceIds = new Map<string, string>();
+
 function hex(bytes: number): string {
   return randomBytes(bytes).toString("hex");
+}
+
+/** Trace id assigned to a run, stable across every span of that run. */
+export function getTraceIdForRun(runId: string): string {
+  const existing = runTraceIds.get(runId);
+  if (existing) return existing;
+  const traceId = hex(16);
+  runTraceIds.set(runId, traceId);
+  return traceId;
+}
+
+/** New span context on the run's trace, with a fresh random span id. */
+export function getOrCreateTraceContextForRun(runId: string): TraceContext {
+  return make(getTraceIdForRun(runId), hex(8));
+}
+
+/** Test helper: forget all run → trace mappings. */
+export function clearRunTraceMappings(): void {
+  runTraceIds.clear();
 }
 
 function make(traceId: string, spanId: string): TraceContext {

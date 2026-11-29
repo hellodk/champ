@@ -9,6 +9,8 @@ export interface EditSummary {
 
 export interface EditSummaryMessage {
   type: "editSummary";
+  /** Host-generated batch id used to scope hunk-level accept/reject state. */
+  batchId?: string;
   edits: EditSummary[];
 }
 

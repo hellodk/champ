@@ -39,13 +39,16 @@ export interface ToolLoopResult {
 
 const MAX_ITERATIONS = 4;
 
-/** Tools safe to run concurrently (read-only, no side effects). */
+/** Upper bound on simultaneous read-only tool executions. */
+const MAX_PARALLEL_READ_TOOLS = 4;
+
+/** Tools safe to run concurrently (read-only, registered snake_case names). */
 const READ_ONLY_TOOLS = new Set([
-  "read-file",
-  "grep-search",
-  "file-search",
-  "list-directory",
-  "codebase-search",
+  "read_file",
+  "grep_search",
+  "file_search",
+  "list_directory",
+  "codebase_search",
 ]);
 
 /**
@@ -415,17 +418,40 @@ export class ToolCallingLoop {
       };
 
       if (allReadOnly && pendingToolCalls.length > 1) {
-        // All tools are read-only — run concurrently
-        const results = await Promise.allSettled(
-          pendingToolCalls.map((tc) => executeOne(tc)),
+        // All tools are read-only — run concurrently, but never more than
+        // MAX_PARALLEL_READ_TOOLS at once so a model cannot open dozens of
+        // file handles or saturate the shared tool backend in one turn.
+        const results: Array<PromiseSettledResult<ContentBlock>> = new Array(
+          pendingToolCalls.length,
         );
-        for (const r of results) {
+        let nextIndex = 0;
+        const worker = async (): Promise<void> => {
+          while (nextIndex < pendingToolCalls.length) {
+            const idx = nextIndex++;
+            try {
+              results[idx] = {
+                status: "fulfilled",
+                value: await executeOne(pendingToolCalls[idx]),
+              };
+            } catch (err) {
+              results[idx] = {
+                status: "rejected",
+                reason: err,
+              };
+            }
+          }
+        };
+        const workerCount = Math.min(
+          MAX_PARALLEL_READ_TOOLS,
+          pendingToolCalls.length,
+        );
+        await Promise.all(Array.from({ length: workerCount }, () => worker()));
+        for (let i = 0; i < results.length; i += 1) {
+          const r = results[i];
           if (r.status === "fulfilled") {
             toolResultBlocks.push(r.value);
           } else {
-            // Find the tool call that failed
-            const failedIdx = results.indexOf(r);
-            const tc = pendingToolCalls[failedIdx];
+            const tc = pendingToolCalls[i];
             toolResultBlocks.push({
               type: "tool_result",
               toolUseId: tc.id,

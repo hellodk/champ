@@ -68,16 +68,33 @@ export const createFileTool: Tool = {
       };
     }
 
-    // Protection against unintended overwrite
+    // Protection against unintended overwrite. In staging mode, the staged
+    // state of the file is authoritative: a staged delete means the path is
+    // free, while a staged create/edit means it is occupied this turn.
     let fileExists = false;
+    let originalContent: string | undefined;
     try {
-      fileExists = fs.existsSync(resolved);
-    } catch {
-      fileExists = false;
-    }
-    if (!fileExists && context.stagedEdits?.has(resolved)) {
+      originalContent = await fs.promises.readFile(resolved, "utf-8");
       fileExists = true;
+    } catch {
+      try {
+        fileExists = fs.existsSync(resolved);
+      } catch {
+        fileExists = false;
+      }
     }
+    const staged = context.stagedEdits;
+    const stagedHas = Boolean(
+      staged && typeof staged.has === "function" && staged.has(resolved),
+    );
+    const stagedDeleted = Boolean(
+      stagedHas &&
+      typeof staged?.isDeleted === "function" &&
+      staged.isDeleted(resolved),
+    );
+    const stagedPresent = stagedHas && !stagedDeleted;
+    if (stagedDeleted) fileExists = false;
+    if (stagedPresent) fileExists = true;
 
     if (fileExists && !overwrite) {
       return {
@@ -87,24 +104,31 @@ export const createFileTool: Tool = {
     }
 
     try {
-      const uri = vscode.Uri.file(resolved);
-      // Ensure parent directory exists.
-      const parent = path.dirname(resolved);
-      try {
-        await vscode.workspace.fs.createDirectory(vscode.Uri.file(parent));
-      } catch {
-        // Directory might already exist; ignore.
-      }
+      if (staged && typeof staged.stageCreate === "function") {
+        // One transaction: buffer the creation until the turn's flush.
+        staged.stageCreate(resolved, content, relativePath, originalContent);
+      } else {
+        const uri = vscode.Uri.file(resolved);
+        // Ensure parent directory exists.
+        const parent = path.dirname(resolved);
+        try {
+          await vscode.workspace.fs.createDirectory(vscode.Uri.file(parent));
+        } catch {
+          // Directory might already exist; ignore.
+        }
 
-      await vscode.workspace.fs.writeFile(
-        uri,
-        new TextEncoder().encode(content),
-      );
+        await vscode.workspace.fs.writeFile(
+          uri,
+          new TextEncoder().encode(content),
+        );
+      }
 
       context.auditLog?.record("file_edit", `create:${relativePath}`);
       return {
         success: true,
-        output: `Created ${relativePath}`,
+        output: staged?.stageCreate
+          ? `Staged create for ${relativePath} (will write when turn completes)`
+          : `Created ${relativePath}`,
         metadata: { filesCreated: [relativePath] },
       };
     } catch (err) {

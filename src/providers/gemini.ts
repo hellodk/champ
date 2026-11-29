@@ -26,10 +26,18 @@ const GEMINI_CONTEXT_WINDOWS: Record<string, number> = {
 
 const DEFAULT_CONTEXT_WINDOW = 1_048_576;
 
+/** Native tool-call arguments must be a JSON object on the StreamDelta contract. */
+function normalizeArguments(value: unknown): Record<string, unknown> {
+  return value !== null && typeof value === "object" && !Array.isArray(value)
+    ? (value as Record<string, unknown>)
+    : {};
+}
+
 export class GeminiProvider implements LLMProvider {
   readonly name = "gemini";
   readonly config: LLMProviderConfig;
   private _client: GoogleGenerativeAI | undefined;
+  private callCounter = 0;
 
   constructor(config: LLMProviderConfig) {
     this.config = config;
@@ -148,10 +156,16 @@ export class GeminiProvider implements LLMProvider {
             | { name: string; args: Record<string, unknown> }
             | undefined;
           if (fnCall) {
-            const id = `call_${Math.random().toString(36).slice(2, 11)}`;
+            // Gemini only sends the function name; the call id is generated
+            // here so it is always distinct from the tool name and per-call.
+            const id = `call_${Date.now().toString(36)}_${(this.callCounter++).toString(36)}`;
             yield {
               type: "tool_call_start",
-              toolCall: { id, name: fnCall.name, arguments: fnCall.args ?? {} },
+              toolCall: {
+                id,
+                name: fnCall.name,
+                arguments: normalizeArguments(fnCall.args),
+              },
             };
             yield { type: "tool_call_end", toolCallId: id };
           }
@@ -217,6 +231,21 @@ export class GeminiProvider implements LLMProvider {
       parts: Array<Record<string, unknown>>;
     }> = [];
 
+    // Gemini's functionResponse.name must be the function name, never the
+    // synthetic call id. Build the id → name map from prior assistant turns.
+    const toolNames = new Map<string, string>();
+    for (const msg of messages) {
+      if (msg.role !== "assistant") continue;
+      for (const call of msg.toolCalls ?? []) {
+        toolNames.set(call.id, call.name);
+      }
+      if (Array.isArray(msg.content)) {
+        for (const block of msg.content) {
+          if (block.type === "tool_use") toolNames.set(block.id, block.name);
+        }
+      }
+    }
+
     for (const msg of messages) {
       if (msg.role === "system") {
         const text = this.flattenContent(msg.content);
@@ -233,7 +262,8 @@ export class GeminiProvider implements LLMProvider {
           parts: [
             {
               functionResponse: {
-                name: msg.toolCallId ?? "tool",
+                name:
+                  (msg.toolCallId && toolNames.get(msg.toolCallId)) || "tool",
                 response: { content: this.flattenContent(msg.content) },
               },
             },
@@ -253,7 +283,10 @@ export class GeminiProvider implements LLMProvider {
       if (msg.toolCalls) {
         for (const call of msg.toolCalls) {
           parts.push({
-            functionCall: { name: call.name, args: call.arguments },
+            functionCall: {
+              name: call.name,
+              args: normalizeArguments(call.arguments),
+            },
           });
         }
       }

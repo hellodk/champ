@@ -270,6 +270,61 @@ describe("ToolRegistry permission profile enforcement", () => {
     expect(approval).not.toHaveBeenCalled();
   });
 
+  it("supervised profile still prompts when policy explicitly ALLOWs the tool", async () => {
+    const executed: string[] = [];
+    const registry = new ToolRegistry();
+    registry.register(tool("edit_file", executed));
+    const approval = vi.fn().mockResolvedValue(false);
+    const policy = new PolicyEngine({
+      user: [
+        {
+          scope: "user",
+          kind: "tool",
+          target: "edit_file",
+          decision: "ALLOW",
+        },
+      ],
+    });
+    const result = await registry.execute(
+      "edit_file",
+      {},
+      context({
+        permissionProfile: "supervised",
+        policy,
+        requestApproval: approval,
+      }),
+    );
+    expect(approval).toHaveBeenCalledTimes(1);
+    expect(result.success).toBe(false);
+    expect(executed).toEqual([]);
+  });
+
+  it("supervised profile prompts when a team-style sessionPolicy ALLOWs the tool", async () => {
+    const executed: string[] = [];
+    const registry = new ToolRegistry();
+    registry.register(tool("edit_file", executed));
+    const approval = vi.fn().mockResolvedValue(false);
+    const result = await registry.execute(
+      "edit_file",
+      {},
+      context({
+        permissionProfile: "supervised",
+        sessionPolicy: [
+          {
+            scope: "session",
+            kind: "tool",
+            target: "edit_file",
+            decision: "ALLOW",
+          },
+        ] as import("@/policy/engine").PolicyRule[],
+        requestApproval: approval,
+      }),
+    );
+    expect(approval).toHaveBeenCalledTimes(1);
+    expect(result.success).toBe(false);
+    expect(executed).toEqual([]);
+  });
+
   it("autonomous profile suppresses the approval prompt", async () => {
     const executed: string[] = [];
     const registry = new ToolRegistry();

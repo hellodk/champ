@@ -17,7 +17,10 @@ import * as os from "os";
 import { ProviderRegistry } from "./providers/registry";
 import { ProviderFactory } from "./providers/factory";
 import { RulesEngine } from "./rules/rules-engine";
-import { CheckpointManager } from "./checkpoints/checkpoint-manager";
+import {
+  CheckpointManager,
+  assertComplete,
+} from "./checkpoints/checkpoint-manager";
 import { ToolRegistry } from "./tools/registry";
 import { readFileTool } from "./tools/read-file";
 import { editFileTool } from "./tools/edit-file";
@@ -1654,9 +1657,10 @@ export async function activate(
       const openFiles = vscode.workspace.textDocuments
         .filter((d) => !d.isUntitled)
         .map((d) => vscode.workspace.asRelativePath(d.uri));
-      await checkpointManager.create(label, openFiles);
+      const created = await checkpointManager.create(label, openFiles);
+      assertComplete(created);
       void vscode.window.showInformationMessage(
-        `Champ: checkpoint "${label}" saved (${openFiles.length} saved file(s) — untitled files excluded).`,
+        `Champ: checkpoint "${label}" saved (${created.snapshots.length} of ${openFiles.length} saved file(s) — untitled files excluded).`,
       );
     }),
     vscode.commands.registerCommand("champ.indexWorkspace", async () => {
@@ -1751,7 +1755,8 @@ export async function activate(
       );
       if (!picked) return;
       try {
-        await checkpointManager.restore(picked.id);
+        const restored = await checkpointManager.restore(picked.id);
+        assertComplete(restored);
         void vscode.window.showInformationMessage(
           `Champ: restored to "${picked.label}".`,
         );
@@ -5014,6 +5019,7 @@ export async function activate(
         teamRunStore,
         runId,
         auditLog,
+        executionContext: { policy: policyEngine, auditLog },
       });
       return { runId };
     },
