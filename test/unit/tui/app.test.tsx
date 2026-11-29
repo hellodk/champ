@@ -159,9 +159,9 @@ describe("Ink TUI", () => {
     const view = render(<App runtime={runtime()} />);
     const frame = view.lastFrame() ?? "";
     expect(frame).toContain("CHAMP");
-    expect(frame).toContain("Chat");
-    expect(frame).toContain("Providers");
-    expect(frame).toContain("Config");
+    expect(frame).toContain("1 Ch…");
+    expect(frame).toContain("2 Pr…");
+    expect(frame).toContain("3 Co…");
     expect(frame).toContain("qwen3.5-4b");
     expect(frame).toContain("›");
   });
@@ -328,7 +328,7 @@ describe("Ink TUI", () => {
       const frame = view.lastFrame() ?? "";
       expect(frame).toContain("Approval Required");
       expect(frame).toContain("Run command: rm -rf /tmp/cache");
-      expect(frame).toContain("Press [y] Approve · [n/Esc] Deny");
+      expect(frame).toContain("[y] Approve · [n] Deny · default: Deny");
     });
     await new Promise((resolve) => setTimeout(resolve, 50));
     // Approve with 'y'
