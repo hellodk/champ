@@ -314,6 +314,7 @@ export async function executeTurn({
     const maybeController = controller as unknown as {
       getProvider?: () => {
         name: string;
+        config?: { baseUrl?: string };
         modelInfo: () => {
           id?: string;
           name: string;
@@ -346,6 +347,7 @@ export async function executeTurn({
         usage.outputTokens,
         usage.cacheReadTokens ?? usage.cachedInputTokens ?? 0,
         usage.cacheWriteTokens ?? 0,
+        providerObj?.config?.baseUrl,
       );
       costInfo = {
         usd: quote.usd,
