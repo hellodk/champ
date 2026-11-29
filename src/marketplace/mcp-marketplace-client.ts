@@ -1,4 +1,5 @@
 import type { MCPServerConfig } from "../mcp/mcp-client";
+import { readCappedJson } from "../utils/http-body-limits";
 
 export interface McpMarketplaceEntry {
   name: string;
@@ -16,6 +17,8 @@ export interface McpMarketplaceEntry {
 const DEFAULT_MCP_MANIFEST_URL =
   "https://raw.githubusercontent.com/hellodk/champ/master/marketplace/mcp-manifest.json";
 
+export const MAX_MARKETPLACE_RESPONSE_BYTES = 1024 * 1024;
+
 export class McpMarketplaceClient {
   constructor(
     private readonly manifestUrl: string = DEFAULT_MCP_MANIFEST_URL,
@@ -31,7 +34,7 @@ export class McpMarketplaceClient {
         signal: AbortSignal.timeout(10_000),
       });
       if (!res.ok) return [];
-      const data = (await res.json()) as unknown;
+      const data = await readCappedJson(res, MAX_MARKETPLACE_RESPONSE_BYTES);
       if (!Array.isArray(data)) return [];
       return (data as unknown[]).filter(isValidManifestEntry);
     } catch {
@@ -126,10 +129,14 @@ export async function isEmbeddingModelAvailable(
       signal: AbortSignal.timeout(3000),
     });
     if (!res.ok) return false;
-    const body = (await res.json()) as { models?: Array<{ name: string }> };
-    const models = body.models ?? [];
+    const parsed = await readCappedJson(res, MAX_MARKETPLACE_RESPONSE_BYTES);
+    if (!parsed || typeof parsed !== "object") return false;
+    const body = parsed as { models?: Array<{ name: string }> };
+    const models = Array.isArray(body.models) ? body.models : [];
     return models.some(
-      (m) => m.name === modelName || m.name.startsWith(`${modelName}:`),
+      (m) =>
+        typeof m?.name === "string" &&
+        (m.name === modelName || m.name.startsWith(`${modelName}:`)),
     );
   } catch {
     return false;

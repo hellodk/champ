@@ -45,10 +45,11 @@ describe("probeEmbeddingProvider", () => {
     // First fetch: /api/tags for isOllamaReachable → ok: true
     mockFetch.mockResolvedValueOnce({ ok: true });
     // Second fetch: /api/tags for isEmbeddingModelAvailable → model not present
-    mockFetch.mockResolvedValueOnce({
-      ok: true,
-      json: async () => ({ models: [{ name: "llama3" }] }),
-    });
+    mockFetch.mockResolvedValueOnce(
+      new Response(JSON.stringify({ models: [{ name: "llama3" }] }), {
+        status: 200,
+      }),
+    );
     const config: ChampConfig = {
       indexing: { embeddingModel: "nomic-embed-text" },
     };
@@ -60,12 +61,14 @@ describe("probeEmbeddingProvider", () => {
     // First fetch: /api/tags for isOllamaReachable → ok: true
     mockFetch.mockResolvedValueOnce({ ok: true });
     // Second fetch: /api/tags for isEmbeddingModelAvailable → model present
-    mockFetch.mockResolvedValueOnce({
-      ok: true,
-      json: async () => ({
-        models: [{ name: "nomic-embed-text:latest" }],
-      }),
-    });
+    mockFetch.mockResolvedValueOnce(
+      new Response(
+        JSON.stringify({
+          models: [{ name: "nomic-embed-text:latest" }],
+        }),
+        { status: 200 },
+      ),
+    );
     const config: ChampConfig = {
       indexing: { embeddingModel: "nomic-embed-text" },
     };

@@ -17,6 +17,14 @@
  */
 import { spawn, type ChildProcess } from "child_process";
 import type { McpAnalytics } from "./mcp-analytics";
+import {
+  validatePublicHttpUrlAsync,
+  type UrlGuardResult,
+} from "../utils/url-guard";
+import { appendCappedText } from "../utils/http-body-limits";
+
+const MAX_SSE_PARTIAL_LINE_BYTES = 64 * 1024;
+const MAX_SSE_EVENT_BYTES = 1024 * 1024;
 
 export type MCPServerAuth =
   | { type: "bearer"; token: string }
@@ -175,18 +183,33 @@ export class MCPSSEConnection {
         const decoder = new TextDecoder();
         let buf = "";
         this.reconnectAttempts = 0;
-        while (true) {
-          const { done, value } = await reader.read();
-          if (done) break;
-          buf += decoder.decode(value, { stream: true });
-          const lines = buf.split("\n");
-          buf = lines.pop() ?? "";
-          for (const line of lines) {
-            if (line.startsWith("data:")) {
-              const data = line.slice(5).trim();
-              if (data) this.handleSSEMessage(data);
+        try {
+          while (true) {
+            const { done, value } = await reader.read();
+            if (done) break;
+            buf = appendCappedText(
+              buf,
+              decoder.decode(value, { stream: true }),
+              MAX_SSE_PARTIAL_LINE_BYTES,
+            );
+            const lines = buf.split("\n");
+            buf = lines.pop() ?? "";
+            for (const line of lines) {
+              if (line.startsWith("data:")) {
+                const data = line.slice(5).trim();
+                if (Buffer.byteLength(data, "utf-8") > MAX_SSE_EVENT_BYTES) {
+                  this.error = "SSE event exceeds the 1MB body limit";
+                  continue;
+                }
+                if (data) this.handleSSEMessage(data);
+              }
             }
           }
+        } catch (err) {
+          await reader.cancel().catch(() => {});
+          throw err;
+        } finally {
+          reader.releaseLock();
         }
       } catch (err) {
         if ((err as Error).name === "AbortError") return;
@@ -291,8 +314,19 @@ export class MCPSSEConnection {
   }
 }
 
+export interface MCPClientManagerOptions {
+  /** Injected for tests; defaults to the shared public-URL guard. */
+  validateUrl?: (url: string) => Promise<UrlGuardResult>;
+}
+
 export class MCPClientManager {
   private connections = new Map<string, MCPConnection>();
+  private readonly validateUrl: (url: string) => Promise<UrlGuardResult>;
+
+  constructor(options: MCPClientManagerOptions = {}) {
+    this.validateUrl =
+      options.validateUrl ?? ((url) => validatePublicHttpUrlAsync(url));
+  }
 
   /** Called when a server process exits unexpectedly. Wired by McpRegistry. */
   onServerExit?: (serverName: string, code: number | null) => void;
@@ -323,6 +357,12 @@ export class MCPClientManager {
       if (!url) {
         throw new Error(
           `MCP server "${config.name}" requires a \`url\` field for SSE transport`,
+        );
+      }
+      const verdict = await this.validateUrl(url);
+      if (!verdict.ok) {
+        throw new Error(
+          `Refused MCP SSE URL for "${config.name}": ${verdict.reason}`,
         );
       }
       const sseConn = new MCPSSEConnection(url, config.auth);

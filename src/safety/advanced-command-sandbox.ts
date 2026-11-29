@@ -88,6 +88,46 @@ export class AdvancedCommandSandbox {
       denylist: config.denylist ?? [],
       allowedMCPServers: config.allowedMCPServers ?? [],
     };
+    AdvancedCommandSandbox.validateRegexPatterns(
+      this.config.allowlist,
+      this.config.denylist,
+    );
+  }
+
+  /**
+   * Fail at configuration load time rather than silently treating a broken
+   * regex as non-matching. A bad denylist pattern would otherwise allow the
+   * command it was meant to block.
+   */
+  private static validateRegexPatterns(
+    allowlist: string[] | undefined,
+    denylist: string[] | undefined,
+  ): void {
+    for (const [kind, patterns] of [
+      ["allowlist", allowlist],
+      ["denylist", denylist],
+    ] as const) {
+      if (patterns === undefined) continue;
+      if (!Array.isArray(patterns)) {
+        throw new Error(`Invalid ${kind}: expected an array of regex strings`);
+      }
+      for (let index = 0; index < patterns.length; index++) {
+        const pattern = patterns[index];
+        if (typeof pattern !== "string") {
+          throw new Error(
+            `Invalid ${kind} regex at index ${index}: expected a string`,
+          );
+        }
+        try {
+          new RegExp(pattern);
+        } catch (err) {
+          const message = err instanceof Error ? err.message : String(err);
+          throw new Error(
+            `Invalid ${kind} regex at index ${index}: "${pattern}" — ${message}`,
+          );
+        }
+      }
+    }
   }
 
   /**
@@ -361,24 +401,17 @@ export class AdvancedCommandSandbox {
   }
 
   /**
-   * Normalize command key for approval cache to prevent whitespace evasion.
-   */
-  private normalizeCommandKey(command: string): string {
-    return command.trim().replace(/\s+/g, " ");
-  }
-
-  /**
-   * Record user approval for a command.
+   * Record user approval for an exact command string.
    */
   recordApproval(command: string, approved: boolean): void {
-    this.approvalCache.set(this.normalizeCommandKey(command), approved);
+    this.approvalCache.set(command, approved);
   }
 
   /**
    * Check if approval is cached (true=approved, false=denied, null=not cached).
    */
   isApprovalCached(command: string): boolean | null {
-    const cached = this.approvalCache.get(this.normalizeCommandKey(command));
+    const cached = this.approvalCache.get(command);
     return cached ?? null;
   }
 
@@ -393,17 +426,23 @@ export class AdvancedCommandSandbox {
    * Load configuration from YAML file.
    */
   static loadConfigFromYaml(filePath: string): Partial<SandboxConfig> | null {
+    let loaded: unknown;
     try {
       const content = fs.readFileSync(filePath, "utf-8");
-      const loaded = yaml.load(content);
-      if (typeof loaded === "object" && loaded !== null) {
-        return loaded as Partial<SandboxConfig>;
-      }
-      return null;
+      loaded = yaml.load(content);
     } catch (err) {
       console.error("Failed to load YAML config:", err);
       return null;
     }
+    if (typeof loaded === "object" && loaded !== null) {
+      const config = loaded as Partial<SandboxConfig>;
+      AdvancedCommandSandbox.validateRegexPatterns(
+        config.allowlist,
+        config.denylist,
+      );
+      return config;
+    }
+    return null;
   }
 
   /**

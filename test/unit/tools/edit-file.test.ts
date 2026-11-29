@@ -157,4 +157,68 @@ describe("edit_file tool", () => {
       "Fuzzy matching disabled for large target snippets",
     );
   });
+
+  it("does not apply a fuzzy match without explicit opt-in", async () => {
+    const fileText = Array.from({ length: 7 }, (_, i) => `line ${i + 1}`).join(
+      "\n",
+    );
+    const fuzzyOld = fileText.replace("line 4", "line four");
+    const mockDoc = {
+      getText: () => fileText,
+      positionAt: (offset: number) => ({ line: 0, character: offset }),
+      uri: vscode.Uri.file("/test-workspace/fuzzy.ts"),
+    };
+    (
+      vscode.workspace.openTextDocument as ReturnType<typeof vi.fn>
+    ).mockResolvedValue(mockDoc);
+    (vscode.workspace.applyEdit as ReturnType<typeof vi.fn>).mockResolvedValue(
+      true,
+    );
+
+    const result = await editFileTool.execute(
+      { path: "fuzzy.ts", old_content: fuzzyOld, new_content: "replaced" },
+      context,
+    );
+
+    expect(result.success).toBe(false);
+    expect(result.output).toContain("Could not find");
+    expect(result.output).toContain("allow_fuzzy_match");
+    expect(vscode.workspace.applyEdit).not.toHaveBeenCalled();
+  });
+
+  it("applies a fuzzy match only after explicit opt-in and confirmation", async () => {
+    const fileText = Array.from({ length: 7 }, (_, i) => `line ${i + 1}`).join(
+      "\n",
+    );
+    const fuzzyOld = fileText.replace("line 4", "line four");
+    const mockDoc = {
+      getText: () => fileText,
+      positionAt: (offset: number) => ({ line: 0, character: offset }),
+      uri: vscode.Uri.file("/test-workspace/fuzzy.ts"),
+    };
+    (
+      vscode.workspace.openTextDocument as ReturnType<typeof vi.fn>
+    ).mockResolvedValue(mockDoc);
+    (vscode.workspace.applyEdit as ReturnType<typeof vi.fn>).mockResolvedValue(
+      true,
+    );
+
+    const result = await editFileTool.execute(
+      {
+        path: "fuzzy.ts",
+        old_content: fuzzyOld,
+        new_content: "replaced",
+        allow_fuzzy_match: true,
+      },
+      context,
+    );
+
+    expect(context.requestApproval).toHaveBeenCalledWith(
+      expect.stringContaining("fuzzy match"),
+      expect.objectContaining({ type: "diff" }),
+    );
+    expect(result.success).toBe(true);
+    expect(result.output).toContain("applied fuzzy match");
+    expect(vscode.workspace.applyEdit).toHaveBeenCalledTimes(1);
+  });
 });
