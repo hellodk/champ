@@ -19,7 +19,7 @@ export function ApprovalPanel({
       marginTop={1}
     >
       <Text bold color={palette.warning}>
-        Approval required
+        Approval Required
       </Text>
       <Text color={palette.text}>{description}</Text>
       <Text bold color={palette.accent}>
