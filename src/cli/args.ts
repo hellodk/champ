@@ -1,9 +1,10 @@
 /**
  * Argument parsing for the headless `champ` CLI (issue #136).
  *
- * Pure with respect to VS Code and the filesystem: mode detection (one-shot /
- * REPL / stdin-pipe / session listing) is decided here from argv plus whether
- * stdin is a TTY, so it can be unit-tested without spawning the binary.
+ * VS Code-free: mode detection (one-shot / REPL / stdin-pipe / session listing)
+ * is decided here from argv plus whether stdin is a TTY, so it can be
+ * unit-tested without spawning the binary. The only filesystem access is the
+ * safe cwd fallback for a deleted working directory.
  * Session ids are validated here too (issue #72) so a traversal attempt is a
  * usage error, not a filesystem call.
  */
@@ -17,6 +18,7 @@ import type { IndexCommand } from "./index-commands";
 import type { TeamCommand } from "./team-commands";
 import type { ReviewCommand } from "./review-commands";
 import { validateRepoOrRef, type UpdateCommandOptions } from "./update";
+import { safeCwd } from "../utils/safe-cwd";
 
 /** How the CLI should run: one task, the full-screen UI, a line REPL, or piped input. */
 export type CliMode = "oneshot" | "tui" | "repl" | "stdin" | "rpc";
@@ -287,7 +289,7 @@ export function parseCliArgs(
     indexRebuild: false,
     indexClear: false,
     indexWatch: false,
-    cwd: env.cwd ?? process.cwd(),
+    cwd: env.cwd ?? safeCwd(),
   };
   const positionals: string[] = [];
   let explicitStdin = false;

@@ -28,6 +28,7 @@
  * Exit codes: 0 success, 1 agent/provider error, 2 usage/config error,
  * 130 aborted (SIGINT).
  */
+import "./utils/ensure-cwd";
 import * as fs from "fs";
 import * as path from "path";
 import { execFileSync } from "child_process";
