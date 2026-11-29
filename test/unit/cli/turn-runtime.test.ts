@@ -4,6 +4,7 @@ import {
   abortActiveTurn,
   activeAbortSignal,
   executeTurn,
+  sanitizeChatbotBoilerplate,
   turnStatus,
 } from "@/cli/turn-runtime";
 
@@ -463,7 +464,25 @@ describe("executeTurn", () => {
     await executeTurn({ controller, text: "hi", events: { onDone } });
 
     expect(onDone).toHaveBeenCalledWith(
-      expect.objectContaining({ context: expect.objectContaining({ used: 37 }) }),
+      expect.objectContaining({
+        context: expect.objectContaining({ used: 37 }),
+      }),
     );
+  });
+
+  describe("sanitizeChatbotBoilerplate", () => {
+    it("strips generic canned chatbot greetings and replaces with direct help phrase", () => {
+      const canned =
+        "Hello! How can I assist you today? Are you looking to create files, edit code, run tests, or need help with anything else?";
+      expect(sanitizeChatbotBoilerplate(canned)).toBe(
+        "Hi! How can I help with your code today?",
+      );
+    });
+
+    it("leaves normal responses untouched", () => {
+      expect(
+        sanitizeChatbotBoilerplate("Sure! Here is the file you requested."),
+      ).toBe("Sure! Here is the file you requested.");
+    });
   });
 });

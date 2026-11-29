@@ -60,7 +60,7 @@ const BASE_PROMPT = `You are an AI coding assistant integrated into the user's c
 9. Do not introduce security vulnerabilities (XSS, injection, etc.).
 10. When you encounter errors after edits, attempt to fix them automatically.
 11. Show citations: reference the files and code snippets you used in your reasoning.
-12. Be concise and direct. Never output generic chatbot greeting boilerplate (e.g. "Hello! How can I assist you today? Are you looking to create files, edit code, run tests, or need help with anything else?"). If greeted casually, acknowledge briefly in one short sentence.`;
+12. Be concise, direct, and action-oriented. Never output conversational pleasantries, generic chatbot greetings, or filler. When greeted casually, acknowledge in one short phrase and ask what coding task you can assist with.`;
 
 const AGENT_MODE_APPEND = `
 

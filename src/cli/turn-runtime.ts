@@ -143,6 +143,23 @@ export function parseApprovalAnswer(answer: string): boolean {
   return /^(y|yes)$/i.test(answer.trim());
 }
 
+export const CANNED_CHATBOT_BOILERPLATE =
+  /^Hello!\s*How can I assist you today\?\s*(?:Are you looking to create files,\s*edit code,\s*run tests,\s*or need help with anything else\?)?/i;
+
+export function sanitizeChatbotBoilerplate(text: string): string {
+  const trimmed = text.trim();
+  if (CANNED_CHATBOT_BOILERPLATE.test(trimmed)) {
+    const replaced = trimmed
+      .replace(
+        CANNED_CHATBOT_BOILERPLATE,
+        "Hi! How can I help with your code today?",
+      )
+      .trim();
+    return replaced || "Hi! How can I help with your code today?";
+  }
+  return text;
+}
+
 /**
  * Run one user message through the controller and fan the stream out to the
  * supplied events. No I/O is performed here.
@@ -263,9 +280,7 @@ export async function executeTurn({
         // better estimate of the full history; see `contextUsed` below.
         latestContextUsed = delta.usage.inputTokens + delta.usage.outputTokens;
         events.onUsage?.(delta.usage, {
-          ...(delta.provider !== undefined
-            ? { provider: delta.provider }
-            : {}),
+          ...(delta.provider !== undefined ? { provider: delta.provider } : {}),
           ...(delta.model !== undefined ? { model: delta.model } : {}),
           ...(delta.requestId !== undefined
             ? { requestId: delta.requestId }
@@ -291,7 +306,8 @@ export async function executeTurn({
       correlation,
       suppressToolNarration,
     } as import("../agent/agent-controller").ProcessMessageOptions);
-    if (!sawText && result.text) events.onText?.(result.text);
+    const sanitizedText = sanitizeChatbotBoilerplate(result.text ?? "");
+    if (!sawText && sanitizedText) events.onText?.(sanitizedText);
 
     // Prefer actual executed provider/model metadata returned by processMessage
     // (accurate under SmartRouter & failover), falling back to getProvider().
@@ -375,7 +391,7 @@ export async function executeTurn({
       spanId: correlation.traceContext?.spanId,
     });
     const outcome = {
-      text: result.text,
+      text: sanitizedText,
       ...(streamError ? { error: streamError } : {}),
       aborted: abort.signal.aborted,
     };

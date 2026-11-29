@@ -142,15 +142,15 @@ function lineDisplayText(line: TurnTranscriptLine): string {
     case "spacer":
       return " ";
     case "user_prompt":
-      return `❯ You  ${body}`;
+      return `┃ ${body}`;
     case "user_continuation":
-      return `       ${body}`;
+      return `┃ ${body}`;
     case "assistant_first":
-      return `◆ ${body}`;
+      return `  ${body}`;
     case "activity_running":
       return `  ⠋ ${body}${line.meta ? `  ${line.meta}` : ""}`;
     case "activity_summary":
-      return `  ${line.expanded ? "▾" : "▸"} ${body}${line.meta ? `  ${line.meta}` : ""}`;
+      return `  ${line.expanded ? "▾" : "+"} ${body}${line.meta ? `  ${line.meta}` : ""}`;
     case "activity_highlight":
       return `    ${body}`;
     case "activity_item":
@@ -159,6 +159,7 @@ function lineDisplayText(line: TurnTranscriptLine): string {
     case "reasoning":
       return `      ${body}`;
     case "turn_footer":
+      return `  Agent · ${body}`;
     case "error":
     case "notice":
     default:
@@ -188,7 +189,7 @@ function renderTurnLine(
       return (
         <Text key={line.id}>
           <Text bold color={palette.accent}>
-            {"❯ You  "}
+            {"┃ "}
           </Text>
           <Text bold color={palette.text}>
             {line.text}
@@ -197,16 +198,17 @@ function renderTurnLine(
       );
     case "user_continuation":
       return (
-        <Text key={line.id} color={palette.text}>
-          {`       ${line.text}`}
+        <Text key={line.id}>
+          <Text bold color={palette.accent}>
+            {"┃ "}
+          </Text>
+          <Text color={palette.text}>{line.text}</Text>
         </Text>
       );
     case "assistant_first":
       return (
         <Text key={line.id} color={palette.text}>
-          <Text bold color={palette.success}>
-            {"◆ "}
-          </Text>
+          {"  "}
           {renderMarkdownSegments(line, palette)}
         </Text>
       );
@@ -222,7 +224,7 @@ function renderTurnLine(
     case "activity_summary":
       return (
         <Text key={line.id} color={errorStatus ? palette.error : palette.muted}>
-          {`  ${line.expanded ? "▾" : "▸"} ${line.text}`}
+          {`  ${line.expanded ? "▾" : "+"} ${line.text}`}
           {line.meta ? (
             <Text color={palette.muted}>{`  ${line.meta}`}</Text>
           ) : null}
@@ -270,8 +272,12 @@ function renderTurnLine(
       );
     case "turn_footer":
       return (
-        <Text key={line.id} color={palette.muted}>
-          {`  ${line.text}`}
+        <Text key={line.id}>
+          {"  "}
+          <Text bold color={palette.accent}>
+            {"Agent"}
+          </Text>
+          <Text color={palette.muted}>{` · ${line.text}`}</Text>
         </Text>
       );
     case "error":
@@ -357,13 +363,12 @@ function transcriptGeometry(rows: string[]): {
   startRow: number;
   startColumn: number;
 } | null {
-  // "Sessions" also appears in the tab strip, so require the panel border.
-  const title = rows.findIndex((row) => row.includes("│ Session"));
+  // Strip ANSI style sequences before inspecting rendered panel borders/title.
+  const plainRows = rows.map((row) => row.replace(ANSI_STYLE, ""));
+  const title = plainRows.findIndex((row) => row.includes("│ Session"));
   if (title < 0) return null;
-  const border = rows[title]?.indexOf("│") ?? -1;
-  if (border < 0) return null;
-  // Title row (1-based = index + 1), then the first content row.
-  return { startRow: title + 2, startColumn: border + 3 };
+  const border = plainRows[title]?.indexOf("│") ?? -1;
+  return { startRow: title + 2, startColumn: border >= 0 ? border + 3 : 3 };
 }
 
 /**
@@ -2387,13 +2392,18 @@ export function App({ runtime }: { runtime: TuiRuntime }) {
                 ),
               )
             )}
-            <Text color={palette.muted}>
-              {`${
-                transcriptLines.length === 0
-                  ? "line 0 of 0"
-                  : `line ${transcriptStart + 1}-${transcriptEnd} of ${transcriptLines.length}${state.scrollOffset > 0 ? " (scrolled)" : ""}${state.unseen > 0 ? ` ↓ ${state.unseen} new` : ""}${state.truncated ? " (older turns trimmed)" : ""}`
-              } · verbosity: ${state.transcriptConfig.verbosity}`}
-            </Text>
+            {(transcriptLines.length === 0 ||
+              state.scrollOffset > 0 ||
+              state.unseen > 0 ||
+              state.transcriptConfig.verbosity !== "low") && (
+              <Text color={palette.muted}>
+                {`${
+                  transcriptLines.length === 0
+                    ? "line 0 of 0"
+                    : `line ${transcriptStart + 1}-${transcriptEnd} of ${transcriptLines.length}${state.scrollOffset > 0 ? " (scrolled)" : ""}${state.unseen > 0 ? ` ↓ ${state.unseen} new` : ""}${state.truncated ? " (older turns trimmed)" : ""}`
+                } · verbosity: ${state.transcriptConfig.verbosity}`}
+              </Text>
+            )}
           </Panel>
           {inspectedToolRecord && (
             <Panel title="Tool detail (Ctrl-E to close)" palette={palette}>
@@ -3045,12 +3055,11 @@ export function App({ runtime }: { runtime: TuiRuntime }) {
 }
 
 export async function runTui(runtime: TuiRuntime): Promise<void> {
-  // Alternate screen buffer (\x1b[?1049h). Mouse reporting
-  // (\x1b[?1002h + SGR \x1b[?1006h) lets the wheel scroll the transcript and
-  // tracks drag motion for visual text selection;
-  // most terminals still allow text selection with Shift+drag. Opt out with
-  // CHAMP_TUI_MOUSE=0 to keep plain click-drag selection.
-  const mouse = process.env.CHAMP_TUI_MOUSE !== "0";
+  // Alternate screen buffer (\x1b[?1049h). Terminal mouse capture is opt-in
+  // via CHAMP_TUI_MOUSE=1 so that terminals preserve native text selection and
+  // copy behaviour (click-drag highlight, Ctrl+Shift+C, Cmd+C, right-click copy)
+  // out of the box without hijacking mouse events.
+  const mouse = process.env.CHAMP_TUI_MOUSE === "1";
   const mouseOn = mouse ? "\x1b[?1002h\x1b[?1006h" : "";
   const mouseOff = mouse ? "\x1b[?1006l\x1b[?1002l\x1b[?1000l" : "";
   // Restore the terminal even on an abrupt exit, otherwise the shell keeps
