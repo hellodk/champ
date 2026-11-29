@@ -23,6 +23,17 @@ import {
 const MAX_EDIT_SIZE_BYTES = 10 * 1024 * 1024; // 10 MB
 const MAX_FUZZY_TARGET_CHARS = 2000;
 
+function fuzzyDisabledError(
+  relativePath: string,
+  text: string,
+  oldContent: string,
+): string {
+  return (
+    formatNotFoundError(relativePath, text, oldContent) +
+    "\n\nFuzzy matching is disabled. Re-read the file and supply exact old_content, or set allow_fuzzy_match: true to request a fuzzy edit."
+  );
+}
+
 export const editFileTool: Tool = {
   name: "edit_file",
   description:
@@ -41,6 +52,11 @@ export const editFileTool: Tool = {
       new_content: {
         type: "string",
         description: "New content to replace with",
+      },
+      allow_fuzzy_match: {
+        type: "boolean",
+        description:
+          "Opt in to finding a close match when old_content is not found exactly. The fuzzy target is shown for approval before any edit is applied.",
       },
     },
     required: ["path", "old_content", "new_content"],
@@ -63,6 +79,7 @@ export const editFileTool: Tool = {
     const relativePath = args.path as string;
     const oldContent = args.old_content as string;
     const newContent = args.new_content as string;
+    const allowFuzzy = args.allow_fuzzy_match === true;
 
     if (typeof oldContent !== "string" || typeof newContent !== "string") {
       return {
@@ -123,6 +140,12 @@ export const editFileTool: Tool = {
               `\n\n(Fuzzy matching disabled for large target snippets > ${MAX_FUZZY_TARGET_CHARS} chars to prevent unintended edits.)`,
           };
         }
+        if (!allowFuzzy) {
+          return {
+            success: false,
+            output: fuzzyDisabledError(relativePath, text, oldContent),
+          };
+        }
 
         const fuzzyMatch = findFuzzyMatch(text, oldContent);
         if (fuzzyMatch === null) {
@@ -134,6 +157,20 @@ export const editFileTool: Tool = {
         matchStart = fuzzyMatch.start;
         matchEnd = fuzzyMatch.end;
         const matchLine = text.slice(0, matchStart).split("\n").length;
+        const approved = await context.requestApproval(
+          `Apply a fuzzy match at line ${matchLine} in ${relativePath}? The exact old_content was not found, so this would edit a nearby block.`,
+          buildEditPreview(
+            text.slice(matchStart, matchEnd),
+            newContent,
+            relativePath,
+          ),
+        );
+        if (!approved) {
+          return {
+            success: false,
+            output: "Refused: fuzzy edit was not approved.",
+          };
+        }
         fuzzyWarning = `Note: exact match not found — applied fuzzy match at line ${matchLine}. Review carefully.`;
       } else {
         const secondIdx = text.indexOf(oldContent, firstIdx + 1);

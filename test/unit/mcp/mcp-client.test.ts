@@ -64,4 +64,22 @@ describe("MCPClientManager", () => {
     const servers = manager.getConnectedServers();
     expect(servers).toHaveLength(2);
   });
+
+  it("validates an SSE URL before opening any connection", async () => {
+    const validateUrl = vi.fn(async () => ({
+      ok: false as const,
+      reason: "Blocked private SSE target",
+    }));
+    const guarded = new MCPClientManager({ validateUrl });
+
+    await expect(
+      guarded.connect({
+        name: "sse-server",
+        transport: "sse",
+        url: "http://127.0.0.1:3000",
+      }),
+    ).rejects.toThrow("Blocked private SSE target");
+
+    expect(validateUrl).toHaveBeenCalledWith("http://127.0.0.1:3000");
+  });
 });

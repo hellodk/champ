@@ -325,4 +325,39 @@ restrictedEnvVars:
       ).not.toThrow();
     });
   });
+
+  describe("regex configuration validation", () => {
+    it("rejects an invalid allowlist regex at construction time", () => {
+      expect(
+        () =>
+          new AdvancedCommandSandbox({
+            workspacePath: tempDir,
+            allowedWorkspacePaths: [tempDir],
+            allowlist: ["["],
+          }),
+      ).toThrow('"["');
+    });
+
+    it("rejects an invalid denylist regex when loading YAML", () => {
+      const configPath = path.join(tempDir, ".champ", "bad-sandbox.yaml");
+      fs.mkdirSync(path.dirname(configPath), { recursive: true });
+      fs.writeFileSync(configPath, 'denylist:\n  - "["\n');
+
+      expect(() =>
+        AdvancedCommandSandbox.loadConfigFromYaml(configPath),
+      ).toThrow('"["');
+    });
+  });
+
+  describe("approval cache keys", () => {
+    it("does not reuse an approval for a whitespace-variant command", () => {
+      sandbox.recordApproval("npm   test", true);
+      expect(sandbox.isApprovalCached("npm test")).toBeNull();
+    });
+
+    it("does not reuse an approval for a trailing-whitespace variant", () => {
+      sandbox.recordApproval("npm test ", true);
+      expect(sandbox.isApprovalCached("npm test")).toBeNull();
+    });
+  });
 });

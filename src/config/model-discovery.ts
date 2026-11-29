@@ -7,8 +7,11 @@
  */
 import { resilientFetch } from "../providers/http-resilience";
 import { buildProbeUrl } from "../utils/probe-url";
+import { readCappedJson, readCappedText } from "../utils/http-body-limits";
 import { catalogEntry } from "./provider-catalog";
 import type { DiscoveredModel, Endpoint } from "./provider-model";
+
+export const MAX_PROVIDER_DISCOVERY_RESPONSE_BYTES = 1024 * 1024;
 
 const DEFAULT_REQUEST_TIMEOUT_MS = 5_000;
 const DEFAULT_DISCOVERY_DEADLINE_MS = 15_000;
@@ -275,7 +278,11 @@ export async function discoverModels(
           deps.fetch,
         );
         if (!res.ok) return [];
-        const body: unknown = await res.json();
+        const body = await readCappedJson(
+          res,
+          MAX_PROVIDER_DISCOVERY_RESPONSE_BYTES,
+        );
+        if (body === null) return [];
         const seenAt = deps.now();
         return entry.discovery === "ollama-tags"
           ? parseOllamaTags(body, seenAt)
@@ -406,8 +413,21 @@ export async function testEndpoint(
           };
         }
         let modelsCount: number | undefined;
+        const capped = await readCappedText(
+          res,
+          MAX_PROVIDER_DISCOVERY_RESPONSE_BYTES,
+        );
+        if (capped.truncated) {
+          return {
+            ok: false,
+            mode,
+            statusCode: res.status,
+            latencyMs,
+            error: "Response exceeds the provider response limit (1MB)",
+          };
+        }
         try {
-          const payload = (await res.json()) as Record<string, unknown>;
+          const payload = JSON.parse(capped.text) as Record<string, unknown>;
           if (Array.isArray(payload.models))
             modelsCount = payload.models.length;
           else if (Array.isArray(payload.data))

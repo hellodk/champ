@@ -307,6 +307,52 @@ describe("headless edit_file", () => {
     expect(readDisk("f.txt")).toBe("one\ntwo\n");
   });
 
+  it("does not apply a fuzzy match without explicit opt-in", async () => {
+    const fileText = Array.from({ length: 7 }, (_, i) => `line ${i + 1}`).join(
+      "\n",
+    );
+    const fuzzyOld = fileText.replace("line 4", "line four");
+    write("fuzzy.txt", fileText);
+
+    const res = await headlessEditFileTool.execute(
+      { path: "fuzzy.txt", old_content: fuzzyOld, new_content: "replaced" },
+      context,
+    );
+
+    expect(res.success).toBe(false);
+    expect(res.output).toContain("allow_fuzzy_match");
+    expect(readDisk("fuzzy.txt")).toBe(fileText);
+    expect(context.requestApproval).not.toHaveBeenCalled();
+  });
+
+  it("applies a fuzzy match after explicit opt-in and confirmation", async () => {
+    const fileText = Array.from({ length: 7 }, (_, i) => `line ${i + 1}`).join(
+      "\n",
+    );
+    const fuzzyOld = fileText.replace("line 4", "line four");
+    write("fuzzy.txt", fileText);
+    const requestApproval = vi.fn().mockResolvedValue(true);
+    const fuzzyCtx = makeContext({ requestApproval });
+
+    const res = await headlessEditFileTool.execute(
+      {
+        path: "fuzzy.txt",
+        old_content: fuzzyOld,
+        new_content: "replaced",
+        allow_fuzzy_match: true,
+      },
+      fuzzyCtx,
+    );
+
+    expect(requestApproval).toHaveBeenCalledWith(
+      expect.stringContaining("fuzzy match"),
+      expect.objectContaining({ type: "diff" }),
+    );
+    expect(res.success).toBe(true);
+    expect(res.output).toContain("applied fuzzy match");
+    expect(readDisk("fuzzy.txt")).toContain("replaced");
+  });
+
   it("rejects path traversal", async () => {
     const res = await headlessEditFileTool.execute(
       { path: TRAVERSAL, old_content: "a", new_content: "b" },

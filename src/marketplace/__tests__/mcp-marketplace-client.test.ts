@@ -1,6 +1,7 @@
 import { describe, it, expect, vi, afterEach } from "vitest";
 import {
   McpMarketplaceClient,
+  MAX_MARKETPLACE_RESPONSE_BYTES,
   buildMcpServerConfig,
   upsertMcpServer,
   isOllamaReachable,
@@ -31,10 +32,9 @@ const SAMPLE_ENTRY: McpMarketplaceEntry = {
 // ---------------------------------------------------------------------------
 describe("McpMarketplaceClient.fetchManifest", () => {
   it("returns parsed manifest on success", async () => {
-    mockFetch.mockResolvedValueOnce({
-      ok: true,
-      json: async () => [SAMPLE_ENTRY],
-    });
+    mockFetch.mockResolvedValueOnce(
+      new Response(JSON.stringify([SAMPLE_ENTRY]), { status: 200 }),
+    );
     const entries = await new McpMarketplaceClient().fetchManifest();
     expect(entries).toHaveLength(1);
     expect(entries[0].name).toBe("sqlite");
@@ -51,15 +51,24 @@ describe("McpMarketplaceClient.fetchManifest", () => {
   });
 
   it("returns empty array when response is not an array", async () => {
-    mockFetch.mockResolvedValueOnce({
-      ok: true,
-      json: async () => ({ foo: "bar" }),
-    });
+    mockFetch.mockResolvedValueOnce(
+      new Response(JSON.stringify({ foo: "bar" }), { status: 200 }),
+    );
+    expect(await new McpMarketplaceClient().fetchManifest()).toEqual([]);
+  });
+
+  it("rejects an oversized manifest without parsing it", async () => {
+    mockFetch.mockResolvedValueOnce(
+      new Response("x".repeat(MAX_MARKETPLACE_RESPONSE_BYTES + 1), {
+        status: 200,
+      }),
+    );
+
     expect(await new McpMarketplaceClient().fetchManifest()).toEqual([]);
   });
 
   it("uses custom URL when provided", async () => {
-    mockFetch.mockResolvedValueOnce({ ok: true, json: async () => [] });
+    mockFetch.mockResolvedValueOnce(new Response("[]", { status: 200 }));
     await new McpMarketplaceClient(
       "https://custom.com/mcp-manifest.json",
     ).fetchManifest();
@@ -157,26 +166,30 @@ describe("isOllamaReachable", () => {
 // ---------------------------------------------------------------------------
 describe("isEmbeddingModelAvailable", () => {
   it("returns true when exact model name is in the list", async () => {
-    mockFetch.mockResolvedValueOnce({
-      ok: true,
-      json: async () => ({ models: [{ name: "nomic-embed-text" }] }),
-    });
+    mockFetch.mockResolvedValueOnce(
+      new Response(JSON.stringify({ models: [{ name: "nomic-embed-text" }] }), {
+        status: 200,
+      }),
+    );
     expect(await isEmbeddingModelAvailable("nomic-embed-text")).toBe(true);
   });
 
   it("returns true when model name matches with a tag prefix", async () => {
-    mockFetch.mockResolvedValueOnce({
-      ok: true,
-      json: async () => ({ models: [{ name: "nomic-embed-text:latest" }] }),
-    });
+    mockFetch.mockResolvedValueOnce(
+      new Response(
+        JSON.stringify({ models: [{ name: "nomic-embed-text:latest" }] }),
+        { status: 200 },
+      ),
+    );
     expect(await isEmbeddingModelAvailable("nomic-embed-text")).toBe(true);
   });
 
   it("returns false when model is not in the list", async () => {
-    mockFetch.mockResolvedValueOnce({
-      ok: true,
-      json: async () => ({ models: [{ name: "llama3" }] }),
-    });
+    mockFetch.mockResolvedValueOnce(
+      new Response(JSON.stringify({ models: [{ name: "llama3" }] }), {
+        status: 200,
+      }),
+    );
     expect(await isEmbeddingModelAvailable("nomic-embed-text")).toBe(false);
   });
 });
