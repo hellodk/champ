@@ -23,7 +23,8 @@
  */
 import * as fs from "fs";
 import * as path from "path";
-import type { LLMMessage } from "../providers/types";
+import type { ContentBlock, LLMMessage } from "../providers/types";
+import { SecretScanner } from "../safety/secret-scanner";
 import { isValidSessionId } from "./ids";
 
 /** Sessions live in the workspace, next to checkpoints (gitignored). */
@@ -136,6 +137,56 @@ interface ParsedLog {
 
 function jsonLine(value: unknown): string {
   return `${JSON.stringify(value)}\n`;
+}
+
+const secretScanner = new SecretScanner();
+
+/** Redact free-text fields; ids, model names and binary image data stay intact. */
+function redactText(text: string): string {
+  return secretScanner.scan(text).redacted;
+}
+
+function redactRecord(
+  record: Record<string, unknown>,
+): Record<string, unknown> {
+  const out: Record<string, unknown> = {};
+  for (const [key, value] of Object.entries(record)) {
+    out[key] = typeof value === "string" ? redactText(value) : value;
+  }
+  return out;
+}
+
+function redactBlock(block: ContentBlock): ContentBlock {
+  switch (block.type) {
+    case "text":
+      return { ...block, text: redactText(block.text) };
+    case "tool_result":
+      return { ...block, content: redactText(block.content) };
+    case "tool_use":
+      return { ...block, input: redactRecord(block.input) };
+    default:
+      return { ...block };
+  }
+}
+
+/**
+ * Session logs are durable and may outlive the process, so secrets typed by
+ * the user or returned by a tool are stripped before the append. Caller-owned
+ * objects are never mutated.
+ */
+function redactMessage(message: LLMMessage): LLMMessage {
+  const safe: LLMMessage = { ...message };
+  safe.content =
+    typeof message.content === "string"
+      ? redactText(message.content)
+      : message.content.map(redactBlock);
+  if (message.toolCalls) {
+    safe.toolCalls = message.toolCalls.map((call) => ({
+      ...call,
+      arguments: redactRecord(call.arguments),
+    }));
+  }
+  return safe;
 }
 
 function optional<T extends string>(
@@ -430,15 +481,16 @@ export class SessionLog {
     if (messages.length === 0) return 0;
 
     const seq = ++this.records;
+    const safeMessages = messages.map(redactMessage);
     const record: MessagesRecord = {
       v: FILE_VERSION,
       kind: "messages",
       seq,
       at: Date.now(),
-      messages,
+      messages: safeMessages,
     };
     await fs.promises.appendFile(this.path, jsonLine(record), "utf8");
-    this.messages.push(...messages);
+    this.messages.push(...safeMessages);
     return messages.length;
   }
 
@@ -458,8 +510,11 @@ export class SessionLog {
       seq: ++this.records,
       at: Date.now(),
       upTo,
-      label: init.label?.trim() ? init.label.trim() : "checkpoint",
-      ...optional("summary", init.summary),
+      label: redactText(init.label?.trim() ? init.label.trim() : "checkpoint"),
+      ...optional(
+        "summary",
+        init.summary === undefined ? undefined : redactText(init.summary),
+      ),
     };
     const record: CheckpointRecord = {
       v: FILE_VERSION,

@@ -3,6 +3,7 @@
  * isolated per project/agent. Unknown pricing must never be recorded as free.
  */
 import { afterEach, describe, expect, it } from "vitest";
+import { spawn } from "child_process";
 import * as fs from "fs";
 import * as os from "os";
 import * as path from "path";
@@ -88,6 +89,43 @@ describe("FileBudgetLedger", () => {
     expect(
       beta.check({ ...usage, inputTokens: 5, outputTokens: 0 }).allowed,
     ).toBe(true);
+  });
+
+  it("does not lose increments when separate processes update the same key", async () => {
+    const dir = tempDir();
+    const file = path.join(dir, "ledger.json");
+    const worker = path.join(
+      process.cwd(),
+      "test/unit/config/fixtures/budget-ledger-worker.ts",
+    );
+    const viteNode = path.join(process.cwd(), "node_modules/.bin/vite-node");
+    const workers = Array.from(
+      { length: 4 },
+      () =>
+        new Promise<void>((resolve, reject) => {
+          const child = spawn(viteNode, [worker], {
+            cwd: process.cwd(),
+            env: { ...process.env, LEDGER_FILE: file, ITERATIONS: "25" },
+            stdio: ["ignore", "pipe", "pipe"],
+          });
+          let stderr = "";
+          child.stderr.on("data", (chunk) => {
+            stderr += String(chunk);
+          });
+          child.on("error", reject);
+          child.on("close", (code) => {
+            if (code === 0) resolve();
+            else reject(new Error(`ledger worker exited ${code}: ${stderr}`));
+          });
+        }),
+    );
+
+    await Promise.all(workers);
+    expect(new FileBudgetLedger(file).read("2026-01-01|default")).toEqual({
+      inputTokens: 100,
+      outputTokens: 0,
+      usd: 0,
+    });
   });
 
   it("fails closed when recording unknown pricing under a USD budget", () => {
