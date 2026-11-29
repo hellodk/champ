@@ -30,6 +30,20 @@ describe("CheckpointManager", () => {
     expect(checkpoint.snapshots[0].filePath).toBe("src/main.ts");
   });
 
+  it("aborts checkpoint creation when a file cannot be read for a non-missing reason", async () => {
+    const denied = Object.assign(new Error("Permission denied"), {
+      code: "EACCES",
+    });
+    (
+      vscode.workspace.fs.readFile as ReturnType<typeof vi.fn>
+    ).mockRejectedValue(denied);
+
+    await expect(
+      manager.create("Before edit", ["src/main.ts"]),
+    ).rejects.toThrow(/permission denied/i);
+    expect(manager.list()).toEqual([]);
+  });
+
   it("should restore files to checkpoint state", async () => {
     const original = new TextEncoder().encode("original");
     (
