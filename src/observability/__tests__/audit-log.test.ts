@@ -296,6 +296,20 @@ describe("AuditLog", () => {
     statSpy.mockRestore();
   });
 
+  it("redacts secrets from details before writing to disk", async () => {
+    const secret = "sk-ant-api03-redactedauditdetails";
+    await auditLog.initialize();
+    auditLog.record("tool_call", `tool=read_file args={"key":"${secret}"}`);
+    await auditLog.close();
+
+    const raw = fs.readFileSync(
+      path.join(tmpDir, ".champ", "audit.log"),
+      "utf-8",
+    );
+    expect(raw).not.toContain(secret);
+    expect(raw).toContain("[REDACTED]");
+  });
+
   // ── closeSync ─────────────────────────────────────────────────────────────
 
   it("closeSync() ends the stream without throwing", async () => {

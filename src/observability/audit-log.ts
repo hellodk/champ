@@ -12,6 +12,7 @@
 import * as fs from "fs";
 import * as path from "path";
 import * as crypto from "crypto";
+import { SecretScanner } from "../safety/secret-scanner";
 
 export type AuditActionType =
   | "file_edit"
@@ -45,6 +46,7 @@ export interface AuditVerification {
 export class AuditLog {
   private prevHash = "0".repeat(64); // genesis hash
   readonly logPath: string;
+  private readonly secretScanner = new SecretScanner();
   private readonly maxEntrySizeBytes = 500;
   /** Hard cap on the pre-init pending queue. Prevents unbounded growth if
    *  initialize() never completes (e.g. disk full or workspace root missing). */
@@ -128,6 +130,9 @@ export class AuditLog {
     sessionId?: string,
     traceId?: string,
   ): void {
+    // Sinks are the last line of defence: callers pass raw tool args, command
+    // text and paths, so redact here rather than trusting every call site.
+    details = this.secretScanner.scan(details).redacted;
     const validTraceId =
       traceId && /^[0-9a-f]{32}$/.test(traceId) ? traceId : undefined;
     if (!this.initialized) {
