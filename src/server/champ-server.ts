@@ -31,7 +31,11 @@ export interface ChampServerOptions {
   version?: string;
   /** Optional collector backing the GET /metrics exposition endpoint. */
   metrics?: MetricsCollector;
+  /** Token file location. Defaults to ~/.champ/server-token.txt. */
+  tokenPath?: string;
 }
+
+const TOKEN_PATTERN = /^[0-9a-f]{64}$/;
 
 export class ChampServer {
   private server?: http.Server;
@@ -43,7 +47,9 @@ export class ChampServer {
   constructor(private readonly options: ChampServerOptions) {
     this.port =
       options.port ?? parseInt(process.env["CHAMP_SERVER_PORT"] ?? "3148", 10);
-    this.tokenPath = path.join(os.homedir(), ".champ", "server-token.txt");
+    this.tokenPath =
+      options.tokenPath ??
+      path.join(os.homedir(), ".champ", "server-token.txt");
   }
 
   async start(): Promise<void> {
@@ -92,6 +98,8 @@ export class ChampServer {
     const providedBuf = Buffer.from(provided);
     const expectedBuf = Buffer.from(expected);
     const isValid =
+      provided.length > 0 &&
+      TOKEN_PATTERN.test(expected) &&
       providedBuf.length === expectedBuf.length &&
       crypto.timingSafeEqual(providedBuf, expectedBuf);
     if (!isValid) {
@@ -318,12 +326,14 @@ export class ChampServer {
         ).trim();
         // Ensure correct permissions even if file was created by an older version
         await fs.promises.chmod(this.tokenPath, 0o600).catch(() => {});
-        return token;
+        if (TOKEN_PATTERN.test(token)) return token;
+        // An empty or truncated token must never be treated as a valid secret.
       } catch {
-        const token = crypto.randomBytes(32).toString("hex");
-        await fs.promises.writeFile(this.tokenPath, token, { mode: 0o600 });
-        return token;
+        // No usable token file; generate one below.
       }
+      const token = crypto.randomBytes(32).toString("hex");
+      await fs.promises.writeFile(this.tokenPath, token, { mode: 0o600 });
+      return token;
     } catch {
       return crypto.randomBytes(32).toString("hex");
     }
