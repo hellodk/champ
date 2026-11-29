@@ -45,17 +45,32 @@ export const SUMMARISER_MARKER = "Summarize this conversation";
 /** Fallback when the provider returns nothing usable. */
 export const EMPTY_SUMMARY = "Earlier conversation context not available.";
 
+/** Keep both the start and the end of a long turn — file paths often land last. */
+function slicePreservingTail(text: string, limit = TURN_SLICE_CHARS): string {
+  if (text.length <= limit) return text;
+  const tail = Math.floor(limit * 0.3);
+  const head = Math.max(0, limit - tail - 32);
+  const dropped = text.length - limit;
+  return `${text.slice(0, head)} … [truncated ${dropped} chars] … ${text.slice(-tail)}`;
+}
+
 /** Flatten a message's content into a single string for the prompt. */
 function contentText(message: LLMMessage): string {
-  if (typeof message.content === "string") return message.content;
-  return message.content
+  if (typeof message.content === "string") {
+    return slicePreservingTail(message.content);
+  }
+  const parts = message.content
     .map((block) => {
       if (block.type === "text") return block.text;
       if (block.type === "tool_result") return block.content;
-      return "";
+      if (block.type === "tool_use") {
+        return `${block.name}(${block.id}): ${JSON.stringify(block.input)}`;
+      }
+      return "[image]";
     })
     .filter(Boolean)
     .join("\n");
+  return slicePreservingTail(parts);
 }
 
 /**
@@ -76,7 +91,7 @@ export function summariserPrompt(
   let omitted = 0;
   // Walk backwards so the newest turns survive the budget, then restore order.
   for (let index = dropped.length - 1; index >= 0; index -= 1) {
-    const line = `${dropped[index].role}: ${contentText(dropped[index]).slice(0, TURN_SLICE_CHARS)}`;
+    const line = `${dropped[index].role}: ${contentText(dropped[index])}`;
     if (used + line.length > maxPromptChars) {
       omitted = index + 1;
       break;

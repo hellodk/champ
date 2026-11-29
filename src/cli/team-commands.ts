@@ -36,6 +36,8 @@ export interface TeamCommandDeps {
   yes: boolean;
   /** Operator-set permission profile applied to every team agent's tools. */
   permissionProfile?: import("../policy/profiles").PermissionProfile;
+  /** Tool-call iteration cap forwarded to team agents. */
+  maxIterations?: number;
   /** Injectable for tests; defaults to real filesystem-backed components. */
   loader?: TeamLoader;
   runner?: TeamRunner;
@@ -231,6 +233,7 @@ export async function runTeamCommand(
     onApprovalRequired: (agentName: string) => approve(`agent ${agentName}`),
     requestApproval: (description: string) => approve(description),
     permissionProfile: deps.permissionProfile,
+    maxIterations: deps.maxIterations,
   };
 
   const state = await (async (): Promise<TeamRunState> => {

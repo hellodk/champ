@@ -140,6 +140,7 @@ export class TeamAgent implements Agent {
     ) => Promise<boolean>,
     private readonly _auditLog?: import("../observability/audit-log").AuditLog,
     private readonly permissionProfile?: import("../policy/profiles").PermissionProfile,
+    private readonly maxIterations?: number,
   ) {
     this.name = def.id;
     this.role = def.role;
@@ -291,6 +292,8 @@ export class TeamAgent implements Agent {
           permissionProfile: this.permissionProfile,
         },
         this.metrics,
+        undefined,
+        this.maxIterations,
       );
       const result = await loop.run(messages, this.streamCallback);
       this._auditLog?.record(
