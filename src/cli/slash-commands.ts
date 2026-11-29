@@ -623,17 +623,17 @@ export async function formatDoctorReport(
     return lines.join("\n");
   }
 
-  // Fallback checks
+  // No diagnostics callback: report context only, never a fabricated PASS.
   const provider = ctx.controller.getProvider();
   const lines: string[] = [
     "── Champ Doctor & System Health ──────────────────────────────────",
-    "Overall Status:    HEALTHY (PASS)",
+    "Overall Status:    NOT CHECKED",
     "",
-    "Checks:",
-    `  ✓ ok\tProvider\t${provider.name} configured (${provider.modelInfo().name})`,
-    `  ✓ ok\tWorkspace\t${ctx.workspace}`,
-    `  ✓ ok\tRate Table\tVersion ${PRICING_TABLE_VERSION} loaded`,
-    `  ✓ ok\tTool Registry\t${ctx.controller.getToolRegistry().getAll().length} tools loaded`,
+    "Context (no health checks were run):",
+    `  info\tProvider\t${provider.name} configured (${provider.modelInfo().name})`,
+    `  info\tWorkspace\t${ctx.workspace}`,
+    `  info\tRate Table\tVersion ${PRICING_TABLE_VERSION} loaded`,
+    `  info\tTool Registry\t${ctx.controller.getToolRegistry().getAll().length} tools loaded`,
     "──────────────────────────────────────────────────────────────────",
   ];
   return lines.join("\n");

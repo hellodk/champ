@@ -223,6 +223,75 @@ describe("executeTurn", () => {
     expect(activeAbortSignal()).toBeNull();
   });
 
+  it("tracks overlapping turns so a finished turn cannot orphan the other", async () => {
+    const first = { signal: undefined as AbortSignal | undefined };
+    const second = { signal: undefined as AbortSignal | undefined };
+    const releaseFirst = Promise.withResolvers<void>();
+    const releaseSecond = Promise.withResolvers<void>();
+    const makeController = (
+      seen: { signal?: AbortSignal },
+      gate: Promise<void>,
+    ) => {
+      const base = fakeController(seen, []);
+      return {
+        ...base,
+        async processMessage(
+          text: string,
+          opts: { abortSignal?: AbortSignal },
+        ) {
+          seen.signal = opts.abortSignal;
+          await gate;
+          return { text, toolCalls: [], aborted: false };
+        },
+      };
+    };
+
+    const runFirst = executeTurn({
+      controller: makeController(first, releaseFirst.promise),
+      text: "first",
+    });
+    await vi.waitFor(() => expect(first.signal).toBeDefined());
+    const runSecond = executeTurn({
+      controller: makeController(second, releaseSecond.promise),
+      text: "second",
+    });
+    await vi.waitFor(() => expect(second.signal).toBeDefined());
+
+    releaseFirst.resolve();
+    await runFirst;
+
+    expect(activeAbortSignal()).toBe(second.signal);
+    expect(abortActiveTurn()).toBe(true);
+    expect(second.signal?.aborted).toBe(true);
+
+    releaseSecond.resolve();
+    await runSecond;
+    expect(activeAbortSignal()).toBeNull();
+  });
+
+  it("emits a terminal failed event when the controller throws", async () => {
+    const onDone = vi.fn();
+    const controller = fakeController({}, []);
+    controller.processMessage = async () => {
+      throw new Error("boom");
+    };
+
+    const outcome = await executeTurn({
+      controller,
+      text: "hi",
+      events: { onDone },
+    });
+
+    expect(outcome.status).toBe("failed");
+    expect(onDone).toHaveBeenCalledWith(
+      expect.objectContaining({
+        status: "failed",
+        tools: 0,
+        usage: { inputTokens: 0, outputTokens: 0 },
+      }),
+    );
+  });
+
   it("accumulates turn tokens across multiple iterations while computing context from the final request", async () => {
     const base = fakeController({}, [
       {
@@ -313,6 +382,81 @@ describe("executeTurn", () => {
           remaining: 8300,
           percentUsed: 17,
         }),
+      }),
+    );
+  });
+
+  it("never reports context occupancy below the provider's reported usage", async () => {
+    let emit: ((delta: StreamDelta) => void) | undefined;
+    const controller = {
+      onStreamDelta(listener: (delta: StreamDelta) => void) {
+        emit = listener;
+        return () => {
+          emit = undefined;
+        };
+      },
+      async processMessage() {
+        emit?.({
+          type: "done",
+          usage: { inputTokens: 2870, outputTokens: 9 },
+        });
+        return {
+          text: "done",
+          toolCalls: [],
+          contextUsed: 11,
+          contextWindow: 8192,
+        };
+      },
+    };
+    const onDone = vi.fn();
+    await executeTurn({
+      controller,
+      text: "hi",
+      events: { onDone },
+    });
+    expect(onDone).toHaveBeenCalledWith(
+      expect.objectContaining({
+        usage: { inputTokens: 2870, outputTokens: 9 },
+        context: expect.objectContaining({ used: 2879, window: 8192 }),
+      }),
+    );
+  });
+
+  it("uses the controller history estimate after a multi-tool turn", async () => {
+    let emit: ((delta: StreamDelta) => void) | undefined;
+    const controller = {
+      onStreamDelta(listener: (delta: StreamDelta) => void) {
+        emit = listener;
+        return () => {
+          emit = undefined;
+        };
+      },
+      async processMessage() {
+        emit?.({
+          type: "tool_call_start",
+          toolCall: { id: "1", name: "read_file", arguments: { path: "x" } },
+        });
+        emit?.({
+          type: "done",
+          usage: { inputTokens: 1800, outputTokens: 42 },
+        });
+        return {
+          text: "done",
+          toolCalls: [],
+          contextUsed: 62,
+          contextWindow: 8192,
+        };
+      },
+    };
+    const onDone = vi.fn();
+    await executeTurn({
+      controller,
+      text: "hi",
+      events: { onDone },
+    });
+    expect(onDone).toHaveBeenCalledWith(
+      expect.objectContaining({
+        context: expect.objectContaining({ used: 62, window: 8192 }),
       }),
     );
   });

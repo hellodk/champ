@@ -19,6 +19,8 @@ export type AuditActionType =
   | "terminal_run"
   | "llm_call"
   | "tool_call"
+  | "agent_spawn"
+  | "agent_spawn_rejected"
   | "session_start"
   | "session_end";
 
@@ -49,6 +51,7 @@ export class AuditLog {
   /** Hard cap on the pre-init pending queue. Prevents unbounded growth if
    *  initialize() never completes (e.g. disk full or workspace root missing). */
   private readonly MAX_PENDING = 100;
+  private readonly fsync: (fd: number) => void;
   private stream?: fs.WriteStream;
   private pendingQueue: Array<{
     action: AuditActionType;
@@ -57,9 +60,20 @@ export class AuditLog {
     traceId?: string;
   }> = [];
   private initialized = false;
+  /** Records that could not be made durable; exported as a ops counter. */
+  private droppedRecordCount = 0;
 
-  constructor(workspaceRoot: string) {
+  constructor(
+    workspaceRoot: string,
+    fsync: (fd: number) => void = fs.fsyncSync,
+  ) {
     this.logPath = path.join(workspaceRoot, ".champ", "audit.log");
+    this.fsync = fsync;
+  }
+
+  /** Number of audit records lost before they could be written durably. */
+  get droppedRecords(): number {
+    return this.droppedRecordCount;
   }
 
   /** Genesis of the current log file (carried forward from a rotation). */
@@ -122,9 +136,12 @@ export class AuditLog {
     const validTraceId =
       traceId && /^[0-9a-f]{32}$/.test(traceId) ? traceId : undefined;
     if (!this.initialized) {
-      // Queue until stream is ready; drop silently once the cap is hit to
-      // prevent OOM if initialize() never completes (disk full, missing dir, etc.)
-      if (this.pendingQueue.length >= this.MAX_PENDING) return;
+      // Queue until stream is ready; count (rather than silently swallow)
+      // drops once the cap is hit so operators can alert on audit loss.
+      if (this.pendingQueue.length >= this.MAX_PENDING) {
+        this.droppedRecordCount++;
+        return;
+      }
       this.pendingQueue.push({
         action,
         details,
@@ -133,7 +150,10 @@ export class AuditLog {
       });
       return;
     }
-    if (!this.stream?.writable) return;
+    if (!this.stream?.writable) {
+      this.droppedRecordCount++;
+      return;
+    }
     this._writeEntry(action, details, sessionId, validTraceId);
   }
 
@@ -160,7 +180,17 @@ export class AuditLog {
     const entry: AuditEntry = { ...entryWithoutHash, hash };
     this.prevHash = hash;
 
-    this.stream!.write(JSON.stringify(entry) + "\n");
+    this.stream!.write(JSON.stringify(entry) + "\n", () => {
+      const fd = (this.stream as unknown as { fd?: number | null } | undefined)
+        ?.fd;
+      if (fd === undefined || fd === null) return;
+      try {
+        this.fsync(fd);
+      } catch {
+        // An fsync failure means the entry cannot be declared durable.
+        this.droppedRecordCount++;
+      }
+    });
   }
 
   async verify(): Promise<AuditVerification> {
@@ -257,7 +287,9 @@ export class AuditLog {
       s.on("error", () => undefined);
       s.end();
     }
-    // Pending entries at close time are discarded — acceptable for shutdown path.
+    // Pending entries at close time are discarded, and counted as loss.
+    this.droppedRecordCount += this.pendingQueue.length;
+    this.pendingQueue = [];
   }
 
   close(): Promise<void> {
@@ -268,7 +300,17 @@ export class AuditLog {
       }
       const stream = this.stream;
       this.stream = undefined;
-      stream.end(() => resolve());
+      stream.end(() => {
+        const fd = (stream as unknown as { fd?: number | null }).fd;
+        if (fd !== undefined && fd !== null) {
+          try {
+            this.fsync(fd);
+          } catch {
+            this.droppedRecordCount++;
+          }
+        }
+        resolve();
+      });
     });
   }
 }

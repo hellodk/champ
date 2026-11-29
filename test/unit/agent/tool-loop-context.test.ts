@@ -177,12 +177,10 @@ describe("ToolCallingLoop — context fitting (#138)", () => {
 
     // The second request is the one carrying the tool result.
     const request = chat.mock.calls[1][0] as LLMMessage[];
-    const blocks = request.flatMap((m) =>
-      Array.isArray(m.content) ? m.content : [],
-    );
-    const result = blocks.find((b) => b.type === "tool_result");
+    const result = request.find((m) => m.role === "tool");
     expect(result).toBeDefined();
-    const content = (result as { content: string }).content;
+    expect(result?.toolCallId).toBe("c1");
+    const content = result!.content as string;
 
     expect(content.length).toBeLessThanOrEqual(
       DEFAULT_TOOL_OUTPUT_BUDGET_CHARS,

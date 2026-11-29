@@ -130,3 +130,70 @@ describe("BudgetEnforcer", () => {
     expect(decision.reason).toMatch(/pricing|unknown/i);
   });
 });
+
+describe("endpoint locality affects pricing", () => {
+  it("does not price a remote openai-compatible endpoint as free", () => {
+    const quote = quoteCost(
+      "openai-compatible",
+      "paid-model",
+      1_000_000,
+      1_000_000,
+      0,
+      0,
+      "https://api.paid.example/v1",
+    );
+    expect(quote.known).toBe(false);
+    expect(quote.usd).toBeNull();
+  });
+
+  it("keeps loopback and LAN endpoints free", () => {
+    for (const baseUrl of [
+      "http://127.0.0.1:11434/v1",
+      "http://192.168.1.64:8030/v1",
+      "http://localhost:8030/v1",
+    ]) {
+      const quote = quoteCost(
+        "openai-compatible",
+        "local-model",
+        1_000_000,
+        1_000_000,
+        0,
+        0,
+        baseUrl,
+      );
+      expect(quote.known).toBe(true);
+      expect(quote.usd).toBe(0);
+    }
+  });
+
+  it("blocks a remote compatible endpoint under a USD budget", () => {
+    const budget = new BudgetEnforcer(
+      { maxUsdPerRun: 10 },
+      { now: () => Date.UTC(2026, 0, 1) },
+    );
+    const decision = budget.check({
+      provider: "openai-compatible",
+      model: "paid-model",
+      inputTokens: 10,
+      outputTokens: 10,
+      baseUrl: "https://api.paid.example/v1",
+    });
+    expect(decision.allowed).toBe(false);
+  });
+
+  it("allows a LAN endpoint under a USD budget", () => {
+    const budget = new BudgetEnforcer(
+      { maxUsdPerRun: 10 },
+      { now: () => Date.UTC(2026, 0, 1) },
+    );
+    expect(
+      budget.check({
+        provider: "openai-compatible",
+        model: "local-model",
+        inputTokens: 10,
+        outputTokens: 10,
+        baseUrl: "http://192.168.1.64:8030/v1",
+      }).allowed,
+    ).toBe(true);
+  });
+});

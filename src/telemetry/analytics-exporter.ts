@@ -26,8 +26,8 @@ export interface TelemetrySpan {
 export interface TelemetryEvent {
   runId: string;
   timestamp: string;
+  /** Stable pseudonymous id. Never a human-readable identifier. */
   userId: string;
-  userEmail?: string;
   sessionId: string;
   workspaceId: string;
   extensionVersion: string;
@@ -152,9 +152,6 @@ export class AnalyticsExporter {
             key: "run.duration_ms",
             value: { intValue: ev.report.totalDurationMs },
           },
-          ...(ev.userEmail && this.config.includeUserIdentity === true
-            ? [{ key: "user.email", value: { stringValue: ev.userEmail } }]
-            : []),
         ],
         status: { code: ev.report.success ? 1 : 2 },
       });

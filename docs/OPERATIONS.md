@@ -60,7 +60,7 @@ pnpm audit --audit-level=high                     # dependency audit (prefer pnp
 osv-scanner --lockfile=pnpm-lock.yaml             # transitive CVE scan
 semgrep --config=p/javascript --config=p/typescript --config=p/security-audit .
 gitleaks detect --source . --verbose              # secret scan
-npx license-checker --onlyAllow 'MIT;Apache-2.0;BSD-2-Clause;BSD-3-Clause;ISC;CC0-1.0;Python-2.0;Unlicense'
+pnpm dlx license-checker --onlyAllow 'MIT;Apache-2.0;BSD-2-Clause;BSD-3-Clause;ISC;CC0-1.0;Python-2.0;Unlicense'
 pnpm run lint && pnpm run check-types
 ```
 
@@ -96,16 +96,36 @@ GitHub Actions writes Check Runs, not commit statuses. The legacy endpoint there
 2. Run full verification:
    ```bash
    pnpm run check-types && pnpm run lint && pnpm test && pnpm run package
-   npx @vscode/vsce package --no-dependencies
+   pnpm dlx @vscode/vsce package --no-dependencies
    unzip -l champ-<version>.vsix | head -50   # verify dist/, webview-ui/dist/codicons/, media/icon.png; no node_modules or secrets
    code --install-extension ./champ-<version>.vsix --force
    ```
 
 ### Publish
 
-- **VS Code Marketplace**: create Azure DevOps PAT (All accessible orgs, **Marketplace → Manage**), register matching publisher ID (`champ-oss`), login (`npx @vscode/vsce login <publisher>`), then `npx @vscode/vsce publish --no-dependencies` (or via `scripts/champ release` / tagged CI workflow pushing `v*`).
-- **Open VSX** (VSCodium / Gitpod / Theia): create account & namespace at open-vsx.org, then `npx ovsx publish champ-<version>.vsix -p <OPEN_VSX_TOKEN>`.
+- **VS Code Marketplace**: create Azure DevOps PAT (All accessible orgs, **Marketplace → Manage**), register matching publisher ID (`champ-oss`), login (`pnpm dlx @vscode/vsce login <publisher>`), then `pnpm dlx @vscode/vsce publish --no-dependencies` (or via `scripts/champ release` / tagged CI workflow pushing `v*`).
+- **Open VSX** (VSCodium / Gitpod / Theia): create account & namespace at open-vsx.org, then `pnpm dlx ovsx publish champ-<version>.vsix -p <OPEN_VSX_TOKEN>`.
 
 ### Telemetry & Privacy Rules
 
-Respect `vscode.env.isTelemetryEnabled` and `champ.telemetry.enabled`; never transmit file contents, user names, or PII — only opaque hashes such as `vscode.env.machineId`.
+Respect `vscode.env.isTelemetryEnabled` and `champ.telemetry.enabled`; never transmit file contents, user names, or PII — only opaque machine-scoped hashes. `user.email` is never accepted as a telemetry field and is stripped from legacy events before export, even when `includeUserIdentity` is set.
+
+### Signed CLI releases
+
+The release workflow signs the `.sha256` file with the private key in the `RELEASE_SIGNING_KEY` repository secret and attaches both `.sha256` and `.sha256.sig` to the release. `champ update` verifies the detached signature against the public key compiled into `src/cli/update-signing.ts`, then checks the tarball digest. A missing, invalid or mismatched signature aborts the update; it never falls back to an unsigned artifact.
+
+To bootstrap or rotate the key, generate a pair, store only the private half in the repository secret, and commit the public half in `src/cli/update-signing.ts` in the same change:
+
+```bash
+openssl genpkey -algorithm RSA -pkeyopt rsa_keygen_bits:2048 -out /tmp/champ-release-signing.pem
+openssl pkey -in /tmp/champ-release-signing.pem -pubout
+gh secret set RELEASE_SIGNING_KEY < /tmp/champ-release-signing.pem
+```
+
+### Fleet isolation profile
+
+Set `CHAMP_REQUIRE_OS_ISOLATION=1` (see `deploy/fleet.env.example`) in CI and managed fleets. `run_terminal_cmd` then fails closed when verified bubblewrap isolation is unavailable instead of silently using the local backend.
+
+### Observability artifacts
+
+`deploy/prometheus/rules.yml` is the portable alert rule set (Watchdog, `champ_up == 0`, error rate and p99 latency). `deploy/k8s/servicemonitor.yaml` and `deploy/k8s/prometheusrule.yaml` wrap the same rules for Prometheus Operator. All three use the `/metrics` names emitted by `MetricsCollector.toPrometheus()`; standalone and docker-compose deployments can scrape the same endpoint with a static target.

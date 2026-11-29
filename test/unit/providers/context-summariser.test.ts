@@ -68,6 +68,35 @@ describe("summariserPrompt (#138)", () => {
     expect(summariserPrompt([message])).toContain("src/cli.ts:12");
   });
 
+  it("preserves tool calls, image markers and the tail of long results", () => {
+    const prompt = summariserPrompt([
+      {
+        role: "assistant",
+        content: [
+          {
+            type: "tool_use",
+            id: "c1",
+            name: "read_file",
+            input: { path: "src/entry.ts" },
+          },
+          {
+            type: "image",
+            imageData: "base64",
+            mimeType: "image/png",
+          },
+        ],
+      },
+      {
+        role: "tool",
+        toolCallId: "c1",
+        content: `${"x".repeat(500)} src/final-path.ts`,
+      },
+    ]);
+    expect(prompt).toContain("src/entry.ts");
+    expect(prompt).toContain("[image]");
+    expect(prompt).toContain("src/final-path.ts");
+  });
+
   it("caps each turn so one huge tool result cannot dominate", () => {
     const prompt = summariserPrompt([
       { role: "tool", content: "x".repeat(50_000) },

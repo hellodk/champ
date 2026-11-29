@@ -160,10 +160,9 @@ describe("TUI session and review screens (#148)", () => {
   it("documents the new controls in the help screen", async () => {
     const view = render(<App runtime={runtime()} />);
     await ready(view);
-    await tabTo(view, 5);
-    await tabTo(view, 1);
-    expect(view.lastFrame()).toContain("Sessions");
-    expect(view.lastFrame()).toContain("Review");
+    await tabTo(view, 3);
+    expect(view.lastFrame()).toContain("Sessions: type to filter");
+    expect(view.lastFrame()).toContain("Review: A accept, R reject");
     view.unmount();
   });
 });

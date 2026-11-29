@@ -6,6 +6,7 @@
  */
 import type {
   SharedMemory as ISharedMemory,
+  SubscribeResult,
   AgentOutput,
   AgentMessage,
 } from "./agents/types";
@@ -95,16 +96,37 @@ export class SharedMemory implements ISharedMemory {
     return this.state.has(`__channel:${channel}`);
   }
 
-  async subscribe(channel: string, timeoutMs: number): Promise<unknown> {
+  async subscribe(
+    channel: string,
+    timeoutMs: number,
+    signal?: AbortSignal,
+  ): Promise<SubscribeResult> {
+    const key = `__channel:${channel}`;
+    if (signal?.aborted) return { status: "aborted" };
+    if (this.state.has(key)) {
+      return { status: "ok", value: this.state.get(key) };
+    }
     const deadline = Date.now() + timeoutMs;
     let delay = 50;
     while (Date.now() < deadline) {
-      if (this.state.has(`__channel:${channel}`)) {
-        return this.state.get(`__channel:${channel}`);
+      await new Promise<void>((resolve) => {
+        if (signal?.aborted) return resolve();
+        const timer = setTimeout(() => {
+          signal?.removeEventListener("abort", onAbort);
+          resolve();
+        }, delay);
+        const onAbort = (): void => {
+          clearTimeout(timer);
+          resolve();
+        };
+        signal?.addEventListener("abort", onAbort, { once: true });
+      });
+      if (signal?.aborted) return { status: "aborted" };
+      if (this.state.has(key)) {
+        return { status: "ok", value: this.state.get(key) };
       }
-      await new Promise<void>((resolve) => setTimeout(resolve, delay));
       delay = Math.min(delay * 2, 2000);
     }
-    return null;
+    return { status: "timeout" };
   }
 }

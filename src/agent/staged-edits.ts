@@ -13,7 +13,7 @@
  * within the same turn without triggering a disk round-trip.
  */
 import * as fs from "fs/promises";
-import * as path from "path";
+import { atomicWriteFile } from "../utils/atomic-write";
 
 export interface StagedFileChange {
   /** Absolute path to the file. */
@@ -98,8 +98,7 @@ export class StagedEdits {
           existedBefore = false;
         }
 
-        await fs.mkdir(path.dirname(absolutePath), { recursive: true });
-        await fs.writeFile(absolutePath, current, "utf-8");
+        await atomicWriteFile(absolutePath, current);
 
         applied.push({
           absolutePath,
@@ -125,7 +124,7 @@ export class StagedEdits {
         const item = applied[i];
         try {
           if (item.existedBefore) {
-            await fs.writeFile(item.absolutePath, item.original, "utf-8");
+            await atomicWriteFile(item.absolutePath, item.original);
           } else {
             await fs.unlink(item.absolutePath);
           }

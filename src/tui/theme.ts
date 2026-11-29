@@ -49,7 +49,30 @@ export const PALETTES: Record<ThemeName, Palette> = {
   },
 };
 
+/** Palette used when NO_COLOR is set: no SGR colour codes are emitted. */
+export const NO_COLOR_PALETTE: Palette = {
+  accent: "",
+  success: "",
+  warning: "",
+  error: "",
+  muted: "",
+  highlight: "",
+  surface: "",
+  text: "",
+  border: "",
+  panelTitle: "",
+};
+
 export type ThemeEnv = Record<string, string | undefined>;
+
+/** Resolve the actual palette, honouring NO_COLOR at paint time. */
+export function paletteFor(
+  theme: ThemeName,
+  env: ThemeEnv = process.env,
+): Palette {
+  if (env.NO_COLOR && env.NO_COLOR !== "0") return NO_COLOR_PALETTE;
+  return PALETTES[theme];
+}
 
 /** Parse the reply to an OSC 11 terminal-background query. */
 export function parseOsc11Response(input: string | null): ThemeName | null {

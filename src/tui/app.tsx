@@ -13,9 +13,10 @@ import {
   useReducer,
   useRef,
   useState,
+  type ComponentProps,
   type ReactNode,
 } from "react";
-import { Box, render, Text, useApp, useInput, useStdout } from "ink";
+import { Box as InkBox, render, Text as InkText, useApp, useInput } from "ink";
 import {
   initialTuiState,
   tuiReducer,
@@ -68,13 +69,20 @@ import { dedupeEndpointSummaries, resolveTuiSelection } from "./endpoints";
 import { filterSessions } from "../session/search";
 import { filterModels, modelLabel } from "./model-picker";
 import {
-  PALETTES,
   detectTheme,
+  paletteFor,
   resolveRuntimeTheme,
   themeEnvForRuntime,
   type Palette,
   type ThemeName,
 } from "./theme";
+import {
+  APPROVAL_HINT,
+  approvalDecision,
+  footerSegments,
+  formatSetupValue,
+  layoutTabs,
+} from "./chrome";
 import {
   canonicalChatCommand,
   CHAT_COMMAND_HELP,
@@ -339,6 +347,17 @@ const SETUP_FIELDS = [
 
 type SetupField = (typeof SETUP_FIELDS)[number];
 
+/** Async state resolved by runTui before the first paint. */
+interface TuiBootState {
+  theme: ThemeName;
+  endpoints: EndpointSummary[];
+}
+
+/** Shared frame geometry capture, installed before Ink renders. */
+interface TuiFrameCapture {
+  rows: string[];
+}
+
 interface ApprovalRequest {
   description: string;
   resolve: (approved: boolean) => void;
@@ -347,6 +366,43 @@ interface ApprovalRequest {
 function truncate(text: string, width: number): string {
   const flat = text.replace(/\s+/g, " ").trim();
   return flat.length <= width ? flat : `${flat.slice(0, width - 1)}…`;
+}
+
+function noColorRequested(): boolean {
+  return Boolean(process.env.NO_COLOR && process.env.NO_COLOR !== "0");
+}
+
+/** Ink still emits bold/dim SGR with empty colours, so strip style props. */
+function Text({
+  bold,
+  dimColor,
+  italic,
+  underline,
+  strikethrough,
+  inverse,
+  color,
+  backgroundColor,
+  ...rest
+}: ComponentProps<typeof InkText>) {
+  if (noColorRequested()) return <InkText {...rest} />;
+  return (
+    <InkText
+      bold={bold}
+      dimColor={dimColor}
+      italic={italic}
+      underline={underline}
+      strikethrough={strikethrough}
+      inverse={inverse}
+      color={color}
+      backgroundColor={backgroundColor}
+      {...rest}
+    />
+  );
+}
+
+function Box({ borderColor, ...rest }: ComponentProps<typeof InkBox>) {
+  if (noColorRequested()) return <InkBox {...rest} />;
+  return <InkBox borderColor={borderColor} {...rest} />;
 }
 
 function sanitizePaste(text: string): string {
@@ -425,11 +481,19 @@ function formatModeBadge(mode: string): string {
   return trimmed.charAt(0).toUpperCase() + trimmed.slice(1).toLowerCase();
 }
 
-export function App({ runtime }: { runtime: TuiRuntime }) {
+export function App({
+  runtime,
+  boot,
+  frameCapture,
+}: {
+  runtime: TuiRuntime;
+  boot?: TuiBootState;
+  frameCapture?: TuiFrameCapture;
+}) {
   const { exit } = useApp();
   const [state, dispatch] = useReducer(tuiReducer, undefined, () => {
     const endpoints = dedupeEndpointSummaries(
-      runtime.initialEndpoints,
+      boot?.endpoints ?? runtime.initialEndpoints,
       runtime.initialSelection?.endpointId,
     );
     const selection = resolveTuiSelection(
@@ -477,34 +541,10 @@ export function App({ runtime }: { runtime: TuiRuntime }) {
     };
   }, []);
 
-  // Capture the last painted frame to map mouse coordinates onto transcript
-  // rows even when the tab strip wraps. The nudge renders once after the
-  // observer is installed so geometry is available before the first click.
-  const { stdout } = useStdout();
-  const frameRowsRef = useRef<string[]>([]);
-  const [, nudgeFrame] = useState(0);
-  useEffect(() => {
-    if (!stdout) return;
-    const originalWrite = stdout.write;
-    const write = originalWrite.bind(stdout);
-    const observed: typeof stdout.write = ((
-      chunk: string | Uint8Array,
-      ...rest: unknown[]
-    ) => {
-      if (typeof chunk === "string") {
-        const plain = chunk.replace(ANSI_STYLE, "");
-        if (plain.includes("Session") && plain.includes("│")) {
-          frameRowsRef.current = plain.split("\n");
-        }
-      }
-      return write(chunk, ...(rest as []));
-    }) as typeof stdout.write;
-    stdout.write = observed;
-    nudgeFrame((value) => value + 1);
-    return () => {
-      stdout.write = originalWrite;
-    };
-  }, [stdout]);
+  // Frame geometry is captured by runTui before the first render, so the
+  // initial paint is already usable for mouse hit-testing without a nudge.
+  const frameRowsRef = useRef<string[]>(frameCapture?.rows ?? []);
+  frameRowsRef.current = frameCapture?.rows ?? frameRowsRef.current;
 
   const transcriptWidth = Math.max(20, termSize.columns - 6);
   const viewportLines = computeTranscriptViewportLines(termSize.rows);
@@ -570,8 +610,8 @@ export function App({ runtime }: { runtime: TuiRuntime }) {
   const [editingEndpointId, setEditingEndpointId] = useState<string | null>(
     null,
   );
-  const [theme, setTheme] = useState<ThemeName>(() =>
-    resolveRuntimeTheme(runtime),
+  const [theme, setTheme] = useState<ThemeName>(
+    () => boot?.theme ?? resolveRuntimeTheme(runtime),
   );
   const [modelPicker, setModelPicker] = useState<{
     open: boolean;
@@ -601,7 +641,7 @@ export function App({ runtime }: { runtime: TuiRuntime }) {
   >([]);
   const [mcpCursor, setMcpCursor] = useState(0);
   const [taskCursor, setTaskCursor] = useState(0);
-  const palette = PALETTES[theme];
+  const palette = paletteFor(theme, themeEnvForRuntime(runtime));
 
   // Task prompts are kept outside reducer state because the queue is driven
   // by async turns; the reducer only owns their visible status.
@@ -645,6 +685,7 @@ export function App({ runtime }: { runtime: TuiRuntime }) {
   );
 
   useEffect(() => {
+    if (boot) return;
     let alive = true;
     void detectTheme(themeEnvForRuntime(runtime)).then((detected) => {
       if (alive) setTheme(detected);
@@ -652,9 +693,10 @@ export function App({ runtime }: { runtime: TuiRuntime }) {
     return () => {
       alive = false;
     };
-  }, [runtime]);
+  }, [boot, runtime]);
 
   useEffect(() => {
+    if (boot) return;
     let alive = true;
     void runtime.refreshEndpoints().then((endpoints) => {
       if (!alive) return;
@@ -677,7 +719,7 @@ export function App({ runtime }: { runtime: TuiRuntime }) {
     return () => {
       alive = false;
     };
-  }, [runtime, runtime.initialSelection, runtime.header.model]);
+  }, [boot, runtime, runtime.initialSelection, runtime.header.model]);
 
   useEffect(() => {
     let alive = true;
@@ -1478,17 +1520,9 @@ export function App({ runtime }: { runtime: TuiRuntime }) {
 
   useInput((input, key) => {
     if (approval) {
-      const answer = input.trim().toLowerCase();
-      if (answer === "y" || answer === "yes") {
-        approval.resolve(true);
-        setApproval(null);
-      } else if (
-        answer === "n" ||
-        answer === "no" ||
-        key.return ||
-        key.escape
-      ) {
-        approval.resolve(false);
+      const decision = approvalDecision(input, key);
+      if (decision !== null) {
+        approval.resolve(decision);
         setApproval(null);
       }
       return;
@@ -2335,6 +2369,19 @@ export function App({ runtime }: { runtime: TuiRuntime }) {
     ? toolDetailLines(inspectedToolRecord)
     : [];
   const activeTabId = state.sessionTabs[state.activeSessionTab];
+  const tabLabels = layoutTabs(
+    SCREENS.map((screen) => screen.label),
+    termSize.columns,
+  );
+  const footerCells = footerSegments({
+    columns: termSize.columns,
+    status: statusText,
+    middle:
+      state.screen === "chat"
+        ? `${runtime.header.routingMode ?? "auto"} · ${session ?? "no session"}`
+        : `${displayModel} · ${runtime.header.routingMode ?? "auto"} · ${session ?? "no session"}`,
+    hint: FOOTER_HINTS[state.screen],
+  });
   const composerLine = (line: string, index: number): string =>
     index === state.composer.row
       ? `${line.slice(0, state.composer.col)}▌${line.slice(state.composer.col)}`
@@ -2352,8 +2399,12 @@ export function App({ runtime }: { runtime: TuiRuntime }) {
           CHAMP <Text color={palette.accent}>v{runtime.header.version}</Text>
         </Text>
         <Text color={palette.muted}>
-          {displayModel} · {truncate(runtime.header.workspace, 36)}
-          {session ? ` · ${session}` : ""}
+          {truncate(displayModel, 20)} ·{" "}
+          {truncate(
+            runtime.header.workspace,
+            Math.max(8, termSize.columns - 46),
+          )}
+          {session ? ` · ${truncate(session, 12)}` : ""}
         </Text>
       </Box>
 
@@ -2366,7 +2417,7 @@ export function App({ runtime }: { runtime: TuiRuntime }) {
                 state.screen === screen.id ? palette.accent : palette.muted
               }
             >
-              {`${index + 1} ${screen.label}`}
+              {`${index + 1} ${tabLabels[index]}`}
             </Text>
           </Box>
         ))}
@@ -2441,17 +2492,24 @@ export function App({ runtime }: { runtime: TuiRuntime }) {
             </Box>
           )}
           {approval && (
-            <Box flexDirection="column" paddingX={1} marginTop={1}>
+            <Box
+              flexDirection="column"
+              borderStyle="round"
+              borderColor={palette.warning}
+              paddingX={1}
+              marginTop={1}
+            >
               <Text bold color={palette.warning}>
-                {"┃ ⚠ Approval Required"}
+                {"⚠ Approval Required"}
               </Text>
               <Text color={palette.text}>
-                <Text color={palette.warning}>{"┃ "}</Text>
-                {truncate(approval.description, 200)}
+                {truncate(
+                  approval.description,
+                  Math.max(20, termSize.columns - 8),
+                )}
               </Text>
               <Text bold color={palette.accent}>
-                <Text color={palette.warning}>{"┃ "}</Text>
-                {"Press [y] Approve · [n/Esc] Deny"}
+                {APPROVAL_HINT}
               </Text>
             </Box>
           )}
@@ -2610,7 +2668,7 @@ export function App({ runtime }: { runtime: TuiRuntime }) {
                   key={field}
                   color={field === setupField ? palette.accent : palette.muted}
                 >
-                  {`${field === setupField ? "▸" : " "} ${field}: ${state.setup[field]}`}
+                  {`${field === setupField ? "▸" : " "} ${field}: ${formatSetupValue(field, state.setup[field])}`}
                 </Text>
               ))}
               {state.setup.error && (
@@ -3039,16 +3097,12 @@ export function App({ runtime }: { runtime: TuiRuntime }) {
 
       <Box justifyContent="space-between" paddingX={1}>
         <Box marginRight={1} flexShrink={0}>
-          <Text color={palette.muted}>{statusText}</Text>
+          <Text color={palette.muted}>{footerCells[0]}</Text>
         </Box>
-        <Box marginRight={1}>
-          <Text color={palette.muted}>
-            {state.screen === "chat"
-              ? `${runtime.header.routingMode ?? "auto"} · ${session ?? "no session"}`
-              : `${displayModel} · ${runtime.header.routingMode ?? "auto"} · ${session ?? "no session"}`}
-          </Text>
+        <Box marginRight={1} flexShrink={0}>
+          <Text color={palette.muted}>{footerCells[1]}</Text>
         </Box>
-        <Text color={palette.accent}>{FOOTER_HINTS[state.screen]}</Text>
+        <Text color={palette.accent}>{footerCells[2]}</Text>
       </Box>
     </Box>
   );
@@ -3067,11 +3121,39 @@ export async function runTui(runtime: TuiRuntime): Promise<void> {
   const restoreOnExit = () => process.stdout.write(`${mouseOff}\x1b[?25h`);
   process.once("exit", restoreOnExit);
   process.stdout.write(`\x1b[?1049h\x1b[2J\x1b[H\x1b[?25l${mouseOn}`);
-  const instance = render(<App runtime={runtime} />);
+
+  // Capture frame geometry before Ink paints and resolve async boot state
+  // before mounting. The first frame is therefore the final frame.
+  const frameCapture: TuiFrameCapture = { rows: [] };
+  const originalWrite = process.stdout.write;
+  const write = originalWrite.bind(process.stdout);
+  process.stdout.write = ((chunk: string | Uint8Array, ...rest: unknown[]) => {
+    if (typeof chunk === "string") {
+      const plain = chunk.replace(ANSI_STYLE, "");
+      if (plain.includes("Session") && plain.includes("│")) {
+        frameCapture.rows = plain.split("\n");
+      }
+    }
+    return write(chunk, ...(rest as []));
+  }) as typeof process.stdout.write;
+
+  let instance: ReturnType<typeof render> | undefined;
   try {
+    const [theme, endpoints] = await Promise.all([
+      detectTheme(themeEnvForRuntime(runtime)),
+      runtime.refreshEndpoints().catch(() => runtime.initialEndpoints),
+    ]);
+    instance = render(
+      <App
+        runtime={runtime}
+        boot={{ theme, endpoints }}
+        frameCapture={frameCapture}
+      />,
+    );
     await instance.waitUntilExit();
   } finally {
-    instance.clear();
+    instance?.clear();
+    process.stdout.write = originalWrite;
     process.off("exit", restoreOnExit);
     process.stdout.write(`${mouseOff}\x1b[?25h\x1b[?1049l`);
   }

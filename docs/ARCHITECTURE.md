@@ -112,13 +112,13 @@ Neither `dist/extension.js` nor `dist/cli.js` embeds a browser runtime. Playwrig
 
 ## CLI Packaging & SEA Evaluation
 
-- `npm pack` uses `.npmignore` allow-list to ship 4 files (`package.json`, `README.md`, `LICENSE`, `dist/cli.js`), excluding repo internals and `.champ/`. `prepack` runs `node esbuild.mjs --production`.
+- `pnpm pack` uses `.npmignore` allow-list to ship 4 files (`package.json`, `README.md`, `LICENSE`, `dist/cli.js`), excluding repo internals and `.champ/`. `prepack` runs `node esbuild.mjs --production`.
 - **Node 22 Single Executable Application (SEA) baseline measurements (2026-11-22, Node `v22.23.2` linux-x64)**:
   - `dist/cli.js` (`--production`): `392.1kb` (`393K` on disk)
   - Bare `node -e ""`: `0.02s` elapsed, `42,292 KB` (~41.3 MiB) max RSS
   - `node dist/cli.js provider list --cwd /tmp`: `0.09s`, `59,364 KB` (~58.0 MiB) max RSS
   - `node dist/cli.js --list-skills --cwd /tmp`: `0.10s`, `62,208 KB` (~60.8 MiB) max RSS
-  - `node --experimental-sea-config` blob: `393K` (`node` binary itself is `120M`; `npm pack`/`npm link` remains primary to avoid 120 MiB per-host binary inflation).
+  - `node --experimental-sea-config` blob: `393K` (`node` binary itself is `120M`; `pnpm pack`/`pnpm add -g` remains primary to avoid 120 MiB per-host binary inflation).
 
 ---
 
