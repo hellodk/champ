@@ -457,6 +457,50 @@ describe("headless create_file", () => {
     expect(res.output).toContain(OUTSIDE);
     expect(fs.readdirSync(workspace)).toEqual([]); // nothing was created
   });
+
+  it("refuses to overwrite an existing file by default", async () => {
+    write("exists.txt", "original\n");
+    const res = await headlessCreateFileTool.execute(
+      { path: "exists.txt", content: "replacement\n" },
+      context,
+    );
+    expect(res.success).toBe(false);
+    expect(res.output).toMatch(/already exists/i);
+    expect(res.output).toMatch(/overwrite/i);
+    expect(readDisk("exists.txt")).toBe("original\n");
+  });
+
+  it("shows the old and new content when overwrite is explicitly approved", async () => {
+    write("exists.txt", "original\n");
+    const approvals: Array<{
+      description: string;
+      preview?: { content: string };
+    }> = [];
+    const ctx = makeContext({
+      requestApproval: vi.fn(
+        async (
+          description: string,
+          preview?: { type: "diff" | "command"; content: string },
+        ) => {
+          approvals.push({ description, preview });
+          return true;
+        },
+      ),
+    });
+
+    const res = await headlessCreateFileTool.execute(
+      { path: "exists.txt", content: "replacement\n", overwrite: true },
+      ctx,
+    );
+    expect(res.success).toBe(true);
+    expect(readDisk("exists.txt")).toBe("replacement\n");
+    const overwriteApproval = approvals.find((a) =>
+      /overwrite/i.test(a.description),
+    );
+    expect(overwriteApproval).toBeDefined();
+    expect(overwriteApproval?.preview?.content).toContain("original");
+    expect(overwriteApproval?.preview?.content).toContain("replacement");
+  });
 });
 
 describe("headless delete_file", () => {

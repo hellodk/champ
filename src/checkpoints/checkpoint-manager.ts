@@ -20,6 +20,19 @@ import * as vscode from "vscode";
 import { resolveInWorkspace } from "../utils/workspace-path";
 import { CheckpointStore } from "./checkpoint-store";
 
+/** Only a genuine missing-file error may be recorded as "did not exist". */
+function isMissingFileError(err: unknown): boolean {
+  const code = (err as { code?: string }).code;
+  const name = (err as { name?: string }).name;
+  const message = err instanceof Error ? err.message : String(err);
+  return (
+    code === "ENOENT" ||
+    code === "FileNotFound" ||
+    name === "FileNotFound" ||
+    /not found/i.test(message)
+  );
+}
+
 /**
  * A single file snapshot within a checkpoint. `content === null` means
  * the file did not exist at checkpoint time, so restoring it means
@@ -115,8 +128,10 @@ export class CheckpointManager {
               : new Uint8Array(data as ArrayBufferLike),
           existed: true,
         });
-      } catch {
-        // File does not exist at checkpoint time.
+      } catch (err) {
+        // Only a missing file may be recorded as "did not exist". Permission
+        // and I/O errors must abort before a restore could delete real data.
+        if (!isMissingFileError(err)) throw err;
         snapshots.push({
           filePath: relPath,
           content: null,

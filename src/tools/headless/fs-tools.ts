@@ -29,6 +29,7 @@ import type {
   ToolPreview,
 } from "../types";
 import { resolveInWorkspace } from "../../utils/workspace-path";
+import { atomicWriteFile } from "../../utils/atomic-write";
 import { formatNumberedLines } from "../../utils/line-numbering";
 import {
   MAX_READ_FILE_BYTES,
@@ -244,6 +245,10 @@ export const headlessReadFileTool: Tool = {
   },
 };
 
+function isMissingFileError(err: unknown): boolean {
+  return (err as { code?: string }).code === "ENOENT";
+}
+
 // ---------------------------------------------------------------------------
 // edit_file
 // ---------------------------------------------------------------------------
@@ -367,7 +372,7 @@ export const headlessEditFileTool: Tool = {
         // Buffer: flushed to disk once the turn completes.
         staging.stage(resolved, text, newText, relativePath);
       } else {
-        await fsp.writeFile(resolved, newText, "utf-8");
+        await atomicWriteFile(resolved, newText);
         context.editReviewTracker?.record({
           path: relativePath,
           oldContent: text,
@@ -421,6 +426,11 @@ export const headlessCreateFileTool: Tool = {
         type: "string",
         description: "Content to write to the new file",
       },
+      overwrite: {
+        type: "boolean",
+        description:
+          "Explicitly allow replacing an existing file. The current content is shown for approval before any overwrite.",
+      },
     },
     required: ["path", "content"],
   },
@@ -432,17 +442,54 @@ export const headlessCreateFileTool: Tool = {
   ): Promise<ToolResult> {
     const relativePath = args.path as string;
     const content = args.content as string;
+    const overwrite = args.overwrite === true;
 
     const resolved = resolveOrRefuse(context, relativePath);
     if (!resolved) return refused(relativePath);
 
     try {
-      await fsp.mkdir(path.dirname(resolved), { recursive: true });
-      await fsp.writeFile(resolved, content, "utf-8");
+      let existing: string | undefined;
+      try {
+        existing = await fsp.readFile(resolved, "utf-8");
+      } catch (err) {
+        if (!isMissingFileError(err)) throw err;
+      }
+      if (existing === undefined && context.stagedEdits?.has(resolved)) {
+        existing = context.stagedEdits.getCurrent(resolved) ?? "";
+      }
+
+      if (existing !== undefined) {
+        if (!overwrite) {
+          return {
+            success: false,
+            output: `${relativePath} already exists. Set overwrite: true to replace it explicitly.`,
+          };
+        }
+        const preview = buildEditPreview(existing, content, relativePath) ?? {
+          type: "diff" as const,
+          content: `Old:\n${existing}\nNew:\n${content}`,
+          label: `Overwrite: ${relativePath}`,
+        };
+        const approved = await context.requestApproval(
+          `Overwrite existing file ${relativePath}?`,
+          { type: "diff", content: preview.content, label: preview.label },
+        );
+        if (!approved) {
+          return {
+            success: false,
+            output: "Refused: overwrite was not approved.",
+          };
+        }
+      }
+
+      await atomicWriteFile(resolved, content);
       context.auditLog?.record("file_edit", `create:${relativePath}`);
       return {
         success: true,
-        output: `Created ${relativePath}`,
+        output:
+          existing === undefined
+            ? `Created ${relativePath}`
+            : `Overwrote ${relativePath}`,
         metadata: { filesCreated: [relativePath] },
       };
     } catch (err) {
