@@ -178,6 +178,20 @@ describe("cli arg parser — flags", () => {
     expect(run(parse(["task"])).flags.yes).toBe(false);
   });
 
+  it("rejects a value flag followed by another flag", () => {
+    for (const flag of ["--api-key", "--model", "--cwd", "--session"]) {
+      const parsed = parseCliArgs([flag, "--model", "provider", "list"], {
+        stdinIsTTY: true,
+      });
+      expect(parsed.kind).toBe("error");
+      if (parsed.kind === "error") {
+        expect(parsed.message).toMatch(
+          /Missing value|flag.*value|value.*flag/i,
+        );
+      }
+    }
+  });
+
   it("parses --cwd with a separate value", () => {
     expect(run(parse(["--cwd", "/work", "task"])).flags.cwd).toBe("/work");
   });

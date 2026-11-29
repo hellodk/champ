@@ -418,9 +418,19 @@ export function parseCliArgs(
 
     const valueKey = VALUE_FLAGS[name];
     if (valueKey) {
-      const value = inlineValue ?? argv[++i];
+      const next = argv[i + 1];
+      const value = inlineValue ?? next;
+      if (inlineValue === undefined) i++;
       if (value === undefined) {
         return error(`Missing value for ${name}`);
+      }
+      if (
+        inlineValue === undefined &&
+        (next?.startsWith("--") || next?.startsWith("-"))
+      ) {
+        return error(
+          `Missing value for ${name}: "${next}" looks like another flag (use ${name}=<value> if intended)`,
+        );
       }
       if (valueKey === "maxIterations") {
         const parsed = Number(value);

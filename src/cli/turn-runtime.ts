@@ -58,6 +58,8 @@ export interface TurnSummary {
   turnId?: string;
   traceId?: string;
   spanId?: string;
+  /** Terminal status; present on every completed turn, including failures. */
+  status?: TurnStatus;
 }
 
 export interface ToolCompletionEvent {
@@ -125,18 +127,49 @@ export function turnStatus(outcome: {
   return outcome.text.trim() ? "partial" : "failed";
 }
 
-let activeAbort: AbortController | null = null;
-
-/** Abort signal for the turn currently in flight, if any. */
-export function activeAbortSignal(): AbortSignal | null {
-  return activeAbort?.signal ?? null;
+interface TrackedTurn {
+  turnId: string;
+  controller: AbortController;
 }
 
-/** Abort the active turn. Returns false when nothing is running. */
+// Overlapping turns are possible in RPC/REPL transports. Tracking them by a
+// private key prevents a short turn finishing from clearing the controller of
+// a longer one that is still in flight.
+const activeTurns = new Map<number, TrackedTurn>();
+let turnSequence = 0;
+
+function latestTurn(): TrackedTurn | undefined {
+  let latest: TrackedTurn | undefined;
+  for (const turn of activeTurns.values()) latest = turn;
+  return latest;
+}
+
+/** Abort signal for the most recently started turn still in flight. */
+export function activeAbortSignal(): AbortSignal | null {
+  return latestTurn()?.controller.signal ?? null;
+}
+
+/** Abort the most recently started turn. Returns false when nothing is running. */
 export function abortActiveTurn(): boolean {
-  if (!activeAbort || activeAbort.signal.aborted) return false;
-  activeAbort.abort();
+  const active = latestTurn();
+  if (!active || active.controller.signal.aborted) return false;
+  active.controller.abort();
   return true;
+}
+
+/** Abort a specific turn by correlation id; useful when turns overlap. */
+export function abortTurn(turnId: string): boolean {
+  for (const turn of activeTurns.values()) {
+    if (turn.turnId !== turnId || turn.controller.signal.aborted) continue;
+    turn.controller.abort();
+    return true;
+  }
+  return false;
+}
+
+/** Correlation ids of turns currently in flight, oldest first. */
+export function activeTurnIds(): string[] {
+  return [...activeTurns.values()].map((turn) => turn.turnId);
 }
 
 export function parseApprovalAnswer(answer: string): boolean {
@@ -180,6 +213,7 @@ export async function executeTurn({
   suppressToolNarration,
 }: ExecuteTurnOptions): Promise<TurnOutcome> {
   const correlation = createExecutionCorrelation(initialCorrelation);
+  const turnKey = ++turnSequence;
   let sawText = false;
   let tools = 0;
   const startTime = Date.now();
@@ -194,7 +228,7 @@ export async function executeTurn({
   const usage: TokenUsage = { inputTokens: 0, outputTokens: 0 };
   let latestContextUsed = 0;
   const abort = new AbortController();
-  activeAbort = abort;
+  activeTurns.set(turnKey, { turnId: correlation.turnId, controller: abort });
 
   const dispose = controller.onStreamDelta((delta: StreamDelta) => {
     switch (delta.type) {
@@ -398,6 +432,9 @@ export async function executeTurn({
       turnId: correlation.turnId,
       traceId: correlation.traceContext?.traceId,
       spanId: correlation.traceContext?.spanId,
+      status:
+        result.status ??
+        turnStatus({ text: sanitizedText, aborted: abort.signal.aborted }),
     });
     const outcome = {
       text: sanitizedText,
@@ -412,9 +449,24 @@ export async function executeTurn({
       error: streamError ?? message,
       aborted: abort.signal.aborted,
     };
-    return { ...outcome, status: turnStatus(outcome) };
+    const status = turnStatus(outcome);
+    // Exception paths still need a terminal event; without it frontends keep
+    // rendering the turn as running and RPC clients never see a final status.
+    events.onDone?.({
+      tools,
+      usage,
+      durationMs: Date.now() - startTime,
+      firstTokenMs: firstTokenTime ? firstTokenTime - startTime : undefined,
+      runId: correlation.runId,
+      sessionId: correlation.sessionId,
+      turnId: correlation.turnId,
+      traceId: correlation.traceContext?.traceId,
+      spanId: correlation.traceContext?.spanId,
+      status,
+    });
+    return { ...outcome, status };
   } finally {
-    activeAbort = null;
+    activeTurns.delete(turnKey);
     dispose();
     if (onTurnEnd) {
       try {
