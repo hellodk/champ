@@ -47,6 +47,31 @@ describe("tuiReducer", () => {
     expect(second.busy).toBe(true);
   });
 
+  it("keeps the setup wizard open with its draft on a failed save", () => {
+    const start = initialTuiState({
+      workspace: "/repo",
+      model: "m",
+      endpoints: [],
+    });
+    const opened = tuiReducer(start, { type: "setup/open" });
+    const filled = tuiReducer(opened, {
+      type: "setup/change",
+      field: "name",
+      value: "Local",
+    });
+    const submitting = tuiReducer(filled, { type: "setup/submit" });
+    const failed = tuiReducer(submitting, {
+      type: "setup/result",
+      status: "401 unauthorized",
+      error: true,
+    });
+
+    expect(failed.setup.open).toBe(true);
+    expect(failed.setup.saving).toBe(false);
+    expect(failed.setup.name).toBe("Local");
+    expect(failed.setup.error).toBe("401 unauthorized");
+  });
+
   it("stores model selection and setup form values", () => {
     const start = initialTuiState({
       workspace: "/repo",
