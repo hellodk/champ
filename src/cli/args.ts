@@ -164,7 +164,7 @@ Usage:
   champ model pool remove <id>  Remove an endpoint pool
   champ model failover <on|off> [--max-attempts <n>]  Opt in to safe failover
   champ config <cmd>      show | set <key> <value> | edit | validate | doctor | export --redact | migrate [--dry-run] | scrub-secrets [--dry-run] | routing <auto|manual>
-  champ review <cmd>      list | show <id> | accept <id> | reject <id>  Review recorded edits
+  champ review <cmd>      list | show <id> | diff <id> | accept <id> | reject <id>  Review recorded edits
   champ policy <cmd>      show | validate   Inspect effective enterprise policy rules
   champ index [--status|--rebuild|--clear|--watch]  Inspect or manage the semantic index
   champ team list         List team definitions in .champ/teams
@@ -1126,18 +1126,27 @@ function parseProviderCommand(
           cwd: flags.cwd,
         };
       }
-      if (sub === "show" || sub === "accept" || sub === "reject") {
+      if (
+        sub === "show" ||
+        sub === "diff" ||
+        sub === "accept" ||
+        sub === "reject"
+      ) {
         if (!id || positionals.length !== 3) {
           return error(`expected "review ${sub} <id>"`);
         }
+        const force =
+          flags.force && (sub === "accept" || sub === "reject")
+            ? { force: true }
+            : {};
         return {
           kind: "review-command",
-          command: { name: sub, id },
+          command: { name: sub, id, ...force },
           cwd: flags.cwd,
         };
       }
       return error(
-        `unknown review subcommand "${sub ?? ""}" (expected: list, show, accept, reject)`,
+        `unknown review subcommand "${sub ?? ""}" (expected: list, show, diff, accept, reject)`,
       );
     }
 

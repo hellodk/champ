@@ -18,8 +18,8 @@ function deps(workspace: string) {
 }
 
 describe("review CLI (#147)", () => {
-  it("parses list, show, accept and reject", () => {
-    for (const action of ["list", "show", "accept", "reject"]) {
+  it("parses list, show, diff, accept and reject", () => {
+    for (const action of ["list", "show", "diff", "accept", "reject"]) {
       const parsed = parseCliArgs(["review", action, "rev_1"], {
         stdinIsTTY: true,
       });
@@ -42,6 +42,22 @@ describe("review CLI (#147)", () => {
 
     expect(code).toBe(0);
     expect(d.stdout.mock.calls.flat().join("")).toContain(entry!.id);
+  });
+
+  it("prints a diff before accepting a review", async () => {
+    const workspace = await mkdtemp(join(tmpdir(), "champ-review-diff-"));
+    const d = deps(workspace);
+    const tracker = new EditReviewTracker();
+    tracker.record({ path: "a.txt", oldContent: "old\n", newContent: "new\n" });
+    const entry = await d.store.recordFromTracker(tracker);
+
+    const code = await runReviewCommand({ name: "diff", id: entry!.id }, d);
+
+    expect(code).toBe(0);
+    const output = d.stdout.mock.calls.flat().join("");
+    expect(output).toContain("-old");
+    expect(output).toContain("+new");
+    expect(output).toContain("a.txt");
   });
 
   it("rejects a review through the command runner", async () => {

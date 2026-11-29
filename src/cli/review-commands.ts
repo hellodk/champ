@@ -1,11 +1,13 @@
 /** `champ review` command implementation shared with the TUI Review screen. */
 import { CliReviewStore } from "./review-store";
+import { buildEditPreview } from "../utils/edit-match";
 
 export type ReviewCommand =
   | { name: "list"; id?: string }
   | { name: "show"; id: string }
-  | { name: "accept"; id: string }
-  | { name: "reject"; id: string };
+  | { name: "diff"; id: string }
+  | { name: "accept"; id: string; force?: boolean }
+  | { name: "reject"; id: string; force?: boolean };
 
 export interface ReviewCommandDeps {
   workspace: string;
@@ -36,9 +38,9 @@ export async function runReviewCommand(
 
     const entry =
       cmd.name === "accept"
-        ? await store.accept(cmd.id)
+        ? await store.accept(cmd.id, { force: cmd.force })
         : cmd.name === "reject"
-          ? await store.reject(cmd.id)
+          ? await store.reject(cmd.id, { force: cmd.force })
           : await store.get(cmd.id);
 
     if (!entry) {
@@ -47,6 +49,16 @@ export async function runReviewCommand(
     }
     if (cmd.name === "show") {
       deps.stdout(`${JSON.stringify(entry, null, 2)}\n`);
+    } else if (cmd.name === "diff") {
+      for (const edit of entry.edits) {
+        const preview = buildEditPreview(
+          edit.oldContent,
+          edit.newContent,
+          edit.path,
+        );
+        deps.stdout(`--- ${edit.path}\n`);
+        deps.stdout(`${preview?.content ?? "(no textual diff)"}\n`);
+      }
     } else {
       deps.stdout(`${entry.status} ${entry.id}\n`);
     }
