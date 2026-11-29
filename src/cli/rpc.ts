@@ -173,11 +173,9 @@ export async function runRpcServer(deps: RpcServerDeps): Promise<number> {
         ...(outcome.error ? { error: outcome.error } : {}),
       });
     } catch (err) {
-      replyError(
-        id,
-        "internal_error",
-        err instanceof Error ? err.message : String(err),
-      );
+      const message = err instanceof Error ? err.message : String(err);
+      replyError(id, "internal_error", message);
+      notify("turn.done", { id, status: "failed", error: message });
     } finally {
       busy = false;
       resolvePending(false);
@@ -348,6 +346,12 @@ export async function runRpcServer(deps: RpcServerDeps): Promise<number> {
   const rl = createInterface({ input, terminal: false });
   rl.on("line", handleLine);
   await new Promise<void>((resolve) => rl.on("close", resolve));
+  // A closed transport means no approval can ever arrive. Deny pending gates
+  // and abort the turn so an in-flight prompt cannot hang the process forever.
+  if (busy) {
+    resolvePending(false);
+    deps.abort();
+  }
   if (active) await active;
   return 0;
 }

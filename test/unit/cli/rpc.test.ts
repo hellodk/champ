@@ -147,6 +147,27 @@ describe("subprocess RPC", () => {
     });
   });
 
+  it("emits a terminal failed event when execution throws", async () => {
+    const lines = await serve(
+      [{ id: 1, method: "prompt", params: { text: "x" } }],
+      {
+        execute: async () => {
+          throw new Error("transport exploded");
+        },
+      },
+    );
+
+    expect(lines).toContainEqual({
+      id: 1,
+      ok: false,
+      error: { code: "internal_error", message: "transport exploded" },
+    });
+    expect(lines).toContainEqual({
+      method: "turn.done",
+      params: { id: 1, status: "failed", error: "transport exploded" },
+    });
+  });
+
   it("resolves a pending approval when approve_tool denies it", async () => {
     const lines = await serve(
       [
@@ -219,6 +240,50 @@ describe("subprocess RPC", () => {
         code: "no_pending_approval",
         message: "no approval is pending",
       },
+    });
+  });
+
+  it("denies a pending approval and aborts when stdin reaches EOF", async () => {
+    const abort = vi.fn(() => true);
+    const done = Promise.withResolvers<void>();
+    const input = new PassThrough();
+    const output: string[] = [];
+    const server = runRpcServer({
+      execute: async (_text, _events, requestApproval) => {
+        const approved = await requestApproval("delete a file");
+        done.resolve();
+        return {
+          text: "",
+          aborted: !approved,
+          status: approved ? "success" : "cancelled",
+        };
+      },
+      abort,
+      getState: () => ({ mode: "agent", model: "m" }),
+      getSession: async () => ({}),
+      setModel: async ({ model }) => ({ model }),
+      setMode: (mode) => ({ mode }),
+      listTools: () => [],
+      input,
+      write: (line) => output.push(line),
+    });
+    input.write(
+      `${JSON.stringify({ id: 1, method: "prompt", params: { text: "danger" } })}\n`,
+    );
+    input.end();
+
+    await server;
+    await done.promise;
+
+    expect(abort).toHaveBeenCalledOnce();
+    expect(output.map((line) => JSON.parse(line))).toContainEqual({
+      method: "approval.required",
+      params: { token: "approval-1", description: "delete a file" },
+    });
+    expect(output.map((line) => JSON.parse(line))).toContainEqual({
+      id: 1,
+      ok: true,
+      result: { text: "", aborted: true, status: "cancelled" },
     });
   });
 
