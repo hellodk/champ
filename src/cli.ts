@@ -1224,6 +1224,7 @@ async function main(): Promise<number> {
       stdout: plainStdout,
       stderr: (text) => process.stderr.write(text),
       yes: parsed.flags.yes,
+      maxIterations: parsed.flags.maxIterations,
     });
   }
   if (parsed.kind === "list-skills") {
@@ -1617,6 +1618,7 @@ async function main(): Promise<number> {
       stderr: (text) => process.stderr.write(text),
       yes: flags.yes,
       permissionProfile,
+      maxIterations: flags.maxIterations,
     });
   }
 

@@ -64,6 +64,10 @@ export interface ToolParameterSchema {
       description: string;
       enum?: string[];
       items?: { type: string };
+      /** Nested object/array schemas are passed through to providers verbatim. */
+      properties?: Record<string, unknown>;
+      required?: string[];
+      [keyword: string]: unknown;
     }
   >;
   required: string[];

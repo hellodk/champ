@@ -75,6 +75,8 @@ export interface TeamRunOptions {
   auditLog?: import("../observability/audit-log").AuditLog;
   /** Operator-set permission profile applied to every team agent's tools. */
   permissionProfile?: import("../policy/profiles").PermissionProfile;
+  /** Tool-call iteration cap for team agents (CLI --max-iter). */
+  maxIterations?: number;
 }
 
 async function writeCheckpoint(
@@ -475,6 +477,7 @@ export class TeamRunner {
                       : undefined,
                   options.auditLog,
                   options.permissionProfile,
+                  options.maxIterations,
                 );
 
                 let output: import("./agents/types").AgentOutput;
