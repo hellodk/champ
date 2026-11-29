@@ -45,6 +45,29 @@ export interface PauseSignal {
   requestPause(): void;
 }
 
+/** Fields required before a model-supplied SPAWN request may enter the graph. */
+function isValidSpawnRequest(value: unknown): value is SpawnRequest {
+  if (typeof value !== "object" || value === null) return false;
+  const request = value as Partial<SpawnRequest>;
+  return (
+    typeof request.id === "string" &&
+    /^[A-Za-z0-9_-]+$/.test(request.id) &&
+    typeof request.name === "string" &&
+    request.name.trim().length > 0 &&
+    typeof request.role === "string" &&
+    request.role.trim().length > 0 &&
+    typeof request.systemPrompt === "string" &&
+    request.systemPrompt.trim().length > 0 &&
+    (request.dependsOn === undefined ||
+      (Array.isArray(request.dependsOn) &&
+        request.dependsOn.every((dep) => typeof dep === "string"))) &&
+    (request.tools === undefined ||
+      (Array.isArray(request.tools) &&
+        request.tools.every((tool) => typeof tool === "string"))) &&
+    (request.outputKey === undefined || typeof request.outputKey === "string")
+  );
+}
+
 export interface TeamRunOptions {
   onEvent?: (event: TeamRunEvent) => void;
   abortSignal?: AbortSignal;
@@ -633,20 +656,51 @@ export class TeamRunner {
         const maxDynamic = team.execution.maxDynamicAgents ?? 10;
 
         let newAgentsThisGroup = 0;
-        for (const request of spawnQueue) {
+        const rejectSpawn = (id: string, reason: string): void => {
+          console.warn(
+            `TeamRunner: ${reason} — dropping spawn request "${id}"`,
+          );
+          options.auditLog?.record(
+            "agent_spawn_rejected",
+            `spawn "${id}": ${reason}`,
+          );
+        };
+        for (const rawRequest of spawnQueue as unknown[]) {
+          if (!isValidSpawnRequest(rawRequest)) {
+            const invalid = rawRequest as { id?: unknown };
+            rejectSpawn(
+              typeof invalid?.id === "string" ? invalid.id : "unknown",
+              "invalid SPAWN fields",
+            );
+            continue;
+          }
+          const request = rawRequest;
+
           // Cap at maxDynamicAgents
           if (spawnedCount >= maxDynamic) {
-            console.warn(
-              `TeamRunner: spawn cap (${maxDynamic}) reached — dropping spawn request "${request.id}"`,
-            );
+            rejectSpawn(request.id, `spawn cap (${maxDynamic}) reached`);
+            continue;
+          }
+
+          // SPAWN creates a new autonomous actor: read-only profiles deny it,
+          // supervised runs require an explicit approval when a gate exists.
+          if (options.permissionProfile === "read-only") {
+            rejectSpawn(request.id, "read-only profile denies SPAWN");
+            continue;
+          }
+          if (
+            (options.permissionProfile === "supervised" ||
+              options.permissionProfile === undefined) &&
+            options.onApprovalRequired &&
+            !(await options.onApprovalRequired(`spawn agent ${request.id}`))
+          ) {
+            rejectSpawn(request.id, "spawn approval denied");
             continue;
           }
 
           // Reject duplicate IDs
           if (agentStates.has(request.id)) {
-            console.warn(
-              `TeamRunner: spawn request "${request.id}" conflicts with existing agent — dropping`,
-            );
+            rejectSpawn(request.id, "conflicts with existing agent");
             continue;
           }
 
@@ -655,8 +709,9 @@ export class TeamRunner {
             (dep) => !agentStates.has(dep),
           );
           if (unknownDeps.length > 0) {
-            console.warn(
-              `TeamRunner: spawn request "${request.id}" has unknown dependsOn [${unknownDeps.join(", ")}] — dropping`,
+            rejectSpawn(
+              request.id,
+              `unknown dependsOn [${unknownDeps.join(", ")}]`,
             );
             continue;
           }
@@ -669,9 +724,7 @@ export class TeamRunner {
           );
           const candidateAgents = [...allAgents, newAgentDef];
           if (hasCycle(candidateAgents)) {
-            console.warn(
-              `TeamRunner: spawn request "${request.id}" would introduce a cycle — dropping`,
-            );
+            rejectSpawn(request.id, "would introduce a cycle");
             continue;
           }
 
@@ -691,6 +744,10 @@ export class TeamRunner {
             retryCount: 0,
           });
 
+          options.auditLog?.record(
+            "agent_spawn",
+            `accepted spawned agent "${request.id}" with tools [${request.tools.join(", ")}]`,
+          );
           console.info(`TeamRunner: accepted spawned agent "${request.id}"`);
         }
 

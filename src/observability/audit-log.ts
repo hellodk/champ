@@ -18,6 +18,8 @@ export type AuditActionType =
   | "terminal_run"
   | "llm_call"
   | "tool_call"
+  | "agent_spawn"
+  | "agent_spawn_rejected"
   | "session_start"
   | "session_end";
 

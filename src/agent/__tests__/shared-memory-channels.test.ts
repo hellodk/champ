@@ -17,13 +17,13 @@ describe("SharedMemory — channel pub/sub", () => {
     const mem = new SharedMemory();
     mem.publish("data", "hello");
     const result = await mem.subscribe("data", 1000);
-    expect(result).toBe("hello");
+    expect(result).toEqual({ status: "ok", value: "hello" });
   });
 
   it("subscribe returns null when channel never published within timeout", async () => {
     const mem = new SharedMemory();
     const result = await mem.subscribe("ghost", 100);
-    expect(result).toBeNull();
+    expect(result).toEqual({ status: "timeout" });
   });
 
   it("subscribe resolves when publish happens during wait", async () => {
@@ -31,7 +31,7 @@ describe("SharedMemory — channel pub/sub", () => {
     // Publish after a small delay
     setTimeout(() => mem.publish("late", { value: 99 }), 80);
     const result = await mem.subscribe("late", 1000);
-    expect(result).toEqual({ value: 99 });
+    expect(result).toEqual({ status: "ok", value: { value: 99 } });
   });
 
   it("publish overwrites previous value on same channel", () => {
@@ -40,7 +40,9 @@ describe("SharedMemory — channel pub/sub", () => {
     mem.publish("ch", "second");
     expect(mem.hasChannel("ch")).toBe(true);
     // subscribe immediately since it's already published
-    return mem.subscribe("ch", 100).then((v) => expect(v).toBe("second"));
+    return mem
+      .subscribe("ch", 100)
+      .then((v) => expect(v).toEqual({ status: "ok", value: "second" }));
   });
 
   it("channel keys do not appear in regular get/has", () => {

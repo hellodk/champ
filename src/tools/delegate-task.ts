@@ -74,7 +74,11 @@ export interface SubAgentController {
 export interface SubAgentMemory {
   set(key: string, value: unknown): void;
   get(key: string): unknown;
-  subscribe(channel: string, timeout: number): Promise<unknown>;
+  subscribe(
+    channel: string,
+    timeout: number,
+    signal?: AbortSignal,
+  ): Promise<{ status: "ok" | "timeout" | "aborted"; value?: unknown }>;
   hasChannel(channel: string): boolean;
 }
 
