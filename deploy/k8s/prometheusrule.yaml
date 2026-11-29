@@ -1,0 +1,44 @@
+apiVersion: monitoring.coreos.com/v1
+kind: PrometheusRule
+metadata:
+  name: champ
+  namespace: champ
+  labels:
+    release: monitoring
+    app: champ
+spec:
+  groups:
+    - name: champ.rules
+      rules:
+        - alert: Watchdog
+          expr: vector(1)
+          for: 10m
+          labels:
+            severity: none
+          annotations:
+            summary: Alertmanager is alive
+
+        - alert: ChampDown
+          expr: champ_up == 0
+          for: 1m
+          labels:
+            severity: critical
+          annotations:
+            summary: Champ instance is not serving /metrics
+
+        - alert: ChampErrorRateHigh
+          expr: rate(champ_failures_total[5m]) > 0.05
+          for: 5m
+          labels:
+            severity: warning
+          annotations:
+            summary: Champ failure rate above 5% for five minutes
+
+        - alert: ChampLatencyP99High
+          expr: >-
+            histogram_quantile(0.99, sum by (le) (rate(champ_request_latency_ms_bucket[5m]))) > 2000
+          for: 5m
+          labels:
+            severity: warning
+          annotations:
+            summary: Champ request p99 latency above 2s

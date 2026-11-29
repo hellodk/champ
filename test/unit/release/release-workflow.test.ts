@@ -92,9 +92,7 @@ describe("release automation", () => {
   it("builds CLI and extension from the same master version commit", () => {
     expect(workflow).toContain("pnpm run compile");
     expect(workflow).toContain("pnpm exec vsce package --no-dependencies");
-    expect(workflow).toContain(
-      "npm pack --ignore-scripts --pack-destination .",
-    );
+    expect(workflow).toContain("pnpm pack --pack-destination .");
     expect(workflow).toContain(
       'mv "champ-${NEXT}.tgz" "champ-cli-${NEXT}.tgz"',
     );
@@ -105,7 +103,9 @@ describe("release automation", () => {
   it("publishes both artifacts from the master commit", () => {
     expect(workflow).toContain('git tag "$TAG" "$SHA"');
     expect(workflow).toContain('git push origin "$TAG"');
-    expect(workflow).toContain('gh release create "${TAG}" "$VSIX" "$TGZ"');
+    expect(workflow).toContain(
+      'gh release create "${TAG}" "$VSIX" "$TGZ" "${TGZ}.sha256" "${TGZ}.sha256.sig"',
+    );
     expect(workflow).toContain("--generate-notes");
   });
 

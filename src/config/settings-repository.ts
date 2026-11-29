@@ -10,6 +10,7 @@
 import * as fs from "fs";
 import * as path from "path";
 import { champHome } from "./home";
+import { isLocalEndpointConfig } from "./endpoint-locality";
 import { ConfigLoader, type ChampConfig } from "./config-loader";
 import type { CredentialStore } from "./credential-store";
 import {
@@ -226,10 +227,12 @@ export class SettingsRepository {
         : "no usable endpoint or legacy provider configured",
     });
 
-    if (settings.selection?.endpoint.credential) {
-      const ref = settings.selection.endpoint.credential;
+    const endpoint = settings.selection?.endpoint;
+    if (endpoint?.credential) {
+      const ref = endpoint.credential;
       const secret = await this.credentials?.get(ref);
       const missing = !secret;
+      const local = isLocalEndpointConfig(endpoint.provider, endpoint.baseUrl);
       if (missing) {
         settings.diagnostics.push({
           level: "warning",
@@ -250,14 +253,21 @@ export class SettingsRepository {
           source: "credentials",
         });
       }
+      // Local endpoints do not need a secret to serve inference. A missing
+      // credential is reported but must not fail the whole doctor run.
+      const ok = local || (!missing && !reason);
       checks.push({
         name: "credentials",
-        ok: !missing && !reason,
-        detail: missing
-          ? "credential reference resolves to no secret"
-          : reason
-            ? reason
-            : "credential resolves to a stored secret",
+        ok,
+        detail: local
+          ? missing
+            ? "local endpoint does not require a stored secret"
+            : "local endpoint"
+          : missing
+            ? "credential reference resolves to no secret"
+            : reason
+              ? reason
+              : "credential resolves to a stored secret",
       });
     } else {
       checks.push({

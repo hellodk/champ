@@ -38,6 +38,12 @@ const TABLE: Record<string, Array<{ pattern: RegExp; rates: Rates }>> = {
   ],
 };
 
+const UNAMBIGUOUSLY_LOCAL_PROVIDERS = new Set([
+  "ollama",
+  "llamacpp",
+  "llama.cpp",
+]);
+
 const LOCAL_PROVIDERS = new Set([
   "ollama",
   "llamacpp",
@@ -55,6 +61,33 @@ export interface UsageRecord {
   outputTokens: number;
   cacheReadTokens?: number;
   cacheWriteTokens?: number;
+  /** Endpoint URL used to distinguish local servers from paid compatible APIs. */
+  baseUrl?: string;
+}
+
+function isLocalEndpoint(baseUrl: string | undefined): boolean {
+  if (!baseUrl) return false;
+  try {
+    const url = new URL(baseUrl);
+    const host = url.hostname.toLowerCase().replace(/^\[|\]$/g, "");
+    if (host === "localhost" || host === "::1" || host.endsWith(".local")) {
+      return true;
+    }
+    if (/^127\./.test(host)) return true;
+    const octets = host.split(".").map(Number);
+    if (
+      octets.length === 4 &&
+      octets.every((n) => Number.isInteger(n) && n >= 0 && n <= 255) &&
+      (octets[0] === 10 ||
+        (octets[0] === 172 && octets[1] >= 16 && octets[1] <= 31) ||
+        (octets[0] === 192 && octets[1] === 168))
+    ) {
+      return true;
+    }
+    return false;
+  } catch {
+    return false;
+  }
 }
 
 export function quoteCost(
@@ -64,6 +97,7 @@ export function quoteCost(
   outputTokens: number,
   cacheReadTokens = 0,
   cacheWriteTokens = 0,
+  baseUrl?: string,
 ): PriceQuote {
   const key = provider.toLowerCase();
   if (key === "claude")
@@ -86,11 +120,22 @@ export function quoteCost(
       cacheWriteTokens,
     );
   if (LOCAL_PROVIDERS.has(key)) {
+    const unambiguous =
+      UNAMBIGUOUSLY_LOCAL_PROVIDERS.has(key) || isLocalEndpoint(baseUrl);
+    if (unambiguous) {
+      return {
+        usd: 0,
+        known: true,
+        pricingVersion: PRICING_TABLE_VERSION,
+        source: "local",
+      };
+    }
+    // An arbitrary remote URL behind a "compatible" provider is not free.
     return {
-      usd: 0,
-      known: true,
+      usd: null,
+      known: false,
       pricingVersion: PRICING_TABLE_VERSION,
-      source: "local",
+      source: "unknown",
     };
   }
   return {
@@ -233,6 +278,7 @@ export class BudgetEnforcer {
       usage.outputTokens,
       usage.cacheReadTokens,
       usage.cacheWriteTokens,
+      usage.baseUrl,
     );
   }
 

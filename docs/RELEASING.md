@@ -46,13 +46,15 @@ variables → Actions before enabling automated releases.
 
 1. Read the version from the merged `package.json` on `master`.
 2. Run `pnpm run compile` (extension and CLI from the same commit), package the
-   VSIX, and run `npm pack --ignore-scripts` for the CLI tarball.
-3. Rename the tarball to `champ-cli-<version>.tgz`.
+   VSIX, and run `pnpm pack --pack-destination .` for the CLI tarball.
+3. Rename the tarball to `champ-cli-<version>.tgz`, write its `.sha256` file,
+   and sign that file into `.sha256.sig` with the `RELEASE_SIGNING_KEY` secret.
 4. Verify `node dist/cli.js --version` equals `champ <version>` and that
    `package.json` matches.
 5. Tag the master commit `v<version>`, push the tag, and create a GitHub release
-   titled `Champ v<version>` with both assets: `champ-<version>.vsix` and
-   `champ-cli-<version>.tgz`.
+   titled `Champ v<version>` with the assets: `champ-<version>.vsix`,
+   `champ-cli-<version>.tgz`, `champ-cli-<version>.tgz.sha256` and
+   `champ-cli-<version>.tgz.sha256.sig`.
 
 Nothing is published from a release branch. Both artifacts come from the master
 commit that contains the version bump.

@@ -1215,12 +1215,12 @@ export function tuiReducer(state: TuiState, action: TuiAction): TuiState {
         ...state,
         setup: {
           ...state.setup,
-          open: false,
+          open: action.error === true,
           saving: false,
-          status: action.status,
+          status: action.error ? state.setup.status : action.status,
           error: action.error ? action.status : undefined,
         },
-        status: action.status,
+        status: action.error ? state.status : action.status,
       };
     case "diagnostics/set":
       return { ...state, diagnostics: action.lines };

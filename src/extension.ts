@@ -343,7 +343,7 @@ export async function activate(
   const delegateMemory: import("./tools/delegate-task").SubAgentMemory = {
     set: (k, v) => delegateMemoryStore.set(k, v),
     get: (k) => delegateMemoryStore.get(k),
-    subscribe: async () => undefined,
+    subscribe: async () => ({ status: "timeout" as const }),
     hasChannel: () => false,
   };
   toolRegistry.register(

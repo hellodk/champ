@@ -415,3 +415,72 @@ describe("SessionLog — compaction and listing", () => {
     );
   });
 });
+
+describe("SessionLog — durable sink redacts secrets", () => {
+  let ws: string;
+
+  beforeEach(() => {
+    ws = fs.mkdtempSync(path.join(os.tmpdir(), "champ-session-redact-"));
+  });
+
+  afterEach(() => {
+    fs.rmSync(ws, { recursive: true, force: true });
+  });
+
+  it("redacts secrets from message text before writing to disk", async () => {
+    const log = await SessionLog.create(ws, {
+      id: "sess-redact",
+      model: "mock-model",
+      mode: "agent",
+    });
+    const secret = "AKIA1234567890ABCDEF";
+    const original = user(`use ${secret} for the bucket`);
+    await log.appendMessages([original, assistant(`token=${secret} accepted`)]);
+
+    const raw = fs.readFileSync(SessionLog.pathFor(ws, "sess-redact"), "utf8");
+    expect(raw).not.toContain(secret);
+    expect(raw).toContain("[REDACTED]");
+    // Caller-owned objects are never mutated by the sink.
+    expect(original.content).toContain(secret);
+  });
+
+  it("redacts secrets from checkpoint summaries", async () => {
+    const log = await SessionLog.create(ws, {
+      id: "sess-checkpoint",
+      model: "mock-model",
+      mode: "agent",
+    });
+    await log.appendMessages([user("hello")]);
+    const secret = "ghp_abcdefghijklmnopqrstuvwxyz";
+    await log.markCheckpoint({
+      label: "after setup",
+      summary: `credentials: ${secret}`,
+    });
+
+    const raw = fs.readFileSync(
+      SessionLog.pathFor(ws, "sess-checkpoint"),
+      "utf8",
+    );
+    expect(raw).not.toContain(secret);
+    expect(raw).toContain("[REDACTED]");
+  });
+
+  it("redacts secrets inside content blocks", async () => {
+    const log = await SessionLog.create(ws, {
+      id: "sess-blocks",
+      model: "mock-model",
+      mode: "agent",
+    });
+    const secret = "sk-ant-api03-redactedcontentblocks";
+    const message: LLMMessage = {
+      role: "user",
+      content: [{ type: "text", text: `key=${secret}` }],
+    };
+    await log.appendMessages([message]);
+
+    const raw = fs.readFileSync(SessionLog.pathFor(ws, "sess-blocks"), "utf8");
+    expect(raw).not.toContain(secret);
+    expect(raw).toContain("[REDACTED]");
+    expect(message.content).toEqual([{ type: "text", text: `key=${secret}` }]);
+  });
+});

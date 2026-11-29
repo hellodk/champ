@@ -164,7 +164,7 @@ Usage:
   champ model pool remove <id>  Remove an endpoint pool
   champ model failover <on|off> [--max-attempts <n>]  Opt in to safe failover
   champ config <cmd>      show | set <key> <value> | edit | validate | doctor | export --redact | migrate [--dry-run] | scrub-secrets [--dry-run] | routing <auto|manual>
-  champ review <cmd>      list | show <id> | accept <id> | reject <id>  Review recorded edits
+  champ review <cmd>      list | show <id> | diff <id> | accept <id> | reject <id>  Review recorded edits
   champ policy <cmd>      show | validate   Inspect effective enterprise policy rules
   champ index [--status|--rebuild|--clear|--watch]  Inspect or manage the semantic index
   champ team list         List team definitions in .champ/teams
@@ -255,6 +255,9 @@ const VALUE_FLAGS: Record<string, keyof CliFlags> = {
 function error(message: string): CliParseResult {
   return { kind: "error", message: `${message}\n\n${USAGE}` };
 }
+
+/** Shared error text for --json outside a one-shot agent run. */
+export const JSON_MODE_ERROR = "--json only supports one-shot agent runs";
 
 /**
  * Parse CLI arguments into a run mode plus flags.
@@ -415,9 +418,19 @@ export function parseCliArgs(
 
     const valueKey = VALUE_FLAGS[name];
     if (valueKey) {
-      const value = inlineValue ?? argv[++i];
+      const next = argv[i + 1];
+      const value = inlineValue ?? next;
+      if (inlineValue === undefined) i++;
       if (value === undefined) {
         return error(`Missing value for ${name}`);
+      }
+      if (
+        inlineValue === undefined &&
+        (next?.startsWith("--") || next?.startsWith("-"))
+      ) {
+        return error(
+          `Missing value for ${name}: "${next}" looks like another flag (use ${name}=<value> if intended)`,
+        );
       }
       if (valueKey === "maxIterations") {
         const parsed = Number(value);
@@ -672,7 +685,7 @@ export function parseCliArgs(
   }
 
   if (flags.json && (mode === "tui" || mode === "repl")) {
-    return error("--json only supports one-shot agent runs");
+    return error(JSON_MODE_ERROR);
   }
 
   return { kind: "run", options: { mode, task, flags } };
@@ -1126,18 +1139,27 @@ function parseProviderCommand(
           cwd: flags.cwd,
         };
       }
-      if (sub === "show" || sub === "accept" || sub === "reject") {
+      if (
+        sub === "show" ||
+        sub === "diff" ||
+        sub === "accept" ||
+        sub === "reject"
+      ) {
         if (!id || positionals.length !== 3) {
           return error(`expected "review ${sub} <id>"`);
         }
+        const force =
+          flags.force && (sub === "accept" || sub === "reject")
+            ? { force: true }
+            : {};
         return {
           kind: "review-command",
-          command: { name: sub, id },
+          command: { name: sub, id, ...force },
           cwd: flags.cwd,
         };
       }
       return error(
-        `unknown review subcommand "${sub ?? ""}" (expected: list, show, accept, reject)`,
+        `unknown review subcommand "${sub ?? ""}" (expected: list, show, diff, accept, reject)`,
       );
     }
 

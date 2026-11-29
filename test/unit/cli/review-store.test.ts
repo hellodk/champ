@@ -49,6 +49,36 @@ describe("CLI review store (#147)", () => {
     expect((await store.get(entry!.id))?.status).toBe("accepted");
   });
 
+  it("refuses to apply a review when the file changed after recording", async () => {
+    const workspace = await mkdtemp(join(tmpdir(), "champ-review-"));
+    const store = new CliReviewStore(workspace);
+    const entry = await store.recordFromTracker(
+      trackerWithEdit("a.txt", "before\n", "after\n"),
+    );
+    await writeFile(join(workspace, "a.txt"), "newer edit\n", "utf8");
+
+    await expect(store.accept(entry!.id)).rejects.toThrow(/stale|conflict/i);
+    expect(await readFile(join(workspace, "a.txt"), "utf8")).toBe(
+      "newer edit\n",
+    );
+    expect((await store.get(entry!.id))?.status).toBe("pending");
+  });
+
+  it("records a forced stale apply", async () => {
+    const workspace = await mkdtemp(join(tmpdir(), "champ-review-"));
+    const store = new CliReviewStore(workspace);
+    const entry = await store.recordFromTracker(
+      trackerWithEdit("a.txt", "before\n", "after\n"),
+    );
+    await writeFile(join(workspace, "a.txt"), "newer edit\n", "utf8");
+
+    const applied = await store.accept(entry!.id, { force: true });
+
+    expect(applied?.status).toBe("accepted");
+    expect(applied?.forced).toBe(true);
+    expect(await readFile(join(workspace, "a.txt"), "utf8")).toBe("after\n");
+  });
+
   it("ignores unknown ids instead of throwing", async () => {
     const store = new CliReviewStore(
       await mkdtemp(join(tmpdir(), "champ-review-")),

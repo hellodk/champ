@@ -66,6 +66,7 @@ export class ToolCallingLoop {
     private readonly context: ToolExecutionContext,
     private readonly metrics?: MetricsCollector,
     private readonly responseCache?: ResponseCache,
+    private readonly maxIterations: number = MAX_ITERATIONS,
   ) {}
 
   async run(
@@ -86,7 +87,9 @@ export class ToolCallingLoop {
     // Build tool definitions from the scoped registry
     const toolDefs = this.toolRegistry.getDefinitions();
 
-    for (let iteration = 0; iteration < MAX_ITERATIONS; iteration++) {
+    // One extra no-tools turn lets the model consume the results of the final
+    // tool iteration instead of returning text written before those results.
+    for (let iteration = 0; iteration <= this.maxIterations; iteration++) {
       if (this.context.abortSignal?.aborted) {
         return {
           text: finalText,
@@ -105,6 +108,7 @@ export class ToolCallingLoop {
       let iterError: string | undefined;
       let iterInputTokens = 0;
       let iterOutputTokens = 0;
+      let toolsAllowed = true;
 
       // Collect tool calls from stream
       const pendingToolCalls: Array<{
@@ -158,8 +162,14 @@ export class ToolCallingLoop {
         // taken now would be stale, so none is recorded (AC 3).
         const compacted = fitted.length < history.length;
 
+        toolsAllowed = iteration < this.maxIterations;
         const stream = this.provider.chat(fitted, {
-          tools: toolDefs.length > 0 ? toolDefs : undefined,
+          tools:
+            toolsAllowed && toolDefs.length > 0
+              ? toolDefs
+              : toolsAllowed
+                ? []
+                : undefined,
           abortSignal: this.context.abortSignal,
           // Deterministic decode profile for tool turns (ticket #120).
           taskHint: "toolcall",
@@ -268,6 +278,12 @@ export class ToolCallingLoop {
       // No tool calls — we're done (unless some were malformed, in which
       // case the model gets one corrective turn; bounded by MAX_ITERATIONS).
       if (pendingToolCalls.length === 0) {
+        // A tool cycle already happened: this is the extra no-tools turn that
+        // consumes those results. Stop here even if the model emitted text.
+        if (usedTools) {
+          finalText = iterText;
+          break;
+        }
         if (malformedToolCalls.length > 0) {
           history.push({
             role: "user",
@@ -295,6 +311,13 @@ export class ToolCallingLoop {
             iterText,
           );
         }
+        break;
+      }
+
+      // The extra drain turn exists only to consume tool results; never
+      // execute calls a model emits after tools were withheld.
+      if (!toolsAllowed) {
+        finalText = iterText || "(reached max tool-calling iterations)";
         break;
       }
 
@@ -430,12 +453,16 @@ export class ToolCallingLoop {
         }
       }
 
-      // Append tool results as user message
-      history.push({ role: "user", content: toolResultBlocks });
-
-      // Last iteration — stop regardless of remaining tool calls
-      if (iteration === MAX_ITERATIONS - 1) {
-        finalText = iterText || "(reached max tool-calling iterations)";
+      // Native providers expect one role="tool" message per tool call, with
+      // the matching toolCallId; flattening them into a user message breaks
+      // tool-call pairing on OpenAI-compatible endpoints.
+      for (const block of toolResultBlocks) {
+        if (block.type !== "tool_result") continue;
+        history.push({
+          role: "tool",
+          toolCallId: block.toolUseId,
+          content: block.isError ? `Error: ${block.content}` : block.content,
+        });
       }
     }
 

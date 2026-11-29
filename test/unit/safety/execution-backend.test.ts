@@ -16,6 +16,7 @@ import {
   LocalExecutionBackend,
   BubblewrapExecutionBackend,
   createExecutionBackend,
+  executionBackendOptionsFromEnv,
   type ExecutionRequest,
 } from "@/safety/execution-backend";
 
@@ -120,6 +121,26 @@ describe("BubblewrapExecutionBackend", () => {
     });
     expect(available.isolation.level).toBe("os");
     expect(available.isolation.verified).toBe(true);
+  });
+
+  it("fails closed from the fleet env when OS isolation is required but missing", () => {
+    const opts = executionBackendOptionsFromEnv({
+      CHAMP_REQUIRE_OS_ISOLATION: "1",
+    });
+    expect(opts.requireIsolation).toBe("os");
+    expect(() =>
+      createExecutionBackend({
+        ...opts,
+        platform: "linux",
+        commandExists: () => false,
+        probeVersion: () => "",
+      }),
+    ).toThrow(/OS isolation required but unavailable/);
+
+    expect(
+      executionBackendOptionsFromEnv({ CHAMP_REQUIRE_OS_ISOLATION: "0" })
+        .requireIsolation,
+    ).toBe("none");
   });
 
   it("passes unshare, env reset, and workspace-only binds when isolated", async () => {

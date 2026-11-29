@@ -6,6 +6,7 @@
  * turn with edits is recorded under `<workspace>/.champ/reviews.json` and can
  * be inspected from `champ review` or the TUI Review screen.
  */
+import * as crypto from "crypto";
 import * as fs from "fs/promises";
 import * as nodePath from "path";
 import type { EditRecord } from "../agent/edit-review-tracker";
@@ -17,6 +18,19 @@ export interface ReviewEntry {
   createdAt: string;
   status: ReviewStatus;
   edits: EditRecord[];
+  /** Hash of the applied content per path; guards against stale accept/reject. */
+  baseHashes?: Record<string, string>;
+  /** True when a stale entry was deliberately applied with --force. */
+  forced?: boolean;
+}
+
+export interface ReviewApplyOptions {
+  /** Allow applying even when the target file has changed since recording. */
+  force?: boolean;
+}
+
+function hash(content: string): string {
+  return crypto.createHash("sha256").update(content).digest("hex");
 }
 
 interface ReviewDocument {
@@ -80,6 +94,9 @@ export class CliReviewStore {
       createdAt: new Date().toISOString(),
       status: "pending",
       edits: edits.map((edit) => ({ ...edit })),
+      baseHashes: Object.fromEntries(
+        edits.map((edit) => [edit.path, hash(edit.newContent)]),
+      ),
     };
     const doc = await this.read();
     doc.entries.push(entry);
@@ -93,28 +110,56 @@ export class CliReviewStore {
   private async apply(
     id: string,
     status: "accepted" | "rejected",
+    options: ReviewApplyOptions = {},
   ): Promise<ReviewEntry | null> {
     const doc = await this.read();
     const entry = doc.entries.find((item) => item.id === id);
     if (!entry) return null;
+
+    entry.baseHashes ??= {};
     for (const edit of entry.edits) {
       const target = nodePath.resolve(this.workspace, edit.path);
       const relative = nodePath.relative(this.workspace, target);
       if (relative.startsWith("..") || nodePath.isAbsolute(relative)) continue;
+
+      const expected = entry.baseHashes[edit.path] ?? hash(edit.newContent);
+      let current: string | null = null;
+      try {
+        current = await fs.readFile(target, "utf8");
+      } catch {
+        current = null;
+      }
+      if (current === null || hash(current) !== expected) {
+        if (!options.force) {
+          throw new Error(
+            `review "${id}" is stale for ${edit.path}: the file changed after it was recorded`,
+          );
+        }
+      }
+
       const content = status === "accepted" ? edit.newContent : edit.oldContent;
       await fs.mkdir(nodePath.dirname(target), { recursive: true });
       await fs.writeFile(target, content, "utf8");
+      // Make a repeat of the same action idempotent.
+      entry.baseHashes[edit.path] = hash(content);
     }
     entry.status = status;
+    entry.forced = options.force === true;
     await this.write(doc);
     return entry;
   }
 
-  async accept(id: string): Promise<ReviewEntry | null> {
-    return this.apply(id, "accepted");
+  async accept(
+    id: string,
+    options?: ReviewApplyOptions,
+  ): Promise<ReviewEntry | null> {
+    return this.apply(id, "accepted", options);
   }
 
-  async reject(id: string): Promise<ReviewEntry | null> {
-    return this.apply(id, "rejected");
+  async reject(
+    id: string,
+    options?: ReviewApplyOptions,
+  ): Promise<ReviewEntry | null> {
+    return this.apply(id, "rejected", options);
   }
 }

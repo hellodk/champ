@@ -568,7 +568,8 @@ describe("/doctor and formatDoctorReport", () => {
 
     const report = await formatDoctorReport(ctx);
     expect(report).toContain("Champ Doctor & System Health");
-    expect(report).toContain("Overall Status:    HEALTHY (PASS)");
+    expect(report).toContain("Overall Status:    NOT CHECKED");
+    expect(report).not.toContain("HEALTHY (PASS)");
     expect(report).toContain(
       "Provider\tanthropic configured (Claude 3.5 Sonnet)",
     );

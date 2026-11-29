@@ -136,6 +136,9 @@ describe("ChampServer GET /metrics", () => {
     expect(metricValue(res.body, "champ_tool_calls_total")).toBe(1);
     expect(metricValue(res.body, "champ_failures_total")).toBe(1);
     expect(metricValue(res.body, "champ_completion_acceptances_total")).toBe(1);
+    expect(metricValue(res.body, "champ_up")).toBe(1);
+    expect(res.body).toContain("champ_request_latency_ms_bucket");
+    expect(res.body).toContain("champ_request_latency_ms_sum");
   });
 
   it("reflects cumulative totals after buffer eviction", async () => {
@@ -157,7 +160,7 @@ describe("ChampServer GET /metrics", () => {
     });
     expect(res.status).toBe(200);
     expect(res.body).toContain("# no collector");
-    expect(res.body).not.toMatch(/^champ_/m);
+    expect(metricValue(res.body, "champ_up")).toBe(0);
   });
 
   it("/health still served behind the same auth gate", async () => {

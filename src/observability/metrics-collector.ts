@@ -335,6 +335,47 @@ export class MetricsCollector {
     };
   }
 
+  /**
+   * Prometheus text exposition. Used by /metrics in every deployment mode;
+   * static scrape configs and ServiceMonitors consume the same names.
+   */
+  toPrometheus(): string {
+    const metrics = this.getMetrics();
+    const totals = this.snapshot().totals;
+    const histogram = metrics.latencyHistogram;
+    const lines: string[] = [
+      "# HELP champ_up Whether the process is alive and serving metrics.",
+      "# TYPE champ_up gauge",
+      "champ_up 1",
+      "# HELP champ_requests_total Total model requests handled.",
+      "# TYPE champ_requests_total counter",
+      `champ_requests_total ${metrics.totalRequests}`,
+      "# HELP champ_failures_total Total failed operations.",
+      "# TYPE champ_failures_total counter",
+      `champ_failures_total ${metrics.totalFailures}`,
+      "# TYPE champ_agent_steps_total counter",
+      `champ_agent_steps_total ${totals.agentSteps}`,
+      "# TYPE champ_tool_calls_total counter",
+      `champ_tool_calls_total ${totals.toolCalls}`,
+      "# TYPE champ_completion_acceptances_total counter",
+      `champ_completion_acceptances_total ${totals.completionAcceptances}`,
+      "# HELP champ_request_latency_ms Model request latency in milliseconds.",
+      "# TYPE champ_request_latency_ms histogram",
+    ];
+    for (const bucket of histogram.buckets) {
+      lines.push(
+        `champ_request_latency_ms_bucket{le="${bucket.le}"} ${bucket.count}`,
+      );
+    }
+    lines.push(
+      `champ_request_latency_ms_bucket{le="+Inf"} ${histogram.count}`,
+      `champ_request_latency_ms_sum ${histogram.sum}`,
+      `champ_request_latency_ms_count ${histogram.count}`,
+      "",
+    );
+    return lines.join("\n");
+  }
+
   getMetrics(): Metrics {
     const retainedTotalLatency = this.requests.reduce(
       (sum, r) => sum + r.totalLatency,

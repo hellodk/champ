@@ -140,6 +140,7 @@ export class TeamAgent implements Agent {
     ) => Promise<boolean>,
     private readonly _auditLog?: import("../observability/audit-log").AuditLog,
     private readonly permissionProfile?: import("../policy/profiles").PermissionProfile,
+    private readonly maxIterations?: number,
   ) {
     this.name = def.id;
     this.role = def.role;
@@ -222,10 +223,12 @@ export class TeamAgent implements Agent {
       const channelData: Record<string, unknown> = {};
       const timeoutMs = 30_000;
       for (const channelName of this.def.subscribes) {
-        channelData[channelName] = await memory.subscribe(
+        const result = await memory.subscribe(
           channelName,
           timeoutMs,
+          this.abortSignal,
         );
+        channelData[channelName] = result.status === "ok" ? result.value : null;
       }
       channelBlock =
         Object.entries(channelData)
@@ -291,6 +294,8 @@ export class TeamAgent implements Agent {
           permissionProfile: this.permissionProfile,
         },
         this.metrics,
+        undefined,
+        this.maxIterations,
       );
       const result = await loop.run(messages, this.streamCallback);
       this._auditLog?.record(
@@ -430,7 +435,10 @@ export class TeamAgent implements Agent {
     const { text: critique } = await streamToString(
       this.provider,
       criticMessages,
+      undefined,
+      { abortSignal: this.abortSignal },
     );
+    if (this.abortSignal?.aborted) return originalOutput;
 
     if (critique.includes("ISSUE:")) {
       const issueMatch = critique.match(/ISSUE:\s*(.+)/);
@@ -449,7 +457,10 @@ export class TeamAgent implements Agent {
       const { text: retried } = await streamToString(
         this.provider,
         retryMessages,
+        undefined,
+        { abortSignal: this.abortSignal },
       );
+      if (this.abortSignal?.aborted) return originalOutput;
       return extractOutputBlock(retried);
     }
 

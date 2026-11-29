@@ -151,6 +151,38 @@ describe("TeamRunner — dynamic agent spawn via SPAWN protocol", () => {
     expect(spawnedAgentState!.status).toBe("done");
   });
 
+  it("warns at 80% and skips remaining groups at the total token budget", async () => {
+    const runner = new TeamRunner();
+    const team = makeTeam([
+      makeAgent("a"),
+      makeAgent("b", ["a"]),
+      makeAgent("c", ["b"]),
+      makeAgent("d", ["c"]),
+    ]);
+    // Each fake call uses 10 input + 5 output = 15 tokens. Two groups spend
+    // 30/35 (warning); the third pushes past 35 so group four is skipped.
+    team.execution.totalTokenBudget = 35;
+    const events: string[] = [];
+    let finalState: import("../team-definition").TeamRunState | undefined;
+    await runner.run(
+      team,
+      "test",
+      makeFakeProvider({}) as any,
+      stubToolRegistry,
+      {
+        onEvent: (e) => {
+          events.push(e.type);
+          if (e.type === "complete") finalState = e.state;
+        },
+      },
+    );
+
+    expect(events).toContain("budget_warning");
+    expect(finalState).toBeDefined();
+    const d = finalState!.agents.find((a) => a.id === "d");
+    expect(d?.status).toBe("skipped");
+  });
+
   it("drops spawn requests beyond maxDynamicAgents cap", async () => {
     const runner = new TeamRunner();
     // Team with cap of 1
@@ -208,6 +240,6 @@ describe("SharedMemory — channel integration with TeamAgent subscribes", () =>
     const mem = new SharedMemory();
     mem.publish("research-results", { findings: ["a", "b"] });
     const data = await mem.subscribe("research-results", 1000);
-    expect(data).toEqual({ findings: ["a", "b"] });
+    expect(data).toEqual({ status: "ok", value: { findings: ["a", "b"] } });
   });
 });
