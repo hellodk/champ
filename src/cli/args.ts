@@ -256,6 +256,9 @@ function error(message: string): CliParseResult {
   return { kind: "error", message: `${message}\n\n${USAGE}` };
 }
 
+/** Shared error text for --json outside a one-shot agent run. */
+export const JSON_MODE_ERROR = "--json only supports one-shot agent runs";
+
 /**
  * Parse CLI arguments into a run mode plus flags.
  *
@@ -672,7 +675,7 @@ export function parseCliArgs(
   }
 
   if (flags.json && (mode === "tui" || mode === "repl")) {
-    return error("--json only supports one-shot agent runs");
+    return error(JSON_MODE_ERROR);
   }
 
   return { kind: "run", options: { mode, task, flags } };
