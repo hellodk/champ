@@ -15,6 +15,8 @@
  */
 import type { Tool, ToolResult, ToolExecutionContext } from "./types";
 import type { ToolParameterSchema } from "../providers/types";
+import { summarizeSubagentResult } from "../agent/subagent-summary";
+import type { ProcessMessageResult } from "../agent/agent-controller";
 
 export interface DelegateTaskArgs {
   /** The subtask description */
@@ -211,25 +213,28 @@ class DelegateTaskToolImpl implements Tool {
         },
       );
 
-      // Report completion
-      context.reportProgress(
-        `Sub-agent completed: ${result.text.substring(0, 100)}...`,
+      const summary = summarizeSubagentResult(
+        task,
+        scope,
+        result as ProcessMessageResult,
       );
 
-      // Store sub-agent output in memory for potential parent agent reference
+      context.reportProgress(
+        `Sub-agent completed (${summary.filesChanged.length} file(s) touched).`,
+      );
+
       this.memory.set(`subtask_${Date.now()}`, {
         task,
         scope,
-        output: result.text,
+        output: summary.output,
         model: model || "default",
       });
 
       return {
         success: true,
-        output:
-          `Sub-agent completed task: ${task}\n\n` + `Result:\n${result.text}`,
+        output: summary.output,
         metadata: {
-          filesModified: [], // Sub-agent results could indicate modified files
+          filesModified: summary.filesChanged,
         },
       };
     } catch (err) {

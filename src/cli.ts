@@ -84,6 +84,7 @@ import {
   type TurnStatus,
   type TurnSummary,
 } from "./cli/turn-runtime";
+import { commitAgentChanges } from "./cli/post-turn-commit";
 import { executeSlashCommand } from "./cli/slash-commands";
 import { MetricsCollector } from "./observability/metrics-collector";
 import { runUpdateCommand } from "./cli/update";
@@ -404,6 +405,9 @@ function readStdin(): Promise<string> {
 interface TurnOptions {
   /** Expand @-references (e.g. @Web, @Files) before the turn is sent. */
   resolveContext?: (text: string) => Promise<string>;
+  /** After success, git-commit only paths the agent mutated. */
+  commit?: boolean;
+  workspaceRoot?: string;
   requestApproval: (description: string) => Promise<boolean>;
   maxIterations?: number;
   onDone: (info: { tools: number; usage: TokenUsage }) => void;
@@ -626,6 +630,25 @@ async function runTurn(
     jsonl.emit({ type: "agent.status", status: outcome.status });
     jsonl.completeSession(outcome.status);
   }
+
+  if (
+    options.commit &&
+    options.workspaceRoot &&
+    outcome.status === "success" &&
+    (outcome.mutatedPaths?.length ?? 0) > 0
+  ) {
+    const committed = await commitAgentChanges(
+      options.workspaceRoot,
+      outcome.mutatedPaths ?? [],
+      resolvedText,
+    );
+    if (committed.ok) {
+      process.stderr.write(`[champ] committed ${committed.hash}\n`);
+    } else {
+      process.stderr.write(`[champ] commit skipped: ${committed.reason}\n`);
+    }
+  }
+
   return outcome;
 }
 
@@ -2909,6 +2932,8 @@ async function main(): Promise<number> {
             permissionProfile,
             onBeforeMutation,
             jsonl,
+            commit: flags.commit,
+            workspaceRoot: workspace,
             jsonlSession: {
               workspace,
               sessionId: sessionLog?.id,

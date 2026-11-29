@@ -9,6 +9,7 @@ import type { Tool, ToolResult, ToolExecutionContext } from "./types";
 import type { ToolDefinition } from "../providers/types";
 import { PolicyEngine, type PolicyEvaluation } from "../policy/engine";
 import { evaluateProfileGate } from "../policy/profiles";
+import { runHooks } from "../hooks/runner";
 
 const PATH_ARG_KEYS = [
   "filePath",
@@ -351,6 +352,18 @@ export class ToolRegistry {
       };
     }
 
+    const preHook = await runHooks(
+      "PreToolUse",
+      { tool: name, args, workspaceRoot: context.workspaceRoot },
+      context.workspaceRoot,
+    );
+    if (preHook.blocked) {
+      return {
+        success: false,
+        output: `Action denied by hook: ${preHook.blocked}`,
+      };
+    }
+
     if (
       context.headless &&
       resolvedTool.requiresApproval &&
@@ -402,7 +415,19 @@ export class ToolRegistry {
     }
 
     try {
-      return await resolvedTool.execute(args, context);
+      const result = await resolvedTool.execute(args, context);
+      const postHook = await runHooks(
+        "PostToolUse",
+        { tool: name, args, workspaceRoot: context.workspaceRoot },
+        context.workspaceRoot,
+      );
+      if (postHook.blocked) {
+        return {
+          success: false,
+          output: `Action blocked after tool run by hook: ${postHook.blocked}`,
+        };
+      }
+      return result;
     } catch (err) {
       const message = err instanceof Error ? err.message : String(err);
       return {
