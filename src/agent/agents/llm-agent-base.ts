@@ -34,6 +34,7 @@ export async function streamToString(
   let outputTokens = 0;
 
   for await (const delta of provider.chat(messages, chatOptions)) {
+    if (chatOptions?.abortSignal?.aborted) break;
     if (delta.type === "text" && delta.text) {
       text += delta.text;
       onChunk?.(delta.text);

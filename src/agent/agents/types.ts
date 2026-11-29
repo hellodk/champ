@@ -102,6 +102,13 @@ export interface AgentMessage {
 /**
  * Shared memory accessible to all agents in a workflow.
  */
+/** Outcome of waiting for a channel value. */
+export interface SubscribeResult {
+  status: "ok" | "timeout" | "aborted";
+  /** Present only for status "ok"; a published null is still status "ok". */
+  value?: unknown;
+}
+
 export interface SharedMemory {
   /** @deprecated Use setTyped/getTyped for known keys. */
   set(key: string, value: unknown): void;
@@ -139,10 +146,15 @@ export interface SharedMemory {
   /** Returns true if data has been published to the given channel. */
   hasChannel(channel: string): boolean;
   /**
-   * Wait up to timeoutMs for data to arrive on channel.
-   * Resolves immediately if already published. Returns null on timeout.
+   * Wait up to timeoutMs for data to arrive on channel. The returned status
+   * distinguishes a published value (including a published null) from a
+   * timeout or an aborted wait.
    */
-  subscribe(channel: string, timeoutMs: number): Promise<unknown>;
+  subscribe(
+    channel: string,
+    timeoutMs: number,
+    signal?: AbortSignal,
+  ): Promise<SubscribeResult>;
 }
 
 /**

@@ -208,6 +208,6 @@ describe("SharedMemory — channel integration with TeamAgent subscribes", () =>
     const mem = new SharedMemory();
     mem.publish("research-results", { findings: ["a", "b"] });
     const data = await mem.subscribe("research-results", 1000);
-    expect(data).toEqual({ findings: ["a", "b"] });
+    expect(data).toEqual({ status: "ok", value: { findings: ["a", "b"] } });
   });
 });

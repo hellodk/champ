@@ -45,6 +45,6 @@ describe("PublishChannelTool", () => {
     );
 
     const data = await mem.subscribe("my-channel", 100);
-    expect(data).toEqual({ key: "value" });
+    expect(data).toEqual({ status: "ok", value: { key: "value" } });
   });
 });

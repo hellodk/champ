@@ -120,7 +120,7 @@ export function createHeadlessToolRegistry(
       {
         set: (key, value) => delegateMemoryStore.set(key, value),
         get: (key) => delegateMemoryStore.get(key),
-        subscribe: async () => undefined,
+        subscribe: async () => ({ status: "timeout" as const }),
         hasChannel: () => false,
       },
     ),
