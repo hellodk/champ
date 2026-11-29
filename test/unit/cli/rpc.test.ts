@@ -287,6 +287,48 @@ describe("subprocess RPC", () => {
     });
   });
 
+  it("does not abort a turn that is still making progress at EOF", async () => {
+    const abort = vi.fn(() => true);
+    const started = Promise.withResolvers<void>();
+    const release = Promise.withResolvers<void>();
+    const input = new PassThrough();
+    const output: string[] = [];
+    const server = runRpcServer({
+      execute: async () => {
+        started.resolve();
+        await release.promise;
+        return { text: "done", aborted: false, status: "success" };
+      },
+      abort,
+      getState: () => ({ mode: "agent", model: "m" }),
+      getSession: async () => ({}),
+      setModel: async ({ model }) => ({ model }),
+      setMode: (mode) => ({ mode }),
+      listTools: () => [],
+      input,
+      write: (line) => output.push(line),
+    });
+    input.write(
+      `${JSON.stringify({ id: 1, method: "prompt", params: { text: "hello" } })}\n`,
+    );
+    input.end();
+    await started.promise;
+    // Let readline observe EOF while the turn is still in flight.
+    for (let i = 0; i < 5; i++) {
+      await new Promise<void>((resolve) => setImmediate(resolve));
+    }
+    release.resolve();
+
+    await server;
+
+    expect(abort).not.toHaveBeenCalled();
+    expect(output.map((line) => JSON.parse(line))).toContainEqual({
+      id: 1,
+      ok: true,
+      result: { text: "done", aborted: false, status: "success" },
+    });
+  });
+
   it("changes model and mode through the shared controller callbacks", async () => {
     const lines = await serve([
       { id: 1, method: "set_model", params: { model: "new-model" } },

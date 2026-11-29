@@ -346,11 +346,13 @@ export async function runRpcServer(deps: RpcServerDeps): Promise<number> {
   const rl = createInterface({ input, terminal: false });
   rl.on("line", handleLine);
   await new Promise<void>((resolve) => rl.on("close", resolve));
-  // A closed transport means no approval can ever arrive. Deny pending gates
-  // and abort the turn so an in-flight prompt cannot hang the process forever.
+  // A closed transport means no approval can ever arrive. Deny the gate and
+  // abort only when the turn is actually waiting on stdin; a turn that is
+  // still making progress must not be cancelled just because the client sent
+  // EOF after its last request.
   if (busy) {
-    resolvePending(false);
-    deps.abort();
+    const blockedApproval = resolvePending(false);
+    if (blockedApproval) deps.abort();
   }
   if (active) await active;
   return 0;
