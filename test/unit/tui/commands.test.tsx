@@ -4,6 +4,16 @@ import { render } from "ink-testing-library";
 import { App } from "@/tui/app";
 import { CHAT_COMMANDS, CHAT_COMMAND_HELP } from "@/cli/commands";
 import type { TuiRuntime } from "@/tui/runtime";
+import { writeToClipboard } from "@/tui/clipboard";
+
+vi.mock("@/tui/clipboard", async () => {
+  const actual =
+    await vi.importActual<typeof import("@/tui/clipboard")>("@/tui/clipboard");
+  return {
+    ...actual,
+    writeToClipboard: vi.fn(async () => "native" as const),
+  };
+});
 
 function runtime(overrides: Partial<TuiRuntime> = {}): TuiRuntime {
   return {
@@ -58,6 +68,7 @@ describe("TUI slash commands", () => {
       "/mcp",
       "/doctor",
       "/verbosity",
+      "/copy",
     ]);
     for (const command of CHAT_COMMANDS) {
       expect(CHAT_COMMAND_HELP[command]).toBeTruthy();
@@ -82,6 +93,38 @@ describe("TUI slash commands", () => {
     expect(rt.command).toHaveBeenCalledWith("/status");
     expect(app.lastFrame()).toContain("mode=agent model=test-model");
     expect(rt.submit).not.toHaveBeenCalled();
+    app.unmount();
+  });
+
+  it("handles /copy by invoking writeToClipboard", async () => {
+    const rt = runtime({
+      submit: vi.fn(async (_text, hooks) => {
+        hooks.onText?.("Copied test output");
+        return { text: "Copied test output", aborted: false };
+      }),
+    });
+    const app = render(<App runtime={rt} />);
+    await vi.waitFor(() => {
+      expect(app.lastFrame()).toContain("Ask anything");
+    });
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    for (const char of "hello") {
+      app.stdin.write(char);
+      await new Promise((resolve) => setTimeout(resolve, 15));
+    }
+    app.stdin.write("\r");
+    await vi.waitFor(() => {
+      expect(app.lastFrame()).toContain("Copied test output");
+    });
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    for (const char of "/copy") {
+      app.stdin.write(char);
+      await new Promise((resolve) => setTimeout(resolve, 15));
+    }
+    app.stdin.write("\r");
+    await vi.waitFor(() => {
+      expect(writeToClipboard).toHaveBeenCalledWith("Copied test output");
+    });
     app.unmount();
   });
 });
