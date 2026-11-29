@@ -224,7 +224,7 @@ jobs:
         run: |
           pnpm run compile
           pnpm exec vsce package --no-dependencies
-          npm pack --ignore-scripts --pack-destination .
+          pnpm pack --pack-destination .
 
       - name: Verify CLI and extension versions
         if: steps.publish_skip.outputs.skip != 'true'
@@ -235,6 +235,24 @@ jobs:
           mv "champ-${NEXT}.tgz" "champ-cli-${NEXT}.tgz"
           test "$(node dist/cli.js --version)" = "champ ${NEXT}"
           node -e "const p=require('./package.json'); if (p.version !== process.env.NEXT) { process.stderr.write('package.json version mismatch\n'); process.exit(1); }"
+
+      - name: Sign CLI checksum
+        if: steps.publish_skip.outputs.skip != 'true'
+        env:
+          TGZ: ${{ steps.version.outputs.tgz }}
+          RELEASE_SIGNING_KEY: ${{ secrets.RELEASE_SIGNING_KEY }}
+        run: |
+          set -euo pipefail
+          if [ -z "${RELEASE_SIGNING_KEY:-}" ]; then
+            echo "RELEASE_SIGNING_KEY secret is required to publish a signed CLI tarball" >&2
+            exit 1
+          fi
+          sha256sum "$TGZ" > "${TGZ}.sha256"
+          signing_key="$(mktemp)"
+          printf '%s\n' "$RELEASE_SIGNING_KEY" > "$signing_key"
+          chmod 600 "$signing_key"
+          openssl dgst -sha256 -sign "$signing_key" -out "${TGZ}.sha256.sig" "${TGZ}.sha256"
+          rm -f "$signing_key"
 
       - name: Tag and publish release
         if: steps.publish_skip.outputs.skip != 'true'
@@ -249,5 +267,5 @@ jobs:
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           git tag "$TAG" "$SHA"
           git push origin "$TAG"
-          gh release create "${TAG}" "$VSIX" "$TGZ" \
+          gh release create "${TAG}" "$VSIX" "$TGZ" "${TGZ}.sha256" "${TGZ}.sha256.sig" \
             --title "Champ v${TAG#v}" --target "$SHA" --generate-notes --latest

@@ -1,0 +1,20 @@
+apiVersion: monitoring.coreos.com/v1
+kind: ServiceMonitor
+metadata:
+  name: champ
+  namespace: champ
+  labels:
+    release: monitoring
+    app: champ
+spec:
+  selector:
+    matchLabels:
+      app: champ
+  namespaceSelector:
+    matchNames:
+      - champ
+  endpoints:
+    - port: metrics
+      path: /metrics
+      interval: 30s
+      scheme: http

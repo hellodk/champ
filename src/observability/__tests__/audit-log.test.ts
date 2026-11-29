@@ -129,6 +129,31 @@ describe("AuditLog", () => {
     expect(entries[2].details).toBe("after-init");
   });
 
+  it("counts pre-init records dropped when the pending buffer overflows", async () => {
+    for (let i = 0; i < 105; i++) {
+      auditLog.record("tool_call", `early-${i}`);
+    }
+    expect(auditLog.droppedRecords).toBe(5);
+
+    await auditLog.initialize();
+    await auditLog.close();
+    const lines = fs
+      .readFileSync(auditLog.logPath, "utf-8")
+      .trim()
+      .split("\n")
+      .filter(Boolean);
+    expect(lines).toHaveLength(100);
+  });
+
+  it("fsyncs each accepted record so a crash cannot lose acknowledged writes", async () => {
+    const fsync = vi.fn();
+    const durable = new AuditLog(tmpDir, fsync);
+    await durable.initialize();
+    durable.record("tool_call", "durable");
+    await durable.close();
+    expect(fsync).toHaveBeenCalled();
+  });
+
   it("queued entries produce a valid hash chain", async () => {
     auditLog.record("session_start", "pre-init");
     auditLog.record("tool_call", "also-pre-init");

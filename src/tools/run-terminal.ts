@@ -11,6 +11,7 @@ import { CommandSandbox } from "../safety/command-sandbox";
 import { AdvancedCommandSandbox } from "../safety/advanced-command-sandbox";
 import {
   createExecutionBackend,
+  executionBackendOptionsFromEnv,
   type ExecutionBackend,
 } from "../safety/execution-backend";
 import { PolicyEngine } from "../policy/engine";
@@ -37,7 +38,9 @@ function getAdvancedSandbox(): AdvancedCommandSandbox {
 
 let defaultBackend: ExecutionBackend | undefined;
 function getDefaultBackend(): ExecutionBackend {
-  defaultBackend ??= createExecutionBackend();
+  defaultBackend ??= createExecutionBackend(
+    executionBackendOptionsFromEnv(process.env),
+  );
   return defaultBackend;
 }
 
