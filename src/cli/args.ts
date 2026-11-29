@@ -16,6 +16,8 @@ import type { ProviderCommand } from "./provider-commands";
 import type { PolicyCommand } from "./policy-commands";
 import type { IndexCommand } from "./index-commands";
 import type { TeamCommand } from "./team-commands";
+import type { BoardCommand } from "./board-commands";
+import { isTaskStatus } from "../kanban/index";
 import type { ReviewCommand } from "./review-commands";
 import { validateRepoOrRef, type UpdateCommandOptions } from "./update";
 import { safeCwd } from "../utils/safe-cwd";
@@ -130,6 +132,12 @@ export type CliParseResult =
       cwd: string;
       flags: CliFlags;
     }
+  | {
+      kind: "board-command";
+      command: BoardCommand;
+      cwd: string;
+      flags: CliFlags;
+    }
   | { kind: "review-command"; command: ReviewCommand; cwd: string }
   | { kind: "error"; message: string }
   | { kind: "run"; options: CliOptions };
@@ -171,6 +179,11 @@ Usage:
   champ team run <name> "<task>"  Run a team definition
   champ team history      List recorded team runs
   champ team resume <runId>  Resume a team run from its checkpoints
+  champ board list [status]  List tasks: todo | in_progress | blocked | done
+  champ board add "<title>" [description]  Add a task
+  champ board move <id> <status>  Move a task between columns
+  champ board assign <id> <name>  Assign a task
+  champ board remove <id>  Remove a task
   champ update            Update the champ CLI installation from upstream git
   champ browser check     Check the configured browser adapter endpoint
   champ browser install   Print optional adapter setup instructions
@@ -769,6 +782,76 @@ function parseProviderCommand(
       }
       return error(
         `unknown team subcommand "${sub ?? ""}" (expected: list, run, history, resume)`,
+      );
+    }
+
+    case "board": {
+      if (flags.repl) return error("cannot combine board with --repl");
+      if (flags.tui) return error("cannot combine board with --tui");
+      if (flags.rpc) return error("cannot combine board with --rpc");
+      const sub = positionals[1];
+      const idPattern = /^[A-Za-z0-9][A-Za-z0-9._-]*$/;
+      const board = (command: BoardCommand, length: number): CliParseResult => {
+        if (positionals.length !== length) {
+          return error(`unexpected arguments for "board ${sub}"`);
+        }
+        return {
+          kind: "board-command",
+          command,
+          cwd: flags.cwd,
+          flags,
+        };
+      };
+      if (sub === "list") {
+        const status = positionals[2];
+        if (status !== undefined && !isTaskStatus(status)) {
+          return error(`invalid board status "${status}"`);
+        }
+        return board(
+          status === undefined ? { name: "list" } : { name: "list", status },
+          status === undefined ? 2 : 3,
+        );
+      }
+      if (sub === "add") {
+        const title = positionals[2];
+        if (!title) return error('"board add" requires a title');
+        const description = positionals.slice(3).join(" ").trim();
+        return {
+          kind: "board-command",
+          command: {
+            name: "add",
+            title,
+            ...(description ? { description } : {}),
+          },
+          cwd: flags.cwd,
+          flags,
+        };
+      }
+      if (sub === "move") {
+        const id = positionals[2];
+        const status = positionals[3];
+        if (!id || !idPattern.test(id))
+          return error('"board move" requires a task id');
+        if (!isTaskStatus(status))
+          return error(`invalid board status "${status ?? ""}"`);
+        return board({ name: "move", id, status }, 4);
+      }
+      if (sub === "assign") {
+        const id = positionals[2];
+        const assignee = positionals[3];
+        if (!id || !idPattern.test(id))
+          return error('"board assign" requires a task id');
+        if (!assignee) return error('"board assign" requires an assignee');
+        return board({ name: "assign", id, assignee }, 4);
+      }
+      if (sub === "remove") {
+        const id = positionals[2];
+        if (!id || !idPattern.test(id))
+          return error('"board remove" requires a task id');
+        return board({ name: "remove", id }, 3);
+      }
+      return error(
+        `unknown board subcommand "${sub ?? ""}" (expected: list, add, move, assign, remove)`,
       );
     }
 

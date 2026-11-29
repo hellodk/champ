@@ -1,7 +1,10 @@
 /**
  * FallbackProvider: wraps multiple LLMProviders and tries them in order.
- * If the primary provider fails (throws or emits an error delta), it
- * automatically retries with the next provider in the chain.
+ * If the primary provider fails (throws or emits an error delta) before any
+ * answer content has been committed, it automatically retries with the next
+ * provider in the chain. After the first real text / reasoning / tool-call
+ * delta, the active provider owns the response: no later provider output is
+ * concatenated onto a partial answer.
  */
 import type {
   LLMProvider,
@@ -12,6 +15,25 @@ import type {
   ModelInfo,
   CompleteOptions,
 } from "./types";
+
+/** A delta that makes the response visible to the caller and therefore final. */
+function isCommittedDelta(delta: StreamDelta): boolean {
+  switch (delta.type) {
+    case "text":
+    case "reasoning":
+      return delta.text.length > 0;
+    case "tool_call_start":
+    case "tool_call_delta":
+    case "tool_call_end":
+      return true;
+    default:
+      return false;
+  }
+}
+
+function toError(err: unknown): Error {
+  return err instanceof Error ? err : new Error(String(err));
+}
 
 export class FallbackProvider implements LLMProvider {
   constructor(
@@ -34,116 +56,90 @@ export class FallbackProvider implements LLMProvider {
     messages: LLMMessage[],
     options?: ChatOptions,
   ): AsyncIterable<StreamDelta> {
-    let lastError: Error | undefined;
-    for (const provider of this.providers) {
-      for (let attempt = 0; attempt < Math.max(1, this.maxRetries); attempt++) {
-        // Lazy-probe: get the first token only. If the first token is an error
-        // delta, skip remaining retries and move to the next provider. If the
-        // iterator throws, retry (up to maxRetries) before moving on.
-        let firstDelta: StreamDelta | undefined;
-        let iterator: AsyncIterator<StreamDelta> | undefined;
-        let probeError: Error | undefined;
-        let errorDelta = false;
-
-        try {
-          const iterable = provider.chat(messages, options);
-          iterator = iterable[Symbol.asyncIterator]();
-          const { value, done } = await iterator.next();
-          if (done) return; // empty stream = success
-          firstDelta = value;
-        } catch (err) {
-          probeError = err instanceof Error ? err : new Error(String(err));
-        }
-
-        if (probeError) {
-          iterator?.return?.();
-          lastError = probeError;
-          // thrown error → use up a retry, then try next provider
-          continue;
-        }
-
-        if (firstDelta!.type === "error") {
-          iterator?.return?.();
-          lastError = new Error(firstDelta!.error ?? "provider error");
-          errorDelta = true;
-        }
-
-        if (errorDelta) {
-          break; // error delta → no point retrying this provider, move on
-        }
-
-        // Commit: first token is good — yield it and stream the rest directly
-        try {
-          yield firstDelta!;
-          let next: IteratorResult<StreamDelta>;
-          while (!(next = await iterator!.next()).done) {
-            yield next.value;
-          }
-          return; // success
-        } catch (err) {
-          lastError = err instanceof Error ? err : new Error(String(err));
-          break; // mid-stream: partial content already yielded, skip to next provider
-        }
-      }
-    }
-    throw lastError ?? new Error("All providers in fallback chain failed");
+    yield* this.run((provider) => provider.chat(messages, options));
   }
 
   async *complete(
     prompt: string,
     options?: CompleteOptions,
   ): AsyncIterable<StreamDelta> {
+    yield* this.run((provider) => provider.complete(prompt, options));
+  }
+
+  /**
+   * Probe each candidate until it produces real content. Only trivial deltas
+   * are buffered, so switching providers before commit can never duplicate or
+   * concatenate partial answers.
+   */
+  private async *run(
+    invoke: (provider: LLMProvider) => AsyncIterable<StreamDelta>,
+  ): AsyncIterable<StreamDelta> {
     let lastError: Error | undefined;
+    let lastTrivialDeltas: StreamDelta[] = [];
     for (const provider of this.providers) {
       for (let attempt = 0; attempt < Math.max(1, this.maxRetries); attempt++) {
-        // Lazy-probe: get the first token only. If the first token is an error
-        // delta, skip remaining retries and move to the next provider. If the
-        // iterator throws, retry (up to maxRetries) before moving on.
-        let firstDelta: StreamDelta | undefined;
         let iterator: AsyncIterator<StreamDelta> | undefined;
+        const buffered: StreamDelta[] = [];
         let probeError: Error | undefined;
-        let errorDelta = false;
+        let committed = false;
 
         try {
-          const iterable = provider.complete(prompt, options);
-          iterator = iterable[Symbol.asyncIterator]();
-          const { value, done } = await iterator.next();
-          if (done) return; // empty stream = success
-          firstDelta = value;
+          iterator = invoke(provider)[Symbol.asyncIterator]();
+          while (true) {
+            const { value, done } = await iterator.next();
+            if (done) break;
+            buffered.push(value);
+            if (isCommittedDelta(value)) {
+              committed = true;
+              break;
+            }
+          }
         } catch (err) {
-          probeError = err instanceof Error ? err : new Error(String(err));
+          probeError = toError(err);
         }
 
-        if (probeError) {
-          iterator?.return?.();
-          lastError = probeError;
-          // thrown error → use up a retry, then try next provider
+        if (!committed) {
+          const errorDelta = buffered.find(
+            (d): d is Extract<StreamDelta, { type: "error" }> =>
+              d.type === "error",
+          );
+          try {
+            await iterator?.return?.();
+          } catch {
+            /* best-effort cleanup */
+          }
+          if (errorDelta) {
+            lastError = new Error(errorDelta.error ?? "provider error");
+            break; // error delta → move to the next provider, no retry
+          }
+          if (probeError) {
+            lastError = probeError;
+            continue; // thrown error → retry this provider, then move on
+          }
+          // Stream ended before any answer content. Keep the trivial deltas
+          // as a last resort but give the next provider a chance to answer.
+          lastTrivialDeltas = buffered;
           continue;
         }
 
-        if (firstDelta!.type === "error") {
-          iterator?.return?.();
-          lastError = new Error(firstDelta!.error ?? "provider error");
-          errorDelta = true;
-        }
-
-        if (errorDelta) {
-          break; // error delta → no point retrying this provider, move on
-        }
-
-        // Commit: first token is good — yield it and stream the rest directly
+        // First real delta seen: commit to this provider and stream it
+        // through. A later failure belongs to this response, not a new one.
         try {
-          yield firstDelta!;
-          let next: IteratorResult<StreamDelta>;
-          while (!(next = await iterator!.next()).done) {
+          for (const delta of buffered) yield delta;
+          while (iterator) {
+            const next = await iterator.next();
+            if (next.done) break;
             yield next.value;
           }
-          return; // success
+          return;
         } catch (err) {
-          lastError = err instanceof Error ? err : new Error(String(err));
-          break; // mid-stream: partial content already yielded, skip to next provider
+          throw toError(err);
         }
       }
+    }
+    if (lastTrivialDeltas.length > 0) {
+      for (const delta of lastTrivialDeltas) yield delta;
+      return;
     }
     throw lastError ?? new Error("All providers in fallback chain failed");
   }

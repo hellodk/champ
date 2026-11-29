@@ -1,0 +1,54 @@
+# RPC SDK
+
+`src/sdk/index.ts` is the public client for `champ --rpc`. It owns id
+correlation, error mapping and version negotiation; consumers do not parse
+the wire format.
+
+Protocol version: **1** (`SDK_PROTOCOL_VERSION`, from `RPC_PROTOCOL_VERSION`
+in `src/cli/rpc.ts`). The server advertises it in the `get_state` result.
+`getState()` rejects with `RpcError.code === "protocol_mismatch"` if it does
+not match.
+
+## Transport
+
+- Request line in: `{ id, method, params }`.
+- Response line out: `{ id, ok: true, result }` or
+  `{ id, ok: false, error: { code, message } }`.
+- Notification line out: `{ method, params }`.
+
+## Methods
+
+| Method | Params | Result |
+|--------|--------|--------|
+| `prompt` | `{ text }` | `{ text, status, aborted, error? }` |
+| `abort` | — | `{ aborted }` |
+| `get_state` | — | `{ protocol, busy, aborting, ... }` |
+| `get_session` | — | session object |
+| `set_model` | `{ model, provider? }` | applied model |
+| `set_mode` | `{ mode }` | `{ mode }` |
+| `approve_tool` | `{ token, approved }` | `{ approved }` |
+| `list_tools` | — | `{ tools: [{ name, description? }] }` |
+
+## Error codes
+
+`invalid_params`, `unknown_method`, `busy`, `no_pending_approval`,
+`internal_error`, `protocol_mismatch` (the last is client-side).
+
+## Usage
+
+```ts
+import { ChampClient } from "./src/sdk/index";
+
+const client = new ChampClient({
+  write: (line) => child.stdin.write(line),
+  onNotification: (n) => console.log(n.method, n.params),
+});
+child.stdout.on("data", (chunk) => {
+  for (const line of chunk.toString().split("\n")) client.handleLine(line);
+});
+const state = await client.getState(); // validates protocol
+const answer = await client.prompt("hello");
+```
+
+`handleLine` ignores blank lines, ignores late/duplicate responses, and
+routes malformed lines to `onMalformedResponse` instead of throwing.

@@ -1,6 +1,7 @@
 import { EventBuffer } from "./event-buffer";
 import type { TelemetryConfig } from "../config/config-loader";
 import type { AgentRunReport } from "../agent-manager/types";
+import { getOrCreateTraceContextForRun } from "../observability/trace-context";
 
 export interface TelemetrySpanAttribute {
   key: string;
@@ -115,11 +116,11 @@ export class AnalyticsExporter {
     const allSpans: Array<Record<string, unknown>> = [];
 
     for (const ev of events) {
-      const traceId = ev.runId.replace(/-/g, "").padEnd(32, "0");
-      const rootSpanId = ev.runId
-        .replace(/-/g, "")
-        .slice(0, 16)
-        .padEnd(16, "0");
+      // Random W3C identifiers correlated through an explicit runId map.
+      // Padded runId text produced invalid, duplicate, all-zero IDs.
+      const runContext = getOrCreateTraceContextForRun(ev.runId);
+      const traceId = runContext.traceId;
+      const rootSpanId = runContext.spanId;
 
       allSpans.push({
         traceId,

@@ -26,6 +26,25 @@ import { mergeEffectiveDecode } from "@/config/decode-profile";
 
 const DEFAULT_BASE_URL = "http://localhost:11434";
 
+/** Native tool-call arguments must be a JSON object on the StreamDelta contract. */
+function normalizeArguments(value: unknown): Record<string, unknown> {
+  return value !== null && typeof value === "object" && !Array.isArray(value)
+    ? (value as Record<string, unknown>)
+    : {};
+}
+
+/** Wire shape accepted by Ollama's /api/chat for native tool-call turns. */
+interface OllamaWireMessage {
+  role: "system" | "user" | "assistant" | "tool";
+  content: string;
+  tool_calls?: Array<{
+    id: string;
+    type: "function";
+    function: { name: string; arguments: Record<string, unknown> };
+  }>;
+  tool_name?: string;
+}
+
 /**
  * Fallback set of models known to support Ollama's native tool calling API
  * (not just text-based tool tokens). Used only when the /api/show response
@@ -96,6 +115,7 @@ export class OllamaProvider implements LLMProvider {
   private detectedToolSupport: boolean | null = null;
   private contextDetectionPromise: Promise<void> | null = null;
   private inThinkingBlock = false;
+  private toolCallCounter = 0;
 
   /**
    * Separate <think>...</think> reasoning blocks produced by Qwen3, DeepSeek-R1,
@@ -500,9 +520,9 @@ export class OllamaProvider implements LLMProvider {
               for (const call of json.message.tool_calls) {
                 if (call.function) {
                   const toolCall: ToolCall = {
-                    id: `call_${Math.random().toString(36).slice(2, 11)}`,
+                    id: `call_${Date.now().toString(36)}_${(this.toolCallCounter++).toString(36)}`,
                     name: call.function.name,
-                    arguments: call.function.arguments ?? {},
+                    arguments: normalizeArguments(call.function.arguments),
                   };
                   yield { type: "tool_call_start", toolCall };
                   yield { type: "tool_call_end", toolCallId: toolCall.id };
@@ -590,24 +610,66 @@ export class OllamaProvider implements LLMProvider {
     yield { type: "done", usage: { inputTokens, outputTokens } };
   }
 
-  private convertMessages(messages: LLMMessage[]): Array<{
-    role: string;
-    content: string;
-  }> {
+  private convertMessages(messages: LLMMessage[]): OllamaWireMessage[] {
     // Trim for context window first (Ollama returns 500 on overflow).
     const trimmed = this.trimForContext(messages);
-    // Ollama's chat API only accepts system/user/assistant roles.
-    // Map 'tool' role to 'user' and skip empty messages.
-    const result: Array<{ role: string; content: string }> = [];
+
+    // Ollama expects tool responses to carry the tool NAME, while our history
+    // identifies them by call id. Resolve ids from prior assistant turns.
+    const toolNames = new Map<string, string>();
+    for (const msg of trimmed) {
+      if (msg.role !== "assistant") continue;
+      for (const call of msg.toolCalls ?? []) {
+        toolNames.set(call.id, call.name);
+      }
+      if (Array.isArray(msg.content)) {
+        for (const block of msg.content) {
+          if (block.type === "tool_use") toolNames.set(block.id, block.name);
+        }
+      }
+    }
+
+    const result: OllamaWireMessage[] = [];
     for (const msg of trimmed) {
       const content = this.flattenContent(msg.content);
-      if (!content.trim()) continue;
-      let role: string = msg.role;
-      if (role === "tool") role = "user";
+      let role = msg.role;
       if (role !== "system" && role !== "user" && role !== "assistant") {
-        role = "user";
+        role = "tool";
       }
-      result.push({ role, content });
+      const wire: OllamaWireMessage = { role, content };
+
+      if (role === "assistant") {
+        const calls = [...(msg.toolCalls ?? [])];
+        if (Array.isArray(msg.content)) {
+          for (const block of msg.content) {
+            if (block.type === "tool_use") {
+              calls.push({
+                id: block.id,
+                name: block.name,
+                arguments: normalizeArguments(block.input),
+              });
+            }
+          }
+        }
+        if (calls.length > 0) {
+          wire.tool_calls = calls.map((call) => ({
+            id: call.id,
+            type: "function",
+            function: {
+              name: call.name,
+              arguments: normalizeArguments(call.arguments),
+            },
+          }));
+        }
+      }
+      if (role === "tool") {
+        wire.tool_name =
+          (msg.toolCallId && toolNames.get(msg.toolCallId)) || "tool";
+      }
+
+      // An assistant tool-call turn has empty prose but must still be sent.
+      if (!content.trim() && !wire.tool_calls && role !== "tool") continue;
+      result.push(wire);
     }
     return result;
   }
@@ -616,7 +678,8 @@ export class OllamaProvider implements LLMProvider {
     const estimate = (m: LLMMessage): number => {
       const content =
         typeof m.content === "string" ? m.content : JSON.stringify(m.content);
-      return Math.ceil(content.length / 4) + 10;
+      const toolCalls = m.toolCalls ? JSON.stringify(m.toolCalls) : "";
+      return Math.ceil((content.length + toolCalls.length) / 4) + 10;
     };
     const ctxWindow = this.modelInfo().contextWindow || 8192;
     const budget = Math.floor(ctxWindow * 0.75);

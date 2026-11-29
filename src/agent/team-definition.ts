@@ -6,6 +6,8 @@
  * any combination of specialized agents can be described here.
  */
 
+import type { AgentRole } from "./team-roles";
+
 /** Status of an individual agent within a team run. */
 export type TeamAgentStatus =
   | "pending" // waiting for dependencies
@@ -13,7 +15,9 @@ export type TeamAgentStatus =
   | "done" // completed successfully
   | "failed" // error — optionally retried
   | "skipped" // condition was false
-  | "blocked"; // agent emitted BLOCKED: <reason>
+  | "blocked" // agent emitted BLOCKED: <reason>
+  | "partial" // run finished but some agents failed/skipped
+  | "budget_exhausted"; // run stopped by the token budget
 
 /** Execution mode for the team (controls approval gates). */
 export type TeamExecutionMode = "auto" | "safe" | "supervised";
@@ -26,6 +30,11 @@ export interface TeamAgentDefinition {
   name: string;
   /** One-line role description, injected into the system prompt header. */
   role: string;
+  /**
+   * Behavioural role. Coordinators delegate through shared memory;
+   * specialists execute their assigned task. Defaults to "specialist".
+   */
+  agentRole?: AgentRole;
   /**
    * The agent's full system prompt. Supports {{key.path}} template variables
    * that are resolved from SharedMemory at execution time.
@@ -160,7 +169,14 @@ export interface TeamRunState {
   runId: string;
   teamName: string;
   userRequest: string;
-  status: "running" | "paused" | "completed" | "failed" | "stopped";
+  status:
+    | "running"
+    | "paused"
+    | "completed"
+    | "failed"
+    | "stopped"
+    | "partial"
+    | "budget_exhausted";
   agents: TeamAgentRunState[];
   /** Snapshot of SharedMemory keys (values serialized for display). */
   sharedMemorySnapshot: Record<string, string>;

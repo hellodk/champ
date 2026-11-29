@@ -16,6 +16,7 @@ import type {
   TeamExecutionConfig,
   TeamDefaults,
 } from "./team-definition";
+import { AGENT_ROLES, type AgentRole } from "./team-roles";
 
 const VALID_TOOLS = new Set([
   "read_file",
@@ -132,6 +133,13 @@ export class TeamLoader {
         }
       }
 
+      const agentRole = (a.agentRole ?? "specialist") as AgentRole;
+      if (!AGENT_ROLES.includes(agentRole)) {
+        throw new Error(
+          `Agent "${id}" agentRole must be one of ${AGENT_ROLES.join(", ")}`,
+        );
+      }
+
       const outputFormat = (a.outputFormat as string) ?? "text";
       if (!["text", "json", "files"].includes(outputFormat)) {
         throw new Error(
@@ -154,6 +162,7 @@ export class TeamLoader {
         id,
         name: agentName,
         role,
+        agentRole,
         systemPrompt,
         dependsOn,
         condition: String(a.condition ?? "").trim() || "",

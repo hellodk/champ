@@ -20,11 +20,31 @@ import type {
   SharedMemory,
 } from "./agents/types";
 import type { TeamAgentDefinition } from "./team-definition";
+import { resolveAgentRole, roleInstruction } from "./team-roles";
 import { TemplateInterpolator } from "./template-interpolator";
 import { ToolCallingLoop } from "./tool-calling-loop";
 import type { ToolRegistry } from "../tools/registry";
 import { ContextWindowManager } from "../providers/context-manager";
 import type { MetricsCollector } from "../observability/metrics-collector";
+
+/**
+ * Execution-control fields shared with every other agent surface (chat, CLI,
+ * server). A team run is not a sandbox escape: the same policy, checkpoint,
+ * backend and staging context must reach every tool call.
+ */
+export type TeamExecutionContext = Partial<
+  Pick<
+    import("../tools/types").ToolExecutionContext,
+    | "policy"
+    | "sessionPolicy"
+    | "onBeforeMutation"
+    | "executionBackend"
+    | "stagedEdits"
+    | "editReviewTracker"
+    | "auditLog"
+    | "headless"
+  >
+>;
 
 export interface SpawnRequest {
   id: string;
@@ -101,6 +121,8 @@ Be honest. "looks good" is not acceptable.`;
 function buildSystemPromptHeader(def: Required<TeamAgentDefinition>): string {
   return `You are ${def.name}: ${def.role}
 
+${roleInstruction(resolveAgentRole(def))}
+
 IMPORTANT RULES:
 1. Stay strictly within your assigned role. Do NOT do work that belongs to other team members. If you see another agent's assignment in the plan, skip it — that agent will handle it.
 
@@ -141,6 +163,7 @@ export class TeamAgent implements Agent {
     private readonly _auditLog?: import("../observability/audit-log").AuditLog,
     private readonly permissionProfile?: import("../policy/profiles").PermissionProfile,
     private readonly maxIterations?: number,
+    private readonly executionContext?: TeamExecutionContext,
   ) {
     this.name = def.id;
     this.role = def.role;
@@ -284,14 +307,15 @@ export class TeamAgent implements Agent {
         this.provider,
         this.toolRegistry,
         {
+          ...this.executionContext,
           workspaceRoot,
           abortSignal: this.abortSignal ?? new AbortController().signal,
           reportProgress: () => {},
-          // Deny-by-default: autonomous approval must be an EXPLICIT
-          // decision made by the runner (auto mode), never a silent
-          // fallback here (issue #105).
+          // Deny-by-default: approval is an EXPLICIT decision made by the
+          // runner, never a silent fallback here (issue #105).
           requestApproval: this.requestApprovalCallback ?? (async () => false),
           permissionProfile: this.permissionProfile,
+          auditLog: this.executionContext?.auditLog ?? this._auditLog,
         },
         this.metrics,
         undefined,

@@ -361,11 +361,16 @@ export class ToolRegistry {
         output: "Action requires approval but the session is headless.",
       };
     }
-    const needsApproval = policyDecision
-      ? policyDecision.decision === "ASK"
-      : context.permissionProfile === "autonomous"
-        ? false
-        : profileGate.decision === "ASK" || resolvedTool.requiresApproval;
+    // Gates are additive: a DENY already returned above, an ASK from either
+    // the operator profile or policy always requires approval, and an explicit
+    // ALLOW may only override the tool's *default* approval requirement — it
+    // can never weaken the permission profile.
+    const needsApproval =
+      profileGate.decision === "ASK" ||
+      policyDecision?.decision === "ASK" ||
+      (resolvedTool.requiresApproval &&
+        context.permissionProfile !== "autonomous" &&
+        policyDecision?.decision !== "ALLOW");
     if (needsApproval) {
       const preview = resolvedTool.getPreview?.(args);
       const approved = await context.requestApproval(

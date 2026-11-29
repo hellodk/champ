@@ -12,6 +12,7 @@ function makeAgent(
     id,
     name: id,
     role: `role of ${id}`,
+    agentRole: "specialist",
     systemPrompt: `You are ${id}`,
     dependsOn: deps,
     condition: "",

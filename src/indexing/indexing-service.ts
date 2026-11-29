@@ -10,19 +10,43 @@ import {
   manifestPathFor,
   readIndexManifest,
   sha256,
-  writeIndexManifest,
+  writeManifestFile,
   type IndexFileState,
+  type IndexManifest,
 } from "./index-manifest";
-import { EmbeddingService } from "./embedding-service";
+import { EmbeddingService, embeddingCacheIdentity } from "./embedding-service";
 import { VectorStore, type VectorSearchResult } from "./vector-store";
 import { ChunkingService } from "./chunking-service";
 import type { SmartRouter } from "../providers/smart-router";
 import type { ChampConfig } from "../config/config-loader";
 
-export interface IndexingStats {
+/** One chunk that could not be embedded, with the reason it was skipped. */
+export interface ChunkFailure {
+  filePath: string;
+  chunkIndex: number;
+  reason: string;
+}
+
+/** Honest accounting for an index build or replacement. */
+export interface ReindexResult {
+  attempted: number;
+  indexed: number;
+  failed: number;
+  failures: ChunkFailure[];
+}
+
+export interface IndexingStats extends ReindexResult {
   filesIndexed: number;
   chunksIndexed: number;
   embeddingModel: string;
+}
+
+function emptyReindexResult(): ReindexResult {
+  return { attempted: 0, indexed: 0, failed: 0, failures: [] };
+}
+
+function failureReason(err: unknown): string {
+  return err instanceof Error ? err.message : String(err);
 }
 
 /** File extensions eligible for indexing (incremental watcher whitelist). */
@@ -80,9 +104,8 @@ export class IndexingService {
     /** Override the index cache directory (tests and `champ index`). */
     private readonly cacheDirectory?: string,
   ) {
-    // embeddingModelId is not known until _initialize() resolves; VectorStore
-    // is re-created there once the model is confirmed. This placeholder holds
-    // the store until then.
+    // embeddingModelId is not known until _initialize() resolves. The store
+    // is replaced only once a complete new index has been built on disk.
     this.vectorStore = new VectorStore();
     this.chunkingService = new ChunkingService();
   }
@@ -104,28 +127,32 @@ export class IndexingService {
     const embedding = this.resolveEmbedding();
     if (!embedding) return null;
     const { baseUrl, apiKey, modelId, providerFormat } = embedding;
-
+    const previousModelId = this.embeddingModelId;
     this.embeddingModelId = modelId;
-    // Re-create the VectorStore now that we know the embedding model, so that
-    // save/load operations can validate model ID consistency.
-    this.vectorStore = new VectorStore(":memory:", modelId);
+    // Bind the working store before loading so a cache built by another model
+    // is rejected by VectorStore.load().
+    this.vectorStore.setEmbeddingModelId(modelId);
+
+    // Constructing the client does no network I/O. It lets cache identity and
+    // freshness checks see the exact route before any embedding is generated.
+    this.embeddingService = new EmbeddingService(providerFormat, {
+      baseUrl,
+      apiKey,
+      model: modelId,
+    });
 
     // Try to reuse a recently persisted index BEFORE any provider traffic so
-    // warm sessions cost zero embedding calls. Only attempted when indexing
-    // is enabled. Search still needs query embeddings afterwards, so a live
-    // EmbeddingService is kept — but the health probe and full rebuild are
-    // skipped entirely. If the provider is down, search degrades to [] via
-    // its own error handling.
+    // warm sessions cost zero embedding calls. tryLoadIndex only swaps in the
+    // working store once the persisted store has loaded successfully.
     if (!force && this.config.indexing?.enabled !== false) {
       const loaded = await this.tryLoadIndex();
       if (loaded) {
-        this.embeddingService = new EmbeddingService(providerFormat, {
-          baseUrl,
-          apiKey,
-          model: modelId,
-        });
         await this.embeddingService.loadCache();
         return {
+          attempted: 0,
+          indexed: this.vectorStore.size(),
+          failed: 0,
+          failures: [],
           filesIndexed: this.vectorStore.filePaths().length,
           chunksIndexed: this.vectorStore.size(),
           embeddingModel: modelId,
@@ -133,15 +160,10 @@ export class IndexingService {
       }
     }
 
-    this.embeddingService = new EmbeddingService(providerFormat, {
-      baseUrl,
-      apiKey,
-      model: modelId,
-    });
     // Load the content-hash embedding cache to skip redundant API calls.
     await this.embeddingService.loadCache();
 
-    // Verify the model actually responds before indexing.
+    // Verify the model actually responds before replacing the old index.
     try {
       await this.embeddingService.embed("ping");
     } catch {
@@ -149,7 +171,8 @@ export class IndexingService {
         `Champ: embedding model "${modelId}" did not respond — skipping indexing`,
       );
       this.embeddingService = null;
-      this.embeddingModelId = null;
+      this.embeddingModelId = previousModelId;
+      this.vectorStore.setEmbeddingModelId(previousModelId ?? null);
       return null;
     }
 
@@ -192,25 +215,79 @@ export class IndexingService {
   }
 
   /**
-   * Re-index a single file (call after saves to keep index fresh).
-   * Replaces all previous chunks for the file and schedules a debounced
-   * persist of the updated index.
+   * Re-index a single file. All chunks are embedded into a scratch store
+   * first; only a fully successful build replaces the working index on disk.
    */
-  async reindexFile(filePath: string): Promise<void> {
-    if (!this.embeddingService) return;
+  async reindexFile(filePath: string): Promise<ReindexResult> {
+    const result = emptyReindexResult();
+    if (!this.embeddingService) return result;
+    const replacingPersistedIndex = await this.hasPersistedIndex();
+    let content: string;
     try {
-      await this.vectorStore.deleteByFile(filePath);
-      const content = await fsp.readFile(filePath, "utf8");
-      const chunks = await this.indexFile(filePath, content);
-      this.fileStates.set(this.relativeKey(filePath), {
-        sha256: sha256(content),
-        size: Buffer.byteLength(content),
-        chunks,
+      content = await fsp.readFile(filePath, "utf8");
+    } catch (err) {
+      result.attempted = 1;
+      result.failed = 1;
+      result.failures.push({
+        filePath: this.relativeKey(filePath),
+        chunkIndex: 0,
+        reason: failureReason(err),
       });
-      this.scheduleSaveIndex();
-    } catch {
-      // Silently skip — file may have been deleted.
+      return result;
     }
+
+    const staged = new VectorStore(
+      ":memory:",
+      this.embeddingModelId ?? undefined,
+    );
+    const embedded = await this.indexFile(filePath, content, staged);
+    Object.assign(result, embedded);
+    if (result.failed > 0) return result;
+
+    const replacement = new VectorStore(
+      ":memory:",
+      this.embeddingModelId ?? undefined,
+    );
+    for (const entry of this.vectorStore.entries()) {
+      if (entry.filePath !== filePath) replacement.upsert(entry);
+    }
+    for (const entry of staged.entries()) replacement.upsert(entry);
+
+    const key = this.relativeKey(filePath);
+    const fileStates = new Map(this.fileStates);
+    fileStates.set(key, {
+      sha256: sha256(content),
+      size: Buffer.byteLength(content),
+      chunks: result.indexed,
+    });
+
+    if (replacingPersistedIndex) {
+      // Replacing an existing recovery point must be atomic: never publish a
+      // new in-memory index unless its files reached disk first.
+      try {
+        await this.replaceIndexFiles(
+          replacement,
+          this.buildManifest(replacement, fileStates),
+        );
+      } catch (err) {
+        result.failed++;
+        result.failures.push({
+          filePath: key,
+          chunkIndex: -1,
+          reason: `index persist failed: ${failureReason(err)}`,
+        });
+        return result;
+      }
+    }
+
+    this.vectorStore.replaceAll(replacement.entries());
+    this.fileStates = fileStates;
+    if (replacingPersistedIndex) {
+      this.manifestComplete = true;
+    } else {
+      this.scheduleSaveIndex();
+    }
+    return result;
   }
 
   /**
@@ -272,9 +349,15 @@ export class IndexingService {
       this.workspaceRoot,
       indexingIgnorePatterns(this.config),
     );
-    this.fileStates.clear();
+    const nextFileStates = new Map<string, IndexFileState>();
+    const result = emptyReindexResult();
+    // Build into a scratch store: the working index stays untouched until
+    // every embedding has succeeded and the replacement files are on disk.
+    const staged = new VectorStore(
+      ":memory:",
+      this.embeddingModelId ?? undefined,
+    );
     let filesIndexed = 0;
-    let chunksIndexed = 0;
 
     // Parallel indexing with concurrency limit (no external dependency).
     const CONCURRENCY = 6;
@@ -285,18 +368,25 @@ export class IndexingService {
         const filePath = files[i];
         try {
           const content = await fsp.readFile(filePath, "utf8");
-          const indexed = await this.indexFile(filePath, content);
-          this.fileStates.set(this.relativeKey(filePath), {
+          const fileResult = await this.indexFile(filePath, content, staged);
+          result.attempted += fileResult.attempted;
+          result.indexed += fileResult.indexed;
+          result.failed += fileResult.failed;
+          result.failures.push(...fileResult.failures);
+          nextFileStates.set(this.relativeKey(filePath), {
             sha256: sha256(content),
             size: Buffer.byteLength(content),
-            chunks: indexed,
+            chunks: fileResult.indexed,
           });
-          if (indexed > 0) {
-            filesIndexed++;
-            chunksIndexed += indexed;
-          }
-        } catch {
-          // Skip unreadable files.
+          if (fileResult.indexed > 0) filesIndexed++;
+        } catch (err) {
+          result.attempted++;
+          result.failed++;
+          result.failures.push({
+            filePath: this.relativeKey(filePath),
+            chunkIndex: 0,
+            reason: failureReason(err),
+          });
         }
       }
     };
@@ -305,23 +395,28 @@ export class IndexingService {
       () => next(),
     );
     await Promise.all(workers);
-    this.manifestComplete = true;
 
     console.log(
-      `Champ: indexed ${filesIndexed} files, ${chunksIndexed} chunks`,
+      `Champ: indexed ${filesIndexed} files, ${result.indexed} chunks (${result.failed} failed)`,
     );
 
-    // Persist index + embedding cache to disk so subsequent sessions skip re-embedding.
-    // Stored at ~/.champ/index/<workspace-hash>.idx
+    const manifest = this.buildManifest(staged, nextFileStates);
+    try {
+      await this.replaceIndexFiles(staged, manifest);
+    } catch (err) {
+      console.warn(`Champ: could not persist index: ${failureReason(err)}`);
+    }
+    this.vectorStore.replaceAll(staged.entries());
+    this.fileStates = nextFileStates;
+    this.manifestComplete = true;
+
     // Await both to prevent races with dispose().
-    await Promise.allSettled([
-      this.saveIndex(),
-      this.embeddingService?.saveCache() ?? Promise.resolve(),
-    ]);
+    (await this.embeddingService?.saveCache()) ?? Promise.resolve();
 
     return {
+      ...result,
       filesIndexed,
-      chunksIndexed,
+      chunksIndexed: result.indexed,
       embeddingModel: this.embeddingModelId!,
     };
   }
@@ -334,6 +429,15 @@ export class IndexingService {
       .slice(0, 12);
     const dir = this.cacheDirectory ?? path.join(champConfigDir(), "index");
     return path.join(dir, `${hash}.idx`);
+  }
+
+  private async hasPersistedIndex(): Promise<boolean> {
+    try {
+      await fsp.stat(this.indexCachePath());
+      return true;
+    } catch {
+      return false;
+    }
   }
 
   private relativeKey(absolutePath: string): string {
@@ -372,29 +476,82 @@ export class IndexingService {
     return states;
   }
 
-  private async saveIndex(): Promise<void> {
-    const cachePath = this.indexCachePath();
+  /** Full embedding-route identity, used to invalidate stale indexes. */
+  private currentEmbeddingIdentity(): string | undefined {
+    const route = this.resolveEmbedding();
+    if (!route) return undefined;
+    const service = this.embeddingService as unknown as {
+      cacheIdentity?: () => string;
+    } | null;
+    if (typeof service?.cacheIdentity === "function") {
+      return service.cacheIdentity();
+    }
+    // No service yet (indexStatus on a cold start): derive the same stable
+    // route identity without an observed dimension.
+    return embeddingCacheIdentity(
+      route.providerFormat === "ollama" ? "ollama" : "openai",
+      { baseUrl: route.baseUrl, model: route.modelId },
+    );
+  }
+
+  /** Build a manifest for a fully staged store before it is published. */
+  private buildManifest(
+    store: VectorStore,
+    states: Map<string, IndexFileState>,
+  ): IndexManifest {
     const modelId = this.embeddingModelId ?? this.resolveEmbedding()?.modelId;
+    const identity = this.currentEmbeddingIdentity();
+    const dimensions = (
+      this.embeddingService as unknown as {
+        getDimensions?: () => number | null;
+      } | null
+    )?.getDimensions?.();
+    return {
+      version: INDEX_MANIFEST_VERSION,
+      embeddingModelId: modelId ?? "unknown",
+      ...(identity ? { embeddingIdentity: identity } : {}),
+      ...(dimensions ? { embeddingDimension: dimensions } : {}),
+      ignoreFingerprint: ignoreFingerprint(indexingIgnorePatterns(this.config)),
+      chunkCount: store.size(),
+      files: Object.fromEntries(states),
+      createdAt: new Date().toISOString(),
+    };
+  }
+
+  /**
+   * Publish a fully built index and its manifest via temp files + renames.
+   * On any failure the previous index and manifest remain in place.
+   */
+  private async replaceIndexFiles(
+    store: VectorStore,
+    manifest: IndexManifest,
+  ): Promise<void> {
+    const indexPath = this.indexCachePath();
+    const manifestPath = manifestPathFor(indexPath);
+    const suffix = `${process.pid}-${crypto.randomUUID()}`;
+    const tmpIndex = `${indexPath}.tmp-${suffix}`;
+    const tmpManifest = `${manifestPath}.tmp-${suffix}`;
     try {
-      await this.vectorStore.save(cachePath);
-      if (modelId) {
-        if (!this.manifestComplete) {
-          // Migrating a pre-manifest cache: derive complete file state now so
-          // an incremental update never writes a partial manifest.
-          this.fileStates = await this.scanWorkspaceFiles(true);
-        }
-        await writeIndexManifest(cachePath, {
-          version: INDEX_MANIFEST_VERSION,
-          embeddingModelId: modelId,
-          ignoreFingerprint: ignoreFingerprint(
-            indexingIgnorePatterns(this.config),
-          ),
-          chunkCount: this.vectorStore.size(),
-          files: Object.fromEntries(this.fileStates),
-          createdAt: new Date().toISOString(),
-        });
-        this.manifestComplete = true;
+      await store.saveAtomic(tmpIndex);
+      await writeManifestFile(tmpManifest, manifest);
+      await fsp.rename(tmpIndex, indexPath);
+      await fsp.rename(tmpManifest, manifestPath);
+    } catch (err) {
+      await Promise.allSettled([fsp.unlink(tmpIndex), fsp.unlink(tmpManifest)]);
+      throw err;
+    }
+  }
+
+  private async saveIndex(): Promise<void> {
+    try {
+      if (!this.manifestComplete) {
+        // Migrating a pre-manifest cache: derive complete file state now so
+        // an incremental update never writes a partial manifest.
+        this.fileStates = await this.scanWorkspaceFiles(true);
       }
+      const manifest = this.buildManifest(this.vectorStore, this.fileStates);
+      await this.replaceIndexFiles(this.vectorStore, manifest);
+      this.manifestComplete = true;
       console.log(
         `Champ: index persisted to disk (${this.vectorStore.size()} chunks)`,
       );
@@ -430,12 +587,14 @@ export class IndexingService {
       let currentFiles: Map<string, IndexFileState> | undefined;
       if (manifest && modelId) {
         currentFiles = await this.scanWorkspaceFiles();
+        const identity = this.currentEmbeddingIdentity();
         const result = checkManifestFreshness(manifest, {
           modelId,
           ignoreFingerprint: ignoreFingerprint(
             indexingIgnorePatterns(this.config),
           ),
           files: currentFiles,
+          ...(identity ? { embeddingIdentity: identity } : {}),
         });
         if (!result.fresh) {
           console.log(`Champ: rebuilding index — ${result.reason}`);
@@ -511,10 +670,12 @@ export class IndexingService {
         reason: "no embedding model configured",
       };
     }
+    const identity = this.currentEmbeddingIdentity();
     const result = checkManifestFreshness(manifest, {
       modelId,
       ignoreFingerprint: ignoreFingerprint(indexingIgnorePatterns(this.config)),
       files: await this.scanWorkspaceFiles(),
+      ...(identity ? { embeddingIdentity: identity } : {}),
     });
     return {
       indexPath,
@@ -527,15 +688,18 @@ export class IndexingService {
     };
   }
 
-  /** Discard vectors and manifest, then rebuild from scratch. */
+  /**
+   * Rebuild from scratch without discarding the working index first. The
+   * replacement is built in memory and only swapped in once it is complete.
+   */
   async rebuildIndex(): Promise<IndexingStats | null> {
-    await this.invalidateIndex();
     this.embeddingService = null;
     this.embeddingModelId = null;
+    this.vectorStore = new VectorStore();
     this.fileStates.clear();
     this.manifestComplete = false;
     this.indexingPromise = null;
-    return this.initialize();
+    return this.initialize({ force: true });
   }
 
   /** Remove the persisted index and its manifest. */
@@ -549,26 +713,39 @@ export class IndexingService {
     this.manifestComplete = false;
   }
 
-  private async indexFile(filePath: string, content: string): Promise<number> {
-    if (!this.embeddingService) return 0;
+  private async indexFile(
+    filePath: string,
+    content: string,
+    store: VectorStore = this.vectorStore,
+  ): Promise<ReindexResult> {
+    const result = emptyReindexResult();
+    if (!this.embeddingService) return result;
     const chunks = await this.chunkingService.chunkFile(filePath, content);
-    for (const chunk of chunks) {
+    result.attempted = chunks.length;
+    for (let i = 0; i < chunks.length; i++) {
+      const chunk = chunks[i];
       try {
         const embedding = await this.embeddingService.embed(chunk.text);
-        this.vectorStore.upsert({
+        store.upsert({
           filePath: chunk.filePath,
           chunkText: chunk.text,
           startLine: chunk.startLine,
           endLine: chunk.endLine,
           symbolName: chunk.symbolName,
           chunkType: chunk.chunkType,
-          embedding,
+          embedding: new Float32Array(embedding),
         });
-      } catch {
-        // Skip chunks that fail to embed.
+        result.indexed++;
+      } catch (err) {
+        result.failed++;
+        result.failures.push({
+          filePath: chunk.filePath ?? filePath,
+          chunkIndex: i,
+          reason: failureReason(err),
+        });
       }
     }
-    return chunks.length;
+    return result;
   }
 
   private async collectFiles(
