@@ -9,7 +9,10 @@ import * as os from "os";
 import * as path from "path";
 import * as ts from "typescript";
 import { BudgetEnforcer } from "@/config/budget";
-import { FileBudgetLedger } from "@/config/budget-ledger";
+import {
+  FileBudgetLedger,
+  isLockContentionError,
+} from "@/config/budget-ledger";
 
 const dirs: string[] = [];
 const tempDir = (): string => {
@@ -90,6 +93,20 @@ describe("FileBudgetLedger", () => {
     expect(
       beta.check({ ...usage, inputTokens: 5, outputTokens: 0 }).allowed,
     ).toBe(true);
+  });
+
+  it("retries when Windows reports lock contention as EPERM", () => {
+    const lockFile = path.join(tempDir(), "ledger.json.lock");
+    const eperm = Object.assign(new Error("locked"), { code: "EPERM" });
+    expect(isLockContentionError(eperm, lockFile)).toBe(false);
+    fs.writeFileSync(lockFile, "", "utf8");
+    expect(isLockContentionError(eperm, lockFile)).toBe(true);
+    expect(
+      isLockContentionError(
+        Object.assign(new Error("unrelated"), { code: "EPERM" }),
+        `${lockFile}-missing`,
+      ),
+    ).toBe(false);
   });
 
   it("does not lose increments when separate processes update the same key", async () => {

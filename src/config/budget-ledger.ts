@@ -34,6 +34,23 @@ const LOCK_TIMEOUT_MS = 2_000;
 const STALE_LOCK_MS = 5_000;
 const sleep = new Int32Array(new SharedArrayBuffer(4));
 
+/**
+ * Windows reports an exclusive-create collision as EPERM rather than EEXIST.
+ * Only treat it as contention when the lock file actually exists, so genuine
+ * permission errors still fail closed.
+ */
+export function isLockContentionError(err: unknown, lockFile: string): boolean {
+  const code = (err as NodeJS.ErrnoException | null)?.code;
+  if (code === "EEXIST") return true;
+  if (code !== "EPERM") return false;
+  try {
+    fs.statSync(lockFile);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 export class FileBudgetLedger implements BudgetLedger {
   constructor(private readonly file: string) {
     fs.mkdirSync(path.dirname(file), { recursive: true });
@@ -56,7 +73,7 @@ export class FileBudgetLedger implements BudgetLedger {
           }
         }
       } catch (err) {
-        if ((err as NodeJS.ErrnoException).code !== "EEXIST") throw err;
+        if (!isLockContentionError(err, lockFile)) throw err;
         try {
           if (Date.now() - fs.statSync(lockFile).mtimeMs > STALE_LOCK_MS) {
             fs.unlinkSync(lockFile);
