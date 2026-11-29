@@ -35,7 +35,13 @@ import { execFileSync } from "child_process";
 import { tmpdir } from "os";
 import { createInterface, type Interface as Readline } from "readline";
 import { format } from "util";
-import { parseCliArgs, USAGE, type CliFlags, type CliMode } from "./cli/args";
+import {
+  JSON_MODE_ERROR,
+  parseCliArgs,
+  USAGE,
+  type CliFlags,
+  type CliMode,
+} from "./cli/args";
 import { loadCliRules, rulesPrompt } from "./cli/rules";
 import {
   buildSkillContext,
@@ -1187,7 +1193,7 @@ async function main(): Promise<number> {
   };
 
   if (wantsJson && parsed.kind !== "run") {
-    process.stderr.write("champ: --json only supports agent runs\n");
+    process.stderr.write(`champ: ${JSON_MODE_ERROR}\n`);
     return EXIT_USAGE;
   }
 
