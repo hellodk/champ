@@ -330,7 +330,9 @@ export async function executeTurn({
     const providerName = result.actualProvider ?? providerObj?.name;
     const contextWindow =
       result.contextWindow ?? providerObj?.modelInfo().contextWindow ?? 0;
-    const contextUsed = result.contextUsed ?? latestContextUsed;
+    // Controller estimates can undercount the provider's own usage (issue #251).
+    // Never report context occupancy below the tokens actually reported.
+    const contextUsed = Math.max(latestContextUsed, result.contextUsed ?? 0);
     const contextRemaining = Math.max(0, contextWindow - contextUsed);
     const percentUsed =
       contextWindow > 0
