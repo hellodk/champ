@@ -98,13 +98,15 @@ describe("FileBudgetLedger", () => {
   it("retries when Windows reports lock contention as EPERM", () => {
     const lockFile = path.join(tempDir(), "ledger.json.lock");
     const eperm = Object.assign(new Error("locked"), { code: "EPERM" });
-    expect(isLockContentionError(eperm, lockFile)).toBe(false);
+    // The holder may release the lock before we can stat it, so a transient
+    // EPERM is always retryable; a persistent one still fails at the deadline.
+    expect(isLockContentionError(eperm, lockFile)).toBe(true);
     fs.writeFileSync(lockFile, "", "utf8");
     expect(isLockContentionError(eperm, lockFile)).toBe(true);
     expect(
       isLockContentionError(
-        Object.assign(new Error("unrelated"), { code: "EPERM" }),
-        `${lockFile}-missing`,
+        Object.assign(new Error("unrelated"), { code: "EACCES" }),
+        lockFile,
       ),
     ).toBe(false);
   });
