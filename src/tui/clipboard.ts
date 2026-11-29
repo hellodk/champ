@@ -14,7 +14,12 @@ export interface ClipboardEnvironment {
 }
 
 export type ClipboardTarget =
-  | { kind: "native"; command: string; args: string[] }
+  | {
+      kind: "native";
+      command: string;
+      args: string[];
+      candidates?: Array<{ command: string; args: string[] }>;
+    }
   | { kind: "osc52"; tmux: boolean; screen: boolean };
 
 export interface ClipboardDeps {
@@ -44,15 +49,26 @@ export function chooseClipboardTarget(
   if (platform === "win32") {
     return { kind: "native", command: "clip.exe", args: [] };
   }
-  if (platform === "linux" && env.WAYLAND_DISPLAY) {
-    return { kind: "native", command: "wl-copy", args: [] };
-  }
-  if (platform === "linux" && env.DISPLAY) {
-    return {
-      kind: "native",
-      command: "xclip",
-      args: ["-selection", "clipboard"],
-    };
+  if (platform === "linux") {
+    const candidates: Array<{ command: string; args: string[] }> = [];
+    if (env.WAYLAND_DISPLAY) {
+      candidates.push({ command: "wl-copy", args: [] });
+    }
+    if (env.DISPLAY) {
+      candidates.push({
+        command: "xclip",
+        args: ["-selection", "clipboard"],
+      });
+    }
+    if (candidates.length > 0) {
+      const primary = candidates[0];
+      return {
+        kind: "native",
+        command: primary.command,
+        args: primary.args,
+        ...(candidates.length > 1 ? { candidates } : {}),
+      };
+    }
   }
   return { kind: "osc52", tmux: false, screen: false };
 }
@@ -104,10 +120,15 @@ export async function writeToClipboard(
     deps.write ?? ((sequence: string) => process.stdout.write(sequence));
   const target = chooseClipboardTarget(environment);
   if (target.kind === "native") {
-    try {
-      if (await run(target.command, target.args, text)) return "native";
-    } catch {
-      // Fall through to OSC 52 when the helper is not executable.
+    const helpers = target.candidates ?? [
+      { command: target.command, args: target.args },
+    ];
+    for (const helper of helpers) {
+      try {
+        if (await run(helper.command, helper.args, text)) return "native";
+      } catch {
+        // Fall through to next candidate helper when not executable.
+      }
     }
   }
   write(

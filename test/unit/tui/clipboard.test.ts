@@ -105,6 +105,29 @@ describe("TUI clipboard", () => {
     expect(write).toHaveBeenCalledWith("\x1b]52;c;c2VsZWN0ZWQ=\x07");
   });
 
+  it("falls back from wl-copy to xclip on Wayland when wl-copy is unavailable", async () => {
+    const run = vi.fn(async (cmd: string) => cmd === "xclip");
+    const write = vi.fn();
+    const used = await writeToClipboard("selected", {
+      environment: env("linux", {
+        WAYLAND_DISPLAY: "wayland-0",
+        DISPLAY: ":0",
+      }),
+      run,
+      write,
+    });
+    expect(used).toBe("native");
+    expect(run).toHaveBeenCalledTimes(2);
+    expect(run).toHaveBeenNthCalledWith(1, "wl-copy", [], "selected");
+    expect(run).toHaveBeenNthCalledWith(
+      2,
+      "xclip",
+      ["-selection", "clipboard"],
+      "selected",
+    );
+    expect(write).not.toHaveBeenCalled();
+  });
+
   it("never invokes a native helper for remote sessions", async () => {
     const run = vi.fn(async () => true);
     const write = vi.fn();

@@ -725,6 +725,15 @@ export function buildTurnTranscriptLines(
       });
     }
 
+    if (lines.length > 0 && lines[lines.length - 1]?.kind !== "spacer") {
+      lines.push({
+        id: `${turn.id}:turn:spacer`,
+        turnId: turn.id,
+        kind: "spacer",
+        text: "",
+      });
+    }
+
     if (turn.userMessage !== null && turn.userMessage.length > 0) {
       const userKey = `user:${turn.id}`;
       activeKeys.add(userKey);
@@ -745,6 +754,14 @@ export function buildTurnTranscriptLines(
         cache.set(userKey, { signature: userSig, lines: userLines });
       }
       for (const line of userLines) lines.push(line);
+      if (turn.items.length > 0) {
+        lines.push({
+          id: `${turn.id}:user:spacer`,
+          turnId: turn.id,
+          kind: "spacer",
+          text: "",
+        });
+      }
     }
 
     for (const item of turn.items) {

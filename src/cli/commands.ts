@@ -23,6 +23,7 @@ export const CHAT_COMMANDS = [
   "/mcp",
   "/doctor",
   "/verbosity",
+  "/copy",
 ] as const;
 
 /** MCP commands stay gated until the MCP lifecycle is safe to reload. */
@@ -48,6 +49,7 @@ export const CHAT_COMMAND_ALIASES: Record<string, ChatCommand> = {
   "/tool": "/tools",
   "/health": "/doctor",
   "/check": "/doctor",
+  "/c": "/copy",
 };
 
 /** Resolve a command name or alias; returns null for ordinary prompt text. */
@@ -129,4 +131,6 @@ export const CHAT_COMMAND_HELP: Record<ChatCommand, string> = {
   "/doctor": "run environment, provider and workspace health diagnostics",
   "/verbosity":
     "show or change TUI transcript verbosity (`/verbosity low|medium|high`)",
+  "/copy":
+    "copy the latest assistant response or active selection to clipboard",
 };

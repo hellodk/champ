@@ -142,9 +142,9 @@ function lineDisplayText(line: TurnTranscriptLine): string {
     case "spacer":
       return " ";
     case "user_prompt":
-      return `❯ ${body}`;
+      return `❯ You  ${body}`;
     case "user_continuation":
-      return `  ${body}`;
+      return `       ${body}`;
     case "assistant_first":
       return `◆ ${body}`;
     case "activity_running":
@@ -186,15 +186,19 @@ function renderTurnLine(
       return <Text key={line.id}> </Text>;
     case "user_prompt":
       return (
-        <Text key={line.id} bold color={palette.text}>
-          <Text color={palette.accent}>{"❯ "}</Text>
-          {line.text}
+        <Text key={line.id}>
+          <Text bold color={palette.accent}>
+            {"❯ You  "}
+          </Text>
+          <Text bold color={palette.text}>
+            {line.text}
+          </Text>
         </Text>
       );
     case "user_continuation":
       return (
         <Text key={line.id} color={palette.text}>
-          {`  ${line.text}`}
+          {`       ${line.text}`}
         </Text>
       );
     case "assistant_first":
@@ -984,6 +988,56 @@ export function App({ runtime }: { runtime: TuiRuntime }) {
         if (canonical === "/sessions") {
           dispatch({ type: "input/set", value: "" });
           dispatch({ type: "screen/set", screen: "sessions" });
+          return;
+        }
+        if (canonical === "/copy") {
+          dispatch({ type: "input/set", value: "" });
+          let copyText = extractSelection(
+            transcriptTextRef.current,
+            selectionRef.current,
+          );
+          if (!copyText || copyText.trim().length === 0) {
+            for (let i = state.turns.length - 1; i >= 0; i--) {
+              const turn = state.turns[i];
+              for (let j = turn.items.length - 1; j >= 0; j--) {
+                const item = turn.items[j];
+                if (
+                  item.kind === "assistant_text" &&
+                  item.text.trim().length > 0
+                ) {
+                  copyText = item.text;
+                  break;
+                }
+              }
+              if (copyText) break;
+            }
+            if (!copyText) {
+              const assistantMsgs = state.messages.filter(
+                (m) => m.role === "assistant" && m.text.trim().length > 0,
+              );
+              const last = assistantMsgs[assistantMsgs.length - 1];
+              if (last) copyText = last.text;
+            }
+          }
+          if (copyText && copyText.trim().length > 0) {
+            try {
+              await writeToClipboard(copyText);
+              dispatch({
+                type: "status/set",
+                text: `Copied ${copyText.length} chars to clipboard`,
+              });
+            } catch (err) {
+              dispatch({
+                type: "status/set",
+                text: `Clipboard copy failed: ${err instanceof Error ? err.message : String(err)}`,
+              });
+            }
+          } else {
+            dispatch({
+              type: "status/set",
+              text: "No text or assistant response to copy",
+            });
+          }
           return;
         }
         if (text.startsWith("/") && runtime.command) {
@@ -2991,13 +3045,14 @@ export function App({ runtime }: { runtime: TuiRuntime }) {
 }
 
 export async function runTui(runtime: TuiRuntime): Promise<void> {
-  // Alternate screen buffer (\x1b[?1049h). Mouse wheel reporting
-  // (\x1b[?1000h + SGR \x1b[?1006h) lets the wheel scroll the transcript;
+  // Alternate screen buffer (\x1b[?1049h). Mouse reporting
+  // (\x1b[?1002h + SGR \x1b[?1006h) lets the wheel scroll the transcript and
+  // tracks drag motion for visual text selection;
   // most terminals still allow text selection with Shift+drag. Opt out with
   // CHAMP_TUI_MOUSE=0 to keep plain click-drag selection.
   const mouse = process.env.CHAMP_TUI_MOUSE !== "0";
-  const mouseOn = mouse ? "\x1b[?1000h\x1b[?1006h" : "";
-  const mouseOff = mouse ? "\x1b[?1006l\x1b[?1000l" : "";
+  const mouseOn = mouse ? "\x1b[?1002h\x1b[?1006h" : "";
+  const mouseOff = mouse ? "\x1b[?1006l\x1b[?1002l\x1b[?1000l" : "";
   // Restore the terminal even on an abrupt exit, otherwise the shell keeps
   // receiving mouse escape codes.
   const restoreOnExit = () => process.stdout.write(`${mouseOff}\x1b[?25h`);
