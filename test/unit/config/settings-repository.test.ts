@@ -151,7 +151,13 @@ describe("SettingsRepository", () => {
     await h.repository.write({
       version: 1,
       routingMode: "manual",
-      endpoints: [{ ...ep, credential: { kind: "keyring", id: "ep_a" } }],
+      endpoints: [
+        {
+          ...ep,
+          baseUrl: "https://api.example.com/v1",
+          credential: { kind: "keyring", id: "ep_a" },
+        },
+      ],
       assignments: {},
     });
 
@@ -169,6 +175,36 @@ describe("SettingsRepository", () => {
     h.keyring.map.set("ep_a", "secret-token");
     const after = await repo.doctor();
     expect(after.healthy).toBe(true);
+  });
+
+  it("does not fail doctor for a missing credential on a local endpoint", async () => {
+    const h = harness();
+    const ep = endpoint("ep_a", "model-a");
+    await h.repository.write({
+      version: 1,
+      routingMode: "manual",
+      endpoints: [
+        {
+          ...ep,
+          baseUrl: "http://192.168.1.64:8030/v1",
+          credential: { kind: "env", name: "UNSET_TEST_KEY" },
+        },
+      ],
+      assignments: {},
+    });
+    const repo = new SettingsRepository({
+      homeDir: h.dir,
+      configPath: h.configPath,
+      credentials: h.credentials,
+    });
+    const report = await repo.doctor();
+    expect(report.healthy).toBe(true);
+    expect(report.checks.find((c) => c.name === "credentials")).toMatchObject({
+      ok: true,
+    });
+    expect(report.diagnostics.map((d) => d.code)).toContain(
+      "credential-missing",
+    );
   });
 
   it("exports redacted JSON without secrets or bare credential refs", async () => {

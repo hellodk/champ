@@ -317,6 +317,81 @@ describe("executeTurn", () => {
     );
   });
 
+  it("never reports context occupancy below the provider's reported usage", async () => {
+    let emit: ((delta: StreamDelta) => void) | undefined;
+    const controller = {
+      onStreamDelta(listener: (delta: StreamDelta) => void) {
+        emit = listener;
+        return () => {
+          emit = undefined;
+        };
+      },
+      async processMessage() {
+        emit?.({
+          type: "done",
+          usage: { inputTokens: 2870, outputTokens: 9 },
+        });
+        return {
+          text: "done",
+          toolCalls: [],
+          contextUsed: 11,
+          contextWindow: 8192,
+        };
+      },
+    };
+    const onDone = vi.fn();
+    await executeTurn({
+      controller,
+      text: "hi",
+      events: { onDone },
+    });
+    expect(onDone).toHaveBeenCalledWith(
+      expect.objectContaining({
+        usage: { inputTokens: 2870, outputTokens: 9 },
+        context: expect.objectContaining({ used: 2879, window: 8192 }),
+      }),
+    );
+  });
+
+  it("uses the controller history estimate after a multi-tool turn", async () => {
+    let emit: ((delta: StreamDelta) => void) | undefined;
+    const controller = {
+      onStreamDelta(listener: (delta: StreamDelta) => void) {
+        emit = listener;
+        return () => {
+          emit = undefined;
+        };
+      },
+      async processMessage() {
+        emit?.({
+          type: "tool_call_start",
+          toolCall: { id: "1", name: "read_file", arguments: { path: "x" } },
+        });
+        emit?.({
+          type: "done",
+          usage: { inputTokens: 1800, outputTokens: 42 },
+        });
+        return {
+          text: "done",
+          toolCalls: [],
+          contextUsed: 62,
+          contextWindow: 8192,
+        };
+      },
+    };
+    const onDone = vi.fn();
+    await executeTurn({
+      controller,
+      text: "hi",
+      events: { onDone },
+    });
+    expect(onDone).toHaveBeenCalledWith(
+      expect.objectContaining({
+        context: expect.objectContaining({ used: 62, window: 8192 }),
+      }),
+    );
+  });
+
   it("attributes model, provider, contextWindow and cost to the actual routed provider", async () => {
     let emit: ((delta: StreamDelta) => void) | undefined;
     const controller = {
