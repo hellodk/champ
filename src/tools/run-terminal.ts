@@ -16,16 +16,24 @@ import {
 import { PolicyEngine } from "../policy/engine";
 import { terminalOutputBuffer } from "../agent/terminal-output-buffer";
 import { checkGitSafety } from "../safety/git-safety";
+import { safeCwd } from "../utils/safe-cwd";
 
 const DEFAULT_TIMEOUT_MS = 30_000;
 const MAX_OUTPUT_BYTES = 15_000;
 const ENV_ALLOWLIST = ["PATH", "LANG", "LC_ALL", "TMPDIR"];
 
 const sandbox = new CommandSandbox();
-const advancedSandbox = new AdvancedCommandSandbox({
-  workspacePath: process.cwd(),
-  allowedWorkspacePaths: [process.cwd()],
-});
+let advancedSandbox: AdvancedCommandSandbox | undefined;
+function getAdvancedSandbox(): AdvancedCommandSandbox {
+  if (!advancedSandbox) {
+    const cwd = safeCwd();
+    advancedSandbox = new AdvancedCommandSandbox({
+      workspacePath: cwd,
+      allowedWorkspacePaths: [cwd],
+    });
+  }
+  return advancedSandbox;
+}
 
 let defaultBackend: ExecutionBackend | undefined;
 function getDefaultBackend(): ExecutionBackend {
@@ -115,8 +123,9 @@ export const runTerminalTool: Tool = {
     // Defense-in-depth: advanced sandbox enforces path/allowlist restrictions
     // only when an explicit allowlist/denylist is configured, so it does not
     // block legitimate commands in the default permissive mode.
-    if (advancedSandbox.isRestrictedMode()) {
-      const advCheck = advancedSandbox.check(command);
+    const advanced = getAdvancedSandbox();
+    if (advanced.isRestrictedMode()) {
+      const advCheck = advanced.check(command);
       if (!advCheck.allowed) {
         return {
           success: false,
@@ -128,7 +137,7 @@ export const runTerminalTool: Tool = {
     // Fall back to the process cwd if the workspace root doesn't exist on disk.
     const cwd = fs.existsSync(context.workspaceRoot)
       ? context.workspaceRoot
-      : process.cwd();
+      : safeCwd();
 
     const result = await (
       context.executionBackend ?? getDefaultBackend()

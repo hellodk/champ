@@ -5,8 +5,9 @@
  * both `--flag value` and `--flag=value` form, validation errors, and the
  * guarantee that the CLI path never imports `vscode`.
  */
-import { describe, it, expect } from "vitest";
+import { describe, it, expect, vi } from "vitest";
 import * as fs from "fs";
+import * as os from "os";
 import * as path from "path";
 import { parseCliArgs, USAGE, type CliParseResult } from "@/cli/args";
 
@@ -594,6 +595,30 @@ describe("cli arg parser — setup and provider commands", () => {
     expect(USAGE).toContain("--endpoint <id>");
     expect(USAGE).toContain("--workspace");
     expect(USAGE).toContain("--dry-run");
+  });
+
+  it("survives a deleted cwd by falling back to PWD from env", () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "champ-args-cwd-"));
+    const cwdSpy = vi.spyOn(process, "cwd").mockImplementation(() => {
+      throw Object.assign(new Error("no such file or directory"), {
+        code: "ENOENT",
+      });
+    });
+    const previousPwd = process.env.PWD;
+    process.env.PWD = dir;
+    try {
+      expect(
+        parseCliArgs(["update", "--check"], { stdinIsTTY: true }).kind,
+      ).toBe("update");
+      expect(run(parseCliArgs(["hello"], { stdinIsTTY: true })).flags.cwd).toBe(
+        dir,
+      );
+    } finally {
+      cwdSpy.mockRestore();
+      if (previousPwd === undefined) delete process.env.PWD;
+      else process.env.PWD = previousPwd;
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
   });
 });
 
