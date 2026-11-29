@@ -330,9 +330,14 @@ export async function executeTurn({
     const providerName = result.actualProvider ?? providerObj?.name;
     const contextWindow =
       result.contextWindow ?? providerObj?.modelInfo().contextWindow ?? 0;
-    // Controller estimates can undercount the provider's own usage (issue #251).
-    // Never report context occupancy below the tokens actually reported.
-    const contextUsed = Math.max(latestContextUsed, result.contextUsed ?? 0);
+    // A single-request turn has no richer history signal, so the provider's
+    // reported usage is the best floor for a low controller estimate (#251).
+    // After tool calls, per-iteration usage is only the last request; the
+    // controller's whole-history estimate is authoritative (#221).
+    const contextUsed =
+      tools === 0
+        ? Math.max(latestContextUsed, result.contextUsed ?? 0)
+        : (result.contextUsed ?? latestContextUsed);
     const contextRemaining = Math.max(0, contextWindow - contextUsed);
     const percentUsed =
       contextWindow > 0
