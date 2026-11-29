@@ -7,6 +7,7 @@ import { spawn } from "child_process";
 import * as fs from "fs";
 import * as os from "os";
 import * as path from "path";
+import * as ts from "typescript";
 import { BudgetEnforcer } from "@/config/budget";
 import { FileBudgetLedger } from "@/config/budget-ledger";
 
@@ -94,16 +95,38 @@ describe("FileBudgetLedger", () => {
   it("does not lose increments when separate processes update the same key", async () => {
     const dir = tempDir();
     const file = path.join(dir, "ledger.json");
-    const worker = path.join(
-      process.cwd(),
-      "test/unit/config/fixtures/budget-ledger-worker.ts",
+    // Compile the ledger to plain CJS so the worker runs with `node` alone —
+    // no transitive bin (vite-node) is guaranteed to be linked in CI.
+    const source = fs.readFileSync(
+      path.join(process.cwd(), "src/config/budget-ledger.ts"),
+      "utf8",
     );
-    const viteNode = path.join(process.cwd(), "node_modules/.bin/vite-node");
+    const compiled = ts.transpileModule(source, {
+      compilerOptions: {
+        module: ts.ModuleKind.CommonJS,
+        target: ts.ScriptTarget.ES2020,
+      },
+    }).outputText;
+    const worker = path.join(dir, "ledger-worker.cjs");
+    fs.writeFileSync(
+      worker,
+      `${compiled}
+const ledger = new FileBudgetLedger(process.env.LEDGER_FILE);
+const iterations = Number(process.env.ITERATIONS || "25");
+for (let i = 0; i < iterations; i++) {
+  ledger.update("2026-01-01|default", (current) => ({
+    inputTokens: current.inputTokens + 1,
+    outputTokens: current.outputTokens,
+    usd: current.usd,
+  }));
+}
+`,
+    );
     const workers = Array.from(
       { length: 4 },
       () =>
         new Promise<void>((resolve, reject) => {
-          const child = spawn(viteNode, [worker], {
+          const child = spawn(process.execPath, [worker], {
             cwd: process.cwd(),
             env: { ...process.env, LEDGER_FILE: file, ITERATIONS: "25" },
             stdio: ["ignore", "pipe", "pipe"],
