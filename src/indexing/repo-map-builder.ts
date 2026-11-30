@@ -1,27 +1,8 @@
 /**
- * RepoMapBuilder: produces a compact tree-sitter-style outline of the
- * workspace's top-level files and symbols. The result is injected into
- * the agent's first turn so the LLM has factual grounding instead of
- * guessing function/class names — the most effective hallucination
- * mitigation we have. See docs/ARCHITECTURE.md#hallucination-mitigation.
- *
- * The map looks like:
- *
- *   # Workspace outline
- *
- *   src/auth/auth-service.ts:
- *     class AuthService
- *     function helper
- *
- *   src/api/users.ts:
- *     function getUser
- *     function listUsers
- *
- * Bodies are deliberately omitted — only symbol names. The chunking
- * service already extracts these via regex, so this module is mostly
- * a presentation layer over ChunkingService.
+ * RepoMapBuilder: compact workspace outline ranked by symbol reference frequency.
  */
-import type { ChunkingService, CodeChunk } from "./chunking-service";
+import { estimateTokens, type ChunkingService } from "./chunking-service";
+import { collectRankedSymbols, type RepoMapSymbol } from "./repo-map-rank";
 
 export interface RepoMapFile {
   path: string;
@@ -29,60 +10,63 @@ export interface RepoMapFile {
 }
 
 export interface BuildRepoMapOptions {
-  /**
-   * Maximum size of the rendered map in characters. Defaults to 8 KB
-   * which fits comfortably in the context window of every supported
-   * provider. Files are processed in input order; if the budget runs
-   * out, remaining files are dropped and a "[truncated]" footer is
-   * appended.
-   */
+  /** Legacy character budget (used when maxTokens is unset). */
   maxChars?: number;
+  /** Token budget for ranked symbol output (default 2048). */
+  maxTokens?: number;
 }
 
 const DEFAULT_MAX_CHARS = 8192;
+const DEFAULT_MAX_TOKENS = 2048;
 const HEADER =
   "# Workspace outline\n\nThe following is a compact outline of the user's workspace. Use this to ground your answers — do not invent symbols that are not listed here. If you need details about a specific symbol's body, call read_file on the file that contains it.\n\n";
 
 export class RepoMapBuilder {
   constructor(private readonly chunker: ChunkingService) {}
 
-  /**
-   * Build a repo map from a list of files. Each file is chunked into
-   * symbols (functions, classes), then formatted as a flat outline.
-   */
   async buildFromFiles(
     files: RepoMapFile[],
     options: BuildRepoMapOptions = {},
   ): Promise<string> {
     if (files.length === 0) return "";
 
+    const maxTokens =
+      options.maxTokens ??
+      (options.maxChars !== undefined
+        ? Number.POSITIVE_INFINITY
+        : DEFAULT_MAX_TOKENS);
     const maxChars = options.maxChars ?? DEFAULT_MAX_CHARS;
 
-    // Sort files by path so output is stable across runs.
-    const sorted = [...files].sort((a, b) => a.path.localeCompare(b.path));
+    const ranked = await collectRankedSymbols(files, (path, content) =>
+      this.chunker.chunkFile(path, content),
+    );
 
     let body = "";
+    let usedTokens = estimateTokens(HEADER);
     let truncated = false;
+    const includedByPath = new Map<string, RepoMapSymbol[]>();
 
-    for (const file of sorted) {
-      const chunks = await this.chunker.chunkFile(file.path, file.content);
-      const symbols = chunks.filter(
-        (c) =>
-          c.symbolName &&
-          (c.chunkType === "function" || c.chunkType === "class"),
-      );
-      if (symbols.length === 0) continue;
+    for (const sym of ranked) {
+      const line = `  ${sym.kind} ${sym.name}\n`;
+      const sectionHeader = includedByPath.has(sym.path)
+        ? ""
+        : `${sym.path}:\n`;
+      const addition = sectionHeader + line;
+      const tokens = estimateTokens(addition);
 
-      const section = this.formatFileSection(file.path, symbols);
-
-      // Only include the section if it fits in the remaining budget.
-      // Reserve room for the header and a possible truncation footer.
-      const available = maxChars - HEADER.length - body.length - 64;
-      if (section.length > available) {
+      const overToken = usedTokens + tokens > maxTokens;
+      const overChar =
+        Number.isFinite(maxChars) &&
+        HEADER.length + body.length + addition.length + 64 > maxChars;
+      if (overToken || overChar) {
         truncated = true;
         break;
       }
-      body += section;
+
+      if (sectionHeader) includedByPath.set(sym.path, []);
+      includedByPath.get(sym.path)!.push(sym);
+      body += addition;
+      usedTokens += tokens;
     }
 
     if (!body) return "";
@@ -93,15 +77,5 @@ export class RepoMapBuilder {
         "\n[truncated — workspace is larger than the repo map budget]\n";
     }
     return result;
-  }
-
-  private formatFileSection(path: string, symbols: CodeChunk[]): string {
-    const lines: string[] = [`${path}:`];
-    for (const sym of symbols) {
-      const kind = sym.chunkType === "class" ? "class" : "function";
-      lines.push(`  ${kind} ${sym.symbolName}`);
-    }
-    lines.push("");
-    return lines.join("\n");
   }
 }

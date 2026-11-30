@@ -36,7 +36,7 @@ export interface MCPServerConfig {
   args?: string[];
   env?: Record<string, string>;
   baseUrl?: string;
-  transport?: "stdio" | "sse";
+  transport?: "stdio" | "sse" | "http";
   url?: string;
   /** Optional authentication for SSE transport. */
   auth?: MCPServerAuth;
@@ -351,8 +351,8 @@ export class MCPClientManager {
       await this.disconnect(config.name);
     }
 
-    // SSE/HTTP transport
-    if (config.transport === "sse") {
+    // Remote HTTP (streamable) uses the same SSE client as POST+event stream.
+    if (config.transport === "http" || config.transport === "sse") {
       const url = config.url;
       if (!url) {
         throw new Error(

@@ -1,0 +1,5 @@
+{
+  "name": "smoke-greeting",
+  "type": "module",
+  "private": true
+}

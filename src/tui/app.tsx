@@ -64,6 +64,7 @@ import { planProgress, type PlanStepInput } from "./plan";
 import { canRedo, canUndo, type RecoverySnapshot } from "./recovery";
 import { sessionLineage } from "./session-ops";
 import { toolDetailLines } from "./tool-events";
+import type { ToolPreview } from "../tools/types";
 import type { TuiConfigEntry, TuiRuntime } from "./runtime";
 import { dedupeEndpointSummaries, resolveTuiSelection } from "./endpoints";
 import { filterSessions } from "../session/search";
@@ -83,6 +84,8 @@ import {
   formatSetupValue,
   layoutTabs,
 } from "./chrome";
+import { ApprovalPanel } from "./screens/approval";
+import { ChatComposer, chatHint, chatPlaceholder } from "./screens/chat";
 import {
   canonicalChatCommand,
   CHAT_COMMAND_HELP,
@@ -377,6 +380,7 @@ interface TuiFrameCapture {
 
 interface ApprovalRequest {
   description: string;
+  preview?: ToolPreview;
   resolve: (approved: boolean) => void;
 }
 
@@ -960,9 +964,9 @@ export function App({
               });
             },
           },
-          (description) =>
+          (description, preview) =>
             new Promise<boolean>((resolve) => {
-              setApproval({ description, resolve });
+              setApproval({ description, preview, resolve });
             }),
         );
         if (result.aborted) {
@@ -2574,83 +2578,40 @@ export function App({
             </Box>
           )}
           {approval && (
-            <Box
-              flexDirection="column"
-              borderStyle="round"
-              borderColor={palette.warning}
-              paddingX={1}
-              marginTop={1}
-            >
-              <Text bold color={palette.warning}>
-                {"⚠ Approval Required"}
-              </Text>
-              <Text color={palette.text}>
-                {truncate(
-                  approval.description,
-                  Math.max(20, termSize.columns - 8),
-                )}
-              </Text>
-              <Text bold color={palette.accent}>
-                {APPROVAL_HINT}
-              </Text>
-            </Box>
+            <ApprovalPanel
+              description={truncate(
+                approval.description,
+                Math.max(20, termSize.columns - 8),
+              )}
+              preview={approval.preview}
+              hint={APPROVAL_HINT}
+              palette={palette}
+            />
           )}
-          {(() => {
-            const promptRailColor =
-              approval || state.busy ? palette.warning : palette.accent;
-            const queuedCount = [...queuedPrompts.current.values()].filter(
-              (entry) => entry.status === "queued",
-            ).length;
-            return (
-              <Box flexDirection="column" paddingX={1} marginTop={1}>
-                <Text color={state.input === "" ? palette.muted : palette.text}>
-                  <Text bold color={promptRailColor}>
-                    {"┃ "}
-                  </Text>
-                  <Text bold color={promptRailColor}>
-                    {"› "}
-                  </Text>
-                  {state.input === ""
-                    ? state.busy
-                      ? "working… type to queue next message (Esc to stop)"
-                      : "type a message"
-                    : composerLine(state.composer.lines[0], 0)}
-                </Text>
-                {state.composer.lines.slice(1).map((line, index) => (
-                  <Text key={index} color={palette.text}>
-                    <Text bold color={promptRailColor}>
-                      {"┃   "}
-                    </Text>
-                    {composerLine(line, index + 1)}
-                  </Text>
-                ))}
-                <Box justifyContent="space-between">
-                  <Box marginRight={1} flexShrink={0}>
-                    <Text color={promptRailColor}>{"┃ "}</Text>
-                    <Text bold color={palette.accent}>
-                      {formatModeBadge(activeMode)}
-                    </Text>
-                    <Text color={palette.muted}>
-                      {` · ${displayModel} · ${state.transcriptConfig.verbosity}`}
-                    </Text>
-                    {state.busy && (
-                      <Text color={palette.warning}>{" · working…"}</Text>
-                    )}
-                    {queuedCount > 0 && (
-                      <Text color={palette.warning}>
-                        {` · queued: ${queuedCount}`}
-                      </Text>
-                    )}
-                  </Box>
-                  <Text color={palette.muted}>
-                    {state.busy
-                      ? "Enter queue · Esc stop · ^E activity · ^T verbosity"
-                      : "Enter send · / commands · ^U/^D scroll · ^T verbosity"}
-                  </Text>
-                </Box>
-              </Box>
-            );
-          })()}
+          <ChatComposer
+            palette={palette}
+            railColor={
+              approval || state.busy ? palette.warning : palette.accent
+            }
+            placeholder={chatPlaceholder(state.busy)}
+            lines={
+              state.input === ""
+                ? [""]
+                : state.composer.lines.map((line, index) =>
+                    composerLine(line, index),
+                  )
+            }
+            badge={formatModeBadge(activeMode)}
+            model={displayModel}
+            verbosity={state.transcriptConfig.verbosity}
+            busy={state.busy}
+            queuedCount={
+              [...queuedPrompts.current.values()].filter(
+                (entry) => entry.status === "queued",
+              ).length
+            }
+            hint={chatHint(state.busy)}
+          />
         </Box>
       )}
 
@@ -2930,6 +2891,30 @@ export function App({
               </Text>
             ))
           )}
+          {state.reviews[state.reviewCursor]?.diffs?.map((file) => (
+            <Box key={file.path} flexDirection="column" marginTop={1}>
+              <Text bold color={palette.accent}>
+                {file.path}
+              </Text>
+              {file.diff
+                .split("\n")
+                .slice(0, 40)
+                .map((line, index) => (
+                  <Text
+                    key={`${file.path}:${index}`}
+                    color={
+                      line.startsWith("+")
+                        ? palette.success
+                        : line.startsWith("-")
+                          ? palette.error
+                          : palette.muted
+                    }
+                  >
+                    {line.length > 0 ? line : " "}
+                  </Text>
+                ))}
+            </Box>
+          ))}
         </Panel>
       )}
 

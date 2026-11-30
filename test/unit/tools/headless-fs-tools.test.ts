@@ -74,11 +74,12 @@ afterEach(() => {
 // ---------------------------------------------------------------------------
 
 describe("headless tool layer", () => {
-  it("provides exactly the seven fs/search tools with unique names", () => {
-    expect(headlessFsTools).toHaveLength(7);
+  it("provides the fs/search tools with unique names", () => {
+    expect(headlessFsTools).toHaveLength(8);
     const names = headlessFsTools.map((t) => t.name);
     expect(new Set(names).size).toBe(names.length);
     expect(names.sort()).toEqual([
+      "apply_hunks",
       "create_file",
       "delete_file",
       "edit_file",
@@ -96,6 +97,7 @@ describe("headless tool layer", () => {
       grep_search: false,
       file_search: false,
       edit_file: true,
+      apply_hunks: true,
       create_file: true,
       delete_file: true,
     };

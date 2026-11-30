@@ -1,0 +1,10 @@
+{
+  "id": "smoke-greeting",
+  "workspace": "fixtures/smoke/project",
+  "expect": {
+    "files": {
+      "src/greet.js": "export function greet"
+    },
+    "testCommand": ["node", "test.js"]
+  }
+}

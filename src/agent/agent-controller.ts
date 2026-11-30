@@ -47,6 +47,8 @@ import {
   ContextWindowManager,
 } from "../providers/context-manager";
 import { executionStatus, type ExecutionStatus } from "./execution-status";
+import { shouldRunVerification } from "./verification-pass";
+import { detectRunner } from "../tools/run-tests";
 
 import {
   createContextSummariser,
@@ -867,6 +869,7 @@ export class AgentController {
       const collectedText: string[] = [];
       const collectedToolCalls: Array<{ call: ToolCall; result: ToolResult }> =
         [];
+      let verificationAttempts = 0;
 
       const usePromptBased = !activeProvider.supportsToolUse();
       // Filter tools by the active mode (Ask/Plan = read-only).
@@ -1550,8 +1553,61 @@ export class AgentController {
         };
         this.history.push(assistantMessage);
 
-        // If the model produced no tool calls, we're done.
+        // If the model produced no tool calls, verify mutations once, then stop.
         if (pendingToolCalls.length === 0) {
+          const mutated = collectedToolCalls.some(
+            (entry) =>
+              (entry.result.metadata?.filesModified?.length ?? 0) > 0 ||
+              Boolean(entry.result.metadata?.fileEditDiff),
+          );
+          if (
+            shouldRunVerification({
+              mutated,
+              testsAlreadyRan: collectedToolCalls.some(
+                (entry) => entry.call.name === "run_tests",
+              ),
+              hasRunner: detectRunner(this.workspaceRoot) !== null,
+              attemptsUsed: verificationAttempts,
+              iteration,
+              maxIterations,
+            })
+          ) {
+            verificationAttempts++;
+            if (stagedEdits.size() > 0 && !options.abortSignal?.aborted) {
+              await stagedEdits.flush();
+            }
+            const verifyContext: ToolExecutionContext = {
+              workspaceRoot: this.workspaceRoot,
+              abortSignal: options.abortSignal ?? new AbortController().signal,
+              reportProgress: () => undefined,
+              requestApproval: options.requestApproval ?? (async () => false),
+              headless: options.headless,
+              policy: options.policy,
+              sessionPolicy: options.sessionPolicy,
+              permissionProfile: options.permissionProfile,
+            };
+            const verifyResult = await this.toolRegistry.execute(
+              "run_tests",
+              {},
+              verifyContext,
+            );
+            this.emit({
+              type: "tool_call_end",
+              toolName: "run_tests",
+              toolResult: verifyResult.output,
+              toolSuccess: verifyResult.success,
+              ...(verifyResult.metadata?.testsSummary
+                ? { testsSummary: verifyResult.metadata.testsSummary }
+                : {}),
+            });
+            if (!verifyResult.success) {
+              this.history.push({
+                role: "user",
+                content: `Verification failed. Fix the failing tests.\n${verifyResult.output.slice(0, 4000)}`,
+              });
+              continue;
+            }
+          }
           // ── Response cache store ──────────────────────────────────────────
           // Only cache clean, tool-free responses. Store the raw assistant text
           // (before prompt-based cleaning) so the same content is returned on hit.

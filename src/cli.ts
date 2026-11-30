@@ -85,6 +85,7 @@ import {
   type TurnStatus,
   type TurnSummary,
 } from "./cli/turn-runtime";
+import { commitAgentChanges } from "./cli/post-turn-commit";
 import { executeSlashCommand } from "./cli/slash-commands";
 import { MetricsCollector } from "./observability/metrics-collector";
 import { runUpdateCommand } from "./cli/update";
@@ -156,6 +157,7 @@ import type {
   TokenUsage,
 } from "./providers/types";
 import { runTui } from "./tui/app";
+import { toTuiReviewSummaries } from "./tui/review";
 import { dedupeEndpointSummaries, resolveTuiSelection } from "./tui/endpoints";
 import type { EndpointSummary } from "./tui/state";
 import type { TuiRuntime, TuiTurnEvents } from "./tui/runtime";
@@ -405,6 +407,9 @@ function readStdin(): Promise<string> {
 interface TurnOptions {
   /** Expand @-references (e.g. @Web, @Files) before the turn is sent. */
   resolveContext?: (text: string) => Promise<string>;
+  /** After success, git-commit only paths the agent mutated. */
+  commit?: boolean;
+  workspaceRoot?: string;
   requestApproval: (description: string) => Promise<boolean>;
   maxIterations?: number;
   onDone: (info: { tools: number; usage: TokenUsage }) => void;
@@ -627,6 +632,25 @@ async function runTurn(
     jsonl.emit({ type: "agent.status", status: outcome.status });
     jsonl.completeSession(outcome.status);
   }
+
+  if (
+    options.commit &&
+    options.workspaceRoot &&
+    outcome.status === "success" &&
+    (outcome.mutatedPaths?.length ?? 0) > 0
+  ) {
+    const committed = await commitAgentChanges(
+      options.workspaceRoot,
+      outcome.mutatedPaths ?? [],
+      resolvedText,
+    );
+    if (committed.ok) {
+      process.stderr.write(`[champ] committed ${committed.hash}\n`);
+    } else {
+      process.stderr.write(`[champ] commit skipped: ${committed.reason}\n`);
+    }
+  }
+
   return outcome;
 }
 
@@ -1922,7 +1946,10 @@ async function main(): Promise<number> {
       const submitFromTui = async (
         text: string,
         events: TuiTurnEvents,
-        askApproval: (description: string) => Promise<boolean>,
+        askApproval: (
+          description: string,
+          preview?: import("./tools/types").ToolPreview,
+        ) => Promise<boolean>,
       ) => {
         const trimmed = text.trim();
         const toolStarts = new Map<string, { id: string; startedAt: string }>();
@@ -2710,16 +2737,7 @@ async function main(): Promise<number> {
             description,
           })),
         openExternalEditor: editPromptExternally,
-        listReviews: async () => {
-          const entries = await reviewStore.list();
-          return entries.map((entry) => ({
-            id: entry.id,
-            status: entry.status,
-            files: entry.edits.length,
-            summary:
-              entry.edits.map((edit) => edit.path).join(", ") || "no edits",
-          }));
-        },
+        listReviews: async () => toTuiReviewSummaries(await reviewStore.list()),
         acceptReview: async (id) => {
           const entry = await reviewStore.accept(id);
           if (!entry) throw new Error(`unknown review id "${id}"`);
@@ -2924,6 +2942,8 @@ async function main(): Promise<number> {
             permissionProfile,
             onBeforeMutation,
             jsonl,
+            commit: flags.commit,
+            workspaceRoot: workspace,
             jsonlSession: {
               workspace,
               sessionId: sessionLog?.id,

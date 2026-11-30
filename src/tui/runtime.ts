@@ -6,6 +6,7 @@
  * sessions, policies and turn execution.
  */
 import type { CommandSuggestion } from "../cli/commands";
+import type { ToolPreview } from "../tools/types";
 import type { TuiSelection } from "./endpoints";
 import type { TranscriptDisplayConfig, TranscriptVerbosity } from "./activity";
 import type { ContextSnapshot, UsageRecord } from "./insights";
@@ -17,8 +18,11 @@ import type {
   ChatRole,
   EndpointSummary,
   TranscriptTurn,
+  TuiReviewSummary,
   TuiScreen,
 } from "./state";
+
+export type { TuiReviewSummary };
 import type {
   ToolRecord,
   ToolResultEvent,
@@ -110,13 +114,6 @@ export interface TuiSessionSummary {
   preview?: string;
 }
 
-export interface TuiReviewSummary {
-  id: string;
-  status: string;
-  files: number;
-  summary: string;
-}
-
 export interface TuiConfigEntry {
   key: string;
   value: string;
@@ -139,7 +136,10 @@ export interface TuiRuntime {
   submit(
     text: string,
     events: TuiTurnEvents,
-    requestApproval: (description: string) => Promise<boolean>,
+    requestApproval: (
+      description: string,
+      preview?: ToolPreview,
+    ) => Promise<boolean>,
   ): Promise<TuiTurnResult>;
   /** Abort the active turn, if any. */
   abort(): void;
