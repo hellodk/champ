@@ -20,6 +20,7 @@ const HEADLESS_BUILTINS = [
   "browser",
   "read_file",
   "edit_file",
+  "apply_hunks",
   "create_file",
   "delete_file",
   "list_directory",

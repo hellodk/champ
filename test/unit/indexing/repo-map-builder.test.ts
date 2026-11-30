@@ -114,6 +114,27 @@ export function helper(): string {
     expect(map.toLowerCase()).toContain("truncat");
   });
 
+  it("should rank frequently referenced symbols ahead of obscure ones", async () => {
+    const files = [
+      {
+        path: "src/popular.ts",
+        content: "export function popularFn() {}",
+      },
+      {
+        path: "src/consumer.ts",
+        content:
+          "import { popularFn } from './popular';\nexport function run() { popularFn(); popularFn(); }",
+      },
+      {
+        path: "src/late/unused.ts",
+        content: "export function obscureFn() {}",
+      },
+    ];
+    const map = await builder.buildFromFiles(files, { maxTokens: 80 });
+    expect(map).toContain("popularFn");
+    expect(map).not.toContain("obscureFn");
+  });
+
   it("should not include function bodies", async () => {
     const secret = "this_is_implementation_detail_should_not_be_in_map";
     const map = await builder.buildFromFiles([

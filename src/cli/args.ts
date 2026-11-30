@@ -30,6 +30,8 @@ export interface CliFlags {
   version: boolean;
   /** Auto-approve destructive tools instead of prompting the user. */
   yes: boolean;
+  /** After a successful turn, commit only agent-touched files. */
+  commit: boolean;
   /** Explicit operator-set permission profile (`--permission-profile`). */
   permissionProfile?: string;
   /** Force the full-screen TUI even when stdin is not a terminal. */
@@ -286,6 +288,7 @@ export function parseCliArgs(
     help: false,
     version: false,
     yes: false,
+    commit: false,
     tui: false,
     repl: false,
     json: false,
@@ -333,6 +336,10 @@ export function parseCliArgs(
     }
     if (arg === "--yes" || arg === "-y") {
       flags.yes = true;
+      continue;
+    }
+    if (arg === "--commit") {
+      flags.commit = true;
       continue;
     }
     if (arg === "--tui") {

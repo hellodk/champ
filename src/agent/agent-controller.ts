@@ -47,6 +47,8 @@ import {
   ContextWindowManager,
 } from "../providers/context-manager";
 import { executionStatus, type ExecutionStatus } from "./execution-status";
+import { shouldRunVerification } from "./verification-pass";
+import { detectRunner } from "../tools/run-tests";
 
 import {
   createContextSummariser,
@@ -127,7 +129,8 @@ export interface RoutingObserver {
   onFailover?(event: RoutingFailoverEvent): void;
 }
 
-const DEFAULT_MAX_ITERATIONS = 25;
+import { DEFAULT_MAX_ITERATIONS } from "./iteration-constants";
+export { DEFAULT_MAX_ITERATIONS };
 /** First reduction step for an oversized repo map (issue #176). */
 const REDUCED_REPO_MAP_CHARS = 4000;
 
@@ -867,6 +870,7 @@ export class AgentController {
       const collectedText: string[] = [];
       const collectedToolCalls: Array<{ call: ToolCall; result: ToolResult }> =
         [];
+      let verificationAttempts = 0;
 
       const usePromptBased = !activeProvider.supportsToolUse();
       // Filter tools by the active mode (Ask/Plan = read-only).
@@ -909,6 +913,7 @@ export class AgentController {
       let compactionsCount = 0;
       let totalFailovers = 0;
       let iterationRan = false;
+      let hitIterationCap = false;
       for (let iteration = 0; iteration < maxIterations; iteration++) {
         if (options.abortSignal?.aborted) break;
         iterationRan = true;
@@ -1550,8 +1555,61 @@ export class AgentController {
         };
         this.history.push(assistantMessage);
 
-        // If the model produced no tool calls, we're done.
+        // If the model produced no tool calls, verify mutations once, then stop.
         if (pendingToolCalls.length === 0) {
+          const mutated = collectedToolCalls.some(
+            (entry) =>
+              (entry.result.metadata?.filesModified?.length ?? 0) > 0 ||
+              Boolean(entry.result.metadata?.fileEditDiff),
+          );
+          if (
+            shouldRunVerification({
+              mutated,
+              testsAlreadyRan: collectedToolCalls.some(
+                (entry) => entry.call.name === "run_tests",
+              ),
+              hasRunner: detectRunner(this.workspaceRoot) !== null,
+              attemptsUsed: verificationAttempts,
+              iteration,
+              maxIterations,
+            })
+          ) {
+            verificationAttempts++;
+            if (stagedEdits.size() > 0 && !options.abortSignal?.aborted) {
+              await stagedEdits.flush();
+            }
+            const verifyContext: ToolExecutionContext = {
+              workspaceRoot: this.workspaceRoot,
+              abortSignal: options.abortSignal ?? new AbortController().signal,
+              reportProgress: () => undefined,
+              requestApproval: options.requestApproval ?? (async () => false),
+              headless: options.headless,
+              policy: options.policy,
+              sessionPolicy: options.sessionPolicy,
+              permissionProfile: options.permissionProfile,
+            };
+            const verifyResult = await this.toolRegistry.execute(
+              "run_tests",
+              {},
+              verifyContext,
+            );
+            this.emit({
+              type: "tool_call_end",
+              toolName: "run_tests",
+              toolResult: verifyResult.output,
+              toolSuccess: verifyResult.success,
+              ...(verifyResult.metadata?.testsSummary
+                ? { testsSummary: verifyResult.metadata.testsSummary }
+                : {}),
+            });
+            if (!verifyResult.success) {
+              this.history.push({
+                role: "user",
+                content: `Verification failed. Fix the failing tests.\n${verifyResult.output.slice(0, 4000)}`,
+              });
+              continue;
+            }
+          }
           // ── Response cache store ──────────────────────────────────────────
           // Only cache clean, tool-free responses. Store the raw assistant text
           // (before prompt-based cleaning) so the same content is returned on hit.
@@ -1749,6 +1807,9 @@ export class AgentController {
             });
           }
         }
+        if (iteration === maxIterations - 1) {
+          hitIterationCap = true;
+        }
       }
 
       // Flush all staged file edits to disk atomically now that the turn is
@@ -1775,17 +1836,16 @@ export class AgentController {
       }
 
       // Warn the user if the loop was cut short by the iteration cap.
-      if (iterationRan && !hadError && !options.abortSignal?.aborted) {
-        // If the loop ran maxIterations without breaking early (no-tool-call
-        // break), the for-loop simply exhausted — notify the user.
-        const reachedCap =
-          collectedToolCalls.length > 0 && collectedText.join("").trim() === "";
-        if (reachedCap) {
-          this.emit({
-            type: "text",
-            text: `\n\n⚠️ Reached the ${maxIterations}-iteration limit. The task may be incomplete — try continuing with a follow-up message.`,
-          });
-        }
+      if (
+        iterationRan &&
+        !hadError &&
+        !options.abortSignal?.aborted &&
+        hitIterationCap
+      ) {
+        this.emit({
+          type: "text",
+          text: `\n\n⚠️ Reached the ${maxIterations}-iteration limit. The task may be incomplete — try continuing with a follow-up message.`,
+        });
       }
 
       // Finalize analytics for this processMessage call

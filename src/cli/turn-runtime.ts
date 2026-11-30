@@ -114,6 +114,8 @@ export interface TurnOutcome {
   error?: string;
   aborted: boolean;
   status: TurnStatus;
+  /** Paths touched by successful mutating tools during the turn. */
+  mutatedPaths?: string[];
 }
 
 /** Classify a turn so every frontend maps the same outcome the same way. */
@@ -220,6 +222,7 @@ export async function executeTurn({
   let firstTokenTime = 0;
   let toolDurationMs = 0;
   const toolStartTimes = new Map<string, number>();
+  const mutatedPaths = new Set<string>();
 
   // Error deltas are how providers and the budget enforcer report failures —
   // processMessage returns normally in that case, so the only way a caller can
@@ -265,6 +268,9 @@ export async function executeTurn({
         const elapsed = delta.toolDurationMs ?? measuredDuration;
         if (elapsed !== undefined) {
           toolDurationMs += elapsed;
+        }
+        if (delta.toolSuccess && delta.fileEditDiff?.path) {
+          mutatedPaths.add(delta.fileEditDiff.path);
         }
         events.onToolResult?.({
           id: delta.toolCallId,
@@ -436,10 +442,17 @@ export async function executeTurn({
         result.status ??
         turnStatus({ text: sanitizedText, aborted: abort.signal.aborted }),
     });
+    for (const entry of result.toolCalls) {
+      if (!entry.result.success) continue;
+      for (const path of entry.result.metadata?.filesModified ?? []) {
+        mutatedPaths.add(path);
+      }
+    }
     const outcome = {
       text: sanitizedText,
       ...(streamError ? { error: streamError } : {}),
       aborted: abort.signal.aborted,
+      ...(mutatedPaths.size > 0 ? { mutatedPaths: [...mutatedPaths] } : {}),
     };
     return { ...outcome, status: result.status ?? turnStatus(outcome) };
   } catch (err) {

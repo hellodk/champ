@@ -72,6 +72,10 @@ export interface AgentOutput {
   output: string;
   /** Error message if the agent failed. */
   error?: string;
+  /** Additive outcome classification propagated from tools. */
+  status?: "success" | "partial" | "failed" | "cancelled";
+  /** Count of tool executions that returned failure. */
+  toolFailures?: number;
 
   // Role-specific fields:
 
