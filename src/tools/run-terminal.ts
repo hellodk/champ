@@ -161,7 +161,7 @@ export const runTerminalTool: Tool = {
       },
       abortSignal: context.abortSignal,
       onOutput: (stream, text) => {
-        if (stream === "stdout") context.reportProgress(text);
+        if (stream === "stdout") context.reportProgress?.(text);
       },
     });
 
@@ -187,6 +187,7 @@ export const runTerminalTool: Tool = {
           ? { exitCode: result.exitCode }
           : {}),
         ...(result.stderr.trim() ? { stderr: result.stderr.trim() } : {}),
+        isolation: result.isolation,
       },
     };
   },

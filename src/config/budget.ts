@@ -25,16 +25,16 @@ const TABLE: Record<string, Array<{ pattern: RegExp; rates: Rates }>> = {
   anthropic: [
     { pattern: /haiku/i, rates: { input: 0.25, output: 1.25 } },
     { pattern: /opus/i, rates: { input: 15, output: 75 } },
-    { pattern: /.*/, rates: { input: 3, output: 15 } },
+    { pattern: /sonnet|claude/i, rates: { input: 3, output: 15 } },
   ],
   openai: [
     { pattern: /4o-mini|gpt-4\.1-mini/i, rates: { input: 0.15, output: 0.6 } },
     { pattern: /o[134]/i, rates: { input: 15, output: 60 } },
-    { pattern: /.*/, rates: { input: 5, output: 15 } },
+    { pattern: /gpt-[34]|chatgpt/i, rates: { input: 5, output: 15 } },
   ],
   gemini: [
     { pattern: /flash/i, rates: { input: 0.075, output: 0.3 } },
-    { pattern: /.*/, rates: { input: 1.25, output: 5 } },
+    { pattern: /pro|ultra|gemini/i, rates: { input: 1.25, output: 5 } },
   ],
 };
 

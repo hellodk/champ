@@ -8,6 +8,8 @@ import {
   indexingIgnorePatterns,
   INDEX_MANIFEST_VERSION,
   manifestPathFor,
+  generationPointerPath,
+  generationsDirFor,
   readIndexManifest,
   sha256,
   writeManifestFile,
@@ -373,12 +375,14 @@ export class IndexingService {
           result.indexed += fileResult.indexed;
           result.failed += fileResult.failed;
           result.failures.push(...fileResult.failures);
-          nextFileStates.set(this.relativeKey(filePath), {
-            sha256: sha256(content),
-            size: Buffer.byteLength(content),
-            chunks: fileResult.indexed,
-          });
-          if (fileResult.indexed > 0) filesIndexed++;
+          if (fileResult.failed === 0) {
+            nextFileStates.set(this.relativeKey(filePath), {
+              sha256: sha256(content),
+              size: Buffer.byteLength(content),
+              chunks: fileResult.indexed,
+            });
+            if (fileResult.indexed > 0) filesIndexed++;
+          }
         } catch (err) {
           result.attempted++;
           result.failed++;
@@ -403,12 +407,12 @@ export class IndexingService {
     const manifest = this.buildManifest(staged, nextFileStates);
     try {
       await this.replaceIndexFiles(staged, manifest);
+      this.vectorStore.replaceAll(staged.entries());
+      this.fileStates = nextFileStates;
+      this.manifestComplete = true;
     } catch (err) {
       console.warn(`Champ: could not persist index: ${failureReason(err)}`);
     }
-    this.vectorStore.replaceAll(staged.entries());
-    this.fileStates = nextFileStates;
-    this.manifestComplete = true;
 
     // Await both to prevent races with dispose().
     (await this.embeddingService?.saveCache()) ?? Promise.resolve();
@@ -433,8 +437,20 @@ export class IndexingService {
 
   private async hasPersistedIndex(): Promise<boolean> {
     try {
-      await fsp.stat(this.indexCachePath());
-      return true;
+      const cachePath = this.indexCachePath();
+      if (
+        await fsp
+          .stat(cachePath)
+          .then(() => true)
+          .catch(() => false)
+      ) {
+        return true;
+      }
+      const pointer = generationPointerPath(cachePath);
+      return await fsp
+        .stat(pointer)
+        .then(() => true)
+        .catch(() => false);
     } catch {
       return false;
     }
@@ -519,7 +535,7 @@ export class IndexingService {
   }
 
   /**
-   * Publish a fully built index and its manifest via temp files + renames.
+   * Publish a fully built index and its manifest as one atomic generation.
    * On any failure the previous index and manifest remain in place.
    */
   private async replaceIndexFiles(
@@ -528,16 +544,31 @@ export class IndexingService {
   ): Promise<void> {
     const indexPath = this.indexCachePath();
     const manifestPath = manifestPathFor(indexPath);
-    const suffix = `${process.pid}-${crypto.randomUUID()}`;
-    const tmpIndex = `${indexPath}.tmp-${suffix}`;
-    const tmpManifest = `${manifestPath}.tmp-${suffix}`;
+    const genDirRoot = generationsDirFor(indexPath);
+    const genId = `${Date.now()}-${crypto.randomUUID()}`;
+    const genDir = path.join(genDirRoot, genId);
+    await fsp.mkdir(genDir, { recursive: true });
+
+    const genIndex = path.join(genDir, "index.idx");
+    const genManifest = path.join(genDir, "manifest.json");
+
     try {
-      await store.saveAtomic(tmpIndex);
-      await writeManifestFile(tmpManifest, manifest);
-      await fsp.rename(tmpIndex, indexPath);
-      await fsp.rename(tmpManifest, manifestPath);
+      await store.saveAtomic(genIndex);
+      await writeManifestFile(genManifest, manifest);
+
+      const pointerPath = generationPointerPath(indexPath);
+      const tmpPointer = `${pointerPath}.tmp-${process.pid}-${crypto.randomUUID()}`;
+      await fsp.writeFile(tmpPointer, genId, "utf8");
+      await fsp.rename(tmpPointer, pointerPath);
+
+      try {
+        await fsp.copyFile(genIndex, indexPath);
+        await fsp.copyFile(genManifest, manifestPath);
+      } catch {
+        // Authoritative pointer is swapped atomically
+      }
     } catch (err) {
-      await Promise.allSettled([fsp.unlink(tmpIndex), fsp.unlink(tmpManifest)]);
+      await fsp.rm(genDir, { recursive: true, force: true }).catch(() => {});
       throw err;
     }
   }
@@ -580,7 +611,29 @@ export class IndexingService {
   async tryLoadIndex(): Promise<boolean> {
     try {
       const cachePath = this.indexCachePath();
-      const stat = await fsp.stat(cachePath);
+      let effectiveIndexPath = cachePath;
+      const pointerPath = generationPointerPath(cachePath);
+      try {
+        const currentGenId = (await fsp.readFile(pointerPath, "utf8")).trim();
+        if (currentGenId) {
+          const genIndex = path.join(
+            generationsDirFor(cachePath),
+            currentGenId,
+            "index.idx",
+          );
+          if (
+            await fsp
+              .stat(genIndex)
+              .then(() => true)
+              .catch(() => false)
+          ) {
+            effectiveIndexPath = genIndex;
+          }
+        }
+      } catch {
+        // Fall back to direct cachePath
+      }
+      const stat = await fsp.stat(effectiveIndexPath);
       const manifest = await readIndexManifest(cachePath);
       const modelId = this.embeddingModelId ?? this.resolveEmbedding()?.modelId;
 
@@ -605,7 +658,7 @@ export class IndexingService {
         return false;
       }
 
-      const loaded = await this.vectorStore.load(cachePath);
+      const loaded = await this.vectorStore.load(effectiveIndexPath);
       if (loaded > 0) {
         if (manifest && currentFiles) {
           this.fileStates = new Map(

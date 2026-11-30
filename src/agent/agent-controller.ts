@@ -129,7 +129,8 @@ export interface RoutingObserver {
   onFailover?(event: RoutingFailoverEvent): void;
 }
 
-const DEFAULT_MAX_ITERATIONS = 25;
+import { DEFAULT_MAX_ITERATIONS } from "./iteration-constants";
+export { DEFAULT_MAX_ITERATIONS };
 /** First reduction step for an oversized repo map (issue #176). */
 const REDUCED_REPO_MAP_CHARS = 4000;
 
@@ -912,6 +913,7 @@ export class AgentController {
       let compactionsCount = 0;
       let totalFailovers = 0;
       let iterationRan = false;
+      let hitIterationCap = false;
       for (let iteration = 0; iteration < maxIterations; iteration++) {
         if (options.abortSignal?.aborted) break;
         iterationRan = true;
@@ -1805,6 +1807,9 @@ export class AgentController {
             });
           }
         }
+        if (iteration === maxIterations - 1) {
+          hitIterationCap = true;
+        }
       }
 
       // Flush all staged file edits to disk atomically now that the turn is
@@ -1831,17 +1836,16 @@ export class AgentController {
       }
 
       // Warn the user if the loop was cut short by the iteration cap.
-      if (iterationRan && !hadError && !options.abortSignal?.aborted) {
-        // If the loop ran maxIterations without breaking early (no-tool-call
-        // break), the for-loop simply exhausted — notify the user.
-        const reachedCap =
-          collectedToolCalls.length > 0 && collectedText.join("").trim() === "";
-        if (reachedCap) {
-          this.emit({
-            type: "text",
-            text: `\n\n⚠️ Reached the ${maxIterations}-iteration limit. The task may be incomplete — try continuing with a follow-up message.`,
-          });
-        }
+      if (
+        iterationRan &&
+        !hadError &&
+        !options.abortSignal?.aborted &&
+        hitIterationCap
+      ) {
+        this.emit({
+          type: "text",
+          text: `\n\n⚠️ Reached the ${maxIterations}-iteration limit. The task may be incomplete — try continuing with a follow-up message.`,
+        });
       }
 
       // Finalize analytics for this processMessage call
