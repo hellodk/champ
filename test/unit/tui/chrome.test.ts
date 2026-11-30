@@ -53,7 +53,7 @@ describe("TUI responsive chrome (#258)", () => {
     expect(approvalDecision("y", {})).toBe(true);
     expect(approvalDecision("n", {})).toBe(false);
     expect(approvalDecision("", { return: true })).toBeNull();
-    expect(approvalDecision("", { escape: true })).toBeNull();
+    expect(approvalDecision("", { escape: true })).toBe(false);
     expect(approvalDecision("", {})).toBeNull();
   });
 

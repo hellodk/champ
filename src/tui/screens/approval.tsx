@@ -1,15 +1,30 @@
 import { Box, Text } from "ink";
+import type { ToolPreview } from "../../tools/types";
 import type { Palette } from "../theme";
+
+function lineColor(
+  preview: ToolPreview,
+  line: string,
+  palette: Palette,
+): string {
+  if (preview.type !== "diff") return palette.text;
+  if (line.startsWith("+")) return palette.success;
+  if (line.startsWith("-")) return palette.error;
+  return palette.muted;
+}
 
 export function ApprovalPanel({
   description,
   hint,
   palette,
+  preview,
 }: {
   description: string;
   hint: string;
   palette: Palette;
+  preview?: ToolPreview;
 }) {
+  const lines = preview?.content.split("\n").slice(0, 40) ?? [];
   return (
     <Box
       flexDirection="column"
@@ -22,6 +37,19 @@ export function ApprovalPanel({
         Approval Required
       </Text>
       <Text color={palette.text}>{description}</Text>
+      {preview?.label && (
+        <Text bold color={palette.accent}>
+          {preview.label}
+        </Text>
+      )}
+      {lines.map((line, index) => (
+        <Text
+          key={`${index}-${line}`}
+          color={preview ? lineColor(preview, line, palette) : palette.text}
+        >
+          {line.length > 0 ? line : " "}
+        </Text>
+      ))}
       <Text bold color={palette.accent}>
         {hint}
       </Text>

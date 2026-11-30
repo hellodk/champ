@@ -97,11 +97,18 @@ export interface TuiSessionSummary {
   forkedFrom?: string;
 }
 
+export interface TuiReviewDiff {
+  path: string;
+  diff: string;
+}
+
 export interface TuiReviewSummary {
   id: string;
   status: string;
   files: number;
   summary: string;
+  /** Unified hunks for each file. Empty when the edit did not change text. */
+  diffs?: TuiReviewDiff[];
 }
 
 export type ChatRole = "user" | "assistant" | "system" | "tool" | "error";

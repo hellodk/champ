@@ -57,6 +57,7 @@ export function approvalDecision(
   const answer = input.trim().toLowerCase();
   if (answer === "y" || answer === "yes") return true;
   if (answer === "n" || answer === "no") return false;
+  if (_key.escape) return false;
   return null;
 }
 

@@ -79,6 +79,28 @@ describe("structured tool events", () => {
     expect(detail.arguments).not.toContain("sk-abcdef");
   });
 
+  it("shows the file edit as a diff, not only the path", () => {
+    const edited: ToolRecord = {
+      ...record,
+      start: { ...record.start, name: "edit_file" },
+      result: {
+        ...record.result!,
+        fileEditDiff: {
+          path: "src/a.ts",
+          oldContent: "const old = 1;\n",
+          newContent: "const next = 2;\n",
+        },
+      },
+    };
+    const detail = toolDetailLines(edited);
+    const diff = detail.find((line) => line.label === "diff")?.value ?? "";
+    expect(detail.find((line) => line.label === "file")?.value).toBe(
+      "src/a.ts",
+    );
+    expect(diff).toContain("-const old = 1;");
+    expect(diff).toContain("+const next = 2;");
+  });
+
   it("reports errors from a failed tool", () => {
     const failed: ToolRecord = {
       ...record,
