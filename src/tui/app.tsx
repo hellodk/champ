@@ -89,6 +89,23 @@ import {
   commandSuggestions,
 } from "../cli/commands";
 import { CONFIG_KEYS } from "../cli/config-editor";
+import {
+  cursorSegments,
+  deleteAtCursor,
+  deleteBeforeCursor,
+  insertAtCursor,
+  moveCursor,
+  type CursorField,
+} from "./text-edit";
+
+// Ink 3 strips the ESC from cursor keys, so Home/End arrive as "[H"/"[F"
+// (or their application-mode forms) with key.meta set.
+function isHomeKey(input: string): boolean {
+  return input === "[H" || input === "OH";
+}
+function isEndKey(input: string): boolean {
+  return input === "[F" || input === "OF";
+}
 
 const SCREENS: Array<{ id: TuiScreen; label: string }> = [
   { id: "chat", label: "Chat" },
@@ -622,8 +639,11 @@ export function App({
   const [configDraft, setConfigDraft] = useState<{
     key: string;
     value: string;
+    cursor: number;
     open: boolean;
-  }>({ key: CONFIG_KEYS[0].key, value: "", open: false });
+  }>({ key: CONFIG_KEYS[0].key, value: "", cursor: 0, open: false });
+  const [setupCursor, setSetupCursor] = useState(0);
+  const configSegments = cursorSegments(configDraft.value, configDraft.cursor);
   const [configEntries, setConfigEntries] = useState<TuiConfigEntry[]>([]);
   const [sessionPrompt, setSessionPrompt] = useState<{
     kind: "rename" | "fork";
@@ -1182,6 +1202,10 @@ export function App({
           value: state.selectedModel ?? target.models[0] ?? "",
         });
       }
+      const initialValue = target
+        ? (state.selectedModel ?? target.models[0] ?? "")
+        : "";
+      setSetupCursor(initialValue.length);
     },
     [state.selectedModel],
   );
@@ -1480,7 +1504,7 @@ export function App({
         configDraft.value,
       );
       dispatch({ type: "status/set", text: message });
-      setConfigDraft({ ...configDraft, value: "", open: false });
+      setConfigDraft({ ...configDraft, value: "", cursor: 0, open: false });
       if (runtime.listConfig) setConfigEntries(await runtime.listConfig());
     } catch (err) {
       dispatch({
@@ -1693,7 +1717,7 @@ export function App({
         return;
       }
       if (configDraft.open) {
-        setConfigDraft({ ...configDraft, open: false, value: "" });
+        setConfigDraft({ ...configDraft, open: false, value: "", cursor: 0 });
         return;
       }
       if (state.screen === "chat" && suggestions.length > 0) {
@@ -1736,24 +1760,56 @@ export function App({
     const setupOpen = state.screen === "providers" && state.setup.open;
     if (setupOpen) {
       const index = SETUP_FIELDS.indexOf(setupField);
+      const field: CursorField = {
+        value: state.setup[setupField],
+        cursor: setupCursor,
+      };
+      const apply = (next: CursorField) => {
+        setSetupCursor(next.cursor);
+        dispatch({
+          type: "setup/change",
+          field: setupField,
+          value: next.value,
+        });
+      };
+      const selectField = (nextField: SetupField) => {
+        setSetupField(nextField);
+        setSetupCursor(state.setup[nextField].length);
+      };
+      if (key.leftArrow) {
+        apply(moveCursor(field, "left"));
+        return;
+      }
+      if (key.rightArrow) {
+        apply(moveCursor(field, "right"));
+        return;
+      }
+      if (isHomeKey(input)) {
+        apply(moveCursor(field, "home"));
+        return;
+      }
+      if (isEndKey(input)) {
+        apply(moveCursor(field, "end"));
+        return;
+      }
       if (key.tab) {
-        setSetupField(SETUP_FIELDS[(index + 1) % SETUP_FIELDS.length]);
+        selectField(SETUP_FIELDS[(index + 1) % SETUP_FIELDS.length]);
         return;
       }
       if (key.return) {
         if (setupField === "model") void saveEndpoint();
         else
-          setSetupField(
+          selectField(
             SETUP_FIELDS[Math.min(index + 1, SETUP_FIELDS.length - 1)],
           );
         return;
       }
-      if (key.backspace || key.delete) {
-        dispatch({
-          type: "setup/change",
-          field: setupField,
-          value: state.setup[setupField].slice(0, -1),
-        });
+      if (key.backspace || (key.delete && !key.meta)) {
+        apply(deleteBeforeCursor(field));
+        return;
+      }
+      if (key.delete && key.meta) {
+        apply(deleteAtCursor(field));
         return;
       }
       if (
@@ -1763,13 +1819,7 @@ export function App({
         !input.startsWith("\x1b")
       ) {
         const clean = sanitizePaste(input);
-        if (clean.length > 0) {
-          dispatch({
-            type: "setup/change",
-            field: setupField,
-            value: state.setup[setupField] + clean,
-          });
-        }
+        if (clean.length > 0) apply(insertAtCursor(field, clean));
         return;
       }
       return;
@@ -2098,20 +2148,52 @@ export function App({
         const index = CONFIG_KEYS.findIndex(
           (entry) => entry.key === configDraft.key,
         );
+        const field: CursorField = {
+          value: configDraft.value,
+          cursor: configDraft.cursor,
+        };
+        const apply = (next: CursorField) =>
+          setConfigDraft({
+            ...configDraft,
+            value: next.value,
+            cursor: next.cursor,
+          });
+        if (key.leftArrow) {
+          apply(moveCursor(field, "left"));
+          return;
+        }
+        if (key.rightArrow) {
+          apply(moveCursor(field, "right"));
+          return;
+        }
+        if (isHomeKey(input)) {
+          apply(moveCursor(field, "home"));
+          return;
+        }
+        if (isEndKey(input)) {
+          apply(moveCursor(field, "end"));
+          return;
+        }
         if (key.tab) {
           const next = CONFIG_KEYS[(index + 1) % CONFIG_KEYS.length];
-          setConfigDraft({ ...configDraft, key: next.key, value: "" });
+          setConfigDraft({
+            ...configDraft,
+            key: next.key,
+            value: "",
+            cursor: 0,
+          });
           return;
         }
         if (key.return) {
           void saveConfig();
           return;
         }
-        if (key.backspace || key.delete) {
-          setConfigDraft({
-            ...configDraft,
-            value: configDraft.value.slice(0, -1),
-          });
+        if (key.backspace || (key.delete && !key.meta)) {
+          apply(deleteBeforeCursor(field));
+          return;
+        }
+        if (key.delete && key.meta) {
+          apply(deleteAtCursor(field));
           return;
         }
         if (
@@ -2121,17 +2203,17 @@ export function App({
           !input.startsWith("\x1b")
         ) {
           const clean = sanitizePaste(input);
-          if (clean.length > 0) {
-            setConfigDraft({
-              ...configDraft,
-              value: configDraft.value + clean,
-            });
-          }
+          if (clean.length > 0) apply(insertAtCursor(field, clean));
         }
         return;
       }
       if (input.toLowerCase() === "s") {
-        setConfigDraft({ key: CONFIG_KEYS[0].key, value: "", open: true });
+        setConfigDraft({
+          key: CONFIG_KEYS[0].key,
+          value: "",
+          cursor: 0,
+          open: true,
+        });
         return;
       }
       if (input.toLowerCase() === "i") {
@@ -2663,19 +2745,34 @@ export function App({
               <Text bold color={palette.panelTitle}>
                 {editingEndpointId ? "Edit endpoint" : "New endpoint"}
               </Text>
-              {SETUP_FIELDS.map((field) => (
-                <Text
-                  key={field}
-                  color={field === setupField ? palette.accent : palette.muted}
-                >
-                  {`${field === setupField ? "▸" : " "} ${field}: ${formatSetupValue(field, state.setup[field])}`}
-                </Text>
-              ))}
+              {SETUP_FIELDS.map((field) => {
+                const prefix = `${field === setupField ? "▸" : " "} ${field}: `;
+                if (field !== setupField) {
+                  return (
+                    <Text key={field} color={palette.muted}>
+                      {`${prefix}${formatSetupValue(field, state.setup[field])}`}
+                    </Text>
+                  );
+                }
+                const segments = cursorSegments(
+                  formatSetupValue(field, state.setup[field]),
+                  setupCursor,
+                );
+                return (
+                  <Text key={field} color={palette.accent}>
+                    {prefix}
+                    {segments.before}
+                    <Text inverse>{segments.at}</Text>
+                    {segments.after}
+                  </Text>
+                );
+              })}
               {state.setup.error && (
                 <Text color={palette.error}>{state.setup.error}</Text>
               )}
               <Text color={palette.muted}>
-                Tab next field · Enter next/save · Esc cancel
+                ←→ move · Home/End · Tab next field · Enter next/save · Esc
+                cancel
               </Text>
             </Box>
           )}
@@ -2735,9 +2832,14 @@ export function App({
                   {`${entry.key === configDraft.key ? "▸" : " "} ${entry.key} — ${entry.description}`}
                 </Text>
               ))}
-              <Text color={palette.text}>{`value: ${configDraft.value}`}</Text>
+              <Text color={palette.text}>
+                {"value: "}
+                {configSegments.before}
+                <Text inverse>{configSegments.at}</Text>
+                {configSegments.after}
+              </Text>
               <Text color={palette.muted}>
-                Tab next key · Enter save · Esc cancel
+                ←→ move · Home/End · Tab next key · Enter save · Esc cancel
               </Text>
             </Box>
           )}

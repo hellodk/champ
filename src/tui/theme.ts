@@ -5,6 +5,7 @@
  * palette maps that role to a colour appropriate for the terminal background.
  */
 import * as fs from "fs";
+import * as tty from "tty";
 
 export type ThemeName = "dark" | "light";
 
@@ -144,9 +145,27 @@ export function resolveTheme(
   return fallback;
 }
 
+/** Offset just past the first OSC 11 terminator (BEL or ST), or -1. */
+export function osc11ReplyEnd(input: string): number {
+  const bel = input.indexOf("\u0007");
+  const st = input.indexOf("\u001b\\");
+  if (bel < 0) return st < 0 ? -1 : st + 2;
+  if (st < 0) return bel + 1;
+  return Math.min(bel + 1, st + 2);
+}
+
+/** Whether a buffer contains a complete OSC 11 reply. */
+export function osc11ReplyComplete(input: string): boolean {
+  return osc11ReplyEnd(input) >= 0;
+}
+
 /**
  * Ask the terminal for its background colour. The query and reply go through
  * /dev/tty so piped stdin is never consumed and CI output stays clean.
+ *
+ * The tty must be raw and no-echo before the query: the reply ends in BEL or
+ * ST, not a newline, so in canonical mode it would never satisfy a read and
+ * would be echoed into the visible TUI.
  */
 export function probeTerminalBackground(
   timeoutMs = 150,
@@ -164,12 +183,43 @@ export function probeTerminalBackground(
       return;
     }
 
-    let buffer = "";
+    let stream: tty.ReadStream | undefined;
+    let raw = false;
     let settled = false;
+    let buffer = "";
+    let timer: NodeJS.Timeout | undefined;
+
+    // Anything already queued behind the reply must be consumed here, not
+    // left for Ink's stdin handler to render as stray escape sequences.
+    const drain = () => {
+      const scratch = Buffer.alloc(256);
+      for (;;) {
+        try {
+          if (fs.readSync(fd, scratch, 0, scratch.length, null) <= 0) return;
+        } catch {
+          return; // EAGAIN: the queue is empty.
+        }
+      }
+    };
+
     const finish = (value: string | null) => {
       if (settled) return;
       settled = true;
-      clearTimeout(timer);
+      if (timer) clearTimeout(timer);
+      if (stream) {
+        stream.removeAllListeners("data");
+        stream.removeAllListeners("error");
+        try {
+          if (raw) stream.setRawMode(false);
+        } catch {
+          // Terminal may already be gone.
+        }
+        try {
+          stream.destroy();
+        } catch {
+          // Ignore teardown errors.
+        }
+      }
       try {
         fs.closeSync(fd);
       } catch {
@@ -177,22 +227,23 @@ export function probeTerminalBackground(
       }
       resolve(value);
     };
-    const timer = setTimeout(() => finish(null), timeoutMs);
 
     try {
-      fs.writeSync(fd, "\u001b]11;?\u001b\\");
-      fs.read(fd, Buffer.alloc(256), 0, 256, null, (err, bytes, data) => {
-        if (err || bytes === 0) {
-          finish(null);
-          return;
-        }
-        buffer += data.toString("utf8");
-        if (buffer.includes("\u001b\\") || buffer.includes("\u0007")) {
-          finish(buffer);
-        } else {
-          fs.read(fd, Buffer.alloc(256), 0, 256, null, () => finish(buffer));
+      stream = new tty.ReadStream(fd);
+      stream.setRawMode(true);
+      raw = true;
+      stream.on("data", (chunk: Buffer) => {
+        buffer += chunk.toString("utf8");
+        const end = osc11ReplyEnd(buffer);
+        if (end >= 0) {
+          const reply = buffer.slice(0, end);
+          drain();
+          finish(reply);
         }
       });
+      stream.on("error", () => finish(null));
+      timer = setTimeout(() => finish(null), timeoutMs);
+      fs.writeSync(fd, "\u001b]11;?\u001b\\");
     } catch {
       finish(null);
     }
