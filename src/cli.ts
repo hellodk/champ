@@ -157,6 +157,7 @@ import type {
   TokenUsage,
 } from "./providers/types";
 import { runTui } from "./tui/app";
+import { toTuiReviewSummaries } from "./tui/review";
 import { dedupeEndpointSummaries, resolveTuiSelection } from "./tui/endpoints";
 import type { EndpointSummary } from "./tui/state";
 import type { TuiRuntime, TuiTurnEvents } from "./tui/runtime";
@@ -1945,7 +1946,10 @@ async function main(): Promise<number> {
       const submitFromTui = async (
         text: string,
         events: TuiTurnEvents,
-        askApproval: (description: string) => Promise<boolean>,
+        askApproval: (
+          description: string,
+          preview?: import("./tools/types").ToolPreview,
+        ) => Promise<boolean>,
       ) => {
         const trimmed = text.trim();
         const toolStarts = new Map<string, { id: string; startedAt: string }>();
@@ -2733,16 +2737,7 @@ async function main(): Promise<number> {
             description,
           })),
         openExternalEditor: editPromptExternally,
-        listReviews: async () => {
-          const entries = await reviewStore.list();
-          return entries.map((entry) => ({
-            id: entry.id,
-            status: entry.status,
-            files: entry.edits.length,
-            summary:
-              entry.edits.map((edit) => edit.path).join(", ") || "no edits",
-          }));
-        },
+        listReviews: async () => toTuiReviewSummaries(await reviewStore.list()),
         acceptReview: async (id) => {
           const entry = await reviewStore.accept(id);
           if (!entry) throw new Error(`unknown review id "${id}"`);

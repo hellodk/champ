@@ -1,5 +1,5 @@
 import { Box, Text } from "../ink-style";
-import type { Palette } from "../theme";
+import { allowTextStyle, type Palette } from "../theme";
 
 export function ChatComposer({
   palette,
@@ -28,17 +28,17 @@ export function ChatComposer({
   return (
     <Box flexDirection="column" paddingX={1} marginTop={1}>
       <Text color={first === "" ? palette.muted : palette.text}>
-        <Text bold color={railColor}>
+        <Text bold={allowTextStyle()} color={railColor}>
           {"┃ "}
         </Text>
-        <Text bold color={railColor}>
+        <Text bold={allowTextStyle()} color={railColor}>
           {"› "}
         </Text>
         {first === "" ? placeholder : first}
       </Text>
       {lines.slice(1).map((line, index) => (
         <Text key={index} color={palette.text}>
-          <Text bold color={railColor}>
+          <Text bold={allowTextStyle()} color={railColor}>
             {"┃   "}
           </Text>
           {line}
@@ -47,7 +47,7 @@ export function ChatComposer({
       <Box justifyContent="space-between">
         <Box marginRight={1} flexShrink={0}>
           <Text color={railColor}>{"┃ "}</Text>
-          <Text bold color={palette.accent}>
+          <Text bold={allowTextStyle()} color={palette.accent}>
             {badge}
           </Text>
           <Text color={palette.muted}>{` · ${model} · ${verbosity}`}</Text>

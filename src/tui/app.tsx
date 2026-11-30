@@ -64,6 +64,7 @@ import { planProgress, type PlanStepInput } from "./plan";
 import { canRedo, canUndo, type RecoverySnapshot } from "./recovery";
 import { sessionLineage } from "./session-ops";
 import { toolDetailLines } from "./tool-events";
+import type { ToolPreview } from "../tools/types";
 import type { TuiConfigEntry, TuiRuntime } from "./runtime";
 import { dedupeEndpointSummaries, resolveTuiSelection } from "./endpoints";
 import { filterSessions } from "../session/search";
@@ -379,6 +380,7 @@ interface TuiFrameCapture {
 
 interface ApprovalRequest {
   description: string;
+  preview?: ToolPreview;
   resolve: (approved: boolean) => void;
 }
 
@@ -925,9 +927,9 @@ export function App({
               });
             },
           },
-          (description) =>
+          (description, preview) =>
             new Promise<boolean>((resolve) => {
-              setApproval({ description, resolve });
+              setApproval({ description, preview, resolve });
             }),
         );
         if (result.aborted) {
@@ -2544,6 +2546,7 @@ export function App({
                 approval.description,
                 Math.max(20, termSize.columns - 8),
               )}
+              preview={approval.preview}
               hint={APPROVAL_HINT}
               palette={palette}
             />
@@ -2851,6 +2854,30 @@ export function App({
               </Text>
             ))
           )}
+          {state.reviews[state.reviewCursor]?.diffs?.map((file) => (
+            <Box key={file.path} flexDirection="column" marginTop={1}>
+              <Text bold color={palette.accent}>
+                {file.path}
+              </Text>
+              {file.diff
+                .split("\n")
+                .slice(0, 40)
+                .map((line, index) => (
+                  <Text
+                    key={`${file.path}:${index}`}
+                    color={
+                      line.startsWith("+")
+                        ? palette.success
+                        : line.startsWith("-")
+                          ? palette.error
+                          : palette.muted
+                    }
+                  >
+                    {line.length > 0 ? line : " "}
+                  </Text>
+                ))}
+            </Box>
+          ))}
         </Panel>
       )}
 
