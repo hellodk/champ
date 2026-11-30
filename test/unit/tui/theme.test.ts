@@ -1,6 +1,8 @@
 import { describe, expect, it } from "vitest";
 import {
   contrastRatio,
+  osc11ReplyComplete,
+  osc11ReplyEnd,
   PALETTES,
   parseOsc11Response,
   resolveTheme,
@@ -16,6 +18,22 @@ describe("TUI theme roles", () => {
       "light",
     );
     expect(parseOsc11Response("not a terminal reply")).toBeNull();
+  });
+
+  it("detects BEL and ST terminated replies (#279)", () => {
+    expect(osc11ReplyComplete("\u001b]11;rgb:0000/0000/0000\u0007")).toBe(true);
+    expect(osc11ReplyComplete("\u001b]11;rgb:0000/0000/0000\u001b\\")).toBe(
+      true,
+    );
+    expect(osc11ReplyComplete("\u001b]11;rgb:0000/0000/0000")).toBe(false);
+  });
+
+  it("finds the offset just past the first terminator (#279)", () => {
+    const bel = "\u001b]11;rgb:0000/0000/0000\u0007trailing";
+    expect(osc11ReplyEnd(bel)).toBe(bel.indexOf("\u0007") + 1);
+    const st = "\u001b]11;rgb:ffff/ffff/ffff\u001b\\trailing";
+    expect(osc11ReplyEnd(st)).toBe(st.indexOf("\u001b\\") + 2);
+    expect(osc11ReplyEnd("partial reply")).toBe(-1);
   });
 
   it("honors explicit overrides before the probe", () => {
