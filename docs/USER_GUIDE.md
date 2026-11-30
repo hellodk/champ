@@ -243,10 +243,14 @@ Define reusable agents with YAML frontmatter (`name`, `role`, optional `outputKe
 Create from template (`DevOps Platform`, `Fullstack Feature`, `Code Review`, `Incident Response`) via **`Champ: Create Team from Template`** or run via **`Champ: Run Agent Team`**:
 
 - Top-level keys: `name`, `description`, `version`, `defaults` (`model`, `maxTokens`, `temperature`), `execution` (`maxParallel`, `totalTokenBudget`, `timeoutSeconds`, `retries`, `checkpoints`, `mode: auto | safe | supervised`), and `agents[]`.
-- Agent fields: `id`, `name`, `role`, `systemPrompt` (supports `{{outputKey}}` / `{{key.path}}`), `dependsOn`, `condition` (`== null`, `!= null`, `== true`, `== false`), `tools`, `model`, `maxTokens`, `outputKey`, `outputFormat: text | json | files`, `selfCritique`.
+- Agent fields: `id`, `name`, `role`, `agentRole: coordinator | specialist` (optional, defaults to `specialist`), `systemPrompt` (supports `{{outputKey}}` / `{{key.path}}`), `dependsOn`, `condition` (`== null`, `!= null`, `== true`, `== false`), `tools`, `model`, `maxTokens`, `outputKey`, `outputFormat: text | json | files`, `selfCritique`.
 - Anti-hallucination protocol: agents unable to proceed respond with `BLOCKED: <reason>` (surfaced for Skip/Retry), wrap output in `<reasoning>...</reasoning><output>...</output>`, and can spawn dynamic helpers via `SPAWN:`.
 
 Built-in DevOps workflows under `.champ/teams/devops-*.yaml`: Daily Standup (`devops-standup`), Task Routing (`devops-task-routing`), Incident Response (`devops-incident-response`, SEV1–SEV4), and Deployment/PR Review (`devops-deployment-review`).
+
+### Task Board
+
+`champ board list [status] | add "<title>" [description] | move <id> <status> | assign <id> <name> | remove <id>` maintains a Kanban board with `todo`, `in_progress`, `blocked` and `done` columns. State is stored atomically at `.champ/board.json`; set `CHAMP_BOARD_FILE` to relocate it. `--json` emits one JSON object/array on stdout.
 
 ---
 

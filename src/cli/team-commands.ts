@@ -38,6 +38,8 @@ export interface TeamCommandDeps {
   permissionProfile?: import("../policy/profiles").PermissionProfile;
   /** Tool-call iteration cap forwarded to team agents. */
   maxIterations?: number;
+  /** Shared execution-control context forwarded to every team agent. */
+  executionContext?: import("../agent/team-agent").TeamExecutionContext;
   /** Injectable for tests; defaults to real filesystem-backed components. */
   loader?: TeamLoader;
   runner?: TeamRunner;
@@ -234,6 +236,7 @@ export async function runTeamCommand(
     requestApproval: (description: string) => approve(description),
     permissionProfile: deps.permissionProfile,
     maxIterations: deps.maxIterations,
+    executionContext: deps.executionContext,
   };
 
   const state = await (async (): Promise<TeamRunState> => {

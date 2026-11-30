@@ -12,6 +12,7 @@
  * `hnswlib-node` is installed (optional peer dependency). Falls back
  * to brute-force if hnswlib is not available.
  */
+import * as crypto from "crypto";
 import * as fs from "fs/promises";
 import * as path from "path";
 
@@ -65,7 +66,8 @@ function chunkKey(entry: {
 }
 
 export class VectorStore {
-  private entries = new Map<string, VectorStoreEntry>();
+  private records = new Map<string, VectorStoreEntry>();
+  private expectedDimension: number | null = null;
   private disposed = false;
   private hnswIndex: HnswIndex | null = null;
   private hnswDirty = true; // true when entries changed since last HNSW build
@@ -85,10 +87,15 @@ export class VectorStore {
    */
   constructor(
     _path: string = ":memory:",
-    private readonly embeddingModelId?: string,
+    private embeddingModelId?: string,
   ) {
     // _path intentionally unused — included for API parity with a
     // sqlite-vec-backed implementation.
+  }
+
+  /** Bind or rebind the embedding model used for persistence validation. */
+  setEmbeddingModelId(modelId: string | null | undefined): void {
+    this.embeddingModelId = modelId ?? undefined;
   }
 
   /**
@@ -112,7 +119,19 @@ export class VectorStore {
    */
   upsert(entry: VectorStoreEntry): void {
     if (this.disposed) throw new Error("VectorStore has been disposed");
-    this.entries.set(chunkKey(entry), entry);
+    if (entry.embedding.length === 0) {
+      throw new Error("Cannot store an empty embedding vector");
+    }
+    if (
+      this.expectedDimension !== null &&
+      entry.embedding.length !== this.expectedDimension
+    ) {
+      throw new Error(
+        `Embedding dimension mismatch: expected ${this.expectedDimension}, received ${entry.embedding.length}`,
+      );
+    }
+    this.expectedDimension = entry.embedding.length;
+    this.records.set(chunkKey(entry), entry);
     this.hnswDirty = true;
     this.hnswVersion++;
   }
@@ -124,9 +143,9 @@ export class VectorStore {
   async deleteByFile(filePath: string): Promise<number> {
     if (this.disposed) throw new Error("VectorStore has been disposed");
     let removed = 0;
-    for (const [key, entry] of this.entries) {
+    for (const [key, entry] of this.records) {
       if (entry.filePath === filePath) {
-        this.entries.delete(key);
+        this.records.delete(key);
         removed++;
       }
     }
@@ -155,11 +174,11 @@ export class VectorStore {
     topK: number = 10,
   ): Promise<VectorSearchResult[]> {
     if (this.disposed) return [];
-    if (this.entries.size === 0) return [];
+    if (this.records.size === 0) return [];
 
     // Use HNSW for large stores when available
     if (
-      this.entries.size > HNSW_THRESHOLD &&
+      this.records.size > HNSW_THRESHOLD &&
       (await VectorStore.isHnswAvailable())
     ) {
       return this.searchHnsw(queryEmbedding, topK);
@@ -176,7 +195,7 @@ export class VectorStore {
     topK: number,
   ): VectorSearchResult[] {
     const scored: VectorSearchResult[] = [];
-    for (const entry of this.entries.values()) {
+    for (const entry of this.records.values()) {
       const distance = euclideanDistance(queryEmbedding, entry.embedding);
       scored.push({
         filePath: entry.filePath,
@@ -220,7 +239,7 @@ export class VectorStore {
     const results = this.hnswIndex.search(queryEmbedding, topK);
 
     // Build a reverse map from HNSW label index to chunk key
-    const entries = [...this.entries.entries()];
+    const entries = [...this.records.entries()];
     return results.map((r) => {
       const entry = entries[r.label]?.[1];
       return {
@@ -244,14 +263,14 @@ export class VectorStore {
     try {
       // Dynamic import for optional dependency — CSP-safe
       const { HNSWLib } = await import("hnswlib-node");
-      const dim = this.entries.values().next()?.value?.embedding.length ?? 0;
+      const dim = this.records.values().next()?.value?.embedding.length ?? 0;
       if (dim === 0) return;
 
       const index = new HNSWLib({
         dimension: dim,
-        maxElements: this.entries.size,
+        maxElements: this.records.size,
       });
-      const entries = [...this.entries.entries()];
+      const entries = [...this.records.entries()];
       for (let i = 0; i < entries.length; i++) {
         const [, entry] = entries[i];
         index.addPoint(entry.embedding, i);
@@ -270,58 +289,100 @@ export class VectorStore {
    * Number of entries currently stored. Useful for telemetry and tests.
    */
   size(): number {
-    return this.entries.size;
+    return this.records.size;
   }
 
   /** Distinct file paths covered by the current entries. */
   filePaths(): string[] {
-    return [...new Set([...this.entries.values()].map((e) => e.filePath))];
+    return [...new Set([...this.records.values()].map((e) => e.filePath))];
+  }
+
+  /** Replace all entries in place, preserving object identity for callers. */
+  replaceAll(entries: VectorStoreEntry[]): void {
+    if (this.disposed) throw new Error("VectorStore has been disposed");
+    this.records.clear();
+    this.expectedDimension = null;
+    this.hnswIndex = null;
+    this.hnswDirty = true;
+    this.hnswVersion++;
+    for (const entry of entries) this.upsert(entry);
+  }
+
+  /** Copy of all current entries, for building a replacement index. */
+  entries(): VectorStoreEntry[] {
+    return [...this.records.values()].map((e) => ({
+      ...e,
+      embedding: new Float32Array(e.embedding),
+    }));
+  }
+
+  /** Serialize the store; returns null for an empty/disposed store. */
+  private serialize(): { buffer: Buffer; count: number } | null {
+    if (this.disposed || this.records.size === 0) return null;
+    const entries = [...this.records.values()];
+    const dim = entries[0]?.embedding.length ?? 0;
+    const meta = {
+      version: 1,
+      count: entries.length,
+      dim,
+      embeddingModelId: this.embeddingModelId,
+      chunks: entries.map((e) => ({
+        k: chunkKey(e),
+        filePath: e.filePath,
+        chunkText: e.chunkText,
+        startLine: e.startLine,
+        endLine: e.endLine,
+        symbolName: e.symbolName,
+        chunkType: e.chunkType,
+      })),
+    };
+    const header = Buffer.from(JSON.stringify(meta) + "\n", "utf-8");
+    const embBuf = Buffer.allocUnsafe(dim * 4 * entries.length);
+    entries.forEach((e, i) => {
+      const view = new Float32Array(
+        embBuf.buffer,
+        embBuf.byteOffset + i * dim * 4,
+        dim,
+      );
+      view.set(
+        e.embedding.length === dim ? e.embedding : e.embedding.subarray(0, dim),
+      );
+    });
+    return { buffer: Buffer.concat([header, embBuf]), count: entries.length };
   }
 
   /**
-   * Persist the entire index to disk. Format: JSON metadata header (one line)
+   * Persist the entire index. Format: JSON metadata header (one line)
    * followed by raw Float32 embedding bytes packed sequentially.
    * Skips silently if the store is empty or disposed.
    */
   async save(filePath: string): Promise<void> {
-    if (this.disposed || this.entries.size === 0) return;
+    const serialized = this.serialize();
+    if (!serialized) return;
     try {
       await fs.mkdir(path.dirname(filePath), { recursive: true });
-      const entries = [...this.entries.values()];
-      const dim = entries[0]?.embedding.length ?? 0;
-      const meta = {
-        version: 1,
-        count: entries.length,
-        dim,
-        embeddingModelId: this.embeddingModelId,
-        chunks: entries.map((e) => ({
-          k: chunkKey(e),
-          filePath: e.filePath,
-          chunkText: e.chunkText,
-          startLine: e.startLine,
-          endLine: e.endLine,
-          symbolName: e.symbolName,
-          chunkType: e.chunkType,
-        })),
-      };
-      const header = Buffer.from(JSON.stringify(meta) + "\n", "utf-8");
-      const embBytes = dim * 4 * entries.length;
-      const embBuf = Buffer.allocUnsafe(embBytes);
-      entries.forEach((e, i) => {
-        const view = new Float32Array(
-          embBuf.buffer,
-          embBuf.byteOffset + i * dim * 4,
-          dim,
-        );
-        view.set(
-          e.embedding.length === dim
-            ? e.embedding
-            : e.embedding.subarray(0, dim),
-        );
-      });
-      await fs.writeFile(filePath, Buffer.concat([header, embBuf]));
+      await fs.writeFile(filePath, serialized.buffer);
     } catch {
       // Persistence is best-effort — indexing still works without it
+    }
+  }
+
+  /**
+   * Write the store through a temp file and rename. Unlike save(), this
+   * throws on failure so callers never discard a working index prematurely.
+   */
+  async saveAtomic(filePath: string): Promise<void> {
+    if (this.disposed) throw new Error("VectorStore has been disposed");
+    const serialized = this.serialize();
+    if (!serialized) throw new Error("Cannot atomically save an empty index");
+    await fs.mkdir(path.dirname(filePath), { recursive: true });
+    const tmp = `${filePath}.tmp-${process.pid}-${crypto.randomUUID()}`;
+    try {
+      await fs.writeFile(tmp, serialized.buffer);
+      await fs.rename(tmp, filePath);
+    } catch (err) {
+      await fs.unlink(tmp).catch(() => {});
+      throw err;
     }
   }
 
@@ -361,7 +422,13 @@ export class VectorStore {
       }
       const embStart = nlIdx + 1;
       const { dim, chunks } = meta;
-      this.entries.clear();
+      if (!Number.isInteger(dim) || dim <= 0) return 0;
+      if (raw.byteLength < embStart + chunks.length * dim * 4) return 0;
+      if (this.expectedDimension !== null && this.expectedDimension !== dim) {
+        return 0;
+      }
+      this.records.clear();
+      this.expectedDimension = dim;
       chunks.forEach((c, i) => {
         const offset = embStart + i * dim * 4;
         // Copy the bytes into a fresh ArrayBuffer to guarantee Float32Array
@@ -371,10 +438,10 @@ export class VectorStore {
         // byteOffset is always 0.
         const copied = Buffer.from(raw.subarray(offset, offset + dim * 4));
         const embedding = new Float32Array(copied.buffer, 0, dim);
-        this.entries.set(c.k, { ...c, embedding });
+        this.records.set(c.k, { ...c, embedding });
       });
       this.hnswDirty = true; // entries changed, rebuild HNSW on next search
-      return this.entries.size;
+      return this.records.size;
     } catch {
       return 0;
     }
@@ -384,7 +451,7 @@ export class VectorStore {
    * Release all storage. The store becomes unusable after disposal.
    */
   dispose(): void {
-    this.entries.clear();
+    this.records.clear();
     this.hnswIndex = null;
     this.hnswDirty = true;
     this.disposed = true;

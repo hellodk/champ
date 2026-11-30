@@ -11,6 +11,7 @@
 import * as vscode from "vscode";
 import * as path from "path";
 import * as os from "os";
+import { randomUUID } from "crypto";
 import { execFile } from "child_process";
 import { upsertProviderInYaml } from "../config/yaml-writer";
 import { commandSuggestions } from "../cli/commands";
@@ -18,7 +19,8 @@ import {
   type AgentController,
   PromptInjectionError,
 } from "../agent/agent-controller";
-import { terminalOutputBuffer } from "../agent/terminal-output-buffer";
+import { executeTerminalCommand } from "./terminal-execution";
+import { assertComplete } from "../checkpoints/checkpoint-manager";
 import {
   createStreamDelta,
   createStreamEnd,
@@ -94,6 +96,7 @@ import {
   EditReviewTracker,
   type EditRecord,
 } from "../agent/edit-review-tracker";
+import { resolveInWorkspace } from "../utils/workspace-path";
 import type { StreamDelta, ContentBlock } from "../providers/types";
 import { parseOptionalPermissionProfile } from "../policy/profiles";
 import { ThinkingTagRouter } from "../providers/thinking-tag-router";
@@ -178,6 +181,8 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
 
   private view: vscode.WebviewView | undefined;
   private activeAbortController: AbortController | null = null;
+  /** Incremented on new chat/session change so stale async callbacks are ignored. */
+  private sessionGeneration = 0;
   private streamListenerDispose: (() => void) | null = null;
   private contextResolver: ChatContextResolver | undefined;
   private skillRegistry: ChatSkillRegistry | undefined;
@@ -214,6 +219,8 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
    */
   private pendingApprovals = new Map<string, (approved: boolean) => void>();
   private readonly editTracker = new EditReviewTracker();
+  /** Host-side untruncated edit records for verification during revert. */
+  private readonly editRecordsByPath = new Map<string, EditRecord>();
   /**
    * Routes `<thinking>...</thinking>` tags that some providers stream inline
    * inside ordinary content deltas. Stateful per response — reset at the
@@ -244,6 +251,7 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
    */
   setAgent(agent: AgentController): void {
     this.agent = agent;
+    this.sessionGeneration += 1;
     // Clear any attachments that were pending for the previous session so they
     // don't accidentally bleed into the new session's first message.
     this.pendingAttachments = [];
@@ -270,10 +278,12 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
     manager: import("../checkpoints/checkpoint-manager").CheckpointManager,
   ): void {
     this.mutationCheckpointer = async (paths) => {
-      await manager.create(
+      const created = await manager.create(
         `auto: before mutation (${new Date().toISOString()})`,
         paths,
       );
+      // A partial snapshot is not a recovery point: block the mutation.
+      assertComplete(created);
     };
   }
 
@@ -803,11 +813,13 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
         void this.revertFileEdit(msg.path, msg.restoreContent);
       } else if (isAcceptAllEditsRequest(msg)) {
         this.editTracker.reset();
+        this.editRecordsByPath.clear();
       } else if (isRevertAllEditsRequest(msg)) {
         for (const edit of msg.edits) {
           await this.revertFileEdit(edit.path, edit.restoreContent);
         }
         this.editTracker.reset();
+        this.editRecordsByPath.clear();
       } else if (isFetchMcpMarketplaceRequest(msg)) {
         void (async () => {
           try {
@@ -922,141 +934,39 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
    * Run a shell command (requested from a webview bash code-block "Run" button)
    * and stream stdout chunks back to the webview as TerminalOutputChunkMessage.
    *
-   * Security controls:
-   *  1. CommandSandbox blocks known-dangerous commands.
-   *  2. User must explicitly approve via the same approval dialog used by
-   *     run_terminal_cmd — denial aborts execution before any process is spawned.
-   *  3. Hard 30-second timeout: the child process is killed and a final chunk
-   *     is appended if it has not exited by then.
-   *  4. Output is capped at 50 KB; collection stops and a truncation notice is
-   *     appended when the limit is reached.
+   * Security controls are delegated to run_terminal_cmd via ToolRegistry, which
+   * applies policy/profile gating, git safety, sandboxes, approval, and
+   * ExecutionBackend isolation/resource limits.
    */
   private async handleRunInTerminal(
     command: string,
     executionId: string,
   ): Promise<void> {
-    const { spawn } = await import("child_process");
-    const { CommandSandbox } = await import("../safety/command-sandbox.js");
-
-    // --- 1. Static sandbox check ---
-    const sandbox = new CommandSandbox();
-    const check = sandbox.check(command);
-    if (!check.allowed) {
-      this.postMessage(
-        createTerminalOutputChunk(
-          executionId,
-          `Command blocked: ${check.reason}\n`,
-          true,
-        ),
-      );
-      return;
-    }
-
-    // --- 2. User approval (same pattern as AgentController / run_terminal_cmd) ---
-    const approvalId = `approval_${Date.now().toString(36)}_${Math.random()
-      .toString(36)
-      .slice(2, 9)}`;
-    const approved = await new Promise<boolean>((resolve) => {
-      this.pendingApprovals.set(approvalId, resolve);
-      this.postMessage({
-        type: "approvalRequest",
-        id: approvalId,
-        description: `Run shell command: ${command}`,
-        preview: {
-          type: "command",
-          content: command,
-          label: "Run in Terminal",
-        },
-      });
-    });
-
-    if (!approved) {
-      this.postMessage(
-        createTerminalOutputChunk(
-          executionId,
-          "Command denied by user.\n",
-          true,
-        ),
-      );
-      return;
-    }
-
     const workspaceRoot =
       vscode.workspace.workspaceFolders?.[0]?.uri.fsPath ?? process.cwd();
 
-    const proc = spawn("bash", ["-c", command], {
-      cwd: workspaceRoot,
-      env: { ...process.env, TERM: "dumb" },
-    });
-
-    // --- 3. 30-second timeout ---
-    const TIMEOUT_MS = 30_000;
-    const timeoutHandle = setTimeout(() => {
-      proc.kill();
-      this.postMessage(
-        createTerminalOutputChunk(
-          executionId,
-          "[Command timed out after 30s]",
-          true,
+    try {
+      await executeTerminalCommand({
+        command,
+        executionId,
+        workspaceRoot,
+        abortSignal: this.activeAbortController?.signal,
+        policy: this.policy,
+        permissionProfile: parseOptionalPermissionProfile(
+          vscode.workspace.getConfiguration("champ").get("permissionProfile"),
+          "champ.permissionProfile",
         ),
-      );
-    }, TIMEOUT_MS);
-
-    // --- 4. 50 KB output cap ---
-    const OUTPUT_CAP = 50 * 1024;
-    let totalBytes = 0;
-    let truncated = false;
-    let fullOutput = "";
-
-    const handleChunk = (chunk: Buffer, isFinal: boolean): void => {
-      if (truncated) return;
-      const text = chunk.toString();
-      totalBytes += Buffer.byteLength(text, "utf8");
-      fullOutput += text;
-      if (totalBytes > OUTPUT_CAP) {
-        truncated = true;
-        this.postMessage(
-          createTerminalOutputChunk(
-            executionId,
-            "[Output truncated at 50KB]",
-            isFinal,
-          ),
-        );
-        proc.kill();
-        return;
-      }
-      this.postMessage(createTerminalOutputChunk(executionId, text, isFinal));
-    };
-
-    proc.stdout?.on("data", (chunk: Buffer) => {
-      handleChunk(chunk, false);
-    });
-
-    proc.stderr?.on("data", (chunk: Buffer) => {
-      handleChunk(chunk, false);
-    });
-
-    proc.on("error", (err) => {
-      clearTimeout(timeoutHandle);
+        requestApproval: this.buildApprovalCallback(),
+        postChunk: (text, done) => {
+          this.postMessage(createTerminalOutputChunk(executionId, text, done));
+        },
+      });
+    } catch (err) {
+      const message = err instanceof Error ? err.message : String(err);
       this.postMessage(
-        createTerminalOutputChunk(executionId, `Error: ${err.message}\n`, true),
+        createTerminalOutputChunk(executionId, `Error: ${message}\n`, true),
       );
-    });
-
-    proc.on("close", (code) => {
-      clearTimeout(timeoutHandle);
-      if (!truncated) {
-        this.postMessage(
-          createTerminalOutputChunk(
-            executionId,
-            `\nExit code: ${code ?? "unknown"}\n`,
-            true,
-          ),
-        );
-      }
-      // Write to shared in-memory buffer so @Terminal context reference can read it.
-      terminalOutputBuffer.write(fullOutput);
-    });
+    }
   }
 
   /**
@@ -1084,6 +994,10 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
   }
 
   private async handleUserMessage(text: string): Promise<void> {
+    // Capture the session generation before any await. A "new chat" during
+    // this dispatch invalidates it, so no queued callback may execute later.
+    const generation = this.sessionGeneration;
+
     // Cancel any previous request so a new one always wins.
     this.handleCancel();
 
@@ -1091,6 +1005,8 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
     // Must fire before any early returns so Composer mode also triggers
     // session auto-labeling.
     this.userMessageCallback?.(text);
+
+    if (generation !== this.sessionGeneration) return;
 
     // Composer mode: route to the multi-agent workflow panel instead of
     // the regular chat. The WorkflowPanel shows plan→diff→apply UX.
@@ -1112,6 +1028,8 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
     // verbatim at the top so the model still sees the original phrasing.
     const contextResolved = await this.resolveContextReferences(skillExpanded);
 
+    if (generation !== this.sessionGeneration) return;
+
     // Append any pending file attachments and clear the buffer.
     const enrichedContent = this.enrichWithAttachments(contextResolved);
 
@@ -1121,6 +1039,7 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
     this.thinkingTagRouter = new ThinkingTagRouter();
     this.streamListenerDispose = this.agent.onStreamDelta(
       (delta: StreamDelta) => {
+        if (generation !== this.sessionGeneration) return;
         this.forwardStreamDelta(delta);
       },
     );
@@ -1130,6 +1049,7 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
 
     console.log("[champ] stream start");
     try {
+      if (generation !== this.sessionGeneration) return;
       await this.agent.processMessage(enrichedContent, {
         abortSignal: controller.signal,
         requestApproval: this.buildApprovalCallback(),
@@ -1143,10 +1063,12 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
           this.postMessage(createPiiNotice(summary));
         },
       });
+      if (generation !== this.sessionGeneration) return;
       // Notify extension host exactly once — triggers save + metrics.
       // Use usage captured from the "done" delta if available.
       this.streamCompletedCallback?.(this._pendingStreamUsage);
     } catch (err) {
+      if (generation !== this.sessionGeneration) return;
       if (err instanceof PromptInjectionError) {
         // Injection blocked — show clear UI message, fire stream-end so the
         // UI returns to idle state, and report via the error callback for
@@ -1168,13 +1090,17 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
       if (this.activeAbortController === controller) {
         this.activeAbortController = null;
       }
-      this.streamListenerDispose?.();
-      this.streamListenerDispose = null;
-      this._pendingStreamUsage = undefined;
+      // A stale request must not dispose the newer session's listener.
+      if (generation === this.sessionGeneration) {
+        this.streamListenerDispose?.();
+        this.streamListenerDispose = null;
+        this._pendingStreamUsage = undefined;
+      }
     }
   }
 
   private handleNewChat(): void {
+    this.sessionGeneration += 1;
     this.handleCancel();
     this.pendingAttachments = [];
     this.postMessage({ type: "clearAttachments" as never } as never);
@@ -1408,8 +1334,9 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
             const cleaned = routed.answer
               .replace(/<｜[^｜]*｜>/g, "")
               .replace(/```json\s*\{[\s\S]*?\}\s*```/g, "");
-            const trimmed = cleaned.trim();
-            if (trimmed) this.postMessage(createStreamDelta(trimmed));
+            // Preserve every character: streamed chunks may split a line, and
+            // leading/trailing spaces or newlines are part of the answer.
+            if (cleaned) this.postMessage(createStreamDelta(cleaned));
           }
         }
         break;
@@ -1460,8 +1387,7 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
           const cleaned = flushed.answer
             .replace(/<｜[^｜]*｜>/g, "")
             .replace(/```json\s*\{[\s\S]*?\}\s*```/g, "");
-          const trimmed = cleaned.trim();
-          if (trimmed) this.postMessage(createStreamDelta(trimmed));
+          if (cleaned) this.postMessage(createStreamDelta(cleaned));
         }
         this.postMessage(createStreamEnd(delta.usage));
         // flush() collects accumulated edit records without clearing them;
@@ -1537,6 +1463,10 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
   /** Post an editSummary message for all edits accumulated this turn. */
   private emitEditSummary(edits: EditRecord[]): void {
     if (edits.length === 0) return;
+    // Retain untruncated host-side records for revert verification.
+    for (const edit of edits) {
+      this.editRecordsByPath.set(edit.path, { ...edit });
+    }
     // Cap content size before serialising through VS Code's postMessage channel.
     // Oversized messages fail silently or crash the webview; 50 KB per side is
     // generous for display purposes while staying well within safe limits.
@@ -1552,7 +1482,11 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
           ? e.newContent.slice(0, MAX_CHARS) + "\n…[truncated]"
           : e.newContent,
     }));
-    this.postMessage({ type: "editSummary", edits: cappedEdits });
+    this.postMessage({
+      type: "editSummary",
+      batchId: randomUUID(),
+      edits: cappedEdits,
+    });
   }
 
   /** Revert a file to its pre-edit content. */
@@ -1562,13 +1496,55 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
   ): Promise<void> {
     const workspaceRoot =
       vscode.workspace.workspaceFolders?.[0]?.uri.fsPath ?? "";
-    const absPath = path.isAbsolute(relativePath)
-      ? relativePath
-      : path.join(workspaceRoot, relativePath);
+    const absPath = resolveInWorkspace(workspaceRoot, relativePath);
+    if (!absPath) {
+      this.postMessage(
+        createError(
+          `Revert failed for ${relativePath}: path is outside the workspace or invalid`,
+        ),
+      );
+      return;
+    }
+
     const uri = vscode.Uri.file(absPath);
     const encoder = new TextEncoder();
+    const hostRecord = this.editRecordsByPath.get(relativePath);
     try {
-      await vscode.workspace.fs.writeFile(uri, encoder.encode(restoreContent));
+      const currentBytes = await vscode.workspace.fs.readFile(uri);
+      const currentContent = new TextDecoder().decode(currentBytes);
+      if (hostRecord && currentContent !== hostRecord.newContent) {
+        this.postMessage(
+          createError(
+            `Revert failed for ${relativePath}: file changed since the edit`,
+          ),
+        );
+        return;
+      }
+    } catch (err) {
+      const message = err instanceof Error ? err.message : String(err);
+      this.postMessage(
+        createError(`Revert failed for ${relativePath}: ${message}`),
+      );
+      return;
+    }
+
+    const contentToRestore = hostRecord?.oldContent ?? restoreContent;
+    if (!hostRecord) {
+      this.postMessage(
+        createError(
+          `Warning: reverting ${relativePath} without host-side verification record`,
+        ),
+      );
+    }
+
+    try {
+      await vscode.workspace.fs.writeFile(
+        uri,
+        encoder.encode(contentToRestore),
+      );
+      if (hostRecord) {
+        this.editRecordsByPath.delete(relativePath);
+      }
     } catch (err) {
       const message = err instanceof Error ? err.message : String(err);
       this.postMessage(

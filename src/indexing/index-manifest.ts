@@ -39,6 +39,13 @@ export interface IndexFileState {
 export interface IndexManifest {
   version: typeof INDEX_MANIFEST_VERSION;
   embeddingModelId: string;
+  /**
+   * Provider + endpoint + model + dimension + options identity. Older caches
+   * may omit it; they are treated as stale once the current identity is known.
+   */
+  embeddingIdentity?: string;
+  /** Dimension observed when this index was built. */
+  embeddingDimension?: number;
   /** SHA256 of the sorted ignore-pattern list. */
   ignoreFingerprint: string;
   chunkCount: number;
@@ -68,6 +75,10 @@ export function readIndexManifest(
       if (
         parsed.version !== INDEX_MANIFEST_VERSION ||
         typeof parsed.embeddingModelId !== "string" ||
+        (parsed.embeddingIdentity !== undefined &&
+          typeof parsed.embeddingIdentity !== "string") ||
+        (parsed.embeddingDimension !== undefined &&
+          typeof parsed.embeddingDimension !== "number") ||
         typeof parsed.ignoreFingerprint !== "string" ||
         typeof parsed.chunkCount !== "number" ||
         typeof parsed.files !== "object" ||
@@ -93,15 +104,22 @@ export function readIndexManifest(
   })();
 }
 
+/** Write a manifest to an explicit path via temp file + rename. */
+export async function writeManifestFile(
+  target: string,
+  manifest: IndexManifest,
+): Promise<void> {
+  await fsp.mkdir(path.dirname(target), { recursive: true });
+  const tmp = `${target}.tmp-${process.pid}-${crypto.randomUUID()}`;
+  await fsp.writeFile(tmp, JSON.stringify(manifest, null, 2), "utf8");
+  await fsp.rename(tmp, target);
+}
+
 export async function writeIndexManifest(
   indexPath: string,
   manifest: IndexManifest,
 ): Promise<void> {
-  const target = manifestPathFor(indexPath);
-  await fsp.mkdir(path.dirname(target), { recursive: true });
-  const tmp = `${target}.tmp-${process.pid}`;
-  await fsp.writeFile(tmp, JSON.stringify(manifest, null, 2), "utf8");
-  await fsp.rename(tmp, target);
+  await writeManifestFile(manifestPathFor(indexPath), manifest);
 }
 
 export interface FreshnessInput {
@@ -109,6 +127,8 @@ export interface FreshnessInput {
   ignoreFingerprint: string;
   /** Current on-disk state, keyed by workspace-relative path. */
   files: Map<string, { sha256: string; size: number }>;
+  /** Optional full embedding-route identity (provider/endpoint/model/dim/options). */
+  embeddingIdentity?: string;
 }
 
 export interface FreshnessResult {
@@ -125,6 +145,15 @@ export function checkManifestFreshness(
     return {
       fresh: false,
       reason: `embedding model changed (${manifest.embeddingModelId} → ${input.modelId})`,
+    };
+  }
+  if (
+    input.embeddingIdentity !== undefined &&
+    manifest.embeddingIdentity !== input.embeddingIdentity
+  ) {
+    return {
+      fresh: false,
+      reason: `embedding identity changed (${manifest.embeddingIdentity ?? "unknown"} → ${input.embeddingIdentity})`,
     };
   }
   if (manifest.ignoreFingerprint !== input.ignoreFingerprint) {

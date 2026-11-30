@@ -938,6 +938,14 @@ export class AgentController {
         }
 
         const pendingToolCalls: ToolCall[] = [];
+        // Native tool arguments arrive as indexed deltas after tool_call_start.
+        // Keep one accumulator per call so interleaved calls cannot corrupt
+        // each other, and execute only calls whose JSON was fully parsed.
+        const nativeToolCalls = new Map<
+          string,
+          { name: string; argsJson: string }
+        >();
+        const malformedNativeCalls: MalformedToolCall[] = [];
         let assistantText = "";
 
         // Build the message list to send. In prompt-based mode we prepend
@@ -1203,11 +1211,51 @@ export class AgentController {
                   });
                   emittedInAttempt = true;
                 }
-                pendingToolCalls.push(delta.toolCall);
-                toolStartTimes.set(delta.toolCall.id, Date.now());
+                const callId = delta.toolCall.id || `call_${Date.now()}`;
+                const startArgs = delta.toolCall.arguments;
+                if (startArgs && Object.keys(startArgs).length > 0) {
+                  // Some providers deliver complete arguments in the start delta.
+                  pendingToolCalls.push({ ...delta.toolCall, id: callId });
+                } else {
+                  nativeToolCalls.set(callId, {
+                    name: delta.toolCall.name,
+                    argsJson: "",
+                  });
+                }
+                toolStartTimes.set(callId, Date.now());
+                this.emit(delta);
+                emittedInAttempt = true;
+              } else if (delta.type === "tool_call_delta" && delta.toolCallId) {
+                const pending = nativeToolCalls.get(delta.toolCallId);
+                if (pending) {
+                  pending.argsJson += delta.argumentsDelta ?? "";
+                }
                 this.emit(delta);
                 emittedInAttempt = true;
               } else if (delta.type === "tool_call_end") {
+                if (delta.toolCallId) {
+                  const pending = nativeToolCalls.get(delta.toolCallId);
+                  if (pending) {
+                    try {
+                      pendingToolCalls.push({
+                        id: delta.toolCallId,
+                        name: pending.name,
+                        arguments: pending.argsJson
+                          ? (JSON.parse(pending.argsJson) as Record<
+                              string,
+                              unknown
+                            >)
+                          : {},
+                      });
+                    } catch {
+                      malformedNativeCalls.push({
+                        name: pending.name,
+                        reason: pending.argsJson.slice(0, 120),
+                      });
+                    }
+                    nativeToolCalls.delete(delta.toolCallId);
+                  }
+                }
                 this.emit(delta);
                 emittedInAttempt = true;
               } else if (delta.type === "done") {
@@ -1468,6 +1516,13 @@ export class AgentController {
             const note = `⚠️ Your tool call(s) had invalid JSON arguments and were not executed: ${malformedCalls
               .map((m) => `${m.name} (${m.reason})`)
               .join("; ")}. Re-emit with valid JSON inside <arguments>.`;
+            this.history.push({ role: "user", content: note });
+            this.emit({ type: "text", text: note });
+          }
+          if (!usePromptBased && malformedNativeCalls.length > 0) {
+            const note = `⚠️ Tool call(s) had invalid streamed JSON arguments and were not executed: ${malformedNativeCalls
+              .map((m) => `${m.name} (${m.reason})`)
+              .join("; ")}. Re-emit with valid JSON arguments.`;
             this.history.push({ role: "user", content: note });
             this.emit({ type: "text", text: note });
           }
@@ -1762,7 +1817,7 @@ export class AgentController {
             text: `\n⏹ Cancelled — ${stagedEdits.size()} staged file edit(s) were discarded.`,
           });
         } else {
-          const flushed = await stagedEdits.flush();
+          const flushed = await stagedEdits.flush(options.abortSignal);
           for (const change of flushed) {
             if (this.editReviewTracker) {
               this.editReviewTracker.record({

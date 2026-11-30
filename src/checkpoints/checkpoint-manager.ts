@@ -51,6 +51,67 @@ export interface Checkpoint {
   snapshots: FileSnapshot[];
 }
 
+/** Outcome of a capture/restore operation — never inferred from silence. */
+export type CheckpointResultStatus = "complete" | "partial" | "failed";
+
+/** A requested path that could not be captured in full. */
+export interface CheckpointSkippedPath {
+  filePath: string;
+  reason: string;
+}
+
+/** Extends Checkpoint so existing callers can ignore the richer result. */
+export interface CheckpointCreateResult extends Checkpoint {
+  status: CheckpointResultStatus;
+  skippedPaths: CheckpointSkippedPath[];
+  error?: string;
+}
+
+export interface CheckpointRestoreFailure {
+  filePath: string;
+  operation: "write" | "delete" | "discard";
+  message: string;
+}
+
+export interface CheckpointRestoreResult {
+  status: CheckpointResultStatus;
+  checkpointId: string;
+  failures: CheckpointRestoreFailure[];
+}
+
+export type CheckpointResult = CheckpointCreateResult | CheckpointRestoreResult;
+
+function errorMessage(err: unknown): string {
+  return err instanceof Error ? err.message : String(err);
+}
+
+/**
+ * Fail closed when a caller needs a guaranteed recovery point. Partial
+ * captures and incomplete restores must never be treated as successful.
+ */
+export function assertComplete(result: CheckpointResult): void {
+  if (result.status === "complete") return;
+  if ("skippedPaths" in result) {
+    const details = result.skippedPaths
+      .map((skip) => `${skip.filePath}: ${skip.reason}`)
+      .join("; ");
+    throw new Error(
+      result.status === "failed"
+        ? `Checkpoint creation failed: ${result.error ?? "persistence error"}${details ? ` (${details})` : ""}`
+        : `Checkpoint capture is partial: ${details}`,
+    );
+  }
+  const details = result.failures
+    .map(
+      (failure) =>
+        `${failure.operation} ${failure.filePath}: ${failure.message}`,
+    )
+    .join("; ");
+  throw new Error(
+    `Checkpoint restore is ${result.status}: ${details || "incomplete"}`,
+  );
+}
+
 export class CheckpointManager {
   private static readonly MAX_CHECKPOINTS = 10;
   private static readonly MAX_SNAPSHOT_BYTES = 50 * 1024 * 1024; // 50MB total per checkpoint
@@ -105,20 +166,42 @@ export class CheckpointManager {
    * restore can delete them. Checkpoints are persisted to disk if a
    * storage path was configured.
    */
-  async create(label: string, filePaths: string[]): Promise<Checkpoint> {
+  async create(
+    label: string,
+    filePaths: string[],
+  ): Promise<CheckpointCreateResult> {
     const snapshots: FileSnapshot[] = [];
+    const skippedPaths: CheckpointSkippedPath[] = [];
     let totalBytes = 0;
 
     for (const relPath of filePaths) {
       const resolved = resolveInWorkspace(this.workspaceRoot, relPath);
-      if (!resolved) continue;
+      if (!resolved) {
+        skippedPaths.push({
+          filePath: relPath,
+          reason: "path resolves outside the workspace",
+        });
+        continue;
+      }
 
       const uri = vscode.Uri.file(resolved);
       try {
         const data = await vscode.workspace.fs.readFile(uri);
         const bytes = data.byteLength;
-        if (bytes > CheckpointManager.MAX_FILE_BYTES) continue; // skip very large files
-        if (totalBytes + bytes > CheckpointManager.MAX_SNAPSHOT_BYTES) break; // total cap
+        if (bytes > CheckpointManager.MAX_FILE_BYTES) {
+          skippedPaths.push({
+            filePath: relPath,
+            reason: "file exceeds the per-file size limit",
+          });
+          continue;
+        }
+        if (totalBytes + bytes > CheckpointManager.MAX_SNAPSHOT_BYTES) {
+          skippedPaths.push({
+            filePath: relPath,
+            reason: "checkpoint size limit reached",
+          });
+          break;
+        }
         totalBytes += bytes;
         snapshots.push({
           filePath: relPath,
@@ -147,11 +230,25 @@ export class CheckpointManager {
       snapshots,
     };
 
+    // Persistence is mandatory when storage is configured: never commit a
+    // recovery point that could not be written.
+    if (this.store) {
+      try {
+        await this.store.save(checkpoint);
+      } catch (err) {
+        return {
+          ...checkpoint,
+          status: "failed",
+          skippedPaths,
+          error: errorMessage(err),
+        };
+      }
+    }
+
     // Prune oldest if we exceed the checkpoint count limit.
     while (this.checkpoints.length >= CheckpointManager.MAX_CHECKPOINTS) {
       const oldest = this.checkpoints.shift();
       if (oldest && this.store) {
-        // Delete the oldest checkpoint from disk as well
         await this.store.delete(oldest.id).catch((err) => {
           console.warn(
             "Champ: failed to delete old checkpoint from disk:",
@@ -163,14 +260,11 @@ export class CheckpointManager {
 
     this.checkpoints.push(checkpoint);
 
-    // Persist to disk if storage is configured
-    if (this.store) {
-      await this.store.save(checkpoint).catch((err) => {
-        console.warn("Champ: failed to save checkpoint to disk:", err);
-      });
-    }
-
-    return checkpoint;
+    return {
+      ...checkpoint,
+      status: skippedPaths.length > 0 ? "partial" : "complete",
+      skippedPaths,
+    };
   }
 
   /**
@@ -181,59 +275,75 @@ export class CheckpointManager {
    *
    * Deleted checkpoints are also removed from disk if storage is configured.
    */
-  async restore(checkpointId: string): Promise<void> {
+  async restore(checkpointId: string): Promise<CheckpointRestoreResult> {
     const idx = this.checkpoints.findIndex((c) => c.id === checkpointId);
     if (idx === -1) {
       throw new Error(`Checkpoint ${checkpointId} not found`);
     }
 
+    const failures: CheckpointRestoreFailure[] = [];
+
     // Walk from newest checkpoint back to (and including) the target,
-    // restoring file state from each snapshot.
+    // restoring file state from each snapshot. Failures do not abort the
+    // remaining files, but they are reported instead of swallowed.
     for (let i = this.checkpoints.length - 1; i >= idx; i--) {
       const cp = this.checkpoints[i];
       for (const snap of cp.snapshots) {
         const resolved = resolveInWorkspace(this.workspaceRoot, snap.filePath);
-        if (!resolved) continue;
+        const operation = snap.existed && snap.content ? "write" : "delete";
+        if (!resolved) {
+          failures.push({
+            filePath: snap.filePath,
+            operation,
+            message: "path resolves outside the workspace",
+          });
+          continue;
+        }
         const uri = vscode.Uri.file(resolved);
 
-        if (snap.existed && snap.content) {
-          try {
-            await vscode.workspace.fs.writeFile(uri, snap.content);
-          } catch (err) {
-            console.warn(
-              `Champ checkpoint: failed to restore "${snap.filePath}":`,
-              err,
-            );
-          }
-        } else {
-          // File didn't exist at checkpoint time — delete it now.
-          try {
+        try {
+          if (operation === "write") {
+            await vscode.workspace.fs.writeFile(uri, snap.content!);
+          } else {
             await vscode.workspace.fs.delete(uri);
-          } catch (err) {
-            console.warn(
-              `Champ checkpoint: failed to delete "${snap.filePath}" during restore:`,
-              err,
-            );
           }
+        } catch (err) {
+          failures.push({
+            filePath: snap.filePath,
+            operation,
+            message: errorMessage(err),
+          });
         }
       }
     }
 
-    // Delete discarded checkpoints from disk
+    if (failures.length > 0) {
+      // Keep every checkpoint so a later restore can be retried.
+      return { status: "partial", checkpointId, failures };
+    }
+
+    // Delete discarded checkpoints from disk.
     const discarded = this.checkpoints.slice(idx + 1);
     for (const cp of discarded) {
       if (this.store) {
-        await this.store.delete(cp.id).catch((err) => {
-          console.warn(
-            "Champ: failed to delete discarded checkpoint from disk:",
-            err,
-          );
-        });
+        try {
+          await this.store.delete(cp.id);
+        } catch (err) {
+          failures.push({
+            filePath: cp.id,
+            operation: "discard",
+            message: errorMessage(err),
+          });
+        }
       }
+    }
+    if (failures.length > 0) {
+      return { status: "partial", checkpointId, failures };
     }
 
     // Drop the restored checkpoint and everything after it.
     this.checkpoints = this.checkpoints.slice(0, idx);
+    return { status: "complete", checkpointId, failures };
   }
 
   /** List all checkpoints in chronological order (oldest first). */

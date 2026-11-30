@@ -11,9 +11,15 @@
  */
 import * as fs from "fs/promises";
 import * as path from "path";
+import { createHash, randomUUID } from "crypto";
 import { ConditionEvaluator } from "./condition-evaluator";
 import { SharedMemory } from "./shared-memory";
-import { TeamAgent, type SpawnRequest } from "./team-agent";
+import {
+  TeamAgent,
+  type SpawnRequest,
+  type TeamExecutionContext,
+} from "./team-agent";
+import { validateAgentRole } from "./team-roles";
 import type {
   TeamDefinition,
   TeamAgentDefinition,
@@ -24,7 +30,7 @@ import type {
   TeamAgentStatus,
 } from "./team-definition";
 import type { LLMProvider } from "../providers/types";
-import type { ToolRegistry } from "../tools/registry";
+import { ToolRegistry } from "../tools/registry";
 import type { TeamRunStore } from "../ui/team-run-store";
 
 export type TeamRunEvent =
@@ -100,6 +106,113 @@ export interface TeamRunOptions {
   permissionProfile?: import("../policy/profiles").PermissionProfile;
   /** Tool-call iteration cap for team agents (CLI --max-iter). */
   maxIterations?: number;
+  /** Shared execution-control context forwarded to every team agent's tools. */
+  executionContext?: TeamExecutionContext;
+}
+
+interface CheckpointEnvelope {
+  sequence: number;
+  agentId: string;
+  checksum: string;
+  savedAt: string;
+  snapshot: Record<string, unknown>;
+}
+
+interface CheckpointManifest {
+  version: 1;
+  nextSequence: number;
+  entries: Array<{
+    sequence: number;
+    agentId: string;
+    checksum: string;
+    savedAt: string;
+    file: string;
+  }>;
+}
+
+/** Serialize manifest updates so parallel agents get distinct sequences. */
+const checkpointLocks = new Map<string, Promise<unknown>>();
+
+function withCheckpointLock<T>(key: string, fn: () => Promise<T>): Promise<T> {
+  const previous = checkpointLocks.get(key) ?? Promise.resolve();
+  const run = previous.then(fn, fn);
+  const stored: Promise<unknown> = run.then(
+    (value) => {
+      if (checkpointLocks.get(key) === stored) checkpointLocks.delete(key);
+      return value;
+    },
+    (err) => {
+      if (checkpointLocks.get(key) === stored) checkpointLocks.delete(key);
+      throw err;
+    },
+  );
+  checkpointLocks.set(key, stored);
+  return stored as Promise<T>;
+}
+
+function snapshotChecksum(snapshot: Record<string, unknown>): string {
+  const canonical: Record<string, unknown> = {};
+  for (const key of Object.keys(snapshot).sort()) {
+    canonical[key] = snapshot[key];
+  }
+  return createHash("sha256").update(JSON.stringify(canonical)).digest("hex");
+}
+
+/** Write via a temp file in the same directory, then rename into place. */
+async function atomicWriteJson(
+  filePath: string,
+  value: unknown,
+): Promise<void> {
+  const tmpPath = `${filePath}.${process.pid}.${randomUUID()}.tmp`;
+  try {
+    await fs.writeFile(tmpPath, JSON.stringify(value, null, 2), "utf-8");
+    await fs.rename(tmpPath, filePath);
+  } catch (err) {
+    await fs.unlink(tmpPath).catch(() => {});
+    throw err;
+  }
+}
+
+async function readCheckpointManifest(
+  dir: string,
+): Promise<CheckpointManifest> {
+  try {
+    const parsed = JSON.parse(
+      await fs.readFile(path.join(dir, "manifest.json"), "utf-8"),
+    ) as Partial<CheckpointManifest>;
+    if (
+      parsed &&
+      typeof parsed.nextSequence === "number" &&
+      Array.isArray(parsed.entries)
+    ) {
+      return {
+        version: 1,
+        nextSequence: parsed.nextSequence,
+        entries: parsed.entries,
+      };
+    }
+  } catch {
+    // No usable manifest yet — infer from any existing checkpoint files.
+  }
+  let highest = 0;
+  try {
+    for (const file of await fs.readdir(dir)) {
+      if (!file.startsWith("checkpoint-") || !file.endsWith(".json")) continue;
+      try {
+        const parsed = JSON.parse(
+          await fs.readFile(path.join(dir, file), "utf-8"),
+        ) as Partial<CheckpointEnvelope>;
+        if (typeof parsed?.sequence === "number") {
+          highest = Math.max(highest, parsed.sequence);
+        }
+      } catch {
+        // Ignore unreadable files here; resumeFromCheckpoint validates them.
+      }
+    }
+  } catch {
+    // Directory may not exist yet.
+  }
+  return { version: 1, nextSequence: highest + 1, entries: [] };
 }
 
 async function writeCheckpoint(
@@ -108,20 +221,49 @@ async function writeCheckpoint(
   agentId: string,
   memory: SharedMemory,
 ): Promise<void> {
+  const dir = path.join(workspaceRoot, ".champ", "team-runs", runId);
+  const snapshot: Record<string, unknown> = {};
+  for (const key of memory.keys()) {
+    snapshot[key] = memory.get(key);
+  }
+
   try {
-    const dir = path.join(workspaceRoot, ".champ", "team-runs", runId);
-    await fs.mkdir(dir, { recursive: true });
-    const snapshot: Record<string, unknown> = {};
-    for (const key of memory.keys()) {
-      snapshot[key] = memory.get(key);
-    }
-    await fs.writeFile(
-      path.join(dir, `checkpoint-${agentId}.json`),
-      JSON.stringify(snapshot, null, 2),
-      "utf-8",
+    await withCheckpointLock(dir, async () => {
+      await fs.mkdir(dir, { recursive: true });
+      const manifest = await readCheckpointManifest(dir);
+      const sequence = manifest.nextSequence;
+      const savedAt = new Date().toISOString();
+      const envelope: CheckpointEnvelope = {
+        sequence,
+        agentId,
+        checksum: snapshotChecksum(snapshot),
+        savedAt,
+        snapshot,
+      };
+      await atomicWriteJson(
+        path.join(dir, `checkpoint-${agentId}.json`),
+        envelope,
+      );
+
+      // The manifest is the per-run journal: newest entry per agent wins.
+      manifest.entries = [
+        ...manifest.entries.filter((entry) => entry.agentId !== agentId),
+        {
+          sequence,
+          agentId,
+          checksum: envelope.checksum,
+          savedAt,
+          file: `checkpoint-${agentId}.json`,
+        },
+      ];
+      manifest.nextSequence = sequence + 1;
+      await atomicWriteJson(path.join(dir, "manifest.json"), manifest);
+    });
+  } catch (err) {
+    const message = err instanceof Error ? err.message : String(err);
+    throw new Error(
+      `Failed to persist checkpoint for agent "${agentId}": ${message}`,
     );
-  } catch {
-    // Checkpoint write failure is non-fatal
   }
 }
 
@@ -169,6 +311,7 @@ function toAgentDef(
     id: request.id,
     name: request.name,
     role: request.role,
+    agentRole: "specialist",
     systemPrompt: request.systemPrompt,
     dependsOn: request.dependsOn,
     condition: "",
@@ -273,7 +416,7 @@ export class TeamRunner {
           status: "pending" as TeamAgentStatus,
           output: "",
           tokenCount: 0,
-          validationWarnings: [],
+          validationWarnings: validateAgentRole(a, team.agents),
           retryCount: 0,
         },
       ]),
@@ -323,6 +466,8 @@ export class TeamRunner {
 
     let remainingGroups = this.computeExecutionGroups(team.agents);
     let spawnedCount = 0;
+    let budgetExhausted = false;
+    let hasIncomplete = false;
     const completedIds = new Set<string>();
     // allAgents tracks both static and dynamically spawned agents for cycle detection
     const allAgents: Required<TeamAgentDefinition>[] = [...team.agents];
@@ -344,6 +489,7 @@ export class TeamRunner {
         if (budget && budget > 0) {
           const pct = totalTokens / budget;
           if (pct >= 1.0) {
+            budgetExhausted = true;
             for (const [, agState] of agentStates) {
               if (agState.status === "pending") agState.status = "skipped";
             }
@@ -391,6 +537,31 @@ export class TeamRunner {
             batch.map(async (agentDef) => {
               const agentState = agentStates.get(agentDef.id)!;
 
+              const blockingDep = agentDef.dependsOn.find((dep) => {
+                const status = agentStates.get(dep)?.status;
+                return (
+                  status === "failed" ||
+                  status === "blocked" ||
+                  status === "skipped" ||
+                  status === "budget_exhausted" ||
+                  status === "partial"
+                );
+              });
+              if (blockingDep) {
+                const upstreamStatus = agentStates.get(blockingDep)!.status;
+                agentState.status = "skipped";
+                agentState.blockedReason = `blocked by upstream ${blockingDep} (${upstreamStatus})`;
+                hasIncomplete = true;
+                memory.set(agentDef.outputKey, null);
+                memory.setOutput(agentDef.outputKey, {
+                  success: true,
+                  output: "",
+                  error: undefined,
+                });
+                emit();
+                return;
+              }
+
               if (this.shouldSkipAgent(agentDef, memSnapshot)) {
                 agentState.status = "skipped";
                 // Store null sentinel so {{outputKey}} resolves to "(not available)"
@@ -435,11 +606,7 @@ export class TeamRunner {
               // Build scoped tool registry for this agent
               let scopedRegistry: ToolRegistry | undefined;
               if (agentDef.tools.length > 0) {
-                const { ToolRegistry: ToolRegistryClass } =
-                  require("../tools/registry") as {
-                    ToolRegistry: typeof import("../tools/registry").ToolRegistry;
-                  };
-                scopedRegistry = new ToolRegistryClass();
+                scopedRegistry = new ToolRegistry();
                 for (const toolName of agentDef.tools) {
                   const tool = toolRegistry.get(toolName);
                   if (tool) scopedRegistry.register(tool);
@@ -482,13 +649,10 @@ export class TeamRunner {
                   },
                   scopedRegistry,
                   timeoutController.signal,
-                  // Approval routing (issue #105):
-                  // - auto mode → explicitly autonomous, approve without
-                  //   prompting (documented team semantics)
-                  // - supervised/safe with a UI callback → prompt
-                  // - supervised/safe WITHOUT a UI callback → undefined,
-                  //   which TeamAgent resolves to deny-by-default
-                  team.execution.mode === "auto"
+                  // Approval routing (issue #105 + P0-5): only an explicit
+                  // autonomous profile may approve without a human. Team mode
+                  // "auto" controls per-agent gates, not tool approval.
+                  options.permissionProfile === "autonomous"
                     ? async () => true
                     : options.requestApproval
                       ? (description, preview) =>
@@ -501,6 +665,7 @@ export class TeamRunner {
                   options.auditLog,
                   options.permissionProfile,
                   options.maxIterations,
+                  options.executionContext,
                 );
 
                 let output: import("./agents/types").AgentOutput;
@@ -594,12 +759,21 @@ export class TeamRunner {
                   }
 
                   if (team.execution.checkpoints) {
-                    await writeCheckpoint(
-                      workspaceRoot,
-                      runId,
-                      agentDef.id,
-                      memory,
-                    );
+                    try {
+                      await writeCheckpoint(
+                        workspaceRoot,
+                        runId,
+                        agentDef.id,
+                        memory,
+                      );
+                    } catch (err) {
+                      // Persistence is the completion gate: without a valid
+                      // checkpoint the agent must not be reported as done.
+                      agentState.status = "failed";
+                      hasIncomplete = true;
+                      emit();
+                      throw err;
+                    }
                   }
 
                   // Surface template variable warnings
@@ -639,14 +813,17 @@ export class TeamRunner {
 
               // All attempts exhausted
               agentState.status = "failed";
+              hasIncomplete = true;
               emit();
             }),
           );
         }
 
-        // Mark all agents in this group as completed
+        // Only successfully persisted/done agents are eligible for resume.
         for (const agentDef of group) {
-          completedIds.add(agentDef.id);
+          if (agentStates.get(agentDef.id)?.status === "done") {
+            completedIds.add(agentDef.id);
+          }
         }
 
         // Drain the spawn queue: collect dynamic agent requests left by agents in this group
@@ -755,8 +932,9 @@ export class TeamRunner {
         // Uses per-group counter (not cumulative spawnedCount) so dropped-only
         // rounds don't trigger a redundant recompute.
         if (newAgentsThisGroup > 0) {
+          // Terminal agents (failed/skipped/etc.) must never be re-queued.
           const pendingAgents = allAgents.filter(
-            (a) => !completedIds.has(a.id),
+            (a) => agentStates.get(a.id)?.status === "pending",
           );
           remainingGroups = this.computeExecutionGroups(pendingAgents);
         }
@@ -765,15 +943,24 @@ export class TeamRunner {
       const agents = [...agentStates.values()];
       const hasBlocked = agents.some((s) => s.status === "blocked");
       const hasFailed = agents.some((s) => s.status === "failed");
+      const hasSuccessful = agents.some((s) => s.status === "done");
       const aborted = options.abortSignal?.aborted ?? false;
 
       const finalStatus: TeamRunState["status"] = hasBlocked
         ? "paused"
-        : hasFailed
-          ? "failed"
-          : aborted
-            ? "stopped"
-            : "completed";
+        : hasFailed && hasSuccessful
+          ? "partial"
+          : hasFailed
+            ? "failed"
+            : aborted
+              ? "stopped"
+              : budgetExhausted
+                ? "budget_exhausted"
+                : hasIncomplete && hasSuccessful
+                  ? "partial"
+                  : hasIncomplete
+                    ? "failed"
+                    : "completed";
 
       const finalState = emit(finalStatus);
       options.onEvent?.({ type: "complete", state: finalState });
@@ -832,9 +1019,9 @@ export class TeamRunner {
       throw new Error(`No checkpoints found for run ${runId}. Cannot resume.`);
     }
 
-    const checkpointFiles = files
-      .filter((f) => f.startsWith("checkpoint-") && f.endsWith(".json"))
-      .sort();
+    const checkpointFiles = files.filter(
+      (f) => f.startsWith("checkpoint-") && f.endsWith(".json"),
+    );
 
     if (checkpointFiles.length === 0) {
       throw new Error(`No checkpoint files found in ${checkpointDir}.`);
@@ -842,22 +1029,84 @@ export class TeamRunner {
 
     const completedIds = new Set<string>();
     const memory = new SharedMemory();
+    const restored: Array<{
+      agentId: string;
+      sequence: number;
+      snapshot: Record<string, unknown>;
+    }> = [];
 
-    // Restore memory from all checkpoints (later files overwrite earlier ones)
+    // Validate every checkpoint before it can mark an agent complete. Legacy
+    // plain-snapshot files (no envelope) remain readable with sequence 0.
     for (const file of checkpointFiles) {
-      const agentId = file.replace("checkpoint-", "").replace(".json", "");
-      completedIds.add(agentId);
+      const agentId = file.slice("checkpoint-".length, -".json".length);
+      let raw: unknown;
       try {
-        const content = await fs.readFile(
-          path.join(checkpointDir, file),
-          "utf-8",
+        raw = JSON.parse(
+          await fs.readFile(path.join(checkpointDir, file), "utf-8"),
         );
-        const snapshot = JSON.parse(content) as Record<string, unknown>;
-        for (const [key, value] of Object.entries(snapshot)) {
-          memory.set(key, value);
+      } catch (err) {
+        const message = err instanceof Error ? err.message : String(err);
+        throw new Error(`Invalid checkpoint ${file}: ${message}`);
+      }
+      if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
+        throw new Error(`Invalid checkpoint ${file}: expected snapshot object`);
+      }
+
+      const candidate = raw as Partial<CheckpointEnvelope>;
+      if (
+        candidate.snapshot !== undefined ||
+        candidate.sequence !== undefined
+      ) {
+        if (
+          !candidate.snapshot ||
+          typeof candidate.snapshot !== "object" ||
+          Array.isArray(candidate.snapshot)
+        ) {
+          throw new Error(`Invalid checkpoint ${file}: missing snapshot`);
         }
-      } catch {
-        // Corrupt checkpoint — skip but keep agentId in completedIds
+        if (
+          typeof candidate.sequence !== "number" ||
+          !Number.isFinite(candidate.sequence)
+        ) {
+          throw new Error(`Invalid checkpoint ${file}: invalid sequence`);
+        }
+        if (
+          typeof candidate.checksum !== "string" ||
+          candidate.checksum !==
+            snapshotChecksum(candidate.snapshot as Record<string, unknown>)
+        ) {
+          throw new Error(`Checkpoint checksum mismatch for ${file}`);
+        }
+        if (
+          typeof candidate.agentId === "string" &&
+          candidate.agentId !== agentId
+        ) {
+          throw new Error(
+            `Invalid checkpoint ${file}: agentId ${candidate.agentId} does not match filename`,
+          );
+        }
+        restored.push({
+          agentId,
+          sequence: candidate.sequence,
+          snapshot: candidate.snapshot as Record<string, unknown>,
+        });
+      } else {
+        restored.push({
+          agentId,
+          sequence: 0,
+          snapshot: raw as Record<string, unknown>,
+        });
+      }
+    }
+
+    // Restore in execution order (sequence ascending), never filename order.
+    restored.sort(
+      (a, b) => a.sequence - b.sequence || a.agentId.localeCompare(b.agentId),
+    );
+    for (const entry of restored) {
+      completedIds.add(entry.agentId);
+      for (const [key, value] of Object.entries(entry.snapshot)) {
+        memory.set(key, value);
       }
     }
 

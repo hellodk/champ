@@ -9,15 +9,34 @@ const isVisibleSignal = computed(() => editsSignal.value.length > 0);
 /** Index of the file currently shown in the main content area. */
 const selectedFileIndexSignal = signal<number>(0);
 
+/** Host-confirmed batch id; hunk state must never outlive its batch. */
+export const currentBatchId = signal<string>("");
+export const hunkResolutions = signal<Map<string, "accepted" | "rejected">>(
+  new Map(),
+);
+
+export function hunkStateKey(
+  batchId: string,
+  filePath: string,
+  hunkIndex: number,
+): string {
+  return `${batchId}\u0000${filePath}\u0000${hunkIndex}`;
+}
+
+let legacyBatchCounter = 0;
+
 window.addEventListener("champ:editSummary", (e: Event) => {
-  const msg = (e as CustomEvent<EditSummaryMessage>).detail;
+  const msg = (e as CustomEvent<EditSummaryMessage & { batchId?: string }>)
+    .detail;
   if (Array.isArray(msg.edits)) {
+    // A new batch invalidates every previous accept/reject decision, even
+    // when it targets the same file.
+    currentBatchId.value = msg.batchId ?? `legacy-${++legacyBatchCounter}`;
+    hunkResolutions.value = new Map();
     editsSignal.value = msg.edits;
     selectedFileIndexSignal.value = 0; // reset to first file on new batch
   }
 });
-
-const hunkResolutions = signal<Map<string, "accepted" | "rejected">>(new Map());
 
 function getVsCode(): { postMessage: (msg: unknown) => void } {
   if (
@@ -53,7 +72,7 @@ function HunkRow({
   edit: EditSummary;
   hunk: WebviewHunk;
 }): JSX.Element {
-  const key = `${edit.path}:${hunk.index}`;
+  const key = hunkStateKey(currentBatchId.value, edit.path, hunk.index);
   const resolution = hunkResolutions.value.get(key);
 
   function handleAccept(): void {

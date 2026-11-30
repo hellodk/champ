@@ -57,6 +57,7 @@ import { createCliContext } from "./cli/context";
 import { CliCheckpointManager } from "./cli/checkpoint-manager";
 import { runIndexCommand } from "./cli/index-commands";
 import { runTeamCommand } from "./cli/team-commands";
+import { runBoardCommand } from "./cli/board-commands";
 import { CliReviewStore } from "./cli/review-store";
 import {
   CONFIG_KEYS,
@@ -1251,6 +1252,14 @@ async function main(): Promise<number> {
       maxIterations: parsed.flags.maxIterations,
     });
   }
+  if (parsed.kind === "board-command") {
+    return runBoardCommand(parsed.command, {
+      cwd: path.resolve(parsed.cwd),
+      stdout: plainStdout,
+      stderr: (text) => process.stderr.write(text),
+      json: parsed.flags.json,
+    });
+  }
   if (parsed.kind === "list-skills") {
     const { registry, problems } = loadCliSkills({
       workspaceRoot: path.resolve(parsed.cwd),
@@ -1633,6 +1642,29 @@ async function main(): Promise<number> {
       );
     }
   }
+  const cliContext = createCliContext(workspace);
+  const checkpoints = new CliCheckpointManager(
+    workspace,
+    path.join(champConfigDir(), "checkpoints"),
+  );
+  const onBeforeMutation = async (paths: string[]): Promise<void> => {
+    await checkpoints.create(`before mutation (${paths.length} files)`, paths);
+  };
+
+  let policy: PolicyEngine;
+  try {
+    policy = createPolicyEngine({
+      workspace,
+      // No CLI workspace-trust UI exists: project grants require an explicit
+      // opt-in, while managed/user DENY rules always apply.
+      workspaceTrusted: process.env.CHAMP_TRUST_WORKSPACE === "1",
+    });
+  } catch (err) {
+    fail(
+      `policy configuration rejected: ${err instanceof Error ? err.message : String(err)}`,
+    );
+  }
+
   if (pendingTeamCommand) {
     return runTeamCommand(pendingTeamCommand, {
       workspace,
@@ -1643,6 +1675,11 @@ async function main(): Promise<number> {
       yes: flags.yes,
       permissionProfile,
       maxIterations: flags.maxIterations,
+      executionContext: {
+        policy,
+        onBeforeMutation,
+        headless: !process.stdin.isTTY,
+      },
     });
   }
 
@@ -1684,28 +1721,6 @@ async function main(): Promise<number> {
       controller,
       params,
     );
-  const cliContext = createCliContext(workspace);
-  const checkpoints = new CliCheckpointManager(
-    workspace,
-    path.join(champConfigDir(), "checkpoints"),
-  );
-  const onBeforeMutation = async (paths: string[]): Promise<void> => {
-    await checkpoints.create(`before mutation (${paths.length} files)`, paths);
-  };
-
-  let policy: PolicyEngine;
-  try {
-    policy = createPolicyEngine({
-      workspace,
-      // No CLI workspace-trust UI exists: project grants require an explicit
-      // opt-in, while managed/user DENY rules always apply.
-      workspaceTrusted: process.env.CHAMP_TRUST_WORKSPACE === "1",
-    });
-  } catch (err) {
-    fail(
-      `policy configuration rejected: ${err instanceof Error ? err.message : String(err)}`,
-    );
-  }
   controller.setMode(config.agent?.defaultMode ?? "agent");
   if (
     registryChoice &&
