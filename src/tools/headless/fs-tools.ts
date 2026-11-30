@@ -28,6 +28,7 @@ import type {
   ToolExecutionContext,
   ToolPreview,
 } from "../types";
+import { applyFileHunks, type FileHunk } from "../apply-file-hunks";
 import { resolveInWorkspace } from "../../utils/workspace-path";
 import { atomicWriteFile } from "../../utils/atomic-write";
 import { formatNumberedLines } from "../../utils/line-numbering";
@@ -806,10 +807,60 @@ export const headlessFileSearchTool: Tool = {
   },
 };
 
-/** The seven fs/search tools implemented against Node `fs`. */
+export const headlessApplyHunksTool: Tool = {
+  name: "apply_hunks",
+  description:
+    "Apply multiple exact search-and-replace hunks atomically. All hunks must match uniquely or none are applied.",
+  parameters: {
+    type: "object",
+    properties: {
+      hunks: {
+        type: "array",
+        description: "Ordered list of {path, old_content, new_content} objects",
+        items: { type: "object" },
+      },
+    },
+    required: ["hunks"],
+  },
+  requiresApproval: true,
+  mutationPaths: (args) =>
+    (Array.isArray(args.hunks) ? (args.hunks as FileHunk[]) : [])
+      .map((h) => h.path)
+      .filter((p) => typeof p === "string"),
+
+  getPreview(args: Record<string, unknown>): ToolPreview | undefined {
+    const hunks = args.hunks as FileHunk[] | undefined;
+    const first = hunks?.[0];
+    if (!first) return undefined;
+    return buildEditPreview(
+      first.old_content,
+      first.new_content,
+      `${first.path} (+${(hunks?.length ?? 1) - 1} more)`,
+    );
+  },
+
+  async execute(
+    args: Record<string, unknown>,
+    context: ToolExecutionContext,
+  ): Promise<ToolResult> {
+    const hunks = (args.hunks as FileHunk[] | undefined) ?? [];
+    const result = await applyFileHunks(hunks, context, (absolute) =>
+      fsp.readFile(absolute, "utf-8"),
+    );
+    if (!result.ok) return { success: false, output: result.output };
+    return {
+      success: true,
+      output: `Applied ${hunks.length} hunk(s) across ${result.paths.length} file(s): ${result.paths.join(", ")}`,
+      metadata: { filesModified: result.paths },
+    };
+  },
+};
+
+/** Fs/search tools implemented against Node `fs`. */
 export const headlessFsTools: Tool[] = [
   headlessReadFileTool,
   headlessEditFileTool,
+  headlessApplyHunksTool,
   headlessCreateFileTool,
   headlessDeleteFileTool,
   headlessListDirectoryTool,

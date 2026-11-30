@@ -24,6 +24,7 @@ import {
 import { ToolRegistry } from "./tools/registry";
 import { readFileTool } from "./tools/read-file";
 import { editFileTool } from "./tools/edit-file";
+import { applyHunksTool } from "./tools/apply-hunks";
 import { createFileTool } from "./tools/create-file";
 import { deleteFileTool } from "./tools/delete-file";
 import { listDirectoryTool } from "./tools/list-directory";
@@ -320,6 +321,7 @@ export async function activate(
   activationContext.register("toolRegistry", toolRegistry);
   toolRegistry.register(readFileTool);
   toolRegistry.register(editFileTool);
+  toolRegistry.register(applyHunksTool);
   toolRegistry.register(createFileTool);
   toolRegistry.register(deleteFileTool);
   toolRegistry.register(listDirectoryTool);

@@ -6,7 +6,12 @@ import * as path from "path";
 import { CliCheckpointManager } from "@/cli/checkpoint-manager";
 
 function git(cwd: string, args: string[]): string {
-  return execFileSync("git", args, { cwd, encoding: "utf8" });
+  const env = { ...process.env };
+  delete env.GIT_DIR;
+  delete env.GIT_WORK_TREE;
+  delete env.GIT_INDEX_FILE;
+  delete env.GIT_PREFIX;
+  return execFileSync("git", args, { cwd, encoding: "utf8", env });
 }
 
 describe("CLI checkpoints in a real git repository", () => {
