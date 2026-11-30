@@ -157,6 +157,66 @@ describe("TUI session and review screens (#148)", () => {
     view.unmount();
   });
 
+  it("shows the selected review hunks", async () => {
+    const rt = runtime({
+      initialScreen: "review",
+      listReviews: vi.fn(async () => [
+        {
+          id: "rev_1",
+          status: "pending",
+          files: 1,
+          summary: "src/a.ts",
+          diffs: [
+            {
+              path: "src/a.ts",
+              diff: "-const old = 1;\n+const next = 2;",
+            },
+          ],
+        },
+      ]),
+    });
+    const view = render(<App runtime={rt} />);
+    await vi.waitFor(() => {
+      expect(view.lastFrame()).toContain("rev_1");
+    });
+    expect(view.lastFrame()).toContain("-const old = 1;");
+    expect(view.lastFrame()).toContain("+const next = 2;");
+    view.unmount();
+  });
+
+  it("shows the approval diff and treats Escape as deny", async () => {
+    let decision: boolean | undefined;
+    const rt = runtime({
+      submit: vi.fn(async (_text, _events, requestApproval) => {
+        decision = await requestApproval("Tool edit_file wants to run", {
+          type: "diff",
+          content: "-const old = 1;\n+const next = 2;",
+          label: "Edit: src/a.ts",
+        });
+        return { text: "", aborted: false };
+      }),
+    });
+    const view = render(<App runtime={rt} />);
+    await ready(view);
+    for (const char of "edit") {
+      view.stdin.write(char);
+      await new Promise((resolve) => setTimeout(resolve, 15));
+    }
+    view.stdin.write("\r");
+    await vi.waitFor(() => {
+      const frame = view.lastFrame() ?? "";
+      expect(frame).toContain("Edit: src/a.ts");
+      expect(frame).toContain("+const next = 2;");
+      expect(frame).toContain("-const old = 1;");
+    });
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    view.stdin.write("\u001b");
+    await vi.waitFor(() => {
+      expect(decision).toBe(false);
+    });
+    view.unmount();
+  });
+
   it("documents the new controls in the help screen", async () => {
     const view = render(<App runtime={runtime()} />);
     await ready(view);

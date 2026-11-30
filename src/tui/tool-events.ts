@@ -4,6 +4,8 @@
  * The transcript shows a short summary, but the full redacted event stays in
  * session state so Ctrl-E can show what was actually read, written or run.
  */
+import { buildEditPreview } from "../utils/edit-match";
+
 export interface ToolStartEvent {
   id: string;
   name: string;
@@ -38,10 +40,7 @@ export interface ToolDetailLine {
 const REDACTIONS: ReadonlyArray<[RegExp, string]> = [
   [/\bsk-[A-Za-z0-9_-]{8,}/g, "[redacted]"],
   [/\bBearer\s+[A-Za-z0-9._~+/=-]{6,}/gi, "Bearer [redacted]"],
-  [
-    /\b([a-z][a-z0-9+.-]*:\/\/)[^\s/@:]+:[^\s/@]+@/gi,
-    "$1[redacted]@",
-  ],
+  [/\b([a-z][a-z0-9+.-]*:\/\/)[^\s/@:]+:[^\s/@]+@/gi, "$1[redacted]@"],
   [
     /\b((?:[A-Za-z_][A-Za-z0-9_]*_)?(?:TOKEN|SECRET|PASSWORD|KEY|API[_-]?KEY)|api[_-]?key)\b\s*[:=]\s*(?:"[^"]*"|'[^']*'|[^\s,}]+)/gi,
     "$1: [redacted]",
@@ -100,6 +99,15 @@ export function toolDetailLines(record: ToolRecord): ToolDetailLine[] {
     lines.push({
       label: "file",
       value: redactToolText(result.fileEditDiff.path),
+    });
+    const preview = buildEditPreview(
+      result.fileEditDiff.oldContent,
+      result.fileEditDiff.newContent,
+      result.fileEditDiff.path,
+    );
+    lines.push({
+      label: "diff",
+      value: redactToolText(preview?.content ?? "(no textual change)"),
     });
   }
   return lines;
