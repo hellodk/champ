@@ -20,16 +20,21 @@ describe("runHooks", () => {
   });
 
   it("blocks PreToolUse when hook exits 2", async () => {
-    const denyScript = path.join(workspace, "deny.sh");
+    const denyScript = path.join(workspace, "deny.cjs");
     fs.writeFileSync(
       denyScript,
-      '#!/bin/sh\ncat >/dev/null\nprintf "blocked by policy\\n" >&2\nexit 2\n',
-      { mode: 0o755 },
+      'process.stderr.write("blocked by policy\\n"); process.exit(2);\n',
     );
     fs.writeFileSync(
       homeHooks,
       JSON.stringify({
-        hooks: [{ event: "PreToolUse", command: denyScript }],
+        hooks: [
+          {
+            event: "PreToolUse",
+            command: process.execPath,
+            args: [denyScript],
+          },
+        ],
       }),
     );
 

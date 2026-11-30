@@ -1,6 +1,6 @@
 import { Box, Text } from "ink";
 import type { ToolPreview } from "../../tools/types";
-import type { Palette } from "../theme";
+import { allowTextStyle, type Palette } from "../theme";
 
 function lineColor(
   preview: ToolPreview,
@@ -33,12 +33,12 @@ export function ApprovalPanel({
       paddingX={1}
       marginTop={1}
     >
-      <Text bold color={palette.warning}>
+      <Text bold={allowTextStyle()} color={palette.warning}>
         Approval Required
       </Text>
       <Text color={palette.text}>{description}</Text>
       {preview?.label && (
-        <Text bold color={palette.accent}>
+        <Text bold={allowTextStyle()} color={palette.accent}>
           {preview.label}
         </Text>
       )}
@@ -50,7 +50,7 @@ export function ApprovalPanel({
           {line.length > 0 ? line : " "}
         </Text>
       ))}
-      <Text bold color={palette.accent}>
+      <Text bold={allowTextStyle()} color={palette.accent}>
         {hint}
       </Text>
     </Box>

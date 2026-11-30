@@ -66,6 +66,14 @@ export const NO_COLOR_PALETTE: Palette = {
 
 export type ThemeEnv = Record<string, string | undefined>;
 
+/**
+ * Ink emits bold SGR even when the colour is an empty string. Callers that
+ * use Ink's `Text` directly must skip `bold` when this is false.
+ */
+export function allowTextStyle(env: ThemeEnv = process.env): boolean {
+  return !(env.NO_COLOR && env.NO_COLOR !== "0");
+}
+
 /** Resolve the actual palette, honouring NO_COLOR at paint time. */
 export function paletteFor(
   theme: ThemeName,
