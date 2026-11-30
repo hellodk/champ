@@ -32,7 +32,7 @@ const SUBAGENT_TOOLS = new Set([
  * quotes so every subcommand is checked against shell policy. A single
  * "curl *" DENY must not be bypassed by `echo ok && curl evil`.
  */
-function splitShellCommand(command: string): string[] {
+export function splitShellCommand(command: string): string[] {
   const segments: string[] = [];
   let current = "";
   let quote: "'" | '"' | null = null;
@@ -67,6 +67,91 @@ function splitShellCommand(command: string): string[] {
   }
   if (current.trim()) segments.push(current.trim());
   return segments;
+}
+
+/**
+ * Detect nested shell syntax that can evaluate commands inside arguments:
+ * $(...), `...`, <(...), >(...), (...) subshells.
+ */
+export function hasNestedShellSyntax(command: string): boolean {
+  if (/\$\([^)]+\)/.test(command) || command.includes("$(")) return true;
+  if (/`[^`]+`/.test(command) || command.includes("`")) return true;
+  if (
+    /[<>]\([^)]+\)/.test(command) ||
+    command.includes("<(") ||
+    command.includes(">(")
+  )
+    return true;
+  if (
+    /(?:^|[;&|()]\s*)\([^)]+\)/.test(command) ||
+    /(?:^|[;&|()]\s*)\([^)]*$/.test(command)
+  )
+    return true;
+  return false;
+}
+
+/**
+ * Extract all subcommands from a shell command string, including nested
+ * substitutions ($(cmd), `cmd`, <(cmd), >(cmd), subshells) and normalized
+ * (unquoted/unescaped) executable names so policy checks cannot be bypassed.
+ */
+export function extractShellCommands(command: string): string[] {
+  const commands: string[] = [];
+  const baseSegments = splitShellCommand(command);
+  for (const seg of baseSegments) {
+    commands.push(seg);
+  }
+
+  const dollarParen = /\$\(([^)]+)\)/g;
+  let m: RegExpExecArray | null;
+  while ((m = dollarParen.exec(command)) !== null) {
+    const inner = m[1].trim();
+    if (inner) {
+      commands.push(inner);
+      for (const sub of splitShellCommand(inner)) commands.push(sub);
+    }
+  }
+
+  const backticks = /`([^`]+)`/g;
+  while ((m = backticks.exec(command)) !== null) {
+    const inner = m[1].trim();
+    if (inner) {
+      commands.push(inner);
+      for (const sub of splitShellCommand(inner)) commands.push(sub);
+    }
+  }
+
+  const procSub = /[<>]\(([^)]+)\)/g;
+  while ((m = procSub.exec(command)) !== null) {
+    const inner = m[1].trim();
+    if (inner) {
+      commands.push(inner);
+      for (const sub of splitShellCommand(inner)) commands.push(sub);
+    }
+  }
+
+  const subshell = /(?:^|[;&|()]\s*)\(([^)]+)\)/g;
+  while ((m = subshell.exec(command)) !== null) {
+    const inner = m[1].trim();
+    if (inner) {
+      commands.push(inner);
+      for (const sub of splitShellCommand(inner)) commands.push(sub);
+    }
+  }
+
+  const result: string[] = [];
+  for (const cmd of commands) {
+    if (!cmd.trim()) continue;
+    result.push(cmd.trim());
+    const tokens = cmd.trim().split(/\s+/);
+    if (tokens.length > 0) {
+      const exe = tokens[0].replace(/['"\\]/g, "");
+      if (exe !== tokens[0] && exe.length > 0) {
+        result.push([exe, ...tokens.slice(1)].join(" "));
+      }
+    }
+  }
+  return [...new Set(result)];
 }
 
 /** MCP adapters name tools `mcp_{server}_{tool}`; check each server prefix. */
@@ -126,10 +211,30 @@ function evaluatePolicy(
     evaluations.push(
       engine.evaluate({ kind: "shell", id: args.command, args }, options),
     );
-    for (const segment of splitShellCommand(args.command)) {
+    const hasDeny = engine.hasDenyRules("shell");
+    for (const segment of extractShellCommands(args.command)) {
       evaluations.push(
         engine.evaluate({ kind: "shell", id: segment, args }, options),
       );
+    }
+    if (hasDeny && hasNestedShellSyntax(args.command)) {
+      const deniedSub = evaluations.find(
+        (e) => e.decision === "DENY" && e.source !== "default",
+      );
+      if (deniedSub) {
+        return deniedSub;
+      }
+      if (
+        (args.command.includes("$(") && !args.command.includes(")")) ||
+        args.command.split("`").length % 2 === 0
+      ) {
+        return {
+          decision: "DENY",
+          source: "managed",
+          reason:
+            "unclosed or malformed nested shell syntax with active shell DENY policy",
+        };
+      }
     }
   }
   for (const server of mcpServerCandidates(name)) {
@@ -244,6 +349,11 @@ export class ToolRegistry {
   use(middleware: ToolMiddleware): this {
     this.middlewares.push(middleware);
     return this;
+  }
+
+  /** Copy the middleware chain into a scoped registry (e.g. team agents). */
+  getMiddlewares(): ToolMiddleware[] {
+    return [...this.middlewares];
   }
 
   register(tool: Tool): void {

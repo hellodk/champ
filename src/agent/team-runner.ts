@@ -20,6 +20,7 @@ import {
   type TeamExecutionContext,
 } from "./team-agent";
 import { validateAgentRole } from "./team-roles";
+import { assertSafeTeamId } from "./team-loader";
 import type {
   TeamDefinition,
   TeamAgentDefinition,
@@ -32,6 +33,7 @@ import type {
 import type { LLMProvider } from "../providers/types";
 import { ToolRegistry } from "../tools/registry";
 import type { TeamRunStore } from "../ui/team-run-store";
+import { quoteCost } from "../config/budget";
 
 export type TeamRunEvent =
   | { type: "state_update"; state: TeamRunState }
@@ -221,7 +223,18 @@ async function writeCheckpoint(
   agentId: string,
   memory: SharedMemory,
 ): Promise<void> {
+  assertSafeTeamId(runId, "run ID");
+  assertSafeTeamId(agentId, "agent ID");
   const dir = path.join(workspaceRoot, ".champ", "team-runs", runId);
+  const checkpointPath = path.join(dir, `checkpoint-${agentId}.json`);
+  const resolvedDir = path.resolve(dir);
+  const resolvedCheckpoint = path.resolve(checkpointPath);
+  if (
+    resolvedCheckpoint !==
+    path.join(resolvedDir, path.basename(resolvedCheckpoint))
+  ) {
+    throw new Error(`Unsafe checkpoint path for agent "${agentId}"`);
+  }
   const snapshot: Record<string, unknown> = {};
   for (const key of memory.keys()) {
     snapshot[key] = memory.get(key);
@@ -240,10 +253,7 @@ async function writeCheckpoint(
         savedAt,
         snapshot,
       };
-      await atomicWriteJson(
-        path.join(dir, `checkpoint-${agentId}.json`),
-        envelope,
-      );
+      await atomicWriteJson(checkpointPath, envelope);
 
       // The manifest is the per-run journal: newest entry per agent wins.
       manifest.entries = [
@@ -400,6 +410,7 @@ export class TeamRunner {
     options: TeamRunOptions = {},
   ): Promise<TeamRunState> {
     const runId = options.runId ?? `team-${Date.now().toString(36)}`;
+    assertSafeTeamId(runId, "run ID");
     const workspaceRoot = options.workspaceRoot ?? process.cwd();
     // Store workspaceRoot in memory so ToolCallingLoop can access it
     memory.setTyped("__workspaceRoot", workspaceRoot);
@@ -526,8 +537,9 @@ export class TeamRunner {
           }
         }
 
-        // Split group into maxParallel-sized batches
-        const { maxParallel } = team.execution;
+        // Split group into maxParallel-sized batches. The loader validates
+        // this, but guard direct programmatic construction as well.
+        const maxParallel = Math.max(1, team.execution.maxParallel);
         for (let i = 0; i < group.length; i += maxParallel) {
           if (options.abortSignal?.aborted) break;
 
@@ -611,12 +623,39 @@ export class TeamRunner {
                   const tool = toolRegistry.get(toolName);
                   if (tool) scopedRegistry.register(tool);
                 }
+                for (const middleware of toolRegistry.getMiddlewares()) {
+                  scopedRegistry.use(middleware);
+                }
+              }
+
+              const budget = team.execution.totalTokenBudget;
+              if (budget && budget > 0 && totalTokens >= budget) {
+                budgetExhausted = true;
+                agentState.status = "budget_exhausted";
+                for (const [, st] of agentStates) {
+                  if (st.status === "pending") st.status = "budget_exhausted";
+                }
+                hasIncomplete = true;
+                emit();
+                return;
               }
 
               let attempts = 0;
               const maxAttempts = team.execution.retries + 1;
+              let output: import("./agents/types").AgentOutput | undefined;
 
               while (attempts < maxAttempts) {
+                if (budget && budget > 0 && totalTokens >= budget) {
+                  budgetExhausted = true;
+                  agentState.status = "budget_exhausted";
+                  for (const [, st] of agentStates) {
+                    if (st.status === "pending") st.status = "budget_exhausted";
+                  }
+                  hasIncomplete = true;
+                  emit();
+                  return;
+                }
+
                 attempts++;
 
                 const timeoutMs = team.execution.timeoutSeconds * 1000;
@@ -668,7 +707,6 @@ export class TeamRunner {
                   options.executionContext,
                 );
 
-                let output: import("./agents/types").AgentOutput;
                 try {
                   output = await agent.execute(
                     { userRequest, context: [] },
@@ -739,24 +777,41 @@ export class TeamRunner {
                   continue;
                 }
 
-                if (output.success) {
-                  agentState.status = "done";
-
-                  // Accumulate token usage that TeamAgent stored in SharedMemory
-                  const agentUsage = memory.get(
-                    `${agentDef.id}_token_usage`,
-                  ) as
-                    | { inputTokens: number; outputTokens: number }
-                    | undefined;
-                  if (agentUsage) {
-                    const agentTokens =
-                      (agentUsage.inputTokens ?? 0) +
-                      (agentUsage.outputTokens ?? 0);
-                    agentState.tokenCount = agentTokens;
-                    totalTokens += agentTokens;
-                    // Simple rate: ~$0.003 per 1K tokens (mid-tier average)
-                    agentState.costUsd = (agentTokens / 1000) * 0.003;
+                // Accumulate token usage that TeamAgent stored in SharedMemory
+                const agentUsage = memory.get(`${agentDef.id}_token_usage`) as
+                  | { inputTokens: number; outputTokens: number }
+                  | undefined;
+                if (agentUsage) {
+                  const agentTokens =
+                    (agentUsage.inputTokens ?? 0) +
+                    (agentUsage.outputTokens ?? 0);
+                  agentState.tokenCount =
+                    (agentState.tokenCount ?? 0) + agentTokens;
+                  totalTokens += agentTokens;
+                  memory.set(`${agentDef.id}_token_usage`, undefined);
+                  const quote = quoteCost(
+                    effectiveProvider.name,
+                    agentDef.model || effectiveProvider.modelInfo().id,
+                    agentUsage.inputTokens ?? 0,
+                    agentUsage.outputTokens ?? 0,
+                  );
+                  if (quote.usd !== null && quote.known) {
+                    agentState.costUsd = (agentState.costUsd ?? 0) + quote.usd;
                   }
+                }
+
+                if (budget && budget > 0 && totalTokens >= budget) {
+                  budgetExhausted = true;
+                }
+
+                if (output.success) {
+                  if (output.status === "partial") {
+                    agentState.status = "partial";
+                    hasIncomplete = true;
+                    emit();
+                    return;
+                  }
+                  agentState.status = "done";
 
                   if (team.execution.checkpoints) {
                     try {
@@ -802,6 +857,16 @@ export class TeamRunner {
                   return;
                 }
 
+                if (budgetExhausted) {
+                  agentState.status = "budget_exhausted";
+                  for (const [, st] of agentStates) {
+                    if (st.status === "pending") st.status = "budget_exhausted";
+                  }
+                  hasIncomplete = true;
+                  emit();
+                  return;
+                }
+
                 // Failed — retry if attempts remain
                 if (attempts < maxAttempts) {
                   agentState.retryCount++;
@@ -812,7 +877,8 @@ export class TeamRunner {
               }
 
               // All attempts exhausted
-              agentState.status = "failed";
+              agentState.status =
+                output?.status === "partial" ? "partial" : "failed";
               hasIncomplete = true;
               emit();
             }),
@@ -943,24 +1009,29 @@ export class TeamRunner {
       const agents = [...agentStates.values()];
       const hasBlocked = agents.some((s) => s.status === "blocked");
       const hasFailed = agents.some((s) => s.status === "failed");
+      const hasPartial = agents.some((s) => s.status === "partial");
+      const hasBudgetExhausted =
+        budgetExhausted || agents.some((s) => s.status === "budget_exhausted");
       const hasSuccessful = agents.some((s) => s.status === "done");
       const aborted = options.abortSignal?.aborted ?? false;
 
       const finalStatus: TeamRunState["status"] = hasBlocked
         ? "paused"
-        : hasFailed && hasSuccessful
-          ? "partial"
-          : hasFailed
-            ? "failed"
-            : aborted
-              ? "stopped"
-              : budgetExhausted
-                ? "budget_exhausted"
-                : hasIncomplete && hasSuccessful
-                  ? "partial"
-                  : hasIncomplete
-                    ? "failed"
-                    : "completed";
+        : hasBudgetExhausted
+          ? "budget_exhausted"
+          : hasFailed && hasSuccessful
+            ? "partial"
+            : hasPartial
+              ? "partial"
+              : hasFailed
+                ? "failed"
+                : aborted
+                  ? "stopped"
+                  : hasIncomplete && hasSuccessful
+                    ? "partial"
+                    : hasIncomplete
+                      ? "failed"
+                      : "completed";
 
       const finalState = emit(finalStatus);
       options.onEvent?.({ type: "complete", state: finalState });
@@ -1005,6 +1076,7 @@ export class TeamRunner {
     toolRegistry: ToolRegistry,
     options: TeamRunOptions = {},
   ): Promise<TeamRunState> {
+    assertSafeTeamId(runId, "run ID");
     const checkpointDir = path.join(
       workspaceRoot,
       ".champ",

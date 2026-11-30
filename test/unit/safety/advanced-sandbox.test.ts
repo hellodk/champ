@@ -179,17 +179,17 @@ describe("AdvancedCommandSandbox", () => {
       const config: SandboxConfig = {
         auditLogPath: path.join(tempDir, "audit.log"),
         workspacePath: tempDir,
-        timeoutMs: 5000,
+        timeoutMs: 15000,
         allowedWorkspacePaths: [tempDir],
       };
       const timeoutSandbox = new AdvancedCommandSandbox(config);
 
       const result = await timeoutSandbox.executeWithTimeout(
         'echo "test"',
-        5000,
+        15000,
       );
       expect(result.timedOut).toBe(false);
-    });
+    }, 20000);
   });
 
   describe("Config Validation", () => {

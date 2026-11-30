@@ -1,4 +1,4 @@
-import { Box, Text } from "ink";
+import { Box, Text } from "../ink-style";
 import { allowTextStyle, type Palette } from "../theme";
 
 export function ChatComposer({

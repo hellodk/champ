@@ -70,7 +70,10 @@ describe("OSC 11 probe over a real pseudo-terminal (#279)", () => {
     const child = spawn(
       "script",
       ["-qec", `${process.execPath} ${JSON.stringify(childPath)}`, "/dev/null"],
-      { stdio: ["pipe", "pipe", "pipe"] },
+      {
+        stdio: ["pipe", "pipe", "pipe"],
+        env: { ...process.env, TERM: "xterm-256color" },
+      },
     );
     const output = track(child);
 

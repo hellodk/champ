@@ -55,15 +55,19 @@ function makeSmartRouter() {
   };
 }
 
+const createdServices: IndexingService[] = [];
+
 function makeService(
   workspaceRoot: string,
   config: Record<string, unknown> = {},
 ): IndexingService {
-  return new IndexingService(
+  const svc = new IndexingService(
     workspaceRoot,
     makeSmartRouter() as never,
     config as never,
   );
+  createdServices.push(svc);
+  return svc;
 }
 
 function storeOf(svc: IndexingService): VectorStore {
@@ -126,8 +130,26 @@ describe("persisted index reuse (issue #107)", () => {
   });
 
   afterEach(async () => {
-    await fs.rm(tmpHome, { recursive: true, force: true });
-    await fs.rm(wsRoot, { recursive: true, force: true });
+    for (const svc of createdServices) {
+      try {
+        svc.dispose();
+      } catch {
+        // Best-effort cleanup
+      }
+    }
+    createdServices.length = 0;
+    await fs.rm(tmpHome, {
+      recursive: true,
+      force: true,
+      maxRetries: 5,
+      retryDelay: 100,
+    });
+    await fs.rm(wsRoot, {
+      recursive: true,
+      force: true,
+      maxRetries: 5,
+      retryDelay: 100,
+    });
   });
 
   it("initialize() loads a fresh persisted index with zero embedding provider calls and search works", async () => {
@@ -223,8 +245,26 @@ describe("incremental freshness (issue #107)", () => {
   });
 
   afterEach(async () => {
-    await fs.rm(tmpHome, { recursive: true, force: true });
-    await fs.rm(wsRoot, { recursive: true, force: true });
+    for (const svc of createdServices) {
+      try {
+        svc.dispose();
+      } catch {
+        // Best-effort cleanup
+      }
+    }
+    createdServices.length = 0;
+    await fs.rm(tmpHome, {
+      recursive: true,
+      force: true,
+      maxRetries: 5,
+      retryDelay: 100,
+    });
+    await fs.rm(wsRoot, {
+      recursive: true,
+      force: true,
+      maxRetries: 5,
+      retryDelay: 100,
+    });
   });
 
   function injectEmbedder(svc: IndexingService): void {

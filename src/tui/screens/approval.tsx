@@ -1,4 +1,4 @@
-import { Box, Text } from "ink";
+import { Box, Text } from "../ink-style";
 import type { ToolPreview } from "../../tools/types";
 import { allowTextStyle, type Palette } from "../theme";
 

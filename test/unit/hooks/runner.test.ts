@@ -39,7 +39,9 @@ describe("runHooks", () => {
     );
 
     const envHome = process.env.HOME;
+    const envUserProfile = process.env.USERPROFILE;
     process.env.HOME = workspace;
+    process.env.USERPROFILE = workspace;
     try {
       const result = await runHooks(
         "PreToolUse",
@@ -53,6 +55,11 @@ describe("runHooks", () => {
       expect(result.blocked).toContain("blocked");
     } finally {
       process.env.HOME = envHome;
+      if (envUserProfile !== undefined) {
+        process.env.USERPROFILE = envUserProfile;
+      } else {
+        delete process.env.USERPROFILE;
+      }
     }
   });
 });

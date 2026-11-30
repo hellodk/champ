@@ -21,6 +21,10 @@ import { ContextWindowManager } from "../providers/context-manager";
 import { createContextSummariser } from "../providers/context-summariser";
 import { truncateToolOutput } from "../utils/tool-output-budget";
 import { executionStatus, type ExecutionStatus } from "./execution-status";
+import { SecretScanner } from "../safety/secret-scanner";
+import { PromptGuard } from "../safety/prompt-guard";
+import { DEFAULT_MAX_ITERATIONS } from "./iteration-constants";
+export { DEFAULT_MAX_ITERATIONS };
 
 export interface ToolLoopResult {
   /** Final accumulated text from the last LLM turn with no tool calls. */
@@ -37,7 +41,7 @@ export interface ToolLoopResult {
   toolFailures?: number;
 }
 
-const MAX_ITERATIONS = 4;
+const MAX_ITERATIONS = DEFAULT_MAX_ITERATIONS;
 
 /** Upper bound on simultaneous read-only tool executions. */
 const MAX_PARALLEL_READ_TOOLS = 4;
@@ -63,6 +67,9 @@ function truncateForMetrics(text: string, limit = 3000): string {
 }
 
 export class ToolCallingLoop {
+  private readonly secretScanner = new SecretScanner();
+  private readonly promptGuard = new PromptGuard();
+
   constructor(
     private readonly provider: LLMProvider,
     private readonly toolRegistry: ToolRegistry,
@@ -320,7 +327,9 @@ export class ToolCallingLoop {
       // The extra drain turn exists only to consume tool results; never
       // execute calls a model emits after tools were withheld.
       if (!toolsAllowed) {
-        finalText = iterText || "(reached max tool-calling iterations)";
+        finalText = iterText
+          ? `${iterText}\n\n⚠️ Reached max tool-calling iterations.`
+          : "(reached max tool-calling iterations)";
         break;
       }
 
@@ -406,13 +415,18 @@ export class ToolCallingLoop {
           result: truncateForMetrics(renderedOutput),
           error: toolError,
         });
+        const secretScan = this.secretScanner.scan(renderedOutput);
+        const injectionCheck = this.promptGuard.check(secretScan.redacted);
+        const screenedOutput = injectionCheck.safe
+          ? secretScan.redacted
+          : `[Tool output blocked — possible prompt injection in ${tc.name} output (${injectionCheck.category ?? "unknown"})]`;
         return {
           type: "tool_result",
           toolUseId: tc.id,
           // History gets the budgeted copy (#114 AC3): a 100 KB tool result
           // must not enter the prompt whole, or the next iteration — and every
           // iteration after it — overflows a small local model's window.
-          content: truncateToolOutput(renderedOutput),
+          content: truncateToolOutput(screenedOutput),
           isError: !result.success,
         };
       };

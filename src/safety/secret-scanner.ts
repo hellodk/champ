@@ -107,8 +107,8 @@ export class SecretScanner {
       }
     }
 
-    // High-entropy token detection (32+ char base64/hex/alphanumeric strings)
-    const highEntropyCandidateRegex = /\b[A-Za-z0-9+/_-]{32,}\b/g;
+    // High-entropy token detection (32-512 char base64/hex/alphanumeric tokens)
+    const highEntropyCandidateRegex = /\b[A-Za-z0-9+/_-]{32,512}\b/g;
     redacted = redacted.replace(highEntropyCandidateRegex, (match) => {
       // Skip pure lowercase hex (often git commit hashes or UUIDs) unless extremely long
       if (/^[0-9a-f]{40}$/.test(match)) return match;
