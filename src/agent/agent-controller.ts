@@ -1589,6 +1589,7 @@ export class AgentController {
               policy: options.policy,
               sessionPolicy: options.sessionPolicy,
               permissionProfile: options.permissionProfile,
+              executionBackend: options.executionBackend,
             };
             const verifyResult = await this.toolRegistry.execute(
               "run_tests",

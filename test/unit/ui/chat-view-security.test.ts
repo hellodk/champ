@@ -118,6 +118,49 @@ describe("P0-3 terminal execution helper", () => {
     expect(final?.text).toContain("Exit code: 2");
     expect(final?.text).toContain("boom");
   });
+
+  it("emits an unmistakable unsandboxed warning when isolation level is none", async () => {
+    const { executeTerminalCommand } = await import("@/ui/terminal-execution");
+    const chunks: Array<{ text: string; done: boolean }> = [];
+    const fakeBackend = {
+      name: "local",
+      isolation: {
+        level: "none" as const,
+        verified: false,
+        resourceLimits: "none" as const,
+        reason: "no filesystem, network or syscall isolation",
+      },
+      execute: vi.fn(),
+    };
+    const executeSpy = vi.fn().mockResolvedValue({
+      success: true,
+      output: "ok",
+      metadata: { exitCode: 0 },
+    });
+    class FakeRegistry {
+      register = vi.fn();
+      execute = executeSpy;
+    }
+
+    await executeTerminalCommand(
+      {
+        command: "ls",
+        executionId: "exec3",
+        workspaceRoot: "/ws",
+        postChunk: (t, d) => chunks.push({ text: t, done: d }),
+        requestApproval: vi.fn().mockResolvedValue(true),
+      },
+      {
+        createBackend: () => fakeBackend as any,
+        createRegistry: () => new FakeRegistry() as any,
+        runTerminalTool: { name: "run_terminal_cmd" } as any,
+      },
+    );
+
+    const banner = chunks.find((c) => !c.done)?.text ?? "";
+    expect(banner).toContain("UNSANDBOXED");
+    expect(banner).toContain("normal user OS permissions");
+  });
 });
 
 import * as vscode from "vscode";

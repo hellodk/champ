@@ -1,8 +1,14 @@
 import * as fs from "fs/promises";
 import * as os from "os";
 import * as path from "path";
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { detectRunner, runTestsTool } from "@/tools/run-tests";
+import { ToolRegistry } from "@/tools/registry";
+import { PolicyEngine } from "@/policy/engine";
+import type {
+  ExecutionBackend,
+  ExecutionRequest,
+} from "@/safety/execution-backend";
 import type { ToolExecutionContext } from "@/tools/types";
 
 function makeContext(workspaceRoot: string): ToolExecutionContext {
@@ -83,5 +89,97 @@ describe("run_tests runner detection (#215)", () => {
       cmd: "npx",
       args: ["vitest", "run", "--reporter=verbose"],
     });
+  });
+
+  it("requires approval and is denied under the read-only permission profile", async () => {
+    expect(runTestsTool.requiresApproval).toBe(true);
+    await fs.writeFile(path.join(ws, "Cargo.toml"), "[package]\n", "utf8");
+
+    const registry = new ToolRegistry();
+    registry.register(runTestsTool);
+
+    const readOnlyResult = await registry.execute(
+      "run_tests",
+      {},
+      { ...makeContext(ws), permissionProfile: "read-only" },
+    );
+    expect(readOnlyResult.success).toBe(false);
+    expect(readOnlyResult.output).toContain("read-only profile denies");
+
+    const requestApproval = vi.fn().mockResolvedValue(false);
+    const supervisedResult = await registry.execute(
+      "run_tests",
+      {},
+      {
+        ...makeContext(ws),
+        permissionProfile: "supervised",
+        requestApproval,
+      },
+    );
+    expect(requestApproval).toHaveBeenCalledTimes(1);
+    expect(supervisedResult.success).toBe(false);
+  });
+
+  it("executes test commands through ExecutionBackend with argv, allowNetwork:false, and policy checks", async () => {
+    await fs.writeFile(path.join(ws, "Cargo.toml"), "[package]\n", "utf8");
+
+    const captured: ExecutionRequest[] = [];
+    const fakeBackend: ExecutionBackend = {
+      name: "fake-bwrap",
+      isolation: {
+        level: "os",
+        mechanism: "bubblewrap --unshare-all",
+        verified: true,
+        resourceLimits: "enforced",
+      },
+      execute: async (req) => {
+        captured.push(req);
+        return {
+          stdout: "test result: ok. 2 passed; 0 failed; 0 ignored",
+          stderr: "",
+          output: "test result: ok. 2 passed; 0 failed; 0 ignored",
+          exitCode: 0,
+          signal: null,
+          timedOut: false,
+          truncated: false,
+          isolation: fakeBackend.isolation,
+        };
+      },
+    };
+
+    const result = await runTestsTool.execute(
+      { pattern: "auth" },
+      { ...makeContext(ws), executionBackend: fakeBackend },
+    );
+
+    expect(result.success).toBe(true);
+    expect(captured).toHaveLength(1);
+    expect(captured[0].argv).toEqual(["cargo", "test", "auth"]);
+    expect(captured[0].command).toBeUndefined();
+    expect(captured[0].allowNetwork).toBe(false);
+    expect(captured[0].allowedPaths).toEqual([ws]);
+    expect(result.metadata?.isolation).toEqual(fakeBackend.isolation);
+
+    const denied = await runTestsTool.execute(
+      {},
+      {
+        ...makeContext(ws),
+        executionBackend: fakeBackend,
+        policy: new PolicyEngine({
+          managed: [
+            {
+              scope: "managed",
+              kind: "shell",
+              target: "cargo *",
+              decision: "DENY",
+              reason: "blocked cargo",
+            },
+          ],
+        }),
+      },
+    );
+    expect(denied.success).toBe(false);
+    expect(denied.output).toContain("blocked cargo");
+    expect(captured).toHaveLength(1);
   });
 });

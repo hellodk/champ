@@ -428,9 +428,11 @@ export class LocalExecutionBackend implements ExecutionBackend {
     const invalid = validateRequest(request);
     if (invalid) return failure(invalid, this.isolation);
 
-    if (this.requireIsolation === "os" && !request.allowNetwork) {
+    if (this.requireIsolation === "os") {
       return failure(
-        "cannot enforce allowNetwork: false on non-isolated backend when isolation is required",
+        request.allowNetwork
+          ? "OS isolation required but unavailable on non-isolated backend"
+          : "cannot enforce allowNetwork: false on non-isolated backend when isolation is required",
         this.isolation,
       );
     }
@@ -491,14 +493,8 @@ export class BubblewrapExecutionBackend implements ExecutionBackend {
     const invalid = validateRequest(request);
     if (invalid) return failure(invalid, this.isolation);
 
-    if (this.requireIsolation === "os" && !request.allowNetwork) {
-      return failure(
-        "cannot enforce allowNetwork: false on non-isolated backend when isolation is required",
-        this.isolation,
-      );
-    }
     if (this.isolation.level !== "os") {
-      if (!this.allowFallback) {
+      if (this.requireIsolation === "os" || !this.allowFallback) {
         return failure(
           `OS isolation unavailable (${this.isolation.reason ?? "bubblewrap not available"})`,
           this.isolation,
@@ -508,6 +504,8 @@ export class BubblewrapExecutionBackend implements ExecutionBackend {
         platform: this.platform,
         baseEnv: this.baseEnv,
         spawn: this.spawnFn,
+        commandExists: this.commandExists,
+        requireIsolation: this.requireIsolation,
       }).execute(request);
     }
 
@@ -667,4 +665,59 @@ export function createExecutionBackend(
   }
   if (isolated.isolation.level === "os") return isolated;
   return new LocalExecutionBackend(opts);
+}
+
+/**
+ * Format an unmistakable user-facing description of whether OS-level isolation
+ * is actually enforced or commands run unsandboxed with normal user permissions.
+ */
+export function formatIsolationNotice(
+  isolation: ExecutionIsolation,
+  backendName = "local",
+): string {
+  const detail = isolation.reason ?? isolation.mechanism ?? backendName;
+  if (isolation.level === "os" && isolation.verified) {
+    return (
+      `Execution backend: ${isolation.level} (${detail}, verified=true, resourceLimits=${isolation.resourceLimits}) ` +
+      `— OS sandbox active (workspace-only writes, network disabled).`
+    );
+  }
+  return (
+    `WARNING — UNSANDBOXED execution (${isolation.level}: ${detail}, verified=${isolation.verified}, resourceLimits=${isolation.resourceLimits}) ` +
+    `— NO workspace or network sandbox is active; commands run with your normal user OS permissions.`
+  );
+}
+
+/** Short label suffix for approval previews so users never mistake fallback for a sandbox. */
+export function formatIsolationPreviewTag(
+  isolation: ExecutionIsolation,
+): string {
+  return isolation.level === "os" && isolation.verified
+    ? "OS sandboxed"
+    : "UNSANDBOXED — runs with full user OS permissions";
+}
+
+function envLimit(
+  env: Record<string, string | undefined>,
+  name: string,
+): number | undefined {
+  const raw = env[name];
+  if (!raw) return undefined;
+  const value = Number(raw);
+  return Number.isFinite(value) && value > 0 ? value : undefined;
+}
+
+/** Build ExecutionLimits merged with optional CHAMP_EXEC_* resource caps from env. */
+export function executionLimitsFromEnv(
+  timeoutMs: number,
+  maxOutputBytes: number,
+  env: Record<string, string | undefined> = process.env,
+): ExecutionLimits {
+  return {
+    timeoutMs,
+    maxOutputBytes,
+    memoryMb: envLimit(env, "CHAMP_EXEC_MEMORY_MB"),
+    cpuSeconds: envLimit(env, "CHAMP_EXEC_CPU_SECONDS"),
+    fileSizeMb: envLimit(env, "CHAMP_EXEC_FILE_SIZE_MB"),
+  };
 }
