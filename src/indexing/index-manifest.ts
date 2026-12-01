@@ -7,6 +7,7 @@
  * file itself is only a cache of vectors; the manifest is the source of truth.
  */
 import * as crypto from "crypto";
+import * as fs from "fs";
 import * as fsp from "fs/promises";
 import * as path from "path";
 import type { ChampConfig } from "../config/config-loader";
@@ -62,6 +63,17 @@ export function ignoreFingerprint(patterns: readonly string[]): string {
 }
 
 export function manifestPathFor(indexPath: string): string {
+  try {
+    if (fs.lstatSync(indexPath).isSymbolicLink()) {
+      const sibling = path.join(
+        path.dirname(fs.realpathSync(indexPath)),
+        "manifest.json",
+      );
+      if (fs.existsSync(sibling)) return sibling;
+    }
+  } catch {
+    // Missing index: callers still want the legacy sidecar path.
+  }
   return `${indexPath}.manifest.json`;
 }
 

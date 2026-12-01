@@ -20,6 +20,8 @@ import type { MetricsCollector } from "../observability/metrics-collector";
 import { ContextWindowManager } from "../providers/context-manager";
 import { createContextSummariser } from "../providers/context-summariser";
 import { truncateToolOutput } from "../utils/tool-output-budget";
+import { SecretScanner } from "../safety/secret-scanner";
+import { PromptGuard } from "../safety/prompt-guard";
 import { executionStatus, type ExecutionStatus } from "./execution-status";
 
 export interface ToolLoopResult {
@@ -89,6 +91,8 @@ export class ToolCallingLoop {
 
     // Build tool definitions from the scoped registry
     const toolDefs = this.toolRegistry.getDefinitions();
+    const secretScanner = new SecretScanner();
+    const promptGuard = new PromptGuard();
 
     // One extra no-tools turn lets the model consume the results of the final
     // tool iteration instead of returning text written before those results.
@@ -120,16 +124,43 @@ export class ToolCallingLoop {
         args: Record<string, unknown>;
       }> = [];
 
-      // Accumulation state for streaming tool call arguments
-      let currentToolCallId: string | undefined;
-      let currentToolName: string | undefined;
-      let currentToolArgs = "";
+      // One accumulator per tool-call id. Providers interleave parallel
+      // tool_call_delta events; a single set of variables mixes their JSON.
+      const openToolCalls = new Map<
+        string,
+        { id: string; name: string; args: string }
+      >();
+      const finishedToolCallIds = new Set<string>();
       // Malformed tool calls captured for corrective feedback (#106)
       const malformedToolCalls: Array<{
         id: string;
         name: string;
         reason: string;
       }> = [];
+      const sealToolCall = (
+        id: string,
+        name: string,
+        rawArgs: string,
+      ): void => {
+        if (finishedToolCallIds.has(id)) return;
+        finishedToolCallIds.add(id);
+        openToolCalls.delete(id);
+        try {
+          pendingToolCalls.push({
+            id,
+            name,
+            args: rawArgs
+              ? (JSON.parse(rawArgs) as Record<string, unknown>)
+              : {},
+          });
+        } catch {
+          malformedToolCalls.push({
+            id,
+            name,
+            reason: rawArgs.slice(0, 120),
+          });
+        }
+      };
 
       try {
         // Check response cache before calling the API (Fix 8)
@@ -183,44 +214,38 @@ export class ToolCallingLoop {
             iterText += delta.text;
             onChunk?.(delta.text);
           } else if (delta.type === "tool_call_start" && delta.toolCall) {
-            currentToolCallId = delta.toolCall.id ?? `call_${Date.now()}`;
-            currentToolName = delta.toolCall.name;
+            const id =
+              delta.toolCall.id ??
+              `call_${Date.now()}_${openToolCalls.size + finishedToolCallIds.size}`;
+            const name = delta.toolCall.name;
             // Arguments may be fully populated in the start delta (Ollama native)
             // or accumulated via tool_call_delta (Claude / OpenAI)
             const startArgs = delta.toolCall.arguments;
             if (startArgs && Object.keys(startArgs).length > 0) {
-              pendingToolCalls.push({
-                id: currentToolCallId,
-                name: currentToolName,
-                args: startArgs,
+              if (!finishedToolCallIds.has(id)) {
+                finishedToolCallIds.add(id);
+                openToolCalls.delete(id);
+                pendingToolCalls.push({ id, name, args: startArgs });
+              }
+            } else if (!finishedToolCallIds.has(id)) {
+              const existing = openToolCalls.get(id);
+              openToolCalls.set(id, {
+                id,
+                name: name || existing?.name || "",
+                args: existing?.args ?? "",
               });
-              currentToolCallId = undefined;
-              currentToolName = undefined;
-              currentToolArgs = "";
             }
           } else if (delta.type === "tool_call_delta") {
-            currentToolArgs += delta.argumentsDelta ?? "";
+            const slot = openToolCalls.get(delta.toolCallId);
+            if (slot) slot.args += delta.argumentsDelta ?? "";
           } else if (delta.type === "tool_call_end") {
-            // Flush accumulated args if we have a pending tool call
-            if (currentToolCallId && currentToolName) {
-              try {
-                pendingToolCalls.push({
-                  id: currentToolCallId,
-                  name: currentToolName,
-                  args: currentToolArgs ? JSON.parse(currentToolArgs) : {},
-                });
-              } catch {
-                // Malformed args — record for corrective feedback instead
-                // of silently dropping (issue #106).
-                malformedToolCalls.push({
-                  id: currentToolCallId,
-                  name: currentToolName,
-                  reason: currentToolArgs.slice(0, 120),
-                });
+            if (delta.toolCallId) {
+              const slot = openToolCalls.get(delta.toolCallId);
+              if (slot) sealToolCall(slot.id, slot.name, slot.args);
+            } else {
+              for (const slot of [...openToolCalls.values()]) {
+                sealToolCall(slot.id, slot.name, slot.args);
               }
-              currentToolCallId = undefined;
-              currentToolName = undefined;
-              currentToolArgs = "";
             }
           } else if (delta.type === "error") {
             iterError = delta.error;
@@ -238,6 +263,9 @@ export class ToolCallingLoop {
             }
             break;
           }
+        }
+        for (const slot of openToolCalls.values()) {
+          sealToolCall(slot.id, slot.name, slot.args);
         }
       } catch (err) {
         return {
@@ -378,10 +406,15 @@ export class ToolCallingLoop {
             tc.args,
             this.context,
           );
-          renderedOutput =
+          const rawOutput =
             typeof result.output === "string"
               ? result.output
               : JSON.stringify(result.output ?? "");
+          const secretScan = secretScanner.scan(rawOutput);
+          const injectionCheck = promptGuard.check(secretScan.redacted);
+          renderedOutput = injectionCheck.safe
+            ? secretScan.redacted
+            : `[Tool output blocked — possible prompt injection in ${tc.name} output (${injectionCheck.category ?? "unknown"})]`;
           toolSuccess = result.success;
           if (!result.success) toolFailures++;
         } catch (err) {

@@ -126,12 +126,61 @@ describe("AgentController", () => {
     mockProvider = createMockProvider(Array(50).fill(toolCallResponse));
     mockToolRegistry = createMockToolRegistry();
     controller = new AgentController(mockProvider, mockToolRegistry);
+    const streamed: string[] = [];
+    controller.onStreamDelta((delta) => {
+      if (delta.type === "text" && delta.text) streamed.push(delta.text);
+    });
 
-    const result = await controller.processMessage("Do something");
+    await controller.processMessage("Do something");
     // Should stop after max iterations (default 25)
     const executeCalls = (mockToolRegistry.execute as ReturnType<typeof vi.fn>)
       .mock.calls;
     expect(executeCalls.length).toBeLessThanOrEqual(25);
+    expect(streamed.join("")).toContain("25-iteration limit");
+  });
+
+  it("warns only when the iteration cap is actually exhausted", async () => {
+    const toolThenStop: StreamDelta[][] = [
+      [
+        {
+          type: "tool_call_start",
+          toolCall: { id: "c1", name: "read_file", arguments: { path: "x" } },
+        },
+        { type: "tool_call_end" },
+        { type: "done", usage: { inputTokens: 1, outputTokens: 1 } },
+      ],
+      [{ type: "done", usage: { inputTokens: 1, outputTokens: 1 } }],
+    ];
+    mockProvider = createMockProvider(toolThenStop);
+    mockToolRegistry = createMockToolRegistry();
+    controller = new AgentController(mockProvider, mockToolRegistry);
+    const stopped = await controller.processMessage("read", {
+      maxIterations: 5,
+    });
+    expect(stopped.toolCalls).toHaveLength(1);
+    expect(stopped.text).not.toContain("iteration limit");
+
+    const withText: StreamDelta[] = [
+      { type: "text", text: "still working" },
+      {
+        type: "tool_call_start",
+        toolCall: { id: "c1", name: "read_file", arguments: { path: "x" } },
+      },
+      { type: "tool_call_end" },
+      { type: "done", usage: { inputTokens: 1, outputTokens: 1 } },
+    ];
+    mockProvider = createMockProvider([withText, withText]);
+    mockToolRegistry = createMockToolRegistry();
+    controller = new AgentController(mockProvider, mockToolRegistry);
+    const texts: string[] = [];
+    controller.onStreamDelta((delta) => {
+      if (delta.type === "text" && delta.text) texts.push(delta.text);
+    });
+    const exhausted = await controller.processMessage("keep going", {
+      maxIterations: 2,
+    });
+    expect(exhausted.text).toContain("still working");
+    expect(texts.join("")).toContain("2-iteration limit");
   });
 
   it("should handle abort signal", async () => {

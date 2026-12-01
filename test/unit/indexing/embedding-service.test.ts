@@ -1,6 +1,9 @@
 /**
  * TDD: Tests for EmbeddingService — calls LLM embedding endpoints.
  */
+import * as fs from "fs/promises";
+import * as os from "os";
+import * as path from "path";
 import { describe, it, expect, vi, beforeEach } from "vitest";
 import {
   EmbeddingService,
@@ -166,5 +169,30 @@ describe("EmbeddingService", () => {
       const callUrl = mockFetchFn.mock.calls[0][0] as string;
       expect(callUrl).toBe("https://api.openai.com/embeddings");
     });
+  });
+
+  it("writes the embedding cache under a path-safe filename", async () => {
+    const home = await fs.mkdtemp(path.join(os.tmpdir(), "champ-embed-home-"));
+    const previous = process.env.CHAMP_HOME;
+    process.env.CHAMP_HOME = home;
+    try {
+      mockFetch({ embedding: [0.1, 0.2, 0.3] });
+      const svc = new EmbeddingService("ollama", {
+        baseUrl: "http://localhost:11434",
+        model: "../escape/model",
+      });
+      await svc.embed("hello");
+      await svc.saveCache();
+      const cacheDir = path.join(home, ".champ", "embed-cache");
+      const names = await fs.readdir(cacheDir);
+      expect(names).toEqual([expect.stringMatching(/^[a-f0-9]{64}\.bin$/)]);
+      await expect(
+        fs.access(path.join(home, ".champ", "escape")),
+      ).rejects.toThrow();
+    } finally {
+      if (previous === undefined) delete process.env.CHAMP_HOME;
+      else process.env.CHAMP_HOME = previous;
+      await fs.rm(home, { recursive: true, force: true });
+    }
   });
 });

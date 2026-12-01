@@ -119,7 +119,12 @@ export class IndexingService {
   initialize(options: { force?: boolean } = {}): Promise<IndexingStats | null> {
     if (options.force) this.indexingPromise = null;
     if (this.indexingPromise) return this.indexingPromise;
-    this.indexingPromise = this._initialize(options.force === true);
+    this.indexingPromise = this._initialize(options.force === true).catch(
+      (err: unknown) => {
+        this.indexingPromise = null;
+        throw err;
+      },
+    );
     return this.indexingPromise;
   }
 
@@ -400,12 +405,15 @@ export class IndexingService {
       `Champ: indexed ${filesIndexed} files, ${result.indexed} chunks (${result.failed} failed)`,
     );
 
-    const manifest = this.buildManifest(staged, nextFileStates);
-    try {
-      await this.replaceIndexFiles(staged, manifest);
-    } catch (err) {
-      console.warn(`Champ: could not persist index: ${failureReason(err)}`);
+    if (result.failed > 0) {
+      const first = result.failures[0]?.reason ?? "unknown error";
+      throw new Error(
+        `Refusing to publish an incomplete index (${result.failed} failure${result.failed === 1 ? "" : "s"}): ${first}`,
+      );
     }
+
+    const manifest = this.buildManifest(staged, nextFileStates);
+    await this.replaceIndexFiles(staged, manifest);
     this.vectorStore.replaceAll(staged.entries());
     this.fileStates = nextFileStates;
     this.manifestComplete = true;
@@ -519,27 +527,58 @@ export class IndexingService {
   }
 
   /**
-   * Publish a fully built index and its manifest via temp files + renames.
-   * On any failure the previous index and manifest remain in place.
+   * Publish the index and its manifest together. Both files are written into
+   * a new directory, then one symlink rename makes that pair current. A crash
+   * before the rename leaves the previous pair in place.
    */
   private async replaceIndexFiles(
     store: VectorStore,
     manifest: IndexManifest,
   ): Promise<void> {
     const indexPath = this.indexCachePath();
-    const manifestPath = manifestPathFor(indexPath);
+    const dir = path.dirname(indexPath);
+    const base = path.basename(indexPath);
     const suffix = `${process.pid}-${crypto.randomUUID()}`;
-    const tmpIndex = `${indexPath}.tmp-${suffix}`;
-    const tmpManifest = `${manifestPath}.tmp-${suffix}`;
+    const bundle = path.join(dir, `.${base}.bundle-${suffix}`);
+    const linkTmp = path.join(dir, `.${base}.link-${suffix}`);
     try {
-      await store.saveAtomic(tmpIndex);
-      await writeManifestFile(tmpManifest, manifest);
-      await fsp.rename(tmpIndex, indexPath);
-      await fsp.rename(tmpManifest, manifestPath);
+      await fsp.mkdir(bundle, { recursive: true });
+      await store.saveAtomic(path.join(bundle, "index"));
+      await writeManifestFile(path.join(bundle, "manifest.json"), manifest);
+      await fsp.symlink(path.join(bundle, "index"), linkTmp);
+      await fsp.rename(linkTmp, indexPath);
+      const sidecar = `${indexPath}.manifest.json`;
+      const sidecarStat = await fsp.lstat(sidecar).catch(() => null);
+      if (sidecarStat?.isFile()) await fsp.unlink(sidecar);
+      await this.removeStaleBundles(dir, base, bundle);
     } catch (err) {
-      await Promise.allSettled([fsp.unlink(tmpIndex), fsp.unlink(tmpManifest)]);
+      await Promise.allSettled([
+        fsp.rm(bundle, { recursive: true, force: true }),
+        fsp.unlink(linkTmp),
+      ]);
       throw err;
     }
+  }
+
+  private async removeStaleBundles(
+    dir: string,
+    base: string,
+    current: string,
+  ): Promise<void> {
+    const prefix = `.${base}.bundle-`;
+    let names: string[];
+    try {
+      names = await fsp.readdir(dir);
+    } catch {
+      return;
+    }
+    await Promise.all(
+      names
+        .filter((name) => name.startsWith(prefix))
+        .map((name) => path.join(dir, name))
+        .filter((full) => full !== current)
+        .map((full) => fsp.rm(full, { recursive: true, force: true })),
+    );
   }
 
   private async saveIndex(): Promise<void> {
@@ -705,9 +744,25 @@ export class IndexingService {
   /** Remove the persisted index and its manifest. */
   async invalidateIndex(): Promise<void> {
     const indexPath = this.indexCachePath();
+    const dir = path.dirname(indexPath);
+    const base = path.basename(indexPath);
+    const manifest = manifestPathFor(indexPath);
+    let bundle: string | undefined;
+    try {
+      if ((await fsp.lstat(indexPath)).isSymbolicLink()) {
+        bundle = path.dirname(await fsp.realpath(indexPath));
+      }
+    } catch {
+      bundle = undefined;
+    }
     await Promise.allSettled([
       fsp.unlink(indexPath),
-      fsp.unlink(manifestPathFor(indexPath)),
+      fsp.unlink(manifest),
+      fsp.unlink(`${indexPath}.manifest.json`),
+      bundle
+        ? fsp.rm(bundle, { recursive: true, force: true })
+        : Promise.resolve(),
+      this.removeStaleBundles(dir, base, ""),
     ]);
     this.fileStates.clear();
     this.manifestComplete = false;
@@ -760,8 +815,10 @@ export class IndexingService {
         entries = (await fsp.readdir(dir, {
           withFileTypes: true,
         })) as import("fs").Dirent[];
-      } catch {
-        return;
+      } catch (err) {
+        throw new Error(
+          `Cannot read directory "${dir}": ${failureReason(err)}`,
+        );
       }
 
       for (const entry of entries) {

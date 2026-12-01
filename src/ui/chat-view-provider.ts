@@ -19,6 +19,7 @@ import {
   type AgentController,
   PromptInjectionError,
 } from "../agent/agent-controller";
+import { normalizeConfiguredMaxIterations } from "../agent/max-iterations";
 import { executeTerminalCommand } from "./terminal-execution";
 import { assertComplete } from "../checkpoints/checkpoint-manager";
 import {
@@ -1051,6 +1052,11 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
     try {
       if (generation !== this.sessionGeneration) return;
       await this.agent.processMessage(enrichedContent, {
+        maxIterations: normalizeConfiguredMaxIterations(
+          vscode.workspace
+            .getConfiguration("champ")
+            .get<number>("maxIterations"),
+        ),
         abortSignal: controller.signal,
         requestApproval: this.buildApprovalCallback(),
         policy: this.policy,

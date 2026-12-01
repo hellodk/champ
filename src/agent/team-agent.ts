@@ -329,6 +329,17 @@ export class TeamAgent implements Agent {
       text = result.text;
       usage = result.usage;
       error = result.error;
+      // A loop can fail tool calls and still return text with no `error`.
+      // That status must not become a successful agent result.
+      if (!error && result.status && result.status !== "success") {
+        const failures = result.toolFailures ?? 0;
+        error =
+          result.status === "cancelled"
+            ? "Aborted"
+            : failures > 0
+              ? `${failures} tool call${failures === 1 ? "" : "s"} failed`
+              : `execution status ${result.status}`;
+      }
     } else {
       // LLM-only path (no tools). The abort signal comes from the team
       // runner's per-agent timeout / the user's stop request — without it a

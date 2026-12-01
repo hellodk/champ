@@ -912,6 +912,9 @@ export class AgentController {
       let compactionsCount = 0;
       let totalFailovers = 0;
       let iterationRan = false;
+      // Set only when an iteration finishes still expecting another model
+      // turn and no iterations remain. An early break is not exhaustion.
+      let loopExhausted = false;
       for (let iteration = 0; iteration < maxIterations; iteration++) {
         if (options.abortSignal?.aborted) break;
         iterationRan = true;
@@ -1805,6 +1808,9 @@ export class AgentController {
             });
           }
         }
+        if (iteration === maxIterations - 1) {
+          loopExhausted = true;
+        }
       }
 
       // Flush all staged file edits to disk atomically now that the turn is
@@ -1830,18 +1836,18 @@ export class AgentController {
         }
       }
 
-      // Warn the user if the loop was cut short by the iteration cap.
-      if (iterationRan && !hadError && !options.abortSignal?.aborted) {
-        // If the loop ran maxIterations without breaking early (no-tool-call
-        // break), the for-loop simply exhausted — notify the user.
-        const reachedCap =
-          collectedToolCalls.length > 0 && collectedText.join("").trim() === "";
-        if (reachedCap) {
-          this.emit({
-            type: "text",
-            text: `\n\n⚠️ Reached the ${maxIterations}-iteration limit. The task may be incomplete — try continuing with a follow-up message.`,
-          });
-        }
+      // Warn only when the loop actually used every iteration. Empty text
+      // after a tool call is a normal stop, not evidence of the cap.
+      if (
+        loopExhausted &&
+        iterationRan &&
+        !hadError &&
+        !options.abortSignal?.aborted
+      ) {
+        this.emit({
+          type: "text",
+          text: `\n\n⚠️ Reached the ${maxIterations}-iteration limit. The task may be incomplete — try continuing with a follow-up message.`,
+        });
       }
 
       // Finalize analytics for this processMessage call

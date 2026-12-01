@@ -296,6 +296,76 @@ describe("IndexingService atomic re-index", () => {
       fsp.access(manifestPathFor(cachePath)),
     ).resolves.toBeUndefined();
   });
+
+  it("does not publish a full index when an embedding fails", async () => {
+    const { root, cache, file } = await workspace();
+    const { svc, inner } = makeService(root, cache);
+    const indexPath = (inner["indexCachePath"] as () => string).call(inner);
+    const oldBytes = Buffer.from("previous-index");
+    await fsp.writeFile(indexPath, oldBytes);
+    vi.spyOn(EmbeddingService.prototype, "loadCache").mockResolvedValue();
+    vi.spyOn(EmbeddingService.prototype, "saveCache").mockResolvedValue();
+    vi.spyOn(EmbeddingService.prototype, "embed").mockImplementation(
+      async (text: string) => {
+        if (text === "ping") return new Float32Array([1, 0, 0]);
+        throw new Error("embedding 503 failed");
+      },
+    );
+
+    await expect(svc.initialize({ force: true })).rejects.toThrow(
+      /incomplete index/,
+    );
+    expect(await fsp.readFile(indexPath)).toEqual(oldBytes);
+  });
+
+  it("does not publish a full index when a directory cannot be read", async () => {
+    const { root, cache } = await workspace();
+    const hidden = path.join(root, "hidden");
+    await fsp.mkdir(hidden);
+    await fsp.writeFile(path.join(hidden, "b.ts"), "export const b = 1;\n");
+    await fsp.chmod(hidden, 0o000);
+    const { svc } = makeService(root, cache);
+    vi.spyOn(EmbeddingService.prototype, "loadCache").mockResolvedValue();
+    vi.spyOn(EmbeddingService.prototype, "saveCache").mockResolvedValue();
+    vi.spyOn(EmbeddingService.prototype, "embed").mockResolvedValue(
+      new Float32Array([1, 0, 0]),
+    );
+    try {
+      await expect(svc.initialize({ force: true })).rejects.toThrow(
+        /Cannot read directory/,
+      );
+    } finally {
+      await fsp.chmod(hidden, 0o755);
+    }
+  });
+
+  it("publishes the index and manifest as one directory generation", async () => {
+    const { root, cache, file } = await workspace();
+    const { svc, inner } = makeService(root, cache);
+    const chunks: FakeChunk[] = [
+      {
+        filePath: file,
+        text: "new chunk A",
+        chunkText: "new chunk A",
+        startLine: 1,
+        endLine: 1,
+        chunkType: "function",
+      },
+    ];
+    const { indexPath, store } = await seedOldIndex(inner, file);
+    injectReadyService(
+      inner,
+      { embed: async () => new Float32Array([0, 1, 0]) },
+      chunks,
+      store,
+    );
+    await svc.reindexFile(file);
+    const indexStat = await fsp.lstat(indexPath);
+    expect(indexStat.isSymbolicLink()).toBe(true);
+    const indexReal = await fsp.realpath(indexPath);
+    const manifestReal = await fsp.realpath(manifestPathFor(indexPath));
+    expect(path.dirname(indexReal)).toBe(path.dirname(manifestReal));
+  });
 });
 
 describe("EmbeddingService identity, timeout and dimension validation", () => {

@@ -34,10 +34,28 @@ const SUBAGENT_TOOLS = new Set([
  */
 function splitShellCommand(command: string): string[] {
   const segments: string[] = [];
+  collectShellSegments(command, segments, new Set());
+  return segments;
+}
+
+/**
+ * Split on separators outside quotes, and also pull out commands that run
+ * inside `$()` and backticks (including inside double quotes). Single quotes
+ * suppress substitution, matching the shell.
+ */
+function collectShellSegments(
+  command: string,
+  segments: string[],
+  seen: Set<string>,
+): void {
+  if (seen.has(command)) return;
+  seen.add(command);
+  const substitutions: string[] = [];
   let current = "";
   let quote: "'" | '"' | null = null;
   let escaped = false;
-  for (const char of command) {
+  for (let i = 0; i < command.length; i++) {
+    const char = command[i];
     if (escaped) {
       current += char;
       escaped = false;
@@ -48,9 +66,21 @@ function splitShellCommand(command: string): string[] {
       escaped = true;
       continue;
     }
-    if (quote) {
+    if (quote === "'") {
       current += char;
-      if (char === quote) quote = null;
+      if (char === "'") quote = null;
+      continue;
+    }
+    const substitution = readCommandSubstitution(command, i);
+    if (substitution) {
+      substitutions.push(substitution.inner);
+      current += " ";
+      i = substitution.end;
+      continue;
+    }
+    if (quote === '"') {
+      current += char;
+      if (char === '"') quote = null;
       continue;
     }
     if (char === "'" || char === '"') {
@@ -66,7 +96,70 @@ function splitShellCommand(command: string): string[] {
     current += char;
   }
   if (current.trim()) segments.push(current.trim());
-  return segments;
+  for (const inner of substitutions) {
+    collectShellSegments(inner, segments, seen);
+  }
+}
+
+function readCommandSubstitution(
+  command: string,
+  start: number,
+): { inner: string; end: number } | null {
+  if (command[start] === "`") {
+    let inner = "";
+    for (let i = start + 1; i < command.length; i++) {
+      if (command[i] === "\\" && i + 1 < command.length) {
+        inner += command[i + 1];
+        i++;
+        continue;
+      }
+      if (command[i] === "`") return { inner, end: i };
+      inner += command[i];
+    }
+    return null;
+  }
+  // `$(...)` runs a command. `$((...))` is arithmetic, not a command.
+  if (
+    command[start] !== "$" ||
+    command[start + 1] !== "(" ||
+    command[start + 2] === "("
+  ) {
+    return null;
+  }
+  const end = matchParen(command, start + 1);
+  if (end < 0) return null;
+  return { inner: command.slice(start + 2, end), end };
+}
+
+function matchParen(command: string, openIndex: number): number {
+  let depth = 0;
+  let quote: "'" | '"' | null = null;
+  let escaped = false;
+  for (let i = openIndex; i < command.length; i++) {
+    const char = command[i];
+    if (escaped) {
+      escaped = false;
+      continue;
+    }
+    if (char === "\\" && quote !== "'") {
+      escaped = true;
+      continue;
+    }
+    if (quote) {
+      if (char === quote) quote = null;
+      continue;
+    }
+    if (char === "'" || char === '"') {
+      quote = char;
+      continue;
+    }
+    if (char === "(") depth++;
+    else if (char === ")") {
+      depth--;
+      if (depth === 0) return i;
+    }
+  }
+  return -1;
 }
 
 /** MCP adapters name tools `mcp_{server}_{tool}`; check each server prefix. */
@@ -248,6 +341,20 @@ export class ToolRegistry {
 
   register(tool: Tool): void {
     this.tools.set(tool.name, tool);
+  }
+
+  /**
+   * Registry containing only the named tools, with the same middleware
+   * pipeline. Team runs use this so audit and other wrappers are not dropped.
+   */
+  scoped(names: readonly string[]): ToolRegistry {
+    const next = new ToolRegistry();
+    next.middlewares = [...this.middlewares];
+    for (const name of names) {
+      const tool = this.tools.get(name);
+      if (tool) next.register(tool);
+    }
+    return next;
   }
 
   unregister(name: string): void {

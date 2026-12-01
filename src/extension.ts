@@ -85,6 +85,7 @@ import { BudgetEnforcer } from "./config/budget";
 import { FileBudgetLedger } from "./config/budget-ledger";
 import { createPolicyEngine } from "./policy/engine";
 import { parseOptionalPermissionProfile } from "./policy/profiles";
+import { normalizeConfiguredMaxIterations } from "./agent/max-iterations";
 import {
   FIRST_RUN_COMPLETE_KEY,
   ONBOARDING_DISMISSED_KEY,
@@ -129,6 +130,7 @@ import { WorkflowPanel } from "./ui/workflow-panel";
 import { applyHunks, splitIntoHunks } from "./utils/diff-utils";
 import { TeamLoader } from "./agent/team-loader";
 import { TeamRunner, type PauseSignal } from "./agent/team-runner";
+import { teamRunControls } from "./agent/team-run-controls";
 import { TeamPanel } from "./ui/team-panel";
 import { TeamBuilderPanel } from "./ui/team-builder-panel";
 import { RulesEditorPanel } from "./ui/rules-editor-panel";
@@ -451,6 +453,33 @@ export async function activate(
   void checkpointManager?.waitForLoad().catch((err: unknown) => {
     console.warn("[Champ] CheckpointManager initialization failed:", err);
   });
+
+  const beforeTeamMutation = checkpointManager
+    ? async (paths: string[]) => {
+        const created = await checkpointManager.create(
+          `auto: before team mutation (${new Date().toISOString()})`,
+          paths,
+        );
+        assertComplete(created);
+      }
+    : undefined;
+
+  const hostTeamControls = (
+    requestApproval?: Parameters<typeof teamRunControls>[0]["requestApproval"],
+  ) =>
+    teamRunControls({
+      permissionProfile: parseOptionalPermissionProfile(
+        vscode.workspace.getConfiguration("champ").get("permissionProfile"),
+        "champ.permissionProfile",
+      ),
+      yoloMode: vscode.workspace
+        .getConfiguration("champ")
+        .get<boolean>("yoloMode", false),
+      policy: policyEngine,
+      auditLog,
+      onBeforeMutation: beforeTeamMutation,
+      requestApproval,
+    });
 
   workflowStore = workspaceRoot ? new WorkflowStore(workspaceRoot) : undefined;
   teamRunStore = workspaceRoot ? new TeamRunStore(workspaceRoot) : undefined;
@@ -1438,6 +1467,11 @@ export async function activate(
           try {
             await controller.processMessage(request.prompt, {
               abortSignal: abort.signal,
+              maxIterations: normalizeConfiguredMaxIterations(
+                vscode.workspace
+                  .getConfiguration("champ")
+                  .get<number>("maxIterations"),
+              ),
               permissionProfile: parseOptionalPermissionProfile(
                 vscode.workspace
                   .getConfiguration("champ")
@@ -3001,7 +3035,6 @@ export async function activate(
           abortSignal: abortController.signal,
           pauseSignal,
           teamRunStore,
-          auditLog,
           onBlocked: (agentId, _reason) =>
             new Promise((resolve) => {
               blockedResolvers.set(agentId, resolve);
@@ -3016,6 +3049,14 @@ export async function activate(
             );
             return choice === "Approve";
           },
+          ...hostTeamControls(async (description, _agentId, preview) => {
+            const choice = await vscode.window.showWarningMessage(
+              description,
+              { modal: true, detail: preview?.content?.slice(0, 1500) },
+              "Approve",
+            );
+            return choice === "Approve";
+          }),
           onEvent: (event) => {
             if (event.type === "state_update" || event.type === "complete") {
               panel.update(event.state);
@@ -3365,7 +3406,14 @@ export async function activate(
             workspaceRoot,
             abortSignal: rerunAbortController.signal,
             teamRunStore,
-            auditLog,
+            ...hostTeamControls(async (description, _agentId, preview) => {
+              const choice = await vscode.window.showWarningMessage(
+                description,
+                { modal: true, detail: preview?.content?.slice(0, 1500) },
+                "Approve",
+              );
+              return choice === "Approve";
+            }),
             onEvent: (event) => {
               if (event.type === "state_update" || event.type === "complete") {
                 rerunPanel.update(event.state);
@@ -5020,8 +5068,7 @@ export async function activate(
         workspaceRoot: workspaceRoot ?? "",
         teamRunStore,
         runId,
-        auditLog,
-        executionContext: { policy: policyEngine, auditLog },
+        ...hostTeamControls(),
       });
       return { runId };
     },

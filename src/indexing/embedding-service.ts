@@ -64,6 +64,18 @@ export function embeddingCacheIdentity(
   return `${provider}:${config.model}:${sha256(JSON.stringify(identity))}`;
 }
 
+/**
+ * Path-safe cache filename. The identity string contains the raw model id,
+ * which may include `/` or `..`. The hash already covers that identity.
+ */
+export function embeddingCacheFileName(
+  provider: EmbeddingProvider,
+  config: Pick<EmbeddingConfig, "baseUrl" | "model" | "dimensions" | "options">,
+  resolvedDimension?: number | null,
+): string {
+  return `${sha256(embeddingCacheIdentity(provider, config, resolvedDimension))}.bin`;
+}
+
 export class EmbeddingService {
   private dimensions: number | null = null;
   /** LRU cache: most-recently-used at the end, evict from front. */
@@ -191,27 +203,31 @@ export class EmbeddingService {
   async loadCache(): Promise<void> {
     try {
       const cacheDir = path.join(champConfigDir(), "embed-cache");
-      const identity = embeddingCacheIdentity(this.provider, this.config);
-      // New identity-scoped file, then legacy model-only files.
+      const fileName = embeddingCacheFileName(this.provider, this.config);
+      // Hashed identity file, then legacy model-only files.
       try {
-        await this.loadCacheBin(path.join(cacheDir, `${identity}.bin`), false);
+        await this.loadCacheBin(path.join(cacheDir, fileName), false);
         return;
       } catch {
         // Fall through to legacy formats.
       }
-      try {
-        await this.loadCacheBin(
-          path.join(cacheDir, `${this.config.model}.bin`),
-          true,
-        );
-        return;
-      } catch {
-        // Fall through to legacy JSON format.
+      const legacyModel = /^[A-Za-z0-9._-]{1,128}$/.test(this.config.model)
+        ? this.config.model
+        : "";
+      if (legacyModel) {
+        try {
+          await this.loadCacheBin(
+            path.join(cacheDir, `${legacyModel}.bin`),
+            true,
+          );
+          return;
+        } catch {
+          // Fall through to legacy JSON format.
+        }
       }
-      const raw = await fs.readFile(
-        path.join(cacheDir, `${this.config.model}.json`),
-        "utf-8",
-      );
+      const raw = legacyModel
+        ? await fs.readFile(path.join(cacheDir, `${legacyModel}.json`), "utf-8")
+        : await Promise.reject(new Error("no legacy cache"));
       const entries = JSON.parse(raw) as Array<[string, number[]]>;
       this.loadCacheEntries(
         entries.map(([key, arr]) => ({ key: this.remapLegacyKey(key), arr })),
@@ -292,7 +308,7 @@ export class EmbeddingService {
       await fs.mkdir(cacheDir, { recursive: true });
       const binPath = path.join(
         cacheDir,
-        `${embeddingCacheIdentity(this.provider, this.config)}.bin`,
+        embeddingCacheFileName(this.provider, this.config),
       );
       const dim = this.dimensions ?? 0;
       if (dim === 0 || this.cache.size === 0) return;
