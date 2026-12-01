@@ -335,7 +335,11 @@ describe("runUpdateCommand from git", () => {
         h.deps,
       );
       expect(code).toBe(0);
-      expect(h.out.join("")).toContain("Updated champ to 2.1.0");
+      expect(h.err.join("")).toContain("champ: installed 2.0.2");
+      expect(h.err.join("")).toContain(
+        "[champ] updating champ: 2.0.2 -> 2.1.0",
+      );
+      expect(h.out.join("")).toContain("Updated champ: 2.0.2 -> 2.1.0.");
       const add = h.calls.find(
         (c) =>
           c.file === "pnpm" && c.args.includes("add") && c.args.includes("-g"),
@@ -459,7 +463,12 @@ describe("released tarball updates", () => {
         { ...h.deps, fetchFn: release.fetchFn },
       );
       expect(code, h.err.join("")).toBe(0);
-      expect(h.out.join("")).toContain("Updated champ to 2.2.0 (v2.2.0)");
+      expect(h.err.join("")).toContain("champ: installed 2.0.2");
+      expect(h.err.join("")).toContain("champ: latest    2.2.0 (v2.2.0)");
+      expect(h.err.join("")).toContain(
+        "[champ] updating champ: 2.0.2 -> 2.2.0",
+      );
+      expect(h.out.join("")).toContain("Updated champ: 2.0.2 -> 2.2.0.");
       expect(h.calls.some((c) => c.args[0] === "clone")).toBe(false);
       expect(h.calls.some((c) => c.args[0] === "esbuild.mjs")).toBe(false);
     } finally {
@@ -534,6 +543,46 @@ describe("released tarball updates", () => {
       );
       expect(code).toBe(0);
       expect(h.calls.some((c) => c.args[0] === "clone")).toBe(true);
+    } finally {
+      h.cleanup();
+    }
+  });
+
+  it("reports up to date when stable release matches installed version", async () => {
+    const h = makeHarness({ publicKeyPem, installedVersion: "2.2.0" });
+    const release = signedReleaseFetch("2.2.0", key);
+    try {
+      const code = await runUpdateCommand(
+        { check: false, force: false },
+        { ...h.deps, fetchFn: release.fetchFn },
+      );
+      expect(code).toBe(0);
+      expect(h.out.join("")).toContain(
+        "Already up to date: champ 2.2.0 (v2.2.0). No download needed.",
+      );
+      expect(h.err.join("")).toContain("champ: installed 2.2.0");
+      expect(h.err.join("")).toContain("champ: latest    2.2.0 (v2.2.0)");
+      expect(h.calls.some((c) => c.args.includes("add"))).toBe(false);
+      expect(h.calls.some((c) => c.args[0] === "clone")).toBe(false);
+    } finally {
+      h.cleanup();
+    }
+  });
+
+  it("reinstalls when stable release matches installed version with --force", async () => {
+    const h = makeHarness({ publicKeyPem, installedVersion: "2.2.0" });
+    const release = signedReleaseFetch("2.2.0", key);
+    try {
+      const code = await runUpdateCommand(
+        { check: false, force: true },
+        { ...h.deps, fetchFn: release.fetchFn },
+      );
+      expect(code, h.err.join("")).toBe(0);
+      expect(h.err.join("")).toContain(
+        "[champ] reinstalling champ 2.2.0 (v2.2.0)",
+      );
+      expect(h.out.join("")).toContain("Reinstalled champ 2.2.0 (v2.2.0).");
+      expect(h.calls.some((c) => c.args.includes("add"))).toBe(true);
     } finally {
       h.cleanup();
     }
