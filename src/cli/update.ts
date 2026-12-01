@@ -523,19 +523,41 @@ export async function runUpdateCommand(
         return 1;
       }
 
+      const sameVersion =
+        target !== null && compareSemver(target.version, currentVersion) === 0;
+
+      if (target) {
+        stderr(`champ: installed ${currentVersion}\n`);
+        stderr(`champ: latest    ${target.version} (${target.tag})\n`);
+      }
+
+      if (target && sameVersion && !options.force) {
+        stdout(
+          `Already up to date: champ ${currentVersion} (${target.tag}). No download needed.\n`,
+        );
+        return 0;
+      }
+
       if (
         target &&
         (options.force || compareSemver(target.version, currentVersion) > 0)
       ) {
         if (options.check) {
           stdout(
-            `Update available: champ ${currentVersion} -> ${target.version} (${target.tag}). Run 'champ update' to install.\n`,
+            options.force && sameVersion
+              ? `Already at latest: champ ${currentVersion} (${target.tag}). Run 'champ update --force' to reinstall.\n`
+              : `Update available: champ ${currentVersion} -> ${target.version} (${target.tag}). Run 'champ update' to install.\n`,
           );
           return 0;
         }
 
         const releaseDir = mkdtemp(path.join(tmpdir(), "champ-release-"));
         try {
+          stderr(
+            options.force && sameVersion
+              ? `[champ] reinstalling champ ${target.version} (${target.tag})...\n`
+              : `[champ] updating champ: ${currentVersion} -> ${target.version}...\n`,
+          );
           stderr(
             `[champ] downloading ${target.assetName} from ${target.tag}...\n`,
           );
@@ -584,7 +606,11 @@ export async function runUpdateCommand(
             stdout,
             stderr,
           });
-          stdout(`Updated champ to ${target.version} (${target.tag}).\n`);
+          stdout(
+            options.force && sameVersion
+              ? `Reinstalled champ ${target.version} (${target.tag}).\n`
+              : `Updated champ: ${currentVersion} -> ${target.version}.\n`,
+          );
           return 0;
         } catch (err) {
           stderr(`champ: release install failed: ${formatExecError(err)}\n`);
@@ -610,6 +636,10 @@ export async function runUpdateCommand(
   }
 
   const targetRef = options.ref ?? "HEAD";
+  stderr(
+    `champ: installed ${currentVersion}${currentCommit !== "unknown" ? ` (${currentCommit.slice(0, 7)})` : ""}\n`,
+  );
+
   let remoteFullSha = "";
   try {
     const lsOut = exec("git", ["ls-remote", repoUrl, targetRef], {
@@ -630,6 +660,7 @@ export async function runUpdateCommand(
     return 1;
   }
   const remoteShortSha = remoteFullSha.slice(0, 7);
+  stderr(`champ: target    ${targetRef} (${remoteShortSha})\n`);
 
   if (
     !options.check &&
@@ -637,7 +668,7 @@ export async function runUpdateCommand(
     sameCommitPrefix(currentCommit, remoteFullSha)
   ) {
     stdout(
-      `Already up to date: champ ${currentVersion} (${remoteShortSha}).\n`,
+      `Already up to date: champ ${currentVersion} (${remoteShortSha}). No download needed.\n`,
     );
     return 0;
   }
@@ -694,18 +725,26 @@ export async function runUpdateCommand(
           `Current: champ ${currentVersion}; remote: ${targetVersion} (${headShort}). Run 'champ update' to install.\n`,
         );
       } else {
-        stdout(`Already up to date: champ ${currentVersion} (${headShort}).\n`);
+        stdout(
+          `Already up to date: champ ${currentVersion} (${headShort}). No download needed.\n`,
+        );
       }
       return 0;
     }
 
     if (!options.force && versionCmp === 0 && sameCommit) {
-      stdout(`Already up to date: champ ${currentVersion} (${headShort}).\n`);
+      stdout(
+        `Already up to date: champ ${currentVersion} (${headShort}). No download needed.\n`,
+      );
       return 0;
     }
 
+    const reinstalling =
+      options.force && versionCmp === 0 && (sameCommit || !commitKnown);
     stderr(
-      `[champ] building champ ${targetVersion} (${headShort}) [${currentVersion} -> ${targetVersion}]...\n`,
+      reinstalling
+        ? `[champ] reinstalling champ ${targetVersion} (${headShort})...\n`
+        : `[champ] updating champ: ${currentVersion} -> ${targetVersion} (${headShort})...\n`,
     );
     try {
       const pnpm = resolvePnpmCommand(exec, cloneDir);
@@ -756,7 +795,11 @@ export async function runUpdateCommand(
       return 1;
     }
 
-    stdout(`Updated champ to ${targetVersion} (${headShort}).\n`);
+    stdout(
+      reinstalling
+        ? `Reinstalled champ ${targetVersion} (${headShort}).\n`
+        : `Updated champ: ${currentVersion} -> ${targetVersion}.\n`,
+    );
     return 0;
   } finally {
     rm(workDir, { recursive: true, force: true });
