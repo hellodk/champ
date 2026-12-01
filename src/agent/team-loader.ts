@@ -32,15 +32,6 @@ const VALID_TOOLS = new Set([
   "generate_diagram",
 ]);
 
-/** Checkpoint filenames are `checkpoint-<id>.json` inside the run directory. */
-export function assertPathSafeAgentId(id: string): void {
-  if (!/^[A-Za-z0-9_-]{1,128}$/.test(id)) {
-    throw new Error(
-      `Agent id "${id}" is not path-safe. Use 1-128 characters from [A-Za-z0-9_-].`,
-    );
-  }
-}
-
 function parseMaxParallel(value: unknown): number {
   if (value === undefined) return DEFAULT_EXECUTION.maxParallel;
   const n = typeof value === "number" ? value : Number(value);
@@ -60,6 +51,40 @@ const DEFAULT_EXECUTION: TeamExecutionConfig = {
   checkpoints: true,
   mode: "auto",
 };
+
+/** Identifiers are used as single filename segments for checkpoints. */
+export const SAFE_TEAM_ID = /^[A-Za-z0-9_-]+$/;
+
+export function assertSafeTeamId(value: string, label: string): void {
+  if (!SAFE_TEAM_ID.test(value)) {
+    throw new Error(
+      `${label} "${value}" must contain only letters, digits, "_" or "-"`,
+    );
+  }
+  const resolved = path.resolve(value);
+  if (resolved !== path.join(path.dirname(resolved), value)) {
+    throw new Error(`${label} "${value}" is not a safe path segment`);
+  }
+}
+
+function validateExecutionNumber(
+  name: string,
+  value: number,
+  min: number,
+  max: number,
+  integer: boolean,
+): void {
+  if (
+    !Number.isFinite(value) ||
+    value < min ||
+    value > max ||
+    (integer && !Number.isInteger(value))
+  ) {
+    throw new Error(
+      `execution.${name} must be ${integer ? "an integer " : "a number "}between ${min} and ${max}, got ${value}`,
+    );
+  }
+}
 
 export class TeamLoader {
   constructor(private readonly workspaceRoot: string) {}
@@ -123,7 +148,7 @@ export class TeamLoader {
       const id = String(a.id ?? "").trim();
       if (!id)
         throw new Error(`Agent at index ${i} is missing required 'id' field`);
-      assertPathSafeAgentId(id);
+      assertSafeTeamId(id, `Agent ID at index ${i}`);
       if (ids.has(id))
         throw new Error(`Duplicate agent ID "${id}" in team "${name}"`);
       ids.add(id);
@@ -236,6 +261,32 @@ export class TeamLoader {
           ? Number(execRaw.maxDynamicAgents)
           : undefined,
     };
+
+    validateExecutionNumber("maxParallel", execution.maxParallel, 1, 32, true);
+    validateExecutionNumber(
+      "totalTokenBudget",
+      execution.totalTokenBudget,
+      0,
+      Number.MAX_SAFE_INTEGER,
+      false,
+    );
+    validateExecutionNumber(
+      "timeoutSeconds",
+      execution.timeoutSeconds,
+      1,
+      86_400,
+      false,
+    );
+    validateExecutionNumber("retries", execution.retries, 0, 20, true);
+    if (execution.maxDynamicAgents !== undefined) {
+      validateExecutionNumber(
+        "maxDynamicAgents",
+        execution.maxDynamicAgents,
+        0,
+        100,
+        true,
+      );
+    }
 
     // Validate execution.mode
     const VALID_EXEC_MODES_SET = new Set(["auto", "safe", "supervised"]);

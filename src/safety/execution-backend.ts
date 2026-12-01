@@ -389,6 +389,7 @@ export interface LocalBackendOptions {
   baseEnv?: Record<string, string | undefined>;
   spawn?: SpawnFn;
   commandExists?: CommandExistsFn;
+  requireIsolation?: "none" | "os";
 }
 
 export class LocalExecutionBackend implements ExecutionBackend {
@@ -398,12 +399,14 @@ export class LocalExecutionBackend implements ExecutionBackend {
   private readonly baseEnv: Record<string, string | undefined>;
   private readonly spawnFn: SpawnFn;
   private readonly commandExists?: CommandExistsFn;
+  private readonly requireIsolation?: "none" | "os";
 
   constructor(opts: LocalBackendOptions = {}) {
     this.platform = opts.platform ?? process.platform;
     this.baseEnv = opts.baseEnv ?? process.env;
     this.spawnFn = opts.spawn ?? spawn;
     this.commandExists = opts.commandExists;
+    this.requireIsolation = opts.requireIsolation;
     this.isolation = {
       // A detached process group is not OS isolation: the child still has
       // ambient filesystem and credential access.
@@ -424,6 +427,13 @@ export class LocalExecutionBackend implements ExecutionBackend {
   async execute(request: ExecutionRequest): Promise<ExecutionResult> {
     const invalid = validateRequest(request);
     if (invalid) return failure(invalid, this.isolation);
+
+    if (this.requireIsolation === "os" && !request.allowNetwork) {
+      return failure(
+        "cannot enforce allowNetwork: false on non-isolated backend when isolation is required",
+        this.isolation,
+      );
+    }
 
     const argv = argvFor(request);
     const wrapped = withResourceLimits(
@@ -465,6 +475,7 @@ export class BubblewrapExecutionBackend implements ExecutionBackend {
   private readonly spawnFn: SpawnFn;
   private readonly allowFallback: boolean;
   private readonly commandExists?: CommandExistsFn;
+  private readonly requireIsolation?: "none" | "os";
 
   constructor(opts: BubblewrapBackendOptions = {}) {
     this.platform = opts.platform ?? process.platform;
@@ -472,12 +483,20 @@ export class BubblewrapExecutionBackend implements ExecutionBackend {
     this.spawnFn = opts.spawn ?? spawn;
     this.allowFallback = opts.allowFallback ?? false;
     this.commandExists = opts.commandExists;
+    this.requireIsolation = opts.requireIsolation;
     this.isolation = probeBubblewrap(this.platform, opts);
   }
 
   async execute(request: ExecutionRequest): Promise<ExecutionResult> {
     const invalid = validateRequest(request);
     if (invalid) return failure(invalid, this.isolation);
+
+    if (this.requireIsolation === "os" && !request.allowNetwork) {
+      return failure(
+        "cannot enforce allowNetwork: false on non-isolated backend when isolation is required",
+        this.isolation,
+      );
+    }
     if (this.isolation.level !== "os") {
       if (!this.allowFallback) {
         return failure(

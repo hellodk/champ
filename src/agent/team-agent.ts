@@ -299,6 +299,8 @@ export class TeamAgent implements Agent {
     let text: string;
     let usage: { inputTokens: number; outputTokens: number };
     let error: string | undefined;
+    let loopStatus: import("./agents/types").AgentOutput["status"];
+    let toolFailures = 0;
 
     if (this.toolRegistry && this.def.tools.length > 0) {
       // Use tool-calling loop when agent has tools
@@ -330,16 +332,8 @@ export class TeamAgent implements Agent {
       usage = result.usage;
       error = result.error;
       // A loop can fail tool calls and still return text with no `error`.
-      // That status must not become a successful agent result.
-      if (!error && result.status && result.status !== "success") {
-        const failures = result.toolFailures ?? 0;
-        error =
-          result.status === "cancelled"
-            ? "Aborted"
-            : failures > 0
-              ? `${failures} tool call${failures === 1 ? "" : "s"} failed`
-              : `execution status ${result.status}`;
-      }
+      loopStatus = result.status;
+      toolFailures = result.toolFailures ?? 0;
     } else {
       // LLM-only path (no tools). The abort signal comes from the team
       // runner's per-agent timeout / the user's stop request — without it a
@@ -429,9 +423,14 @@ export class TeamAgent implements Agent {
       );
     }
 
+    const hasFailures =
+      toolFailures > 0 ||
+      (loopStatus !== undefined && loopStatus !== "success");
     const agentOutput: AgentOutput = {
-      success: true,
+      success: !hasFailures,
       output: finalOutput,
+      status: loopStatus ?? (hasFailures ? "partial" : "success"),
+      toolFailures,
     };
 
     memory.setOutput(this.def.outputKey, agentOutput);

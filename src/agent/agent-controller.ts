@@ -129,7 +129,8 @@ export interface RoutingObserver {
   onFailover?(event: RoutingFailoverEvent): void;
 }
 
-const DEFAULT_MAX_ITERATIONS = 25;
+import { DEFAULT_MAX_ITERATIONS } from "./iteration-constants";
+export { DEFAULT_MAX_ITERATIONS };
 /** First reduction step for an oversized repo map (issue #176). */
 const REDUCED_REPO_MAP_CHARS = 4000;
 
@@ -914,7 +915,7 @@ export class AgentController {
       let iterationRan = false;
       // Set only when an iteration finishes still expecting another model
       // turn and no iterations remain. An early break is not exhaustion.
-      let loopExhausted = false;
+      let hitIterationCap = false;
       for (let iteration = 0; iteration < maxIterations; iteration++) {
         if (options.abortSignal?.aborted) break;
         iterationRan = true;
@@ -1809,7 +1810,7 @@ export class AgentController {
           }
         }
         if (iteration === maxIterations - 1) {
-          loopExhausted = true;
+          hitIterationCap = true;
         }
       }
 
@@ -1839,7 +1840,7 @@ export class AgentController {
       // Warn only when the loop actually used every iteration. Empty text
       // after a tool call is a normal stop, not evidence of the cap.
       if (
-        loopExhausted &&
+        hitIterationCap &&
         iterationRan &&
         !hadError &&
         !options.abortSignal?.aborted

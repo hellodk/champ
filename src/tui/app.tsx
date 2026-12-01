@@ -13,10 +13,10 @@ import {
   useReducer,
   useRef,
   useState,
-  type ComponentProps,
   type ReactNode,
 } from "react";
-import { Box as InkBox, render, Text as InkText, useApp, useInput } from "ink";
+import { render, useApp, useInput } from "ink";
+import { Box, Text } from "./ink-style";
 import {
   initialTuiState,
   tuiReducer,
@@ -387,43 +387,6 @@ interface ApprovalRequest {
 function truncate(text: string, width: number): string {
   const flat = text.replace(/\s+/g, " ").trim();
   return flat.length <= width ? flat : `${flat.slice(0, width - 1)}…`;
-}
-
-function noColorRequested(): boolean {
-  return Boolean(process.env.NO_COLOR && process.env.NO_COLOR !== "0");
-}
-
-/** Ink still emits bold/dim SGR with empty colours, so strip style props. */
-function Text({
-  bold,
-  dimColor,
-  italic,
-  underline,
-  strikethrough,
-  inverse,
-  color,
-  backgroundColor,
-  ...rest
-}: ComponentProps<typeof InkText>) {
-  if (noColorRequested()) return <InkText {...rest} />;
-  return (
-    <InkText
-      bold={bold}
-      dimColor={dimColor}
-      italic={italic}
-      underline={underline}
-      strikethrough={strikethrough}
-      inverse={inverse}
-      color={color}
-      backgroundColor={backgroundColor}
-      {...rest}
-    />
-  );
-}
-
-function Box({ borderColor, ...rest }: ComponentProps<typeof InkBox>) {
-  if (noColorRequested()) return <InkBox {...rest} />;
-  return <InkBox borderColor={borderColor} {...rest} />;
 }
 
 function sanitizePaste(text: string): string {

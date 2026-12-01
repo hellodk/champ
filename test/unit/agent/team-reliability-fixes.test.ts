@@ -263,7 +263,8 @@ describe("team tool-call reliability", () => {
       new SharedMemory(),
     );
     expect(output.success).toBe(false);
-    expect(output.error).toMatch(/tool call/i);
+    expect(output.status).not.toBe("success");
+    expect(output.toolFailures).toBeGreaterThan(0);
   });
 });
 

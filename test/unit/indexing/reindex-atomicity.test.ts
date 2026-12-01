@@ -16,6 +16,8 @@ import {
   INDEX_MANIFEST_VERSION,
   checkManifestFreshness,
   ignoreFingerprint,
+  generationPointerPath,
+  generationsDirFor,
   manifestPathFor,
   writeIndexManifest,
 } from "@/indexing/index-manifest";
@@ -360,11 +362,12 @@ describe("IndexingService atomic re-index", () => {
       store,
     );
     await svc.reindexFile(file);
-    const indexStat = await fsp.lstat(indexPath);
-    expect(indexStat.isSymbolicLink()).toBe(true);
-    const indexReal = await fsp.realpath(indexPath);
-    const manifestReal = await fsp.realpath(manifestPathFor(indexPath));
-    expect(path.dirname(indexReal)).toBe(path.dirname(manifestReal));
+    const generation = (
+      await fsp.readFile(generationPointerPath(indexPath), "utf8")
+    ).trim();
+    const generationDir = path.join(generationsDirFor(indexPath), generation);
+    await fsp.access(path.join(generationDir, "index.idx"));
+    await fsp.access(path.join(generationDir, "manifest.json"));
   });
 });
 

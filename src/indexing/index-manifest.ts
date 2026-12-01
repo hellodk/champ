@@ -77,12 +77,42 @@ export function manifestPathFor(indexPath: string): string {
   return `${indexPath}.manifest.json`;
 }
 
+export function generationPointerPath(indexPath: string): string {
+  return `${indexPath}.current`;
+}
+
+export function generationsDirFor(indexPath: string): string {
+  return `${indexPath}.generations`;
+}
+
 export function readIndexManifest(
   indexPath: string,
 ): Promise<IndexManifest | null> {
   return (async () => {
     try {
-      const raw = await fsp.readFile(manifestPathFor(indexPath), "utf8");
+      let targetPath = manifestPathFor(indexPath);
+      try {
+        const pointerPath = generationPointerPath(indexPath);
+        const genId = (await fsp.readFile(pointerPath, "utf8")).trim();
+        if (genId) {
+          const genManifest = path.join(
+            generationsDirFor(indexPath),
+            genId,
+            "manifest.json",
+          );
+          if (
+            await fsp
+              .stat(genManifest)
+              .then(() => true)
+              .catch(() => false)
+          ) {
+            targetPath = genManifest;
+          }
+        }
+      } catch {
+        // No generation pointer, use direct manifest file
+      }
+      const raw = await fsp.readFile(targetPath, "utf8");
       const parsed = JSON.parse(raw) as Partial<IndexManifest>;
       if (
         parsed.version !== INDEX_MANIFEST_VERSION ||

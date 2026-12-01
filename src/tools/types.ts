@@ -84,6 +84,7 @@ export interface ToolResult {
     exitCode?: number;
     stderr?: string;
     testsSummary?: { passed: number; failed: number; skipped: number };
+    isolation?: unknown;
   };
 }
 

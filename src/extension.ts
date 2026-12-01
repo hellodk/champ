@@ -81,7 +81,7 @@ import type { LLMProvider, StreamDelta } from "./providers/types";
 import type { AvailableProviderModel, WorkflowHistoryRun } from "./ui/messages";
 import { SAMPLE_CONFIGS } from "./config/sample-configs";
 import { estimateCost } from "./config/token-cost";
-import { BudgetEnforcer } from "./config/budget";
+import { BudgetEnforcer, quoteCost } from "./config/budget";
 import { FileBudgetLedger } from "./config/budget-ledger";
 import { createPolicyEngine } from "./policy/engine";
 import { parseOptionalPermissionProfile } from "./policy/profiles";
@@ -130,7 +130,6 @@ import { WorkflowPanel } from "./ui/workflow-panel";
 import { applyHunks, splitIntoHunks } from "./utils/diff-utils";
 import { TeamLoader } from "./agent/team-loader";
 import { TeamRunner, type PauseSignal } from "./agent/team-runner";
-import { teamRunControls } from "./agent/team-run-controls";
 import { TeamPanel } from "./ui/team-panel";
 import { TeamBuilderPanel } from "./ui/team-builder-panel";
 import { RulesEditorPanel } from "./ui/rules-editor-panel";
@@ -247,6 +246,96 @@ let teamLoader: TeamLoader | undefined;
 
 // Track active run counts per team name for concurrent run titling.
 const activeRunCounts = new Map<string, number>();
+
+export function createTeamRunOptionsBuilder(
+  policy: import("./policy/engine").PolicyEngine,
+  audit: import("./observability/audit-log").AuditLog,
+  onBeforeMutation?: (paths: string[]) => Promise<void>,
+) {
+  return function buildTeamRunOptions(
+    base: Partial<import("./agent/team-runner").TeamRunOptions>,
+  ): import("./agent/team-runner").TeamRunOptions {
+    const cfg = vscode.workspace.getConfiguration("champ");
+    const permissionProfile =
+      cfg.get<import("./policy/profiles").PermissionProfile>(
+        "permissionProfile",
+      );
+
+    const defaultApproval = async (
+      description: string,
+      agentId: string,
+      preview?: { type: "diff" | "command"; content: string; label?: string },
+    ): Promise<boolean> => {
+      const yolo = cfg.get<boolean>("yoloMode", false);
+      if (yolo) return true;
+      const choice = await vscode.window.showInformationMessage(
+        `[Team agent "${agentId}"] Approval required: ${description}`,
+        preview?.content
+          ? { modal: true, detail: preview.content.slice(0, 1500) }
+          : { modal: true },
+        "Approve",
+        "Deny",
+      );
+      return choice === "Approve";
+    };
+
+    return {
+      ...base,
+      permissionProfile: base.permissionProfile ?? permissionProfile,
+      requestApproval: base.requestApproval ?? defaultApproval,
+      auditLog: base.auditLog ?? audit,
+      executionContext: {
+        policy,
+        auditLog: base.auditLog ?? audit,
+        onBeforeMutation,
+        ...base.executionContext,
+      },
+    };
+  };
+}
+
+export function estimateTeamCost(
+  team: import("./agent/team-definition").TeamDefinition,
+): {
+  agentCount: number;
+  estimatedTokens: number;
+  estimatedCostUsd: string;
+} {
+  const AVG_INPUT_PER_AGENT = 2500;
+  const AVG_OUTPUT_PER_AGENT = 500;
+  const agentCount = team.agents.length;
+  const estimatedTokens =
+    agentCount * (AVG_INPUT_PER_AGENT + AVG_OUTPUT_PER_AGENT);
+
+  let totalCost = 0;
+  let hasUnknown = false;
+  for (const agent of team.agents) {
+    const rawModel = agent.model || team.defaults.model || "";
+    const provider = rawModel.includes("/")
+      ? rawModel.split("/")[0]
+      : "anthropic";
+    const model = rawModel.includes("/")
+      ? rawModel.split("/").slice(1).join("/")
+      : rawModel;
+    const quote = quoteCost(
+      provider,
+      model,
+      AVG_INPUT_PER_AGENT,
+      AVG_OUTPUT_PER_AGENT,
+    );
+    if (quote.usd !== null && quote.known) {
+      totalCost += quote.usd;
+    } else {
+      hasUnknown = true;
+    }
+  }
+  const estimatedCostUsd = hasUnknown
+    ? "unknown"
+    : totalCost < 0.01
+      ? "< $0.01"
+      : `~$${totalCost.toFixed(2)}`;
+  return { agentCount, estimatedTokens, estimatedCostUsd };
+}
 
 /**
  * Eagerly trigger the semantic index on extension activation so search is
@@ -414,22 +503,6 @@ export async function activate(
     console.warn("[Champ] AuditLog initialization failed:", err);
   });
 
-  function estimateTeamCost(
-    team: import("./agent/team-definition").TeamDefinition,
-  ): {
-    agentCount: number;
-    estimatedTokens: number;
-    estimatedCostUsd: string;
-  } {
-    const AVG_TOKENS_PER_AGENT = 3000;
-    const agentCount = team.agents.length;
-    const estimatedTokens = agentCount * AVG_TOKENS_PER_AGENT;
-    const costUsd = (estimatedTokens / 1000) * 0.003;
-    const estimatedCostUsd =
-      costUsd < 0.01 ? "< $0.01" : `~$${costUsd.toFixed(2)}`;
-    return { agentCount, estimatedTokens, estimatedCostUsd };
-  }
-
   const rulesEngine = new RulesEngine(workspaceRoot ?? "");
 
   // Skip workspace-local memory bank if the workspace IS the home directory
@@ -464,22 +537,11 @@ export async function activate(
       }
     : undefined;
 
-  const hostTeamControls = (
-    requestApproval?: Parameters<typeof teamRunControls>[0]["requestApproval"],
-  ) =>
-    teamRunControls({
-      permissionProfile: parseOptionalPermissionProfile(
-        vscode.workspace.getConfiguration("champ").get("permissionProfile"),
-        "champ.permissionProfile",
-      ),
-      yoloMode: vscode.workspace
-        .getConfiguration("champ")
-        .get<boolean>("yoloMode", false),
-      policy: policyEngine,
-      auditLog,
-      onBeforeMutation: beforeTeamMutation,
-      requestApproval,
-    });
+  const buildTeamRunOptions = createTeamRunOptionsBuilder(
+    policyEngine,
+    auditLog,
+    beforeTeamMutation,
+  );
 
   workflowStore = workspaceRoot ? new WorkflowStore(workspaceRoot) : undefined;
   teamRunStore = workspaceRoot ? new TeamRunStore(workspaceRoot) : undefined;
@@ -3030,54 +3092,53 @@ export async function activate(
           }
         });
 
-        void runner.run(selectedTeam, userRequest, provider, toolRegistry, {
-          workspaceRoot,
-          abortSignal: abortController.signal,
-          pauseSignal,
-          teamRunStore,
-          onBlocked: (agentId, _reason) =>
-            new Promise((resolve) => {
-              blockedResolvers.set(agentId, resolve);
-            }),
-          onApprovalRequired: async (agentName: string) => {
-            if (selectedTeam!.execution.mode === "auto") return true;
-            const choice = await vscode.window.showInformationMessage(
-              `Agent Teams: approve "${agentName}" to run?`,
-              { modal: false },
-              "Approve",
-              "Skip",
-            );
-            return choice === "Approve";
-          },
-          ...hostTeamControls(async (description, _agentId, preview) => {
-            const choice = await vscode.window.showWarningMessage(
-              description,
-              { modal: true, detail: preview?.content?.slice(0, 1500) },
-              "Approve",
-            );
-            return choice === "Approve";
-          }),
-          onEvent: (event) => {
-            if (event.type === "state_update" || event.type === "complete") {
-              panel.update(event.state);
-            } else if (event.type === "agent_stream") {
-              panel.streamChunk(event.agentId, event.chunk);
-            } else if (event.type === "error") {
-              void vscode.window.showErrorMessage(
-                `Team run failed: ${event.message}`,
+        void runner.run(
+          selectedTeam,
+          userRequest,
+          provider,
+          toolRegistry,
+          buildTeamRunOptions({
+            workspaceRoot,
+            abortSignal: abortController.signal,
+            pauseSignal,
+            teamRunStore,
+            onBlocked: (agentId, _reason) =>
+              new Promise((resolve) => {
+                blockedResolvers.set(agentId, resolve);
+              }),
+            onApprovalRequired: async (agentName: string) => {
+              if (selectedTeam!.execution.mode === "auto") return true;
+              const choice = await vscode.window.showInformationMessage(
+                `Agent Teams: approve "${agentName}" to run?`,
+                { modal: false },
+                "Approve",
+                "Skip",
               );
-              panel.update(event.state);
-            }
-            if (event.type === "complete" || event.type === "error") {
-              const currentCount = activeRunCounts.get(selectedTeam!.name) ?? 1;
-              if (currentCount <= 1) {
-                activeRunCounts.delete(selectedTeam!.name);
-              } else {
-                activeRunCounts.set(selectedTeam!.name, currentCount - 1);
+              return choice === "Approve";
+            },
+            onEvent: (event) => {
+              if (event.type === "state_update" || event.type === "complete") {
+                panel.update(event.state);
+              } else if (event.type === "agent_stream") {
+                panel.streamChunk(event.agentId, event.chunk);
+              } else if (event.type === "error") {
+                void vscode.window.showErrorMessage(
+                  `Team run failed: ${event.message}`,
+                );
+                panel.update(event.state);
               }
-            }
-          },
-        });
+              if (event.type === "complete" || event.type === "error") {
+                const currentCount =
+                  activeRunCounts.get(selectedTeam!.name) ?? 1;
+                if (currentCount <= 1) {
+                  activeRunCounts.delete(selectedTeam!.name);
+                } else {
+                  activeRunCounts.set(selectedTeam!.name, currentCount - 1);
+                }
+              }
+            },
+          }),
+        );
       },
     ),
     vscode.commands.registerCommand("champ.listTeams", async () => {
@@ -3304,7 +3365,7 @@ export async function activate(
             workspaceRoot,
             provider,
             toolRegistry,
-            {
+            buildTeamRunOptions({
               workspaceRoot,
               abortSignal: abortController.signal,
               teamRunStore,
@@ -3320,7 +3381,7 @@ export async function activate(
                   panel.update(event.state);
                 }
               },
-            },
+            }),
           )
           .catch((err: Error) => {
             void vscode.window.showErrorMessage(
@@ -3402,18 +3463,10 @@ export async function activate(
           record.state.userRequest,
           provider,
           toolRegistry,
-          {
+          buildTeamRunOptions({
             workspaceRoot,
             abortSignal: rerunAbortController.signal,
             teamRunStore,
-            ...hostTeamControls(async (description, _agentId, preview) => {
-              const choice = await vscode.window.showWarningMessage(
-                description,
-                { modal: true, detail: preview?.content?.slice(0, 1500) },
-                "Approve",
-              );
-              return choice === "Approve";
-            }),
             onEvent: (event) => {
               if (event.type === "state_update" || event.type === "complete") {
                 rerunPanel.update(event.state);
@@ -3428,7 +3481,7 @@ export async function activate(
                 rerunPanel.update(event.state);
               }
             },
-          },
+          }),
         );
       },
     ),
@@ -5064,12 +5117,17 @@ export async function activate(
         throw new Error("No provider configured");
       const runId = `api-${Date.now().toString(36)}`;
       const runner = teamRunner!;
-      void runner.run(team, task, provider, toolRegistry, {
-        workspaceRoot: workspaceRoot ?? "",
-        teamRunStore,
-        runId,
-        ...hostTeamControls(),
-      });
+      void runner.run(
+        team,
+        task,
+        provider,
+        toolRegistry,
+        buildTeamRunOptions({
+          workspaceRoot: workspaceRoot ?? "",
+          teamRunStore,
+          runId,
+        }),
+      );
       return { runId };
     },
     onGetRun: async (runId) => {

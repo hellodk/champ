@@ -191,7 +191,9 @@ agents:
     role: role
     systemPrompt: prompt
 `.trim();
-    expect(() => loader.parseYaml(yaml, "test.yaml")).toThrow(/path-safe/);
+    expect(() => loader.parseYaml(yaml, "test.yaml")).toThrow(
+      /safe path segment|letters, digits/,
+    );
   });
 
   it.each([0, -1, "nope"])("rejects maxParallel value %s", (maxParallel) => {

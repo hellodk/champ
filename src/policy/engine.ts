@@ -144,6 +144,17 @@ export class PolicyEngine {
   rulesFor(scope: PolicyScope): PolicyRule[] {
     return [...this.layers[scope]];
   }
+
+  hasDenyRules(kind?: PolicyKind): boolean {
+    for (const scope of SCOPES) {
+      for (const rule of this.layers[scope]) {
+        if (rule.decision === "DENY" && (!kind || rule.kind === kind)) {
+          return true;
+        }
+      }
+    }
+    return false;
+  }
 }
 
 /** Read a JSON policy file. Missing, malformed or invalid entries are ignored. */

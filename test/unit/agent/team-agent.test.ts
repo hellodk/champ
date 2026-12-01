@@ -381,11 +381,11 @@ describe("TeamAgent — requestApproval callback", () => {
     expect(firstCall[0].length).toBeGreaterThan(0);
   });
 
-  it("auto-approves when no callback provided (backward compat)", async () => {
+  it("denies approval-required tools by default when no callback provided (#105)", async () => {
     const fakeProvider = makeToolProvider("noop_tool", {});
     const registry = makeToolRegistry(true);
 
-    // No 6th argument — backward compat path
+    // No 6th argument — backward compat path defaults to deny-by-default for safety
     const agent = new TeamAgent(
       toolAgentDef,
       fakeProvider as any,
@@ -396,11 +396,12 @@ describe("TeamAgent — requestApproval callback", () => {
     );
 
     const memory = new SharedMemory();
-    // Should not throw — tool should execute, auto-approved via async () => true
+    // Deny-by-default denies approval-required tools, setting toolFailures and success: false
     const output = await agent.execute(
       { userRequest: "run the tool", context: [] },
       memory,
     );
-    expect(output.success).toBe(true);
+    expect(output.success).toBe(false);
+    expect(output.toolFailures).toBe(1);
   });
 });
