@@ -45,7 +45,7 @@ Champ ships as a standalone CLI (`champ`) for terminals, CI, and remote machines
 curl -fsSL https://raw.githubusercontent.com/hellodk/champ/master/install.sh | bash
 ```
 
-**If `raw.githubusercontent.com` is blocked**, download the installer from the latest GitHub Release asset instead:
+**Download the installer from the latest GitHub Release asset instead:**
 
 ```bash
 curl -fsSL https://github.com/hellodk/champ/releases/latest/download/install.sh | bash
