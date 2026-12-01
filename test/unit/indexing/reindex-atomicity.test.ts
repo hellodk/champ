@@ -320,26 +320,29 @@ describe("IndexingService atomic re-index", () => {
     expect(await fsp.readFile(indexPath)).toEqual(oldBytes);
   });
 
-  it("does not publish a full index when a directory cannot be read", async () => {
-    const { root, cache } = await workspace();
-    const hidden = path.join(root, "hidden");
-    await fsp.mkdir(hidden);
-    await fsp.writeFile(path.join(hidden, "b.ts"), "export const b = 1;\n");
-    await fsp.chmod(hidden, 0o000);
-    const { svc } = makeService(root, cache);
-    vi.spyOn(EmbeddingService.prototype, "loadCache").mockResolvedValue();
-    vi.spyOn(EmbeddingService.prototype, "saveCache").mockResolvedValue();
-    vi.spyOn(EmbeddingService.prototype, "embed").mockResolvedValue(
-      new Float32Array([1, 0, 0]),
-    );
-    try {
-      await expect(svc.initialize({ force: true })).rejects.toThrow(
-        /Cannot read directory/,
+  it.skipIf(process.platform === "win32")(
+    "does not publish a full index when a directory cannot be read",
+    async () => {
+      const { root, cache } = await workspace();
+      const hidden = path.join(root, "hidden");
+      await fsp.mkdir(hidden);
+      await fsp.writeFile(path.join(hidden, "b.ts"), "export const b = 1;\n");
+      await fsp.chmod(hidden, 0o000);
+      const { svc } = makeService(root, cache);
+      vi.spyOn(EmbeddingService.prototype, "loadCache").mockResolvedValue();
+      vi.spyOn(EmbeddingService.prototype, "saveCache").mockResolvedValue();
+      vi.spyOn(EmbeddingService.prototype, "embed").mockResolvedValue(
+        new Float32Array([1, 0, 0]),
       );
-    } finally {
-      await fsp.chmod(hidden, 0o755);
-    }
-  });
+      try {
+        await expect(svc.initialize({ force: true })).rejects.toThrow(
+          /Cannot read directory/,
+        );
+      } finally {
+        await fsp.chmod(hidden, 0o755);
+      }
+    },
+  );
 
   it("publishes the index and manifest as one directory generation", async () => {
     const { root, cache, file } = await workspace();
