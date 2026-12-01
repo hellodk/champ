@@ -69,4 +69,46 @@ describe("generate_diagram tool", () => {
     expect(result.success).toBe(false);
     expect(result.output).toContain("not allowed");
   });
+
+  it("rejects symlinks inside the workspace that point outside it", async () => {
+    const base = await fs.mkdtemp(path.join(os.tmpdir(), "champ-diag-sym-"));
+    const ws = path.join(base, "ws");
+    const outsideDir = path.join(base, "outside");
+    await fs.mkdir(ws, { recursive: true });
+    await fs.mkdir(outsideDir, { recursive: true });
+
+    const outsideTarget = path.join(outsideDir, "escaped.md");
+    await fs.symlink(outsideDir, path.join(ws, "link-dir"));
+    await fs.symlink(outsideTarget, path.join(ws, "dangling.md"));
+
+    const wsCtx = { ...ctx, workspaceRoot: ws };
+    try {
+      const viaDir = await generateDiagramTool.execute(
+        {
+          filename: "link-dir/escaped.md",
+          title: "Escape",
+          diagramType: "flowchart",
+          content: "A-->B",
+        },
+        wsCtx,
+      );
+      expect(viaDir.success).toBe(false);
+      expect(viaDir.output).toContain("outside the workspace");
+
+      const viaDangling = await generateDiagramTool.execute(
+        {
+          filename: "dangling.md",
+          title: "Escape",
+          diagramType: "flowchart",
+          content: "A-->B",
+        },
+        wsCtx,
+      );
+      expect(viaDangling.success).toBe(false);
+      expect(viaDangling.output).toContain("outside the workspace");
+      await expect(fs.access(outsideTarget)).rejects.toThrow();
+    } finally {
+      await fs.rm(base, { recursive: true, force: true });
+    }
+  });
 });

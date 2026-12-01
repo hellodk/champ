@@ -2,16 +2,32 @@
  * run_tests tool: runs the project's test suite and returns structured results.
  *
  * Auto-detects the test runner (vitest, jest, pytest, go test, cargo test)
- * from workspace files. Returns pass/fail counts, failed test names, and a
- * summary with the last 50 lines of raw output for debugging.
+ * from workspace files and executes it through ExecutionBackend so isolation,
+ * env allowlisting, resource caps, and process-tree termination apply.
  */
-import { execFile } from "child_process";
-import { promisify } from "util";
 import * as fs from "fs";
 import * as path from "path";
 import type { Tool, ToolResult, ToolExecutionContext } from "./types";
+import {
+  createExecutionBackend,
+  executionBackendOptionsFromEnv,
+  executionLimitsFromEnv,
+  formatIsolationPreviewTag,
+  type ExecutionBackend,
+} from "../safety/execution-backend";
+import { PolicyEngine } from "../policy/engine";
+import { safeCwd } from "../utils/safe-cwd";
 
-const execFileAsync = promisify(execFile);
+const MAX_OUTPUT_BYTES = 512 * 1024;
+const ENV_ALLOWLIST = ["PATH", "HOME", "LANG", "LC_ALL", "TMPDIR"];
+
+let defaultBackend: ExecutionBackend | undefined;
+function getDefaultBackend(): ExecutionBackend {
+  defaultBackend ??= createExecutionBackend(
+    executionBackendOptionsFromEnv(process.env),
+  );
+  return defaultBackend;
+}
 
 const NPM_UNCONFIGURED_TEST_SCRIPT = /no test specified/i;
 
@@ -186,14 +202,24 @@ export const runTestsTool: Tool = {
     },
     required: [],
   },
-  requiresApproval: false,
+  requiresApproval: true,
 
   getPreview(args: Record<string, unknown>) {
     const pattern = args.pattern as string | undefined;
-    const label = pattern
+    let tag = "UNSANDBOXED — runs with full user OS permissions";
+    try {
+      tag = formatIsolationPreviewTag(getDefaultBackend().isolation);
+    } catch {
+      // Conservative label if strict OS isolation fails backend creation.
+    }
+    const content = pattern
       ? `Run tests matching "${pattern}"`
       : "Run test suite";
-    return { type: "command" as const, content: label, label };
+    return {
+      type: "command" as const,
+      content,
+      label: `Run tests (${tag})`,
+    };
   },
 
   async execute(
@@ -213,41 +239,80 @@ export const runTestsTool: Tool = {
     }
     const { cmd, args: cmdArgs } = detected;
     const fullArgs = pattern ? [...cmdArgs, pattern] : [...cmdArgs];
+    const shellCommand = [cmd, ...fullArgs].join(" ");
+
+    const policy =
+      context.policy ??
+      (context.sessionPolicy
+        ? new PolicyEngine({ session: context.sessionPolicy })
+        : undefined);
+    if (policy) {
+      const evaluation = policy.evaluate(
+        { kind: "shell", id: shellCommand, args },
+        { headless: context.headless === true },
+      );
+      if (evaluation.decision === "DENY") {
+        return {
+          success: false,
+          output: `Test command denied by policy (${evaluation.source}): ${evaluation.reason}`,
+        };
+      }
+    }
 
     const runner = cmd === "npx" ? fullArgs[0] : cmd;
+    const cwd = fs.existsSync(context.workspaceRoot)
+      ? context.workspaceRoot
+      : safeCwd();
 
     context.reportProgress(`Running ${runner} tests…\n`);
 
     const start = Date.now();
-    let stdout = "";
-    let stderr = "";
-    let exitCode = 0;
+    const result = await (
+      context.executionBackend ?? getDefaultBackend()
+    ).execute({
+      argv: [cmd, ...fullArgs],
+      cwd,
+      allowedPaths: [cwd],
+      allowNetwork: false,
+      envAllowlist: ENV_ALLOWLIST,
+      env: { TERM: "dumb" },
+      limits: executionLimitsFromEnv(timeoutMs, MAX_OUTPUT_BYTES),
+      abortSignal: context.abortSignal,
+      onOutput: (stream, text) => {
+        if (stream === "stdout") context.reportProgress?.(text);
+      },
+    });
 
-    try {
-      const result = await execFileAsync(cmd, fullArgs, {
-        cwd: context.workspaceRoot,
-        timeout: timeoutMs,
-        maxBuffer: 512 * 1024,
-      });
-      stdout = result.stdout;
-      stderr = result.stderr;
-    } catch (err: unknown) {
-      const e = err as {
-        stdout?: string;
-        stderr?: string;
-        code?: number;
-        killed?: boolean;
+    if (result.timedOut) {
+      return {
+        success: false,
+        output: `Error: Test run timed out after ${timeoutMs / 1000}s`,
+        metadata: {
+          exitCode: -1,
+          isolation: result.isolation,
+        },
       };
-      stdout = e.stdout ?? "";
-      stderr = e.stderr ?? "";
-      exitCode = e.code ?? 1;
-      if (e.killed) {
-        return {
-          success: false,
-          output: `Error: Test run timed out after ${timeoutMs / 1000}s`,
-        };
-      }
     }
+
+    if (
+      result.exitCode === -1 &&
+      !result.stdout.trim() &&
+      result.stderr.trim()
+    ) {
+      return {
+        success: false,
+        output: `Test execution failed: ${result.stderr.trim()}`,
+        metadata: {
+          exitCode: -1,
+          stderr: result.stderr.trim(),
+          isolation: result.isolation,
+        },
+      };
+    }
+
+    const stdout = result.stdout;
+    const stderr = result.stderr;
+    const exitCode = result.exitCode ?? 1;
 
     const duration = `${((Date.now() - start) / 1000).toFixed(1)}s`;
     const combined = `${stdout}\n${stderr}`.trim();
@@ -291,6 +356,7 @@ export const runTestsTool: Tool = {
       metadata: {
         exitCode,
         ...(stderr.trim() ? { stderr: stderr.trim() } : {}),
+        isolation: result.isolation,
         testsSummary: {
           passed: parsed.passed,
           failed: parsed.failed,

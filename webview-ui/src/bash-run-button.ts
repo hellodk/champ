@@ -22,6 +22,9 @@ function getVsCode(): { postMessage: (msg: unknown) => void } {
   return acquireVsCodeApi();
 }
 
+const RUN_BTN_TITLE =
+  "Run this command (sandboxed only when OS isolation is active; otherwise runs with full user OS permissions)";
+
 export function injectRunButtons(): void {
   const codeBlocks = document.querySelectorAll<HTMLElement>(
     'pre > code[class*="language-bash"]:not([data-run-injected]), ' +
@@ -35,7 +38,7 @@ export function injectRunButtons(): void {
 
     const btn = document.createElement("button");
     btn.textContent = "▶ Run";
-    btn.title = "Run this command in the workspace terminal";
+    btn.title = RUN_BTN_TITLE;
     btn.style.cssText = [
       "position:absolute",
       "top:4px",
@@ -114,7 +117,7 @@ export function handleTerminalChunk(msg: {
     const pre = outputDiv.previousElementSibling as HTMLPreElement | null;
     if (pre) {
       const btn = pre.querySelector<HTMLButtonElement>(
-        "button[title='Run this command in the workspace terminal']",
+        `button[title='${RUN_BTN_TITLE}']`,
       );
       if (btn) {
         btn.disabled = false;

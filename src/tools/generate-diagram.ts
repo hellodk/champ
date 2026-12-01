@@ -9,6 +9,7 @@
 import * as path from "path";
 import * as fs from "fs/promises";
 import type { Tool, ToolExecutionContext, ToolResult } from "./types";
+import { resolveInWorkspace } from "../utils/workspace-path";
 
 export const generateDiagramTool: Tool = {
   name: "generate_diagram",
@@ -68,19 +69,13 @@ export const generateDiagramTool: Tool = {
       };
     }
 
-    // Relative paths are resolved against workspaceRoot.
-    // Absolute paths must still fall inside workspaceRoot.
-    const fullPath = path.isAbsolute(filename)
-      ? filename
-      : path.join(ctx.workspaceRoot, filename);
+    // Resolve against workspaceRoot with realpath / symlink containment checks.
+    const fullPath =
+      typeof filename === "string" && filename.trim() !== ""
+        ? resolveInWorkspace(ctx.workspaceRoot, filename)
+        : null;
 
-    // Normalise the root so it always ends with a separator, which prevents
-    // /tmp matching /tmpfoo or similar prefix collisions.
-    const normalizedRoot = ctx.workspaceRoot.endsWith(path.sep)
-      ? ctx.workspaceRoot
-      : ctx.workspaceRoot + path.sep;
-
-    if (!fullPath.startsWith(normalizedRoot)) {
+    if (!fullPath || fullPath === path.resolve(ctx.workspaceRoot)) {
       return {
         success: false,
         output: `Path "${filename}" is outside the workspace — not allowed.`,

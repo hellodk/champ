@@ -3,6 +3,7 @@ import { runTerminalTool } from "../tools/run-terminal";
 import {
   createExecutionBackend,
   executionBackendOptionsFromEnv,
+  formatIsolationNotice,
   type ExecutionBackend,
 } from "../safety/execution-backend";
 import type { ToolExecutionContext, ToolResult } from "../tools/types";
@@ -36,7 +37,7 @@ export async function executeTerminalCommand(
   )();
 
   options.postChunk(
-    `Execution backend: ${backend.isolation.level} (${backend.isolation.reason ?? backend.name}, verified=${backend.isolation.verified}, resourceLimits=${backend.isolation.resourceLimits})\n`,
+    `${formatIsolationNotice(backend.isolation, backend.name)}\n`,
     false,
   );
 

@@ -4,6 +4,7 @@ import * as fs from "fs";
 import * as os from "os";
 import * as path from "path";
 import { GitUtils } from "../../../src/tools/git/git-utils";
+import { gitTool } from "../../../src/tools/git-tool";
 
 describe("GitTool Integration Tests", () => {
   let testRepoPath: string;
@@ -66,6 +67,43 @@ describe("GitTool Integration Tests", () => {
       git("add", "staged.txt");
       expect(await GitUtils.getStagedChanges(testRepoPath)).toContain(
         "staged.txt",
+      );
+    });
+
+    it("git_commit commits only requested files and leaves unrelated staged files in index", async () => {
+      fs.writeFileSync(
+        path.join(testRepoPath, "unrelated.txt"),
+        "keep staged\n",
+      );
+      git("add", "--", "unrelated.txt");
+
+      fs.writeFileSync(path.join(testRepoPath, "target.txt"), "commit me\n");
+      const result = await gitTool.execute(
+        {
+          action: "git_commit",
+          message: "feat: commit target only",
+          files: ["target.txt"],
+        },
+        {
+          workspaceRoot: testRepoPath,
+          abortSignal: new AbortController().signal,
+          reportProgress: () => {},
+          requestApproval: async () => true,
+        },
+      );
+
+      expect(result.success).toBe(true);
+      const committedFiles = execFileSync(
+        "git",
+        ["show", "--name-only", "--format=", "HEAD"],
+        { cwd: testRepoPath, encoding: "utf8" },
+      )
+        .trim()
+        .split("\n")
+        .filter(Boolean);
+      expect(committedFiles).toEqual(["target.txt"]);
+      expect(await GitUtils.getStagedChanges(testRepoPath)).toContain(
+        "unrelated.txt",
       );
     });
 

@@ -12,6 +12,8 @@ import { AdvancedCommandSandbox } from "../safety/advanced-command-sandbox";
 import {
   createExecutionBackend,
   executionBackendOptionsFromEnv,
+  executionLimitsFromEnv,
+  formatIsolationPreviewTag,
   type ExecutionBackend,
 } from "../safety/execution-backend";
 import { PolicyEngine } from "../policy/engine";
@@ -44,14 +46,6 @@ function getDefaultBackend(): ExecutionBackend {
   return defaultBackend;
 }
 
-/** Optional OS-enforced resource caps; a set but invalid value is ignored. */
-function envLimit(name: string): number | undefined {
-  const raw = process.env[name];
-  if (!raw) return undefined;
-  const value = Number(raw);
-  return Number.isFinite(value) && value > 0 ? value : undefined;
-}
-
 export const runTerminalTool: Tool = {
   name: "run_terminal_cmd",
   description:
@@ -77,7 +71,17 @@ export const runTerminalTool: Tool = {
   ): import("./types").ToolPreview | undefined {
     const command = args.command as string | undefined;
     if (!command) return undefined;
-    return { type: "command", content: command, label: "Run terminal" };
+    let tag = "UNSANDBOXED — runs with full user OS permissions";
+    try {
+      tag = formatIsolationPreviewTag(getDefaultBackend().isolation);
+    } catch {
+      // If CHAMP_REQUIRE_OS_ISOLATION=1 and bwrap is missing, keep conservative label.
+    }
+    return {
+      type: "command",
+      content: command,
+      label: `Run terminal (${tag})`,
+    };
   },
 
   async execute(
@@ -152,13 +156,7 @@ export const runTerminalTool: Tool = {
       allowNetwork: false,
       envAllowlist: ENV_ALLOWLIST,
       env: { TERM: "dumb" },
-      limits: {
-        timeoutMs,
-        maxOutputBytes: MAX_OUTPUT_BYTES,
-        memoryMb: envLimit("CHAMP_EXEC_MEMORY_MB"),
-        cpuSeconds: envLimit("CHAMP_EXEC_CPU_SECONDS"),
-        fileSizeMb: envLimit("CHAMP_EXEC_FILE_SIZE_MB"),
-      },
+      limits: executionLimitsFromEnv(timeoutMs, MAX_OUTPUT_BYTES),
       abortSignal: context.abortSignal,
       onOutput: (stream, text) => {
         if (stream === "stdout") context.reportProgress?.(text);
