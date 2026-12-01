@@ -42,7 +42,7 @@ Champ ships as a standalone CLI (`champ`) for terminals, CI, and remote machines
 **Linux / macOS (recommended):**
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/hellodk/champ/master/scripts/install.sh | bash
+curl -fsSL https://raw.githubusercontent.com/hellodk/champ/master/install.sh | bash
 ```
 
 **If `raw.githubusercontent.com` is blocked**, download the installer from the latest GitHub Release asset instead:
