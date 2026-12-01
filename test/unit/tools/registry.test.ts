@@ -211,4 +211,121 @@ describe("ToolRegistry", () => {
       ).rejects.toThrow("next() called multiple times");
     });
   });
+
+  describe("recursive schema validation & callback guards", () => {
+    it("rejects invalid enum values, nested objects missing required fields, and invalid array items", async () => {
+      const tool: Tool = {
+        name: "complex_tool",
+        description: "Complex validation tool",
+        requiresApproval: false,
+        parameters: {
+          type: "object",
+          required: ["mode", "config", "items"],
+          properties: {
+            mode: { type: "string", enum: ["fast", "safe"] },
+            config: {
+              type: "object",
+              required: ["retries"],
+              properties: {
+                retries: { type: "number" },
+              },
+            },
+            items: {
+              type: "array",
+              items: {
+                type: "object",
+                required: ["id"],
+                properties: {
+                  id: { type: "string" },
+                },
+              },
+            },
+          },
+        },
+        execute: vi.fn().mockResolvedValue({ success: true, output: "ok" }),
+      };
+      registry.register(tool);
+      const ctx = createMockContext();
+
+      const badEnum = await registry.execute(
+        "complex_tool",
+        { mode: "invalid", config: { retries: 1 }, items: [] },
+        ctx,
+      );
+      expect(badEnum.success).toBe(false);
+      expect(badEnum.output).toContain("mode");
+
+      const badNested = await registry.execute(
+        "complex_tool",
+        { mode: "fast", config: {}, items: [] },
+        ctx,
+      );
+      expect(badNested.success).toBe(false);
+      expect(badNested.output).toContain("retries");
+
+      const badArrayItem = await registry.execute(
+        "complex_tool",
+        { mode: "fast", config: { retries: 1 }, items: [{}] },
+        ctx,
+      );
+      expect(badArrayItem.success).toBe(false);
+      expect(badArrayItem.output).toContain("items[0].id");
+      expect(tool.execute).not.toHaveBeenCalled();
+    });
+
+    it("returns a clean failure instead of throwing when getPreview() or mutationPaths() throws", async () => {
+      const previewThrowTool: Tool = {
+        name: "throwing_preview",
+        description: "Throwing preview callback",
+        requiresApproval: true,
+        parameters: {
+          type: "object",
+          required: ["input"],
+          properties: { input: { type: "string" } },
+        },
+        getPreview: () => {
+          throw new Error("preview boom");
+        },
+        execute: vi.fn().mockResolvedValue({ success: true, output: "ok" }),
+      };
+      const pathsThrowTool: Tool = {
+        name: "throwing_paths",
+        description: "Throwing mutationPaths callback",
+        requiresApproval: true,
+        parameters: {
+          type: "object",
+          required: ["input"],
+          properties: { input: { type: "string" } },
+        },
+        mutationPaths: () => {
+          throw new Error("mutationPaths boom");
+        },
+        execute: vi.fn().mockResolvedValue({ success: true, output: "ok" }),
+      };
+      registry.register(previewThrowTool);
+      registry.register(pathsThrowTool);
+      const ctx = {
+        ...createMockContext(true),
+        onBeforeMutation: vi.fn().mockResolvedValue(undefined),
+      };
+
+      const previewRes = await registry.execute(
+        "throwing_preview",
+        { input: "ok" },
+        ctx,
+      );
+      expect(previewRes.success).toBe(false);
+      expect(previewRes.output).toContain("preview boom");
+      expect(previewThrowTool.execute).not.toHaveBeenCalled();
+
+      const pathsRes = await registry.execute(
+        "throwing_paths",
+        { input: "ok" },
+        ctx,
+      );
+      expect(pathsRes.success).toBe(false);
+      expect(pathsRes.output).toContain("mutationPaths boom");
+      expect(pathsThrowTool.execute).not.toHaveBeenCalled();
+    });
+  });
 });

@@ -17,27 +17,51 @@ import { validatePublicHttpUrlAsync } from "../utils/url-guard";
 import { createBrowserAdapter, type BrowserAdapter } from "./browser-adapters";
 
 /**
- * Adapter instance shared across tool invocations within a session.
- * Rebuilt after `close`; created lazily so startup never loads an adapter.
+ * Per-session browser adapters so concurrent chat/agent runs cannot hijack or
+ * close each other's browser instance.
  */
-let browserAdapter: BrowserAdapter | null = null;
+const browserAdapters = new Map<string, BrowserAdapter>();
 
-function currentAdapter(): BrowserAdapter {
-  if (!browserAdapter) {
-    browserAdapter = createBrowserAdapter();
-  }
-  return browserAdapter;
+function sessionKey(context?: Pick<ToolExecutionContext, "sessionId">): string {
+  return context?.sessionId && context.sessionId.trim().length > 0
+    ? context.sessionId
+    : "default";
 }
 
-/** Close the current browser session and clean up resources. */
-export async function closeBrowser(): Promise<void> {
-  const adapter = browserAdapter;
-  browserAdapter = null;
-  if (!adapter) return;
-  try {
-    await adapter.close();
-  } catch {
-    // Ignore errors during cleanup.
+function currentAdapter(
+  context?: Pick<ToolExecutionContext, "sessionId">,
+): BrowserAdapter {
+  const key = sessionKey(context);
+  let adapter = browserAdapters.get(key);
+  if (!adapter) {
+    adapter = createBrowserAdapter();
+    browserAdapters.set(key, adapter);
+  }
+  return adapter;
+}
+
+/** Close a session's browser (or all open sessions when sessionId is omitted). */
+export async function closeBrowser(sessionId?: string): Promise<void> {
+  if (sessionId !== undefined) {
+    const adapter = browserAdapters.get(sessionId);
+    browserAdapters.delete(sessionId);
+    if (!adapter) return;
+    try {
+      await adapter.close();
+    } catch {
+      // Ignore errors during cleanup.
+    }
+    return;
+  }
+
+  const adapters = Array.from(browserAdapters.values());
+  browserAdapters.clear();
+  for (const adapter of adapters) {
+    try {
+      await adapter.close();
+    } catch {
+      // Ignore errors during cleanup.
+    }
   }
 }
 
@@ -51,8 +75,8 @@ export const browserTool: Tool = {
     "Navigate and interact with web browsers for automated testing. Supports goto, screenshot, click, and type actions.",
   requiresApproval: true,
   requiresApprovalFor(args: Record<string, unknown>): boolean {
-    // Observation (`screenshot`) does not mutate browser state or trigger navigation.
-    return String(args.action) !== "screenshot";
+    const action = String(args.action ?? "");
+    return action !== "screenshot" && action !== "close";
   },
   parameters: {
     type: "object",
@@ -159,7 +183,7 @@ export const browserTool: Tool = {
 
           context.reportProgress(`Navigating to ${url}...`);
           try {
-            await currentAdapter().navigate(url, operation);
+            await currentAdapter(context).navigate(url, operation);
             return {
               success: true,
               output: `Successfully navigated to ${url}`,
@@ -175,7 +199,7 @@ export const browserTool: Tool = {
         case "screenshot": {
           context.reportProgress("Taking screenshot...");
           try {
-            const base64 = await currentAdapter().screenshot(operation);
+            const base64 = await currentAdapter(context).screenshot(operation);
             const dataUrl = `data:image/png;base64,${base64}`;
             const bytes = Buffer.from(base64, "base64").length;
             return {
@@ -199,7 +223,7 @@ export const browserTool: Tool = {
 
           context.reportProgress(`Clicking on ${selector}...`);
           try {
-            await currentAdapter().click(selector, operation);
+            await currentAdapter(context).click(selector, operation);
             return {
               success: true,
               output: `Successfully clicked on element: ${selector}`,
@@ -221,7 +245,7 @@ export const browserTool: Tool = {
 
           context.reportProgress(`Typing in ${selector}...`);
           try {
-            await currentAdapter().type(selector, text, operation);
+            await currentAdapter(context).type(selector, text, operation);
             return {
               success: true,
               output: `Successfully typed text in element: ${selector}`,
@@ -236,7 +260,7 @@ export const browserTool: Tool = {
 
         case "close": {
           context.reportProgress("Closing browser...");
-          await closeBrowser();
+          await closeBrowser(sessionKey(context));
           return { success: true, output: "Browser closed successfully." };
         }
 

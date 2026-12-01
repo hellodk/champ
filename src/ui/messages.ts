@@ -531,6 +531,16 @@ export interface OperationalStatusMessage {
   status: OperationalStatusSnapshot;
 }
 
+export interface HunkResolutionResultMessage {
+  type: "hunkResolutionResult";
+  filePath: string;
+  line: number;
+  hunkIndex?: number;
+  batchId?: string;
+  status: "accepted" | "rejected" | "failed";
+  reason?: string;
+}
+
 export type ExtensionToWebviewMessage =
   | StreamStartMessage
   | StreamDeltaMessage
@@ -570,7 +580,8 @@ export type ExtensionToWebviewMessage =
   | TerminalOutputChunkMessage
   | DiscoveredModelsMessage
   | OperationalStatusMessage
-  | DiffConflictMessage;
+  | DiffConflictMessage
+  | HunkResolutionResultMessage;
 
 // ---------------------------------------------------------------------------
 // Webview -> Extension Host
@@ -800,12 +811,16 @@ export interface AcceptHunkAtLineRequest {
   type: "acceptHunkAtLine";
   filePath: string;
   line: number;
+  hunkIndex?: number;
+  batchId?: string;
 }
 
 export interface RejectHunkAtLineRequest {
   type: "rejectHunkAtLine";
   filePath: string;
   line: number;
+  hunkIndex?: number;
+  batchId?: string;
 }
 
 export interface FocusTeamAgentRequest {
@@ -1323,6 +1338,12 @@ export function createTerminalOutputChunk(
   done: boolean,
 ): TerminalOutputChunkMessage {
   return { type: "terminalOutputChunk", executionId, chunk, done };
+}
+
+export function createHunkResolutionResult(
+  params: Omit<HunkResolutionResultMessage, "type">,
+): HunkResolutionResultMessage {
+  return { type: "hunkResolutionResult", ...params };
 }
 
 // Type guards

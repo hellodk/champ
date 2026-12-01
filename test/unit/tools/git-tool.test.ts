@@ -372,4 +372,34 @@ describe("git-tool", () => {
       expect(preview).toBeUndefined();
     });
   });
+
+  describe("approval & profile scoping", () => {
+    it("allows git_status without approval even through ToolRegistry read-only profile and avoids double prompt for git_commit", async () => {
+      const { ToolRegistry } = await import("@/tools/registry");
+      const registry = new ToolRegistry();
+      registry.register(gitTool);
+
+      const statusRes = await registry.execute(
+        "git",
+        { action: "git_status" },
+        { ...context, permissionProfile: "read-only" },
+      );
+      expect(statusRes.success).toBe(true);
+      expect(context.requestApproval).not.toHaveBeenCalled();
+
+      const approveFn = vi.fn().mockResolvedValue(true);
+      const commitRes = await registry.execute(
+        "git",
+        { action: "git_commit", message: "feat: test", files: ["src/a.ts"] },
+        {
+          ...context,
+          requestApproval: approveFn,
+          permissionProfile: "full-access",
+        },
+      );
+      expect(commitRes.success).toBe(true);
+      // Prompted once by ToolRegistry, not a second time inside git_commit
+      expect(approveFn).toHaveBeenCalledTimes(1);
+    });
+  });
 });

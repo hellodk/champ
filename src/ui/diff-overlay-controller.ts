@@ -338,7 +338,10 @@ export class DiffOverlayController
   implements vscode.HoverProvider, vscode.CodeLensProvider
 {
   private pendingDiffs = new Map<string, PendingFileDiff>();
-  private writeQueues = new Map<string, Promise<void>>();
+  private writeQueues = new Map<
+    string,
+    Promise<{ ok: boolean; reason?: string }>
+  >();
   private persistencePath?: string;
   private conflictListeners = new Set<
     (filePath: string, conflict: DiffConflictInfo) => void
@@ -542,35 +545,66 @@ export class DiffOverlayController
   }
 
   /** Accept the hunk that contains the given 0-based line number. */
-  acceptHunkAtLine(filePath: string, line: number): void {
-    const diff = this.pendingDiffs.get(filePath);
-    if (!diff) return;
-    const hunk = diff.hunks.find(
-      (h) => h.addedLines.includes(line) || h.deletionPoint === line,
-    );
-    if (!hunk) return;
-    diff.rejectedIndices.delete(hunk.index);
-    diff.acceptedIndices.add(hunk.index);
-    void this._persistState();
-    this._enqueueWrite(filePath);
-    this._applyDecorationsForFile(filePath);
-    this._onDidChangeCodeLenses.fire();
+  async acceptHunkAtLine(
+    filePath: string,
+    line: number,
+  ): Promise<{
+    status: "accepted" | "failed";
+    hunkIndex?: number;
+    reason?: string;
+  }> {
+    return this._resolveHunkAtLine(filePath, line, "accepted");
   }
 
   /** Reject the hunk that contains the given 0-based line number. */
-  rejectHunkAtLine(filePath: string, line: number): void {
+  async rejectHunkAtLine(
+    filePath: string,
+    line: number,
+  ): Promise<{
+    status: "rejected" | "failed";
+    hunkIndex?: number;
+    reason?: string;
+  }> {
+    return this._resolveHunkAtLine(filePath, line, "rejected");
+  }
+
+  private async _resolveHunkAtLine<T extends "accepted" | "rejected">(
+    filePath: string,
+    line: number,
+    decision: T,
+  ): Promise<{ status: T | "failed"; hunkIndex?: number; reason?: string }> {
     const diff = this.pendingDiffs.get(filePath);
-    if (!diff) return;
+    if (!diff) {
+      return { status: "failed", reason: `No pending diff for ${filePath}` };
+    }
     const hunk = diff.hunks.find(
       (h) => h.addedLines.includes(line) || h.deletionPoint === line,
     );
-    if (!hunk) return;
-    diff.acceptedIndices.delete(hunk.index);
-    diff.rejectedIndices.add(hunk.index);
+    if (!hunk) {
+      return {
+        status: "failed",
+        reason: `No pending hunk at line ${line + 1}`,
+      };
+    }
+    if (decision === "accepted") {
+      diff.rejectedIndices.delete(hunk.index);
+      diff.acceptedIndices.add(hunk.index);
+    } else {
+      diff.acceptedIndices.delete(hunk.index);
+      diff.rejectedIndices.add(hunk.index);
+    }
     void this._persistState();
-    this._enqueueWrite(filePath);
     this._applyDecorationsForFile(filePath);
     this._onDidChangeCodeLenses.fire();
+    const writeResult = await this._enqueueWrite(filePath);
+    if (!writeResult.ok) {
+      return {
+        status: "failed",
+        hunkIndex: hunk.index,
+        reason: writeResult.reason,
+      };
+    }
+    return { status: decision, hunkIndex: hunk.index };
   }
 
   /** Accept all hunks for a file. */
@@ -812,31 +846,37 @@ export class DiffOverlayController
     }
   }
 
-  private _enqueueWrite(filePath: string): void {
-    const prev = this.writeQueues.get(filePath) ?? Promise.resolve();
+  private _enqueueWrite(
+    filePath: string,
+  ): Promise<{ ok: boolean; reason?: string }> {
+    const prev =
+      this.writeQueues.get(filePath) ?? Promise.resolve({ ok: true });
     const next = prev
       .then(() => this._doCheckAllResolved(filePath))
       .catch((err: unknown) => {
+        const message = err instanceof Error ? err.message : String(err);
         console.error(
           `DiffOverlayController: write failed for ${filePath}:`,
           err,
         );
+        return { ok: false, reason: message };
       });
     this.writeQueues.set(filePath, next);
+    return next;
   }
 
   private async _doCheckAllResolved(
     filePath: string,
     opts: { force?: boolean } = {},
-  ): Promise<void> {
+  ): Promise<{ ok: boolean; reason?: string }> {
     const diff = this.pendingDiffs.get(filePath);
-    if (!diff) return;
+    if (!diff) return { ok: true };
 
     const allResolved = diff.hunks.every(
       (h) =>
         diff.acceptedIndices.has(h.index) || diff.rejectedIndices.has(h.index),
     );
-    if (!allResolved) return;
+    if (!allResolved) return { ok: true };
 
     const uri = vscode.Uri.file(filePath);
     if (opts.force) {
@@ -872,7 +912,7 @@ export class DiffOverlayController
         vscode.window.showWarningMessage(
           `Champ skipped applying hunk review to ${filePath} (${outcome.reason}) to avoid overwriting your edits.`,
         );
-        return;
+        return { ok: false, reason: outcome.reason };
       }
     }
 
@@ -882,5 +922,6 @@ export class DiffOverlayController
     this.writeQueues.delete(filePath);
     this._onDidChangeCodeLenses.fire();
     void this._persistState();
+    return { ok: true };
   }
 }

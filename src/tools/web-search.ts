@@ -19,6 +19,29 @@ const MAX_RESULTS = 10;
 const DEFAULT_RESULTS = 5;
 const TIMEOUT_MS = 15_000;
 
+function raceWithAbort<T>(
+  promise: Promise<T>,
+  signal: AbortSignal,
+): Promise<T> {
+  if (signal.aborted) {
+    return Promise.reject(new Error("AbortError"));
+  }
+  return new Promise<T>((resolve, reject) => {
+    const onAbort = (): void => reject(new Error("AbortError"));
+    signal.addEventListener("abort", onAbort, { once: true });
+    promise.then(
+      (val) => {
+        signal.removeEventListener("abort", onAbort);
+        resolve(val);
+      },
+      (err) => {
+        signal.removeEventListener("abort", onAbort);
+        reject(err);
+      },
+    );
+  });
+}
+
 /**
  * Search result from the Brave Search API.
  */
@@ -153,40 +176,57 @@ export function createWebSearchTool(
           url.searchParams.append("freshness", freshness);
         }
 
-        // Make the API request
+        // Keep the timeout and parent abortSignal active through both headers
+        // and JSON body parsing.
         const controller = new AbortController();
         const timer = setTimeout(() => controller.abort(), TIMEOUT_MS);
+        const onParentAbort = (): void => controller.abort();
+        if (_context.abortSignal?.aborted) {
+          controller.abort();
+        } else {
+          _context.abortSignal?.addEventListener("abort", onParentAbort, {
+            once: true,
+          });
+        }
         const doFetch = options.fetchImpl ?? fetch;
-        let response: Response;
+
+        let data: BraveSearchResponse;
         try {
-          response = await doFetch(url.toString(), {
+          const response = await doFetch(url.toString(), {
             signal: controller.signal,
             headers: {
               "Accept-Encoding": "gzip",
               "X-Subscription-Token": apiKey,
             },
           });
+
+          if (!response.ok) {
+            return {
+              success: false,
+              output: `Error: HTTP ${response.status} ${response.statusText} from Brave Search API`,
+            };
+          }
+
+          try {
+            data = await raceWithAbort(
+              response.json() as Promise<BraveSearchResponse>,
+              controller.signal,
+            );
+          } catch (err) {
+            if (controller.signal.aborted) {
+              void response.body?.cancel?.().catch(() => {});
+              throw new Error(
+                "Brave Search request timed out or was cancelled",
+              );
+            }
+            return {
+              success: false,
+              output: `Error: Failed to parse Brave Search API response: ${err instanceof Error ? err.message : String(err)}`,
+            };
+          }
         } finally {
           clearTimeout(timer);
-        }
-
-        // Handle HTTP errors
-        if (!response.ok) {
-          return {
-            success: false,
-            output: `Error: HTTP ${response.status} ${response.statusText} from Brave Search API`,
-          };
-        }
-
-        // Parse response
-        let data: BraveSearchResponse;
-        try {
-          data = (await response.json()) as BraveSearchResponse;
-        } catch (err) {
-          return {
-            success: false,
-            output: `Error: Failed to parse Brave Search API response: ${err instanceof Error ? err.message : String(err)}`,
-          };
+          _context.abortSignal?.removeEventListener("abort", onParentAbort);
         }
 
         // Check for API errors

@@ -42,6 +42,10 @@ export interface ToolExecutionContext {
   sessionPolicy?: import("../policy/engine").PolicyRule[];
   /** True when no human can answer an approval prompt. */
   headless?: boolean;
+  /** True when ToolRegistry already enforced profile/policy/approval for this call. */
+  approvedByRegistry?: boolean;
+  /** Optional session identifier for isolating stateful tools (e.g. browser). */
+  sessionId?: string;
   /**
    * Operator-selected permission profile. Enforced by ToolRegistry before any
    * policy evaluation or approval prompt; never derived from model output.
@@ -120,7 +124,7 @@ export interface Tool {
   /**
    * Optional action-specific approval check. When defined, overrides
    * `requiresApproval` for a specific call's arguments (e.g. read-only git
-   * actions or browser screenshots do not prompt while mutations do).
+   * actions or browser screenshots/close do not prompt while mutations do).
    */
   requiresApprovalFor?(
     args: Record<string, unknown>,

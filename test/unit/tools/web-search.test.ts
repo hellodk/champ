@@ -302,4 +302,58 @@ describe("web_search tool", () => {
       "my-secret-key",
     );
   });
+
+  it("cancels stalled response.json() when context.abortSignal aborts after headers arrive", async () => {
+    (mockSecretStorage.get as any).mockResolvedValue("test-api-key");
+    const controller = new AbortController();
+    const cancelMock = vi.fn().mockResolvedValue(undefined);
+    const pendingJson = new Promise<unknown>(() => {
+      // Simulate stalled body stream after headers arrive
+    });
+    fetchSpy.mockImplementation(async () => ({
+      ok: true,
+      status: 200,
+      json: () => pendingJson,
+      body: { cancel: cancelMock },
+    }));
+
+    const tool = createWebSearchTool(mockSecretStorage);
+    const promise = tool.execute(
+      { query: "stalled" },
+      { ...context, abortSignal: controller.signal },
+    );
+
+    await new Promise((r) => setTimeout(r, 10));
+    controller.abort(new Error("user cancelled"));
+
+    const result = await promise;
+    expect(result.success).toBe(false);
+    expect(result.output).toMatch(/cancelled|aborted/i);
+    expect(cancelMock).toHaveBeenCalled();
+  });
+
+  it("times out if response.json() hangs past timeout even after headers arrive", async () => {
+    vi.useFakeTimers();
+    try {
+      (mockSecretStorage.get as any).mockResolvedValue("test-api-key");
+      const cancelMock = vi.fn().mockResolvedValue(undefined);
+      fetchSpy.mockImplementation(async () => ({
+        ok: true,
+        status: 200,
+        json: () => new Promise<unknown>(() => {}),
+        body: { cancel: cancelMock },
+      }));
+
+      const tool = createWebSearchTool(mockSecretStorage);
+      const promise = tool.execute({ query: "hanging json" }, context);
+
+      await vi.advanceTimersByTimeAsync(15_005);
+      const result = await promise;
+      expect(result.success).toBe(false);
+      expect(result.output).toMatch(/timed out/i);
+      expect(cancelMock).toHaveBeenCalled();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
 });

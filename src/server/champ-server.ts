@@ -22,6 +22,15 @@ import * as path from "path";
 import * as os from "os";
 import type { MetricsCollector } from "../observability/metrics-collector";
 
+const TERMINAL_RUN_STATUSES = new Set([
+  "completed",
+  "failed",
+  "cancelled",
+  "stopped",
+  "partial",
+  "budget_exhausted",
+]);
+
 export interface ChampServerOptions {
   port?: number;
   onRunTeam?: (teamName: string, task: string) => Promise<{ runId: string }>;
@@ -198,11 +207,7 @@ export class ChampServer {
               res.write(`data: ${serialized}\n\n`);
             }
             const status = (state as { status?: string }).status;
-            if (
-              status === "completed" ||
-              status === "failed" ||
-              status === "cancelled"
-            ) {
+            if (status && TERMINAL_RUN_STATUSES.has(status)) {
               clearInterval(poll);
               clearInterval(heartbeat);
               res.write(`event: done\ndata: ${serialized}\n\n`);

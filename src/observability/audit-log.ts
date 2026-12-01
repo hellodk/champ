@@ -43,16 +43,32 @@ export interface AuditVerification {
   lastHash?: string;
 }
 
+const LOG_FILE_MODE = 0o600;
+const LOG_DIR_MODE = 0o700;
+const LOCK_STALE_MS = 10_000;
+const LOCK_TIMEOUT_MS = 5_000;
+const SLEEP_BUF = new Int32Array(new SharedArrayBuffer(4));
+
+function sleepMsSync(ms: number): void {
+  try {
+    Atomics.wait(SLEEP_BUF, 0, 0, ms);
+  } catch {
+    const end = Date.now() + ms;
+    while (Date.now() < end) {
+      // Fallback busy wait only if Atomics.wait is disallowed on main thread.
+    }
+  }
+}
+
 export class AuditLog {
-  private prevHash = "0".repeat(64); // genesis hash
   readonly logPath: string;
+  private readonly lockPath: string;
   private readonly secretScanner = new SecretScanner();
   private readonly maxEntrySizeBytes = 500;
   /** Hard cap on the pre-init pending queue. Prevents unbounded growth if
    *  initialize() never completes (e.g. disk full or workspace root missing). */
   private readonly MAX_PENDING = 100;
   private readonly fsync: (fd: number) => void;
-  private stream?: fs.WriteStream;
   private pendingQueue: Array<{
     action: AuditActionType;
     details: string;
@@ -60,6 +76,7 @@ export class AuditLog {
     traceId?: string;
   }> = [];
   private initialized = false;
+  private closed = false;
   /** Records that could not be made durable; exported as a ops counter. */
   private droppedRecordCount = 0;
 
@@ -68,6 +85,7 @@ export class AuditLog {
     fsync: (fd: number) => void = fs.fsyncSync,
   ) {
     this.logPath = path.join(workspaceRoot, ".champ", "audit.log");
+    this.lockPath = `${this.logPath}.lock`;
     this.fsync = fsync;
   }
 
@@ -90,25 +108,98 @@ export class AuditLog {
     }
   }
 
-  async initialize(): Promise<void> {
-    await fs.promises.mkdir(path.dirname(this.logPath), { recursive: true });
-    this.prevHash = await this.readGenesis();
-    // If the log already has entries, its last hash — not the genesis — is
-    // the correct anchor for the next append.
+  private readGenesisSync(): string {
     try {
-      const content = await fs.promises.readFile(this.logPath, "utf-8");
+      const raw = fs.readFileSync(`${this.logPath}.genesis`, "utf-8");
+      const value = raw.trim();
+      return /^[0-9a-f]{64}$/.test(value) ? value : "0".repeat(64);
+    } catch {
+      return "0".repeat(64);
+    }
+  }
+
+  private readTailHashSync(): string {
+    try {
+      const content = fs.readFileSync(this.logPath, "utf-8");
       const lines = content.trim().split("\n").filter(Boolean);
       if (lines.length > 0) {
         const last = JSON.parse(lines[lines.length - 1]) as AuditEntry;
-        this.prevHash = last.hash;
+        if (typeof last.hash === "string" && /^[0-9a-f]{64}$/.test(last.hash)) {
+          return last.hash;
+        }
       }
     } catch {
-      // New log — start from the genesis hash
+      // New or unreadable log — fall back to genesis hash.
     }
-    // Open append stream
-    this.stream = fs.createWriteStream(this.logPath, {
-      flags: "a",
-      encoding: "utf-8",
+    return this.readGenesisSync();
+  }
+
+  private withFileLockSync<T>(fn: () => T): T {
+    const deadline = Date.now() + LOCK_TIMEOUT_MS;
+    let lockFd: number | null = null;
+    while (lockFd === null) {
+      try {
+        lockFd = fs.openSync(this.lockPath, "wx", LOG_FILE_MODE);
+      } catch (err) {
+        const code = (err as NodeJS.ErrnoException).code;
+        if (code !== "EEXIST") throw err;
+        try {
+          const stat = fs.statSync(this.lockPath);
+          if (Date.now() - stat.mtimeMs > LOCK_STALE_MS) {
+            fs.unlinkSync(this.lockPath);
+            continue;
+          }
+        } catch {
+          // Lock disappeared between EEXIST and stat; retry immediately.
+          continue;
+        }
+        if (Date.now() >= deadline) {
+          throw new Error(`Timed out waiting for audit lock ${this.lockPath}`);
+        }
+        sleepMsSync(5);
+      }
+    }
+
+    try {
+      fs.writeSync(lockFd, `${process.pid}\n`);
+    } catch {
+      // Lock ownership is the file's exclusive creation; pid content is advisory.
+    } finally {
+      try {
+        fs.closeSync(lockFd);
+      } catch {
+        // ignore
+      }
+    }
+
+    try {
+      return fn();
+    } finally {
+      try {
+        fs.unlinkSync(this.lockPath);
+      } catch {
+        // ignore cleanup failure
+      }
+    }
+  }
+
+  async initialize(): Promise<void> {
+    await fs.promises.mkdir(path.dirname(this.logPath), {
+      recursive: true,
+      mode: LOG_DIR_MODE,
+    });
+    this.closed = false;
+    this.withFileLockSync(() => {
+      if (!fs.existsSync(this.logPath)) {
+        const fd = fs.openSync(this.logPath, "a", LOG_FILE_MODE);
+        fs.closeSync(fd);
+      } else {
+        try {
+          fs.chmodSync(this.logPath, LOG_FILE_MODE);
+        } catch {
+          // Platform/filesystem may not support POSIX modes.
+        }
+      }
     });
     this.initialized = true;
 
@@ -136,7 +227,7 @@ export class AuditLog {
     const validTraceId =
       traceId && /^[0-9a-f]{32}$/.test(traceId) ? traceId : undefined;
     if (!this.initialized) {
-      // Queue until stream is ready; count (rather than silently swallow)
+      // Queue until log is ready; count (rather than silently swallow)
       // drops once the cap is hit so operators can alert on audit loss.
       if (this.pendingQueue.length >= this.MAX_PENDING) {
         this.droppedRecordCount++;
@@ -150,7 +241,7 @@ export class AuditLog {
       });
       return;
     }
-    if (!this.stream?.writable) {
+    if (this.closed) {
       this.droppedRecordCount++;
       return;
     }
@@ -172,25 +263,33 @@ export class AuditLog {
       sessionId,
       traceId,
     };
-    const hash = crypto
-      .createHash("sha256")
-      .update(this.prevHash + JSON.stringify(entryWithoutHash))
-      .digest("hex");
 
-    const entry: AuditEntry = { ...entryWithoutHash, hash };
-    this.prevHash = hash;
+    try {
+      this.withFileLockSync(() => {
+        const currentPrev = this.readTailHashSync();
+        const hash = crypto
+          .createHash("sha256")
+          .update(currentPrev + JSON.stringify(entryWithoutHash))
+          .digest("hex");
 
-    this.stream!.write(JSON.stringify(entry) + "\n", () => {
-      const fd = (this.stream as unknown as { fd?: number | null } | undefined)
-        ?.fd;
-      if (fd === undefined || fd === null) return;
-      try {
-        this.fsync(fd);
-      } catch {
-        // An fsync failure means the entry cannot be declared durable.
-        this.droppedRecordCount++;
-      }
-    });
+        const entry: AuditEntry = { ...entryWithoutHash, hash };
+
+        const fd = fs.openSync(this.logPath, "a", LOG_FILE_MODE);
+        try {
+          try {
+            fs.fchmodSync(fd, LOG_FILE_MODE);
+          } catch {
+            // Ignore on platforms without fchmod support.
+          }
+          fs.writeSync(fd, JSON.stringify(entry) + "\n", undefined, "utf-8");
+          this.fsync(fd);
+        } finally {
+          fs.closeSync(fd);
+        }
+      });
+    } catch {
+      this.droppedRecordCount++;
+    }
   }
 
   async verify(): Promise<AuditVerification> {
@@ -274,43 +373,23 @@ export class AuditLog {
     const stamp = new Date().toISOString().replace(/[:.]/g, "-");
     const archive = path.join(champDir, `audit-${stamp}.log`);
     await fs.promises.rename(active, archive);
-    await fs.promises.writeFile(`${active}.genesis`, `${lastHash}\n`, "utf-8");
+    await fs.promises.writeFile(`${active}.genesis`, `${lastHash}\n`, {
+      encoding: "utf-8",
+      mode: LOG_FILE_MODE,
+    });
     return archive;
   }
 
-  /** Synchronous close: ends the stream non-blocking (OS flushes on process exit). */
+  /** Synchronous close: marks the log closed without throwing. */
   closeSync(): void {
-    if (this.stream) {
-      const s = this.stream;
-      this.stream = undefined;
-      // Suppress any post-end errors (e.g. ENOENT if the underlying fd closed early)
-      s.on("error", () => undefined);
-      s.end();
-    }
+    this.closed = true;
     // Pending entries at close time are discarded, and counted as loss.
     this.droppedRecordCount += this.pendingQueue.length;
     this.pendingQueue = [];
   }
 
   close(): Promise<void> {
-    return new Promise((resolve) => {
-      if (!this.stream) {
-        resolve();
-        return;
-      }
-      const stream = this.stream;
-      this.stream = undefined;
-      stream.end(() => {
-        const fd = (stream as unknown as { fd?: number | null }).fd;
-        if (fd !== undefined && fd !== null) {
-          try {
-            this.fsync(fd);
-          } catch {
-            this.droppedRecordCount++;
-          }
-        }
-        resolve();
-      });
-    });
+    this.closeSync();
+    return Promise.resolve();
   }
 }

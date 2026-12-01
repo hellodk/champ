@@ -15,7 +15,68 @@ import type { Tool, ToolResult, ToolExecutionContext } from "./types";
 import { validatePublicHttpUrlAsync } from "../utils/url-guard";
 
 const MAX_BYTES = 20_000;
+const MAX_REDIRECTS = 5;
 const TIMEOUT_MS = 15_000;
+
+async function readResponseLimited(
+  response: Response,
+  maxBytes: number,
+): Promise<{ raw: string; truncated: boolean }> {
+  const body = response.body;
+  if (body && typeof body.getReader === "function") {
+    const reader = body.getReader();
+    const chunks: Uint8Array[] = [];
+    let totalBytes = 0;
+    let truncated = false;
+    try {
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        if (!value || value.byteLength === 0) continue;
+        const remaining = maxBytes - totalBytes;
+        if (value.byteLength >= remaining) {
+          if (remaining > 0) {
+            chunks.push(value.subarray(0, remaining));
+            totalBytes += remaining;
+          }
+          if (value.byteLength > remaining) {
+            truncated = true;
+          } else {
+            // Check whether there is any trailing byte only if needed, or stop at limit.
+            const peek = await reader.read();
+            if (!peek.done && peek.value && peek.value.byteLength > 0) {
+              truncated = true;
+            }
+          }
+          await reader.cancel().catch(() => {});
+          break;
+        }
+        chunks.push(value);
+        totalBytes += value.byteLength;
+      }
+    } finally {
+      reader.releaseLock();
+    }
+    const merged = new Uint8Array(totalBytes);
+    let offset = 0;
+    for (const chunk of chunks) {
+      merged.set(chunk, offset);
+      offset += chunk.byteLength;
+    }
+    return {
+      raw: new TextDecoder("utf-8", { fatal: false }).decode(merged),
+      truncated,
+    };
+  }
+
+  const buffer = await response.arrayBuffer();
+  const truncated = buffer.byteLength > maxBytes;
+  const sliced = truncated ? buffer.slice(0, maxBytes) : buffer;
+  return {
+    raw: new TextDecoder("utf-8", { fatal: false }).decode(sliced),
+    truncated,
+  };
+}
 
 /** Strip script/style blocks then all remaining HTML tags. */
 function stripHtml(html: string): string {
@@ -78,25 +139,93 @@ export function createFetchUrlTool(options: FetchUrlToolOptions = {}): Tool {
       const doFetch = options.fetchImpl ?? fetch;
 
       try {
-        const response = await doFetch(url, {
-          signal: controller.signal,
-          headers: {
-            "User-Agent": "Champ-AI-Agent/1.0 (documentation-fetcher)",
-          },
-        });
+        let currentUrl = url;
+        let response: Response | null = null;
 
-        if (!response.ok) {
+        for (let hop = 0; hop <= MAX_REDIRECTS; hop++) {
+          const hopResponse = await doFetch(currentUrl, {
+            signal: controller.signal,
+            redirect: "manual",
+            headers: {
+              "User-Agent": "Champ-AI-Agent/1.0 (documentation-fetcher)",
+            },
+          });
+
+          if (hopResponse.status >= 300 && hopResponse.status < 400) {
+            const location = hopResponse.headers.get("location");
+            await hopResponse.body?.cancel?.().catch(() => {});
+            if (!location) {
+              return {
+                success: false,
+                output: `Error: HTTP ${hopResponse.status} redirect without Location header from ${currentUrl}`,
+              };
+            }
+            if (hop === MAX_REDIRECTS) {
+              return {
+                success: false,
+                output: `Error: Too many redirects (max ${MAX_REDIRECTS}) fetching ${url}`,
+              };
+            }
+            let nextUrl: string;
+            try {
+              nextUrl = new URL(location, currentUrl).toString();
+            } catch {
+              return {
+                success: false,
+                output: `Error: Invalid redirect Location "${location}" from ${currentUrl}`,
+              };
+            }
+            const redirectVerdict = await validatePublicHttpUrlAsync(nextUrl);
+            if (!redirectVerdict.ok) {
+              return {
+                success: false,
+                output: `Error: Redirect blocked: ${redirectVerdict.reason}`,
+              };
+            }
+            currentUrl = nextUrl;
+            continue;
+          }
+
+          if (hopResponse.url && hopResponse.url !== currentUrl) {
+            const finalVerdict = await validatePublicHttpUrlAsync(
+              hopResponse.url,
+            );
+            if (!finalVerdict.ok) {
+              await hopResponse.body?.cancel?.().catch(() => {});
+              return {
+                success: false,
+                output: `Error: Redirect blocked: ${finalVerdict.reason}`,
+              };
+            }
+            currentUrl = hopResponse.url;
+          }
+
+          response = hopResponse;
+          break;
+        }
+
+        if (!response) {
           return {
             success: false,
-            output: `Error: HTTP ${response.status} ${response.statusText} fetching ${url}`,
+            output: `Error: Too many redirects fetching ${url}`,
+          };
+        }
+
+        if (!response.ok) {
+          await response.body?.cancel?.().catch(() => {});
+          return {
+            success: false,
+            output: `Error: HTTP ${response.status} ${response.statusText} fetching ${currentUrl}`,
           };
         }
 
         const contentType = response.headers.get("content-type") ?? "";
-        const buffer = await response.arrayBuffer();
-        const raw = new TextDecoder().decode(buffer);
+        const { raw, truncated: streamTruncated } = await readResponseLimited(
+          response,
+          MAX_BYTES,
+        );
         const text = contentType.includes("text/html") ? stripHtml(raw) : raw;
-        const truncated = text.length > MAX_BYTES;
+        const truncated = streamTruncated || text.length > MAX_BYTES;
         const body = truncated
           ? text.slice(0, MAX_BYTES) + "\n\n[... truncated at 20KB ...]"
           : text;
@@ -104,8 +233,8 @@ export function createFetchUrlTool(options: FetchUrlToolOptions = {}): Tool {
         const now = options.now ?? Date.now;
         const registry = options.sources ?? new WebSourceRegistry();
         const source: WebSource = registry.register({
-          title: url,
-          url,
+          title: currentUrl,
+          url: currentUrl,
           snippet: body.slice(0, 240),
           retrievedAt: new Date(now()).toISOString(),
         });
@@ -118,7 +247,7 @@ export function createFetchUrlTool(options: FetchUrlToolOptions = {}): Tool {
           return {
             success: false,
             output: [
-              `Error: content from ${url} was blocked by PromptGuard (${check.category ?? "prompt_injection"}); nothing was added to context.`,
+              `Error: content from ${currentUrl} was blocked by PromptGuard (${check.category ?? "prompt_injection"}); nothing was added to context.`,
               `[Source ${source.id}]`,
               ...registry.formatCitations([source]).split("\n"),
             ].join("\n"),
@@ -126,7 +255,7 @@ export function createFetchUrlTool(options: FetchUrlToolOptions = {}): Tool {
         }
 
         const lines = [
-          `[${source.id}] URL: ${url}`,
+          `[${source.id}] URL: ${currentUrl}`,
           `Status: ${response.status}`,
           `Content-Type: ${contentType}`,
           `Retrieved: ${formatIstTimestamp(source.retrievedAt)}`,

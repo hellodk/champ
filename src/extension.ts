@@ -98,7 +98,6 @@ import { ResponseCache } from "./providers/response-cache";
 import { generateDiagramTool } from "./tools/generate-diagram";
 import { generateDocTool } from "./tools/generate-doc";
 import { remoteRunTerminalTool } from "./tools/remote-run-terminal";
-import { remoteEditFileTool } from "./tools/remote-edit-file";
 import { createCodebaseSearchTool } from "./tools/codebase-search";
 import { gitTool } from "./tools/git-tool";
 import { createDelegateTaskTool } from "./tools/delegate-task";
@@ -124,7 +123,7 @@ import { TriggerManager } from "./agent/trigger-manager";
 import { MemoryBank } from "./memory/memory-bank";
 import { GlobalMemoryBank } from "./memory/global-memory-bank";
 import { WorkflowStore, type WorkflowRun } from "./ui/workflow-store";
-import { TeamRunStore } from "./ui/team-run-store";
+import { TeamRunStore, persistRejectedTeamRun } from "./ui/team-run-store";
 import { WorkflowSession } from "./ui/workflow-session";
 import { WorkflowPanel } from "./ui/workflow-panel";
 import { applyHunks, splitIntoHunks } from "./utils/diff-utils";
@@ -430,7 +429,8 @@ export async function activate(
     createWebSearchTool(context.secrets, { sources: webSources }),
   );
   toolRegistry.register(remoteRunTerminalTool);
-  toolRegistry.register(remoteEditFileTool);
+  // remoteEditFileTool is intentionally not registered until real SFTP
+  // transport is implemented (currently a non-functional placeholder).
   toolRegistry.register(
     createCodebaseSearchTool(() => indexingService ?? null),
   );
@@ -5175,17 +5175,29 @@ export async function activate(
         throw new Error("No provider configured");
       const runId = `api-${Date.now().toString(36)}`;
       const runner = teamRunner!;
-      void runner.run(
-        team,
-        task,
-        provider,
-        toolRegistry,
-        buildTeamRunOptions({
-          workspaceRoot: workspaceRoot ?? "",
-          teamRunStore,
-          runId,
-        }),
-      );
+      const startTime = Date.now();
+      void runner
+        .run(
+          team,
+          task,
+          provider,
+          toolRegistry,
+          buildTeamRunOptions({
+            workspaceRoot: workspaceRoot ?? "",
+            teamRunStore,
+            runId,
+          }),
+        )
+        .catch((err: unknown) => {
+          console.error(`Champ API team run ${runId} failed:`, err);
+          return persistRejectedTeamRun(teamRunStore, {
+            runId,
+            team,
+            userRequest: task,
+            startTime,
+            error: err,
+          });
+        });
       return { runId };
     },
     onGetRun: async (runId) => {

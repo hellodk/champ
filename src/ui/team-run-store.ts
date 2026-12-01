@@ -6,7 +6,7 @@
  */
 import * as fs from "fs/promises";
 import * as path from "path";
-import type { TeamRunState } from "../agent/team-definition";
+import type { TeamDefinition, TeamRunState } from "../agent/team-definition";
 
 const MAX_RUNS = 50;
 
@@ -130,4 +130,46 @@ export class TeamRunStore {
       // Pruning failure is non-fatal
     }
   }
+}
+
+/**
+ * Persist a failed TeamRunState when a background `runner.run()` promise rejects
+ * after an async API trigger (e.g. POST /run-team) already returned 202.
+ */
+export async function persistRejectedTeamRun(
+  store: TeamRunStore | undefined,
+  params: {
+    runId: string;
+    team: TeamDefinition;
+    userRequest: string;
+    startTime: number;
+    error: unknown;
+  },
+): Promise<TeamRunState> {
+  const message =
+    params.error instanceof Error ? params.error.message : String(params.error);
+  const existing = await store?.load(params.runId).catch(() => null);
+  const failedState: TeamRunState = existing?.state
+    ? {
+        ...existing.state,
+        status: "failed",
+        endTime: Date.now(),
+        error: message,
+      }
+    : {
+        runId: params.runId,
+        teamName: params.team.name,
+        userRequest: params.userRequest,
+        status: "failed",
+        agents: [],
+        sharedMemorySnapshot: {},
+        startTime: params.startTime,
+        endTime: Date.now(),
+        totalTokens: 0,
+        filesChanged: [],
+        mode: params.team.execution.mode,
+        error: message,
+      };
+  await store?.save(failedState);
+  return failedState;
 }

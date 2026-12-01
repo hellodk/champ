@@ -30,6 +30,7 @@ import {
   createToolCallResult,
   createError,
   createTerminalOutputChunk,
+  createHunkResolutionResult,
   createPiiNotice,
   createConversationHistory,
   createSkillAutocompleteResponse,
@@ -994,9 +995,9 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
           msg.entry,
         );
       } else if (isAcceptHunkAtLineRequest(msg)) {
-        this.diffOverlayController?.acceptHunkAtLine(msg.filePath, msg.line);
+        void this.resolveOverlayHunk(msg, "accept");
       } else if (isRejectHunkAtLineRequest(msg)) {
-        this.diffOverlayController?.rejectHunkAtLine(msg.filePath, msg.line);
+        void this.resolveOverlayHunk(msg, "reject");
       } else if (isFocusTeamAgentRequest(msg)) {
         // no-op for now
       } else if (isRunInTerminalRequest(msg)) {
@@ -1070,6 +1071,50 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
     await vscode.workspace.fs.writeFile(
       fileUri,
       new TextEncoder().encode(updated),
+    );
+  }
+
+  private async resolveOverlayHunk(
+    msg: {
+      filePath: string;
+      line: number;
+      hunkIndex?: number;
+      batchId?: string;
+    },
+    action: "accept" | "reject",
+  ): Promise<void> {
+    if (!this.diffOverlayController) {
+      this.postMessage(
+        createHunkResolutionResult({
+          filePath: msg.filePath,
+          line: msg.line,
+          hunkIndex: msg.hunkIndex,
+          batchId: msg.batchId,
+          status: "failed",
+          reason: "Diff overlay controller unavailable",
+        }),
+      );
+      return;
+    }
+    const res =
+      action === "accept"
+        ? await this.diffOverlayController.acceptHunkAtLine(
+            msg.filePath,
+            msg.line,
+          )
+        : await this.diffOverlayController.rejectHunkAtLine(
+            msg.filePath,
+            msg.line,
+          );
+    this.postMessage(
+      createHunkResolutionResult({
+        filePath: msg.filePath,
+        line: msg.line,
+        hunkIndex: res.hunkIndex ?? msg.hunkIndex,
+        batchId: msg.batchId,
+        status: res.status,
+        ...(res.reason ? { reason: res.reason } : {}),
+      }),
     );
   }
 
