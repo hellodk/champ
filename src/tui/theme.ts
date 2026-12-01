@@ -168,8 +168,10 @@ export function osc11ReplyComplete(input: string): boolean {
 }
 
 /**
- * Ask the terminal for its background colour. The query and reply go through
- * /dev/tty so piped stdin is never consumed and CI output stays clean.
+ * Ask the terminal for its background colour. The query goes to /dev/tty (or
+ * stdout) and the reply is read from process.stdin when it is a TTY, so the
+ * response is consumed from the same stream Ink will later read. Falling back
+ * to a dedicated /dev/tty fd when stdin is not a TTY keeps piped runs clean.
  *
  * The tty must be raw and no-echo before the query: the reply ends in BEL or
  * ST, not a newline, so in canonical mode it would never satisfy a read and
@@ -183,23 +185,20 @@ export function probeTerminalBackground(
   }
 
   return new Promise((resolve) => {
-    let fd: number;
-    try {
-      fd = fs.openSync("/dev/tty", "r+");
-    } catch {
-      resolve(null);
-      return;
-    }
-
+    const stdinTty =
+      process.stdin.isTTY && typeof process.stdin.setRawMode === "function"
+        ? (process.stdin as tty.ReadStream)
+        : null;
+    let fd = -1;
     let stream: tty.ReadStream | undefined;
+    let openedFd = false;
     let raw = false;
     let settled = false;
     let buffer = "";
     let timer: NodeJS.Timeout | undefined;
 
-    // Anything already queued behind the reply must be consumed here, not
-    // left for Ink's stdin handler to render as stray escape sequences.
-    const drain = () => {
+    const drainFd = () => {
+      if (fd < 0) return;
       const scratch = Buffer.alloc(256);
       for (;;) {
         try {
@@ -222,22 +221,42 @@ export function probeTerminalBackground(
         } catch {
           // Terminal may already be gone.
         }
-        try {
-          stream.destroy();
-        } catch {
-          // Ignore teardown errors.
+        if (openedFd) {
+          try {
+            stream.destroy();
+          } catch {
+            // Ignore teardown errors.
+          }
+        } else {
+          // Borrowed process.stdin: pause so leftover bytes do not flow into
+          // Ink before it attaches its own handlers.
+          try {
+            stream.pause();
+          } catch {
+            // Ignore pause errors.
+          }
         }
       }
-      try {
-        fs.closeSync(fd);
-      } catch {
-        // Ignore close errors from a terminal that already went away.
+      if (openedFd && fd >= 0) {
+        try {
+          fs.closeSync(fd);
+        } catch {
+          // Ignore close errors from a terminal that already went away.
+        }
       }
       resolve(value);
     };
 
     try {
-      stream = new tty.ReadStream(fd);
+      if (stdinTty) {
+        stream = stdinTty;
+        fd = (stdinTty as unknown as { fd?: number }).fd ?? -1;
+        stream.resume();
+      } else {
+        fd = fs.openSync("/dev/tty", "r+");
+        openedFd = true;
+        stream = new tty.ReadStream(fd);
+      }
       stream.setRawMode(true);
       raw = true;
       stream.on("data", (chunk: Buffer) => {
@@ -245,13 +264,27 @@ export function probeTerminalBackground(
         const end = osc11ReplyEnd(buffer);
         if (end >= 0) {
           const reply = buffer.slice(0, end);
-          drain();
+          const remainder = buffer.slice(end);
+          if (openedFd) {
+            drainFd();
+          } else if (remainder.length > 0) {
+            try {
+              stream!.unshift(Buffer.from(remainder, "utf8"));
+            } catch {
+              // If unshift fails, remainder is lost; better than leaking OSC.
+            }
+          }
           finish(reply);
         }
       });
       stream.on("error", () => finish(null));
       timer = setTimeout(() => finish(null), timeoutMs);
-      fs.writeSync(fd, "\u001b]11;?\u001b\\");
+      const query = "\u001b]11;?\u001b\\";
+      if (openedFd) {
+        fs.writeSync(fd, query);
+      } else {
+        process.stdout.write(query);
+      }
     } catch {
       finish(null);
     }
