@@ -1114,6 +1114,11 @@ async function runRepl(
             "[champ] /verbosity adjusts the interactive TUI transcript (set default via `champ config set tui.transcript.verbosity low|medium|high`)\n",
           );
           break;
+        case "/copy":
+          process.stderr.write(
+            "[champ] /copy is only available in the full-screen TUI (champ --tui)\n",
+          );
+          break;
         case "/skills":
           process.stderr.write(`${formatSkillList(opts.registry)}\n`);
           break;
