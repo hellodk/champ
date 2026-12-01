@@ -348,6 +348,12 @@ describe("cli update helpers", () => {
         `${path.sep}pnpm-global${path.sep}5${path.sep}node_modules${path.sep}champ`,
       ),
     ).toBeUndefined();
+    expect(
+      inferInstallPrefix("C:\\pnpm-global\\5\\node_modules\\champ"),
+    ).toBeUndefined();
+    expect(
+      inferInstallPrefix("\\pnpm-global\\5\\node_modules\\champ"),
+    ).toBeUndefined();
   });
 
   it("detects when another champ binary appears earlier on PATH", () => {

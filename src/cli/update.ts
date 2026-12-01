@@ -332,25 +332,33 @@ function defaultExec(file: string, args: string[], opts: ExecOptions): string {
   });
 }
 
+function validInferredPrefix(prefix: string | undefined): string | undefined {
+  // Reject empty matches (e.g. "/pnpm-global/...") and bare Windows drive
+  // letters (e.g. "C:") which lack a directory separator and are drive-relative.
+  if (!prefix || /^[a-zA-Z]:$/.test(prefix)) return undefined;
+  return prefix;
+}
+
 /**
  * Infer the installation prefix from the running CLI's `packageRoot`.
  * Supports both pnpm isolated globals (`<prefix>/pnpm-global/.../node_modules/champ`)
  * and legacy npm globals (`<prefix>/lib/node_modules/champ`).
  */
 export function inferInstallPrefix(packageRoot: string): string | undefined {
-  const normalized = /^[a-zA-Z]:[/\\]/.test(packageRoot)
+  const normalized = /^[a-zA-Z]:[/\\]|^[/\\]/.test(packageRoot)
     ? packageRoot
     : path.resolve(packageRoot);
   const pnpmMatch =
     /^(.*)[/\\]pnpm-global[/\\](?:.+[/\\])?node_modules[/\\]champ[/\\]?$/.exec(
       normalized,
     );
-  if (pnpmMatch?.[1]) return pnpmMatch[1];
+  const pnpmPrefix = validInferredPrefix(pnpmMatch?.[1]);
+  if (pnpmPrefix) return pnpmPrefix;
 
   const npmMatch = /^(.*)[/\\]lib[/\\]node_modules[/\\]champ[/\\]?$/.exec(
     normalized,
   );
-  return npmMatch?.[1] || undefined;
+  return validInferredPrefix(npmMatch?.[1]);
 }
 
 function sameDirectory(a: string, b: string): boolean {
