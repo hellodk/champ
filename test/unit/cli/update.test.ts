@@ -6,6 +6,8 @@ import { describe, expect, it } from "vitest";
 import {
   compareSemver,
   DEFAULT_UPDATE_REPO,
+  findShadowingBinary,
+  inferInstallPrefix,
   normalizeRepoUrl,
   runUpdateCommand,
   sameCommitPrefix,
@@ -125,8 +127,9 @@ function makeHarness(overrides: {
       return "";
     }
     if (file.endsWith(path.join("bin", "champ"))) {
+      const binaryPrefix = path.resolve(path.dirname(file), "..");
       const manifest = path.join(
-        prefix,
+        binaryPrefix,
         "pnpm-global",
         "5",
         "node_modules",
@@ -304,6 +307,58 @@ describe("cli update helpers", () => {
     expect(validateRepoOrRef("--upload-pack=x", "repo")).toMatch(/start with/);
     expect(validateRepoOrRef("main --bad", "ref")).toMatch(/whitespace/);
     expect(validateRepoOrRef("v2.0.3", "ref")).toBeNull();
+  });
+
+  it("infers install prefix for both pnpm-global and npm global layouts", () => {
+    expect(
+      inferInstallPrefix(
+        "/home/dk/.local/share/pi-node/node-v22.23.2-linux-x64/pnpm-global/5/.pnpm/champ@file+..+tmp+champ-2.8.7.tgz_abc/node_modules/champ",
+      ),
+    ).toBe("/home/dk/.local/share/pi-node/node-v22.23.2-linux-x64");
+    expect(
+      inferInstallPrefix("/home/dk/.local/pnpm-global/5/node_modules/champ"),
+    ).toBe("/home/dk/.local");
+    expect(inferInstallPrefix("/usr/local/lib/node_modules/champ")).toBe(
+      "/usr/local",
+    );
+    expect(
+      inferInstallPrefix(
+        "C:\\Users\\dk\\.local\\pnpm-global\\5\\.pnpm\\champ@2.8.7\\node_modules\\champ",
+      ),
+    ).toBe("C:\\Users\\dk\\.local");
+    expect(inferInstallPrefix("/home/dk/git/champ")).toBeUndefined();
+    expect(
+      inferInstallPrefix("/pnpm-global/5/node_modules/champ"),
+    ).toBeUndefined();
+  });
+
+  it("detects when another champ binary appears earlier on PATH", () => {
+    const updated = "/home/dk/.local/bin/champ";
+    const older = "/home/dk/.local/share/pi-node/bin/champ";
+    const existing = new Set([updated, older]);
+    const exists = (target: string) => existing.has(target);
+
+    expect(
+      findShadowingBinary(
+        updated,
+        {
+          PATH: `${path.dirname(older)}${path.delimiter}${path.dirname(updated)}`,
+        },
+        exists,
+      ),
+    ).toBe(older);
+
+    expect(
+      findShadowingBinary(
+        updated,
+        {
+          PATH: `${path.dirname(updated)}${path.delimiter}${path.dirname(older)}`,
+        },
+        exists,
+      ),
+    ).toBeUndefined();
+
+    expect(findShadowingBinary(updated, {}, exists)).toBeUndefined();
   });
 });
 
@@ -583,6 +638,78 @@ describe("released tarball updates", () => {
       );
       expect(h.out.join("")).toContain("Reinstalled champ 2.2.0 (v2.2.0).");
       expect(h.calls.some((c) => c.args.includes("add"))).toBe(true);
+    } finally {
+      h.cleanup();
+    }
+  });
+
+  it("updates in-place into the running pnpm-global prefix instead of falling back to ~/.local", async () => {
+    const h = makeHarness({ publicKeyPem });
+    const release = signedReleaseFetch("2.2.0", key);
+    const activePrefix = path.join(h.root, "pi-node");
+    const activePkgRoot = path.join(
+      activePrefix,
+      "pnpm-global",
+      "5",
+      ".pnpm",
+      "champ@file+champ-2.0.2.tgz_abc",
+      "node_modules",
+      "champ",
+    );
+    fs.mkdirSync(activePkgRoot, { recursive: true });
+    fs.writeFileSync(
+      path.join(activePkgRoot, "package.json"),
+      JSON.stringify({
+        name: "champ",
+        version: "2.0.2",
+        repository: { type: "git", url: "https://github.com/hellodk/champ" },
+      }),
+    );
+
+    try {
+      const code = await runUpdateCommand(
+        { check: false, force: false },
+        {
+          ...h.deps,
+          packageRoot: activePkgRoot,
+          fetchFn: release.fetchFn,
+        },
+      );
+      expect(code, h.err.join("")).toBe(0);
+      const add = h.calls.find(
+        (c) =>
+          c.file === "pnpm" && c.args.includes("add") && c.args.includes("-g"),
+      );
+      expect(add?.args).toContain(path.join(activePrefix, "pnpm-global"));
+      expect(add?.args).toContain(path.join(activePrefix, "bin"));
+    } finally {
+      h.cleanup();
+    }
+  });
+
+  it("warns when another champ binary earlier on PATH shadows the updated install", async () => {
+    const h = makeHarness({ publicKeyPem });
+    const release = signedReleaseFetch("2.2.0", key);
+    const shadowingDir = path.join(h.root, "other-bin");
+    const shadowingBin = path.join(shadowingDir, "champ");
+    fs.mkdirSync(shadowingDir, { recursive: true });
+    fs.writeFileSync(shadowingBin, "#!/bin/sh\n");
+
+    try {
+      const code = await runUpdateCommand(
+        { check: false, force: false },
+        {
+          ...h.deps,
+          env: {
+            ...h.deps.env,
+            PATH: `${shadowingDir}${path.delimiter}${path.join(h.prefix, "bin")}`,
+          },
+          fetchFn: release.fetchFn,
+        },
+      );
+      expect(code, h.err.join("")).toBe(0);
+      expect(h.err.join("")).toContain("appears earlier on PATH");
+      expect(h.err.join("")).toContain(shadowingBin);
     } finally {
       h.cleanup();
     }
