@@ -193,6 +193,7 @@ export function probeTerminalBackground(
     let stream: tty.ReadStream | undefined;
     let openedFd = false;
     let raw = false;
+    let previousRawMode = false;
     let settled = false;
     let buffer = "";
     let timer: NodeJS.Timeout | undefined;
@@ -209,15 +210,37 @@ export function probeTerminalBackground(
       }
     };
 
+    const onData = (chunk: Buffer) => {
+      buffer += chunk.toString("utf8");
+      const end = osc11ReplyEnd(buffer);
+      if (end >= 0) {
+        const reply = buffer.slice(0, end);
+        const remainder = buffer.slice(end);
+        if (openedFd) {
+          drainFd();
+        } else if (remainder.length > 0) {
+          try {
+            stream!.unshift(Buffer.from(remainder, "utf8"));
+          } catch {
+            // If unshift fails, remainder is lost; better than leaking OSC.
+          }
+        }
+        finish(reply);
+      }
+    };
+    const onError = () => finish(null);
+
     const finish = (value: string | null) => {
       if (settled) return;
       settled = true;
       if (timer) clearTimeout(timer);
       if (stream) {
-        stream.removeAllListeners("data");
-        stream.removeAllListeners("error");
+        stream.off("data", onData);
+        stream.off("error", onError);
         try {
-          if (raw) stream.setRawMode(false);
+          if (raw && stream.isRaw !== previousRawMode) {
+            stream.setRawMode(previousRawMode);
+          }
         } catch {
           // Terminal may already be gone.
         }
@@ -257,27 +280,11 @@ export function probeTerminalBackground(
         openedFd = true;
         stream = new tty.ReadStream(fd);
       }
+      previousRawMode = stream.isRaw === true;
       stream.setRawMode(true);
       raw = true;
-      stream.on("data", (chunk: Buffer) => {
-        buffer += chunk.toString("utf8");
-        const end = osc11ReplyEnd(buffer);
-        if (end >= 0) {
-          const reply = buffer.slice(0, end);
-          const remainder = buffer.slice(end);
-          if (openedFd) {
-            drainFd();
-          } else if (remainder.length > 0) {
-            try {
-              stream!.unshift(Buffer.from(remainder, "utf8"));
-            } catch {
-              // If unshift fails, remainder is lost; better than leaking OSC.
-            }
-          }
-          finish(reply);
-        }
-      });
-      stream.on("error", () => finish(null));
+      stream.on("data", onData);
+      stream.on("error", onError);
       timer = setTimeout(() => finish(null), timeoutMs);
       const query = "\u001b]11;?\u001b\\";
       if (openedFd) {
