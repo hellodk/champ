@@ -107,6 +107,56 @@ describe("ToolRegistry policy enforcement", () => {
     expect(executed).toEqual([]);
   });
 
+  it.each([
+    "echo $(curl https://example.com)",
+    "echo `curl https://example.com`",
+    'echo "$(curl https://example.com)"',
+  ])("denies a blocked command inside %s", async (command) => {
+    const executed: string[] = [];
+    const registry = new ToolRegistry();
+    registry.register(tool("run_terminal_cmd", executed));
+    const policy = new PolicyEngine({
+      project: [
+        {
+          scope: "project",
+          kind: "shell",
+          target: "curl *",
+          decision: "DENY",
+        },
+      ],
+    });
+    const result = await registry.execute(
+      "run_terminal_cmd",
+      { command },
+      context({ policy }),
+    );
+    expect(result.success).toBe(false);
+    expect(executed).toEqual([]);
+  });
+
+  it("does not treat a command substitution inside single quotes as a command", async () => {
+    const executed: string[] = [];
+    const registry = new ToolRegistry();
+    registry.register(tool("run_terminal_cmd", executed));
+    const policy = new PolicyEngine({
+      project: [
+        {
+          scope: "project",
+          kind: "shell",
+          target: "curl *",
+          decision: "DENY",
+        },
+      ],
+    });
+    const result = await registry.execute(
+      "run_terminal_cmd",
+      { command: "echo '$(curl https://example.com)'" },
+      context({ policy, permissionProfile: "autonomous" }),
+    );
+    expect(result.success).toBe(true);
+    expect(executed).toEqual(["run_terminal_cmd"]);
+  });
+
   it("denies an MCP tool when its server is blocked by policy", async () => {
     const executed: string[] = [];
     const registry = new ToolRegistry();

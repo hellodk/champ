@@ -253,6 +253,7 @@ async function writeCheckpoint(
         savedAt,
         snapshot,
       };
+      const checkpointFile = path.basename(checkpointPath);
       await atomicWriteJson(checkpointPath, envelope);
 
       // The manifest is the per-run journal: newest entry per agent wins.
@@ -263,7 +264,7 @@ async function writeCheckpoint(
           agentId,
           checksum: envelope.checksum,
           savedAt,
-          file: `checkpoint-${agentId}.json`,
+          file: checkpointFile,
         },
       ];
       manifest.nextSequence = sequence + 1;
@@ -412,6 +413,14 @@ export class TeamRunner {
     const runId = options.runId ?? `team-${Date.now().toString(36)}`;
     assertSafeTeamId(runId, "run ID");
     const workspaceRoot = options.workspaceRoot ?? process.cwd();
+    if (
+      !Number.isInteger(team.execution.maxParallel) ||
+      team.execution.maxParallel < 1
+    ) {
+      throw new Error(
+        `execution.maxParallel must be a positive integer, got ${String(team.execution.maxParallel)}`,
+      );
+    }
     // Store workspaceRoot in memory so ToolCallingLoop can access it
     memory.setTyped("__workspaceRoot", workspaceRoot);
     memory.setTyped("__userRequest", userRequest);
@@ -433,8 +442,10 @@ export class TeamRunner {
       ]),
     );
 
-    // Token counting: TeamAgent stores usage in SharedMemory under ${agentId}_token_usage.
-    // TeamRunner accumulates these as agents complete.
+    // Token counting: TeamAgent stores one attempt's usage under ${agentId}_token_usage.
+    // Count every attempt, including failures, and stop before the next one
+    // once the budget is spent. The group-boundary check alone lets a retry
+    // blow past the budget.
     let totalTokens = 0;
     const filesChanged: string[] = [];
 
@@ -615,47 +626,47 @@ export class TeamRunner {
                   ? provider.withModel(effectiveModel)
                   : provider;
 
-              // Build scoped tool registry for this agent
+              // Build scoped tool registry for this agent. Copy middleware
+              // (audit, and anything else registered on the parent) with the tools.
               let scopedRegistry: ToolRegistry | undefined;
               if (agentDef.tools.length > 0) {
-                scopedRegistry = new ToolRegistry();
-                for (const toolName of agentDef.tools) {
-                  const tool = toolRegistry.get(toolName);
-                  if (tool) scopedRegistry.register(tool);
-                }
-                for (const middleware of toolRegistry.getMiddlewares()) {
-                  scopedRegistry.use(middleware);
-                }
-              }
-
-              const budget = team.execution.totalTokenBudget;
-              if (budget && budget > 0 && totalTokens >= budget) {
-                budgetExhausted = true;
-                agentState.status = "budget_exhausted";
-                for (const [, st] of agentStates) {
-                  if (st.status === "pending") st.status = "budget_exhausted";
-                }
-                hasIncomplete = true;
-                emit();
-                return;
+                scopedRegistry = toolRegistry.scoped(agentDef.tools);
               }
 
               let attempts = 0;
               const maxAttempts = team.execution.retries + 1;
+              const tokenBudget = team.execution.totalTokenBudget;
+              const budgetActive =
+                Number.isFinite(tokenBudget) && tokenBudget > 0;
+              const overBudget = (): boolean =>
+                budgetActive && totalTokens >= tokenBudget;
+              const recordAttemptUsage = (): void => {
+                const agentUsage = memory.get(`${agentDef.id}_token_usage`) as
+                  | { inputTokens: number; outputTokens: number }
+                  | undefined;
+                if (!agentUsage) return;
+                memory.set(`${agentDef.id}_token_usage`, undefined);
+                const inputTokens = agentUsage.inputTokens ?? 0;
+                const outputTokens = agentUsage.outputTokens ?? 0;
+                agentState.tokenCount += inputTokens + outputTokens;
+                totalTokens += inputTokens + outputTokens;
+                const quote = quoteCost(
+                  effectiveProvider.name,
+                  agentDef.model || effectiveProvider.modelInfo().id,
+                  inputTokens,
+                  outputTokens,
+                );
+                if (quote.usd !== null && quote.known) {
+                  agentState.costUsd = (agentState.costUsd ?? 0) + quote.usd;
+                }
+              };
               let output: import("./agents/types").AgentOutput | undefined;
 
               while (attempts < maxAttempts) {
-                if (budget && budget > 0 && totalTokens >= budget) {
+                if (overBudget()) {
                   budgetExhausted = true;
-                  agentState.status = "budget_exhausted";
-                  for (const [, st] of agentStates) {
-                    if (st.status === "pending") st.status = "budget_exhausted";
-                  }
-                  hasIncomplete = true;
-                  emit();
-                  return;
+                  break;
                 }
-
                 attempts++;
 
                 const timeoutMs = team.execution.timeoutSeconds * 1000;
@@ -731,6 +742,15 @@ export class TeamRunner {
 
                 agentState.output = output.output;
                 agentState.endTime = Date.now();
+                recordAttemptUsage();
+                if (
+                  overBudget() &&
+                  !output.success &&
+                  !output.error?.startsWith("BLOCKED:")
+                ) {
+                  budgetExhausted = true;
+                  break;
+                }
 
                 // BLOCKED state — pause and let user decide
                 if (output.error?.startsWith("BLOCKED:")) {
@@ -775,33 +795,6 @@ export class TeamRunner {
                   agentState.retryCount++;
                   emit();
                   continue;
-                }
-
-                // Accumulate token usage that TeamAgent stored in SharedMemory
-                const agentUsage = memory.get(`${agentDef.id}_token_usage`) as
-                  | { inputTokens: number; outputTokens: number }
-                  | undefined;
-                if (agentUsage) {
-                  const agentTokens =
-                    (agentUsage.inputTokens ?? 0) +
-                    (agentUsage.outputTokens ?? 0);
-                  agentState.tokenCount =
-                    (agentState.tokenCount ?? 0) + agentTokens;
-                  totalTokens += agentTokens;
-                  memory.set(`${agentDef.id}_token_usage`, undefined);
-                  const quote = quoteCost(
-                    effectiveProvider.name,
-                    agentDef.model || effectiveProvider.modelInfo().id,
-                    agentUsage.inputTokens ?? 0,
-                    agentUsage.outputTokens ?? 0,
-                  );
-                  if (quote.usd !== null && quote.known) {
-                    agentState.costUsd = (agentState.costUsd ?? 0) + quote.usd;
-                  }
-                }
-
-                if (budget && budget > 0 && totalTokens >= budget) {
-                  budgetExhausted = true;
                 }
 
                 if (output.success) {
@@ -874,6 +867,19 @@ export class TeamRunner {
                     `TeamRunner: retrying "${agentDef.id}" (attempt ${attempts + 1}/${maxAttempts})`,
                   );
                 }
+              }
+
+              // Never started because a sibling in this batch spent the
+              // remaining budget. That is a budget stop, not a skip: later
+              // groups are the ones marked skipped by the group-level check.
+              if (budgetExhausted && attempts === 0) {
+                agentState.status = "budget_exhausted";
+                for (const [, st] of agentStates) {
+                  if (st.status === "pending") st.status = "budget_exhausted";
+                }
+                hasIncomplete = true;
+                emit();
+                return;
               }
 
               // All attempts exhausted
@@ -1111,6 +1117,7 @@ export class TeamRunner {
     // plain-snapshot files (no envelope) remain readable with sequence 0.
     for (const file of checkpointFiles) {
       const agentId = file.slice("checkpoint-".length, -".json".length);
+      assertSafeTeamId(agentId, "agent ID");
       let raw: unknown;
       try {
         raw = JSON.parse(

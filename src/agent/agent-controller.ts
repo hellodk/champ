@@ -913,6 +913,8 @@ export class AgentController {
       let compactionsCount = 0;
       let totalFailovers = 0;
       let iterationRan = false;
+      // Set only when an iteration finishes still expecting another model
+      // turn and no iterations remain. An early break is not exhaustion.
       let hitIterationCap = false;
       for (let iteration = 0; iteration < maxIterations; iteration++) {
         if (options.abortSignal?.aborted) break;
@@ -1835,12 +1837,13 @@ export class AgentController {
         }
       }
 
-      // Warn the user if the loop was cut short by the iteration cap.
+      // Warn only when the loop actually used every iteration. Empty text
+      // after a tool call is a normal stop, not evidence of the cap.
       if (
+        hitIterationCap &&
         iterationRan &&
         !hadError &&
-        !options.abortSignal?.aborted &&
-        hitIterationCap
+        !options.abortSignal?.aborted
       ) {
         this.emit({
           type: "text",

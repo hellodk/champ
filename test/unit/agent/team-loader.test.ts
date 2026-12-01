@@ -179,4 +179,36 @@ agents:
     const team = loader.parseYaml(yaml, "test.yaml");
     expect(team.defaults.temperature).toBe(0);
   });
+
+  it("rejects agent ids that are not safe checkpoint filename segments", () => {
+    const loader = new TeamLoader("/workspace");
+    const yaml = `
+name: Test
+description: Test
+agents:
+  - id: ../escaped
+    name: A
+    role: role
+    systemPrompt: prompt
+`.trim();
+    expect(() => loader.parseYaml(yaml, "test.yaml")).toThrow(
+      /safe path segment|letters, digits/,
+    );
+  });
+
+  it.each([0, -1, "nope"])("rejects maxParallel value %s", (maxParallel) => {
+    const loader = new TeamLoader("/workspace");
+    const yaml = `
+name: Test
+description: Test
+execution:
+  maxParallel: ${JSON.stringify(maxParallel)}
+agents:
+  - id: a
+    name: A
+    role: role
+    systemPrompt: prompt
+`.trim();
+    expect(() => loader.parseYaml(yaml, "test.yaml")).toThrow(/maxParallel/);
+  });
 });

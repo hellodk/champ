@@ -32,6 +32,17 @@ const VALID_TOOLS = new Set([
   "generate_diagram",
 ]);
 
+function parseMaxParallel(value: unknown): number {
+  if (value === undefined) return DEFAULT_EXECUTION.maxParallel;
+  const n = typeof value === "number" ? value : Number(value);
+  if (!Number.isInteger(n) || n < 1) {
+    throw new Error(
+      `execution.maxParallel must be a positive integer, got ${String(value)}`,
+    );
+  }
+  return n;
+}
+
 const DEFAULT_EXECUTION: TeamExecutionConfig = {
   maxParallel: 3,
   totalTokenBudget: 100_000,
@@ -231,7 +242,7 @@ export class TeamLoader {
     // Parse execution config
     const execRaw = (doc.execution ?? {}) as Record<string, unknown>;
     const execution: TeamExecutionConfig = {
-      maxParallel: Number(execRaw.maxParallel ?? DEFAULT_EXECUTION.maxParallel),
+      maxParallel: parseMaxParallel(execRaw.maxParallel),
       totalTokenBudget: Number(
         execRaw.totalTokenBudget ?? DEFAULT_EXECUTION.totalTokenBudget,
       ),

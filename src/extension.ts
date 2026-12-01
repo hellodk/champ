@@ -85,6 +85,7 @@ import { BudgetEnforcer, quoteCost } from "./config/budget";
 import { FileBudgetLedger } from "./config/budget-ledger";
 import { createPolicyEngine } from "./policy/engine";
 import { parseOptionalPermissionProfile } from "./policy/profiles";
+import { normalizeConfiguredMaxIterations } from "./agent/max-iterations";
 import {
   FIRST_RUN_COMPLETE_KEY,
   ONBOARDING_DISMISSED_KEY,
@@ -249,6 +250,7 @@ const activeRunCounts = new Map<string, number>();
 export function createTeamRunOptionsBuilder(
   policy: import("./policy/engine").PolicyEngine,
   audit: import("./observability/audit-log").AuditLog,
+  onBeforeMutation?: (paths: string[]) => Promise<void>,
 ) {
   return function buildTeamRunOptions(
     base: Partial<import("./agent/team-runner").TeamRunOptions>,
@@ -262,13 +264,15 @@ export function createTeamRunOptionsBuilder(
     const defaultApproval = async (
       description: string,
       agentId: string,
-      _preview?: { type: "diff" | "command"; content: string; label?: string },
+      preview?: { type: "diff" | "command"; content: string; label?: string },
     ): Promise<boolean> => {
       const yolo = cfg.get<boolean>("yoloMode", false);
       if (yolo) return true;
       const choice = await vscode.window.showInformationMessage(
         `[Team agent "${agentId}"] Approval required: ${description}`,
-        { modal: true },
+        preview?.content
+          ? { modal: true, detail: preview.content.slice(0, 1500) }
+          : { modal: true },
         "Approve",
         "Deny",
       );
@@ -283,6 +287,7 @@ export function createTeamRunOptionsBuilder(
       executionContext: {
         policy,
         auditLog: base.auditLog ?? audit,
+        onBeforeMutation,
         ...base.executionContext,
       },
     };
@@ -498,11 +503,6 @@ export async function activate(
     console.warn("[Champ] AuditLog initialization failed:", err);
   });
 
-  const buildTeamRunOptions = createTeamRunOptionsBuilder(
-    policyEngine,
-    auditLog,
-  );
-
   const rulesEngine = new RulesEngine(workspaceRoot ?? "");
 
   // Skip workspace-local memory bank if the workspace IS the home directory
@@ -526,6 +526,22 @@ export async function activate(
   void checkpointManager?.waitForLoad().catch((err: unknown) => {
     console.warn("[Champ] CheckpointManager initialization failed:", err);
   });
+
+  const beforeTeamMutation = checkpointManager
+    ? async (paths: string[]) => {
+        const created = await checkpointManager.create(
+          `auto: before team mutation (${new Date().toISOString()})`,
+          paths,
+        );
+        assertComplete(created);
+      }
+    : undefined;
+
+  const buildTeamRunOptions = createTeamRunOptionsBuilder(
+    policyEngine,
+    auditLog,
+    beforeTeamMutation,
+  );
 
   workflowStore = workspaceRoot ? new WorkflowStore(workspaceRoot) : undefined;
   teamRunStore = workspaceRoot ? new TeamRunStore(workspaceRoot) : undefined;
@@ -1513,6 +1529,11 @@ export async function activate(
           try {
             await controller.processMessage(request.prompt, {
               abortSignal: abort.signal,
+              maxIterations: normalizeConfiguredMaxIterations(
+                vscode.workspace
+                  .getConfiguration("champ")
+                  .get<number>("maxIterations"),
+              ),
               permissionProfile: parseOptionalPermissionProfile(
                 vscode.workspace
                   .getConfiguration("champ")

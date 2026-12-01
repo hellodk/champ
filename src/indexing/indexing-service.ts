@@ -121,7 +121,12 @@ export class IndexingService {
   initialize(options: { force?: boolean } = {}): Promise<IndexingStats | null> {
     if (options.force) this.indexingPromise = null;
     if (this.indexingPromise) return this.indexingPromise;
-    this.indexingPromise = this._initialize(options.force === true);
+    this.indexingPromise = this._initialize(options.force === true).catch(
+      (err: unknown) => {
+        this.indexingPromise = null;
+        throw err;
+      },
+    );
     return this.indexingPromise;
   }
 
@@ -403,6 +408,13 @@ export class IndexingService {
     console.log(
       `Champ: indexed ${filesIndexed} files, ${result.indexed} chunks (${result.failed} failed)`,
     );
+
+    if (result.failed > 0) {
+      const first = result.failures[0]?.reason ?? "unknown error";
+      throw new Error(
+        `Refusing to publish an incomplete index (${result.failed} failure${result.failed === 1 ? "" : "s"}): ${first}`,
+      );
+    }
 
     const manifest = this.buildManifest(staged, nextFileStates);
     try {
@@ -761,6 +773,9 @@ export class IndexingService {
     await Promise.allSettled([
       fsp.unlink(indexPath),
       fsp.unlink(manifestPathFor(indexPath)),
+      fsp.unlink(`${indexPath}.manifest.json`),
+      fsp.unlink(generationPointerPath(indexPath)),
+      fsp.rm(generationsDirFor(indexPath), { recursive: true, force: true }),
     ]);
     this.fileStates.clear();
     this.manifestComplete = false;
@@ -813,8 +828,10 @@ export class IndexingService {
         entries = (await fsp.readdir(dir, {
           withFileTypes: true,
         })) as import("fs").Dirent[];
-      } catch {
-        return;
+      } catch (err) {
+        throw new Error(
+          `Cannot read directory "${dir}": ${failureReason(err)}`,
+        );
       }
 
       for (const entry of entries) {

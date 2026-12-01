@@ -331,6 +331,7 @@ export class TeamAgent implements Agent {
       text = result.text;
       usage = result.usage;
       error = result.error;
+      // A loop can fail tool calls and still return text with no `error`.
       loopStatus = result.status;
       toolFailures = result.toolFailures ?? 0;
     } else {
