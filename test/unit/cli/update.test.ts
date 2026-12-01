@@ -310,55 +310,78 @@ describe("cli update helpers", () => {
   });
 
   it("infers install prefix for both pnpm-global and npm global layouts", () => {
+    const customPrefix = path.join(os.tmpdir(), "custom-node");
+    const localPrefix = path.join(os.tmpdir(), "local-prefix");
     expect(
       inferInstallPrefix(
-        "/home/dk/.local/share/pi-node/node-v22.23.2-linux-x64/pnpm-global/5/.pnpm/champ@file+..+tmp+champ-2.8.7.tgz_abc/node_modules/champ",
+        path.join(
+          customPrefix,
+          "pnpm-global",
+          "5",
+          ".pnpm",
+          "champ@file+..+tmp+champ-2.8.7.tgz_abc",
+          "node_modules",
+          "champ",
+        ),
       ),
-    ).toBe("/home/dk/.local/share/pi-node/node-v22.23.2-linux-x64");
-    expect(
-      inferInstallPrefix("/home/dk/.local/pnpm-global/5/node_modules/champ"),
-    ).toBe("/home/dk/.local");
-    expect(inferInstallPrefix("/usr/local/lib/node_modules/champ")).toBe(
-      "/usr/local",
-    );
+    ).toBe(customPrefix);
     expect(
       inferInstallPrefix(
-        "C:\\Users\\dk\\.local\\pnpm-global\\5\\.pnpm\\champ@2.8.7\\node_modules\\champ",
+        path.join(localPrefix, "pnpm-global", "5", "node_modules", "champ"),
       ),
-    ).toBe("C:\\Users\\dk\\.local");
-    expect(inferInstallPrefix("/home/dk/git/champ")).toBeUndefined();
+    ).toBe(localPrefix);
     expect(
-      inferInstallPrefix("/pnpm-global/5/node_modules/champ"),
+      inferInstallPrefix(
+        path.join(localPrefix, "lib", "node_modules", "champ"),
+      ),
+    ).toBe(localPrefix);
+    expect(
+      inferInstallPrefix(
+        "C:\\Users\\example\\.local\\pnpm-global\\5\\.pnpm\\champ@2.8.7\\node_modules\\champ",
+      ),
+    ).toBe("C:\\Users\\example\\.local");
+    expect(
+      inferInstallPrefix(path.join(os.tmpdir(), "checkout", "champ")),
+    ).toBeUndefined();
+    expect(
+      inferInstallPrefix(
+        `${path.sep}pnpm-global${path.sep}5${path.sep}node_modules${path.sep}champ`,
+      ),
     ).toBeUndefined();
   });
 
   it("detects when another champ binary appears earlier on PATH", () => {
-    const updated = "/home/dk/.local/bin/champ";
-    const older = "/home/dk/.local/share/pi-node/bin/champ";
-    const existing = new Set([updated, older]);
-    const exists = (target: string) => existing.has(target);
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), "champ-shadow-test-"));
+    try {
+      const updated = path.join(root, "primary", "bin", "champ");
+      const older = path.join(root, "secondary", "bin", "champ");
+      const existing = new Set([updated, older]);
+      const exists = (target: string) => existing.has(target);
 
-    expect(
-      findShadowingBinary(
-        updated,
-        {
-          PATH: `${path.dirname(older)}${path.delimiter}${path.dirname(updated)}`,
-        },
-        exists,
-      ),
-    ).toBe(older);
+      expect(
+        findShadowingBinary(
+          updated,
+          {
+            PATH: `${path.dirname(older)}${path.delimiter}${path.dirname(updated)}`,
+          },
+          exists,
+        ),
+      ).toBe(older);
 
-    expect(
-      findShadowingBinary(
-        updated,
-        {
-          PATH: `${path.dirname(updated)}${path.delimiter}${path.dirname(older)}`,
-        },
-        exists,
-      ),
-    ).toBeUndefined();
+      expect(
+        findShadowingBinary(
+          updated,
+          {
+            PATH: `${path.dirname(updated)}${path.delimiter}${path.dirname(older)}`,
+          },
+          exists,
+        ),
+      ).toBeUndefined();
 
-    expect(findShadowingBinary(updated, {}, exists)).toBeUndefined();
+      expect(findShadowingBinary(updated, {}, exists)).toBeUndefined();
+    } finally {
+      fs.rmSync(root, { recursive: true, force: true });
+    }
   });
 });
 
@@ -646,7 +669,7 @@ describe("released tarball updates", () => {
   it("updates in-place into the running pnpm-global prefix instead of falling back to ~/.local", async () => {
     const h = makeHarness({ publicKeyPem });
     const release = signedReleaseFetch("2.2.0", key);
-    const activePrefix = path.join(h.root, "pi-node");
+    const activePrefix = path.join(h.root, "custom-prefix");
     const activePkgRoot = path.join(
       activePrefix,
       "pnpm-global",
