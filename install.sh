@@ -2,7 +2,7 @@
 # Install champ CLI from signed GitHub release assets.
 # Usage:
 #   curl -fsSL https://raw.githubusercontent.com/hellodk/champ/master/scripts/install.sh | bash
-# If raw.githubusercontent.com is blocked, download the release asset instead:
+# Download the installer from the latest GitHub Release asset instead:
 #   curl -fsSL https://github.com/hellodk/champ/releases/latest/download/install.sh | bash
 set -euo pipefail
 
