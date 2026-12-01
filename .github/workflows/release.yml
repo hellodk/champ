@@ -267,5 +267,5 @@ jobs:
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           git tag "$TAG" "$SHA"
           git push origin "$TAG"
-          gh release create "${TAG}" "$VSIX" "$TGZ" "${TGZ}.sha256" "${TGZ}.sha256.sig" \
+          gh release create "${TAG}" "$VSIX" "$TGZ" "${TGZ}.sha256" "${TGZ}.sha256.sig" scripts/install.sh \
             --title "Champ v${TAG#v}" --target "$SHA" --generate-notes --latest

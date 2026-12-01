@@ -125,6 +125,29 @@ describe("ToolRegistry", () => {
   });
 
   describe("middleware pipeline", () => {
+    it("scoped registries keep middleware pipeline", async () => {
+      const tool = createMockTool("read_file", false);
+      const blocked = createMockTool("edit_file", false);
+      registry.register(tool);
+      registry.register(blocked);
+      const ctx = createMockContext();
+      const seen: string[] = [];
+      registry.use(async (midCtx, next) => {
+        seen.push(midCtx.toolName);
+        return next();
+      });
+
+      const scoped = registry.scoped(["read_file"]);
+      expect(scoped.get("read_file")).toBeDefined();
+      expect(scoped.get("edit_file")).toBeUndefined();
+      expect(scoped.getMiddlewares()).toHaveLength(1);
+
+      const res = await scoped.execute("read_file", { input: "hello" }, ctx);
+      expect(res.success).toBe(true);
+      expect(seen).toEqual(["read_file"]);
+      expect(tool.execute).toHaveBeenCalled();
+    });
+
     it("executes registered middlewares in onion order", async () => {
       const order: string[] = [];
       const tool = createMockTool("read_file", false);

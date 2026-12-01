@@ -37,21 +37,29 @@ User ─▶ VS Code / CLI ─▶ AgentController ─┬─▶ EndpointRegistry (
 
 ### Headless CLI (no VS Code)
 
-Champ ships as a standalone CLI (`champ`) for terminals, CI, and remote machines without VS Code. The bundle inlines its runtime dependencies and only requires **Node.js 20+** (no root access needed).
+Champ ships as a standalone CLI (`champ`) for terminals, CI, and remote machines without VS Code. Release installs download a **signed GitHub Release tarball** and verify its checksum signature before installation. Node.js 20+ and `pnpm` (or `corepack`) are required.
 
-**One-liner (Linux / macOS — rootless install into `~/.local`, requires `node >= 20`, `corepack`, and `git`; safe to re-run to upgrade):**
+**Linux / macOS (recommended):**
 
 ```bash
-tmp=$(mktemp -d) && prefix="${CHAMP_PREFIX:-$HOME/.local}" && git clone --depth 1 https://github.com/hellodk/champ.git "$tmp/champ" && (cd "$tmp/champ" && corepack pnpm install --frozen-lockfile --ignore-scripts && node esbuild.mjs --production && corepack pnpm pack --pack-destination .) && PATH="$prefix/bin:$PATH" corepack pnpm add -g --global-dir "$prefix/pnpm-global" --global-bin-dir "$prefix/bin" "$tmp/champ"/champ-*.tgz && rm -rf "$tmp" && export PATH="$prefix/bin:$PATH" && hash -r && champ --version
+curl -fsSL https://raw.githubusercontent.com/hellodk/champ/master/scripts/install.sh | bash
 ```
 
-Once installed, you can also update anytime with `champ update`. Add `~/.local/bin` to `~/.bashrc` or `~/.zshrc` if not already on your `PATH`:
+**If `raw.githubusercontent.com` is blocked**, download the installer from the latest GitHub Release asset instead:
+
+```bash
+curl -fsSL https://github.com/hellodk/champ/releases/latest/download/install.sh | bash
+```
+
+The installer defaults to `~/.local` (`CHAMP_PREFIX` overrides it), verifies `champ-cli-<version>.tgz.sha256.sig` against the compiled release public key, and installs with `pnpm --global-dir`. It is safe to re-run to upgrade; `champ update` also updates an existing install.
+
+Add `~/.local/bin` to your shell profile if needed:
 
 ```bash
 export PATH="$HOME/.local/bin:$PATH"
 ```
 
-**From an existing local checkout:**
+**From an existing local checkout (development):**
 
 ```bash
 node esbuild.mjs --production              # builds dist/cli.js (standalone, vscode-free)
