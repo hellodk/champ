@@ -991,6 +991,14 @@ export function App({
           dispatch({ type: "screen/set", screen: "help" });
           return;
         }
+        if (text === "/tui") {
+          dispatch({ type: "input/set", value: "" });
+          dispatch({
+            type: "status/set",
+            text: "Already in the full-screen TUI",
+          });
+          return;
+        }
         const canonical = canonicalChatCommand(text);
         if (canonical === "/verbosity") {
           const arg = text.trim().split(/\s+/)[1]?.toLowerCase();
@@ -1696,7 +1704,7 @@ export function App({
         dispatch({ type: "setup/cancel" });
         return;
       }
-      if (state.screen === "chat" && state.busy) {
+      if (state.busy) {
         runtime.abort();
         return;
       }

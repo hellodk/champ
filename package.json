@@ -2,7 +2,7 @@
   "name": "champ",
   "displayName": "Champ - AI Coding Agent",
   "description": "AI coding agent with local LLM support, multi-agent orchestration, and autonomous workflows",
-  "version": "2.9.1",
+  "version": "2.9.2",
   "publisher": "champ-oss",
   "license": "MIT",
   "icon": "media/icon.png",
@@ -441,6 +441,8 @@
   },
   "pnpm": {
     "overrides": {
+      "cross-spawn@6": "6.0.7",
+      "cross-spawn@7": "7.1.2",
       "shell-quote": "1.11.0",
       "tinypool": "2.1.2"
     }
