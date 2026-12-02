@@ -15,6 +15,7 @@ export interface ReviewRecord {
   id: string;
   status: string;
   edits: ReviewEdit[];
+  conflictReasons?: Record<string, string>;
 }
 
 export function toTuiReviewSummaries(
@@ -25,6 +26,9 @@ export function toTuiReviewSummaries(
     status: entry.status,
     files: entry.edits.length,
     summary: entry.edits.map((edit) => edit.path).join(", ") || "no edits",
+    ...(entry.conflictReasons && Object.keys(entry.conflictReasons).length > 0
+      ? { conflictReasons: entry.conflictReasons }
+      : {}),
     diffs: entry.edits.map((edit) => ({
       path: edit.path,
       diff:

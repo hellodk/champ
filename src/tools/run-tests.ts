@@ -204,7 +204,7 @@ export const runTestsTool: Tool = {
   },
   requiresApproval: true,
 
-  getPreview(args: Record<string, unknown>) {
+  getPreview(args: Record<string, unknown>, context?: ToolExecutionContext) {
     const pattern = args.pattern as string | undefined;
     let tag = "UNSANDBOXED — runs with full user OS permissions";
     try {
@@ -212,13 +212,23 @@ export const runTestsTool: Tool = {
     } catch {
       // Conservative label if strict OS isolation fails backend creation.
     }
-    const content = pattern
-      ? `Run tests matching "${pattern}"`
-      : "Run test suite";
+    const detected = context?.workspaceRoot
+      ? detectRunner(context.workspaceRoot)
+      : null;
+    const content = detected
+      ? `${detected.cmd} ${[...detected.args, ...(pattern ? [pattern] : [])].join(" ")}`
+      : pattern
+        ? `Run tests matching "${pattern}"`
+        : "Run test suite";
     return {
       type: "command" as const,
       content,
       label: `Run tests (${tag})`,
+      category: "test_execution" as const,
+      ...(context?.workspaceRoot ? { cwd: context.workspaceRoot } : {}),
+      isolation: tag,
+      warning:
+        "Running tests executes project-defined scripts and code in the workspace.",
     };
   },
 

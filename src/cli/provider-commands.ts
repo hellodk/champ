@@ -10,6 +10,7 @@ import { champHome } from "../config/home";
 import { onboardEndpoint } from "../config/endpoint-onboarding";
 import { selectProviderAsDefault } from "../config/active-model";
 import { setConfigValue } from "./config-editor";
+import { formatDoctorReport, runFullDoctor } from "./doctor";
 import {
   EndpointNotFoundError,
   type EndpointRegistry,
@@ -80,6 +81,7 @@ export type ProviderCommand =
   | { name: "config-edit" }
   | { name: "config-validate" }
   | { name: "config-doctor" }
+  | { name: "doctor" }
   | { name: "config-export"; redact: boolean }
   | { name: "config-migrate"; dryRun?: boolean }
   | { name: "config-scrub-secrets"; dryRun?: boolean }
@@ -662,6 +664,16 @@ export async function runProviderCommand(
             `${diagnostic.level}\t${diagnostic.code}\t${diagnostic.message}\n`,
           );
         }
+        return report.healthy ? 0 : 1;
+      }
+
+      case "doctor": {
+        const report = await runFullDoctor({
+          registry: deps.registry,
+          settings: requireSettings(deps),
+          cwd: deps.cwd,
+        });
+        deps.stdout(formatDoctorReport(report));
         return report.healthy ? 0 : 1;
       }
 

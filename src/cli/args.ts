@@ -163,6 +163,7 @@ Usage:
   echo "<t>" | champ      Same as above (piped stdin)
   champ --sessions        List stored sessions for the workspace
   champ setup             Guided interactive provider setup
+  champ doctor            Run comprehensive system, provider, tool, and isolation diagnostics
   champ provider <cmd>    Manage endpoints: list | add | edit <id> | remove <id> | test <id> [--inference] | discover <id>
   champ provider onboard <url> [--api-key <key>] [--endpoint <name>]  Detect and save an endpoint
   champ models [refresh] [--details]  List or refresh discovered models
@@ -174,7 +175,7 @@ Usage:
   champ model pool remove <id>  Remove an endpoint pool
   champ model failover <on|off> [--max-attempts <n>]  Opt in to safe failover
   champ config <cmd>      show | set <key> <value> | edit | validate | doctor | export --redact | migrate [--dry-run] | scrub-secrets [--dry-run] | routing <auto|manual>
-  champ review <cmd>      list | show <id> | diff <id> | accept <id> | reject <id>  Review recorded edits
+  champ review <cmd>      list | show <id> | diff <id> | accept <id> | reject <id> | dismiss <id>  Review recorded edits
   champ policy <cmd>      show | validate   Inspect effective enterprise policy rules
   champ index [--status|--rebuild|--clear|--watch]  Inspect or manage the semantic index
   champ team list         List team definitions in .champ/teams
@@ -740,6 +741,21 @@ function parseProviderCommand(
       };
     }
 
+    case "doctor": {
+      if (positionals.length > 1) {
+        return error(
+          `unexpected arguments for "doctor": ${positionals.slice(1).join(" ")}`,
+        );
+      }
+      if (flags.repl) return error("cannot combine doctor with --repl");
+      if (flags.tui) return error("cannot combine doctor with --tui");
+      return {
+        kind: "provider-command",
+        command: { name: "doctor" },
+        cwd: flags.cwd,
+      };
+    }
+
     case "team": {
       if (flags.repl) return error("cannot combine team with --repl");
       if (flags.tui) return error("cannot combine team with --tui");
@@ -1233,7 +1249,8 @@ function parseProviderCommand(
         sub === "show" ||
         sub === "diff" ||
         sub === "accept" ||
-        sub === "reject"
+        sub === "reject" ||
+        sub === "dismiss"
       ) {
         if (!id || positionals.length !== 3) {
           return error(`expected "review ${sub} <id>"`);
@@ -1249,7 +1266,7 @@ function parseProviderCommand(
         };
       }
       return error(
-        `unknown review subcommand "${sub ?? ""}" (expected: list, show, diff, accept, reject)`,
+        `unknown review subcommand "${sub ?? ""}" (expected: list, show, diff, accept, reject, dismiss)`,
       );
     }
 

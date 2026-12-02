@@ -10,8 +10,9 @@ import * as crypto from "crypto";
 import * as fs from "fs/promises";
 import * as nodePath from "path";
 import type { EditRecord } from "../agent/edit-review-tracker";
+import { splitIntoHunks } from "../utils/diff-utils";
 
-export type ReviewStatus = "pending" | "accepted" | "rejected";
+export type ReviewStatus = "pending" | "accepted" | "rejected" | "conflicting";
 
 export interface ReviewEntry {
   id: string;
@@ -20,6 +21,12 @@ export interface ReviewEntry {
   edits: EditRecord[];
   /** Hash of the applied content per path; guards against stale accept/reject. */
   baseHashes?: Record<string, string>;
+  /** Durable per-file decision/conflict status. */
+  fileStatuses?: Record<string, ReviewStatus>;
+  /** Durable per-hunk accept/reject/conflict decisions keyed by file path then hunk index. */
+  hunkDecisions?: Record<string, Record<number, ReviewStatus>>;
+  /** Human-readable reason when a file is in conflicting state. */
+  conflictReasons?: Record<string, string>;
   /** True when a stale entry was deliberately applied with --force. */
   forced?: boolean;
 }
@@ -97,6 +104,10 @@ export class CliReviewStore {
       baseHashes: Object.fromEntries(
         edits.map((edit) => [edit.path, hash(edit.newContent)]),
       ),
+      fileStatuses: Object.fromEntries(
+        edits.map((edit) => [edit.path, "pending" as ReviewStatus]),
+      ),
+      hunkDecisions: {},
     };
     const doc = await this.read();
     doc.entries.push(entry);
@@ -131,8 +142,18 @@ export class CliReviewStore {
       }
       if (current === null || hash(current) !== expected) {
         if (!options.force) {
+          const reason =
+            current === null
+              ? `file ${edit.path} no longer exists`
+              : `the file changed after it was recorded`;
+          entry.status = "conflicting";
+          entry.fileStatuses ??= {};
+          entry.fileStatuses[edit.path] = "conflicting";
+          entry.conflictReasons ??= {};
+          entry.conflictReasons[edit.path] = reason;
+          await this.write(doc);
           throw new Error(
-            `review "${id}" is stale for ${edit.path}: the file changed after it was recorded`,
+            `review "${id}" is stale for ${edit.path}: ${reason} (use --force to overwrite or dismiss to keep current file)`,
           );
         }
       }
@@ -142,9 +163,107 @@ export class CliReviewStore {
       await fs.writeFile(target, content, "utf8");
       // Make a repeat of the same action idempotent.
       entry.baseHashes[edit.path] = hash(content);
+      entry.fileStatuses ??= {};
+      entry.fileStatuses[edit.path] = status;
+      if (entry.conflictReasons) delete entry.conflictReasons[edit.path];
     }
     entry.status = status;
     entry.forced = options.force === true;
+    await this.write(doc);
+    return entry;
+  }
+
+  /** Inspect pending entries against disk without mutating files. */
+  async detectConflicts(id: string): Promise<ReviewEntry | null> {
+    const doc = await this.read();
+    const entry = doc.entries.find((item) => item.id === id);
+    if (!entry) return null;
+    if (entry.status !== "pending" && entry.status !== "conflicting") {
+      return entry;
+    }
+
+    entry.baseHashes ??= {};
+    entry.fileStatuses ??= {};
+    entry.conflictReasons ??= {};
+    let anyConflict = false;
+
+    for (const edit of entry.edits) {
+      const target = nodePath.resolve(this.workspace, edit.path);
+      const relative = nodePath.relative(this.workspace, target);
+      if (relative.startsWith("..") || nodePath.isAbsolute(relative)) continue;
+
+      const expected = entry.baseHashes[edit.path] ?? hash(edit.newContent);
+      let current: string | null = null;
+      try {
+        current = await fs.readFile(target, "utf8");
+      } catch {
+        current = null;
+      }
+      if (current === null || hash(current) !== expected) {
+        anyConflict = true;
+        entry.fileStatuses[edit.path] = "conflicting";
+        entry.conflictReasons[edit.path] =
+          current === null
+            ? "Underlying file was deleted after the agent produced this diff"
+            : "Underlying file changed after the agent produced this diff";
+      } else if (entry.fileStatuses[edit.path] === "conflicting") {
+        entry.fileStatuses[edit.path] = "pending";
+        delete entry.conflictReasons[edit.path];
+      }
+    }
+
+    const nextStatus: ReviewStatus = anyConflict ? "conflicting" : "pending";
+    if (entry.status !== nextStatus) {
+      entry.status = nextStatus;
+      await this.write(doc);
+    }
+    return entry;
+  }
+
+  /** Record a durable per-hunk decision for a file in a review entry. */
+  async decideHunk(
+    id: string,
+    filePath: string,
+    hunkIndex: number,
+    decision: "accepted" | "rejected",
+  ): Promise<ReviewEntry | null> {
+    const doc = await this.read();
+    const entry = doc.entries.find((item) => item.id === id);
+    if (!entry) return null;
+    const edit = entry.edits.find((e) => e.path === filePath);
+    if (!edit) return null;
+
+    entry.hunkDecisions ??= {};
+    entry.hunkDecisions[filePath] ??= {};
+    entry.hunkDecisions[filePath][hunkIndex] = decision;
+
+    const totalHunks = splitIntoHunks(edit.oldContent, edit.newContent).length;
+    const fileMap = entry.hunkDecisions[filePath];
+    const allDecided =
+      totalHunks > 0 &&
+      Array.from({ length: totalHunks }, (_, idx) => fileMap[idx]).every(
+        (d) => d === "accepted" || d === "rejected",
+      );
+    if (allDecided) {
+      entry.fileStatuses ??= {};
+      const allAccepted = Object.values(fileMap).every((d) => d === "accepted");
+      entry.fileStatuses[filePath] = allAccepted ? "accepted" : "rejected";
+    }
+    await this.write(doc);
+    return entry;
+  }
+
+  /** Explicit recovery: mark a conflicting review resolved without overwriting disk. */
+  async dismiss(id: string): Promise<ReviewEntry | null> {
+    const doc = await this.read();
+    const entry = doc.entries.find((item) => item.id === id);
+    if (!entry) return null;
+    entry.status = "rejected";
+    entry.fileStatuses ??= {};
+    for (const edit of entry.edits) {
+      entry.fileStatuses[edit.path] = "rejected";
+    }
+    entry.conflictReasons = {};
     await this.write(doc);
     return entry;
   }

@@ -3,6 +3,11 @@ import { signal, computed } from "@preact/signals";
 import { splitHunks, type WebviewHunk } from "../utils/diff";
 import type { EditSummaryMessage, EditSummary } from "../types";
 
+export interface DiffConflictState {
+  reason: string;
+  detectedAt: string;
+}
+
 export const editsSignal = signal<EditSummary[]>([]);
 const isVisibleSignal = computed(() => editsSignal.value.length > 0);
 
@@ -14,6 +19,59 @@ export const currentBatchId = signal<string>("");
 export const hunkResolutions = signal<Map<string, "accepted" | "rejected">>(
   new Map(),
 );
+export const conflictsSignal = signal<Map<string, DiffConflictState>>(
+  new Map(),
+);
+
+const STORAGE_KEY = "champ-diff-review-state";
+
+interface PersistedWebviewDiffState {
+  batchId: string;
+  edits: EditSummary[];
+  resolutions: Array<[string, "accepted" | "rejected"]>;
+  conflicts: Array<[string, DiffConflictState]>;
+}
+
+function saveReviewState(): void {
+  try {
+    if (typeof window.sessionStorage === "undefined") return;
+    if (editsSignal.value.length === 0) {
+      window.sessionStorage.removeItem(STORAGE_KEY);
+      return;
+    }
+    const payload: PersistedWebviewDiffState = {
+      batchId: currentBatchId.value,
+      edits: editsSignal.value,
+      resolutions: [...hunkResolutions.value.entries()],
+      conflicts: [...conflictsSignal.value.entries()],
+    };
+    window.sessionStorage.setItem(STORAGE_KEY, JSON.stringify(payload));
+  } catch {
+    // Ignore storage quota / sandbox failures
+  }
+}
+
+function restoreReviewState(): void {
+  try {
+    if (typeof window.sessionStorage === "undefined") return;
+    const raw = window.sessionStorage.getItem(STORAGE_KEY);
+    if (!raw) return;
+    const parsed = JSON.parse(raw) as Partial<PersistedWebviewDiffState>;
+    if (!Array.isArray(parsed.edits) || parsed.edits.length === 0) return;
+    currentBatchId.value = parsed.batchId ?? "";
+    editsSignal.value = parsed.edits;
+    if (Array.isArray(parsed.resolutions)) {
+      hunkResolutions.value = new Map(parsed.resolutions);
+    }
+    if (Array.isArray(parsed.conflicts)) {
+      conflictsSignal.value = new Map(parsed.conflicts);
+    }
+  } catch {
+    // Ignore corrupt persisted state
+  }
+}
+
+restoreReviewState();
 
 export function hunkStateKey(
   batchId: string,
@@ -33,9 +91,31 @@ window.addEventListener("champ:editSummary", (e: Event) => {
     // when it targets the same file.
     currentBatchId.value = msg.batchId ?? `legacy-${++legacyBatchCounter}`;
     hunkResolutions.value = new Map();
+    conflictsSignal.value = new Map();
     editsSignal.value = msg.edits;
     selectedFileIndexSignal.value = 0; // reset to first file on new batch
+    saveReviewState();
   }
+});
+
+window.addEventListener("champ:diffConflict", (e: Event) => {
+  const msg = (
+    e as CustomEvent<{
+      filePath?: string;
+      reason?: string;
+      detectedAt?: string;
+    }>
+  ).detail;
+  if (!msg?.filePath) return;
+  const next = new Map(conflictsSignal.value);
+  next.set(msg.filePath, {
+    reason:
+      msg.reason ??
+      "Underlying file changed after the agent produced this diff.",
+    detectedAt: msg.detectedAt ?? new Date().toISOString(),
+  });
+  conflictsSignal.value = next;
+  saveReviewState();
 });
 
 function getVsCode(): { postMessage: (msg: unknown) => void } {
@@ -65,12 +145,47 @@ function dirname(p: string): string {
   return parts.join("/") || ".";
 }
 
+function removeEditAndClearConflict(filePath: string): void {
+  editsSignal.value = editsSignal.value.filter((e) => e.path !== filePath);
+  if (conflictsSignal.value.has(filePath)) {
+    const next = new Map(conflictsSignal.value);
+    next.delete(filePath);
+    conflictsSignal.value = next;
+  }
+  if (selectedFileIndexSignal.value >= editsSignal.value.length) {
+    selectedFileIndexSignal.value = Math.max(0, editsSignal.value.length - 1);
+  }
+  saveReviewState();
+}
+
+function resolveFileStatus(
+  edit: EditSummary,
+  hunkCount: number,
+): "pending" | "accepted" | "rejected" | "conflicting" {
+  if (conflictsSignal.value.has(edit.path)) return "conflicting";
+  if (hunkCount === 0) return "pending";
+  let accepted = 0;
+  let rejected = 0;
+  for (let i = 0; i < hunkCount; i++) {
+    const res = hunkResolutions.value.get(
+      hunkStateKey(currentBatchId.value, edit.path, i),
+    );
+    if (res === "accepted") accepted++;
+    else if (res === "rejected") rejected++;
+  }
+  if (accepted === hunkCount) return "accepted";
+  if (rejected === hunkCount) return "rejected";
+  return "pending";
+}
+
 function HunkRow({
   edit,
   hunk,
+  isConflicting,
 }: {
   edit: EditSummary;
   hunk: WebviewHunk;
+  isConflicting: boolean;
 }): JSX.Element {
   const key = hunkStateKey(currentBatchId.value, edit.path, hunk.index);
   const resolution = hunkResolutions.value.get(key);
@@ -84,6 +199,7 @@ function HunkRow({
     const next = new Map(hunkResolutions.value);
     next.set(key, "accepted");
     hunkResolutions.value = next;
+    saveReviewState();
   }
 
   function handleReject(): void {
@@ -95,27 +211,45 @@ function HunkRow({
     const next = new Map(hunkResolutions.value);
     next.set(key, "rejected");
     hunkResolutions.value = next;
+    saveReviewState();
   }
 
   return (
     <div
-      class={`hunk-row${resolution ? ` hunk-${resolution}` : ""}`}
+      class={`hunk-row${resolution ? ` hunk-${resolution}` : ""}${isConflicting ? " hunk-conflicting" : ""}`}
       style="margin: 4px 0; padding: 4px 8px; background: var(--vscode-editor-background); border-left: 3px solid var(--vscode-focusBorder);"
     >
       <div style="display:flex; gap:6px; margin-bottom:4px; align-items:center;">
         <span style="font-size:11px; color:var(--vscode-descriptionForeground);">
           Hunk {hunk.index + 1}
         </span>
+        {isConflicting && (
+          <span style="font-size:11px; color:var(--vscode-editorWarning-foreground); font-weight:600;">
+            Conflicting
+          </span>
+        )}
         {!resolution && (
           <>
             <button
               onClick={handleAccept}
+              disabled={isConflicting}
+              title={
+                isConflicting
+                  ? "Resolve file conflict before applying individual hunks"
+                  : "Accept hunk"
+              }
               style="font-size:11px; padding:1px 6px; cursor:pointer;"
             >
               Accept
             </button>
             <button
               onClick={handleReject}
+              disabled={isConflicting}
+              title={
+                isConflicting
+                  ? "Resolve file conflict before reverting individual hunks"
+                  : "Reject hunk"
+              }
               style="font-size:11px; padding:1px 6px; cursor:pointer;"
             >
               Reject
@@ -157,6 +291,8 @@ function HunkRow({
 
 function FileSection({ edit }: { edit: EditSummary }): JSX.Element {
   const hunks = splitHunks(edit.oldContent, edit.newContent);
+  const conflict = conflictsSignal.value.get(edit.path);
+  const fileStatus = resolveFileStatus(edit, hunks.length);
 
   function handleRevertFile(): void {
     getVsCode().postMessage({
@@ -164,17 +300,49 @@ function FileSection({ edit }: { edit: EditSummary }): JSX.Element {
       path: edit.path,
       restoreContent: edit.oldContent,
     });
+    removeEditAndClearConflict(edit.path);
+  }
+
+  function handleOpenDiff(): void {
+    getVsCode().postMessage({
+      type: "openDiffEditorRequest",
+      filePath: edit.path,
+    });
+  }
+
+  function handleKeepMyFile(): void {
+    getVsCode().postMessage({
+      type: "dismissConflictingDiff",
+      filePath: edit.path,
+    });
+    removeEditAndClearConflict(edit.path);
+  }
+
+  function handleForceApply(): void {
+    getVsCode().postMessage({
+      type: "forceApplyDiff",
+      filePath: edit.path,
+    });
+    removeEditAndClearConflict(edit.path);
   }
 
   return (
     <div style="margin-bottom:12px;">
       <div
         style="display:flex; justify-content:space-between; align-items:center;
-               padding:4px 8px; background:var(--vscode-sideBarSectionHeader-background);"
+               padding:4px 8px; background:var(--vscode-sideBarSectionHeader-background); gap:8px;"
       >
-        <span style="font-size:12px; font-weight:600; font-family:monospace;">
-          {edit.path}
-        </span>
+        <div style="display:flex; align-items:center; gap:8px; min-width:0;">
+          <span style="font-size:12px; font-weight:600; font-family:monospace;">
+            {edit.path}
+          </span>
+          <span
+            class={`diff-status-badge diff-status-${fileStatus}`}
+            style="font-size:10px; padding:1px 6px; border-radius:999px; border:1px solid var(--vscode-panel-border); text-transform:uppercase;"
+          >
+            {fileStatus}
+          </span>
+        </div>
         <button
           onClick={handleRevertFile}
           style="font-size:11px; padding:1px 6px; cursor:pointer;"
@@ -182,8 +350,43 @@ function FileSection({ edit }: { edit: EditSummary }): JSX.Element {
           Revert File
         </button>
       </div>
+      {conflict && (
+        <div
+          class="diff-conflict-banner"
+          style="margin:6px 0; padding:8px; border-left:3px solid var(--vscode-editorWarning-foreground); background:var(--vscode-inputValidation-warningBackground, rgba(217,119,6,0.12)); font-size:11px; display:flex; flex-direction:column; gap:6px;"
+        >
+          <div>
+            <strong>Conflict detected:</strong> {conflict.reason}
+          </div>
+          <div style="display:flex; gap:6px; flex-wrap:wrap;">
+            <button
+              onClick={handleOpenDiff}
+              style="font-size:11px; padding:2px 8px; cursor:pointer;"
+            >
+              Open Diff
+            </button>
+            <button
+              onClick={handleKeepMyFile}
+              style="font-size:11px; padding:2px 8px; cursor:pointer;"
+            >
+              Keep My File
+            </button>
+            <button
+              onClick={handleForceApply}
+              style="font-size:11px; padding:2px 8px; cursor:pointer;"
+            >
+              Force Apply
+            </button>
+          </div>
+        </div>
+      )}
       {hunks.map((hunk) => (
-        <HunkRow key={`${edit.path}:${hunk.index}`} edit={edit} hunk={hunk} />
+        <HunkRow
+          key={`${edit.path}:${hunk.index}`}
+          edit={edit}
+          hunk={hunk}
+          isConflicting={Boolean(conflict)}
+        />
       ))}
     </div>
   );
@@ -215,6 +418,7 @@ function FileNavigator({ edits }: { edits: EditSummary[] }): JSX.Element {
         const name = basename(edit.path);
         const dir = dirname(edit.path);
         const hunkCount = splitHunks(edit.oldContent, edit.newContent).length;
+        const fileStatus = resolveFileStatus(edit, hunkCount);
         return (
           <div
             key={edit.path}
@@ -243,8 +447,11 @@ function FileNavigator({ edits }: { edits: EditSummary[] }): JSX.Element {
             <div style="font-size:10px; opacity:0.6; white-space:nowrap; overflow:hidden; text-overflow:ellipsis;">
               {dir}
             </div>
-            <div style="font-size:10px; margin-top:2px; color:var(--vscode-gitDecoration-modifiedResourceForeground);">
-              {hunkCount} hunk{hunkCount !== 1 ? "s" : ""}
+            <div style="font-size:10px; margin-top:2px; color:var(--vscode-gitDecoration-modifiedResourceForeground); display:flex; justify-content:space-between;">
+              <span>
+                {hunkCount} hunk{hunkCount !== 1 ? "s" : ""}
+              </span>
+              <span>{fileStatus}</span>
             </div>
           </div>
         );
@@ -259,11 +466,14 @@ export function DiffOverlayPanel(): JSX.Element | null {
   const edits = editsSignal.value;
   const selectedIdx = selectedFileIndexSignal.value;
   const selectedEdit = edits[selectedIdx] ?? edits[0];
+  const hasConflicts = edits.some((e) => conflictsSignal.value.has(e.path));
 
   function handleAcceptAll(): void {
     getVsCode().postMessage({ type: "acceptAllEdits" });
     editsSignal.value = [];
     hunkResolutions.value = new Map();
+    conflictsSignal.value = new Map();
+    saveReviewState();
   }
 
   function handleRejectAll(): void {
@@ -274,6 +484,8 @@ export function DiffOverlayPanel(): JSX.Element | null {
     getVsCode().postMessage({ type: "revertAllEdits", edits: allEdits });
     editsSignal.value = [];
     hunkResolutions.value = new Map();
+    conflictsSignal.value = new Map();
+    saveReviewState();
   }
 
   return (
@@ -292,16 +504,29 @@ export function DiffOverlayPanel(): JSX.Element | null {
       >
         <span style="font-weight:600; font-size:13px;">
           Champ Edits ({edits.length} file{edits.length !== 1 ? "s" : ""})
+          {hasConflicts ? " — Conflicts require attention" : ""}
         </span>
         <div style="display:flex; gap:8px;">
           <button
             onClick={handleAcceptAll}
+            disabled={hasConflicts}
+            title={
+              hasConflicts
+                ? "Resolve conflicting files individually first"
+                : "Accept all edits"
+            }
             style="padding:3px 10px; cursor:pointer; background:var(--vscode-button-background); color:var(--vscode-button-foreground); border:none; border-radius:2px;"
           >
             Accept All
           </button>
           <button
             onClick={handleRejectAll}
+            disabled={hasConflicts}
+            title={
+              hasConflicts
+                ? "Resolve conflicting files individually first"
+                : "Reject all edits"
+            }
             style="padding:3px 10px; cursor:pointer;"
           >
             Reject All

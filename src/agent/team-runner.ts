@@ -427,6 +427,8 @@ export class TeamRunner {
     memory.set("userRequest", userRequest);
     const startTime = Date.now();
 
+    const defaultModel =
+      team.defaults.model || provider.modelInfo().id || provider.config.model;
     const agentStates = new Map<string, TeamAgentRunState>(
       team.agents.map((a) => [
         a.id,
@@ -436,6 +438,9 @@ export class TeamRunner {
           status: "pending" as TeamAgentStatus,
           output: "",
           tokenCount: 0,
+          model: a.model || defaultModel,
+          provider: provider.name,
+          dependsOn: [...a.dependsOn],
           validationWarnings: validateAgentRole(a, team.agents),
           retryCount: 0,
         },
@@ -512,8 +517,13 @@ export class TeamRunner {
           const pct = totalTokens / budget;
           if (pct >= 1.0) {
             budgetExhausted = true;
+            const skipReason = `token budget exhausted (${totalTokens.toLocaleString()}/${budget.toLocaleString()})`;
             for (const [, agState] of agentStates) {
-              if (agState.status === "pending") agState.status = "skipped";
+              if (agState.status === "pending") {
+                agState.status = "skipped";
+                agState.skipReason = skipReason;
+                agState.blockedReason = skipReason;
+              }
             }
             break;
           }
@@ -572,8 +582,10 @@ export class TeamRunner {
               });
               if (blockingDep) {
                 const upstreamStatus = agentStates.get(blockingDep)!.status;
+                const reason = `blocked by upstream ${blockingDep} (${upstreamStatus})`;
                 agentState.status = "skipped";
-                agentState.blockedReason = `blocked by upstream ${blockingDep} (${upstreamStatus})`;
+                agentState.blockedReason = reason;
+                agentState.skipReason = reason;
                 hasIncomplete = true;
                 memory.set(agentDef.outputKey, null);
                 memory.setOutput(agentDef.outputKey, {
@@ -587,6 +599,9 @@ export class TeamRunner {
 
               if (this.shouldSkipAgent(agentDef, memSnapshot)) {
                 agentState.status = "skipped";
+                agentState.skipReason = agentDef.condition
+                  ? `condition false: ${agentDef.condition}`
+                  : "condition evaluated to false";
                 // Store null sentinel so {{outputKey}} resolves to "(not available)"
                 // rather than crashing template interpolation for downstream agents
                 memory.set(agentDef.outputKey, null);
@@ -625,12 +640,27 @@ export class TeamRunner {
                 effectiveModel && effectiveModel !== provider.config.model
                   ? provider.withModel(effectiveModel)
                   : provider;
+              agentState.model =
+                effectiveProvider.modelInfo().id ??
+                (effectiveModel || effectiveProvider.config.model);
+              agentState.provider = effectiveProvider.name;
 
               // Build scoped tool registry for this agent. Copy middleware
-              // (audit, and anything else registered on the parent) with the tools.
+              // (audit, and anything else registered on the parent) with the tools,
+              // plus a telemetry hook to track the active tool invocation.
               let scopedRegistry: ToolRegistry | undefined;
               if (agentDef.tools.length > 0) {
                 scopedRegistry = toolRegistry.scoped(agentDef.tools);
+                scopedRegistry.use(async (ctx, next) => {
+                  agentState.currentTool = ctx.toolName;
+                  emit();
+                  try {
+                    return await next();
+                  } finally {
+                    agentState.currentTool = undefined;
+                    emit();
+                  }
+                });
               }
 
               let attempts = 0;
@@ -852,8 +882,12 @@ export class TeamRunner {
 
                 if (budgetExhausted) {
                   agentState.status = "budget_exhausted";
+                  agentState.skipReason = `token budget exhausted (${totalTokens.toLocaleString()}/${tokenBudget.toLocaleString()})`;
                   for (const [, st] of agentStates) {
-                    if (st.status === "pending") st.status = "budget_exhausted";
+                    if (st.status === "pending") {
+                      st.status = "budget_exhausted";
+                      st.skipReason = agentState.skipReason;
+                    }
                   }
                   hasIncomplete = true;
                   emit();
@@ -874,8 +908,12 @@ export class TeamRunner {
               // groups are the ones marked skipped by the group-level check.
               if (budgetExhausted && attempts === 0) {
                 agentState.status = "budget_exhausted";
+                agentState.skipReason = `token budget exhausted (${totalTokens.toLocaleString()}/${tokenBudget.toLocaleString()})`;
                 for (const [, st] of agentStates) {
-                  if (st.status === "pending") st.status = "budget_exhausted";
+                  if (st.status === "pending") {
+                    st.status = "budget_exhausted";
+                    st.skipReason = agentState.skipReason;
+                  }
                 }
                 hasIncomplete = true;
                 emit();

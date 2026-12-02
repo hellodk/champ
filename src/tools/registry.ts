@@ -294,9 +294,10 @@ function subagentCandidates(
  */
 function evaluatePolicy(
   name: string,
-  tool: Tool,
+  _tool: Tool,
   args: Record<string, unknown>,
   context: ToolExecutionContext,
+  actionRequiresApproval: boolean,
 ): PolicyEvaluation | null {
   const engine: PolicyEngine | undefined =
     context.policy ??
@@ -310,7 +311,7 @@ function evaluatePolicy(
       {
         kind: "tool",
         id: name,
-        requiresApproval: tool.requiresApproval,
+        requiresApproval: actionRequiresApproval,
         args,
       },
       options,
@@ -560,6 +561,11 @@ export class ToolRegistry {
       };
     }
 
+    const actionRequiresApproval =
+      typeof resolvedTool.requiresApprovalFor === "function"
+        ? resolvedTool.requiresApprovalFor(args, context)
+        : resolvedTool.requiresApproval;
+
     // Permission profiles are an operator-set floor. This gate runs before
     // policy rules and approval prompts so neither a model instruction, a
     // project policy file nor `--yes` can grant a state-changing tool in a
@@ -569,6 +575,8 @@ export class ToolRegistry {
       resolvedTool,
       {
         headless: context.headless === true,
+        args,
+        context,
       },
     );
     if (profileGate.denied) {
@@ -578,7 +586,13 @@ export class ToolRegistry {
       };
     }
 
-    const policyDecision = evaluatePolicy(name, resolvedTool, args, context);
+    const policyDecision = evaluatePolicy(
+      name,
+      resolvedTool,
+      args,
+      context,
+      actionRequiresApproval,
+    );
     if (policyDecision?.decision === "DENY") {
       return {
         success: false,
@@ -600,7 +614,7 @@ export class ToolRegistry {
 
     if (
       context.headless &&
-      resolvedTool.requiresApproval &&
+      actionRequiresApproval &&
       policyDecision?.decision !== "ALLOW"
     ) {
       return {
@@ -615,11 +629,11 @@ export class ToolRegistry {
     const needsApproval =
       profileGate.decision === "ASK" ||
       policyDecision?.decision === "ASK" ||
-      (resolvedTool.requiresApproval &&
+      (actionRequiresApproval &&
         context.permissionProfile !== "autonomous" &&
         policyDecision?.decision !== "ALLOW");
     if (needsApproval) {
-      const preview = resolvedTool.getPreview?.(args);
+      const preview = resolvedTool.getPreview?.(args, context);
       const approved = await context.requestApproval(
         `Tool "${name}" wants to execute with args: ${JSON.stringify(args, null, 2)}`,
         preview,

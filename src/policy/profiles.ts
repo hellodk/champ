@@ -11,7 +11,7 @@
  *  - supervised  require a human approval for state-changing tools (default)
  *  - autonomous  allow state-changing tools without an approval prompt
  */
-import type { Tool } from "../tools/types";
+import type { Tool, ToolExecutionContext } from "../tools/types";
 
 export type PermissionProfile = "read-only" | "supervised" | "autonomous";
 
@@ -88,8 +88,16 @@ export function resolvePermissionProfile(
 
 /** A tool can change state if it needs approval or declares mutation paths. */
 export function isMutatingTool(
-  tool: Pick<Tool, "requiresApproval" | "mutationPaths" | "name">,
+  tool: Pick<
+    Tool,
+    "requiresApproval" | "requiresApprovalFor" | "mutationPaths" | "name"
+  >,
+  args?: Record<string, unknown>,
+  context?: ToolExecutionContext,
 ): boolean {
+  if (args && typeof tool.requiresApprovalFor === "function") {
+    return tool.requiresApprovalFor(args, context);
+  }
   return (
     tool.requiresApproval === true || typeof tool.mutationPaths === "function"
   );
@@ -108,13 +116,20 @@ export interface ProfileGateResult {
  */
 export function evaluateProfileGate(
   profile: PermissionProfile | undefined,
-  tool: Pick<Tool, "requiresApproval" | "mutationPaths" | "name">,
-  options: { headless?: boolean } = {},
+  tool: Pick<
+    Tool,
+    "requiresApproval" | "requiresApprovalFor" | "mutationPaths" | "name"
+  >,
+  options: {
+    headless?: boolean;
+    args?: Record<string, unknown>;
+    context?: ToolExecutionContext;
+  } = {},
 ): ProfileGateResult {
   if (!profile) {
     return { denied: false, decision: "ALLOW", reason: "no profile" };
   }
-  if (!isMutatingTool(tool)) {
+  if (!isMutatingTool(tool, options.args, options.context)) {
     return {
       denied: false,
       decision: "ALLOW",

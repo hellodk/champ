@@ -159,7 +159,16 @@ export interface TeamAgentRunState {
   tokenCount: number;
   /** Estimated cost in USD for this agent's token usage. */
   costUsd?: number;
+  /** Model and provider executing (or configured for) this agent. */
+  model?: string;
+  provider?: string;
+  /** Tool currently executing inside this agent, if any. */
+  currentTool?: string;
+  /** Dependency IDs so live DAG views can always draw edges and failure paths. */
+  dependsOn?: string[];
   blockedReason?: string;
+  /** Why this agent was skipped (e.g. upstream failure or false condition). */
+  skipReason?: string;
   validationWarnings: string[];
   retryCount: number;
 }

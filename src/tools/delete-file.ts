@@ -8,8 +8,14 @@
  */
 import * as vscode from "vscode";
 import * as fs from "fs/promises";
-import type { Tool, ToolResult, ToolExecutionContext } from "./types";
+import type {
+  Tool,
+  ToolResult,
+  ToolExecutionContext,
+  ToolPreview,
+} from "./types";
 import { resolveInWorkspace } from "../utils/workspace-path";
+import { buildDeletePreview } from "../utils/edit-match";
 
 export const deleteFileTool: Tool = {
   name: "delete_file",
@@ -26,6 +32,10 @@ export const deleteFileTool: Tool = {
   },
   requiresApproval: true,
   mutationPaths: (args) => (typeof args.path === "string" ? [args.path] : []),
+
+  getPreview(args: Record<string, unknown>): ToolPreview | undefined {
+    return buildDeletePreview((args.path as string) ?? "");
+  },
 
   async execute(
     args: Record<string, unknown>,

@@ -68,12 +68,21 @@ export const runTerminalTool: Tool = {
 
   getPreview(
     args: Record<string, unknown>,
+    context?: ToolExecutionContext,
   ): import("./types").ToolPreview | undefined {
     const command = args.command as string | undefined;
     if (!command) return undefined;
+    const cwd =
+      context?.workspaceRoot && fs.existsSync(context.workspaceRoot)
+        ? context.workspaceRoot
+        : (context?.workspaceRoot ?? safeCwd());
     let tag = "UNSANDBOXED — runs with full user OS permissions";
+    let isIsolated = false;
     try {
-      tag = formatIsolationPreviewTag(getDefaultBackend().isolation);
+      const backend = context?.executionBackend ?? getDefaultBackend();
+      tag = formatIsolationPreviewTag(backend.isolation);
+      isIsolated =
+        backend.isolation.level === "os" && backend.isolation.verified;
     } catch {
       // If CHAMP_REQUIRE_OS_ISOLATION=1 and bwrap is missing, keep conservative label.
     }
@@ -81,6 +90,15 @@ export const runTerminalTool: Tool = {
       type: "command",
       content: command,
       label: `Run terminal (${tag})`,
+      category: "shell",
+      cwd,
+      isolation: tag,
+      ...(!isIsolated
+        ? {
+            warning:
+              "Runs without an OS sandbox; command inherits normal user permissions.",
+          }
+        : {}),
     };
   },
 

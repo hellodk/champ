@@ -50,6 +50,10 @@ export const browserTool: Tool = {
   description:
     "Navigate and interact with web browsers for automated testing. Supports goto, screenshot, click, and type actions.",
   requiresApproval: true,
+  requiresApprovalFor(args: Record<string, unknown>): boolean {
+    // Observation (`screenshot`) does not mutate browser state or trigger navigation.
+    return String(args.action) !== "screenshot";
+  },
   parameters: {
     type: "object",
     properties: {
@@ -83,29 +87,50 @@ export const browserTool: Tool = {
 
   getPreview(args: Record<string, unknown>): ToolPreview | undefined {
     const action = String(args.action);
-    let content = "";
-
     switch (action) {
-      case "goto":
-        content = `Navigate to: ${args.url || "unknown URL"}`;
-        break;
       case "screenshot":
-        content = "Capture screenshot of current page";
-        break;
+        return {
+          type: "command",
+          content: "Capture screenshot of current page",
+          label: "Browser observation (read-only)",
+          category: "browser_observe",
+        };
+      case "goto":
+        return {
+          type: "command",
+          content: `Navigate to: ${args.url || "unknown URL"}`,
+          label: "Browser navigation",
+          category: "browser_interact",
+          warning: "Navigates the browser session to an external URL.",
+        };
       case "click":
-        content = `Click on element: ${args.selector || "unknown selector"}`;
-        break;
+        return {
+          type: "command",
+          content: `Click on element: ${args.selector || "unknown selector"}`,
+          label: "Browser interaction",
+          category: "browser_interact",
+          warning:
+            "Clicks an interactive element on the page (may trigger side effects).",
+        };
       case "type":
-        content = `Type text in element: ${args.selector || "unknown selector"}\nText: ${args.text || ""}`;
-        break;
+        return {
+          type: "command",
+          content: `Type text in element: ${args.selector || "unknown selector"}\nText: ${args.text || ""}`,
+          label: "Browser interaction",
+          category: "browser_interact",
+          warning:
+            "Enters text into a page element (may alter form/application state).",
+        };
       case "close":
-        content = "Close browser and cleanup resources";
-        break;
+        return {
+          type: "command",
+          content: "Close browser and cleanup resources",
+          label: "Browser lifecycle",
+          category: "browser_interact",
+        };
       default:
         return undefined;
     }
-
-    return { type: "command", content };
   },
 
   async execute(

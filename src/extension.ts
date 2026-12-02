@@ -144,6 +144,7 @@ import { FallbackProvider } from "./providers/fallback-provider";
 import { RateLimitedProvider } from "./providers/rate-limited-provider";
 import { resolveActiveWorkspaceFolder } from "./extension-utils";
 import { AuditLog } from "./observability/audit-log";
+import { probeExecutionStatus } from "./observability/operational-status";
 import { ChampServer } from "./server/champ-server";
 import { ActivationContext } from "./application";
 
@@ -872,6 +873,12 @@ export async function activate(
           // Trigger auto-index immediately after IndexingService is ready.
           // triggerAutoIndex probes embedding provider reachability before calling initialize().
           if (indexingService) {
+            chatViewProvider?.updateOperationalStatus({
+              index: indexingService.getStatus(),
+            });
+            indexingService.onStatusChange((status) => {
+              chatViewProvider?.updateOperationalStatus({ index: status });
+            });
             void triggerAutoIndex(
               indexingService,
               cachedYamlConfig ?? {},
@@ -1319,6 +1326,11 @@ export async function activate(
         sessionOutputTokens,
         costUsd,
       );
+      chatViewProvider?.syncBudgetOperationalStatus(
+        sessionInputTokens,
+        sessionOutputTokens,
+        costUsd,
+      );
     }
     broadcastMetrics();
     // Reset status bar from spinning "thinking" back to ready after every turn.
@@ -1433,7 +1445,15 @@ export async function activate(
   );
 
   // ---- Inline hunk diff overlay (gutter decorations + CodeLens) ------
-  const diffOverlayController = new DiffOverlayController(context);
+  const diffWorkspaceRoot = vscode.workspace.workspaceFolders?.[0]?.uri.fsPath;
+  const diffPersistencePath = diffWorkspaceRoot
+    ? path.join(diffWorkspaceRoot, ".champ", "diff-overlay-state.json")
+    : undefined;
+  const diffOverlayController = new DiffOverlayController(
+    context,
+    diffPersistencePath,
+  );
+  void diffOverlayController.loadPersistedDecisions();
 
   context.subscriptions.push(
     vscode.commands.registerCommand(
@@ -1723,6 +1743,7 @@ export async function activate(
       sessionInputTokens = 0;
       sessionOutputTokens = 0;
       chatViewProvider?.broadcastSessionTokenUsage(0, 0, 0);
+      chatViewProvider?.syncBudgetOperationalStatus(0, 0, 0);
       chatViewProvider?.postMessage({
         type: "conversationHistory",
         messages: [],
@@ -2320,6 +2341,7 @@ export async function activate(
           sessionInputTokens = 0;
           sessionOutputTokens = 0;
           chatViewProvider?.broadcastSessionTokenUsage(0, 0, 0);
+          chatViewProvider?.syncBudgetOperationalStatus(0, 0, 0);
           const session = agentManager.getActive();
           if (session) {
             // Swap the chat view's agent to the new session's controller.
@@ -2358,6 +2380,7 @@ export async function activate(
       sessionInputTokens = 0;
       sessionOutputTokens = 0;
       chatViewProvider?.broadcastSessionTokenUsage(0, 0, 0);
+      chatViewProvider?.syncBudgetOperationalStatus(0, 0, 0);
       chatViewProvider?.postMessage({
         type: "conversationHistory",
         messages: [],
@@ -4044,6 +4067,40 @@ export async function activate(
         : undefined;
       agentController.setBudget(budget);
       agentManager?.setBudget(budget);
+      const budgetRemaining = budget?.remaining();
+      const modelInfo = newProvider.modelInfo();
+      const routingMode =
+        yamlConfig?.routing?.mode === "manual" ? "manual" : "auto";
+      chatViewProvider?.updateOperationalStatus({
+        routing: {
+          mode: routingMode,
+          reason:
+            routingMode === "manual"
+              ? "manual selection"
+              : "smart routing active",
+        },
+        context: {
+          limitTokens: modelInfo.contextWindow,
+          remainingTokens: Math.max(
+            0,
+            modelInfo.contextWindow -
+              (chatViewProvider?.getOperationalStatus().context.usedTokens ??
+                0),
+          ),
+        },
+        execution: probeExecutionStatus(),
+        ...(budgetRemaining
+          ? {
+              budget: {
+                consumedTokens: budgetRemaining.consumedTokens,
+                remainingTokens: budgetRemaining.remainingTokens,
+                consumedUsd: budgetRemaining.consumedUsd,
+                remainingUsd: budgetRemaining.remainingUsd,
+                limitLabel: budgetRemaining.limitLabel,
+              },
+            }
+          : {}),
+      });
       // Replace any prior real provider in the registry.
       try {
         providerRegistry?.unregister(inlineProviderRef.current.name);
@@ -4512,8 +4569,9 @@ export async function activate(
   function setStatusReady(provider: LLMProvider): void {
     if (!statusBarItem) return;
     const version = context.extension.packageJSON.version as string;
+    const execStatus = probeExecutionStatus();
     statusBarItem.text = `$(robot) Champ: ${provider.name}`;
-    statusBarItem.tooltip = `Champ v${version} — ${provider.name} (${provider.config.model})\nClick to open settings`;
+    statusBarItem.tooltip = `Champ v${version} — ${provider.name} (${provider.config.model})\nExecution: ${execStatus.label}\nClick to open settings`;
   }
 
   function setStatusError(message: string): void {

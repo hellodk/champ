@@ -73,26 +73,40 @@ export const gitTool: Tool = {
   },
   requiresApproval: true,
 
-  getPreview(args: Record<string, unknown>): ToolPreview | undefined {
+  requiresApprovalFor(args: Record<string, unknown>): boolean {
+    const action = args.action as string;
+    return action !== "git_status" && action !== "git_diff";
+  },
+
+  getPreview(
+    args: Record<string, unknown>,
+    context?: ToolExecutionContext,
+  ): ToolPreview | undefined {
     const action = args.action as string;
 
     switch (action) {
       case "git_commit": {
-        const message = args.message as string;
-        const files = args.files as string[];
+        const message = (args.message as string) ?? "";
+        const files = Array.isArray(args.files) ? (args.files as string[]) : [];
         return {
           type: "command",
           content: `git add -- ${files.join(" ")}\ngit commit --only -m "${message}" -- ${files.join(" ")}`,
           label: "Files to commit (isolated from other staged changes)",
+          category: "git_write",
+          targetPaths: files,
+          cwd: context?.workspaceRoot,
         };
       }
       case "git_create_pr": {
-        const title = args.title as string;
-        const description = args.description as string;
+        const title = (args.title as string) ?? "";
+        const description = (args.description as string) ?? "";
         return {
           type: "command",
           content: `Create Pull Request:\nTitle: ${title}\n\nDescription:\n${description}`,
           label: "PR details",
+          category: "git_write",
+          cwd: context?.workspaceRoot,
+          warning: "Publishes a pull request to the remote GitHub repository.",
         };
       }
       default:

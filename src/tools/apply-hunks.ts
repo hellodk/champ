@@ -7,7 +7,7 @@ import type {
   ToolPreview,
 } from "./types";
 import { applyFileHunks, type FileHunk } from "./apply-file-hunks";
-import { buildEditPreview } from "../utils/edit-match";
+import { buildMultiHunkEditPreview } from "../utils/edit-match";
 
 export const applyHunksTool: Tool = {
   name: "apply_hunks",
@@ -32,13 +32,7 @@ export const applyHunksTool: Tool = {
 
   getPreview(args: Record<string, unknown>): ToolPreview | undefined {
     const hunks = args.hunks as FileHunk[] | undefined;
-    const first = hunks?.[0];
-    if (!first) return undefined;
-    return buildEditPreview(
-      first.old_content,
-      first.new_content,
-      `${first.path} (+${(hunks?.length ?? 1) - 1} more)`,
-    );
+    return hunks ? buildMultiHunkEditPreview(hunks) : undefined;
   },
 
   async execute(

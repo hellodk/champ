@@ -42,6 +42,22 @@ export function ApprovalPanel({
           {preview.label}
         </Text>
       )}
+      {preview?.warning && (
+        <Text bold={allowTextStyle()} color={palette.warning}>
+          {`⚠ ${preview.warning}`}
+        </Text>
+      )}
+      {preview?.targetPaths && preview.targetPaths.length > 0 && (
+        <Text color={palette.muted}>
+          {`Target: ${preview.targetPaths.join(", ")}`}
+        </Text>
+      )}
+      {preview?.cwd && (
+        <Text color={palette.muted}>{`Working dir: ${preview.cwd}`}</Text>
+      )}
+      {preview?.isolation && (
+        <Text color={palette.warning}>{`Isolation: ${preview.isolation}`}</Text>
+      )}
       {lines.map((line, index) => (
         <Text
           key={`${index}-${line}`}
