@@ -208,4 +208,13 @@ describe("packaging + repo hygiene (#102)", () => {
     walk(path.join(ROOT, "src"));
     expect(offenders).toEqual([]);
   });
+
+  it("keeps root install.sh identical to scripts/install.sh", () => {
+    const rootInstaller = readFileSync(path.join(ROOT, "install.sh"), "utf8");
+    const canonicalInstaller = readFileSync(
+      path.join(ROOT, "scripts/install.sh"),
+      "utf8",
+    );
+    expect(rootInstaller).toBe(canonicalInstaller);
+  });
 });
