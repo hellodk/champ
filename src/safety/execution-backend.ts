@@ -653,6 +653,18 @@ export function executionBackendOptionsFromEnv(
   };
 }
 
+export function formatIsolationPreviewTag(
+  isolation: ExecutionIsolation,
+): string {
+  if (isolation.level === "os" && isolation.verified) {
+    return `OS-isolated (${isolation.mechanism ?? "sandbox"})`;
+  }
+  if (isolation.level === "process-group") {
+    return "Process-group only (not OS-isolated)";
+  }
+  return "Non-isolated (host shell)";
+}
+
 export function createExecutionBackend(
   opts: ExecutionBackendOptions = {},
 ): ExecutionBackend {

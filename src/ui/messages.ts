@@ -11,6 +11,8 @@ import type { LLMMessage } from "../providers/types";
 import type { SessionMetadata } from "../agent-manager/types";
 import type { McpMarketplaceEntry } from "../marketplace/mcp-marketplace-client";
 import type { TeamRunState } from "../agent/team-definition";
+import type { OperationalStatusSnapshot } from "../observability/operational-status";
+import type { ToolPreview } from "../tools/types";
 
 // ---------------------------------------------------------------------------
 // Runtime message guard
@@ -70,11 +72,7 @@ export interface ApprovalRequestMessage {
   type: "approvalRequest";
   id: string;
   description: string;
-  preview?: {
-    type: "diff" | "command";
-    content: string;
-    label?: string;
-  };
+  preview?: ToolPreview;
 }
 
 export interface ErrorMessage {
@@ -287,7 +285,35 @@ export interface EditSummaryMessage {
   type: "editSummary";
   /** Host-generated batch id used to scope hunk-level accept/reject state. */
   batchId?: string;
-  edits: Array<{ path: string; oldContent: string; newContent: string }>;
+  edits: Array<{
+    path: string;
+    oldContent: string;
+    newContent: string;
+    conflicting?: boolean;
+    conflictReason?: string;
+  }>;
+}
+
+export interface DiffConflictMessage {
+  type: "diffConflict";
+  filePath: string;
+  reason: string;
+  detectedAt: string;
+}
+
+export interface ForceApplyDiffRequest {
+  type: "forceApplyDiff";
+  filePath: string;
+}
+
+export interface DismissConflictingDiffRequest {
+  type: "dismissConflictingDiff";
+  filePath: string;
+}
+
+export interface OpenDiffEditorRequest {
+  type: "openDiffEditorRequest";
+  filePath: string;
 }
 
 export interface AutoContextNoticeMessage {
@@ -500,6 +526,11 @@ export interface TerminalOutputChunkMessage {
   done: boolean;
 }
 
+export interface OperationalStatusMessage {
+  type: "operationalStatus";
+  status: OperationalStatusSnapshot;
+}
+
 export type ExtensionToWebviewMessage =
   | StreamStartMessage
   | StreamDeltaMessage
@@ -537,7 +568,9 @@ export type ExtensionToWebviewMessage =
   | MemoryListMessage
   | TeamCostEstimateMessage
   | TerminalOutputChunkMessage
-  | DiscoveredModelsMessage;
+  | DiscoveredModelsMessage
+  | OperationalStatusMessage
+  | DiffConflictMessage;
 
 // ---------------------------------------------------------------------------
 // Webview -> Extension Host
@@ -870,7 +903,10 @@ export type WebviewToExtensionMessage =
   | RegenerateResponseRequest
   | SaveSettingsRequest
   | DiscoverModelsRequest
-  | CopyToClipboardRequest;
+  | CopyToClipboardRequest
+  | ForceApplyDiffRequest
+  | DismissConflictingDiffRequest
+  | OpenDiffEditorRequest;
 
 export interface CopyToClipboardRequest {
   type: "copyToClipboard";
@@ -1368,4 +1404,28 @@ export interface DiscoveredModelsMessage {
   type: "discoveredModels";
   models: Array<{ name: string; size?: string }>;
   error?: string;
+}
+
+export function createOperationalStatus(
+  status: OperationalStatusSnapshot,
+): OperationalStatusMessage {
+  return { type: "operationalStatus", status };
+}
+
+export function isForceApplyDiffRequest(
+  msg: WebviewToExtensionMessage,
+): msg is ForceApplyDiffRequest {
+  return msg.type === "forceApplyDiff";
+}
+
+export function isDismissConflictingDiffRequest(
+  msg: WebviewToExtensionMessage,
+): msg is DismissConflictingDiffRequest {
+  return msg.type === "dismissConflictingDiff";
+}
+
+export function isOpenDiffEditorRequest(
+  msg: WebviewToExtensionMessage,
+): msg is OpenDiffEditorRequest {
+  return msg.type === "openDiffEditorRequest";
 }

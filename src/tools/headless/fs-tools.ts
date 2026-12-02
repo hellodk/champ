@@ -40,7 +40,10 @@ import {
   readFilePrefix,
 } from "../../utils/bounded-read";
 import {
+  buildCreatePreview,
+  buildDeletePreview,
   buildEditPreview,
+  buildMultiHunkEditPreview,
   findFuzzyMatch,
   formatNotFoundError,
 } from "../../utils/edit-match";
@@ -437,6 +440,13 @@ export const headlessCreateFileTool: Tool = {
   },
   requiresApproval: true,
 
+  getPreview(args: Record<string, unknown>): ToolPreview | undefined {
+    return buildCreatePreview(
+      (args.path as string) ?? "",
+      (args.content as string) ?? "",
+    );
+  },
+
   async execute(
     args: Record<string, unknown>,
     context: ToolExecutionContext,
@@ -520,6 +530,10 @@ export const headlessDeleteFileTool: Tool = {
     required: ["path"],
   },
   requiresApproval: true,
+
+  getPreview(args: Record<string, unknown>): ToolPreview | undefined {
+    return buildDeletePreview((args.path as string) ?? "");
+  },
 
   async execute(
     args: Record<string, unknown>,
@@ -830,13 +844,7 @@ export const headlessApplyHunksTool: Tool = {
 
   getPreview(args: Record<string, unknown>): ToolPreview | undefined {
     const hunks = args.hunks as FileHunk[] | undefined;
-    const first = hunks?.[0];
-    if (!first) return undefined;
-    return buildEditPreview(
-      first.old_content,
-      first.new_content,
-      `${first.path} (+${(hunks?.length ?? 1) - 1} more)`,
-    );
+    return hunks ? buildMultiHunkEditPreview(hunks) : undefined;
   },
 
   async execute(

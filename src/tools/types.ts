@@ -66,6 +66,18 @@ export interface ToolPreview {
   type: "diff" | "command";
   content: string;
   label?: string;
+  category?:
+    | "read"
+    | "file_edit"
+    | "shell"
+    | "test_execution"
+    | "browser_observe"
+    | "browser_interact"
+    | "git_write";
+  targetPaths?: string[];
+  cwd?: string;
+  isolation?: string;
+  warning?: string;
 }
 
 /**
@@ -106,11 +118,23 @@ export interface Tool {
    */
   requiresApproval: boolean;
   /**
+   * Optional action-specific approval check. When defined, overrides
+   * `requiresApproval` for a specific call's arguments (e.g. read-only git
+   * actions or browser screenshots do not prompt while mutations do).
+   */
+  requiresApprovalFor?(
+    args: Record<string, unknown>,
+    context?: ToolExecutionContext,
+  ): boolean;
+  /**
    * Optionally return a structured preview of what the tool is about to do.
    * Called just before the approval dialog is shown. When omitted, the dialog
    * falls back to displaying the raw JSON args.
    */
-  getPreview?(args: Record<string, unknown>): ToolPreview | undefined;
+  getPreview?(
+    args: Record<string, unknown>,
+    context?: ToolExecutionContext,
+  ): ToolPreview | undefined;
   /**
    * Workspace-relative paths this tool is about to mutate. Used to create an
    * automatic recovery checkpoint before execution. When omitted, no automatic

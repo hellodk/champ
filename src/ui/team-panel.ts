@@ -123,7 +123,8 @@ body{font-family:var(--vscode-font-family);font-size:13px;background:var(--vscod
 .dot-done{background:#4ec9b0}
 .dot-failed{background:var(--vscode-errorForeground)}
 .dot-skipped{background:var(--vscode-disabledForeground);opacity:.35}
-.dot-blocked{background:var(--vscode-editorWarning-foreground);animation:pulse 1s infinite}
+.dot-blocked,.dot-partial{background:var(--vscode-editorWarning-foreground);animation:pulse 1s infinite}
+.dot-budget_exhausted{background:var(--vscode-errorForeground)}
 @keyframes pulse{0%,100%{opacity:1}50%{opacity:.3}}
 .ra-acts{display:flex;gap:4px;margin-top:5px;padding:2px 0}
 .ra-act{font-size:10px;padding:1px 6px;background:none;border:1px solid var(--vscode-panel-border);border-radius:3px;cursor:pointer;color:var(--vscode-foreground)}
@@ -187,8 +188,8 @@ let sel = null;
 const streams = {};
 let currentRunId = null;
 
-const DOTS = {pending:'dot-pending',running:'dot-running',done:'dot-done',failed:'dot-failed',skipped:'dot-skipped',blocked:'dot-blocked'};
-const ICONS = {pending:'○',running:'●',done:'✓',failed:'✗',skipped:'⊘',blocked:'⚠'};
+const DOTS = {pending:'dot-pending',running:'dot-running',done:'dot-done',failed:'dot-failed',skipped:'dot-skipped',blocked:'dot-blocked',partial:'dot-partial',budget_exhausted:'dot-budget_exhausted'};
+const ICONS = {pending:'○',running:'●',done:'✓',failed:'✗',skipped:'⊘',blocked:'⚠',partial:'◐',budget_exhausted:'$'};
 
 function stop() { vscode.postMessage({type:'teamStop'}); }
 function skipAgent(id,e) { e.stopPropagation(); vscode.postMessage({type:'teamSkipAgent',agentId:id}); }
@@ -216,12 +217,16 @@ function renderRoster() {
     const div = document.createElement('div');
     div.className = 'ra' + (sel===a.id?' active':'');
     div.onclick = () => selectAgent(a.id);
+    const modelMeta = [a.provider && a.model ? a.provider + '/' + a.model : (a.model || ''), a.tokenCount ? a.tokenCount.toLocaleString() + 'tk' : '', a.costUsd !== undefined ? (a.costUsd < 0.001 && a.costUsd > 0 ? '<$0.001' : '$' + a.costUsd.toFixed(3)) : ''].filter(Boolean).join(' · ');
+    const toolOrReason = a.currentTool ? 'tool: ' + a.currentTool : (a.skipReason || a.blockedReason || '');
     div.innerHTML =
       '<div class="ra-name"><span class="dot '+(DOTS[a.status]||'')+'"></span>'
       +esc(a.name)
-      +(elapsed?'<span style="margin-left:auto;opacity:.45;font-size:10px">'+esc(elapsed)+'</span>':'')
+      +(elapsed?'<span style="margin-left:auto;opacity:.55;font-size:10px">'+esc(elapsed)+'</span>':'')
       +'</div>'
-      +'<div class="ra-status">'+esc(a.status)+'</div>'
+      +'<div class="ra-status">'+esc(a.status)+(a.retryCount>0?' · retry '+a.retryCount:'')+'</div>'
+      +(modelMeta?'<div class="ra-status" style="text-transform:none;opacity:.75">'+esc(modelMeta)+'</div>':'')
+      +(toolOrReason?'<div class="ra-warn">'+esc(toolOrReason)+'</div>':'')
       +(a.validationWarnings&&a.validationWarnings.length?'<div class="ra-warn">⚠ '+a.validationWarnings.length+' warning(s)</div>':'');
     if (a.status==='blocked') {
       const acts = document.createElement('div');
@@ -262,11 +267,13 @@ function renderRoster() {
         + (state.totalTokens||0).toLocaleString() + ' / ' + state.tokenBudget.toLocaleString()
         + '</span></div>'
     : '';
+  const totalCost = state.agents.reduce((sum, a) => sum + (a.costUsd || 0), 0);
+  const costText = totalCost > 0 ? (totalCost < 0.001 ? '<$0.001' : '$' + totalCost.toFixed(4)) : '$0.00';
   m.innerHTML='<div class="mrow"><span>Agents</span><span>'+done+'/'+total+'</span></div>'
     +'<div class="mrow"><span>Time</span><span>'+elapsed+'</span></div>'
     +'<div class="mrow"><span>Tokens</span><span>'+(state.totalTokens||0).toLocaleString()+'</span></div>'
     +budgetRow
-    +'<div class="mrow"><span>Cost</span><span>~$0.00</span></div>';
+    +'<div class="mrow"><span>Cost</span><span>'+costText+'</span></div>';
   r.append(m);
 }
 
@@ -282,8 +289,9 @@ function renderOutput() {
   if (!a) return;
   document.getElementById('outHdr').textContent = a.name+' — '+a.status;
   const body = document.getElementById('outBody');
-  if (a.status==='blocked') {
-    body.innerHTML='<div class="blocked-banner"><strong>⚠ BLOCKED</strong><br>'+esc(a.blockedReason||'Agent could not complete task')+'</div>';
+  if (a.status==='blocked' || (a.status==='skipped' && (a.skipReason || a.blockedReason))) {
+    const label = a.status === 'blocked' ? '⚠ BLOCKED' : '⊘ SKIPPED';
+    body.innerHTML='<div class="blocked-banner"><strong>'+label+'</strong><br>'+esc(a.skipReason||a.blockedReason||'Agent did not run')+'</div>';
     return;
   }
   body.textContent = streams[sel] || a.output || '(no output yet)';
@@ -329,40 +337,92 @@ function updateMeta() {
 }
 
 function renderDag() {
-  if (!state || state.agents.length <= 1) {
+  if (!state || state.agents.length === 0) {
     document.getElementById('dagPane').style.display = 'none';
     return;
   }
   document.getElementById('dagPane').style.display = '';
   const svg = document.getElementById('dagSvg');
   svg.innerHTML = '';
-  const NW = 90, NH = 28, CGAP = 44, RGAP = 10;
+  const NW = 156, NH = 48, CGAP = 28, RGAP = 26;
   const SCOLOR = {
     pending: 'var(--vscode-disabledForeground)',
     running: 'var(--vscode-progressBar-background)',
     done: '#4ec9b0',
     failed: 'var(--vscode-errorForeground)',
+    budget_exhausted: 'var(--vscode-errorForeground)',
     skipped: 'var(--vscode-disabledForeground)',
-    blocked: 'var(--vscode-editorWarning-foreground)'
+    blocked: 'var(--vscode-editorWarning-foreground)',
+    partial: 'var(--vscode-editorWarning-foreground)'
   };
   const agents = state.agents;
-  const cols = Math.ceil(Math.sqrt(agents.length));
-  const rows = Math.ceil(agents.length / cols);
-  const svgW = cols * (NW + CGAP) - CGAP + 20;
-  const svgH = rows * (NH + RGAP) - RGAP + 20;
+  const byId = {};
+  const inDeg = {};
+  const adj = {};
+  for (const a of agents) { byId[a.id] = a; inDeg[a.id] = 0; adj[a.id] = []; }
+  for (const a of agents) {
+    for (const d of (a.dependsOn || [])) {
+      if (byId[d]) { adj[d].push(a.id); inDeg[a.id]++; }
+    }
+  }
+  const layers = [];
+  let frontier = agents.filter(a => inDeg[a.id] === 0).map(a => a.id);
+  const visited = new Set();
+  while (frontier.length > 0) {
+    layers.push(frontier);
+    const next = [];
+    for (const id of frontier) {
+      visited.add(id);
+      for (const n of (adj[id] || [])) {
+        inDeg[n]--;
+        if (inDeg[n] === 0) next.push(n);
+      }
+    }
+    frontier = next;
+  }
+  const remaining = agents.filter(a => !visited.has(a.id)).map(a => a.id);
+  if (remaining.length > 0) layers.push(remaining);
+
+  const pos = {};
+  let maxCols = 1;
+  layers.forEach((layer, rIdx) => {
+    if (layer.length > maxCols) maxCols = layer.length;
+    layer.forEach((id, cIdx) => {
+      pos[id] = { x: 10 + cIdx * (NW + CGAP), y: 10 + rIdx * (NH + RGAP) };
+    });
+  });
+  const svgW = maxCols * (NW + CGAP) - CGAP + 20;
+  const svgH = layers.length * (NH + RGAP) - RGAP + 20;
   svg.setAttribute('width', String(svgW));
   svg.setAttribute('height', String(svgH));
   svg.setAttribute('viewBox', '0 0 ' + svgW + ' ' + svgH);
   const NS = 'http://www.w3.org/2000/svg';
-  agents.forEach((agent, i) => {
-    const col = i % cols;
-    const row = Math.floor(i / cols);
-    const x = 10 + col * (NW + CGAP);
-    const y = 10 + row * (NH + RGAP);
+
+  for (const a of agents) {
+    for (const d of (a.dependsOn || [])) {
+      if (!pos[d] || !pos[a.id]) continue;
+      const p1 = pos[d], p2 = pos[a.id];
+      const x1 = p1.x + NW / 2, y1 = p1.y + NH;
+      const x2 = p2.x + NW / 2, y2 = p2.y;
+      const midY = (y1 + y2) / 2;
+      const upFail = ['failed','blocked','budget_exhausted','skipped'].includes(byId[d].status);
+      const path = document.createElementNS(NS, 'path');
+      path.setAttribute('d', 'M ' + x1 + ' ' + y1 + ' C ' + x1 + ' ' + midY + ', ' + x2 + ' ' + midY + ', ' + x2 + ' ' + y2);
+      path.setAttribute('fill', 'none');
+      path.setAttribute('stroke', upFail ? 'var(--vscode-errorForeground)' : 'var(--vscode-descriptionForeground)');
+      path.setAttribute('stroke-width', upFail ? '2' : '1.5');
+      if (upFail) path.setAttribute('stroke-dasharray', '4 3');
+      svg.appendChild(path);
+    }
+  }
+
+  agents.forEach((agent) => {
+    const p = pos[agent.id];
+    if (!p) return;
     const color = SCOLOR[agent.status] || SCOLOR.pending;
     const g = document.createElementNS(NS, 'g');
     g.setAttribute('class', 'dag-node' + (agent.status === 'running' ? ' dag-node-running' : ''));
-    g.setAttribute('transform', 'translate(' + x + ',' + y + ')');
+    g.setAttribute('transform', 'translate(' + p.x + ',' + p.y + ')');
     g.style.cursor = 'pointer';
     g.addEventListener('click', () => selectAgent(agent.id));
     const rect = document.createElementNS(NS, 'rect');
@@ -373,12 +433,30 @@ function renderDag() {
     rect.setAttribute('ry', '4');
     rect.setAttribute('stroke', color);
     g.appendChild(rect);
-    const text = document.createElementNS(NS, 'text');
-    text.setAttribute('x', String(NW / 2));
-    text.setAttribute('y', String(NH / 2 + 4));
-    text.setAttribute('text-anchor', 'middle');
-    text.textContent = agent.name.slice(0, 12);
-    g.appendChild(text);
+    const title = document.createElementNS(NS, 'text');
+    title.setAttribute('x', String(NW / 2));
+    title.setAttribute('y', '16');
+    title.setAttribute('text-anchor', 'middle');
+    title.setAttribute('font-weight', '600');
+    title.textContent = agent.name.slice(0, 20);
+    g.appendChild(title);
+    const sub = document.createElementNS(NS, 'text');
+    sub.setAttribute('x', String(NW / 2));
+    sub.setAttribute('y', '30');
+    sub.setAttribute('text-anchor', 'middle');
+    sub.setAttribute('opacity', '0.75');
+    sub.textContent = (agent.status + (agent.retryCount ? ' r' + agent.retryCount : '') + (agent.tokenCount ? ' · ' + agent.tokenCount + 'tk' : '')).slice(0, 24);
+    g.appendChild(sub);
+    const info = agent.currentTool ? 'tool: ' + agent.currentTool : (agent.skipReason || agent.blockedReason || agent.model || '');
+    if (info) {
+      const line3 = document.createElementNS(NS, 'text');
+      line3.setAttribute('x', String(NW / 2));
+      line3.setAttribute('y', '42');
+      line3.setAttribute('text-anchor', 'middle');
+      line3.setAttribute('opacity', '0.65');
+      line3.textContent = info.slice(0, 24);
+      g.appendChild(line3);
+    }
     svg.appendChild(g);
   });
 }

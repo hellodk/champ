@@ -2186,3 +2186,34 @@ pre:hover .copy-btn{opacity:1}
 .amd-btn-secondary:hover{background:var(--vscode-button-secondaryHoverBackground)}
 .add-local-model-row{display:flex;align-items:center;gap:7px;padding:8px 10px;border-top:1px solid var(--vscode-panel-border);cursor:pointer;font-size:13px;font-weight:500;color:var(--vscode-textLink-foreground);background:transparent;border-left:none;border-right:none;border-bottom:none;width:100%;text-align:left;font-family:var(--vscode-font-family)}
 .add-local-model-row:hover{background:var(--vscode-list-hoverBackground)}
+
+/* ─── Operational Status Panel ─────────────────────────────────────── */
+.op-status-panel{border-bottom:1px solid var(--vscode-panel-border);background:var(--vscode-sideBar-background,var(--vscode-editor-background));padding:5px 10px;flex-shrink:0;font-size:11px}
+.op-status-summary{display:flex;align-items:center;justify-content:space-between;gap:6px}
+.op-status-badges{display:flex;flex-wrap:wrap;gap:4px;align-items:center;min-width:0}
+.op-badge{display:inline-flex;align-items:center;gap:4px;padding:1px 6px;border-radius:4px;border:1px solid var(--vscode-panel-border);font-size:10px;line-height:1.4;max-width:210px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.op-badge-key{font-weight:600;opacity:0.75}
+.op-badge-val{font-weight:600;overflow:hidden;text-overflow:ellipsis}
+.op-tone-ok{border-color:rgba(22,163,74,0.45);background:rgba(22,163,74,0.12);color:var(--vscode-testing-iconPassed,#4ec9b0)}
+.op-tone-warn{border-color:rgba(217,119,6,0.55);background:rgba(217,119,6,0.14);color:var(--vscode-editorWarning-foreground,#f5a623)}
+.op-tone-err{border-color:rgba(220,38,38,0.55);background:rgba(220,38,38,0.14);color:var(--vscode-errorForeground,#f14c4c)}
+.op-tone-info{border-color:rgba(37,99,235,0.45);background:rgba(37,99,235,0.12);color:var(--vscode-textLink-foreground,#60a5fa)}
+.op-tone-muted{color:var(--vscode-foreground)}
+.op-status-toggle{background:transparent;border:1px solid var(--vscode-panel-border);border-radius:3px;color:var(--vscode-descriptionForeground);cursor:pointer;font-size:10px;padding:1px 6px;flex-shrink:0}
+.op-status-toggle:hover{background:var(--vscode-list-hoverBackground);color:var(--vscode-foreground)}
+.op-status-grid{margin-top:6px;padding-top:6px;border-top:1px solid var(--vscode-panel-border);display:grid;grid-template-columns:86px 1fr;gap:3px 8px;font-size:11px}
+.op-grid-row{display:contents}
+.op-grid-key{color:var(--vscode-descriptionForeground);font-weight:600}
+.op-grid-val{word-break:break-word}
+.op-text-ok{color:var(--vscode-testing-iconPassed,#4ec9b0)}
+.op-text-warn{color:var(--vscode-editorWarning-foreground,#f5a623);font-weight:600}
+.op-text-err{color:var(--vscode-errorForeground,#f14c4c);font-weight:600}
+.op-text-info{color:var(--vscode-textLink-foreground,#60a5fa)}
+.op-text-muted{color:var(--vscode-foreground)}
+
+/* ─── Action-specific Approval Metadata ────────────────────────────── */
+.approval-meta{display:flex;flex-direction:column;gap:3px;margin:4px 0 6px;padding:6px 8px;border-radius:4px;background:var(--vscode-textBlockQuote-background,rgba(128,128,128,0.1));border:1px solid var(--vscode-panel-border);font-size:11px}
+.approval-meta-row{display:flex;gap:6px;align-items:baseline}
+.approval-meta-key{font-weight:600;color:var(--vscode-descriptionForeground);min-width:74px}
+.approval-meta-val{font-family:var(--vscode-editor-font-family,monospace);word-break:break-all}
+.approval-warning{margin:4px 0 6px;padding:6px 8px;border-radius:4px;border-left:3px solid var(--vscode-editorWarning-foreground,#f5a623);background:var(--vscode-inputValidation-warningBackground,rgba(217,119,6,0.12));color:var(--vscode-editorWarning-foreground,#f5a623);font-size:11px;font-weight:600}

@@ -8,6 +8,9 @@
  *   - Accept/Reject CodeLens on each hunk (CodeLensProvider)
  */
 import * as vscode from "vscode";
+import * as crypto from "crypto";
+import * as fs from "fs/promises";
+import * as path from "path";
 
 // ─────────────────────────────────────────────────────────────────────────────
 // Types
@@ -37,6 +40,17 @@ export interface OverlayHunk {
   newDocStartLine: number;
 }
 
+export type DiffResolutionStatus =
+  | "pending"
+  | "accepted"
+  | "rejected"
+  | "conflicting";
+
+export interface DiffConflictInfo {
+  detectedAt: string;
+  reason: string;
+}
+
 /** State for pending (unresolved) hunks in a single file. */
 export interface PendingFileDiff {
   hunks: OverlayHunk[];
@@ -44,6 +58,24 @@ export interface PendingFileDiff {
   rejectedIndices: Set<number>;
   oldContent: string;
   newContent: string;
+  /** Hash of newContent when registered, used to detect concurrent user edits. */
+  expectedHash?: string;
+  conflict?: DiffConflictInfo;
+  status?: DiffResolutionStatus;
+}
+
+export interface PersistedFileDiffDecision {
+  path: string;
+  oldContent: string;
+  newContent: string;
+  acceptedIndices: number[];
+  rejectedIndices: number[];
+  expectedHash?: string;
+  conflict?: DiffConflictInfo;
+}
+
+export function sha256Text(text: string): string {
+  return crypto.createHash("sha256").update(text, "utf8").digest("hex");
 }
 
 /** Minimal edit record passed from ChatViewProvider. */
@@ -306,6 +338,11 @@ export class DiffOverlayController
 {
   private pendingDiffs = new Map<string, PendingFileDiff>();
   private writeQueues = new Map<string, Promise<void>>();
+  private persistencePath?: string;
+  private conflictListeners = new Set<
+    (filePath: string, conflict: DiffConflictInfo) => void
+  >();
+  private stateListeners = new Set<() => void>();
 
   // ── Decoration types (created once, live for the controller's lifetime) ──
 
@@ -348,23 +385,137 @@ export class DiffOverlayController
   readonly onDidChangeCodeLenses: vscode.Event<void> =
     this._onDidChangeCodeLenses.event;
 
-  constructor(context: vscode.ExtensionContext) {
+  constructor(context: vscode.ExtensionContext, persistencePath?: string) {
+    this.persistencePath = persistencePath;
     // Register providers — disposables are pushed to context.subscriptions.
     context.subscriptions.push(
       vscode.languages.registerHoverProvider({ scheme: "file" }, this),
       vscode.languages.registerCodeLensProvider({ scheme: "file" }, this),
-      vscode.workspace.onDidCloseTextDocument((doc) => {
-        const fsPath = doc.uri.fsPath;
-        if (this.pendingDiffs.has(fsPath)) {
-          this._disposeDecorationsForFile(fsPath);
-          this.pendingDiffs.delete(fsPath);
-          this._onDidChangeCodeLenses.fire();
+      vscode.workspace.onDidChangeTextDocument((event) => {
+        const fsPath = event.document.uri.fsPath;
+        const diff = this.pendingDiffs.get(fsPath);
+        if (!diff || diff.conflict) return;
+        const current = event.document.getText();
+        const expected = diff.expectedHash ?? sha256Text(diff.newContent);
+        if (sha256Text(current) !== expected) {
+          this._markConflict(
+            fsPath,
+            diff,
+            "File was edited concurrently in editor after the agent produced this diff.",
+          );
         }
       }),
       this.addedDecoration,
       this.removedDecoration,
       this._onDidChangeCodeLenses,
     );
+  }
+
+  onConflict(
+    listener: (filePath: string, conflict: DiffConflictInfo) => void,
+  ): () => void {
+    this.conflictListeners.add(listener);
+    return () => this.conflictListeners.delete(listener);
+  }
+
+  onStateChange(listener: () => void): () => void {
+    this.stateListeners.add(listener);
+    return () => this.stateListeners.delete(listener);
+  }
+
+  setPersistencePath(persistencePath: string): void {
+    this.persistencePath = persistencePath;
+  }
+
+  async loadPersistedDecisions(): Promise<PersistedFileDiffDecision[]> {
+    if (!this.persistencePath) return [];
+    try {
+      const raw = await fs.readFile(this.persistencePath, "utf8");
+      const parsed = JSON.parse(raw) as {
+        decisions?: PersistedFileDiffDecision[];
+      };
+      if (!Array.isArray(parsed?.decisions)) return [];
+      for (const item of parsed.decisions) {
+        const hunks = computeHunks(item.oldContent, item.newContent);
+        if (hunks.length === 0) continue;
+        const diff: PendingFileDiff = {
+          hunks,
+          acceptedIndices: new Set(item.acceptedIndices),
+          rejectedIndices: new Set(item.rejectedIndices),
+          oldContent: item.oldContent,
+          newContent: item.newContent,
+          expectedHash: item.expectedHash ?? sha256Text(item.newContent),
+          conflict: item.conflict,
+          status: item.conflict ? "conflicting" : "pending",
+        };
+        this.pendingDiffs.set(item.path, diff);
+        this._applyDecorationsForFile(item.path);
+      }
+      this._onDidChangeCodeLenses.fire();
+      return parsed.decisions;
+    } catch {
+      return [];
+    }
+  }
+
+  getPersistedDecisions(): PersistedFileDiffDecision[] {
+    const out: PersistedFileDiffDecision[] = [];
+    for (const [filePath, diff] of this.pendingDiffs) {
+      out.push({
+        path: filePath,
+        oldContent: diff.oldContent,
+        newContent: diff.newContent,
+        acceptedIndices: [...diff.acceptedIndices],
+        rejectedIndices: [...diff.rejectedIndices],
+        expectedHash: diff.expectedHash ?? sha256Text(diff.newContent),
+        ...(diff.conflict ? { conflict: diff.conflict } : {}),
+      });
+    }
+    return out;
+  }
+
+  private async _persistState(): Promise<void> {
+    if (!this.persistencePath) return;
+    try {
+      await fs.mkdir(path.dirname(this.persistencePath), { recursive: true });
+      const payload = JSON.stringify(
+        { version: 1, decisions: this.getPersistedDecisions() },
+        null,
+        2,
+      );
+      await fs.writeFile(this.persistencePath, payload, "utf8");
+    } catch {
+      // Best-effort persistence
+    }
+  }
+
+  private _markConflict(
+    filePath: string,
+    diff: PendingFileDiff,
+    reason: string,
+  ): void {
+    const conflict: DiffConflictInfo = {
+      detectedAt: new Date().toISOString(),
+      reason,
+    };
+    diff.conflict = conflict;
+    diff.status = "conflicting";
+    void this._persistState();
+    this._onDidChangeCodeLenses.fire();
+    for (const listener of this.conflictListeners) {
+      try {
+        listener(filePath, conflict);
+      } catch {
+        // ignore listener errors
+      }
+    }
+    for (const listener of this.stateListeners) {
+      try {
+        listener();
+      } catch {
+        // ignore
+      }
+    }
   }
 
   // ── Public API ──
@@ -380,10 +531,13 @@ export class DiffOverlayController
       rejectedIndices: new Set(),
       oldContent: record.oldContent,
       newContent: record.newContent,
+      expectedHash: sha256Text(record.newContent),
+      status: "pending",
     });
 
     this._applyDecorationsForFile(record.path);
     this._onDidChangeCodeLenses.fire();
+    void this._persistState();
   }
 
   /** Accept the hunk that contains the given 0-based line number. */
@@ -394,7 +548,9 @@ export class DiffOverlayController
       (h) => h.addedLines.includes(line) || h.deletionPoint === line,
     );
     if (!hunk) return;
+    diff.rejectedIndices.delete(hunk.index);
     diff.acceptedIndices.add(hunk.index);
+    void this._persistState();
     this._enqueueWrite(filePath);
     this._applyDecorationsForFile(filePath);
     this._onDidChangeCodeLenses.fire();
@@ -408,7 +564,9 @@ export class DiffOverlayController
       (h) => h.addedLines.includes(line) || h.deletionPoint === line,
     );
     if (!hunk) return;
+    diff.acceptedIndices.delete(hunk.index);
     diff.rejectedIndices.add(hunk.index);
+    void this._persistState();
     this._enqueueWrite(filePath);
     this._applyDecorationsForFile(filePath);
     this._onDidChangeCodeLenses.fire();
@@ -418,7 +576,9 @@ export class DiffOverlayController
   acceptAllHunks(filePath: string): void {
     const diff = this.pendingDiffs.get(filePath);
     if (!diff) return;
+    diff.rejectedIndices.clear();
     for (const h of diff.hunks) diff.acceptedIndices.add(h.index);
+    void this._persistState();
     this._enqueueWrite(filePath);
     this._applyDecorationsForFile(filePath);
     this._onDidChangeCodeLenses.fire();
@@ -428,10 +588,29 @@ export class DiffOverlayController
   rejectAllHunks(filePath: string): void {
     const diff = this.pendingDiffs.get(filePath);
     if (!diff) return;
+    diff.acceptedIndices.clear();
     for (const h of diff.hunks) diff.rejectedIndices.add(h.index);
+    void this._persistState();
     this._enqueueWrite(filePath);
     this._applyDecorationsForFile(filePath);
     this._onDidChangeCodeLenses.fire();
+  }
+
+  /** Explicit recovery: force-apply resolved hunk decisions even if file changed. */
+  async forceApply(filePath: string): Promise<boolean> {
+    const diff = this.pendingDiffs.get(filePath);
+    if (!diff) return false;
+    await this._doCheckAllResolved(filePath, { force: true });
+    return true;
+  }
+
+  /** Explicit recovery: dismiss pending diff without overwriting user's file. */
+  dismissDiff(filePath: string): void {
+    this._disposeDecorationsForFile(filePath);
+    this.pendingDiffs.delete(filePath);
+    this.writeQueues.delete(filePath);
+    this._onDidChangeCodeLenses.fire();
+    void this._persistState();
   }
 
   /** Clear all pending diffs and decorations across all files. */
@@ -441,6 +620,7 @@ export class DiffOverlayController
     }
     this.pendingDiffs.clear();
     this._onDidChangeCodeLenses.fire();
+    void this._persistState();
   }
 
   /**
@@ -644,7 +824,10 @@ export class DiffOverlayController
     this.writeQueues.set(filePath, next);
   }
 
-  private async _doCheckAllResolved(filePath: string): Promise<void> {
+  private async _doCheckAllResolved(
+    filePath: string,
+    opts: { force?: boolean } = {},
+  ): Promise<void> {
     const diff = this.pendingDiffs.get(filePath);
     if (!diff) return;
 
@@ -654,6 +837,35 @@ export class DiffOverlayController
     );
     if (!allResolved) return;
 
+    const uri = vscode.Uri.file(filePath);
+    if (!opts.force) {
+      let currentContent: string | null = null;
+      const openDoc = vscode.workspace.textDocuments.find(
+        (d) => d.uri.fsPath === filePath,
+      );
+      if (openDoc) {
+        currentContent = openDoc.getText();
+      } else {
+        try {
+          const bytes = await vscode.workspace.fs.readFile(uri);
+          currentContent = new TextDecoder().decode(bytes);
+        } catch {
+          currentContent = null;
+        }
+      }
+      const expected = diff.expectedHash ?? sha256Text(diff.newContent);
+      if (currentContent === null || sha256Text(currentContent) !== expected) {
+        this._markConflict(
+          filePath,
+          diff,
+          currentContent === null
+            ? "Underlying file was deleted or is unreadable after the agent produced this diff."
+            : "Underlying file changed after the agent produced this diff; refused to silently overwrite concurrent edits.",
+        );
+        return;
+      }
+    }
+
     // Build final content: apply accepted hunks to oldContent, discard rejected.
     const finalContent = applyOverlayHunks(
       diff.oldContent,
@@ -662,7 +874,6 @@ export class DiffOverlayController
     );
 
     // Write the file.
-    const uri = vscode.Uri.file(filePath);
     const encoder = new TextEncoder();
     await vscode.workspace.fs.writeFile(uri, encoder.encode(finalContent));
 
@@ -671,5 +882,6 @@ export class DiffOverlayController
     this.pendingDiffs.delete(filePath);
     this.writeQueues.delete(filePath);
     this._onDidChangeCodeLenses.fire();
+    void this._persistState();
   }
 }

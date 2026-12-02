@@ -56,11 +56,47 @@ function getVsCode(): { postMessage: (msg: unknown) => void } {
   ).acquireVsCodeApi();
 }
 
-const NODE_WIDTH = 160;
-const NODE_HEIGHT = 48;
-const H_GAP = 40;
-const V_GAP = 60;
+const NODE_WIDTH = 200;
+const NODE_HEIGHT = 84;
+const H_GAP = 32;
+const V_GAP = 54;
 const PADDING = 20;
+
+function formatStatusLabel(status: TeamAgentStatus): string {
+  switch (status) {
+    case "pending":
+      return "waiting";
+    case "running":
+      return "running ●";
+    case "done":
+      return "completed";
+    case "failed":
+      return "failed";
+    case "skipped":
+      return "skipped";
+    case "blocked":
+      return "blocked";
+    case "partial":
+      return "partial";
+    case "budget_exhausted":
+      return "budget-exhausted";
+    default:
+      return String(status);
+  }
+}
+
+function formatElapsed(agent: TeamAgentRunState): string {
+  if (!agent.startTime) return "—";
+  const end = agent.endTime ?? Date.now();
+  const ms = Math.max(0, end - agent.startTime);
+  return `${(ms / 1000).toFixed(1)}s`;
+}
+
+function formatCost(costUsd?: number): string {
+  if (costUsd === undefined) return "";
+  if (costUsd === 0) return "$0.00";
+  return costUsd < 0.001 ? "<$0.001" : `$${costUsd.toFixed(3)}`;
+}
 
 function statusToFill(status: TeamAgentStatus): string {
   switch (status) {
@@ -71,10 +107,12 @@ function statusToFill(status: TeamAgentStatus): string {
     case "done":
       return "var(--vscode-terminal-ansiGreen)";
     case "failed":
+    case "budget_exhausted":
       return "var(--vscode-inputValidation-errorBackground)";
     case "skipped":
       return "var(--vscode-disabledForeground)";
     case "blocked":
+    case "partial":
       return "var(--vscode-inputValidation-warningBackground)";
     default:
       return "var(--vscode-badge-background)";
@@ -90,10 +128,12 @@ function statusToStroke(status: TeamAgentStatus): string {
     case "done":
       return "var(--vscode-terminal-ansiGreen)";
     case "failed":
+    case "budget_exhausted":
       return "var(--vscode-inputValidation-errorBorder)";
     case "skipped":
       return "var(--vscode-descriptionForeground)";
     case "blocked":
+    case "partial":
       return "var(--vscode-inputValidation-warningBorder)";
     default:
       return "var(--vscode-badge-foreground)";
@@ -168,6 +208,20 @@ function AgentNode({
     getVsCode().postMessage({ type: "focusTeamAgent", agentId: agent.id });
   }
 
+  const statusText = `${formatStatusLabel(agent.status)}${agent.retryCount > 0 ? ` · r${agent.retryCount}` : ""}${agent.startTime ? ` · ${formatElapsed(agent)}` : ""}`;
+  const modelText = [
+    agent.provider && agent.model
+      ? `${agent.provider}/${agent.model}`
+      : (agent.model ?? agent.provider ?? ""),
+    agent.tokenCount > 0 ? `${agent.tokenCount.toLocaleString()}tk` : "",
+    formatCost(agent.costUsd),
+  ]
+    .filter(Boolean)
+    .join(" · ");
+  const detailText = agent.currentTool
+    ? `tool: ${agent.currentTool}`
+    : (agent.skipReason ?? agent.blockedReason ?? "");
+
   return (
     <g
       transform={`translate(${x - NODE_WIDTH / 2}, ${y - NODE_HEIGHT / 2})`}
@@ -185,26 +239,53 @@ function AgentNode({
       />
       <text
         x={NODE_WIDTH / 2}
-        y={NODE_HEIGHT * 0.42}
+        y={18}
         textAnchor="middle"
         dominantBaseline="middle"
         fill="var(--vscode-editor-foreground)"
         fontSize={12}
         fontWeight="600"
       >
-        {agent.name.length > 18 ? agent.name.slice(0, 16) + "…" : agent.name}
+        {agent.name.length > 22 ? agent.name.slice(0, 20) + "…" : agent.name}
       </text>
       <text
         x={NODE_WIDTH / 2}
-        y={NODE_HEIGHT * 0.72}
+        y={36}
         textAnchor="middle"
         dominantBaseline="middle"
         fill="var(--vscode-descriptionForeground)"
         fontSize={10}
       >
-        {agent.status}
-        {agent.status === "running" ? " ●" : ""}
+        {statusText.slice(0, 30)}
       </text>
+      {modelText && (
+        <text
+          x={NODE_WIDTH / 2}
+          y={53}
+          textAnchor="middle"
+          dominantBaseline="middle"
+          fill="var(--vscode-descriptionForeground)"
+          fontSize={9}
+        >
+          {modelText.length > 32 ? modelText.slice(0, 30) + "…" : modelText}
+        </text>
+      )}
+      {detailText && (
+        <text
+          x={NODE_WIDTH / 2}
+          y={70}
+          textAnchor="middle"
+          dominantBaseline="middle"
+          fill={
+            agent.currentTool
+              ? "var(--vscode-editor-foreground)"
+              : "var(--vscode-inputValidation-warningBorder)"
+          }
+          fontSize={9}
+        >
+          {detailText.length > 32 ? detailText.slice(0, 30) + "…" : detailText}
+        </text>
+      )}
     </g>
   );
 }
@@ -212,9 +293,11 @@ function AgentNode({
 function EdgeLine({
   fromPos,
   toPos,
+  failedUpstream,
 }: {
   fromPos: { x: number; y: number };
   toPos: { x: number; y: number };
+  failedUpstream?: boolean;
 }): JSX.Element {
   const x1 = fromPos.x;
   const y1 = fromPos.y + NODE_HEIGHT / 2;
@@ -226,32 +309,43 @@ function EdgeLine({
     <path
       d={`M ${x1} ${y1} C ${x1} ${midY}, ${x2} ${midY}, ${x2} ${y2}`}
       fill="none"
-      stroke="var(--vscode-descriptionForeground)"
-      strokeWidth={1.5}
-      opacity={0.6}
+      stroke={
+        failedUpstream
+          ? "var(--vscode-inputValidation-errorBorder)"
+          : "var(--vscode-descriptionForeground)"
+      }
+      strokeDasharray={failedUpstream ? "4 3" : undefined}
+      strokeWidth={failedUpstream ? 2 : 1.5}
+      opacity={failedUpstream ? 0.9 : 0.6}
     />
   );
 }
 
 function TimelineRow({ agent }: { agent: TeamAgentRunState }): JSX.Element {
-  const durationMs =
-    agent.startTime && agent.endTime ? agent.endTime - agent.startTime : null;
-  const durationStr =
-    durationMs !== null ? `${(durationMs / 1000).toFixed(1)}s` : "—";
+  const durationStr = formatElapsed(agent);
   const tokenStr = agent.tokenCount
     ? agent.tokenCount.toLocaleString() + " tk"
     : "—";
   const statusColor: Record<string, string> = {
     done: "var(--vscode-terminal-ansiGreen)",
     failed: "var(--vscode-inputValidation-errorBorder)",
+    budget_exhausted: "var(--vscode-inputValidation-errorBorder)",
     running: "var(--vscode-progressBar-background)",
     skipped: "var(--vscode-disabledForeground)",
     blocked: "var(--vscode-inputValidation-warningBorder)",
+    partial: "var(--vscode-inputValidation-warningBorder)",
     pending: "var(--vscode-descriptionForeground)",
   };
   const color = statusColor[agent.status] ?? "var(--vscode-foreground)";
   const isExpanded = expandedAgentIdSignal.value === agent.id;
-  const isExpandable = ["done", "failed", "blocked"].includes(agent.status);
+  const reason = agent.skipReason ?? agent.blockedReason;
+  const isExpandable = Boolean(
+    agent.output ||
+    reason ||
+    ["done", "failed", "blocked", "skipped", "budget_exhausted"].includes(
+      agent.status,
+    ),
+  );
 
   return (
     <div data-agentid={agent.id}>
@@ -264,41 +358,65 @@ function TimelineRow({ agent }: { agent: TeamAgentRunState }): JSX.Element {
             : undefined
         }
         style={`display:flex;align-items:center;padding:4px 8px;
-                border-bottom:1px solid var(--vscode-panel-border);font-size:11px;gap:8px;
+                border-bottom:1px solid var(--vscode-panel-border);font-size:11px;gap:6px;
                 cursor:${isExpandable ? "pointer" : "default"};
                 background:${isExpanded ? "var(--vscode-list-hoverBackground)" : "transparent"};`}
       >
         <span
           style={`width:8px;height:8px;border-radius:50%;background:${color};flex-shrink:0;`}
         />
-        <span style="flex:1;font-weight:600;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">
-          {agent.name}
-        </span>
+        <div style="flex:1;min-width:0;">
+          <div style="font-weight:600;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">
+            {agent.name}
+            <span style="font-weight:400;opacity:0.75;margin-left:5px;font-size:10px;">
+              {formatStatusLabel(agent.status)}
+              {agent.retryCount > 0 ? ` · r${agent.retryCount}` : ""}
+            </span>
+          </div>
+          {(agent.model || agent.currentTool || reason) && (
+            <div style="font-size:10px;color:var(--vscode-descriptionForeground);overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">
+              {[
+                agent.provider && agent.model
+                  ? `${agent.provider}/${agent.model}`
+                  : (agent.model ?? ""),
+                agent.currentTool ? `tool: ${agent.currentTool}` : "",
+                reason ?? "",
+              ]
+                .filter(Boolean)
+                .join(" · ")}
+            </div>
+          )}
+        </div>
         {isExpandable && (
           <span style="color:var(--vscode-descriptionForeground);font-size:10px;">
             {isExpanded ? "▲" : "▼"}
           </span>
         )}
-        <span style="color:var(--vscode-descriptionForeground);width:48px;text-align:right;flex-shrink:0;">
+        <span style="color:var(--vscode-descriptionForeground);width:44px;text-align:right;flex-shrink:0;">
           {durationStr}
         </span>
-        <span style="color:var(--vscode-descriptionForeground);width:52px;text-align:right;flex-shrink:0;">
+        <span style="color:var(--vscode-descriptionForeground);width:50px;text-align:right;flex-shrink:0;">
           {tokenStr}
         </span>
-        <span style="color:var(--vscode-descriptionForeground);width:52px;text-align:right;flex-shrink:0;">
+        <span style="color:var(--vscode-descriptionForeground);width:48px;text-align:right;flex-shrink:0;">
           {agent.costUsd !== undefined
             ? agent.costUsd < 0.001
-              ? "< $0.001"
+              ? "<$0.001"
               : `$${agent.costUsd.toFixed(3)}`
             : "—"}
         </span>
       </div>
-      {isExpanded && agent.output && (
+      {isExpanded && (reason || agent.output) && (
         <div
           style="padding:6px 10px;font-size:11px;font-family:var(--vscode-editor-font-family,monospace);
                     white-space:pre-wrap;word-break:break-word;max-height:160px;overflow-y:auto;
                     background:var(--vscode-editor-background);border-bottom:1px solid var(--vscode-panel-border);"
         >
+          {reason && (
+            <div style="color:var(--vscode-inputValidation-warningBorder);margin-bottom:4px;">
+              Reason: {reason}
+            </div>
+          )}
           {agent.output.slice(0, 2000)}
           {agent.output.length > 2000 && (
             <span style="opacity:0.5;display:block;margin-top:4px;">
@@ -506,9 +624,21 @@ export function AgentGraphPanel(): JSX.Element | null {
   const svgWidth = Math.max(maxX, 200);
   const svgHeight = Math.max(maxY, 120);
 
+  const agentStatusMap = new Map(state.agents.map((a) => [a.id, a.status]));
+  const stuckReasons = state.agents
+    .filter((a) =>
+      ["failed", "blocked", "budget_exhausted", "skipped"].includes(a.status),
+    )
+    .map((a) => ({
+      name: a.name,
+      status: a.status,
+      reason: a.skipReason ?? a.blockedReason,
+    }))
+    .filter((item) => item.reason || item.status !== "skipped");
+
   return (
     <div
-      style="position:fixed; top:48px; right:12px; width:340px;
+      style="position:fixed; top:48px; right:12px; width:440px; max-width:calc(100vw - 24px);
              background:var(--vscode-sideBar-background);
              border:1px solid var(--vscode-panel-border);
              border-radius:6px; z-index:60; box-shadow:0 4px 16px rgba(0,0,0,0.3);
@@ -560,9 +690,24 @@ export function AgentGraphPanel(): JSX.Element | null {
           </button>
         ))}
       </div>
+      {/* Stuck / dependency failure callout */}
+      {stuckReasons.length > 0 && (
+        <div
+          style="padding:5px 10px;font-size:10px;border-bottom:1px solid var(--vscode-panel-border);
+                 background:var(--vscode-inputValidation-warningBackground,rgba(217,119,6,0.12));
+                 color:var(--vscode-editor-foreground);"
+        >
+          {stuckReasons.slice(0, 3).map((s, idx) => (
+            <div key={`${s.name}-${idx}`}>
+              <strong>{s.name}</strong> ({formatStatusLabel(s.status)})
+              {s.reason ? `: ${s.reason}` : ""}
+            </div>
+          ))}
+        </div>
+      )}
       {/* Graph tab */}
       {activeTabSignal.value === "graph" && (
-        <div style="overflow:auto; max-height:300px;">
+        <div style="overflow:auto; max-height:340px;">
           <svg
             width={svgWidth}
             height={svgHeight}
@@ -573,11 +718,18 @@ export function AgentGraphPanel(): JSX.Element | null {
                 const fromPos = positions.get(depId);
                 const toPos = positions.get(agent.id);
                 if (!fromPos || !toPos) return null;
+                const upStatus = agentStatusMap.get(depId);
+                const failedUpstream =
+                  upStatus === "failed" ||
+                  upStatus === "blocked" ||
+                  upStatus === "budget_exhausted" ||
+                  upStatus === "skipped";
                 return (
                   <EdgeLine
                     key={`${depId}->${agent.id}`}
                     fromPos={fromPos}
                     toPos={toPos}
+                    failedUpstream={failedUpstream}
                   />
                 );
               }),

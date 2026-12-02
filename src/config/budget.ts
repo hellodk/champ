@@ -213,6 +213,14 @@ export interface BudgetSnapshot {
   pricingVersion: string;
 }
 
+export interface BudgetRemaining {
+  consumedTokens: number;
+  remainingTokens: number | null;
+  consumedUsd: number;
+  remainingUsd: number | null;
+  limitLabel?: string;
+}
+
 export interface BudgetEnforcerOptions {
   now?: () => number;
   /** Shared durable daily ledger. Without one, daily spend is process-local. */
@@ -459,6 +467,89 @@ export class BudgetEnforcer {
       day: { ...this.day },
       dayKey: this.dayKey,
       pricingVersion: PRICING_TABLE_VERSION,
+    };
+  }
+
+  /** Report consumed and remaining token/USD headroom across active caps. */
+  remaining(): BudgetRemaining {
+    this.rollDay();
+    const runTokens = this.run.inputTokens + this.run.outputTokens;
+    const dayTokens = this.day.inputTokens + this.day.outputTokens;
+
+    const tokenCandidates: Array<{ remaining: number; label: string }> = [];
+    if (this.limits.maxTokensPerRun !== undefined) {
+      tokenCandidates.push({
+        remaining: Math.max(0, this.limits.maxTokensPerRun - runTokens),
+        label: `run<=${this.limits.maxTokensPerRun.toLocaleString()} tok`,
+      });
+    }
+    if (this.limits.maxTokensPerDay !== undefined) {
+      tokenCandidates.push({
+        remaining: Math.max(0, this.limits.maxTokensPerDay - dayTokens),
+        label: `day<=${this.limits.maxTokensPerDay.toLocaleString()} tok`,
+      });
+    }
+    if (this.limits.maxInputTokensPerRun !== undefined) {
+      tokenCandidates.push({
+        remaining: Math.max(
+          0,
+          this.limits.maxInputTokensPerRun - this.run.inputTokens,
+        ),
+        label: `in<=${this.limits.maxInputTokensPerRun.toLocaleString()}`,
+      });
+    }
+    if (this.limits.maxOutputTokensPerRun !== undefined) {
+      tokenCandidates.push({
+        remaining: Math.max(
+          0,
+          this.limits.maxOutputTokensPerRun - this.run.outputTokens,
+        ),
+        label: `out<=${this.limits.maxOutputTokensPerRun.toLocaleString()}`,
+      });
+    }
+
+    const usdCandidates: Array<{ remaining: number; label: string }> = [];
+    if (this.limits.maxUsdPerRun !== undefined) {
+      usdCandidates.push({
+        remaining: Math.max(0, this.limits.maxUsdPerRun - this.run.usd),
+        label: `run<=$${this.limits.maxUsdPerRun.toFixed(2)}`,
+      });
+    }
+    if (this.limits.maxUsdPerDay !== undefined) {
+      usdCandidates.push({
+        remaining: Math.max(0, this.limits.maxUsdPerDay - this.day.usd),
+        label: `day<=$${this.limits.maxUsdPerDay.toFixed(2)}`,
+      });
+    }
+    if (this.limits.maxUsdPerProject !== undefined) {
+      usdCandidates.push({
+        remaining: Math.max(0, this.limits.maxUsdPerProject - this.day.usd),
+        label: `project<=$${this.limits.maxUsdPerProject.toFixed(2)}`,
+      });
+    }
+    if (this.limits.maxUsdPerAgent !== undefined) {
+      usdCandidates.push({
+        remaining: Math.max(0, this.limits.maxUsdPerAgent - this.day.usd),
+        label: `agent<=$${this.limits.maxUsdPerAgent.toFixed(2)}`,
+      });
+    }
+
+    const minTokens =
+      tokenCandidates.length > 0
+        ? Math.min(...tokenCandidates.map((c) => c.remaining))
+        : null;
+    const minUsd =
+      usdCandidates.length > 0
+        ? Math.min(...usdCandidates.map((c) => c.remaining))
+        : null;
+    const labels = [...tokenCandidates, ...usdCandidates].map((c) => c.label);
+
+    return {
+      consumedTokens: runTokens,
+      remainingTokens: minTokens,
+      consumedUsd: this.run.usd,
+      remainingUsd: minUsd,
+      ...(labels.length > 0 ? { limitLabel: labels.join(", ") } : {}),
     };
   }
 }

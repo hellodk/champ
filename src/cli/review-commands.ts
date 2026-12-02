@@ -7,7 +7,8 @@ export type ReviewCommand =
   | { name: "show"; id: string }
   | { name: "diff"; id: string }
   | { name: "accept"; id: string; force?: boolean }
-  | { name: "reject"; id: string; force?: boolean };
+  | { name: "reject"; id: string; force?: boolean }
+  | { name: "dismiss"; id: string };
 
 export interface ReviewCommandDeps {
   workspace: string;
@@ -28,9 +29,13 @@ export async function runReviewCommand(
         deps.stdout("No recorded reviews.\n");
         return 0;
       }
-      for (const entry of entries) {
+      for (const rawEntry of entries) {
+        const entry = (await store.detectConflicts(rawEntry.id)) ?? rawEntry;
+        const conflicts = entry.conflictReasons
+          ? Object.values(entry.conflictReasons).filter(Boolean).join("; ")
+          : "";
         deps.stdout(
-          `${entry.id}\t${entry.status}\t${entry.edits.length} file(s)\t${entry.createdAt}\n`,
+          `${entry.id}\t${entry.status}\t${entry.edits.length} file(s)\t${entry.createdAt}${conflicts ? `\t[${conflicts}]` : ""}\n`,
         );
       }
       return 0;
@@ -41,7 +46,12 @@ export async function runReviewCommand(
         ? await store.accept(cmd.id, { force: cmd.force })
         : cmd.name === "reject"
           ? await store.reject(cmd.id, { force: cmd.force })
-          : await store.get(cmd.id);
+          : cmd.name === "dismiss"
+            ? await store.dismiss(cmd.id)
+            : cmd.name === "show"
+              ? ((await store.detectConflicts(cmd.id)) ??
+                (await store.get(cmd.id)))
+              : await store.get(cmd.id);
 
     if (!entry) {
       deps.stderr(`champ: unknown review id "${cmd.id}"\n`);

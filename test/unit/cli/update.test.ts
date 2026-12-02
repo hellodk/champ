@@ -6,6 +6,7 @@ import { describe, expect, it } from "vitest";
 import {
   compareSemver,
   DEFAULT_UPDATE_REPO,
+  inferInstallPrefix,
   normalizeRepoUrl,
   runUpdateCommand,
   sameCommitPrefix,
@@ -297,6 +298,18 @@ describe("cli update helpers", () => {
     expect(sameCommitPrefix("ABC1234", "abc1234")).toBe(true);
     expect(sameCommitPrefix("unknown", "unknown")).toBe(false);
     expect(sameCommitPrefix("def9999", "abc1234567")).toBe(false);
+  });
+
+  it("infers install prefix from both lib/node_modules and pnpm-global layouts", () => {
+    expect(inferInstallPrefix("/home/u/.local/lib/node_modules/champ")).toBe(
+      "/home/u/.local",
+    );
+    expect(
+      inferInstallPrefix(
+        "/opt/champ/pnpm-global/5/.pnpm/champ@2.9.3/node_modules/champ",
+      ),
+    ).toBe("/opt/champ");
+    expect(inferInstallPrefix("/tmp/custom-checkout")).toBeUndefined();
   });
 
   it("rejects empty or option-like repo/ref strings", () => {

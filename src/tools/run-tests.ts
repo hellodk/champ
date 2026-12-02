@@ -186,14 +186,28 @@ export const runTestsTool: Tool = {
     },
     required: [],
   },
-  requiresApproval: false,
+  requiresApproval: true,
 
-  getPreview(args: Record<string, unknown>) {
+  getPreview(args: Record<string, unknown>, context?: ToolExecutionContext) {
     const pattern = args.pattern as string | undefined;
-    const label = pattern
-      ? `Run tests matching "${pattern}"`
-      : "Run test suite";
-    return { type: "command" as const, content: label, label };
+    const detected = context?.workspaceRoot
+      ? detectRunner(context.workspaceRoot)
+      : null;
+    const commandStr = detected
+      ? `${detected.cmd} ${[...detected.args, ...(pattern ? [pattern] : [])].join(" ")}`
+      : pattern
+        ? `Run tests matching "${pattern}"`
+        : "Run project test suite";
+    return {
+      type: "command" as const,
+      content: commandStr,
+      label: "Run project tests (executes project-defined code)",
+      category: "test_execution" as const,
+      ...(context?.workspaceRoot ? { cwd: context.workspaceRoot } : {}),
+      isolation: "UNSANDBOXED — runs project-defined test runner directly",
+      warning:
+        "Running tests executes project-defined scripts and code in the workspace.",
+    };
   },
 
   async execute(

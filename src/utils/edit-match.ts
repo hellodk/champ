@@ -143,5 +143,90 @@ export function buildEditPreview(
     type: "diff",
     content: lines.join("\n"),
     label: `Edit: ${filePath}`,
+    category: "file_edit",
+    targetPaths: [filePath],
+  };
+}
+
+export function buildMultiHunkEditPreview(
+  hunks: Array<{ path: string; old_content: string; new_content: string }>,
+): ToolPreview | undefined {
+  if (!Array.isArray(hunks) || hunks.length === 0) return undefined;
+  const lines: string[] = [];
+  const targetPaths: string[] = [];
+  const seenPaths = new Set<string>();
+  const MAX_SHOWN = 12;
+
+  for (const h of hunks.slice(0, MAX_SHOWN)) {
+    if (h.path && !seenPaths.has(h.path)) {
+      seenPaths.add(h.path);
+      targetPaths.push(h.path);
+    }
+    lines.push(`--- ${h.path}`);
+    const split = splitIntoHunks(h.old_content ?? "", h.new_content ?? "");
+    if (split.length === 0) {
+      lines.push("(no textual diff)");
+    } else {
+      for (const s of split.slice(0, 3)) {
+        for (const l of s.oldLines) lines.push(`-${l}`);
+        for (const l of s.newLines) lines.push(`+${l}`);
+      }
+      if (split.length > 3) {
+        lines.push(`… (${split.length - 3} more hunk(s) in ${h.path})`);
+      }
+    }
+    lines.push("");
+  }
+  for (const h of hunks.slice(MAX_SHOWN)) {
+    if (h.path && !seenPaths.has(h.path)) {
+      seenPaths.add(h.path);
+      targetPaths.push(h.path);
+    }
+  }
+  if (hunks.length > MAX_SHOWN) {
+    lines.push(`… (${hunks.length - MAX_SHOWN} more hunk(s) not shown)`);
+  }
+
+  return {
+    type: "diff",
+    content: lines.join("\n"),
+    label:
+      targetPaths.length === 1
+        ? `Edit: ${targetPaths[0]} (${hunks.length} hunks)`
+        : `Edit ${targetPaths.length} files (${hunks.length} hunks)`,
+    category: "file_edit",
+    targetPaths,
+  };
+}
+
+export function buildCreatePreview(
+  filePath: string,
+  content: string,
+): ToolPreview | undefined {
+  if (!filePath) return undefined;
+  const allLines = (content ?? "").split("\n");
+  const MAX_LINES = 40;
+  const previewLines = allLines.slice(0, MAX_LINES).map((l) => `+${l}`);
+  if (allLines.length > MAX_LINES) {
+    previewLines.push(`… (${allLines.length - MAX_LINES} more line(s))`);
+  }
+  return {
+    type: "diff",
+    content: previewLines.join("\n"),
+    label: `Create: ${filePath}`,
+    category: "file_edit",
+    targetPaths: [filePath],
+  };
+}
+
+export function buildDeletePreview(filePath: string): ToolPreview | undefined {
+  if (!filePath) return undefined;
+  return {
+    type: "diff",
+    content: `- [delete file] ${filePath}`,
+    label: `Delete: ${filePath}`,
+    category: "file_edit",
+    targetPaths: [filePath],
+    warning: `Deletes ${filePath} from the workspace.`,
   };
 }

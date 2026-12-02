@@ -80,6 +80,9 @@
     sessionInputTokens: 0,
     sessionOutputTokens: 0,
     estimatedCostUsd: 0,
+    /** Unified operational status snapshot pushed by the extension host. */
+    operationalStatus: null,
+    operationalDetailsOpen: false,
   };
 
   // Tour / onboarding hints (sessionStorage-backed, one-time per session)
@@ -1324,7 +1327,167 @@
     }
   }
 
-  root.append(header, tabBar, actionBar, mcpPanel, activityPanel, workflowStrip, settingsPanel, messagesWrapper, inputArea);
+  // -------------------------------------------------------------------
+  // Operational status panel — always visible system truth bar + table
+  // -------------------------------------------------------------------
+
+  const opStatusPanel = el('div', { class: 'op-status-panel', id: 'operational-status-panel' });
+  const opSummaryRow = el('div', { class: 'op-status-summary' });
+  const opDetailsGrid = el('div', { class: 'op-status-grid', hidden: 'true' });
+  opStatusPanel.append(opSummaryRow, opDetailsGrid);
+
+  let opTimerHandle = null;
+
+  function formatElapsed(ms) {
+    if (!ms || ms < 0) return '0.0s';
+    return (ms / 1000).toFixed(1) + 's';
+  }
+
+  function makeBadge(label, value, tone, titleText) {
+    const b = el('span', { class: `op-badge op-tone-${tone}`, title: titleText || `${label}: ${value}` });
+    b.append(
+      el('span', { class: 'op-badge-key' }, [label]),
+      el('span', { class: 'op-badge-val' }, [value])
+    );
+    return b;
+  }
+
+  function renderOperationalStatus() {
+    const st = state.operationalStatus;
+    opSummaryRow.innerHTML = '';
+    opDetailsGrid.innerHTML = '';
+
+    if (!st) {
+      opSummaryRow.append(makeBadge('Status', 'Initializing…', 'muted'));
+      return;
+    }
+
+    const provTone = st.provider.state === 'connected' ? 'ok'
+      : st.provider.state === 'loading' ? 'muted'
+      : 'err';
+    const provText = st.provider.state === 'connected'
+      ? `Connected (${st.provider.name || 'ready'})`
+      : st.provider.state === 'auth_error'
+        ? `Auth error${st.provider.detail ? ': ' + st.provider.detail.slice(0, 40) : ''}`
+        : st.provider.state === 'loading'
+          ? 'Loading…'
+          : `Unavailable${st.provider.detail ? ': ' + st.provider.detail.slice(0, 40) : ''}`;
+
+    const execTone = st.execution.isolated ? 'ok' : 'warn';
+    const execShort = st.execution.isolated ? 'OS-isolated' : 'Non-isolated';
+
+    const idxTone = st.index.state === 'ready' ? 'ok'
+      : st.index.state === 'indexing' ? 'info'
+      : st.index.state === 'persistence_failed' ? 'err'
+      : 'muted';
+    const idxText = st.index.state === 'ready'
+      ? `Ready${st.index.filesIndexed != null ? ` (${st.index.filesIndexed} files)` : ''}`
+      : st.index.state === 'indexing' ? 'Indexing…'
+      : st.index.state === 'persistence_failed' ? 'Persistence failed'
+      : 'Unavailable';
+
+    const permText = st.permissions.profile + (st.permissions.yoloMode ? ' (YOLO)' : '');
+    const permTone = st.permissions.profile === 'autonomous' ? 'warn'
+      : st.permissions.profile === 'read-only' ? 'info'
+      : 'muted';
+
+    const ctxUsed = st.context.usedTokens || 0;
+    const ctxLim = st.context.limitTokens || 0;
+    const ctxRem = st.context.remainingTokens || 0;
+    const ctxSummary = ctxLim > 0
+      ? `${ctxUsed.toLocaleString()}/${ctxLim.toLocaleString()} (${ctxRem.toLocaleString()} left)`
+      : `${ctxUsed.toLocaleString()} used`;
+    const compactText = st.context.compactionState === 'compacting'
+      ? ' · compacting…'
+      : st.context.compactions > 0
+        ? ` · compacted ×${st.context.compactions}`
+        : '';
+
+    const liveElapsedMs = (st.task.state === 'running' || st.task.state === 'cancelling') && st.task.startedAt
+      ? Date.now() - st.task.startedAt
+      : (st.task.elapsedMs || 0);
+    const taskTone = st.task.state === 'running' ? 'info'
+      : st.task.state === 'cancelling' ? 'warn'
+      : st.task.state === 'cancelled' ? 'err'
+      : 'muted';
+    const taskShort = st.task.state === 'idle'
+      ? 'Idle'
+      : st.task.state === 'cancelling'
+        ? `Cancelling… (${formatElapsed(liveElapsedMs)})`
+        : st.task.state === 'cancelled'
+          ? `Cancelled (${formatElapsed(liveElapsedMs)})`
+          : `Step ${st.task.iteration}/${st.task.maxIterations}${st.task.currentTool ? ' · ' + st.task.currentTool : ''} · ${formatElapsed(liveElapsedMs)}`;
+
+    const budgetTok = st.budget.remainingTokens != null
+      ? `${st.budget.consumedTokens.toLocaleString()} / ${st.budget.remainingTokens.toLocaleString()} left`
+      : `${st.budget.consumedTokens.toLocaleString()} tok`;
+    const budgetUsd = st.budget.remainingUsd != null
+      ? `$${st.budget.consumedUsd.toFixed(4)} / $${st.budget.remainingUsd.toFixed(4)} left`
+      : `$${st.budget.consumedUsd.toFixed(4)}`;
+
+    const badgesWrap = el('div', { class: 'op-status-badges' });
+    badgesWrap.append(
+      makeBadge('Provider', st.provider.state === 'connected' ? (st.provider.name || 'Connected') : st.provider.state, provTone, provText),
+      makeBadge('Model', `${st.model.id}${st.model.isFailover ? ' (failover)' : ''}`, 'muted', `${st.model.provider}/${st.model.id}`),
+      makeBadge('Exec', execShort, execTone, st.execution.label),
+      makeBadge('Perm', permText, permTone),
+      makeBadge('Index', st.index.state, idxTone, st.index.detail || idxText),
+      makeBadge('Task', taskShort, taskTone)
+    );
+
+    const toggleBtn = el('button', {
+      class: 'op-status-toggle',
+      title: 'Show/hide full operational status table',
+      'aria-expanded': String(state.operationalDetailsOpen),
+    }, [state.operationalDetailsOpen ? 'Details ▴' : 'Details ▾']);
+    toggleBtn.addEventListener('click', () => {
+      state.operationalDetailsOpen = !state.operationalDetailsOpen;
+      if (state.operationalDetailsOpen) opDetailsGrid.removeAttribute('hidden');
+      else opDetailsGrid.setAttribute('hidden', 'true');
+      toggleBtn.textContent = state.operationalDetailsOpen ? 'Details ▴' : 'Details ▾';
+      toggleBtn.setAttribute('aria-expanded', String(state.operationalDetailsOpen));
+    });
+
+    opSummaryRow.append(badgesWrap, toggleBtn);
+
+    const rows = [
+      ['Provider', provText, provTone],
+      ['Model', `${st.model.provider}: ${st.model.id}${st.model.isFailover ? ' (failover)' : ''}`, 'muted'],
+      ['Routing', `${st.routing.mode}${st.routing.reason ? ' — ' + st.routing.reason : ''}`, 'muted'],
+      ['Context', `${ctxSummary}${compactText}`, st.context.compactionState === 'compacting' ? 'info' : 'muted'],
+      ['Index', `${idxText}${st.index.detail && st.index.state !== 'ready' ? ' — ' + st.index.detail : ''}`, idxTone],
+      ['Execution', st.execution.label, execTone],
+      ['Permissions', permText, permTone],
+      ['Budget', `${budgetTok} (${budgetUsd})${st.budget.limitLabel ? ' · caps: ' + st.budget.limitLabel : ''}`, 'muted'],
+      ['Task', taskShort, taskTone],
+    ];
+    for (const [k, v, tone] of rows) {
+      const r = el('div', { class: 'op-grid-row' });
+      r.append(
+        el('span', { class: 'op-grid-key' }, [k]),
+        el('span', { class: `op-grid-val op-text-${tone}` }, [v])
+      );
+      opDetailsGrid.append(r);
+    }
+    if (state.operationalDetailsOpen) opDetailsGrid.removeAttribute('hidden');
+    else opDetailsGrid.setAttribute('hidden', 'true');
+
+    if ((st.task.state === 'running' || st.task.state === 'cancelling') && !opTimerHandle) {
+      opTimerHandle = setInterval(() => {
+        if (!state.operationalStatus || (state.operationalStatus.task.state !== 'running' && state.operationalStatus.task.state !== 'cancelling')) {
+          clearInterval(opTimerHandle);
+          opTimerHandle = null;
+          return;
+        }
+        renderOperationalStatus();
+      }, 500);
+    } else if (st.task.state !== 'running' && st.task.state !== 'cancelling' && opTimerHandle) {
+      clearInterval(opTimerHandle);
+      opTimerHandle = null;
+    }
+  }
+
+  root.append(header, opStatusPanel, tabBar, actionBar, mcpPanel, activityPanel, workflowStrip, settingsPanel, messagesWrapper, inputArea);
 
   // -------------------------------------------------------------------
   // Provider status rendering — header indicator + model dropdown
@@ -2227,6 +2390,37 @@
       if (preview.label) {
         previewWrap.appendChild(el('div', { class: 'approval-preview-label' }, [preview.label]));
       }
+      if (preview.warning) {
+        previewWrap.appendChild(el('div', { class: 'approval-warning' }, ['⚠ ' + preview.warning]));
+      }
+      if (preview.cwd || preview.isolation || (preview.targetPaths && preview.targetPaths.length > 0)) {
+        const metaBox = el('div', { class: 'approval-meta' });
+        if (preview.targetPaths && preview.targetPaths.length > 0) {
+          const row = el('div', { class: 'approval-meta-row' });
+          row.append(
+            el('span', { class: 'approval-meta-key' }, ['Target']),
+            el('span', { class: 'approval-meta-val' }, [preview.targetPaths.join(', ')])
+          );
+          metaBox.appendChild(row);
+        }
+        if (preview.cwd) {
+          const row = el('div', { class: 'approval-meta-row' });
+          row.append(
+            el('span', { class: 'approval-meta-key' }, ['Working dir']),
+            el('span', { class: 'approval-meta-val' }, [preview.cwd])
+          );
+          metaBox.appendChild(row);
+        }
+        if (preview.isolation) {
+          const row = el('div', { class: 'approval-meta-row' });
+          row.append(
+            el('span', { class: 'approval-meta-key' }, ['Isolation']),
+            el('span', { class: 'approval-meta-val' }, [preview.isolation])
+          );
+          metaBox.appendChild(row);
+        }
+        previewWrap.appendChild(metaBox);
+      }
       if (preview.type === 'diff') {
         const diffEl = el('div', { class: 'approval-preview-diff' });
         preview.content.split('\n').forEach(function(line) {
@@ -2735,6 +2929,10 @@
         window.dispatchEvent(new CustomEvent('champ:editSummary', { detail: msg }));
         break;
       }
+      case 'diffConflict': {
+        window.dispatchEvent(new CustomEvent('champ:diffConflict', { detail: msg }));
+        break;
+      }
       case 'autoContextNotice': {
         if (!msg.files || msg.files.length === 0) break;
         var notice = el('div', { class: 'auto-context-notice' });
@@ -2784,6 +2982,10 @@
         }
         break;
       }
+      case 'operationalStatus':
+        state.operationalStatus = msg.status;
+        renderOperationalStatus();
+        break;
       case 'discoveredModels':
         // Handled by the per-dialogue listener registered in showAddModelDialogue()
         break;

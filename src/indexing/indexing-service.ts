@@ -43,6 +43,18 @@ export interface IndexingStats extends ReindexResult {
   embeddingModel: string;
 }
 
+export type IndexingLifecycleState =
+  | "ready"
+  | "indexing"
+  | "unavailable"
+  | "persistence_failed";
+
+export interface IndexingStatusSnapshot {
+  state: IndexingLifecycleState;
+  detail?: string;
+  filesIndexed?: number;
+}
+
 function emptyReindexResult(): ReindexResult {
   return { attempted: 0, indexed: 0, failed: 0, failures: [] };
 }
@@ -98,6 +110,32 @@ export class IndexingService {
   private saveTimer: ReturnType<typeof setTimeout> | null = null;
   private fileStates = new Map<string, IndexFileState>();
   private manifestComplete = false;
+  private statusSnapshot: IndexingStatusSnapshot = { state: "unavailable" };
+  private statusListeners = new Set<(status: IndexingStatusSnapshot) => void>();
+
+  private setStatus(status: IndexingStatusSnapshot): void {
+    this.statusSnapshot = status;
+    for (const listener of this.statusListeners) {
+      try {
+        listener(status);
+      } catch {
+        // Listener failures must never break indexing.
+      }
+    }
+  }
+
+  getStatus(): IndexingStatusSnapshot {
+    return this.statusSnapshot;
+  }
+
+  onStatusChange(
+    listener: (status: IndexingStatusSnapshot) => void,
+  ): () => void {
+    this.statusListeners.add(listener);
+    return () => {
+      this.statusListeners.delete(listener);
+    };
+  }
 
   constructor(
     private readonly workspaceRoot: string,
@@ -124,6 +162,10 @@ export class IndexingService {
     this.indexingPromise = this._initialize(options.force === true).catch(
       (err: unknown) => {
         this.indexingPromise = null;
+        this.setStatus({
+          state: "unavailable",
+          detail: failureReason(err),
+        });
         throw err;
       },
     );
@@ -132,7 +174,14 @@ export class IndexingService {
 
   private async _initialize(force = false): Promise<IndexingStats | null> {
     const embedding = this.resolveEmbedding();
-    if (!embedding) return null;
+    if (!embedding) {
+      this.setStatus({
+        state: "unavailable",
+        detail: "no embedding model configured",
+      });
+      return null;
+    }
+    this.setStatus({ state: "indexing", detail: embedding.modelId });
     const { baseUrl, apiKey, modelId, providerFormat } = embedding;
     const previousModelId = this.embeddingModelId;
     this.embeddingModelId = modelId;
@@ -155,12 +204,18 @@ export class IndexingService {
       const loaded = await this.tryLoadIndex();
       if (loaded) {
         await this.embeddingService.loadCache();
+        const filesIndexed = this.vectorStore.filePaths().length;
+        this.setStatus({
+          state: "ready",
+          detail: modelId,
+          filesIndexed,
+        });
         return {
           attempted: 0,
           indexed: this.vectorStore.size(),
           failed: 0,
           failures: [],
-          filesIndexed: this.vectorStore.filePaths().length,
+          filesIndexed,
           chunksIndexed: this.vectorStore.size(),
           embeddingModel: modelId,
         };
@@ -173,13 +228,17 @@ export class IndexingService {
     // Verify the model actually responds before replacing the old index.
     try {
       await this.embeddingService.embed("ping");
-    } catch {
+    } catch (err) {
       console.warn(
         `Champ: embedding model "${modelId}" did not respond — skipping indexing`,
       );
       this.embeddingService = null;
       this.embeddingModelId = previousModelId;
       this.vectorStore.setEmbeddingModelId(previousModelId ?? null);
+      this.setStatus({
+        state: "unavailable",
+        detail: `embedding model "${modelId}" unreachable: ${failureReason(err)}`,
+      });
       return null;
     }
 
@@ -282,6 +341,11 @@ export class IndexingService {
           filePath: key,
           chunkIndex: -1,
           reason: `index persist failed: ${failureReason(err)}`,
+        });
+        this.setStatus({
+          state: "persistence_failed",
+          detail: failureReason(err),
+          filesIndexed: this.vectorStore.filePaths().length,
         });
         return result;
       }
@@ -417,17 +481,35 @@ export class IndexingService {
     }
 
     const manifest = this.buildManifest(staged, nextFileStates);
+    let persisted = false;
+    let persistError: string | undefined;
     try {
       await this.replaceIndexFiles(staged, manifest);
       this.vectorStore.replaceAll(staged.entries());
       this.fileStates = nextFileStates;
       this.manifestComplete = true;
+      persisted = true;
     } catch (err) {
-      console.warn(`Champ: could not persist index: ${failureReason(err)}`);
+      persistError = failureReason(err);
+      console.warn(`Champ: could not persist index: ${persistError}`);
     }
 
     // Await both to prevent races with dispose().
     (await this.embeddingService?.saveCache()) ?? Promise.resolve();
+
+    if (persisted) {
+      this.setStatus({
+        state: "ready",
+        detail: this.embeddingModelId ?? undefined,
+        filesIndexed,
+      });
+    } else {
+      this.setStatus({
+        state: "persistence_failed",
+        detail: persistError ?? "failed to persist index",
+        filesIndexed: this.vectorStore.filePaths().length,
+      });
+    }
 
     return {
       ...result,
@@ -595,11 +677,20 @@ export class IndexingService {
       const manifest = this.buildManifest(this.vectorStore, this.fileStates);
       await this.replaceIndexFiles(this.vectorStore, manifest);
       this.manifestComplete = true;
+      this.setStatus({
+        state: "ready",
+        detail: this.embeddingModelId ?? undefined,
+        filesIndexed: this.vectorStore.filePaths().length,
+      });
       console.log(
         `Champ: index persisted to disk (${this.vectorStore.size()} chunks)`,
       );
-    } catch {
-      // Persistence is best-effort
+    } catch (err) {
+      this.setStatus({
+        state: "persistence_failed",
+        detail: failureReason(err),
+        filesIndexed: this.vectorStore.filePaths().length,
+      });
     }
   }
 
@@ -779,6 +870,7 @@ export class IndexingService {
     ]);
     this.fileStates.clear();
     this.manifestComplete = false;
+    this.setStatus({ state: "unavailable", detail: "index cleared" });
   }
 
   private async indexFile(

@@ -84,8 +84,12 @@ import {
   isDiscoverModelsRequest,
   isCopyToClipboardRequest,
   isReloadProviderRequest,
+  isForceApplyDiffRequest,
+  isDismissConflictingDiffRequest,
+  isOpenDiffEditorRequest,
   createSessionList,
   createSessionTokenUsage,
+  createOperationalStatus,
   type ExtensionToWebviewMessage,
   type WebviewToExtensionMessage,
   type AvailableProviderModel,
@@ -93,6 +97,13 @@ import {
   type FirstRunTemplate,
   type WorkflowHistoryRun,
 } from "./messages";
+import {
+  classifyProviderFailureState,
+  createDefaultOperationalStatus,
+  probeExecutionStatus,
+  type OperationalStatusSnapshot,
+} from "../observability/operational-status";
+import type { ToolPreview } from "../tools/types";
 import {
   EditReviewTracker,
   type EditRecord,
@@ -185,6 +196,7 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
   /** Incremented on new chat/session change so stale async callbacks are ignored. */
   private sessionGeneration = 0;
   private streamListenerDispose: (() => void) | null = null;
+  private statusListenerDispose: (() => void) | null = null;
   private contextResolver: ChatContextResolver | undefined;
   private skillRegistry: ChatSkillRegistry | undefined;
   private skillContextProvider: SkillContextProvider | undefined;
@@ -231,9 +243,14 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
   private diffOverlayController:
     | import("./diff-overlay-controller").DiffOverlayController
     | null = null;
+  private diffConflictDispose: (() => void) | null = null;
   private memoryBank?: import("../memory/memory-bank").MemoryBank;
   /** Automatic pre-mutation checkpoint hook, supplied by extension.ts. */
   private mutationCheckpointer?: (paths: string[]) => Promise<void>;
+  private operationalStatus: OperationalStatusSnapshot =
+    createDefaultOperationalStatus({
+      execution: probeExecutionStatus(),
+    });
   constructor(
     private readonly extensionUri: vscode.Uri,
     private agent: AgentController,
@@ -263,7 +280,17 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
   setDiffOverlayController(
     controller: import("./diff-overlay-controller").DiffOverlayController,
   ): void {
+    this.diffConflictDispose?.();
     this.diffOverlayController = controller;
+    this.diffConflictDispose =
+      controller.onConflict?.((filePath, conflict) => {
+        this.postMessage({
+          type: "diffConflict",
+          filePath,
+          reason: conflict.reason,
+          detectedAt: conflict.detectedAt,
+        });
+      }) ?? null;
   }
 
   /** Attach the MemoryBank so CRUD operations from the webview can be forwarded. */
@@ -411,6 +438,66 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
    * a silent no-op when there's no view yet, and the webview
    * re-requests state on its next "ready" handshake.
    */
+  /**
+   * Update one or more operational status sections and push the snapshot to the
+   * webview so the status panel always reflects live system state.
+   */
+  updateOperationalStatus(
+    patch: Partial<{
+      [K in keyof OperationalStatusSnapshot]: Partial<
+        OperationalStatusSnapshot[K]
+      >;
+    }>,
+  ): void {
+    this.operationalStatus = {
+      ...this.operationalStatus,
+      ...(patch.provider
+        ? {
+            provider: { ...this.operationalStatus.provider, ...patch.provider },
+          }
+        : {}),
+      ...(patch.model
+        ? { model: { ...this.operationalStatus.model, ...patch.model } }
+        : {}),
+      ...(patch.routing
+        ? { routing: { ...this.operationalStatus.routing, ...patch.routing } }
+        : {}),
+      ...(patch.context
+        ? { context: { ...this.operationalStatus.context, ...patch.context } }
+        : {}),
+      ...(patch.index
+        ? { index: { ...this.operationalStatus.index, ...patch.index } }
+        : {}),
+      ...(patch.execution
+        ? {
+            execution: {
+              ...this.operationalStatus.execution,
+              ...patch.execution,
+            },
+          }
+        : {}),
+      ...(patch.permissions
+        ? {
+            permissions: {
+              ...this.operationalStatus.permissions,
+              ...patch.permissions,
+            },
+          }
+        : {}),
+      ...(patch.budget
+        ? { budget: { ...this.operationalStatus.budget, ...patch.budget } }
+        : {}),
+      ...(patch.task
+        ? { task: { ...this.operationalStatus.task, ...patch.task } }
+        : {}),
+    };
+    this.postMessage(createOperationalStatus(this.operationalStatus));
+  }
+
+  getOperationalStatus(): OperationalStatusSnapshot {
+    return this.operationalStatus;
+  }
+
   broadcastProviderStatus(opts: {
     state: ProviderStatusState;
     providerName?: string;
@@ -419,6 +506,25 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
     available: AvailableProviderModel[];
   }): void {
     this.postMessage(createProviderStatus(opts));
+    const providerState =
+      opts.state === "ready"
+        ? "connected"
+        : opts.state === "loading"
+          ? "loading"
+          : classifyProviderFailureState(opts.errorMessage);
+    this.updateOperationalStatus({
+      provider: {
+        state: providerState,
+        name: opts.providerName,
+        detail: opts.errorMessage,
+      },
+      model: {
+        id: opts.modelName ?? this.operationalStatus.model.id,
+        provider: opts.providerName ?? this.operationalStatus.model.provider,
+        configuredId: opts.modelName,
+        isFailover: false,
+      },
+    });
   }
 
   /**
@@ -446,6 +552,25 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
         estimatedCostUsd,
       ),
     );
+  }
+
+  syncBudgetOperationalStatus(
+    sessionInputTokens: number,
+    sessionOutputTokens: number,
+    estimatedCostUsd = 0,
+  ): void {
+    const budget = this.agent.getBudget?.()?.remaining?.();
+    this.updateOperationalStatus({
+      budget: {
+        consumedTokens:
+          budget?.consumedTokens ?? sessionInputTokens + sessionOutputTokens,
+        remainingTokens: budget?.remainingTokens ?? null,
+        consumedUsd: budget?.consumedUsd ?? estimatedCostUsd,
+        remainingUsd: budget?.remainingUsd ?? null,
+        knownCost: estimatedCostUsd > 0 || (budget?.consumedUsd ?? 0) > 0,
+        limitLabel: budget?.limitLabel,
+      },
+    });
   }
 
   /**
@@ -590,6 +715,8 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
         this.postMessage({ type: "modeChanged", mode: msg.mode });
       } else if (isRequestHistory(msg)) {
         this.postMessage(createConversationHistory(this.agent.getHistory()));
+        this.syncPermissionsToStatus();
+        this.postMessage(createOperationalStatus(this.operationalStatus));
         // The webview just resolved — re-broadcast all state so it
         // picks up provider status, session list, etc. that were
         // sent before the webview was ready.
@@ -611,6 +738,7 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
         void vscode.workspace
           .getConfiguration("champ")
           .update("yoloMode", msg.enabled, vscode.ConfigurationTarget.Global);
+        this.syncPermissionsToStatus(msg.enabled);
       } else if (isSetAutocompleteRequest(msg)) {
         void vscode.workspace
           .getConfiguration("champ")
@@ -813,14 +941,28 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
       } else if (isRevertEditRequest(msg)) {
         void this.revertFileEdit(msg.path, msg.restoreContent);
       } else if (isAcceptAllEditsRequest(msg)) {
+        this.diffOverlayController?.clearAll();
         this.editTracker.reset();
         this.editRecordsByPath.clear();
       } else if (isRevertAllEditsRequest(msg)) {
         for (const edit of msg.edits) {
           await this.revertFileEdit(edit.path, edit.restoreContent);
         }
+        this.diffOverlayController?.clearAll();
         this.editTracker.reset();
         this.editRecordsByPath.clear();
+      } else if (isForceApplyDiffRequest(msg)) {
+        await this.diffOverlayController?.forceApply(msg.filePath);
+      } else if (isDismissConflictingDiffRequest(msg)) {
+        this.diffOverlayController?.dismissDiff(msg.filePath);
+        this.editRecordsByPath.delete(msg.filePath);
+      } else if (isOpenDiffEditorRequest(msg)) {
+        const workspaceRoot =
+          vscode.workspace.workspaceFolders?.[0]?.uri.fsPath ?? "";
+        const target = path.isAbsolute(msg.filePath)
+          ? msg.filePath
+          : path.join(workspaceRoot, msg.filePath);
+        await this.diffOverlayController?.openDiffEditor(target);
       } else if (isFetchMcpMarketplaceRequest(msg)) {
         void (async () => {
           try {
@@ -977,7 +1119,7 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
    */
   private buildApprovalCallback(): (
     description: string,
-    preview?: { type: "diff" | "command"; content: string; label?: string },
+    preview?: ToolPreview,
   ) => Promise<boolean> {
     return (description, preview) =>
       new Promise<boolean>((resolve) => {
@@ -992,6 +1134,24 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
           ...(preview ? { preview } : {}),
         });
       });
+  }
+
+  private syncPermissionsToStatus(yoloOverride?: boolean): void {
+    const cfg = vscode.workspace.getConfiguration?.("champ");
+    const explicitProfile = parseOptionalPermissionProfile(
+      cfg?.get?.("permissionProfile"),
+      "champ.permissionProfile",
+    );
+    const yoloMode =
+      yoloOverride ?? cfg?.get?.<boolean>("yoloMode", false) === true;
+    const effective =
+      explicitProfile ?? (yoloMode ? "autonomous" : "supervised");
+    this.updateOperationalStatus({
+      permissions: {
+        profile: effective,
+        yoloMode,
+      },
+    });
   }
 
   private async handleUserMessage(text: string): Promise<void> {
@@ -1018,6 +1178,24 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
 
     const controller = new AbortController();
     this.activeAbortController = controller;
+    const turnStartedAt = Date.now();
+    const configuredMaxIterations = normalizeConfiguredMaxIterations(
+      vscode.workspace
+        .getConfiguration?.("champ")
+        ?.get?.<number>("maxIterations"),
+    );
+    this.syncPermissionsToStatus();
+    this.updateOperationalStatus({
+      execution: probeExecutionStatus(),
+      task: {
+        state: "running",
+        iteration: 0,
+        maxIterations: configuredMaxIterations,
+        currentTool: undefined,
+        startedAt: turnStartedAt,
+        elapsedMs: 0,
+      },
+    });
 
     // First, expand slash commands. /<name> at the start of the message
     // is looked up in the skill registry; the matching skill's template
@@ -1037,6 +1215,7 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
     // Wire the agent's stream events to the webview for live rendering.
     // Dispose the prior listener first so we don't leak subscriptions.
     this.streamListenerDispose?.();
+    this.statusListenerDispose?.();
     this.thinkingTagRouter = new ThinkingTagRouter();
     this.streamListenerDispose = this.agent.onStreamDelta(
       (delta: StreamDelta) => {
@@ -1044,6 +1223,11 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
         this.forwardStreamDelta(delta);
       },
     );
+    this.statusListenerDispose =
+      this.agent.onStatusEvent?.((evt) => {
+        if (generation !== this.sessionGeneration) return;
+        this.applyAgentStatusEvent(evt, turnStartedAt);
+      }) ?? null;
 
     // Attach the edit tracker so file edits are captured for diff review.
     this.agent.setEditReviewTracker(this.editTracker);
@@ -1100,8 +1284,146 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
       if (generation === this.sessionGeneration) {
         this.streamListenerDispose?.();
         this.streamListenerDispose = null;
+        this.statusListenerDispose?.();
+        this.statusListenerDispose = null;
         this._pendingStreamUsage = undefined;
       }
+    }
+  }
+
+  private applyAgentStatusEvent(
+    evt: import("../agent/agent-controller").AgentStatusEvent,
+    turnStartedAt: number,
+  ): void {
+    const elapsedMs = Date.now() - turnStartedAt;
+    const budgetPatch = evt.budgetRemaining
+      ? {
+          consumedTokens: evt.budgetRemaining.consumedTokens,
+          remainingTokens: evt.budgetRemaining.remainingTokens,
+          consumedUsd: evt.budgetRemaining.consumedUsd,
+          remainingUsd: evt.budgetRemaining.remainingUsd,
+          limitLabel: evt.budgetRemaining.limitLabel,
+        }
+      : undefined;
+
+    switch (evt.phase) {
+      case "turn_start":
+        this.updateOperationalStatus({
+          ...(evt.model || evt.provider
+            ? {
+                model: {
+                  id: evt.model ?? this.operationalStatus.model.id,
+                  provider:
+                    evt.provider ?? this.operationalStatus.model.provider,
+                  isFailover: false,
+                },
+              }
+            : {}),
+          ...(evt.routingMode
+            ? {
+                routing: {
+                  mode: evt.routingMode,
+                  reason: evt.routingReason,
+                },
+              }
+            : {}),
+          ...(evt.contextLimit !== undefined
+            ? {
+                context: {
+                  limitTokens: evt.contextLimit,
+                  remainingTokens: Math.max(
+                    0,
+                    evt.contextLimit -
+                      this.operationalStatus.context.usedTokens,
+                  ),
+                },
+              }
+            : {}),
+          ...(budgetPatch ? { budget: budgetPatch } : {}),
+          task: {
+            state: "running",
+            iteration: 0,
+            maxIterations:
+              evt.maxIterations ?? this.operationalStatus.task.maxIterations,
+            currentTool: undefined,
+            startedAt: turnStartedAt,
+            elapsedMs: 0,
+          },
+        });
+        break;
+      case "iteration":
+        this.updateOperationalStatus({
+          task: {
+            iteration: evt.iteration ?? this.operationalStatus.task.iteration,
+            maxIterations:
+              evt.maxIterations ?? this.operationalStatus.task.maxIterations,
+            elapsedMs,
+          },
+        });
+        break;
+      case "compacting":
+        this.updateOperationalStatus({
+          context: { compactionState: "compacting" },
+        });
+        break;
+      case "compacted":
+        this.updateOperationalStatus({
+          context: {
+            compactionState: "compacted",
+            compactions:
+              evt.compactions ?? this.operationalStatus.context.compactions + 1,
+          },
+        });
+        break;
+      case "tool_start":
+        this.updateOperationalStatus({
+          task: { currentTool: evt.toolName, elapsedMs },
+        });
+        break;
+      case "tool_end":
+        this.updateOperationalStatus({
+          task: { currentTool: undefined, elapsedMs },
+        });
+        break;
+      case "usage": {
+        const used =
+          evt.contextUsed ?? this.operationalStatus.context.usedTokens;
+        const limit =
+          evt.contextLimit ?? this.operationalStatus.context.limitTokens;
+        this.updateOperationalStatus({
+          ...(evt.model || evt.provider
+            ? {
+                model: {
+                  id: evt.model ?? this.operationalStatus.model.id,
+                  provider:
+                    evt.provider ?? this.operationalStatus.model.provider,
+                  isFailover: evt.isFailover,
+                },
+              }
+            : {}),
+          context: {
+            usedTokens: used,
+            limitTokens: limit,
+            remainingTokens: Math.max(0, limit - used),
+            ...(evt.compactions && evt.compactions > 0
+              ? { compactionState: "compacted", compactions: evt.compactions }
+              : {}),
+          },
+          ...(budgetPatch ? { budget: budgetPatch } : {}),
+          task: { elapsedMs },
+        });
+        break;
+      }
+      case "turn_end":
+        this.updateOperationalStatus({
+          ...(budgetPatch ? { budget: budgetPatch } : {}),
+          task: {
+            state: evt.cancelled ? "cancelled" : "idle",
+            currentTool: undefined,
+            elapsedMs,
+          },
+        });
+        break;
     }
   }
 
@@ -1116,6 +1438,9 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
 
   private handleCancel(): void {
     if (this.activeAbortController) {
+      this.updateOperationalStatus({
+        task: { state: "cancelling", currentTool: undefined },
+      });
       this.activeAbortController.abort();
       this.activeAbortController = null;
     }
@@ -1519,6 +1844,13 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
       const currentBytes = await vscode.workspace.fs.readFile(uri);
       const currentContent = new TextDecoder().decode(currentBytes);
       if (hostRecord && currentContent !== hostRecord.newContent) {
+        const reason = `Underlying file ${relativePath} changed after the agent produced this diff; refused to silently overwrite concurrent edits.`;
+        this.postMessage({
+          type: "diffConflict",
+          filePath: relativePath,
+          reason,
+          detectedAt: new Date().toISOString(),
+        });
         this.postMessage(
           createError(
             `Revert failed for ${relativePath}: file changed since the edit`,

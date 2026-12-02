@@ -61,7 +61,7 @@ describe("CLI review store (#147)", () => {
     expect(await readFile(join(workspace, "a.txt"), "utf8")).toBe(
       "newer edit\n",
     );
-    expect((await store.get(entry!.id))?.status).toBe("pending");
+    expect((await store.get(entry!.id))?.status).toBe("conflicting");
   });
 
   it("records a forced stale apply", async () => {

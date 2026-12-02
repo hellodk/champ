@@ -332,11 +332,14 @@ function defaultExec(file: string, args: string[], opts: ExecOptions): string {
   });
 }
 
-function inferInstallPrefix(packageRoot: string): string | undefined {
-  const match = /^(.*)[/\\]lib[/\\]node_modules[/\\]champ[/\\]?$/.exec(
-    path.resolve(packageRoot),
+export function inferInstallPrefix(packageRoot: string): string | undefined {
+  const resolved = path.resolve(packageRoot);
+  const npmMatch = /^(.*)[/\\]lib[/\\]node_modules[/\\]champ[/\\]?$/.exec(
+    resolved,
   );
-  return match?.[1] || undefined;
+  if (npmMatch?.[1]) return npmMatch[1];
+  const pnpmMatch = /^(.*)[/\\]pnpm-global(?:[/\\]|$)/.exec(resolved);
+  return pnpmMatch?.[1] || undefined;
 }
 
 function resolvePnpmCommand(exec: ExecFn, cwd: string): string[] {
@@ -608,8 +611,8 @@ export async function runUpdateCommand(
           });
           stdout(
             options.force && sameVersion
-              ? `Reinstalled champ ${target.version} (${target.tag}).\n`
-              : `Updated champ: ${currentVersion} -> ${target.version}.\n`,
+              ? `Reinstalled champ ${target.version} (${target.tag}). Run "hash -r" in open shells if needed.\n`
+              : `Updated champ: ${currentVersion} -> ${target.version}. Run "hash -r" in open shells if needed.\n`,
           );
           return 0;
         } catch (err) {
@@ -797,8 +800,8 @@ export async function runUpdateCommand(
 
     stdout(
       reinstalling
-        ? `Reinstalled champ ${targetVersion} (${headShort}).\n`
-        : `Updated champ: ${currentVersion} -> ${targetVersion}.\n`,
+        ? `Reinstalled champ ${targetVersion} (${headShort}). Run "hash -r" in open shells if needed.\n`
+        : `Updated champ: ${currentVersion} -> ${targetVersion}. Run "hash -r" in open shells if needed.\n`,
     );
     return 0;
   } finally {

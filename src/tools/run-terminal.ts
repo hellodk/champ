@@ -12,6 +12,7 @@ import { AdvancedCommandSandbox } from "../safety/advanced-command-sandbox";
 import {
   createExecutionBackend,
   executionBackendOptionsFromEnv,
+  formatIsolationPreviewTag,
   type ExecutionBackend,
 } from "../safety/execution-backend";
 import { PolicyEngine } from "../policy/engine";
@@ -74,10 +75,30 @@ export const runTerminalTool: Tool = {
 
   getPreview(
     args: Record<string, unknown>,
+    context?: ToolExecutionContext,
   ): import("./types").ToolPreview | undefined {
     const command = args.command as string | undefined;
     if (!command) return undefined;
-    return { type: "command", content: command, label: "Run terminal" };
+    const cwd =
+      context?.workspaceRoot && fs.existsSync(context.workspaceRoot)
+        ? context.workspaceRoot
+        : (context?.workspaceRoot ?? safeCwd());
+    const backend = context?.executionBackend ?? getDefaultBackend();
+    const isolationTag = formatIsolationPreviewTag(backend.isolation);
+    return {
+      type: "command",
+      content: command,
+      label: "Run terminal",
+      category: "shell",
+      cwd,
+      isolation: isolationTag,
+      ...(backend.isolation.level !== "os" || !backend.isolation.verified
+        ? {
+            warning:
+              "Runs without an OS sandbox; command inherits normal user permissions.",
+          }
+        : {}),
+    };
   },
 
   async execute(

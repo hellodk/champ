@@ -52,6 +52,7 @@ import {
 } from "./cli/skills";
 import { applyAllowedTools } from "./cli/tool-scope";
 import { runProviderCommand } from "./cli/provider-commands";
+import { formatDoctorLines, runFullDoctor } from "./cli/doctor";
 import { runPolicyCommand } from "./cli/policy-commands";
 import { createCliContext } from "./cli/context";
 import { CliCheckpointManager } from "./cli/checkpoint-manager";
@@ -167,6 +168,10 @@ import {
   usageFromRequest,
 } from "./tui/runtime-mapping";
 import { reconstructTurnsFromHistory } from "./tui/session-resume";
+import {
+  createDefaultOperationalStatus,
+  probeExecutionStatus,
+} from "./observability/operational-status";
 
 export const EXIT_OK = 0;
 export const EXIT_FAILURE = 1;
@@ -2224,6 +2229,184 @@ async function main(): Promise<number> {
         });
       };
 
+      const wrapSubmitWithStatus = async (
+        text: string,
+        events: TuiTurnEvents,
+        askApproval: (
+          description: string,
+          preview?: import("./tools/types").ToolPreview,
+        ) => Promise<boolean>,
+      ) => {
+        const startedAt = Date.now();
+        const activeCtrl = liveController ?? controller;
+        const disposeStatus = activeCtrl.onStatusEvent((evt) => {
+          const elapsedMs = Date.now() - startedAt;
+          const b = evt.budgetRemaining;
+          const budgetPatch = b
+            ? {
+                consumedTokens: b.consumedTokens,
+                remainingTokens: b.remainingTokens,
+                consumedUsd: b.consumedUsd,
+                remainingUsd: b.remainingUsd,
+                limitLabel: b.limitLabel,
+              }
+            : undefined;
+          switch (evt.phase) {
+            case "turn_start":
+              events.onOperationalStatus?.({
+                ...(evt.model || evt.provider
+                  ? {
+                      model: {
+                        id: evt.model ?? "unknown",
+                        provider: evt.provider ?? "config",
+                        isFailover: false,
+                      },
+                    }
+                  : {}),
+                ...(evt.routingMode
+                  ? {
+                      routing: {
+                        mode: evt.routingMode,
+                        reason: evt.routingReason,
+                      },
+                    }
+                  : {}),
+                ...(budgetPatch ? { budget: budgetPatch } : {}),
+                task: {
+                  state: "running",
+                  iteration: 0,
+                  maxIterations: evt.maxIterations ?? flags.maxIterations ?? 50,
+                  currentTool: undefined,
+                  startedAt,
+                  elapsedMs: 0,
+                },
+              });
+              break;
+            case "iteration":
+              events.onOperationalStatus?.({
+                task: {
+                  iteration: evt.iteration ?? 0,
+                  maxIterations: evt.maxIterations ?? flags.maxIterations ?? 50,
+                  elapsedMs,
+                },
+              });
+              break;
+            case "compacting":
+              events.onOperationalStatus?.({
+                context: { compactionState: "compacting" },
+              });
+              break;
+            case "compacted":
+              events.onOperationalStatus?.({
+                context: {
+                  compactionState: "compacted",
+                  compactions: evt.compactions ?? 1,
+                },
+              });
+              break;
+            case "tool_start":
+              events.onOperationalStatus?.({
+                task: { currentTool: evt.toolName, elapsedMs },
+              });
+              break;
+            case "tool_end":
+              events.onOperationalStatus?.({
+                task: { currentTool: undefined, elapsedMs },
+              });
+              break;
+            case "usage":
+              events.onOperationalStatus?.({
+                ...(evt.model || evt.provider
+                  ? {
+                      model: {
+                        id: evt.model ?? "unknown",
+                        provider: evt.provider ?? "config",
+                        isFailover: evt.isFailover,
+                      },
+                    }
+                  : {}),
+                ...(evt.contextUsed !== undefined ||
+                evt.contextLimit !== undefined
+                  ? {
+                      context: {
+                        usedTokens: evt.contextUsed ?? 0,
+                        limitTokens: evt.contextLimit ?? 0,
+                        remainingTokens: Math.max(
+                          0,
+                          (evt.contextLimit ?? 0) - (evt.contextUsed ?? 0),
+                        ),
+                      },
+                    }
+                  : {}),
+                ...(budgetPatch ? { budget: budgetPatch } : {}),
+                task: { elapsedMs },
+              });
+              break;
+            case "turn_end":
+              events.onOperationalStatus?.({
+                ...(budgetPatch ? { budget: budgetPatch } : {}),
+                task: {
+                  state: evt.cancelled ? "cancelled" : "idle",
+                  currentTool: undefined,
+                  elapsedMs,
+                },
+              });
+              break;
+          }
+        });
+        try {
+          if (indexingService) {
+            events.onOperationalStatus?.({
+              index: indexingService.getStatus(),
+            });
+          }
+          return await submitFromTui(text, events, askApproval);
+        } finally {
+          disposeStatus();
+        }
+      };
+
+      const initialBudget = budget?.remaining();
+      const initialOpStatus = createDefaultOperationalStatus({
+        provider: {
+          state: initialEndpoints.length > 0 ? "connected" : "unavailable",
+          name: String(
+            registryChoice?.endpoint.provider ?? provider.name ?? "config",
+          ),
+        },
+        model: {
+          id: initialSelection.model || provider.config.model || "unknown",
+          provider: String(
+            registryChoice?.endpoint.provider ?? provider.name ?? "config",
+          ),
+        },
+        routing: {
+          mode:
+            (registryChoice?.routingMode ?? "auto") === "manual"
+              ? "manual"
+              : "auto",
+          reason:
+            (registryChoice?.routingMode ?? "auto") === "manual"
+              ? "manual selection"
+              : "smart routing",
+        },
+        index: indexingService?.getStatus() ?? { state: "unavailable" },
+        execution: probeExecutionStatus(),
+        permissions: { profile: permissionProfile },
+        ...(initialBudget
+          ? {
+              budget: {
+                consumedTokens: initialBudget.consumedTokens,
+                remainingTokens: initialBudget.remainingTokens,
+                consumedUsd: initialBudget.consumedUsd,
+                remainingUsd: initialBudget.remainingUsd,
+                knownCost: initialBudget.consumedUsd > 0,
+                limitLabel: initialBudget.limitLabel,
+              },
+            }
+          : {}),
+      });
+
       const tuiRuntime: TuiRuntime = {
         header: {
           version: cliVersion(),
@@ -2232,6 +2415,7 @@ async function main(): Promise<number> {
           sessionId: sessionLog?.id,
           routingMode: registryChoice?.routingMode ?? "auto",
           mode: controller.getMode(),
+          operationalStatus: initialOpStatus,
         },
         initialEndpoints,
         initialSelection,
@@ -2241,7 +2425,7 @@ async function main(): Promise<number> {
           await persistTranscriptVerbosity(configPath(), verbosity);
         },
         initialScreen: initialEndpoints.length === 0 ? "providers" : "chat",
-        submit: submitFromTui,
+        submit: wrapSubmitWithStatus,
         abort: () => {
           abortActiveTurn();
         },
@@ -2361,17 +2545,12 @@ async function main(): Promise<number> {
           return diagnostics.map((d) => `${d.level}\t${d.code}\t${d.message}`);
         },
         doctor: async () => {
-          const report = await settings.doctor();
-          const lines = [
-            ...report.checks.map(
-              (check) =>
-                `${check.ok ? "ok" : "FAIL"}\t${check.name}\t${check.detail}`,
-            ),
-            ...report.diagnostics
-              .filter((d) => d.level !== "info")
-              .map((d) => `${d.level}\t${d.code}\t${d.message}`),
-          ];
-          return { healthy: report.healthy, lines };
+          const report = await runFullDoctor({
+            registry: endpointRegistry,
+            settings,
+            cwd: workspace,
+          });
+          return { healthy: report.healthy, lines: formatDoctorLines(report) };
         },
         exportRedacted: () => settings.export({ redact: true }),
         command: async (text) => {
@@ -2388,17 +2567,15 @@ async function main(): Promise<number> {
             toolRegistry,
             sessionLog,
             doctor: async () => {
-              const report = await settings.doctor();
-              const lines = [
-                ...report.checks.map(
-                  (check) =>
-                    `${check.ok ? "ok" : "FAIL"}\t${check.name}\t${check.detail}`,
-                ),
-                ...report.diagnostics
-                  .filter((d) => d.level !== "info")
-                  .map((d) => `${d.level}\t${d.code}\t${d.message}`),
-              ];
-              return { healthy: report.healthy, lines };
+              const report = await runFullDoctor({
+                registry: endpointRegistry,
+                settings,
+                cwd: workspace,
+              });
+              return {
+                healthy: report.healthy,
+                lines: formatDoctorLines(report),
+              };
             },
           });
           if (slashOutput !== null) {
@@ -2742,16 +2919,29 @@ async function main(): Promise<number> {
             description,
           })),
         openExternalEditor: editPromptExternally,
-        listReviews: async () => toTuiReviewSummaries(await reviewStore.list()),
-        acceptReview: async (id) => {
-          const entry = await reviewStore.accept(id);
+        listReviews: async () => {
+          const entries = await reviewStore.list();
+          const checked = await Promise.all(
+            entries.map(
+              async (e) => (await reviewStore.detectConflicts(e.id)) ?? e,
+            ),
+          );
+          return toTuiReviewSummaries(checked);
+        },
+        acceptReview: async (id, options) => {
+          const entry = await reviewStore.accept(id, options);
           if (!entry) throw new Error(`unknown review id "${id}"`);
           return `accepted ${entry.id}`;
         },
-        rejectReview: async (id) => {
-          const entry = await reviewStore.reject(id);
+        rejectReview: async (id, options) => {
+          const entry = await reviewStore.reject(id, options);
           if (!entry) throw new Error(`unknown review id "${id}"`);
           return `rejected ${entry.id}`;
+        },
+        dismissReview: async (id) => {
+          const entry = await reviewStore.dismiss(id);
+          if (!entry) throw new Error(`unknown review id "${id}"`);
+          return `dismissed ${entry.id} (kept local file)`;
         },
         listConfig: async () => {
           const target = configPath();
@@ -2857,17 +3047,15 @@ async function main(): Promise<number> {
           model: provider.config.model,
           metrics,
           doctor: async () => {
-            const report = await settings.doctor();
-            const lines = [
-              ...report.checks.map(
-                (check) =>
-                  `${check.ok ? "ok" : "FAIL"}\t${check.name}\t${check.detail}`,
-              ),
-              ...report.diagnostics
-                .filter((d) => d.level !== "info")
-                .map((d) => `${d.level}\t${d.code}\t${d.message}`),
-            ];
-            return { healthy: report.healthy, lines };
+            const report = await runFullDoctor({
+              registry: endpointRegistry,
+              settings,
+              cwd: workspace,
+            });
+            return {
+              healthy: report.healthy,
+              lines: formatDoctorLines(report),
+            };
           },
           resolveContext: (text) => cliContextResolver.resolve(text),
         },

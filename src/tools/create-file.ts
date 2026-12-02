@@ -7,8 +7,14 @@
 import * as vscode from "vscode";
 import * as path from "path";
 import * as fs from "fs";
-import type { Tool, ToolResult, ToolExecutionContext } from "./types";
+import type {
+  Tool,
+  ToolResult,
+  ToolExecutionContext,
+  ToolPreview,
+} from "./types";
 import { resolveInWorkspace } from "../utils/workspace-path";
+import { buildCreatePreview } from "../utils/edit-match";
 
 const MAX_FILE_SIZE_BYTES = 10 * 1024 * 1024; // 10 MB
 
@@ -37,6 +43,13 @@ export const createFileTool: Tool = {
   },
   requiresApproval: true,
   mutationPaths: (args) => (typeof args.path === "string" ? [args.path] : []),
+
+  getPreview(args: Record<string, unknown>): ToolPreview | undefined {
+    return buildCreatePreview(
+      (args.path as string) ?? "",
+      (args.content as string) ?? "",
+    );
+  },
 
   async execute(
     args: Record<string, unknown>,

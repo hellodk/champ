@@ -30,6 +30,7 @@ import type {
 } from "./tool-events";
 import type { MetricsCollector } from "../observability/metrics-collector";
 import type { AgentAnalytics } from "../observability/agent-analytics";
+import type { OperationalStatusSnapshot } from "../observability/operational-status";
 
 export interface TuiHeader {
   version: string;
@@ -38,6 +39,7 @@ export interface TuiHeader {
   sessionId?: string;
   routingMode?: string;
   mode?: string;
+  operationalStatus?: OperationalStatusSnapshot;
 }
 
 export interface TuiTurnSummary {
@@ -77,6 +79,13 @@ export interface TuiTurnEvents {
   onPlan?: (steps: PlanStepInput[]) => void;
   onUsage?: (record: UsageRecord) => void;
   onContext?: (snapshot: ContextSnapshot) => void;
+  onOperationalStatus?: (
+    patch: Partial<{
+      [K in keyof OperationalStatusSnapshot]: Partial<
+        OperationalStatusSnapshot[K]
+      >;
+    }>,
+  ) => void;
 }
 
 export interface TuiTurnResult {
@@ -164,8 +173,9 @@ export interface TuiRuntime {
   listSessions?(): Promise<TuiSessionSummary[]>;
   resumeSession?(id: string): Promise<TuiResumedSession>;
   listReviews?(): Promise<TuiReviewSummary[]>;
-  acceptReview?(id: string): Promise<string>;
-  rejectReview?(id: string): Promise<string>;
+  acceptReview?(id: string, options?: { force?: boolean }): Promise<string>;
+  rejectReview?(id: string, options?: { force?: boolean }): Promise<string>;
+  dismissReview?(id: string): Promise<string>;
   listConfig?(): Promise<TuiConfigEntry[]>;
   setConfig?(key: string, value: string): Promise<string>;
   editConfig?(): Promise<string>;

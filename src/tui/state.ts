@@ -74,6 +74,10 @@ import {
   type ToolResultEvent,
   type ToolStartEvent,
 } from "./tool-events";
+import {
+  createDefaultOperationalStatus,
+  type OperationalStatusSnapshot,
+} from "../observability/operational-status";
 
 export type TuiScreen =
   | "chat"
@@ -107,6 +111,7 @@ export interface TuiReviewSummary {
   status: string;
   files: number;
   summary: string;
+  conflictReasons?: Record<string, string>;
   /** Unified hunks for each file. Empty when the edit did not change text. */
   diffs?: TuiReviewDiff[];
 }
@@ -241,6 +246,7 @@ export interface TuiState {
   sessionTabs: string[];
   activeSessionTab: number;
   activeSessionId?: string;
+  operationalStatus: OperationalStatusSnapshot;
 }
 
 export type TuiAction =
@@ -344,7 +350,15 @@ export type TuiAction =
   | { type: "sessions/delete"; id: string }
   | { type: "sessions/tab/add"; id: string }
   | { type: "sessions/tab/close" }
-  | { type: "sessions/tab/move"; delta: number };
+  | { type: "sessions/tab/move"; delta: number }
+  | {
+      type: "status/operational";
+      patch: Partial<{
+        [K in keyof OperationalStatusSnapshot]: Partial<
+          OperationalStatusSnapshot[K]
+        >;
+      }>;
+    };
 
 export interface TuiInitialState {
   workspace: string;
@@ -354,6 +368,7 @@ export interface TuiInitialState {
   selectedModel?: string;
   status?: string;
   transcriptConfig?: Partial<TranscriptDisplayConfig>;
+  operationalStatus?: OperationalStatusSnapshot;
 }
 
 const SCREENS: TuiScreen[] = [
@@ -458,6 +473,11 @@ export function initialTuiState(input: TuiInitialState): TuiState {
     sessionTabs: [],
     activeSessionTab: 0,
     activeSessionId: undefined,
+    operationalStatus:
+      input.operationalStatus ??
+      createDefaultOperationalStatus({
+        model: { id: input.selectedModel ?? input.model, provider: "config" },
+      }),
   };
 }
 
@@ -1542,6 +1562,31 @@ export function tuiReducer(state: TuiState, action: TuiAction): TuiState {
           action.delta,
         ),
       };
+    case "status/operational": {
+      const cur = state.operationalStatus;
+      const p = action.patch;
+      return {
+        ...state,
+        operationalStatus: {
+          ...cur,
+          ...(p.provider
+            ? { provider: { ...cur.provider, ...p.provider } }
+            : {}),
+          ...(p.model ? { model: { ...cur.model, ...p.model } } : {}),
+          ...(p.routing ? { routing: { ...cur.routing, ...p.routing } } : {}),
+          ...(p.context ? { context: { ...cur.context, ...p.context } } : {}),
+          ...(p.index ? { index: { ...cur.index, ...p.index } } : {}),
+          ...(p.execution
+            ? { execution: { ...cur.execution, ...p.execution } }
+            : {}),
+          ...(p.permissions
+            ? { permissions: { ...cur.permissions, ...p.permissions } }
+            : {}),
+          ...(p.budget ? { budget: { ...cur.budget, ...p.budget } } : {}),
+          ...(p.task ? { task: { ...cur.task, ...p.task } } : {}),
+        },
+      };
+    }
     default:
       return state;
   }

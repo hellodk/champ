@@ -498,6 +498,7 @@ export function App({
         selectedEndpointId: selection.endpointId,
         selectedModel: selection.model,
         transcriptConfig: runtime.transcriptConfig,
+        operationalStatus: runtime.header.operationalStatus,
         status:
           staleStatus ??
           (endpoints.length === 0
@@ -895,6 +896,8 @@ export function App({
             onUsage: (record) => dispatch({ type: "usage/add", record }),
             onContext: (snapshot) =>
               dispatch({ type: "context/set", snapshot }),
+            onOperationalStatus: (patch) =>
+              dispatch({ type: "status/operational", patch }),
             onError: (message) =>
               dispatch({ type: "message/add", role: "error", text: message }),
             onDone: (summary) => {
@@ -1424,12 +1427,23 @@ export function App({
   );
 
   const reviewAction = useCallback(
-    async (kind: "accept" | "reject", id: string) => {
-      const action =
-        kind === "accept" ? runtime.acceptReview : runtime.rejectReview;
-      if (!action) return;
+    async (
+      kind: "accept" | "reject" | "force-accept" | "dismiss",
+      id: string,
+    ) => {
       try {
-        const message = await action(id);
+        let message: string | undefined;
+        if (kind === "accept" && runtime.acceptReview) {
+          message = await runtime.acceptReview(id);
+        } else if (kind === "force-accept" && runtime.acceptReview) {
+          message = await runtime.acceptReview(id, { force: true });
+        } else if (kind === "reject" && runtime.rejectReview) {
+          message = await runtime.rejectReview(id);
+        } else if (kind === "dismiss" && runtime.dismissReview) {
+          message = await runtime.dismissReview(id);
+        } else {
+          return;
+        }
         dispatch({ type: "status/set", text: message });
         if (runtime.listReviews) {
           dispatch({
@@ -1438,6 +1452,12 @@ export function App({
           });
         }
       } catch (err) {
+        if (runtime.listReviews) {
+          dispatch({
+            type: "reviews/set",
+            reviews: await runtime.listReviews(),
+          });
+        }
         dispatch({
           type: "status/set",
           text: err instanceof Error ? err.message : String(err),
@@ -2388,6 +2408,12 @@ export function App({
       } else if (input.toLowerCase() === "r") {
         const selected = state.reviews[state.reviewCursor];
         if (selected) void reviewAction("reject", selected.id);
+      } else if (input.toLowerCase() === "f") {
+        const selected = state.reviews[state.reviewCursor];
+        if (selected) void reviewAction("force-accept", selected.id);
+      } else if (input.toLowerCase() === "d") {
+        const selected = state.reviews[state.reviewCursor];
+        if (selected) void reviewAction("dismiss", selected.id);
       }
     }
   });
@@ -2845,7 +2871,8 @@ export function App({
       {state.screen === "review" && (
         <Panel title="Review" palette={palette}>
           <Text color={palette.muted}>
-            ↑↓ select · A accept · R reject · Tab screen · Esc chat
+            ↑↓ select · A accept · R reject · F force-apply · D keep local file
+            · Tab screen · Esc chat
           </Text>
           {state.reviews.length === 0 ? (
             <Text color={palette.warning}>No recorded edits to review.</Text>
@@ -2855,12 +2882,30 @@ export function App({
                 key={item.id}
                 bold={index === state.reviewCursor}
                 color={
-                  index === state.reviewCursor ? palette.accent : palette.text
+                  item.status === "conflicting"
+                    ? palette.error
+                    : index === state.reviewCursor
+                      ? palette.accent
+                      : palette.text
                 }
               >
                 {`${index === state.reviewCursor ? "▸" : " "} ${item.id} [${item.status}] ${item.files} file(s) — ${truncate(item.summary, 54)}`}
               </Text>
             ))
+          )}
+          {state.reviews[state.reviewCursor]?.conflictReasons && (
+            <Box flexDirection="column" marginTop={1}>
+              <Text bold color={palette.error}>
+                Conflict detected (use F to force apply or D to keep your file):
+              </Text>
+              {Object.entries(
+                state.reviews[state.reviewCursor].conflictReasons ?? {},
+              ).map(([filePath, reason]) => (
+                <Text key={filePath} color={palette.warning}>
+                  {`• ${filePath}: ${reason}`}
+                </Text>
+              ))}
+            </Box>
           )}
           {state.reviews[state.reviewCursor]?.diffs?.map((file) => (
             <Box key={file.path} flexDirection="column" marginTop={1}>
@@ -3152,6 +3197,69 @@ export function App({
           <Text color={palette.muted}>Enter confirm · Esc cancel</Text>
         </Box>
       )}
+
+      {(() => {
+        const op = state.operationalStatus;
+        const execLabel = op.execution.isolated
+          ? "OS-isolated"
+          : "NON-ISOLATED";
+        const execColor = op.execution.isolated
+          ? palette.success
+          : palette.warning;
+        const provColor =
+          op.provider.state === "connected"
+            ? palette.success
+            : op.provider.state === "loading"
+              ? palette.muted
+              : palette.error;
+        const idxColor =
+          op.index.state === "ready"
+            ? palette.success
+            : op.index.state === "persistence_failed"
+              ? palette.error
+              : op.index.state === "indexing"
+                ? palette.accent
+                : palette.muted;
+        const ctxStr =
+          op.context.limitTokens > 0
+            ? `${formatCompactTokens(op.context.usedTokens)}/${formatCompactTokens(op.context.limitTokens)} (${formatCompactTokens(op.context.remainingTokens)} left)`
+            : `${formatCompactTokens(op.context.usedTokens)} tok`;
+        const compactStr =
+          op.context.compactionState === "compacting"
+            ? " compacting"
+            : op.context.compactions > 0
+              ? ` compacted×${op.context.compactions}`
+              : "";
+        const budgetStr =
+          op.budget.remainingTokens !== null
+            ? `${formatCompactTokens(op.budget.consumedTokens)}/${formatCompactTokens(op.budget.remainingTokens)} left`
+            : `${formatCompactTokens(op.budget.consumedTokens)} tok ($${op.budget.consumedUsd.toFixed(4)})`;
+        const taskStr =
+          op.task.state === "idle"
+            ? "idle"
+            : op.task.state === "cancelling"
+              ? "cancelling…"
+              : op.task.state === "cancelled"
+                ? "cancelled"
+                : `${op.task.iteration}/${op.task.maxIterations}${op.task.currentTool ? ` ${op.task.currentTool}` : ""}${op.task.elapsedMs !== undefined ? ` ${(op.task.elapsedMs / 1000).toFixed(1)}s` : ""}`;
+        return (
+          <Box flexDirection="column" paddingX={1}>
+            <Text color={palette.muted}>
+              <Text color={provColor}>{`prov:${op.provider.state}`}</Text>
+              {` · model:${truncate(op.model.id, 20)} (${op.model.provider})`}
+              {` · route:${op.routing.mode}${op.routing.reason ? `(${truncate(op.routing.reason, 20)})` : ""}`}
+              {" · "}
+              <Text bold color={execColor}>{`exec:${execLabel}`}</Text>
+              {` · perm:${op.permissions.profile}`}
+            </Text>
+            <Text color={palette.muted}>
+              {`ctx:${ctxStr}${compactStr} · `}
+              <Text color={idxColor}>{`idx:${op.index.state}`}</Text>
+              {` · budget:${budgetStr} · task:${taskStr}`}
+            </Text>
+          </Box>
+        );
+      })()}
 
       <Box justifyContent="space-between" paddingX={1}>
         <Box marginRight={1} flexShrink={0}>

@@ -1,10 +1,18 @@
 // Browser-safe types mirroring src/ui/messages.ts and src/agent/team-definition.ts
 // No vscode imports, no Node.js imports.
 
+export type DiffResolutionStatus =
+  | "pending"
+  | "accepted"
+  | "rejected"
+  | "conflicting";
+
 export interface EditSummary {
   path: string;
   oldContent: string;
   newContent: string;
+  conflicting?: boolean;
+  conflictReason?: string;
 }
 
 export interface EditSummaryMessage {
@@ -14,13 +22,22 @@ export interface EditSummaryMessage {
   edits: EditSummary[];
 }
 
+export interface DiffConflictMessage {
+  type: "diffConflict";
+  filePath: string;
+  reason: string;
+  detectedAt: string;
+}
+
 export type TeamAgentStatus =
   | "pending"
   | "running"
   | "done"
   | "failed"
   | "skipped"
-  | "blocked";
+  | "blocked"
+  | "partial"
+  | "budget_exhausted";
 
 export interface TeamAgentRunState {
   id: string;
@@ -30,7 +47,13 @@ export interface TeamAgentRunState {
   startTime?: number;
   endTime?: number;
   tokenCount: number;
+  costUsd?: number;
+  model?: string;
+  provider?: string;
+  currentTool?: string;
+  dependsOn?: string[];
   blockedReason?: string;
+  skipReason?: string;
   validationWarnings: string[];
   retryCount: number;
 }
@@ -39,7 +62,14 @@ export interface TeamRunState {
   runId: string;
   teamName: string;
   userRequest: string;
-  status: "running" | "paused" | "completed" | "failed" | "stopped";
+  status:
+    | "running"
+    | "paused"
+    | "completed"
+    | "failed"
+    | "stopped"
+    | "partial"
+    | "budget_exhausted";
   agents: TeamAgentRunState[];
   sharedMemorySnapshot: Record<string, string>;
   startTime: number;

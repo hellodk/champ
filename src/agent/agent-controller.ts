@@ -181,6 +181,33 @@ export type IterationStartListener = (
   totalTokens: number,
 ) => void;
 
+export interface AgentStatusEvent {
+  phase:
+    | "turn_start"
+    | "iteration"
+    | "compacting"
+    | "compacted"
+    | "tool_start"
+    | "tool_end"
+    | "usage"
+    | "turn_end";
+  iteration?: number;
+  maxIterations?: number;
+  toolName?: string;
+  model?: string;
+  provider?: string;
+  routingMode?: "manual" | "auto";
+  routingReason?: string;
+  isFailover?: boolean;
+  contextUsed?: number;
+  contextLimit?: number;
+  compactions?: number;
+  budgetRemaining?: import("../config/budget").BudgetRemaining;
+  cancelled?: boolean;
+}
+
+export type AgentStatusListener = (event: AgentStatusEvent) => void;
+
 /**
  * Optional grounding source. If supplied, AgentController calls
  * getRepoMap() once per session and prepends the result to the system
@@ -215,6 +242,7 @@ export class AgentController {
   private history: LLMMessage[] = [];
   private streamListeners = new Set<StreamDeltaListener>();
   private iterationStartListeners = new Set<IterationStartListener>();
+  private statusListeners = new Set<AgentStatusListener>();
   private workspaceRoot: string;
   private provider: LLMProvider;
   private repoMapProvider: RepoMapProvider | undefined;
@@ -520,6 +548,11 @@ export class AgentController {
     return () => this.iterationStartListeners.delete(listener);
   }
 
+  onStatusEvent(listener: AgentStatusListener): () => void {
+    this.statusListeners.add(listener);
+    return () => this.statusListeners.delete(listener);
+  }
+
   /**
    * Get a snapshot of the conversation history.
    */
@@ -720,6 +753,27 @@ export class AgentController {
 
       const routeDecision =
         routed?.decision ?? this.smartRouter?.getLastRouteDecision?.() ?? null;
+      const initialInfo = activeProvider.modelInfo();
+      const routingMode: "manual" | "auto" = this.smartRouter
+        ? routed
+          ? "auto"
+          : "manual"
+        : "manual";
+      const routingReason =
+        routed?.reason ??
+        routeDecision?.reason ??
+        (this.smartRouter ? "pinned/default model" : "manual provider config");
+      this.emitStatus({
+        phase: "turn_start",
+        iteration: 0,
+        maxIterations,
+        model: initialInfo.id ?? initialInfo.name,
+        provider: activeProvider.name,
+        routingMode,
+        routingReason,
+        contextLimit: initialInfo.contextWindow,
+        budgetRemaining: (options.budget ?? this.budget)?.remaining(),
+      });
       if (routeDecision && this.routingObserver) {
         const info = activeProvider.modelInfo();
         this.routingObserver.onDecision({
@@ -932,6 +986,11 @@ export class AgentController {
           iteration,
           totalInputTokens + totalOutputTokens,
         );
+        this.emitStatus({
+          phase: "iteration",
+          iteration: iteration + 1,
+          maxIterations,
+        });
 
         // Yield to the event loop between iterations. This keeps the VS Code
         // extension host responsive and allows cancellation signals (abort,
@@ -1005,6 +1064,12 @@ export class AgentController {
 
         // Fit into context window — summarises dropped turns via LLM instead of
         // silently discarding them. Falls back to plain drop if summarize throws.
+        if (estimated > budget) {
+          this.emitStatus({
+            phase: "compacting",
+            compactions: compactionsCount,
+          });
+        }
         const messagesToSend = await contextManager.fitWithSummary(
           rawMessages,
           createContextSummariser(activeProvider, options.abortSignal),
@@ -1015,6 +1080,10 @@ export class AgentController {
           console.log(
             `Champ: context window — compacted ${dropped} oldest message(s) into summary`,
           );
+          this.emitStatus({
+            phase: "compacted",
+            compactions: compactionsCount,
+          });
         }
 
         // Still over budget after reductions and history compaction: nothing
@@ -1317,6 +1386,18 @@ export class AgentController {
                   delta.usage.inputTokens,
                 );
                 const requestInfo = activeProvider.modelInfo();
+                this.emitStatus({
+                  phase: "usage",
+                  model: requestInfo.id ?? requestInfo.name,
+                  provider: activeProvider.name,
+                  isFailover: totalFailovers > 0,
+                  contextUsed: Number.isFinite(fittedEstimate)
+                    ? fittedEstimate
+                    : undefined,
+                  contextLimit: requestInfo.contextWindow,
+                  compactions: compactionsCount,
+                  budgetRemaining: activeBudget?.remaining(),
+                });
                 this.emit({
                   ...delta,
                   provider: activeProvider.name,
@@ -1674,11 +1755,19 @@ export class AgentController {
             executionBackend: options.executionBackend,
           };
 
+          this.emitStatus({
+            phase: "tool_start",
+            toolName: call.name,
+          });
           const result = await this.toolRegistry.execute(
             call.name,
             call.arguments,
             toolContext,
           );
+          this.emitStatus({
+            phase: "tool_end",
+            toolName: call.name,
+          });
 
           // Emit terminal done sentinel so the webview closes the streaming block.
           this.emit({
@@ -1934,6 +2023,11 @@ export class AgentController {
       };
     } finally {
       this._isProcessing = false;
+      this.emitStatus({
+        phase: "turn_end",
+        cancelled: Boolean(options.abortSignal?.aborted),
+        budgetRemaining: (options.budget ?? this.budget)?.remaining(),
+      });
       if (this._pendingProvider) {
         this.provider = this._pendingProvider;
         this._pendingProvider = null;
@@ -1990,6 +2084,16 @@ ${truncateToolOutput(result.output)}
         listener(iteration, totalTokens);
       } catch {
         // Swallow listener errors — analytics/UI consumers must not break the loop.
+      }
+    }
+  }
+
+  private emitStatus(event: AgentStatusEvent): void {
+    for (const listener of this.statusListeners) {
+      try {
+        listener(event);
+      } catch {
+        // Swallow listener errors — UI status must never break the loop.
       }
     }
   }
