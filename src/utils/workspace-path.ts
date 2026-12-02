@@ -83,8 +83,17 @@ export function resolveInWorkspace(
   try {
     const realRoot = getCanonicalRoot(root);
 
-    // If the path exists on disk, check its realpath
-    if (fs.existsSync(resolved)) {
+    // Check lstat first so dangling symlinks inside the workspace cannot escape
+    // when a subsequent write follows the link.
+    let targetLstat: fs.Stats | null = null;
+    try {
+      targetLstat = fs.lstatSync(resolved);
+    } catch {
+      targetLstat = null;
+    }
+
+    // If the path (or a symlink at the path) exists on disk, check its realpath
+    if (targetLstat || fs.existsSync(resolved)) {
       const real = fs.realpathSync(resolved);
       if (!isInsideBoundary(real, realRoot, isCaseInsensitive)) {
         return null;

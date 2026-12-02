@@ -196,7 +196,7 @@ export class GitUtils {
       if (files.length === 0) {
         return false;
       }
-      run(workspaceRoot, ["add", ...files]);
+      run(workspaceRoot, ["add", "--", ...files]);
       return true;
     } catch (error) {
       throw new Error(
@@ -207,16 +207,24 @@ export class GitUtils {
 
   /**
    * Create a commit with the given message.
+   * When `files` is supplied, uses `git commit --only -- <files>` so unrelated
+   * changes already staged in the index are not included in the commit.
    * @param workspaceRoot The git repository root
    * @param message The commit message
+   * @param files Optional explicit paths to commit exclusively
    * @returns The commit hash
    */
   static async createCommit(
     workspaceRoot: string,
     message: string,
+    files?: string[],
   ): Promise<string> {
     try {
-      run(workspaceRoot, ["commit", "-m", message]);
+      const args =
+        files && files.length > 0
+          ? ["commit", "--only", "-m", message, "--", ...files]
+          : ["commit", "-m", message];
+      run(workspaceRoot, args);
       return run(workspaceRoot, ["rev-parse", "HEAD"]).trim();
     } catch (error) {
       throw new Error(

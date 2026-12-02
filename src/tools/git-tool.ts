@@ -90,8 +90,8 @@ export const gitTool: Tool = {
         const files = Array.isArray(args.files) ? (args.files as string[]) : [];
         return {
           type: "command",
-          content: `git add ${files.join(" ")}\ngit commit -m "${message}"`,
-          label: "Staged files and commit message",
+          content: `git add -- ${files.join(" ")}\ngit commit --only -m "${message}" -- ${files.join(" ")}`,
+          label: "Files to commit (isolated from other staged changes)",
           category: "git_write",
           targetPaths: files,
           cwd: context?.workspaceRoot,
@@ -271,7 +271,7 @@ async function handleGitCommit(
       `Create commit with message: "${message}"`,
       {
         type: "command",
-        content: `git add ${files.join(" ")}\ngit commit -m "${message}"`,
+        content: `git add -- ${files.join(" ")}\ngit commit --only -m "${message}" -- ${files.join(" ")}`,
         label: "Files to commit",
       },
     );
@@ -283,12 +283,17 @@ async function handleGitCommit(
       };
     }
 
-    // Stage the files
+    // Stage the requested files (so new untracked files are known to git) and
+    // commit ONLY those files so unrelated staged changes stay untouched.
     await GitUtils.stageFiles(context.workspaceRoot, files);
     context.reportProgress(`Staged ${files.length} file(s)`);
 
-    // Create the commit
-    const hash = await GitUtils.createCommit(context.workspaceRoot, message);
+    // Create the commit scoped strictly to `files`
+    const hash = await GitUtils.createCommit(
+      context.workspaceRoot,
+      message,
+      files,
+    );
     context.reportProgress(`Commit created: ${hash.substring(0, 7)}`);
 
     return {

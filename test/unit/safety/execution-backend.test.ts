@@ -17,6 +17,8 @@ import {
   BubblewrapExecutionBackend,
   createExecutionBackend,
   executionBackendOptionsFromEnv,
+  formatIsolationNotice,
+  formatIsolationPreviewTag,
   type ExecutionRequest,
 } from "@/safety/execution-backend";
 
@@ -183,6 +185,61 @@ describe("BubblewrapExecutionBackend", () => {
     expect(args).not.toContain("--share-net");
     expect(args).toContain(process.cwd());
     expect(captured.opts?.env).toEqual({});
+  });
+
+  it("allows allowNetwork: false when requireIsolation is 'os' and bubblewrap is available", async () => {
+    const captured: { args?: string[] } = {};
+    const backend = createExecutionBackend({
+      ...executionBackendOptionsFromEnv({ CHAMP_REQUIRE_OS_ISOLATION: "1" }),
+      platform: "linux",
+      commandExists: () => true,
+      probeVersion: () => "bubblewrap 0.8.0",
+      spawn: ((_cmd: string, args: string[]) => {
+        captured.args = args;
+        const child = new EventEmitter() as EventEmitter & {
+          stdout: EventEmitter;
+          stderr: EventEmitter;
+          pid: number;
+          kill: () => boolean;
+        };
+        child.stdout = new EventEmitter();
+        child.stderr = new EventEmitter();
+        child.pid = 1;
+        child.kill = () => true;
+        setImmediate(() => {
+          child.stdout.emit("data", Buffer.from("ok"));
+          child.emit("close", 0, null);
+        });
+        return child as never;
+      }) as never,
+    });
+
+    const result = await backend.execute(request({ allowNetwork: false }));
+    expect(result.exitCode).toBe(0);
+    expect(result.isolation.level).toBe("os");
+    expect(captured.args).toContain("--unshare-all");
+    expect(captured.args).not.toContain("--share-net");
+  });
+
+  it("reports an unmistakable unsandboxed warning vs OS sandbox notice", () => {
+    const local = new LocalExecutionBackend();
+    expect(formatIsolationNotice(local.isolation, local.name)).toContain(
+      "UNSANDBOXED",
+    );
+    expect(formatIsolationNotice(local.isolation, local.name)).toContain(
+      "normal user OS permissions",
+    );
+    expect(formatIsolationPreviewTag(local.isolation)).toContain("UNSANDBOXED");
+
+    const bwrap = new BubblewrapExecutionBackend({
+      platform: "linux",
+      commandExists: () => true,
+      probeVersion: () => "bubblewrap 0.8.0",
+    });
+    expect(formatIsolationNotice(bwrap.isolation, bwrap.name)).toContain(
+      "OS sandbox active",
+    );
+    expect(formatIsolationPreviewTag(bwrap.isolation)).toBe("OS sandboxed");
   });
 
   it("refuses network access by default even when isolation is unavailable", async () => {

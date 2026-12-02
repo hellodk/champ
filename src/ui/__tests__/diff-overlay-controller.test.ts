@@ -3,6 +3,7 @@ import { describe, it, expect } from "vitest";
 import {
   computeHunks,
   applyOverlayHunks,
+  writeResolvedHunksIfUnchanged,
   type PendingFileDiff,
 } from "../diff-overlay-controller";
 
@@ -96,6 +97,93 @@ describe("applyOverlayHunks", () => {
     const content = "line1\nline2";
     const result = applyOverlayHunks(content, [], new Set());
     expect(result).toBe(content);
+  });
+
+  it("deletes the exact repeated-line occurrence rather than the first match", () => {
+    const old = "a\nx\nb\nx\nc";
+    const neu = "a\nx\nb\nc";
+    const hunks = computeHunks(old, neu);
+    expect(hunks).toHaveLength(1);
+    expect(applyOverlayHunks(old, hunks, new Set([0]))).toBe(neu);
+    expect(applyOverlayHunks(old, hunks, new Set())).toBe(old);
+  });
+
+  it("reconstructs pure insertions and mixed hunks across repeated lines accurately", () => {
+    const old = "header\nitem\nmid\nitem\nfooter";
+    const neu = "header\nitem\nINSERTED\nmid\nfooter";
+    const hunks = computeHunks(old, neu);
+    expect(hunks).toHaveLength(2);
+    expect(applyOverlayHunks(old, hunks, new Set([0, 1]))).toBe(neu);
+    expect(applyOverlayHunks(old, hunks, new Set([0]))).toBe(
+      "header\nitem\nINSERTED\nmid\nitem\nfooter",
+    );
+    expect(applyOverlayHunks(old, hunks, new Set([1]))).toBe(
+      "header\nitem\nmid\nfooter",
+    );
+  });
+});
+
+describe("writeResolvedHunksIfUnchanged", () => {
+  it("aborts without writing if the file on disk changed after diff creation", async () => {
+    const hunks = computeHunks("a\nb", "a\nB");
+    const diff: PendingFileDiff = {
+      hunks,
+      acceptedIndices: new Set(),
+      rejectedIndices: new Set([0]),
+      oldContent: "a\nb",
+      newContent: "a\nB",
+    };
+    let wrote = false;
+    const res = await writeResolvedHunksIfUnchanged(diff, {
+      readDiskContent: async () => "a\nB\n// user edit",
+      writeDiskContent: async () => {
+        wrote = true;
+      },
+    });
+    expect(res.written).toBe(false);
+    expect(wrote).toBe(false);
+  });
+
+  it("aborts without writing if an open editor buffer is dirty or diverged", async () => {
+    const hunks = computeHunks("a\nb", "a\nB");
+    const diff: PendingFileDiff = {
+      hunks,
+      acceptedIndices: new Set(),
+      rejectedIndices: new Set([0]),
+      oldContent: "a\nb",
+      newContent: "a\nB",
+    };
+    let wrote = false;
+    const res = await writeResolvedHunksIfUnchanged(diff, {
+      getOpenEditorState: () => ({ isDirty: true, text: "a\nB\n// unsaved" }),
+      readDiskContent: async () => "a\nB",
+      writeDiskContent: async () => {
+        wrote = true;
+      },
+    });
+    expect(res.written).toBe(false);
+    expect(wrote).toBe(false);
+  });
+
+  it("writes resolved content when disk and editor still match diff.newContent", async () => {
+    const hunks = computeHunks("a\nb", "a\nB");
+    const diff: PendingFileDiff = {
+      hunks,
+      acceptedIndices: new Set(),
+      rejectedIndices: new Set([0]),
+      oldContent: "a\nb",
+      newContent: "a\nB",
+    };
+    let writtenContent = "";
+    const res = await writeResolvedHunksIfUnchanged(diff, {
+      getOpenEditorState: () => ({ isDirty: false, text: "a\nB" }),
+      readDiskContent: async () => "a\nB",
+      writeDiskContent: async (content) => {
+        writtenContent = content;
+      },
+    });
+    expect(res).toEqual({ written: true, finalContent: "a\nb" });
+    expect(writtenContent).toBe("a\nb");
   });
 });
 

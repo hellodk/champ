@@ -1,38 +1,47 @@
 /**
  * remote_run_terminal_cmd tool: executes a shell command on a remote host via SSH.
  *
- * Uses ssh2-sftp-client to establish SSH connection and execute commands.
+ * Spawns the `ssh` client directly with `shell: false` and argv separation so
+ * remote commands and targets are never interpreted by a local shell.
  * Commands are passed through the CommandSandbox before execution. Output is
  * capped and timeout-enforced to prevent runaway commands.
  *
  * Remote target format: "user@host:port" (port defaults to 22)
  */
-import { exec } from "child_process";
+import { spawn } from "child_process";
 import type { Tool, ToolResult, ToolExecutionContext } from "./types";
 import { CommandSandbox } from "../safety/command-sandbox";
 import { terminalOutputBuffer } from "../agent/terminal-output-buffer";
 
 const DEFAULT_TIMEOUT_MS = 30_000;
 const MAX_OUTPUT_BYTES = 15_000;
+const SAFE_SSH_USER = /^[a-zA-Z0-9._][a-zA-Z0-9._-]*$/;
+const SAFE_SSH_HOST = /^(?:[a-zA-Z0-9][a-zA-Z0-9.-]*|\[[0-9a-fA-F:]+\])$/;
 
 const sandbox = new CommandSandbox();
 
 /**
  * Parse SSH remote target format: "user@host:port" or "user@host"
- * Returns { user, host, port } or null if invalid format.
+ * Rejects shell metacharacters, whitespace, and leading "-" option flags.
  */
-function parseRemoteTarget(remote: string): {
+export function parseRemoteTarget(remote: string): {
   user: string;
   host: string;
   port: number;
 } | null {
-  const match = remote.match(/^([^@]+)@([^:]+)(?::(\d+))?$/);
+  const match = remote.match(/^([^@]+)@(.+?)(?::(\d+))?$/);
   if (!match) return null;
 
   const [, user, host, portStr] = match;
   const port = portStr ? parseInt(portStr, 10) : 22;
 
-  if (!user || !host || isNaN(port) || port < 1 || port > 65535) {
+  if (
+    !SAFE_SSH_USER.test(user) ||
+    !SAFE_SSH_HOST.test(host) ||
+    isNaN(port) ||
+    port < 1 ||
+    port > 65535
+  ) {
     return null;
   }
 
@@ -118,12 +127,19 @@ export const remoteRunTerminalTool: Tool = {
       let stderrBytes = 0;
       let timedOut = false;
 
-      // Construct SSH command using ssh executable
-      const sshCmd = `ssh -p ${parsed.port} ${parsed.user}@${parsed.host} "${command.replace(/"/g, '\\"')}"`;
+      // Spawn ssh directly without a local shell so command substitutions and
+      // metacharacters in the remote command cannot execute locally.
+      const sshArgs = [
+        "-p",
+        String(parsed.port),
+        "--",
+        `${parsed.user}@${parsed.host}`,
+        command,
+      ];
 
-      let child: ReturnType<typeof exec> | null = null;
+      let child: ReturnType<typeof spawn> | null = null;
       try {
-        child = exec(sshCmd, { timeout: timeoutMs });
+        child = spawn("ssh", sshArgs, { shell: false, timeout: timeoutMs });
       } catch (err) {
         const msg = err instanceof Error ? err.message : String(err);
         resolve({

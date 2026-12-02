@@ -2,20 +2,23 @@
  * Validates command execution over SSH, output capture, timeout, and
  * sandboxing.
  *
- * The tool shells out through child_process.exec(`ssh ...`). These tests
- * mock exec so nothing ever touches a real network — an sshd listening on
- * localhost:22 previously made three of these tests hang until the vitest
- * timeout on developer machines that run one.
+ * The tool spawns `ssh` directly with `shell: false` and argv separation.
+ * These tests mock child_process.spawn so nothing ever touches a real network.
  */
 import { describe, it, expect, beforeEach, vi } from "vitest";
 import { EventEmitter } from "events";
 
+const spawnMock = vi.fn();
 const execMock = vi.fn();
 vi.mock("child_process", () => ({
+  spawn: (...args: unknown[]) => spawnMock(...args),
   exec: (...args: unknown[]) => execMock(...args),
 }));
 
-import { remoteRunTerminalTool } from "@/tools/remote-run-terminal";
+import {
+  parseRemoteTarget,
+  remoteRunTerminalTool,
+} from "@/tools/remote-run-terminal";
 import type { ToolExecutionContext } from "@/tools/types";
 
 interface FakeChild {
@@ -34,11 +37,20 @@ function makeFakeChild(): FakeChild {
   return child;
 }
 
-/** Install execMock to return `child` and capture its invocation. */
-function stubExec(child: FakeChild): { cmd: string; opts: unknown } {
-  const captured = { cmd: "", opts: undefined as unknown };
-  execMock.mockImplementation((cmd: string, opts: unknown) => {
+/** Install spawnMock to return `child` and capture its invocation. */
+function stubSpawn(child: FakeChild): {
+  cmd: string;
+  args: string[];
+  opts: unknown;
+} {
+  const captured = {
+    cmd: "",
+    args: [] as string[],
+    opts: undefined as unknown,
+  };
+  spawnMock.mockImplementation((cmd: string, args: string[], opts: unknown) => {
     captured.cmd = cmd;
+    captured.args = args;
     captured.opts = opts;
     return child;
   });
@@ -49,6 +61,7 @@ describe("remote run_terminal_cmd tool", () => {
   let context: ToolExecutionContext;
 
   beforeEach(() => {
+    spawnMock.mockReset();
     execMock.mockReset();
     context = {
       workspaceRoot: "/test",
@@ -75,32 +88,51 @@ describe("remote run_terminal_cmd tool", () => {
     expect(result.output).toContain("remote");
   });
 
-  it("should validate SSH connection parameters", async () => {
-    const result = await remoteRunTerminalTool.execute(
-      { command: "ls", remote: "invalid-format" },
-      context,
-    );
-
-    expect(result.success).toBe(false);
-    expect(result.output).toContain("Invalid remote target format");
+  it("should reject invalid targets, shell metacharacters, and ssh option injection", async () => {
+    for (const bad of [
+      "invalid-format",
+      "user@host;rm -rf /",
+      "user@host$(id)",
+      "user@-oProxyCommand=evil",
+      "-oProxyCommand=evil@host",
+      "user@host name",
+      "user@host:99999",
+    ]) {
+      expect(parseRemoteTarget(bad), bad).toBeNull();
+      const result = await remoteRunTerminalTool.execute(
+        { command: "ls", remote: bad },
+        context,
+      );
+      expect(result.success, bad).toBe(false);
+      expect(result.output).toContain("Invalid remote target format");
+    }
+    expect(spawnMock).not.toHaveBeenCalled();
+    expect(execMock).not.toHaveBeenCalled();
   });
 
-  it("should parse valid SSH remote format (user@host:port)", async () => {
-    // Valid format proceeds past parsing to spawning the SSH process.
-    // The exec mock fails fast — no real network involved.
+  it("should spawn ssh with shell:false and pass command substitutions verbatim in argv", async () => {
     const child = makeFakeChild();
-    const captured = stubExec(child);
+    const captured = stubSpawn(child);
+    const cmdWithSubstitution = 'echo $(hostname) "`uname -a`"';
 
     const p = remoteRunTerminalTool.execute(
-      { command: 'echo "test"', remote: "user@localhost:22" },
+      { command: cmdWithSubstitution, remote: "user@localhost:22" },
       context,
     );
-    // Let the tool attach its listeners, then settle the fake process.
     await new Promise((r) => setImmediate(r));
     child.emit("close", 0);
 
     const result = await p;
-    expect(captured.cmd).toContain("ssh -p 22 user@localhost");
+    expect(execMock).not.toHaveBeenCalled();
+    expect(captured.cmd).toBe("ssh");
+    expect(captured.args).toEqual([
+      "-p",
+      "22",
+      "--",
+      "user@localhost",
+      cmdWithSubstitution,
+    ]);
+    expect(captured.opts).toMatchObject({ shell: false });
     expect(result.output).not.toContain("Invalid remote target format");
     expect(result.output).toContain("Exit code: 0");
   });
@@ -116,12 +148,12 @@ describe("remote run_terminal_cmd tool", () => {
 
     expect(result.success).toBe(false);
     expect(result.output).toContain("blocked");
-    expect(execMock).not.toHaveBeenCalled(); // never spawns anything
+    expect(spawnMock).not.toHaveBeenCalled();
   });
 
   it("should respect timeout on remote execution", async () => {
     const child = makeFakeChild();
-    const captured = stubExec(child);
+    const captured = stubSpawn(child);
 
     const p = remoteRunTerminalTool.execute(
       { command: "sleep 100", remote: "user@host:22", timeout: 50 },
@@ -129,11 +161,9 @@ describe("remote run_terminal_cmd tool", () => {
     );
     await new Promise((r) => setImmediate(r));
 
-    // The tool's own timer kills the child after timeoutMs...
     await new Promise((r) => setTimeout(r, 90));
     expect(child.kill).toHaveBeenCalledWith("SIGKILL");
-    expect(captured.opts).toMatchObject({ timeout: 50 });
-    // ...then the process close event settles the result.
+    expect(captured.opts).toMatchObject({ shell: false, timeout: 50 });
     child.emit("close", null, "SIGKILL");
 
     const result = await p;
@@ -143,7 +173,7 @@ describe("remote run_terminal_cmd tool", () => {
 
   it("should buffer output correctly", async () => {
     const child = makeFakeChild();
-    stubExec(child);
+    stubSpawn(child);
 
     const p = remoteRunTerminalTool.execute(
       { command: "echo hello", remote: "user@host:22" },
@@ -170,7 +200,7 @@ describe("remote run_terminal_cmd tool", () => {
       abortSignal: controller.signal,
     };
     const child = makeFakeChild();
-    stubExec(child);
+    stubSpawn(child);
 
     const p = remoteRunTerminalTool.execute(
       { command: "long-task", remote: "user@host:22" },

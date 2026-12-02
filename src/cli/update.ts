@@ -332,14 +332,93 @@ function defaultExec(file: string, args: string[], opts: ExecOptions): string {
   });
 }
 
+function validInferredPrefix(prefix: string | undefined): string | undefined {
+  // Reject empty matches (e.g. "/pnpm-global/...") and bare Windows drive
+  // letters (e.g. "C:") which lack a directory separator and are drive-relative.
+  if (!prefix || /^[a-zA-Z]:$/.test(prefix)) return undefined;
+  return prefix;
+}
+
+/**
+ * Infer the installation prefix from the running CLI's `packageRoot`.
+ * Supports both pnpm isolated globals (`<prefix>/pnpm-global/.../node_modules/champ`)
+ * and legacy npm globals (`<prefix>/lib/node_modules/champ`).
+ */
 export function inferInstallPrefix(packageRoot: string): string | undefined {
-  const resolved = path.resolve(packageRoot);
+  const normalized = /^[a-zA-Z]:[/\\]|^[/\\]/.test(packageRoot)
+    ? packageRoot
+    : path.resolve(packageRoot);
+  const pnpmMatch =
+    /^(.*)[/\\]pnpm-global[/\\](?:.+[/\\])?node_modules[/\\]champ[/\\]?$/.exec(
+      normalized,
+    );
+  const pnpmPrefix = validInferredPrefix(pnpmMatch?.[1]);
+  if (pnpmPrefix) return pnpmPrefix;
+
   const npmMatch = /^(.*)[/\\]lib[/\\]node_modules[/\\]champ[/\\]?$/.exec(
-    resolved,
+    normalized,
   );
-  if (npmMatch?.[1]) return npmMatch[1];
-  const pnpmMatch = /^(.*)[/\\]pnpm-global(?:[/\\]|$)/.exec(resolved);
-  return pnpmMatch?.[1] || undefined;
+  return validInferredPrefix(npmMatch?.[1]);
+}
+
+function sameDirectory(a: string, b: string): boolean {
+  const compare = (left: string, right: string): boolean =>
+    process.platform === "win32"
+      ? left.toLowerCase() === right.toLowerCase()
+      : left === right;
+  if (compare(a, b)) return true;
+  try {
+    return compare(fs.realpathSync(a), fs.realpathSync(b));
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Return the path of an existing `champ` executable that appears earlier on
+ * `PATH` than `installedBinary`, or `undefined` when `installedBinary` wins.
+ */
+export function findShadowingBinary(
+  installedBinary: string,
+  env: NodeJS.ProcessEnv,
+  exists: (target: string) => boolean = fs.existsSync,
+): string | undefined {
+  const rawPath = env.PATH ?? env.Path;
+  if (!rawPath) return undefined;
+
+  const targetResolved = path.resolve(installedBinary);
+  const targetDir = path.dirname(targetResolved);
+  const binName = path.basename(targetResolved);
+  const candidates =
+    process.platform === "win32" && !path.extname(binName)
+      ? [`${binName}.cmd`, `${binName}.exe`, binName]
+      : [binName];
+
+  for (const entry of rawPath.split(path.delimiter)) {
+    const dir = entry.trim();
+    if (!dir) continue;
+    const resolvedDir = path.resolve(dir);
+    if (sameDirectory(resolvedDir, targetDir)) return undefined;
+    for (const name of candidates) {
+      const candidate = path.join(resolvedDir, name);
+      if (exists(candidate)) return candidate;
+    }
+  }
+  return undefined;
+}
+
+function resolveInstallPrefix(
+  options: UpdateCommandOptions,
+  packageRoot: string,
+  env: NodeJS.ProcessEnv,
+  homedir: () => string,
+): string {
+  return (
+    options.prefix ??
+    inferInstallPrefix(packageRoot) ??
+    env.CHAMP_PREFIX ??
+    path.join(homedir(), ".local")
+  );
 }
 
 function resolvePnpmCommand(exec: ExecFn, cwd: string): string[] {
@@ -423,6 +502,13 @@ function installWithRollback(input: GlobalInstallInput): void {
       }
     }
     if (hadInstall) rm(backupDir, { recursive: true, force: true });
+    const shadowing = findShadowingBinary(binary, env, exists);
+    if (shadowing) {
+      stderr(
+        `champ: warning: updated ${binary}, but ${shadowing} appears earlier on PATH.\n` +
+          `champ: remove ${shadowing} or put ${binDir} ahead of it on PATH.\n`,
+      );
+    }
   } catch (err) {
     if (hadInstall) {
       if (exists(failedDir)) rm(failedDir, { recursive: true, force: true });
@@ -591,11 +677,12 @@ export async function runUpdateCommand(
             throw new Error(verified.error ?? "signature verification failed");
           }
 
-          const resolvedPrefix =
-            options.prefix ??
-            inferInstallPrefix(packageRoot) ??
-            env.CHAMP_PREFIX ??
-            path.join(homedir(), ".local");
+          const resolvedPrefix = resolveInstallPrefix(
+            options,
+            packageRoot,
+            env,
+            homedir,
+          );
           installWithRollback({
             exec,
             exists,
@@ -611,8 +698,8 @@ export async function runUpdateCommand(
           });
           stdout(
             options.force && sameVersion
-              ? `Reinstalled champ ${target.version} (${target.tag}). Run "hash -r" in open shells if needed.\n`
-              : `Updated champ: ${currentVersion} -> ${target.version}. Run "hash -r" in open shells if needed.\n`,
+              ? `Reinstalled champ ${target.version} (${target.tag}).\n`
+              : `Updated champ: ${currentVersion} -> ${target.version}.\n`,
           );
           return 0;
         } catch (err) {
@@ -774,11 +861,12 @@ export async function runUpdateCommand(
     }
     const tarballPath = path.join(workDir, tgzName);
 
-    const resolvedPrefix =
-      options.prefix ??
-      inferInstallPrefix(packageRoot) ??
-      env.CHAMP_PREFIX ??
-      path.join(homedir(), ".local");
+    const resolvedPrefix = resolveInstallPrefix(
+      options,
+      packageRoot,
+      env,
+      homedir,
+    );
     stderr(`[champ] installing ${tgzName}...\n`);
     try {
       installWithRollback({
@@ -800,8 +888,8 @@ export async function runUpdateCommand(
 
     stdout(
       reinstalling
-        ? `Reinstalled champ ${targetVersion} (${headShort}). Run "hash -r" in open shells if needed.\n`
-        : `Updated champ: ${currentVersion} -> ${targetVersion}. Run "hash -r" in open shells if needed.\n`,
+        ? `Reinstalled champ ${targetVersion} (${headShort}).\n`
+        : `Updated champ: ${currentVersion} -> ${targetVersion}.\n`,
     );
     return 0;
   } finally {

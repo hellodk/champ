@@ -12,6 +12,7 @@ import { AdvancedCommandSandbox } from "../safety/advanced-command-sandbox";
 import {
   createExecutionBackend,
   executionBackendOptionsFromEnv,
+  executionLimitsFromEnv,
   formatIsolationPreviewTag,
   type ExecutionBackend,
 } from "../safety/execution-backend";
@@ -45,14 +46,6 @@ function getDefaultBackend(): ExecutionBackend {
   return defaultBackend;
 }
 
-/** Optional OS-enforced resource caps; a set but invalid value is ignored. */
-function envLimit(name: string): number | undefined {
-  const raw = process.env[name];
-  if (!raw) return undefined;
-  const value = Number(raw);
-  return Number.isFinite(value) && value > 0 ? value : undefined;
-}
-
 export const runTerminalTool: Tool = {
   name: "run_terminal_cmd",
   description:
@@ -83,16 +76,24 @@ export const runTerminalTool: Tool = {
       context?.workspaceRoot && fs.existsSync(context.workspaceRoot)
         ? context.workspaceRoot
         : (context?.workspaceRoot ?? safeCwd());
-    const backend = context?.executionBackend ?? getDefaultBackend();
-    const isolationTag = formatIsolationPreviewTag(backend.isolation);
+    let tag = "UNSANDBOXED — runs with full user OS permissions";
+    let isIsolated = false;
+    try {
+      const backend = context?.executionBackend ?? getDefaultBackend();
+      tag = formatIsolationPreviewTag(backend.isolation);
+      isIsolated =
+        backend.isolation.level === "os" && backend.isolation.verified;
+    } catch {
+      // If CHAMP_REQUIRE_OS_ISOLATION=1 and bwrap is missing, keep conservative label.
+    }
     return {
       type: "command",
       content: command,
-      label: "Run terminal",
+      label: `Run terminal (${tag})`,
       category: "shell",
       cwd,
-      isolation: isolationTag,
-      ...(backend.isolation.level !== "os" || !backend.isolation.verified
+      isolation: tag,
+      ...(!isIsolated
         ? {
             warning:
               "Runs without an OS sandbox; command inherits normal user permissions.",
@@ -173,13 +174,7 @@ export const runTerminalTool: Tool = {
       allowNetwork: false,
       envAllowlist: ENV_ALLOWLIST,
       env: { TERM: "dumb" },
-      limits: {
-        timeoutMs,
-        maxOutputBytes: MAX_OUTPUT_BYTES,
-        memoryMb: envLimit("CHAMP_EXEC_MEMORY_MB"),
-        cpuSeconds: envLimit("CHAMP_EXEC_CPU_SECONDS"),
-        fileSizeMb: envLimit("CHAMP_EXEC_FILE_SIZE_MB"),
-      },
+      limits: executionLimitsFromEnv(timeoutMs, MAX_OUTPUT_BYTES),
       abortSignal: context.abortSignal,
       onOutput: (stream, text) => {
         if (stream === "stdout") context.reportProgress?.(text);

@@ -36,6 +36,8 @@ export interface OverlayHunk {
   removedOldLines: string[];
   /** The new lines (strings) added in this hunk. */
   addedNewLines: string[];
+  /** 0-based first line of this hunk in the old document. */
+  oldStartLine: number;
   /** 0-based first line of this hunk in the new document (for CodeLens placement). */
   newDocStartLine: number;
 }
@@ -176,6 +178,7 @@ export function computeHunks(
     // Collect contiguous changed block
     const removedOldLines: string[] = [];
     const addedNewLines: string[] = [];
+    const oldDocStartLine = oldIdx;
     const newDocStartLine = newIdx;
 
     while (editIdx < rawEdits.length && rawEdits[editIdx].type !== "equal") {
@@ -210,6 +213,7 @@ export function computeHunks(
         deletionPoint,
         removedOldLines,
         addedNewLines: [],
+        oldStartLine: oldDocStartLine,
         newDocStartLine: deletionPoint,
       });
     } else {
@@ -219,6 +223,7 @@ export function computeHunks(
         deletionPoint: removedOldLines.length > 0 ? newDocStartLine : undefined,
         removedOldLines,
         addedNewLines,
+        oldStartLine: oldDocStartLine,
         newDocStartLine,
       });
     }
@@ -228,9 +233,9 @@ export function computeHunks(
 }
 
 /**
- * Reconstruct file content by applying only accepted hunks.
- * Rejected hunks revert to old lines for their regions.
- * acceptedIndices is a Set<number> of 0-based hunk indices.
+ * Reconstruct file content by applying only accepted hunks directly at each
+ * hunk's recorded `oldStartLine` offset.
+ * Rejected hunks preserve the original lines for their regions.
  */
 export function applyOverlayHunks(
   oldContent: string,
@@ -239,94 +244,90 @@ export function applyOverlayHunks(
 ): string {
   if (hunks.length === 0) return oldContent;
 
-  const oldLinesArr = oldContent.split("\n");
-  // Reconstruct the full "new content" from hunks to use as the diff base
-  const newLinesArr = computeCurrentNewLines(oldContent, hunks);
-
-  const rawEdits = computeRawEdits(oldLinesArr, newLinesArr);
-
-  const newContent_lines: string[] = [];
-  let hunkIdx = 0;
-  let editI = 0;
-
-  while (editI < rawEdits.length) {
-    const edit = rawEdits[editI];
-    if (edit.type === "equal") {
-      newContent_lines.push(edit.line);
-      editI++;
-      continue;
-    }
-
-    if (hunkIdx >= hunks.length) {
-      // Safety: no more hunks but still edits — just copy
-      if (edit.type === "insert") newContent_lines.push(edit.line);
-      editI++;
-      continue;
-    }
-
-    const hunk = hunks[hunkIdx];
-    const accepted = acceptedIndices.has(hunk.index);
-
-    // Collect this entire hunk's edits
-    const hunkRemovedLines: string[] = [];
-    const hunkAddedLines: string[] = [];
-    while (editI < rawEdits.length && rawEdits[editI].type !== "equal") {
-      const e = rawEdits[editI];
-      if (e.type === "delete") {
-        hunkRemovedLines.push(e.line);
-      } else {
-        hunkAddedLines.push(e.line);
-      }
-      editI++;
-    }
-
-    if (accepted) {
-      // Apply hunk: use new lines
-      newContent_lines.push(...hunkAddedLines);
-    } else {
-      // Reject hunk: restore old lines
-      newContent_lines.push(...hunkRemovedLines);
-    }
-    hunkIdx++;
-  }
-
-  return newContent_lines.join("\n");
-}
-
-/**
- * Reconstruct the "current new lines" from old content + hunks (all accepted).
- * Used internally by applyOverlayHunks to get a consistent diff base.
- */
-function computeCurrentNewLines(
-  oldContent: string,
-  hunks: OverlayHunk[],
-): string[] {
   const oldLines = oldContent.split("\n");
   const result: string[] = [];
   let oldPos = 0;
 
   for (const hunk of hunks) {
-    if (hunk.removedOldLines.length > 0) {
-      // Scan forward from oldPos to find the first removed line
-      while (
-        oldPos < oldLines.length &&
-        oldLines[oldPos] !== hunk.removedOldLines[0]
-      ) {
+    const startLine = Math.max(
+      oldPos,
+      Math.min(hunk.oldStartLine, oldLines.length),
+    );
+    while (oldPos < startLine) {
+      result.push(oldLines[oldPos++]);
+    }
+
+    if (acceptedIndices.has(hunk.index)) {
+      oldPos = Math.min(oldPos + hunk.removedOldLines.length, oldLines.length);
+      result.push(...hunk.addedNewLines);
+    } else {
+      const endOld = Math.min(
+        oldPos + hunk.removedOldLines.length,
+        oldLines.length,
+      );
+      while (oldPos < endOld) {
         result.push(oldLines[oldPos++]);
       }
-      // Skip the removed lines
-      oldPos += hunk.removedOldLines.length;
     }
-    // Add new lines
-    result.push(...hunk.addedNewLines);
   }
 
-  // Copy remaining old lines
   while (oldPos < oldLines.length) {
     result.push(oldLines[oldPos++]);
   }
 
-  return result;
+  return result.join("\n");
+}
+
+export interface VerifiedHunkWriteDeps {
+  readDiskContent: () => Promise<string>;
+  getOpenEditorState?: () => { isDirty: boolean; text: string } | undefined;
+  writeDiskContent: (content: string) => Promise<void>;
+}
+
+export type VerifiedHunkWriteResult =
+  | { written: true; finalContent: string }
+  | { written: false; reason: string };
+
+/**
+ * Verify that neither the on-disk file nor an open editor buffer changed after
+ * `diff.newContent` was produced before writing the resolved hunk output.
+ */
+export async function writeResolvedHunksIfUnchanged(
+  diff: PendingFileDiff,
+  deps: VerifiedHunkWriteDeps,
+): Promise<VerifiedHunkWriteResult> {
+  const openDoc = deps.getOpenEditorState?.();
+  if (openDoc && (openDoc.isDirty || openDoc.text !== diff.newContent)) {
+    return {
+      written: false,
+      reason: "editor buffer changed after diff was created",
+    };
+  }
+
+  let diskContent: string;
+  try {
+    diskContent = await deps.readDiskContent();
+  } catch (err) {
+    return {
+      written: false,
+      reason: `unable to read current file before write: ${err instanceof Error ? err.message : String(err)}`,
+    };
+  }
+
+  if (diskContent !== diff.newContent) {
+    return {
+      written: false,
+      reason: "file on disk changed after diff was created",
+    };
+  }
+
+  const finalContent = applyOverlayHunks(
+    diff.oldContent,
+    diff.hunks,
+    diff.acceptedIndices,
+  );
+  await deps.writeDiskContent(finalContent);
+  return { written: true, finalContent };
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -838,44 +839,42 @@ export class DiffOverlayController
     if (!allResolved) return;
 
     const uri = vscode.Uri.file(filePath);
-    if (!opts.force) {
-      let currentContent: string | null = null;
-      const openDoc = vscode.workspace.textDocuments.find(
-        (d) => d.uri.fsPath === filePath,
+    if (opts.force) {
+      const finalContent = applyOverlayHunks(
+        diff.oldContent,
+        diff.hunks,
+        diff.acceptedIndices,
       );
-      if (openDoc) {
-        currentContent = openDoc.getText();
-      } else {
-        try {
+      const encoder = new TextEncoder();
+      await vscode.workspace.fs.writeFile(uri, encoder.encode(finalContent));
+    } else {
+      const outcome = await writeResolvedHunksIfUnchanged(diff, {
+        getOpenEditorState: () => {
+          const doc = (vscode.workspace.textDocuments ?? []).find(
+            (d) => d.uri.fsPath === filePath,
+          );
+          return doc
+            ? { isDirty: doc.isDirty, text: doc.getText() }
+            : undefined;
+        },
+        readDiskContent: async () => {
           const bytes = await vscode.workspace.fs.readFile(uri);
-          currentContent = new TextDecoder().decode(bytes);
-        } catch {
-          currentContent = null;
-        }
-      }
-      const expected = diff.expectedHash ?? sha256Text(diff.newContent);
-      if (currentContent === null || sha256Text(currentContent) !== expected) {
-        this._markConflict(
-          filePath,
-          diff,
-          currentContent === null
-            ? "Underlying file was deleted or is unreadable after the agent produced this diff."
-            : "Underlying file changed after the agent produced this diff; refused to silently overwrite concurrent edits.",
+          return new TextDecoder().decode(bytes);
+        },
+        writeDiskContent: async (content) => {
+          const encoder = new TextEncoder();
+          await vscode.workspace.fs.writeFile(uri, encoder.encode(content));
+        },
+      });
+
+      if (!outcome.written) {
+        this._markConflict(filePath, diff, outcome.reason);
+        vscode.window.showWarningMessage(
+          `Champ skipped applying hunk review to ${filePath} (${outcome.reason}) to avoid overwriting your edits.`,
         );
         return;
       }
     }
-
-    // Build final content: apply accepted hunks to oldContent, discard rejected.
-    const finalContent = applyOverlayHunks(
-      diff.oldContent,
-      diff.hunks,
-      diff.acceptedIndices,
-    );
-
-    // Write the file.
-    const encoder = new TextEncoder();
-    await vscode.workspace.fs.writeFile(uri, encoder.encode(finalContent));
 
     // Dispose decorations and remove from map.
     this._disposeDecorationsForFile(filePath);

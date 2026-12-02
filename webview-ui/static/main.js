@@ -2972,7 +2972,7 @@
             // Re-enable the Run button
             const pre = outputDiv.previousElementSibling;
             if (pre) {
-              const btn = pre.querySelector("button[title='Run this command in the workspace terminal']");
+              const btn = pre.querySelector("button[data-champ-run-btn='true']");
               if (btn) {
                 btn.disabled = false;
                 btn.textContent = '▶ Run';
@@ -3496,7 +3496,8 @@
 
       const btn = document.createElement('button');
       btn.textContent = '▶ Run';
-      btn.title = 'Run this command in the workspace terminal';
+      btn.setAttribute('data-champ-run-btn', 'true');
+      btn.title = 'Run this command (sandboxed only when OS isolation is active; otherwise runs with full user OS permissions)';
       btn.style.cssText = [
         'position:absolute',
         'top:4px',

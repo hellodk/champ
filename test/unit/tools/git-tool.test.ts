@@ -197,6 +197,36 @@ describe("git-tool", () => {
       expect(result.output).toContain("required");
     });
 
+    it("should pass requested files to GitUtils.createCommit to avoid committing unrelated staged changes", async () => {
+      (context.requestApproval as ReturnType<typeof vi.fn>).mockResolvedValue(
+        true,
+      );
+      const GitUtils = GitUtilsModule.GitUtils as unknown as {
+        stageFiles: ReturnType<typeof vi.fn>;
+        createCommit: ReturnType<typeof vi.fn>;
+      };
+
+      const result = await gitTool.execute(
+        {
+          action: "git_commit",
+          message: "fix: scoped commit",
+          files: ["src/a.ts", "src/b.ts"],
+        },
+        context,
+      );
+
+      expect(result.success).toBe(true);
+      expect(GitUtils.stageFiles).toHaveBeenCalledWith("/test-workspace", [
+        "src/a.ts",
+        "src/b.ts",
+      ]);
+      expect(GitUtils.createCommit).toHaveBeenCalledWith(
+        "/test-workspace",
+        "fix: scoped commit",
+        ["src/a.ts", "src/b.ts"],
+      );
+    });
+
     it("should require files to commit", async () => {
       const result = await gitTool.execute(
         {
