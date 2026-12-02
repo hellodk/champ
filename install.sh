@@ -96,7 +96,13 @@ if (actual !== first) {
 }
 NODE
 
-mkdir -p "$PREFIX/bin" "$PREFIX/pnpm-global"
+GLOBAL_DIR="$PREFIX/pnpm-global"
+BIN_DIR="$PREFIX/bin"
+BACKUP_DIR="$GLOBAL_DIR.rollback"
+FAILED_DIR="$GLOBAL_DIR.failed"
+HAD_INSTALL=0
+
+mkdir -p "$BIN_DIR"
 
 if command -v pnpm >/dev/null 2>&1; then
   PNPM_CMD=(pnpm)
@@ -107,12 +113,52 @@ else
   exit 1
 fi
 
-PATH="$PREFIX/bin:$PATH" "${PNPM_CMD[@]}" add -g \
-  --global-dir "$PREFIX/pnpm-global" \
-  --global-bin-dir "$PREFIX/bin" \
-  "$TMP/$PKG"
+rollback_install() {
+  if [ "$HAD_INSTALL" -eq 1 ]; then
+    rm -rf "$FAILED_DIR"
+    if [ -e "$GLOBAL_DIR" ]; then
+      mv "$GLOBAL_DIR" "$FAILED_DIR"
+    fi
+    if [ -e "$BACKUP_DIR" ]; then
+      mv "$BACKUP_DIR" "$GLOBAL_DIR"
+    fi
+    rm -rf "$FAILED_DIR"
+    echo "champ install: rolled back to previous installation" >&2
+  fi
+}
 
-export PATH="$PREFIX/bin:$PATH"
+rm -rf "$BACKUP_DIR"
+if [ -e "$GLOBAL_DIR" ]; then
+  HAD_INSTALL=1
+  mv "$GLOBAL_DIR" "$BACKUP_DIR"
+fi
+
+if ! PATH="$BIN_DIR:$PATH" "${PNPM_CMD[@]}" add -g \
+  --global-dir "$GLOBAL_DIR" \
+  --global-bin-dir "$BIN_DIR" \
+  "$TMP/$PKG"; then
+  rollback_install
+  exit 1
+fi
+
+CHAMP_BIN="$BIN_DIR/champ"
+if [ ! -e "$CHAMP_BIN" ]; then
+  echo "champ install: expected binary missing at $CHAMP_BIN" >&2
+  rollback_install
+  exit 1
+fi
+
+REPORTED_RAW="$("$CHAMP_BIN" --version 2>/dev/null || true)"
+REPORTED_VER="$(node -e 'const m=/\bv?(\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?)\b/.exec((process.argv[1]||"").trim()); process.stdout.write(m?m[1]:"")' "$REPORTED_RAW")"
+if [ "$REPORTED_VER" != "$VER" ]; then
+  echo "champ install: installed version mismatch (expected $VER, got ${REPORTED_RAW:-<empty>})" >&2
+  rollback_install
+  exit 1
+fi
+
+rm -rf "$BACKUP_DIR"
+
+export PATH="$BIN_DIR:$PATH"
 hash -r 2>/dev/null || true
-echo "champ install: installed to $PREFIX/bin/champ" >&2
-"$PREFIX/bin/champ" --version
+echo "champ install: installed to $CHAMP_BIN" >&2
+printf '%s\n' "$REPORTED_RAW"

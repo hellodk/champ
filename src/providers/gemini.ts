@@ -33,6 +33,33 @@ function normalizeArguments(value: unknown): Record<string, unknown> {
     : {};
 }
 
+function nextChunkWithAbort<T>(
+  iterator: AsyncIterator<T>,
+  signal?: AbortSignal,
+): Promise<IteratorResult<T>> {
+  if (!signal) return iterator.next();
+  if (signal.aborted) {
+    return Promise.reject(new Error("Request aborted"));
+  }
+  return new Promise<IteratorResult<T>>((resolve, reject) => {
+    const onAbort = (): void => {
+      void iterator.return?.().catch(() => undefined);
+      reject(new Error("Request aborted"));
+    };
+    signal.addEventListener("abort", onAbort, { once: true });
+    iterator.next().then(
+      (res) => {
+        signal.removeEventListener("abort", onAbort);
+        resolve(res);
+      },
+      (err) => {
+        signal.removeEventListener("abort", onAbort);
+        reject(err);
+      },
+    );
+  });
+}
+
 export class GeminiProvider implements LLMProvider {
   readonly name = "gemini";
   readonly config: LLMProviderConfig;
@@ -123,7 +150,13 @@ export class GeminiProvider implements LLMProvider {
         ? { contents, systemInstruction }
         : { contents };
 
-      const result = await model.generateContentStream(request as never);
+      const requestOptions = options?.abortSignal
+        ? { signal: options.abortSignal }
+        : undefined;
+      const result = await model.generateContentStream(
+        request as never,
+        requestOptions,
+      );
 
       if (!result || !result.stream) {
         yield { type: "done", usage: { inputTokens: 0, outputTokens: 0 } };
@@ -134,13 +167,18 @@ export class GeminiProvider implements LLMProvider {
       let outputTokens = 0;
       let cachedTokens = 0;
 
-      for await (const chunk of result.stream as AsyncIterable<
-        Record<string, unknown>
-      >) {
+      const iterator = (
+        result.stream as AsyncIterable<Record<string, unknown>>
+      )[Symbol.asyncIterator]();
+      while (true) {
         if (options?.abortSignal?.aborted) {
+          await iterator.return?.().catch(() => undefined);
           yield { type: "error", error: "Request aborted" };
           break;
         }
+        const step = await nextChunkWithAbort(iterator, options?.abortSignal);
+        if (step.done) break;
+        const chunk = step.value;
 
         // Each chunk has a `candidates` array with content parts.
         const candidates = chunk.candidates as

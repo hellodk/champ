@@ -72,7 +72,6 @@ export const gitTool: Tool = {
     required: ["action"],
   },
   requiresApproval: true,
-
   requiresApprovalFor(args: Record<string, unknown>): boolean {
     const action = args.action as string;
     return action !== "git_status" && action !== "git_diff";
@@ -266,21 +265,23 @@ async function handleGitCommit(
       };
     }
 
-    // Request approval before making changes
-    const approved = await context.requestApproval(
-      `Create commit with message: "${message}"`,
-      {
-        type: "command",
-        content: `git add -- ${files.join(" ")}\ngit commit --only -m "${message}" -- ${files.join(" ")}`,
-        label: "Files to commit",
-      },
-    );
+    // Request approval only when not already gated/approved by ToolRegistry.
+    if (!context.approvedByRegistry) {
+      const approved = await context.requestApproval(
+        `Create commit with message: "${message}"`,
+        {
+          type: "command",
+          content: `git add -- ${files.join(" ")}\ngit commit --only -m "${message}" -- ${files.join(" ")}`,
+          label: "Files to commit (isolated from other staged changes)",
+        },
+      );
 
-    if (!approved) {
-      return {
-        success: false,
-        output: "Commit creation denied by user",
-      };
+      if (!approved) {
+        return {
+          success: false,
+          output: "Commit creation denied by user",
+        };
+      }
     }
 
     // Stage the requested files (so new untracked files are known to git) and
@@ -351,21 +352,23 @@ async function handleGitCreatePR(
       };
     }
 
-    // Request approval before creating PR
-    const approved = await context.requestApproval(
-      `Create pull request on ${remote.owner}/${remote.repo}`,
-      {
-        type: "command",
-        content: `Create Pull Request:\nTitle: ${title}\nBase: ${base}\nHead: ${head}\n\nDescription:\n${description}`,
-        label: "PR details",
-      },
-    );
+    // Request approval only when not already gated/approved by ToolRegistry.
+    if (!context.approvedByRegistry) {
+      const approved = await context.requestApproval(
+        `Create pull request on ${remote.owner}/${remote.repo}`,
+        {
+          type: "command",
+          content: `Create Pull Request:\nTitle: ${title}\nBase: ${base}\nHead: ${head}\n\nDescription:\n${description}`,
+          label: "PR details",
+        },
+      );
 
-    if (!approved) {
-      return {
-        success: false,
-        output: "Pull request creation denied by user",
-      };
+      if (!approved) {
+        return {
+          success: false,
+          output: "Pull request creation denied by user",
+        };
+      }
     }
 
     // Create GitHub API client

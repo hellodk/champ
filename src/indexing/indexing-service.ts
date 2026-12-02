@@ -41,6 +41,10 @@ export interface IndexingStats extends ReindexResult {
   filesIndexed: number;
   chunksIndexed: number;
   embeddingModel: string;
+  /** False when embeddings succeeded but persisting the index to disk failed. */
+  persisted?: boolean;
+  /** Disk persistence error message when `persisted === false`. */
+  persistenceError?: string;
 }
 
 export type IndexingLifecycleState =
@@ -492,6 +496,35 @@ export class IndexingService {
     } catch (err) {
       persistError = failureReason(err);
       console.warn(`Champ: could not persist index: ${persistError}`);
+      (await this.embeddingService?.saveCache?.()) ?? Promise.resolve();
+      const existingFileCount =
+        typeof (this.vectorStore as { filePaths?: () => string[] }).filePaths ===
+        "function"
+          ? this.vectorStore.filePaths().length
+          : 0;
+      this.setStatus({
+        state: "persistence_failed",
+        detail: persistError,
+        filesIndexed: existingFileCount,
+      });
+      return {
+        ...result,
+        indexed: 0,
+        failed: Math.max(result.failed, 1),
+        failures: [
+          ...result.failures,
+          {
+            filePath: this.relativeKey(this.indexCachePath()),
+            chunkIndex: 0,
+            reason: `index persistence failed: ${persistError}`,
+          },
+        ],
+        filesIndexed: 0,
+        chunksIndexed: 0,
+        embeddingModel: this.embeddingModelId!,
+        persisted: false,
+        persistenceError: persistError,
+      };
     }
 
     // Await both to prevent races with dispose().
@@ -516,6 +549,7 @@ export class IndexingService {
       filesIndexed,
       chunksIndexed: result.indexed,
       embeddingModel: this.embeddingModelId!,
+      persisted: true,
     };
   }
 

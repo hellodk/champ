@@ -2958,6 +2958,9 @@
       case 'teamRunSnapshot':
         window.dispatchEvent(new CustomEvent('champ:teamUpdate', { detail: msg }));
         break;
+      case 'hunkResolutionResult':
+        window.dispatchEvent(new CustomEvent('champ:hunkResolutionResult', { detail: msg }));
+        break;
       case 'memoryBadge':
         updateMemoryBadge(msg.count);
         break;

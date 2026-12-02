@@ -64,6 +64,14 @@ export async function executeIndexWorkspaceCommand(
           return;
         }
 
+        if (stats.persisted === false) {
+          await deps.showError(
+            `Champ: indexing failed: could not persist index: ${stats.persistenceError ?? "unknown error"}`,
+          );
+          deps.refreshStatus(null);
+          return;
+        }
+
         progress.report({
           message: `Indexed ${stats.filesIndexed} files, ${stats.chunksIndexed} chunks`,
         });

@@ -294,5 +294,67 @@ describe("browser tool", () => {
       expect(browserTool.requiresApproval).toBeDefined();
       expect(typeof browserTool.execute).toBe("function");
     });
+
+    it("skips approval for read-only screenshot and close actions while prompting for navigation and input", () => {
+      expect(browserTool.requiresApprovalFor?.({ action: "screenshot" })).toBe(
+        false,
+      );
+      expect(browserTool.requiresApprovalFor?.({ action: "close" })).toBe(
+        false,
+      );
+      expect(browserTool.requiresApprovalFor?.({ action: "goto" })).toBe(true);
+      expect(browserTool.requiresApprovalFor?.({ action: "click" })).toBe(true);
+      expect(browserTool.requiresApprovalFor?.({ action: "type" })).toBe(true);
+    });
+
+    it("isolates browser adapters per sessionId so concurrent sessions do not close each other", async () => {
+      const adapterA = {
+        protocol: "webdriver" as const,
+        navigate: vi.fn().mockResolvedValue(undefined),
+        click: vi.fn().mockResolvedValue(undefined),
+        type: vi.fn().mockResolvedValue(undefined),
+        screenshot: vi.fn().mockResolvedValue("a"),
+        close: vi.fn().mockResolvedValue(undefined),
+      };
+      const adapterB = {
+        protocol: "webdriver" as const,
+        navigate: vi.fn().mockResolvedValue(undefined),
+        click: vi.fn().mockResolvedValue(undefined),
+        type: vi.fn().mockResolvedValue(undefined),
+        screenshot: vi.fn().mockResolvedValue("b"),
+        close: vi.fn().mockResolvedValue(undefined),
+      };
+      createBrowserAdapter
+        .mockReturnValueOnce(adapterA)
+        .mockReturnValueOnce(adapterB);
+
+      await browserTool.execute(
+        { action: "goto", url: "https://example.com" },
+        { ...context, sessionId: "session-a" },
+      );
+      await browserTool.execute(
+        { action: "goto", url: "https://example.org" },
+        { ...context, sessionId: "session-b" },
+      );
+
+      await browserTool.execute(
+        { action: "close" },
+        { ...context, sessionId: "session-a" },
+      );
+
+      expect(adapterA.close).toHaveBeenCalledTimes(1);
+      expect(adapterB.close).not.toHaveBeenCalled();
+
+      await browserTool.execute(
+        { action: "screenshot" },
+        { ...context, sessionId: "session-b" },
+      );
+      expect(adapterB.screenshot).toHaveBeenCalledTimes(1);
+
+      await browserTool.execute(
+        { action: "close" },
+        { ...context, sessionId: "session-b" },
+      );
+    });
   });
 });

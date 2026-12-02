@@ -67,7 +67,8 @@ describe("executeIndexWorkspaceCommand", () => {
   it("reports a missing embedding model without claiming success", async () => {
     const initialize = vi.fn(async () => null);
     const { deps } = harness({
-      getService: () => ({ initialize, getEmbeddingModel: () => null }) as never,
+      getService: () =>
+        ({ initialize, getEmbeddingModel: () => null }) as never,
     });
 
     await executeIndexWorkspaceCommand(deps);
@@ -84,9 +85,7 @@ describe("executeIndexWorkspaceCommand", () => {
 
     await executeIndexWorkspaceCommand(deps);
 
-    expect(deps.showWarning).toHaveBeenCalledWith(
-      "Champ: no workspace open.",
-    );
+    expect(deps.showWarning).toHaveBeenCalledWith("Champ: no workspace open.");
     expect(deps.refreshStatus).toHaveBeenCalledWith(null);
   });
 
@@ -106,6 +105,34 @@ describe("executeIndexWorkspaceCommand", () => {
     expect(deps.showError).toHaveBeenCalledWith(
       "Champ: indexing failed: embedding provider offline",
     );
+    expect(deps.refreshStatus).toHaveBeenCalledWith(null);
+  });
+
+  it("exposes index persistence failures as errors in the UI", async () => {
+    const { deps } = harness({
+      getService: () =>
+        ({
+          initialize: vi.fn(async () => ({
+            attempted: 2,
+            indexed: 0,
+            failed: 1,
+            failures: [],
+            filesIndexed: 0,
+            chunksIndexed: 0,
+            embeddingModel: "nomic-embed-text",
+            persisted: false,
+            persistenceError: "EACCES: permission denied",
+          })),
+          getEmbeddingModel: () => "nomic-embed-text",
+        }) as never,
+    });
+
+    await executeIndexWorkspaceCommand(deps);
+
+    expect(deps.showError).toHaveBeenCalledWith(
+      expect.stringContaining("EACCES: permission denied"),
+    );
+    expect(deps.showInformation).not.toHaveBeenCalled();
     expect(deps.refreshStatus).toHaveBeenCalledWith(null);
   });
 });

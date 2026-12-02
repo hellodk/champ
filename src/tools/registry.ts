@@ -400,19 +400,75 @@ export function validateToolArgs(tool: Tool, args: unknown): string | null {
   if (args === null || typeof args !== "object" || Array.isArray(args)) {
     return "expected a JSON object of named arguments";
   }
-  const record = args as Record<string, unknown>;
-  for (const req of params.required ?? []) {
-    if (!(req in record)) {
-      return `missing required argument "${req}"`;
+  return validateSchemaObject(
+    params as unknown as SchemaNode,
+    args as Record<string, unknown>,
+    "",
+  );
+}
+
+interface SchemaNode {
+  type?: string;
+  enum?: unknown[];
+  properties?: Record<string, SchemaNode>;
+  required?: string[];
+  items?: SchemaNode;
+}
+
+function validateSchemaObject(
+  schema: SchemaNode,
+  record: Record<string, unknown>,
+  prefix: string,
+): string | null {
+  for (const req of schema.required ?? []) {
+    if (!(req in record) || record[req] === undefined) {
+      return `missing required argument "${prefix ? `${prefix}.${req}` : req}"`;
     }
   }
   for (const [key, value] of Object.entries(record)) {
-    const expected = params.properties?.[key]?.type;
-    if (!expected) {
+    const propSchema = schema.properties?.[key];
+    if (!propSchema) {
       continue; // unknown extra properties are tolerated
     }
-    if (!jsonTypeMatches(expected, value)) {
-      return `argument "${key}" must be of type ${expected}`;
+    const label = prefix ? `${prefix}.${key}` : key;
+    const err = validateSchemaValue(propSchema, value, label);
+    if (err) return err;
+  }
+  return null;
+}
+
+function validateSchemaValue(
+  schema: SchemaNode,
+  value: unknown,
+  label: string,
+): string | null {
+  if (value === undefined) return null;
+  if (schema.type && !jsonTypeMatches(schema.type, value)) {
+    return `argument "${label}" must be of type ${schema.type}`;
+  }
+  if (Array.isArray(schema.enum) && !schema.enum.includes(value)) {
+    return `argument "${label}" must be one of: ${schema.enum.join(", ")}`;
+  }
+  if (
+    schema.type === "object" &&
+    value !== null &&
+    typeof value === "object" &&
+    !Array.isArray(value)
+  ) {
+    return validateSchemaObject(
+      schema,
+      value as Record<string, unknown>,
+      label,
+    );
+  }
+  if (schema.type === "array" && Array.isArray(value) && schema.items) {
+    for (let i = 0; i < value.length; i++) {
+      const itemErr = validateSchemaValue(
+        schema.items,
+        value[i],
+        `${label}[${i}]`,
+      );
+      if (itemErr) return itemErr;
     }
   }
   return null;
@@ -561,15 +617,24 @@ export class ToolRegistry {
       };
     }
 
-    const actionRequiresApproval =
-      typeof resolvedTool.requiresApprovalFor === "function"
-        ? resolvedTool.requiresApprovalFor(args, context)
-        : resolvedTool.requiresApproval;
-
     // Permission profiles are an operator-set floor. This gate runs before
     // policy rules and approval prompts so neither a model instruction, a
     // project policy file nor `--yes` can grant a state-changing tool in a
     // read-only session.
+    let requiresApprovalForCall: boolean;
+    try {
+      requiresApprovalForCall =
+        typeof resolvedTool.requiresApprovalFor === "function"
+          ? resolvedTool.requiresApprovalFor(args, context)
+          : resolvedTool.requiresApproval;
+    } catch (err) {
+      const message = err instanceof Error ? err.message : String(err);
+      return {
+        success: false,
+        output: `Invalid arguments for tool "${name}": ${message}`,
+      };
+    }
+
     const profileGate = evaluateProfileGate(
       context.permissionProfile,
       resolvedTool,
@@ -586,12 +651,16 @@ export class ToolRegistry {
       };
     }
 
+    const toolWithCallApproval =
+      requiresApprovalForCall === resolvedTool.requiresApproval
+        ? resolvedTool
+        : { ...resolvedTool, requiresApproval: requiresApprovalForCall };
     const policyDecision = evaluatePolicy(
       name,
-      resolvedTool,
+      toolWithCallApproval,
       args,
       context,
-      actionRequiresApproval,
+      requiresApprovalForCall,
     );
     if (policyDecision?.decision === "DENY") {
       return {
@@ -614,7 +683,7 @@ export class ToolRegistry {
 
     if (
       context.headless &&
-      actionRequiresApproval &&
+      requiresApprovalForCall &&
       policyDecision?.decision !== "ALLOW"
     ) {
       return {
@@ -629,11 +698,20 @@ export class ToolRegistry {
     const needsApproval =
       profileGate.decision === "ASK" ||
       policyDecision?.decision === "ASK" ||
-      (actionRequiresApproval &&
+      (requiresApprovalForCall &&
         context.permissionProfile !== "autonomous" &&
         policyDecision?.decision !== "ALLOW");
     if (needsApproval) {
-      const preview = resolvedTool.getPreview?.(args, context);
+      let preview: import("./types").ToolPreview | undefined;
+      try {
+        preview = resolvedTool.getPreview?.(args, context);
+      } catch (err) {
+        const message = err instanceof Error ? err.message : String(err);
+        return {
+          success: false,
+          output: `Invalid arguments for tool "${name}" preview: ${message}`,
+        };
+      }
       const approved = await context.requestApproval(
         `Tool "${name}" wants to execute with args: ${JSON.stringify(args, null, 2)}`,
         preview,
@@ -651,9 +729,18 @@ export class ToolRegistry {
     // the tool touches disk. Failure fails closed — no mutation is attempted
     // without a recovery point.
     if (context.onBeforeMutation && resolvedTool.mutationPaths) {
-      const paths = resolvedTool
-        .mutationPaths(args)
-        .filter((p) => typeof p === "string" && p.length > 0);
+      let paths: string[];
+      try {
+        paths = resolvedTool
+          .mutationPaths(args)
+          .filter((p) => typeof p === "string" && p.length > 0);
+      } catch (err) {
+        const message = err instanceof Error ? err.message : String(err);
+        return {
+          success: false,
+          output: `Invalid arguments for tool "${name}" paths: ${message}`,
+        };
+      }
       if (paths.length > 0) {
         try {
           await context.onBeforeMutation(paths);
@@ -667,8 +754,12 @@ export class ToolRegistry {
       }
     }
 
+    const execContext: ToolExecutionContext = requiresApprovalForCall
+      ? { ...context, approvedByRegistry: true }
+      : context;
+
     try {
-      const result = await resolvedTool.execute(args, context);
+      const result = await resolvedTool.execute(args, execContext);
       const postHook = await runHooks(
         "PostToolUse",
         { tool: name, args, workspaceRoot: context.workspaceRoot },

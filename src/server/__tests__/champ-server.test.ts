@@ -343,6 +343,43 @@ describe("ChampServer", () => {
       expect(raw).toMatch(/event: done/);
       expect(raw).toMatch(/"status":"completed"/);
     });
+
+    it.each(["stopped", "partial", "budget_exhausted"] as const)(
+      "emits done event and closes when run reaches %s",
+      async (terminalStatus) => {
+        let callCount = 0;
+        onGetRun.mockImplementation(async () => {
+          callCount++;
+          return callCount === 1
+            ? { status: "running" }
+            : { status: terminalStatus };
+        });
+
+        const events = await new Promise<string[]>((resolve, reject) => {
+          const collected: string[] = [];
+          const req = http.request(
+            {
+              hostname: "127.0.0.1",
+              port,
+              path: `/run/test-${terminalStatus}/stream`,
+              method: "GET",
+              headers: { Authorization: `Bearer ${token}` },
+            },
+            (res) => {
+              res.setEncoding("utf-8");
+              res.on("data", (chunk: string) => collected.push(chunk));
+              res.on("end", () => resolve(collected));
+            },
+          );
+          req.on("error", reject);
+          req.end();
+        });
+
+        const raw = events.join("");
+        expect(raw).toMatch(/event: done/);
+        expect(raw).toContain(`"status":"${terminalStatus}"`);
+      },
+    );
   });
 
   // ---- Clean stop ----

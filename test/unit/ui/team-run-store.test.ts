@@ -103,4 +103,32 @@ describe("TeamRunStore", () => {
     const runs = await store.loadAll();
     expect(runs).toEqual([]);
   });
+
+  it("persists failed run state with error message via persistRejectedTeamRun", async () => {
+    const { persistRejectedTeamRun } = await import("@/ui/team-run-store");
+    vi.mocked(fs.readFile).mockRejectedValue(
+      Object.assign(new Error("ENOENT"), { code: "ENOENT" }),
+    );
+
+    const failedState = await persistRejectedTeamRun(store, {
+      runId: "run-rejected",
+      team: {
+        name: "review-team",
+        description: "Review",
+        execution: { mode: "sequential" },
+        agents: [],
+      } as any,
+      userRequest: "audit everything",
+      startTime: 1000,
+      error: new Error("Provider rate limit exceeded"),
+    });
+
+    expect(failedState.status).toBe("failed");
+    expect(failedState.error).toBe("Provider rate limit exceeded");
+    expect(fs.writeFile).toHaveBeenCalledWith(
+      expect.stringContaining("run-rejected.json"),
+      expect.stringContaining("Provider rate limit exceeded"),
+      "utf-8",
+    );
+  });
 });

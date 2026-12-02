@@ -1604,7 +1604,11 @@ async function main(): Promise<number> {
     getIndexingService: indexingService
       ? async () => {
           const stats = await indexingService.initialize();
-          if (stats) {
+          if (stats?.persisted === false) {
+            process.stderr.write(
+              `[rag] failed to persist index: ${stats.persistenceError ?? "unknown error"}\n`,
+            );
+          } else if (stats) {
             process.stderr.write(
               `[rag] indexed ${stats.chunksIndexed} chunks with ${stats.embeddingModel}\n`,
             );

@@ -198,4 +198,6 @@ export interface TeamRunState {
   pauseRequested?: boolean;
   filesChanged: string[];
   mode: TeamExecutionMode;
+  /** Terminal error details when a run fails unexpectedly. */
+  error?: string;
 }

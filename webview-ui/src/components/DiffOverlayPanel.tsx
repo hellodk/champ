@@ -16,9 +16,10 @@ const selectedFileIndexSignal = signal<number>(0);
 
 /** Host-confirmed batch id; hunk state must never outlive its batch. */
 export const currentBatchId = signal<string>("");
-export const hunkResolutions = signal<Map<string, "accepted" | "rejected">>(
-  new Map(),
-);
+export const hunkResolutions = signal<
+  Map<string, "pending" | "accepted" | "rejected">
+>(new Map());
+export const hunkErrors = signal<Map<string, string>>(new Map());
 export const conflictsSignal = signal<Map<string, DiffConflictState>>(
   new Map(),
 );
@@ -39,10 +40,16 @@ function saveReviewState(): void {
       window.sessionStorage.removeItem(STORAGE_KEY);
       return;
     }
+    const settledResolutions: Array<[string, "accepted" | "rejected"]> = [];
+    for (const [k, v] of hunkResolutions.value.entries()) {
+      if (v === "accepted" || v === "rejected") {
+        settledResolutions.push([k, v]);
+      }
+    }
     const payload: PersistedWebviewDiffState = {
       batchId: currentBatchId.value,
       edits: editsSignal.value,
-      resolutions: [...hunkResolutions.value.entries()],
+      resolutions: settledResolutions,
       conflicts: [...conflictsSignal.value.entries()],
     };
     window.sessionStorage.setItem(STORAGE_KEY, JSON.stringify(payload));
@@ -92,6 +99,7 @@ window.addEventListener("champ:editSummary", (e: Event) => {
     currentBatchId.value = msg.batchId ?? `legacy-${++legacyBatchCounter}`;
     hunkResolutions.value = new Map();
     conflictsSignal.value = new Map();
+    hunkErrors.value = new Map();
     editsSignal.value = msg.edits;
     selectedFileIndexSignal.value = 0; // reset to first file on new batch
     saveReviewState();
@@ -115,6 +123,48 @@ window.addEventListener("champ:diffConflict", (e: Event) => {
     detectedAt: msg.detectedAt ?? new Date().toISOString(),
   });
   conflictsSignal.value = next;
+  saveReviewState();
+});
+
+window.addEventListener("champ:hunkResolutionResult", (e: Event) => {
+  const msg = (
+    e as CustomEvent<{
+      filePath: string;
+      line: number;
+      hunkIndex?: number;
+      batchId?: string;
+      status: "accepted" | "rejected" | "failed";
+      reason?: string;
+    }>
+  ).detail;
+  if (!msg || typeof msg.filePath !== "string") return;
+  const batchId = msg.batchId ?? currentBatchId.value;
+  if (batchId !== currentBatchId.value) return;
+
+  let resolvedIndex = msg.hunkIndex;
+  if (resolvedIndex === undefined) {
+    const edit = editsSignal.value.find((item) => item.path === msg.filePath);
+    if (edit) {
+      const matched = splitHunks(edit.oldContent, edit.newContent).find(
+        (h) => h.newDocStartLine === msg.line,
+      );
+      resolvedIndex = matched?.index;
+    }
+  }
+  if (resolvedIndex === undefined) return;
+
+  const key = hunkStateKey(batchId, msg.filePath, resolvedIndex);
+  const nextRes = new Map(hunkResolutions.value);
+  const nextErr = new Map(hunkErrors.value);
+  if (msg.status === "accepted" || msg.status === "rejected") {
+    nextRes.set(key, msg.status);
+    nextErr.delete(key);
+  } else {
+    nextRes.delete(key);
+    nextErr.set(key, msg.reason ?? "Host failed to apply hunk");
+  }
+  hunkResolutions.value = nextRes;
+  hunkErrors.value = nextErr;
   saveReviewState();
 });
 
@@ -189,29 +239,32 @@ function HunkRow({
 }): JSX.Element {
   const key = hunkStateKey(currentBatchId.value, edit.path, hunk.index);
   const resolution = hunkResolutions.value.get(key);
+  const errorMessage = hunkErrors.value.get(key);
 
-  function handleAccept(): void {
+  function sendResolution(type: "acceptHunkAtLine" | "rejectHunkAtLine"): void {
+    const nextRes = new Map(hunkResolutions.value);
+    nextRes.set(key, "pending");
+    hunkResolutions.value = nextRes;
+
+    const nextErr = new Map(hunkErrors.value);
+    nextErr.delete(key);
+    hunkErrors.value = nextErr;
+
     getVsCode().postMessage({
-      type: "acceptHunkAtLine",
+      type,
       filePath: edit.path,
       line: hunk.newDocStartLine,
+      hunkIndex: hunk.index,
+      batchId: currentBatchId.value,
     });
-    const next = new Map(hunkResolutions.value);
-    next.set(key, "accepted");
-    hunkResolutions.value = next;
-    saveReviewState();
+  }
+
+  function handleAccept(): void {
+    sendResolution("acceptHunkAtLine");
   }
 
   function handleReject(): void {
-    getVsCode().postMessage({
-      type: "rejectHunkAtLine",
-      filePath: edit.path,
-      line: hunk.newDocStartLine,
-    });
-    const next = new Map(hunkResolutions.value);
-    next.set(key, "rejected");
-    hunkResolutions.value = next;
-    saveReviewState();
+    sendResolution("rejectHunkAtLine");
   }
 
   return (
@@ -256,6 +309,11 @@ function HunkRow({
             </button>
           </>
         )}
+        {resolution === "pending" && (
+          <span style="font-size:11px; color:var(--vscode-descriptionForeground);">
+            Applying…
+          </span>
+        )}
         {resolution === "accepted" && (
           <span style="font-size:11px; color:var(--vscode-terminal-ansiGreen);">
             Accepted
@@ -267,6 +325,11 @@ function HunkRow({
           </span>
         )}
       </div>
+      {errorMessage && (
+        <div style="font-size:11px; color:var(--vscode-editorError-foreground); margin-bottom:4px;">
+          {errorMessage}
+        </div>
+      )}
       <pre style="margin:0; font-size:11px; overflow-x:auto;">
         {hunk.removedLines.map((l, i) => (
           <div
