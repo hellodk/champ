@@ -31,19 +31,18 @@ describe("release automation", () => {
       /if: \$\{\{ github\.event_name == 'push' && !startsWith\(github\.event\.head_commit\.message, 'chore\(release\):'\) \}\}/,
     );
     expect(workflow).toContain(
-      "ref: ${{ needs.version.outputs.sha || github.event.pull_request.merge_commit_sha || github.sha }}",
+      "ref: ${{ github.event.inputs.ref || needs.version.outputs.sha || github.event.pull_request.merge_commit_sha || github.sha }}",
     );
     expect(workflow).toContain("name: Plan next version");
     expect(workflow).toContain("name: Build and publish release");
   });
 
-  it("skips publishing when the tag already exists", () => {
+  it("skips publishing only when a non-draft release has every required asset", () => {
     expect(workflow).toContain(
       "name: Skip if this release is already published",
     );
-    expect(workflow).toContain(
-      'git ls-remote --exit-code --tags origin "refs/tags/${TAG}"',
-    );
+    expect(workflow).toContain("gh release view");
+    expect(workflow).toContain("isDraft,assets");
     expect(workflow).toContain("steps.publish_skip.outputs.skip != 'true'");
   });
 
@@ -100,12 +99,20 @@ describe("release automation", () => {
     expect(workflow).toContain("p.version !== process.env.NEXT");
   });
 
-  it("publishes both artifacts from the master commit", () => {
+  it("publishes both artifacts atomically from the master commit without duplicate asset basenames", () => {
     expect(workflow).toContain('git tag "$TAG" "$SHA"');
     expect(workflow).toContain('git push origin "$TAG"');
     expect(workflow).toContain(
-      'gh release create "${TAG}" "$VSIX" "$TGZ" "${TGZ}.sha256" "${TGZ}.sha256.sig"',
+      'gh release create "${TAG}" "$VSIX" "$TGZ" "${TGZ}.sha256" "${TGZ}.sha256.sig" install.sh',
     );
+    expect(workflow).not.toMatch(
+      /gh release (create|upload)[^\n]*scripts\/install\.sh/,
+    );
+    expect(workflow).toContain("--draft");
+    expect(workflow).toContain(
+      'gh release edit "${TAG}" --draft=false --latest',
+    );
+    expect(workflow).toContain("crypto.verify");
     expect(workflow).toContain("--generate-notes");
   });
 

@@ -51,10 +51,11 @@ variables → Actions before enabling automated releases.
    and sign that file into `.sha256.sig` with the `RELEASE_SIGNING_KEY` secret.
 4. Verify `node dist/cli.js --version` equals `champ <version>` and that
    `package.json` matches.
-5. Tag the master commit `v<version>`, push the tag, and create a GitHub release
-   titled `Champ v<version>` with the assets: `champ-<version>.vsix`,
-   `champ-cli-<version>.tgz`, `champ-cli-<version>.tgz.sha256` and
-   `champ-cli-<version>.tgz.sha256.sig`.
+5. Tag the master commit `v<version>` (idempotently verifying it matches the
+   target SHA), upload the assets to a draft GitHub release (`champ-<version>.vsix`,
+   `champ-cli-<version>.tgz`, `champ-cli-<version>.tgz.sha256`,
+   `champ-cli-<version>.tgz.sha256.sig`, and `install.sh`), and promote the
+   release once all assets succeed.
 
 Nothing is published from a release branch. Both artifacts come from the master
 commit that contains the version bump.
@@ -65,9 +66,9 @@ Events from a merge performed with `GITHUB_TOKEN` are suppressed, so neither a
 master push nor the version PR's `closed` event can be relied on. The version
 job waits for the PR to merge and passes the merged commit to the publish job in
 the same workflow run. A `pull_request` trigger, a master push of a
-`chore(release):` commit, and `workflow_dispatch` are recovery paths. An
-existing tag makes any later trigger skip the publish, so a release is never
-duplicated.
+`chore(release):` commit, and `workflow_dispatch` are recovery paths. A release
+is skipped only once a non-draft GitHub release exists with every required
+asset, so incomplete/failed uploads self-heal on re-run.
 
 To recover a missed publish, run the workflow manually from the Actions tab or:
 
