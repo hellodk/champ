@@ -2,20 +2,25 @@
  * generate_diagram tool: writes a Mermaid diagram to a Markdown file.
  *
  * Accepts raw Mermaid source (no fencing) and wraps it in a ```mermaid
- * code block under an H1 heading. The output file is always written
- * inside the workspace root; absolute paths that escape the root are
- * rejected.
+ * code block under an H1 heading. Uses the shared transactional workspace-file
+ * helper so realpath containment, overwrite checks, staged edits, and
+ * checkpoints apply consistently.
  */
-import * as path from "path";
-import * as fs from "fs/promises";
 import type { Tool, ToolExecutionContext, ToolResult } from "./types";
-import { resolveInWorkspace } from "../utils/workspace-path";
+import {
+  buildGeneratedFilePreview,
+  writeGeneratedWorkspaceFile,
+} from "./staged-file-write";
 
 export const generateDiagramTool: Tool = {
   name: "generate_diagram",
   description:
-    "Write a Mermaid diagram to a Markdown file. Provide the Mermaid source code in `content` (no fencing — the tool adds it). Supported types: flowchart, sequenceDiagram, classDiagram, erDiagram, gantt, pie, gitgraph.",
+    "Write a Mermaid diagram to a Markdown file. Provide the Mermaid source code in `content` (no fencing — the tool adds it). Supported types: flowchart, sequenceDiagram, classDiagram, erDiagram, gantt, pie, gitgraph. Fails if the file already exists unless overwrite is true.",
   requiresApproval: true,
+  mutationPaths: (args) =>
+    typeof args.filename === "string" && args.filename.trim()
+      ? [args.filename]
+      : [],
   parameters: {
     type: "object",
     properties: {
@@ -46,62 +51,44 @@ export const generateDiagramTool: Tool = {
         description:
           "The Mermaid diagram source (without the ```mermaid fencing)",
       },
+      overwrite: {
+        type: "boolean",
+        description:
+          "Whether to overwrite if the file already exists (default: false)",
+      },
     },
     required: ["filename", "title", "diagramType", "content"],
+  },
+
+  getPreview(args: Record<string, unknown>) {
+    const filename = String(args.filename ?? "diagram.md");
+    const title = String(args.title ?? "");
+    const diagramType = String(args.diagramType ?? "");
+    const content = String(args.content ?? "");
+    const markdown = `# ${title}\n\n\`\`\`mermaid\n${diagramType}\n${content}\n\`\`\`\n`;
+    return buildGeneratedFilePreview(`Write diagram: ${filename}`, markdown);
   },
 
   async execute(
     args: Record<string, unknown>,
     ctx: ToolExecutionContext,
   ): Promise<ToolResult> {
-    const { filename, title, diagramType, content } = args as {
+    const { filename, title, diagramType, content, overwrite } = args as {
       filename: string;
       title: string;
       diagramType: string;
       content: string;
+      overwrite?: boolean;
     };
-
-    if (!ctx.workspaceRoot || ctx.workspaceRoot.trim() === "") {
-      return {
-        success: false,
-        output:
-          "No workspace folder is open. Open a folder in VS Code first before generating diagrams.",
-      };
-    }
-
-    // Resolve against workspaceRoot with realpath / symlink containment checks.
-    const fullPath =
-      typeof filename === "string" && filename.trim() !== ""
-        ? resolveInWorkspace(ctx.workspaceRoot, filename)
-        : null;
-
-    if (!fullPath || fullPath === path.resolve(ctx.workspaceRoot)) {
-      return {
-        success: false,
-        output: `Path "${filename}" is outside the workspace — not allowed.`,
-      };
-    }
-
-    await fs.mkdir(path.dirname(fullPath), { recursive: true });
 
     const markdown = `# ${title}\n\n\`\`\`mermaid\n${diagramType}\n${content}\n\`\`\`\n`;
-    await fs.writeFile(fullPath, markdown, "utf-8");
-
-    // Verify the file was actually written before claiming success.
-    try {
-      await fs.access(fullPath);
-    } catch {
-      return {
-        success: false,
-        output: `generate_diagram: file write appeared to succeed but ${filename} is not readable. Check disk space and permissions.`,
-      };
-    }
-
-    ctx.reportProgress(`Diagram written to ${filename}`);
-    return {
-      success: true,
-      output: `Mermaid diagram written to ${filename}`,
-      metadata: { filesCreated: [fullPath] },
-    };
+    return writeGeneratedWorkspaceFile({
+      toolName: "generate_diagram",
+      filename,
+      content: markdown,
+      overwrite: overwrite === true,
+      successLabel: "Mermaid diagram",
+      context: ctx,
+    });
   },
 };

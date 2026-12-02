@@ -95,12 +95,18 @@ export function isMutatingTool(
   args?: Record<string, unknown>,
   context?: ToolExecutionContext,
 ): boolean {
-  if (args && typeof tool.requiresApprovalFor === "function") {
-    return tool.requiresApprovalFor(args, context);
+  const approvalNeeded =
+    args && typeof tool.requiresApprovalFor === "function"
+      ? tool.requiresApprovalFor(args, context)
+      : tool.requiresApproval === true;
+  if (approvalNeeded) return true;
+  if (typeof tool.mutationPaths !== "function") return false;
+  if (!args) return true;
+  try {
+    return tool.mutationPaths(args).length > 0;
+  } catch {
+    return true;
   }
-  return (
-    tool.requiresApproval === true || typeof tool.mutationPaths === "function"
-  );
 }
 
 export interface ProfileGateResult {

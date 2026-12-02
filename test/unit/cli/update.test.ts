@@ -23,7 +23,7 @@ interface RecordedCall {
   cwd: string;
 }
 
-type InstallBehavior = "ok" | "fail" | "wrong-version";
+type InstallBehavior = "ok" | "fail" | "wrong-version" | "missing-bin";
 
 function makeHarness(overrides: {
   installedVersion?: string;
@@ -122,8 +122,12 @@ function makeHarness(overrides: {
         path.join(moduleDir, "package.json"),
         JSON.stringify({ name: "champ", version }),
       );
-      fs.mkdirSync(binDir, { recursive: true });
-      fs.writeFileSync(path.join(binDir, "champ"), "#!/bin/sh\n");
+      if (behavior !== "missing-bin") {
+        fs.mkdirSync(binDir, { recursive: true });
+        fs.writeFileSync(path.join(binDir, "champ"), "#!/bin/sh\n");
+      } else {
+        fs.rmSync(path.join(binDir, "champ"), { force: true });
+      }
       return "";
     }
     if (file.endsWith(path.join("bin", "champ"))) {
@@ -632,8 +636,12 @@ describe("released tarball updates", () => {
     }
   });
 
-  it("reports up to date when stable release matches installed version", async () => {
-    const h = makeHarness({ publicKeyPem, installedVersion: "2.2.0" });
+  it("reports up to date when stable release matches installed version and commit", async () => {
+    const h = makeHarness({
+      publicKeyPem,
+      installedVersion: "2.2.0",
+      installedCommit: "9999999abcdef1234567890abcdef1234567890ab",
+    });
     const release = signedReleaseFetch("2.2.0", key);
     try {
       const code = await runUpdateCommand(
@@ -650,6 +658,71 @@ describe("released tarball updates", () => {
       expect(h.calls.some((c) => c.args[0] === "clone")).toBe(false);
     } finally {
       h.cleanup();
+    }
+  });
+
+  it("checks default branch and updates when stable release matches version but installedCommit is behind", async () => {
+    const h = makeHarness({
+      publicKeyPem,
+      installedVersion: "2.2.0",
+      installedCommit: "1111111abcdef1234567890abcdef1234567890ab",
+      remoteSha: "9999999abcdef1234567890abcdef1234567890ab",
+      remoteVersion: "2.2.1",
+    });
+    const release = signedReleaseFetch("2.2.0", key);
+    try {
+      const code = await runUpdateCommand(
+        { check: false, force: false },
+        { ...h.deps, fetchFn: release.fetchFn },
+      );
+      expect(code, h.err.join("")).toBe(0);
+      expect(h.calls.some((c) => c.args[0] === "clone")).toBe(true);
+      expect(h.out.join("")).toContain("Updated champ: 2.2.0 -> 2.2.1.");
+    } finally {
+      h.cleanup();
+    }
+  });
+
+  it("rolls back if installed champ binary is missing or reports non-exact version match", async () => {
+    const missingBin = makeHarness({
+      publicKeyPem,
+      installedVersion: "2.0.2",
+      installBehavior: "missing-bin",
+    });
+    const release = signedReleaseFetch("2.2.0", key);
+    try {
+      const code = await runUpdateCommand(
+        { check: false, force: false },
+        { ...missingBin.deps, fetchFn: release.fetchFn },
+      );
+      expect(code).toBe(1);
+      expect(missingBin.err.join("")).toContain("installed binary missing at");
+      expect(missingBin.err.join("")).toContain("rolled back");
+    } finally {
+      missingBin.cleanup();
+    }
+
+    const mismatch = makeHarness({
+      publicKeyPem,
+      installedVersion: "2.0.2",
+      execImpl: (call) => {
+        if (call.file.endsWith(path.join("bin", "champ"))) {
+          return "champ 2.2.0-rc1\n";
+        }
+        return undefined;
+      },
+    });
+    const release2 = signedReleaseFetch("2.2.0", key);
+    try {
+      const code = await runUpdateCommand(
+        { check: false, force: false },
+        { ...mismatch.deps, fetchFn: release2.fetchFn },
+      );
+      expect(code).toBe(1);
+      expect(mismatch.err.join("")).toContain("installed version mismatch");
+      expect(mismatch.err.join("")).toContain("rolled back");
+    } finally {
+      mismatch.cleanup();
     }
   });
 

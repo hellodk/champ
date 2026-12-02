@@ -6,6 +6,8 @@
  * extension and CLI ship no browser binary and no mandatory browser package.
  */
 
+import { validatePublicHttpUrlAsync } from "../utils/url-guard";
+
 const PLAYWRIGHT_MODULE = "playwright";
 const W3C_ELEMENT_KEY = "element-6066-11e4-a52e-4f735466cecf";
 const DEFAULT_WEBDRIVER_URL = "http://127.0.0.1:4444";
@@ -89,6 +91,15 @@ interface PlaywrightPage {
   click(selector: string): Promise<unknown>;
   fill(selector: string, text: string): Promise<unknown>;
   close(): Promise<unknown>;
+  url?(): string;
+  route?(
+    url: string,
+    handler: (route: {
+      request(): { url(): string };
+      continue(): Promise<void>;
+      abort(errorCode?: string): Promise<void>;
+    }) => Promise<void> | void,
+  ): Promise<void>;
 }
 
 interface PlaywrightBrowser {
@@ -526,6 +537,20 @@ class PlaywrightAdapter implements BrowserAdapter {
     }
     this.browser = await browserType.launch({ headless: true });
     this.page = await this.browser.newPage();
+    if (typeof this.page.route === "function") {
+      // Guard redirects and subresource fetches against private/loopback SSRF.
+      await this.page.route("**/*", async (route) => {
+        const reqUrl = route.request().url();
+        if (/^https?:\/\//i.test(reqUrl)) {
+          const verdict = await validatePublicHttpUrlAsync(reqUrl);
+          if (!verdict.ok) {
+            await route.abort("blockedbyclient");
+            return;
+          }
+        }
+        await route.continue();
+      });
+    }
     return this.page;
   }
 
@@ -535,6 +560,14 @@ class PlaywrightAdapter implements BrowserAdapter {
   ): Promise<void> {
     const page = await this.ensurePage();
     await page.goto(url);
+    const landed = typeof page.url === "function" ? page.url() : undefined;
+    if (landed && /^https?:\/\//i.test(landed)) {
+      const verdict = await validatePublicHttpUrlAsync(landed);
+      if (!verdict.ok) {
+        await page.goto("about:blank").catch(() => undefined);
+        throw new Error(`Redirect to blocked URL rejected: ${verdict.reason}`);
+      }
+    }
     void options;
   }
 

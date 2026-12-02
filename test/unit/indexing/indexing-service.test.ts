@@ -135,4 +135,50 @@ describe("IndexingService.search minSimilarity", () => {
     const results = await svc.search("query");
     expect(results).toHaveLength(0);
   });
+
+  it("reports persistence failure instead of claiming success when replaceIndexFiles fails", async () => {
+    const fs = await import("node:fs");
+    const os = await import("node:os");
+    const path = await import("node:path");
+    const tmpRoot = fs.mkdtempSync(
+      path.join(os.tmpdir(), "champ-idx-persist-"),
+    );
+    try {
+      fs.writeFileSync(
+        path.join(tmpRoot, "sample.ts"),
+        "export function hello() { return 42; }\n",
+        "utf-8",
+      );
+      const svc = new IndexingService(
+        tmpRoot,
+        mockSmartRouter as never,
+        mockConfig as never,
+      );
+      const inner = svc as unknown as Record<string, unknown>;
+      inner["isReady"] = () => true;
+      inner["embeddingService"] = {
+        embed: vi.fn().mockResolvedValue(new Float32Array([0.1, 0.2])),
+        saveCache: vi.fn().mockResolvedValue(undefined),
+      };
+      vi.spyOn(
+        svc as unknown as { replaceIndexFiles: () => Promise<void> },
+        "replaceIndexFiles",
+      ).mockRejectedValueOnce(new Error("SQLITE_FULL: disk full"));
+      inner["vectorStore"] = {
+        replaceAll: vi.fn(),
+        filePaths: vi.fn(() => []),
+        getStats: async () => ({ fileCount: 0, chunkCount: 0 }),
+      };
+
+      const stats = await svc.indexWorkspace();
+      expect(stats.persisted).toBe(false);
+      expect(stats.persistenceError).toContain("SQLITE_FULL");
+      expect(stats.filesIndexed).toBe(0);
+      expect(stats.chunksIndexed).toBe(0);
+      expect(stats.indexed).toBe(0);
+      expect(stats.failed).toBeGreaterThanOrEqual(1);
+    } finally {
+      fs.rmSync(tmpRoot, { recursive: true, force: true });
+    }
+  });
 });

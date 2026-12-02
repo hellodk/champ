@@ -76,6 +76,101 @@ describe("GeminiProvider", () => {
     );
   });
 
+  it("passes abortSignal into generateContentStream and cancels stalled stream reads", async () => {
+    const { GoogleGenerativeAI } = await import("@google/generative-ai");
+    const generateContentStream = vi.fn();
+    (
+      GoogleGenerativeAI as unknown as ReturnType<typeof vi.fn>
+    ).mockImplementationOnce(() => ({
+      getGenerativeModel: () => ({ generateContentStream }),
+    }));
+
+    const localProvider = new GeminiProvider({
+      provider: "gemini",
+      model: "gemini-2.0-flash",
+      apiKey: "test-key",
+      maxTokens: 4096,
+      temperature: 0.7,
+    });
+
+    // 1) Signal is forwarded to generateContentStream and aborts while connecting.
+    const connectController = new AbortController();
+    generateContentStream.mockImplementationOnce(
+      (_req: unknown, reqOpts?: { signal?: AbortSignal }) =>
+        new Promise((_resolve, reject) => {
+          expect(reqOpts?.signal).toBe(connectController.signal);
+          reqOpts?.signal?.addEventListener("abort", () => {
+            reject(new Error("Request aborted during connect"));
+          });
+        }),
+    );
+
+    const connectDeltas: StreamDelta[] = [];
+    const connectPromise = (async () => {
+      for await (const delta of localProvider.chat(
+        [{ role: "user", content: "Hello" }],
+        { abortSignal: connectController.signal },
+      )) {
+        connectDeltas.push(delta);
+      }
+    })();
+    connectController.abort();
+    await connectPromise;
+    expect(
+      connectDeltas.some(
+        (d) => d.type === "error" && d.error.includes("aborted"),
+      ),
+    ).toBe(true);
+
+    // 2) Signal also aborts a stalled stream waiting for the next chunk.
+    const streamController = new AbortController();
+    let iteratorReturned = false;
+    generateContentStream.mockResolvedValueOnce({
+      stream: {
+        [Symbol.asyncIterator]() {
+          let step = 0;
+          return {
+            next: () => {
+              step++;
+              if (step === 1) {
+                return Promise.resolve({
+                  done: false,
+                  value: {
+                    candidates: [{ content: { parts: [{ text: "hi" }] } }],
+                  },
+                });
+              }
+              return new Promise(() => {}); // stalled forever
+            },
+            return: () => {
+              iteratorReturned = true;
+              return Promise.resolve({ done: true, value: undefined });
+            },
+          };
+        },
+      },
+    });
+
+    const streamDeltas: StreamDelta[] = [];
+    const streamPromise = (async () => {
+      for await (const delta of localProvider.chat(
+        [{ role: "user", content: "Hello" }],
+        { abortSignal: streamController.signal },
+      )) {
+        streamDeltas.push(delta);
+        if (delta.type === "text") {
+          streamController.abort();
+        }
+      }
+    })();
+    await streamPromise;
+    expect(iteratorReturned).toBe(true);
+    expect(streamDeltas.some((d) => d.type === "text" && d.text === "hi")).toBe(
+      true,
+    );
+    expect(streamDeltas.some((d) => d.type === "error")).toBe(true);
+  });
+
   it("should count tokens", () => {
     const count = provider.countTokens("Hello, world!");
     expect(count).toBeGreaterThan(0);

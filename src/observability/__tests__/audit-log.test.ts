@@ -321,4 +321,30 @@ describe("AuditLog", () => {
   it("closeSync() before initialize() does not throw", () => {
     expect(() => auditLog.closeSync()).not.toThrow();
   });
+
+  // ── cross-process locking & permissions ───────────────────────────────────
+
+  it("maintains valid hash chain across concurrent AuditLog instances and enforces 0o600 mode", async () => {
+    const second = new AuditLog(tmpDir, () => {});
+    await Promise.all([auditLog.initialize(), second.initialize()]);
+
+    try {
+      auditLog.record("tool_call", "from-window-a");
+      second.record("tool_call", "from-window-b");
+      auditLog.record("file_edit", "from-window-a-2");
+      second.record("file_edit", "from-window-b-2");
+      await Promise.all([auditLog.close(), second.close()]);
+
+      const verification = await auditLog.verify();
+      expect(verification.valid).toBe(true);
+      expect(verification.totalEntries).toBe(4);
+
+      if (process.platform !== "win32") {
+        const mode = fs.statSync(auditLog.logPath).mode & 0o777;
+        expect(mode).toBe(0o600);
+      }
+    } finally {
+      second.closeSync();
+    }
+  });
 });

@@ -111,4 +111,44 @@ describe("generate_diagram tool", () => {
       await fs.rm(base, { recursive: true, force: true });
     }
   });
+
+  it("rejects dangling symlinks pointing outside workspace and requires overwrite=true when file exists", async () => {
+    const danglingLink = path.join(os.tmpdir(), "test-diagram-dangling.md");
+    await fs
+      .symlink("/nonexistent-outside-root/secret.md", danglingLink)
+      .catch(() => {});
+    try {
+      const symlinkResult = await generateDiagramTool.execute(
+        {
+          filename: "test-diagram-dangling.md",
+          title: "T",
+          diagramType: "flowchart",
+          content: "A-->B",
+        },
+        ctx,
+      );
+      expect(symlinkResult.success).toBe(false);
+      expect(symlinkResult.output).toMatch(
+        /escapes workspace|not allowed|symlink/i,
+      );
+    } finally {
+      await fs.unlink(danglingLink).catch(() => {});
+    }
+
+    await fs.writeFile(outFile, "# Old", "utf-8");
+    const blocked = await generateDiagramTool.execute(
+      {
+        filename: "test-diagram.md",
+        title: "New",
+        diagramType: "flowchart",
+        content: "A-->B",
+      },
+      ctx,
+    );
+    expect(blocked.success).toBe(false);
+    expect(blocked.output).toContain("already exists");
+    expect(
+      generateDiagramTool.mutationPaths?.({ filename: "arch.md" }),
+    ).toEqual(["arch.md"]);
+  });
 });

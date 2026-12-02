@@ -421,6 +421,21 @@ function resolveInstallPrefix(
   );
 }
 
+function extractNormalizedVersion(raw: string): string | null {
+  const match = /\bv?(\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?)\b/.exec(raw.trim());
+  return match ? match[1] : null;
+}
+
+function versionsMatchExactly(
+  reportedOutput: string,
+  targetVersion: string,
+): boolean {
+  const reported = extractNormalizedVersion(reportedOutput);
+  const target = extractNormalizedVersion(targetVersion);
+  if (!reported || !target) return false;
+  return compareSemver(reported, target) === 0 && reported === target;
+}
+
 function resolvePnpmCommand(exec: ExecFn, cwd: string): string[] {
   try {
     exec("pnpm", ["--version"], { cwd });
@@ -493,13 +508,14 @@ function installWithRollback(input: GlobalInstallInput): void {
       opts,
     );
     const binary = path.join(binDir, "champ");
-    if (exists(binary)) {
-      const version = exec(binary, ["--version"], opts);
-      if (!version.includes(targetVersion)) {
-        throw new Error(
-          `installed version mismatch: ${version.trim() || "(no output)"}`,
-        );
-      }
+    if (!exists(binary)) {
+      throw new Error(`installed binary missing at ${binary}`);
+    }
+    const version = exec(binary, ["--version"], opts);
+    if (!versionsMatchExactly(version, targetVersion)) {
+      throw new Error(
+        `installed version mismatch: expected ${targetVersion}, got ${version.trim() || "(no output)"}`,
+      );
     }
     if (hadInstall) rm(backupDir, { recursive: true, force: true });
     const shadowing = findShadowingBinary(binary, env, exists);
@@ -585,6 +601,7 @@ export async function runUpdateCommand(
 
   // Stable updates install the exact artifact built and published by CI.
   // An explicit --ref is the edge channel: build the requested git ref locally.
+  let matchedReleaseTag: string | null = null;
   if (options.ref === undefined) {
     const githubRepo = parseGithubRepo(repoUrl);
     if (githubRepo) {
@@ -621,10 +638,7 @@ export async function runUpdateCommand(
       }
 
       if (target && sameVersion && !options.force) {
-        stdout(
-          `Already up to date: champ ${currentVersion} (${target.tag}). No download needed.\n`,
-        );
-        return 0;
+        matchedReleaseTag = target.tag;
       }
 
       if (
@@ -721,6 +735,12 @@ export async function runUpdateCommand(
   try {
     exec("git", ["--version"], { cwd: packageRoot });
   } catch {
+    if (matchedReleaseTag) {
+      stdout(
+        `Already up to date: champ ${currentVersion} (${matchedReleaseTag}). No download needed.\n`,
+      );
+      return 0;
+    }
     stderr("champ: missing required tool 'git' on PATH.\n");
     return 1;
   }
@@ -741,6 +761,12 @@ export async function runUpdateCommand(
       .find(Boolean);
     remoteFullSha = firstLine ? firstLine.split(/\s+/)[0] : "";
   } catch (err) {
+    if (matchedReleaseTag) {
+      stdout(
+        `Already up to date: champ ${currentVersion} (${matchedReleaseTag}). No download needed.\n`,
+      );
+      return 0;
+    }
     stderr(`champ: failed to query ${repoUrl}: ${formatExecError(err)}\n`);
     return 1;
   }
@@ -752,13 +778,9 @@ export async function runUpdateCommand(
   const remoteShortSha = remoteFullSha.slice(0, 7);
   stderr(`champ: target    ${targetRef} (${remoteShortSha})\n`);
 
-  if (
-    !options.check &&
-    !options.force &&
-    sameCommitPrefix(currentCommit, remoteFullSha)
-  ) {
+  if (!options.force && sameCommitPrefix(currentCommit, remoteFullSha)) {
     stdout(
-      `Already up to date: champ ${currentVersion} (${remoteShortSha}). No download needed.\n`,
+      `Already up to date: champ ${currentVersion} (${matchedReleaseTag ?? remoteShortSha}). No download needed.\n`,
     );
     return 0;
   }
@@ -800,6 +822,13 @@ export async function runUpdateCommand(
     const commitKnown = Boolean(currentCommit && currentCommit !== "unknown");
     const sameCommit =
       commitKnown && sameCommitPrefix(currentCommit, remoteFullSha);
+
+    if (!options.force && matchedReleaseTag && versionCmp < 0) {
+      stdout(
+        `Already up to date: champ ${currentVersion} (${matchedReleaseTag}). No download needed.\n`,
+      );
+      return 0;
+    }
 
     if (options.check) {
       if (versionCmp > 0) {

@@ -44,4 +44,63 @@ describe("browser tool SSRF guard", () => {
     expect(result.output).toMatch(/scheme|http/i);
     expect(chromium.launch).not.toHaveBeenCalled();
   });
+
+  it("blocks Playwright page.route requests and redirects targeting loopback/private URLs", async () => {
+    const { createBrowserAdapter } = await import("@/tools/browser-adapters");
+    let registeredRouteHandler:
+      | ((route: {
+          request(): { url(): string };
+          continue(): Promise<void>;
+          abort(errorCode?: string): Promise<void>;
+        }) => Promise<void>)
+      | undefined;
+
+    const pageMock = {
+      route: vi.fn(
+        async (_pattern: string, handler: typeof registeredRouteHandler) => {
+          registeredRouteHandler = handler;
+        },
+      ),
+      goto: vi.fn(async () => undefined),
+      url: vi.fn(() => "http://127.0.0.1:8080/internal"),
+      screenshot: vi.fn(),
+      click: vi.fn(),
+      fill: vi.fn(),
+      close: vi.fn(),
+    };
+
+    const adapter = createBrowserAdapter(
+      {
+        protocol: "playwright",
+        webdriverUrl: "http://127.0.0.1:4444",
+        playwrightBrowser: "chromium",
+        capabilities: {},
+        timeoutMs: 5000,
+      },
+      {
+        importPlaywright: async () => ({
+          chromium: {
+            launch: async () => ({
+              newPage: async () => pageMock,
+              close: async () => undefined,
+            }),
+          },
+        }),
+      },
+    );
+
+    await expect(
+      adapter.navigate("https://93.184.216.34/start"),
+    ).rejects.toThrow(/Blocked redirect|loopback|private|Blocked/i);
+
+    const abortMock = vi.fn().mockResolvedValue(undefined);
+    const continueMock = vi.fn().mockResolvedValue(undefined);
+    await registeredRouteHandler?.({
+      request: () => ({ url: () => "http://169.254.169.254/latest/meta-data" }),
+      abort: abortMock,
+      continue: continueMock,
+    });
+    expect(abortMock).toHaveBeenCalledWith("blockedbyclient");
+    expect(continueMock).not.toHaveBeenCalled();
+  });
 });
