@@ -158,6 +158,155 @@ fi
 
 rm -rf "$BACKUP_DIR"
 
+node <<'NODE' "$PREFIX" "$CHAMP_BIN"
+const fs = require("node:fs");
+const path = require("node:path");
+
+const [prefix, installedBin] = process.argv.slice(2);
+const targetDir = path.dirname(path.resolve(installedBin));
+const targetReal = (() => {
+  try {
+    return fs.realpathSync(installedBin);
+  } catch {
+    return path.resolve(installedBin);
+  }
+})();
+
+const sameDir = (a, b) => {
+  if (a === b) return true;
+  try {
+    return fs.realpathSync(a) === fs.realpathSync(b);
+  } catch {
+    return false;
+  }
+};
+
+const pkgName = (dir) => {
+  try {
+    return JSON.parse(fs.readFileSync(path.join(dir, "package.json"), "utf8")).name;
+  } catch {
+    return null;
+  }
+};
+
+const isSafeModule = (dir) =>
+  fs.existsSync(dir) && !fs.existsSync(path.join(dir, ".git")) && pkgName(dir) === "champ";
+
+const isChampBin = (binPath, hasMod) => {
+  if (!fs.existsSync(binPath) || sameDir(path.dirname(binPath), targetDir)) return false;
+  let resolved = path.resolve(binPath);
+  try {
+    resolved = fs.realpathSync(binPath);
+  } catch {
+    // use lexical path
+  }
+  if (resolved === targetReal) return false;
+  if (hasMod) return true;
+  try {
+    const st = fs.lstatSync(binPath);
+    if (st.isSymbolicLink()) {
+      const link = fs.readlinkSync(binPath);
+      return /(?:node_modules\/champ|pnpm-global|dist\/cli\.js|\/bin\/champ)/i.test(link) ||
+        /node_modules\/champ/i.test(resolved);
+    }
+    if (st.isFile() && st.size > 0 && st.size <= 8192) {
+      const text = fs.readFileSync(binPath, "utf8");
+      return /(?:node_modules\/+champ|pnpm-global|dist\/+cli\.js|\bexec\s+[^\r\n]*\/champ\b)/i.test(text);
+    }
+  } catch {
+    return false;
+  }
+  return false;
+};
+
+const auto = [];
+const manual = [];
+const seen = new Set();
+const addUnique = (arr, p) => {
+  const r = path.resolve(p);
+  if (seen.has(r)) return;
+  seen.add(r);
+  arr.push(r);
+};
+
+for (const mod of [
+  path.join(prefix, "lib", "node_modules", "champ"),
+  path.join(prefix, "node_modules", "champ"),
+]) {
+  if (isSafeModule(mod)) addUnique(auto, mod);
+}
+
+const seenDirs = new Set();
+for (const entry of (process.env.PATH || "").split(path.delimiter)) {
+  const dir = entry.trim();
+  if (!dir) continue;
+  const resolvedDir = path.resolve(dir);
+  if (seenDirs.has(resolvedDir) || sameDir(resolvedDir, targetDir)) continue;
+  seenDirs.add(resolvedDir);
+
+  const binPath = path.join(resolvedDir, "champ");
+  const entryPrefix =
+    path.basename(resolvedDir) === "bin" ? path.dirname(resolvedDir) : resolvedDir;
+  const mods = [];
+  if (!sameDir(entryPrefix, prefix)) {
+    for (const candidate of [
+      path.join(entryPrefix, "lib", "node_modules", "champ"),
+      path.join(entryPrefix, "node_modules", "champ"),
+      path.join(entryPrefix, "pnpm-global", "5", "node_modules", "champ"),
+    ]) {
+      if (isSafeModule(candidate)) mods.push(candidate);
+    }
+  }
+  if (fs.existsSync(binPath)) {
+    if (isChampBin(binPath, mods.length > 0)) addUnique(auto, binPath);
+    else addUnique(manual, binPath);
+  }
+  for (const mod of mods) addUnique(auto, mod);
+}
+
+const removed = [];
+for (const item of auto) {
+  try {
+    fs.rmSync(item, { recursive: true, force: true });
+    removed.push(item);
+  } catch {
+    manual.push(item);
+  }
+}
+
+if (removed.length > 0) {
+  console.error("champ install: removed previous installation item(s):");
+  for (const item of removed) console.error(`  - ${item}`);
+}
+
+let shadow = null;
+for (const entry of (process.env.PATH || "").split(path.delimiter)) {
+  const dir = entry.trim();
+  if (!dir) continue;
+  const resolvedDir = path.resolve(dir);
+  if (sameDir(resolvedDir, targetDir)) break;
+  const candidate = path.join(resolvedDir, "champ");
+  if (fs.existsSync(candidate)) {
+    shadow = candidate;
+    break;
+  }
+}
+
+const quote = (s) => (/^[A-Za-z0-9_./:=+-]+$/.test(s) ? s : `'${s.replace(/'/g, "'\\''")}'`);
+const uniqManual = [...new Set(shadow && !manual.includes(path.resolve(shadow)) ? [path.resolve(shadow), ...manual] : manual)];
+if (shadow) {
+  console.error(`champ install: warning: ${shadow} appears earlier on PATH than ${installedBin}.`);
+}
+if (uniqManual.length > 0) {
+  console.error("champ install: remove the previous installation item(s) manually:");
+  console.error(`  rm -rf ${uniqManual.map(quote).join(" ")}`);
+}
+if (shadow) {
+  console.error(`champ install: or put ${targetDir} ahead of it on PATH:`);
+  console.error(`  export PATH="${targetDir}:$PATH"`);
+}
+NODE
+
 export PATH="$BIN_DIR:$PATH"
 hash -r 2>/dev/null || true
 echo "champ install: installed to $CHAMP_BIN" >&2

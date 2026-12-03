@@ -812,6 +812,120 @@ describe("released tarball updates", () => {
       expect(code, h.err.join("")).toBe(0);
       expect(h.err.join("")).toContain("appears earlier on PATH");
       expect(h.err.join("")).toContain(shadowingBin);
+      expect(h.err.join("")).toContain(
+        "remove the previous installation item(s) manually",
+      );
+      expect(h.err.join("")).toContain(
+        process.platform === "win32" ? "$env:Path" : "export PATH=",
+      );
+    } finally {
+      h.cleanup();
+    }
+  });
+
+  it("cleans verified previous installation binaries and stale npm/pnpm module directories", async () => {
+    const h = makeHarness({ publicKeyPem });
+    const release = signedReleaseFetch("2.2.0", key);
+    const oldPrefix = path.join(h.root, "pi-node", "node-v22");
+    const oldBinDir = path.join(oldPrefix, "bin");
+    const oldBin = path.join(oldBinDir, "champ");
+    const oldNpmMod = path.join(oldPrefix, "lib", "node_modules", "champ");
+    const samePrefixOldNpmMod = path.join(
+      h.prefix,
+      "lib",
+      "node_modules",
+      "champ",
+    );
+    const foreignMod = path.join(oldPrefix, "lib", "node_modules", "other-pkg");
+
+    fs.mkdirSync(oldBinDir, { recursive: true });
+    fs.writeFileSync(
+      oldBin,
+      `#!/bin/sh\nexec ${path.join(h.prefix, "bin", "champ")} "$@"\n`,
+    );
+    fs.mkdirSync(oldNpmMod, { recursive: true });
+    fs.writeFileSync(
+      path.join(oldNpmMod, "package.json"),
+      JSON.stringify({ name: "champ", version: "2.8.5" }),
+    );
+    fs.mkdirSync(samePrefixOldNpmMod, { recursive: true });
+    fs.writeFileSync(
+      path.join(samePrefixOldNpmMod, "package.json"),
+      JSON.stringify({ name: "champ", version: "2.0.0" }),
+    );
+    fs.mkdirSync(foreignMod, { recursive: true });
+    fs.writeFileSync(
+      path.join(foreignMod, "package.json"),
+      JSON.stringify({ name: "other-pkg", version: "1.0.0" }),
+    );
+
+    try {
+      const code = await runUpdateCommand(
+        { check: false, force: false },
+        {
+          ...h.deps,
+          env: {
+            ...h.deps.env,
+            PATH: `${oldBinDir}${path.delimiter}${path.join(h.prefix, "bin")}`,
+          },
+          fetchFn: release.fetchFn,
+        },
+      );
+      expect(code, h.err.join("")).toBe(0);
+      expect(fs.existsSync(oldBin)).toBe(false);
+      expect(fs.existsSync(oldNpmMod)).toBe(false);
+      expect(fs.existsSync(samePrefixOldNpmMod)).toBe(false);
+      expect(fs.existsSync(foreignMod)).toBe(true);
+      expect(h.err.join("")).toContain("removed previous installation item(s)");
+      expect(h.err.join("")).not.toContain("appears earlier on PATH");
+    } finally {
+      h.cleanup();
+    }
+  });
+
+  it("prints exact cleanup commands when automatic removal fails", async () => {
+    const h = makeHarness({ publicKeyPem });
+    const release = signedReleaseFetch("2.2.0", key);
+    const oldPrefix = path.join(h.root, "locked-node");
+    const oldBinDir = path.join(oldPrefix, "bin");
+    const oldBin = path.join(oldBinDir, "champ");
+    const oldNpmMod = path.join(oldPrefix, "lib", "node_modules", "champ");
+
+    fs.mkdirSync(oldBinDir, { recursive: true });
+    fs.writeFileSync(oldBin, "#!/bin/sh\necho champ\n");
+    fs.mkdirSync(oldNpmMod, { recursive: true });
+    fs.writeFileSync(
+      path.join(oldNpmMod, "package.json"),
+      JSON.stringify({ name: "champ", version: "2.8.5" }),
+    );
+
+    try {
+      const code = await runUpdateCommand(
+        { check: false, force: false },
+        {
+          ...h.deps,
+          env: {
+            ...h.deps.env,
+            PATH: `${oldBinDir}${path.delimiter}${path.join(h.prefix, "bin")}`,
+          },
+          rmSync: (target, opts) => {
+            if (target.startsWith(oldPrefix)) {
+              throw new Error("EACCES: permission denied");
+            }
+            fs.rmSync(target, opts);
+          },
+          fetchFn: release.fetchFn,
+        },
+      );
+      expect(code, h.err.join("")).toBe(0);
+      expect(fs.existsSync(oldBin)).toBe(true);
+      expect(fs.existsSync(oldNpmMod)).toBe(true);
+      expect(h.err.join("")).toContain("appears earlier on PATH");
+      expect(h.err.join("")).toContain(oldBin);
+      expect(h.err.join("")).toContain(oldNpmMod);
+      expect(h.err.join("")).toContain(
+        process.platform === "win32" ? "Remove-Item" : "rm -rf",
+      );
     } finally {
       h.cleanup();
     }
