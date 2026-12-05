@@ -452,14 +452,16 @@ function resolvePnpmCommand(
   cwd: string,
   platform: NodeJS.Platform = process.platform,
 ): string[] {
-  const pnpmBin = platform === "win32" ? "pnpm.cmd" : "pnpm";
-  try {
-    exec(pnpmBin, ["--version"], execOptions(pnpmBin, { cwd }, platform));
-    return [pnpmBin];
-  } catch {
-    const corepackBin = platform === "win32" ? "corepack.cmd" : "corepack";
-    return [corepackBin, "pnpm"];
+  const candidates = platform === "win32" ? ["pnpm", "pnpm.cmd"] : ["pnpm"];
+  for (const bin of candidates) {
+    try {
+      exec(bin, ["--version"], execOptions(bin, { cwd }, platform));
+      return [bin];
+    } catch {
+      // try next candidate
+    }
   }
+  return [platform === "win32" ? "corepack.cmd" : "corepack", "pnpm"];
 }
 
 interface GlobalInstallInput {

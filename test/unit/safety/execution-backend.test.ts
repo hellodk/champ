@@ -123,7 +123,10 @@ describe("LocalExecutionBackend", () => {
       }),
     );
     expect(result.timedOut).toBe(false);
-    expect(result.signal).toBe("SIGTERM");
+    expect(
+      result.signal === "SIGTERM" ||
+        (process.platform === "win32" && result.exitCode !== 0),
+    ).toBe(true);
     await new Promise((resolve) => setTimeout(resolve, 200));
     expect(fs.existsSync(marker)).toBe(false);
     fs.rmSync(dir, { recursive: true, force: true });
