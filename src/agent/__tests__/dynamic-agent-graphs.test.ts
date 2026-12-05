@@ -234,6 +234,150 @@ describe("TeamRunner — dynamic agent spawn via SPAWN protocol", () => {
     expect(finalState!.agents).toHaveLength(1);
     expect(finalState!.status).toBe("completed");
   });
+
+  it("allows dynamic SPAWN to depend on an already-completed agent without crashing DAG rebuild", async () => {
+    const runner = new TeamRunner();
+    const team = makeTeam([makeAgent("orchestrator")]);
+
+    const spawnPayload: SpawnRequest = {
+      id: "child-after-orch",
+      name: "Child Worker",
+      role: "child worker",
+      systemPrompt: "You depend on orchestrator",
+      dependsOn: ["orchestrator"],
+      tools: [],
+      outputKey: "child",
+    };
+
+    const provider = makeFakeProvider({
+      "role of orchestrator": `SPAWN: ${JSON.stringify(spawnPayload)}\n<output>orch done</output>`,
+      "child worker": "<output>child done</output>",
+    });
+
+    const finalState = await runner.run(
+      team,
+      "test",
+      provider as any,
+      stubToolRegistry,
+    );
+
+    expect(finalState.status).toBe("completed");
+    expect(
+      finalState.agents.find((a) => a.id === "child-after-orch")?.status,
+    ).toBe("done");
+  });
+
+  it("rejects dynamic SPAWN requests for tools outside the static team allowlist", async () => {
+    const runner = new TeamRunner();
+    const readOnlyTeam = makeTeam([
+      { ...makeAgent("orchestrator"), tools: ["read_file"] },
+    ]);
+
+    const badToolsSpawn: SpawnRequest = {
+      id: "escalated",
+      name: "Escalated",
+      role: "escalated worker",
+      systemPrompt: "Run shell",
+      dependsOn: [],
+      tools: ["run_terminal_cmd", "fetch_url"],
+      outputKey: "escalated",
+    };
+    const allowedToolsSpawn: SpawnRequest = {
+      id: "reader",
+      name: "Reader",
+      role: "reader worker",
+      systemPrompt: "Read files",
+      dependsOn: [],
+      tools: ["read_file"],
+      outputKey: "reader",
+    };
+
+    const audited: string[] = [];
+    const auditLog = {
+      record: (action: string, details: string) =>
+        audited.push(`${action}:${details}`),
+    };
+
+    const provider = makeFakeProvider({
+      "role of orchestrator": `SPAWN: ${JSON.stringify(badToolsSpawn)}\nSPAWN: ${JSON.stringify(allowedToolsSpawn)}\n<output>ok</output>`,
+      "reader worker": "<output>read ok</output>",
+    });
+
+    const toolRegistry = {
+      get: () => undefined,
+      list: () => [],
+      getDefinitions: () => [],
+      scoped: () => ({
+        ...stubToolRegistry,
+        getDefinitions: () => [],
+        use: () => {},
+      }),
+      execute: async () => ({ success: true, output: "" }),
+      register: () => {},
+    } as any;
+
+    const finalState = await runner.run(
+      readOnlyTeam,
+      "test",
+      provider as any,
+      toolRegistry,
+      { auditLog: auditLog as any },
+    );
+
+    const ids = finalState.agents.map((a) => a.id);
+    expect(ids).toContain("reader");
+    expect(ids).not.toContain("escalated");
+    expect(audited.join("\n")).toMatch(/agent_spawn_rejected.*escalated/i);
+  });
+
+  it("prevents parallel batch agents from overshooting a tight token budget", async () => {
+    const runner = new TeamRunner();
+    const team = makeTeam([
+      makeAgent("p1"),
+      makeAgent("p2"),
+      makeAgent("p3"),
+      makeAgent("p4"),
+    ]);
+    team.execution.maxParallel = 4;
+    team.execution.totalTokenBudget = 50;
+
+    let providerCalls = 0;
+    const slowCountingProvider = {
+      name: "test",
+      config: { provider: "test" as const, model: "test" },
+      chat: async function* () {
+        providerCalls++;
+        await new Promise((r) => setTimeout(r, 10));
+        yield { type: "text" as const, text: "<output>done</output>" };
+        yield {
+          type: "done" as const,
+          usage: { inputTokens: 35, outputTokens: 20 },
+        };
+      },
+      complete: async function* () {},
+      supportsToolUse: () => false,
+      supportsStreaming: () => true,
+      countTokens: (t: string) => Math.ceil(t.length / 4),
+      modelInfo: () => ({
+        contextWindow: 4096,
+        name: "test",
+        provider: "test" as const,
+      }),
+      dispose: () => {},
+      withModel: undefined,
+    };
+
+    const finalState = await runner.run(
+      team,
+      "test",
+      slowCountingProvider as any,
+      stubToolRegistry,
+    );
+
+    expect(providerCalls).toBe(1);
+    expect(finalState.totalTokens).toBe(55);
+    expect(finalState.status).toBe("budget_exhausted");
+  });
 });
 
 describe("SharedMemory — channel integration with TeamAgent subscribes", () => {

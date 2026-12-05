@@ -145,6 +145,18 @@ IMPORTANT RULES:
 `;
 }
 
+export interface TeamTokenBudget {
+  /** True when remaining token budget allows starting another LLM call. */
+  hasHeadroom(): boolean;
+  /** Record spent tokens immediately after an LLM call/turn completes. */
+  recordUsage(inputTokens: number, outputTokens: number): void;
+  /** Estimate and reserve tokens before starting an LLM call; returns release callback. */
+  acquireSlot(
+    estimatedInputTokens: number,
+    abortSignal?: AbortSignal,
+  ): Promise<(() => void) | null>;
+}
+
 export class TeamAgent implements Agent {
   readonly name: string;
   readonly role: string;
@@ -164,6 +176,7 @@ export class TeamAgent implements Agent {
     private readonly permissionProfile?: import("../policy/profiles").PermissionProfile,
     private readonly maxIterations?: number,
     private readonly executionContext?: TeamExecutionContext,
+    private readonly tokenBudget?: TeamTokenBudget,
   ) {
     this.name = def.id;
     this.role = def.role;
@@ -302,58 +315,93 @@ export class TeamAgent implements Agent {
     let loopStatus: import("./agents/types").AgentOutput["status"];
     let toolFailures = 0;
 
-    if (this.toolRegistry && this.def.tools.length > 0) {
-      // Use tool-calling loop when agent has tools
-      const workspaceRoot = memory.getTyped("__workspaceRoot") ?? process.cwd();
-      const loop = new ToolCallingLoop(
-        this.provider,
-        this.toolRegistry,
-        {
-          ...this.executionContext,
-          workspaceRoot,
-          abortSignal: this.abortSignal ?? new AbortController().signal,
-          reportProgress: () => {},
-          // Deny-by-default: approval is an EXPLICIT decision made by the
-          // runner, never a silent fallback here (issue #105).
-          requestApproval: this.requestApprovalCallback ?? (async () => false),
-          permissionProfile: this.permissionProfile,
-          auditLog: this.executionContext?.auditLog ?? this._auditLog,
-        },
-        this.metrics,
-        undefined,
-        this.maxIterations,
-      );
-      const result = await loop.run(messages, this.streamCallback);
-      this._auditLog?.record(
-        "llm_call",
-        `agent:${this.def.id} model:${this.provider.modelInfo().id ?? "unknown"} in:${result.usage.inputTokens} out:${result.usage.outputTokens}`,
-      );
-      text = result.text;
-      usage = result.usage;
-      error = result.error;
-      // A loop can fail tool calls and still return text with no `error`.
-      loopStatus = result.status;
-      toolFailures = result.toolFailures ?? 0;
-    } else {
-      // LLM-only path (no tools). The abort signal comes from the team
-      // runner's per-agent timeout / the user's stop request — without it a
-      // hung provider would never be cancelled.
-      const result = await streamToString(
-        this.provider,
-        messages,
-        this.streamCallback,
-        {
-          ...(this.def.outputFormat === "json" ? { jsonFormat: true } : {}),
-          ...(this.abortSignal ? { abortSignal: this.abortSignal } : {}),
-        },
-      );
-      this._auditLog?.record(
-        "llm_call",
-        `agent:${this.def.id} model:${this.provider.modelInfo().id ?? "unknown"} in:${result.usage.inputTokens} out:${result.usage.outputTokens}`,
-      );
-      text = result.text;
-      usage = result.usage;
-      error = result.error;
+    const estimatedPromptTokens = Math.max(
+      this.provider.countTokens(resolvedPrompt) +
+        this.provider.countTokens(messages[1].content as string),
+      Math.ceil(
+        (resolvedPrompt.length + String(messages[1].content).length) / 4,
+      ),
+    );
+    const releaseSlot = this.tokenBudget
+      ? await this.tokenBudget.acquireSlot(
+          estimatedPromptTokens,
+          this.abortSignal,
+        )
+      : () => {};
+    if (releaseSlot === null) {
+      return {
+        success: false,
+        output: `Agent "${this.def.id}" stopped: token budget exhausted`,
+        error: "Token budget exhausted",
+      };
+    }
+
+    try {
+      if (this.toolRegistry && this.def.tools.length > 0) {
+        // Use tool-calling loop when agent has tools
+        const workspaceRoot =
+          memory.getTyped("__workspaceRoot") ?? process.cwd();
+        const loop = new ToolCallingLoop(
+          this.provider,
+          this.toolRegistry,
+          {
+            ...this.executionContext,
+            workspaceRoot,
+            abortSignal: this.abortSignal ?? new AbortController().signal,
+            reportProgress: () => {},
+            // Deny-by-default: approval is an EXPLICIT decision made by the
+            // runner, never a silent fallback here (issue #105).
+            requestApproval:
+              this.requestApprovalCallback ?? (async () => false),
+            permissionProfile: this.permissionProfile,
+            auditLog: this.executionContext?.auditLog ?? this._auditLog,
+          },
+          this.metrics,
+          undefined,
+          this.maxIterations,
+          this.tokenBudget
+            ? {
+                hasHeadroom: () => this.tokenBudget!.hasHeadroom(),
+                recordUsage: (inp, out) =>
+                  this.tokenBudget!.recordUsage(inp, out),
+              }
+            : undefined,
+        );
+        const result = await loop.run(messages, this.streamCallback);
+        this._auditLog?.record(
+          "llm_call",
+          `agent:${this.def.id} model:${this.provider.modelInfo().id ?? "unknown"} in:${result.usage.inputTokens} out:${result.usage.outputTokens}`,
+        );
+        text = result.text;
+        usage = { ...result.usage };
+        error = result.error;
+        // A loop can fail tool calls and still return text with no `error`.
+        loopStatus = result.status;
+        toolFailures = result.toolFailures ?? 0;
+      } else {
+        // LLM-only path (no tools). The abort signal comes from the team
+        // runner's per-agent timeout / the user's stop request — without it a
+        // hung provider would never be cancelled.
+        const result = await streamToString(
+          this.provider,
+          messages,
+          this.streamCallback,
+          {
+            ...(this.def.outputFormat === "json" ? { jsonFormat: true } : {}),
+            ...(this.abortSignal ? { abortSignal: this.abortSignal } : {}),
+          },
+        );
+        this._auditLog?.record(
+          "llm_call",
+          `agent:${this.def.id} model:${this.provider.modelInfo().id ?? "unknown"} in:${result.usage.inputTokens} out:${result.usage.outputTokens}`,
+        );
+        text = result.text;
+        usage = { ...result.usage };
+        error = result.error;
+        this.tokenBudget?.recordUsage(usage.inputTokens, usage.outputTokens);
+      }
+    } finally {
+      releaseSlot();
     }
 
     // Store token count in memory for TeamRunner to collect
@@ -414,13 +462,18 @@ export class TeamAgent implements Agent {
 
     // Self-critique pass (opt-in per agent, doubles token cost)
     let finalOutput = extracted;
-    if (this.shouldRunSelfCritique()) {
+    if (
+      this.shouldRunSelfCritique() &&
+      (!this.tokenBudget || this.tokenBudget.hasHeadroom())
+    ) {
       finalOutput = await this.runSelfCritique(
         messages,
         extracted,
         resolvedPrompt,
         input.userRequest + contextText,
+        usage,
       );
+      memory.set(`${this.def.id}_token_usage`, usage);
     }
 
     const hasFailures =
@@ -459,6 +512,7 @@ export class TeamAgent implements Agent {
     originalOutput: string,
     systemPrompt: string,
     userContent: string,
+    usageAccumulator?: { inputTokens: number; outputTokens: number },
   ): Promise<string> {
     const criticMessages: LLMMessage[] = [
       ...originalMessages,
@@ -466,15 +520,27 @@ export class TeamAgent implements Agent {
       { role: "user", content: CRITIC_PROMPT },
     ];
 
-    const { text: critique } = await streamToString(
+    const criticResult = await streamToString(
       this.provider,
       criticMessages,
       undefined,
       { abortSignal: this.abortSignal },
     );
+    const critique = criticResult.text;
+    if (usageAccumulator) {
+      usageAccumulator.inputTokens += criticResult.usage.inputTokens;
+      usageAccumulator.outputTokens += criticResult.usage.outputTokens;
+    }
+    this.tokenBudget?.recordUsage(
+      criticResult.usage.inputTokens,
+      criticResult.usage.outputTokens,
+    );
     if (this.abortSignal?.aborted) return originalOutput;
 
-    if (critique.includes("ISSUE:")) {
+    if (
+      critique.includes("ISSUE:") &&
+      (!this.tokenBudget || this.tokenBudget.hasHeadroom())
+    ) {
       const issueMatch = critique.match(/ISSUE:\s*(.+)/);
       const issue = issueMatch?.[1]?.trim() ?? critique;
       console.info(
@@ -488,14 +554,22 @@ export class TeamAgent implements Agent {
           content: `${userContent}\n\n# Correction required\nYour previous attempt had this problem: ${issue}\nPlease fix it in your response.`,
         },
       ];
-      const { text: retried } = await streamToString(
+      const retryResult = await streamToString(
         this.provider,
         retryMessages,
         undefined,
         { abortSignal: this.abortSignal },
       );
+      if (usageAccumulator) {
+        usageAccumulator.inputTokens += retryResult.usage.inputTokens;
+        usageAccumulator.outputTokens += retryResult.usage.outputTokens;
+      }
+      this.tokenBudget?.recordUsage(
+        retryResult.usage.inputTokens,
+        retryResult.usage.outputTokens,
+      );
       if (this.abortSignal?.aborted) return originalOutput;
-      return extractOutputBlock(retried);
+      return extractOutputBlock(retryResult.text);
     }
 
     return originalOutput;

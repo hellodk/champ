@@ -43,6 +43,15 @@ export class SkillRegistry {
     this.skills.delete(name);
   }
 
+  /** Remove all skills originating from the given source. */
+  clearBySource(source: SkillSource): void {
+    for (const [name, skill] of this.skills) {
+      if (skill.source === source) {
+        this.skills.delete(name);
+      }
+    }
+  }
+
   /** Look up a skill by exact name. Returns undefined if not registered. */
   get(name: string): Skill | undefined {
     return this.skills.get(name);

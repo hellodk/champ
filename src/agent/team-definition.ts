@@ -114,6 +114,11 @@ export interface TeamExecutionConfig {
    * SPAWN requests beyond this cap are silently dropped. Default: 10.
    */
   maxDynamicAgents?: number;
+  /**
+   * Optional additional tools (within VALID_TEAM_TOOLS) that dynamically
+   * spawned agents may request beyond the union of static agent tools.
+   */
+  allowedSpawnTools?: string[];
 }
 
 /** Default model + parameters applied to agents that don't override. */

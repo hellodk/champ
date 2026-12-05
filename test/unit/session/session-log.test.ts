@@ -483,4 +483,51 @@ describe("SessionLog — durable sink redacts secrets", () => {
     expect(raw).toContain("[REDACTED]");
     expect(message.content).toEqual([{ type: "text", text: `key=${secret}` }]);
   });
+
+  it("recursively redacts secrets nested in tool_use.input and toolCalls.arguments", async () => {
+    const log = await SessionLog.create(ws, {
+      id: "sess-nested",
+      model: "mock-model",
+      mode: "agent",
+    });
+    const secretA = "sk-ant-api03-nestedtooluse123456";
+    const secretB = "ghp_nestedToolCallArgumentSecret123";
+    const secretC = "s3cr3t";
+    const message: LLMMessage = {
+      role: "assistant",
+      content: [
+        {
+          type: "tool_use",
+          id: "t1",
+          name: "http_call",
+          input: {
+            request: {
+              headers: { Authorization: `Bearer ${secretA}` },
+              tokens: [secretB],
+            },
+          },
+        },
+      ],
+      toolCalls: [
+        {
+          id: "t1",
+          name: "http_call",
+          arguments: {
+            nested: { password: secretC, list: [{ apiKey: secretB }] },
+          },
+        },
+      ],
+    };
+
+    await log.appendMessages([message]);
+    const raw = fs.readFileSync(SessionLog.pathFor(ws, "sess-nested"), "utf8");
+    expect(raw).not.toContain(secretA);
+    expect(raw).not.toContain(secretB);
+    expect(raw).not.toContain(secretC);
+    expect(raw).toContain("[REDACTED]");
+    // Original caller object must not be mutated
+    expect((message.toolCalls![0].arguments as any).nested.password).toBe(
+      secretC,
+    );
+  });
 });

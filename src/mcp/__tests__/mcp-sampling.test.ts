@@ -8,6 +8,10 @@
  */
 import { describe, it, expect, vi, beforeEach } from "vitest";
 import { MCPClientManager } from "../../mcp/mcp-client";
+import { executeMcpSampling } from "../../mcp/mcp-sampling";
+import { BudgetEnforcer } from "../../config/budget";
+import { MetricsCollector } from "../../observability/metrics-collector";
+import type { LLMProvider } from "../../providers/types";
 
 // -----------------------------------------------------------------------
 // Helpers
@@ -384,5 +388,82 @@ describe("MCPClientManager initialize capability declaration", () => {
 
     expect(initParams.capabilities).toHaveProperty("sampling");
     expect(initParams.capabilities.sampling).toEqual({});
+  });
+});
+
+describe("executeMcpSampling budget & token accounting", () => {
+  function mockProvider(
+    inputTokens: number,
+    outputTokens: number,
+  ): LLMProvider {
+    return {
+      name: "openai",
+      config: { provider: "openai", model: "gpt-4o-mini" },
+      chat: async function* () {
+        yield { type: "text", text: "sampled reply" };
+        yield { type: "done", usage: { inputTokens, outputTokens } };
+      },
+      complete: async function* () {},
+      supportsToolUse: () => false,
+      supportsStreaming: () => true,
+      countTokens: () => 0,
+      modelInfo: () => ({
+        id: "gpt-4o-mini",
+        name: "gpt-4o-mini",
+        provider: "openai",
+        contextWindow: 128_000,
+        maxOutputTokens: 4096,
+        supportsToolUse: false,
+        supportsImages: false,
+        supportsStreaming: true,
+      }),
+      dispose: () => {},
+    } as unknown as LLMProvider;
+  }
+
+  it("records token usage onto BudgetEnforcer, MetricsCollector, and onUsage", async () => {
+    const budget = new BudgetEnforcer({ maxTokensPerRun: 500 });
+    const metrics = new MetricsCollector();
+    const onUsage = vi.fn();
+
+    const text = await executeMcpSampling({
+      provider: mockProvider(120, 30),
+      serverName: "srv",
+      messages: [{ role: "user", content: "hi" }],
+      maxTokens: 256,
+      budget,
+      metrics,
+      onUsage,
+    });
+
+    expect(text).toBe("sampled reply");
+    expect(budget.snapshot().run.inputTokens).toBe(120);
+    expect(budget.snapshot().run.outputTokens).toBe(30);
+    expect(metrics.getMetrics().totalTokensIn).toBe(120);
+    expect(metrics.getMetrics().totalTokensOut).toBe(30);
+    expect(onUsage).toHaveBeenCalledWith({
+      inputTokens: 120,
+      outputTokens: 30,
+    });
+  });
+
+  it("rejects sampling when BudgetEnforcer is exhausted", async () => {
+    const budget = new BudgetEnforcer({ maxTokensPerRun: 100 });
+    budget.record({
+      provider: "openai",
+      model: "gpt-4o-mini",
+      inputTokens: 80,
+      outputTokens: 20,
+    });
+
+    await expect(
+      executeMcpSampling({
+        provider: mockProvider(10, 10),
+        serverName: "srv",
+        messages: [{ role: "user", content: "hi" }],
+        maxTokens: 100,
+        budget,
+      }),
+    ).rejects.toThrow(/budget/i);
   });
 });

@@ -100,6 +100,18 @@ describe("SkillRegistry", () => {
     expect(registry.list()).toHaveLength(0);
   });
 
+  it("clearBySource removes only skills from the specified source", () => {
+    registry.register(makeSkill("builtin-skill", "built-in"));
+    registry.register(makeSkill("user-skill", "user"));
+    registry.register(makeSkill("ws-skill", "workspace"));
+
+    registry.clearBySource("workspace");
+
+    expect(registry.get("ws-skill")).toBeUndefined();
+    expect(registry.get("user-skill")).toBeDefined();
+    expect(registry.get("builtin-skill")).toBeDefined();
+  });
+
   describe("source precedence", () => {
     it("workspace skills override user skills", () => {
       registry.register(makeSkill("explain", "user"));

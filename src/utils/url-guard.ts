@@ -28,6 +28,8 @@ function ipv4RangeLabel(host: string): string | null {
     return "a link-local IPv4 address (169.254.0.0/16)";
   if (/^172\.(1[6-9]|2\d|3[01])(\.|$)/.test(host))
     return "a private IPv4 address (172.16.0.0/12)";
+  if (/^100\.(6[4-9]|[7-9]\d|1[01]\d|12[0-7])(\.|$)/.test(host))
+    return "a shared/CGNAT IPv4 address (100.64.0.0/10)";
   if (/^0(\.|$)/.test(host)) return "an unspecified IPv4 address (0.0.0.0/8)";
   return null;
 }
@@ -38,10 +40,21 @@ function ipv6RangeLabel(host: string): string | null {
 
   const lower = bare.toLowerCase();
 
-  // IPv4-mapped tails (::ffff:127.0.0.1) fall back to the IPv4 rules.
+  // IPv4-mapped tails (::ffff:127.0.0.1 or URL-normalized ::ffff:7f00:1) fall back to IPv4 rules.
   const lastGroup = lower.split(":").pop() ?? "";
   if (lastGroup.includes(".")) {
     const label = ipv4RangeLabel(lastGroup);
+    return label ? `${label}, embedded in IPv6 "${host}"` : null;
+  }
+  const mappedHex =
+    /^(?:::ffff:|(?:0{1,4}:){5}ffff:)([0-9a-f]{1,4}):([0-9a-f]{1,4})$/.exec(
+      lower,
+    );
+  if (mappedHex) {
+    const hi = parseInt(mappedHex[1], 16);
+    const lo = parseInt(mappedHex[2], 16);
+    const dotted = `${(hi >> 8) & 0xff}.${hi & 0xff}.${(lo >> 8) & 0xff}.${lo & 0xff}`;
+    const label = ipv4RangeLabel(dotted);
     return label ? `${label}, embedded in IPv6 "${host}"` : null;
   }
 

@@ -25,6 +25,64 @@ import { appendCappedText } from "../utils/http-body-limits";
 
 const MAX_SSE_PARTIAL_LINE_BYTES = 64 * 1024;
 const MAX_SSE_EVENT_BYTES = 1024 * 1024;
+const MAX_STDIO_BUFFER_BYTES = 4 * 1024 * 1024;
+const MAX_STDIO_STDERR_BYTES = 16 * 1024;
+
+/**
+ * Minimal baseline environment keys forwarded to stdio MCP subprocesses.
+ * Prevents leaking parent secrets (e.g., API keys, cloud credentials) while
+ * allowing standard CLI/runtime resolution; server-specific credentials must
+ * be explicitly configured via `config.env`.
+ */
+const SAFE_MCP_ENV_KEYS = [
+  "PATH",
+  "HOME",
+  "USER",
+  "LOGNAME",
+  "SHELL",
+  "LANG",
+  "LC_ALL",
+  "LC_CTYPE",
+  "TERM",
+  "COLORTERM",
+  "TMPDIR",
+  "TEMP",
+  "TMP",
+  "XDG_CONFIG_HOME",
+  "XDG_CACHE_HOME",
+  "XDG_DATA_HOME",
+  "XDG_RUNTIME_DIR",
+  "NODE_EXTRA_CA_CERTS",
+  "SSL_CERT_FILE",
+  "SSL_CERT_DIR",
+  "SYSTEMROOT",
+  "COMSPEC",
+  "PATHEXT",
+  "USERPROFILE",
+  "APPDATA",
+  "LOCALAPPDATA",
+] as const;
+
+export function buildSafeMcpEnv(
+  baseEnv: NodeJS.ProcessEnv = process.env,
+  serverEnv?: Record<string, string>,
+): Record<string, string> {
+  const env: Record<string, string> = {};
+  for (const key of SAFE_MCP_ENV_KEYS) {
+    const val = baseEnv[key];
+    if (typeof val === "string") {
+      env[key] = val;
+    }
+  }
+  if (serverEnv) {
+    for (const [key, val] of Object.entries(serverEnv)) {
+      if (typeof val === "string") {
+        env[key] = val;
+      }
+    }
+  }
+  return env;
+}
 
 export type MCPServerAuth =
   | { type: "bearer"; token: string }
@@ -385,7 +443,7 @@ export class MCPClientManager {
       throw new Error(`MCP server "${config.name}" has no command configured`);
     }
 
-    const env = { ...process.env, ...(config.env ?? {}) };
+    const env = buildSafeMcpEnv(process.env, config.env);
     const child = spawn(config.command, config.args ?? [], {
       stdio: ["pipe", "pipe", "pipe"],
       env,
@@ -401,10 +459,39 @@ export class MCPClientManager {
       capabilities: {},
     };
 
-    // Wire stdout to parse JSON-RPC responses.
+    // Wire stdout to parse JSON-RPC responses with a strict buffer cap.
     child.stdout?.on("data", (chunk: Buffer) => {
       connection.buffer += chunk.toString();
+      if (
+        Buffer.byteLength(connection.buffer, "utf-8") > MAX_STDIO_BUFFER_BYTES
+      ) {
+        const overflowErr = new Error(
+          `MCP server "${config.name}" stdout buffer exceeded ${MAX_STDIO_BUFFER_BYTES} bytes`,
+        );
+        connection.buffer = "";
+        for (const [, pending] of connection.pendingRequests) {
+          clearTimeout(pending.timer);
+          pending.reject(overflowErr);
+        }
+        connection.pendingRequests.clear();
+        this.connections.delete(config.name);
+        child.kill();
+        return;
+      }
       this.processBuffer(connection);
+    });
+
+    // Drain stderr continuously into a bounded tail buffer so a verbose child
+    // never blocks on a full OS pipe buffer.
+    let stderrTail = "";
+    child.stderr?.on("data", (chunk: Buffer) => {
+      stderrTail = (stderrTail + chunk.toString("utf-8")).slice(
+        -MAX_STDIO_STDERR_BYTES,
+      );
+    });
+
+    child.stdin?.on("error", () => {
+      // Ignore broken-pipe errors when the child exits mid-write; exit handler rejects pending calls.
     });
 
     child.on("error", (err) => {
@@ -412,6 +499,11 @@ export class MCPClientManager {
     });
 
     child.on("exit", (code) => {
+      if (code && code !== 0 && stderrTail.trim()) {
+        console.warn(
+          `Champ MCP: server "${config.name}" stderr tail: ${stderrTail.trim().slice(-500)}`,
+        );
+      }
       console.log(
         `Champ MCP: server "${config.name}" exited with code ${code}`,
       );

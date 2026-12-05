@@ -18,9 +18,10 @@ import {
   TeamAgent,
   type SpawnRequest,
   type TeamExecutionContext,
+  type TeamTokenBudget,
 } from "./team-agent";
 import { validateAgentRole } from "./team-roles";
-import { assertSafeTeamId } from "./team-loader";
+import { assertSafeTeamId, VALID_TEAM_TOOLS } from "./team-loader";
 import type {
   TeamDefinition,
   TeamAgentDefinition,
@@ -359,7 +360,11 @@ export class TeamRunner {
     }
     for (const a of agents) {
       for (const dep of a.dependsOn) {
-        adj.get(dep)!.push(a.id);
+        // Pending-only DAG rebuilds (after dynamic SPAWN) omit completed/terminal
+        // agents from `agents`; skip resolved deps rather than crashing.
+        const dependents = adj.get(dep);
+        if (!dependents) continue;
+        dependents.push(a.id);
         inDegree.set(a.id, (inDegree.get(a.id) ?? 0) + 1);
       }
     }
@@ -447,11 +452,95 @@ export class TeamRunner {
       ]),
     );
 
-    // Token counting: TeamAgent stores one attempt's usage under ${agentId}_token_usage.
-    // Count every attempt, including failures, and stop before the next one
-    // once the budget is spent. The group-boundary check alone lets a retry
-    // blow past the budget.
+    const tokenBudgetLimit = team.execution.totalTokenBudget;
+    const budgetActive =
+      Number.isFinite(tokenBudgetLimit) && tokenBudgetLimit > 0;
+    const budgetAbortController = new AbortController();
     let totalTokens = 0;
+    let reservedTokens = 0;
+    let inFlightCount = 0;
+    const slotWaiters: Array<() => void> = [];
+    const notifySlotWaiters = (): void => {
+      while (slotWaiters.length > 0) {
+        slotWaiters.shift()!();
+      }
+    };
+    let budgetExhausted = false;
+
+    const teamTokenBudget: TeamTokenBudget = {
+      hasHeadroom: (): boolean =>
+        !budgetActive || totalTokens < tokenBudgetLimit,
+      recordUsage: (inputTokens: number, outputTokens: number): void => {
+        totalTokens += (inputTokens ?? 0) + (outputTokens ?? 0);
+        if (budgetActive && totalTokens >= tokenBudgetLimit) {
+          budgetExhausted = true;
+          budgetAbortController.abort();
+        }
+        notifySlotWaiters();
+      },
+      acquireSlot: async (
+        estimatedInputTokens: number,
+        abortSignal?: AbortSignal,
+      ): Promise<(() => void) | null> => {
+        while (true) {
+          if (abortSignal?.aborted || options.abortSignal?.aborted) {
+            return null;
+          }
+          if (
+            budgetActive &&
+            (budgetExhausted || totalTokens >= tokenBudgetLimit)
+          ) {
+            budgetExhausted = true;
+            return null;
+          }
+
+          // Allow the first in-flight call whenever headroom remains so a small
+          // budget does not deadlock before any spend is recorded; throttle
+          // additional concurrent calls if combined prompt estimates exceed budget.
+          const canStart =
+            !budgetActive ||
+            inFlightCount === 0 ||
+            totalTokens + reservedTokens + estimatedInputTokens <=
+              tokenBudgetLimit;
+
+          if (canStart) {
+            const reserveAmt = budgetActive
+              ? Math.min(
+                  Math.max(0, estimatedInputTokens),
+                  Math.max(0, tokenBudgetLimit - totalTokens),
+                )
+              : 0;
+            inFlightCount++;
+            reservedTokens += reserveAmt;
+            let released = false;
+            return () => {
+              if (released) return;
+              released = true;
+              inFlightCount = Math.max(0, inFlightCount - 1);
+              reservedTokens = Math.max(0, reservedTokens - reserveAmt);
+              notifySlotWaiters();
+            };
+          }
+
+          await new Promise<void>((resolve) => {
+            const onAbort = (): void => resolve();
+            const wake = (): void => {
+              abortSignal?.removeEventListener("abort", onAbort);
+              resolve();
+            };
+            slotWaiters.push(wake);
+            abortSignal?.addEventListener("abort", onAbort, { once: true });
+          });
+        }
+      },
+    };
+
+    const allowedSpawnTools = new Set<string>(
+      [
+        ...team.agents.flatMap((a) => a.tools),
+        ...(team.execution.allowedSpawnTools ?? []),
+      ].filter((tool) => VALID_TEAM_TOOLS.has(tool)),
+    );
     const filesChanged: string[] = [];
 
     const buildState = (
@@ -493,7 +582,6 @@ export class TeamRunner {
 
     let remainingGroups = this.computeExecutionGroups(team.agents);
     let spawnedCount = 0;
-    let budgetExhausted = false;
     let hasIncomplete = false;
     const completedIds = new Set<string>();
     // allAgents tracks both static and dynamically spawned agents for cycle detection
@@ -666,10 +754,8 @@ export class TeamRunner {
               let attempts = 0;
               const maxAttempts = team.execution.retries + 1;
               const tokenBudget = team.execution.totalTokenBudget;
-              const budgetActive =
-                Number.isFinite(tokenBudget) && tokenBudget > 0;
               const overBudget = (): boolean =>
-                budgetActive && totalTokens >= tokenBudget;
+                budgetActive && (budgetExhausted || totalTokens >= tokenBudget);
               const recordAttemptUsage = (): void => {
                 const agentUsage = memory.get(`${agentDef.id}_token_usage`) as
                   | { inputTokens: number; outputTokens: number }
@@ -679,7 +765,6 @@ export class TeamRunner {
                 const inputTokens = agentUsage.inputTokens ?? 0;
                 const outputTokens = agentUsage.outputTokens ?? 0;
                 agentState.tokenCount += inputTokens + outputTokens;
-                totalTokens += inputTokens + outputTokens;
                 const quote = quoteCost(
                   effectiveProvider.name,
                   agentDef.model || effectiveProvider.modelInfo().id,
@@ -701,11 +786,21 @@ export class TeamRunner {
 
                 const timeoutMs = team.execution.timeoutSeconds * 1000;
                 const timeoutController = new AbortController();
-                // If the parent run was already cancelled, abort immediately
-                if (options.abortSignal?.aborted) timeoutController.abort();
+                // If the parent run or shared budget already aborted, cancel immediately
+                if (
+                  options.abortSignal?.aborted ||
+                  budgetAbortController.signal.aborted
+                ) {
+                  timeoutController.abort();
+                }
                 const parentAbortHandler = (): void =>
                   timeoutController.abort();
                 options.abortSignal?.addEventListener(
+                  "abort",
+                  parentAbortHandler,
+                  { once: true },
+                );
+                budgetAbortController.signal.addEventListener(
                   "abort",
                   parentAbortHandler,
                   { once: true },
@@ -746,6 +841,7 @@ export class TeamRunner {
                   options.permissionProfile,
                   options.maxIterations,
                   options.executionContext,
+                  teamTokenBudget,
                 );
 
                 try {
@@ -757,14 +853,20 @@ export class TeamRunner {
                   const msg = err instanceof Error ? err.message : String(err);
                   output = {
                     success: false as const,
-                    output: timeoutController.signal.aborted
-                      ? `Agent "${agentDef.id}" timed out after ${team.execution.timeoutSeconds}s`
-                      : `Agent "${agentDef.id}" error: ${msg}`,
+                    output: budgetAbortController.signal.aborted
+                      ? `Agent "${agentDef.id}" stopped: token budget exhausted`
+                      : timeoutController.signal.aborted
+                        ? `Agent "${agentDef.id}" timed out after ${team.execution.timeoutSeconds}s`
+                        : `Agent "${agentDef.id}" error: ${msg}`,
                     error: msg,
                   };
                 } finally {
                   clearTimeout(timeoutTimer);
                   options.abortSignal?.removeEventListener(
+                    "abort",
+                    parentAbortHandler,
+                  );
+                  budgetAbortController.signal.removeEventListener(
                     "abort",
                     parentAbortHandler,
                   );
@@ -988,6 +1090,19 @@ export class TeamRunner {
           // Reject duplicate IDs
           if (agentStates.has(request.id)) {
             rejectSpawn(request.id, "conflicts with existing agent");
+            continue;
+          }
+
+          // Enforce static team tool allowlist on dynamically spawned agents
+          const disallowedTools = request.tools.filter(
+            (tool) =>
+              !VALID_TEAM_TOOLS.has(tool) || !allowedSpawnTools.has(tool),
+          );
+          if (disallowedTools.length > 0) {
+            rejectSpawn(
+              request.id,
+              `disallowed tools [${disallowedTools.join(", ")}]`,
+            );
             continue;
           }
 

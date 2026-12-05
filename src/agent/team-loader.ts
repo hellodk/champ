@@ -18,7 +18,7 @@ import type {
 } from "./team-definition";
 import { AGENT_ROLES, type AgentRole } from "./team-roles";
 
-const VALID_TOOLS = new Set([
+export const VALID_TEAM_TOOLS = new Set([
   "read_file",
   "edit_file",
   "create_file",
@@ -30,6 +30,7 @@ const VALID_TOOLS = new Set([
   "codebase_search",
   "generate_doc",
   "generate_diagram",
+  "publish_channel",
 ]);
 
 function parseMaxParallel(value: unknown): number {
@@ -172,9 +173,9 @@ export class TeamLoader {
 
       // Validate tool names
       for (const t of tools) {
-        if (!VALID_TOOLS.has(t)) {
+        if (!VALID_TEAM_TOOLS.has(t)) {
           throw new Error(
-            `Agent "${id}" references unknown tool "${t}". Valid tools: ${[...VALID_TOOLS].join(", ")}`,
+            `Agent "${id}" references unknown tool "${t}". Valid tools: ${[...VALID_TEAM_TOOLS].join(", ")}`,
           );
         }
       }
@@ -260,7 +261,20 @@ export class TeamLoader {
         execRaw.maxDynamicAgents != null
           ? Number(execRaw.maxDynamicAgents)
           : undefined,
+      allowedSpawnTools: Array.isArray(execRaw.allowedSpawnTools)
+        ? (execRaw.allowedSpawnTools as unknown[]).map(String)
+        : undefined,
     };
+
+    if (execution.allowedSpawnTools) {
+      for (const t of execution.allowedSpawnTools) {
+        if (!VALID_TEAM_TOOLS.has(t)) {
+          throw new Error(
+            `execution.allowedSpawnTools references unknown tool "${t}". Valid tools: ${[...VALID_TEAM_TOOLS].join(", ")}`,
+          );
+        }
+      }
+    }
 
     validateExecutionNumber("maxParallel", execution.maxParallel, 1, 32, true);
     validateExecutionNumber(

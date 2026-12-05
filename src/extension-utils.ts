@@ -18,3 +18,15 @@ export function resolveActiveWorkspaceFolder(): string | undefined {
 
   return folders[0].uri.fsPath;
 }
+
+/**
+ * Returns the workspace-relative POSIX path of the currently active editor's
+ * document if it resides inside a workspace folder, or undefined otherwise.
+ */
+export function resolveActiveRelativeFile(): string | undefined {
+  const uri = vscode.window.activeTextEditor?.document.uri;
+  if (!uri) return undefined;
+  const folder = vscode.workspace.getWorkspaceFolder(uri);
+  if (!folder) return undefined;
+  return vscode.workspace.asRelativePath(uri, false).replace(/\\/g, "/");
+}

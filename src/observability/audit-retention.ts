@@ -48,10 +48,15 @@ export async function exportAuditLog(
         : `hash chain invalid at entry ${verification.firstBrokenAt ?? "unknown"}`,
     };
   }
-  const bytes = await fs.promises.readFile(logPath);
-  const checksum = crypto.createHash("sha256").update(bytes).digest("hex");
   await fs.promises.mkdir(path.dirname(destination), { recursive: true });
-  await fs.promises.writeFile(destination, bytes);
+  const checksum = await new Promise<string>((resolve, reject) => {
+    const hash = crypto.createHash("sha256");
+    const stream = fs.createReadStream(logPath);
+    stream.on("data", (chunk) => hash.update(chunk));
+    stream.on("end", () => resolve(hash.digest("hex")));
+    stream.on("error", reject);
+  });
+  await fs.promises.copyFile(logPath, destination);
   await fs.promises.writeFile(
     `${destination}.sha256`,
     `${checksum}  ${path.basename(destination)}\n`,
