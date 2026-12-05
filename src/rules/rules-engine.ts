@@ -128,17 +128,56 @@ export class RulesEngine {
       throw err;
     }
 
+    const resolvedBase = path.resolve(directory);
+    let realBase: string;
+    try {
+      realBase = await fs.realpath(resolvedBase);
+    } catch (err: unknown) {
+      if ((err as NodeJS.ErrnoException).code === "ENOENT") return [];
+      throw err;
+    }
+
+    if (this.workspaceRoot) {
+      try {
+        const realWorkspace = await fs.realpath(this.workspaceRoot);
+        if (
+          !realBase.startsWith(realWorkspace + path.sep) &&
+          realBase !== realWorkspace
+        ) {
+          return [];
+        }
+      } catch {
+        // Ignore if workspaceRoot does not resolve (e.g. non-workspace temp dir)
+      }
+    }
+
     const loaded: Rule[] = [];
     for (const entry of entries) {
       if (!entry.endsWith(".md")) continue;
       const filePath = path.join(directory, entry);
       // Guard against path traversal (e.g. "../../../etc/passwd.md")
       const resolvedFile = path.resolve(filePath);
-      const resolvedBase = path.resolve(directory);
       if (
         !resolvedFile.startsWith(resolvedBase + path.sep) &&
         resolvedFile !== resolvedBase
       ) {
+        continue;
+      }
+      // Reject symlinks and non-regular files so workspace rules cannot expose
+      // host files or secrets outside the rules directory.
+      try {
+        const st = await fs.lstat(filePath);
+        if (st.isSymbolicLink() || !st.isFile()) {
+          continue;
+        }
+        const realFile = await fs.realpath(filePath);
+        if (
+          !realFile.startsWith(realBase + path.sep) &&
+          realFile !== realBase
+        ) {
+          continue;
+        }
+      } catch {
         continue;
       }
       let raw: string;

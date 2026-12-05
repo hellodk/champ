@@ -117,6 +117,7 @@ import {
   type TelemetryEvent,
 } from "./telemetry/analytics-exporter";
 import { MCPClientManager } from "./mcp/mcp-client";
+import { executeMcpSampling } from "./mcp/mcp-sampling";
 import { McpRegistry } from "./mcp/mcp-registry";
 import { McpAnalytics } from "./mcp/mcp-analytics";
 import { TriggerManager } from "./agent/trigger-manager";
@@ -141,7 +142,10 @@ import { DiffOverlayController } from "./ui/diff-overlay-controller";
 import { CircuitBreaker } from "./providers/circuit-breaker";
 import { FallbackProvider } from "./providers/fallback-provider";
 import { RateLimitedProvider } from "./providers/rate-limited-provider";
-import { resolveActiveWorkspaceFolder } from "./extension-utils";
+import {
+  resolveActiveRelativeFile,
+  resolveActiveWorkspaceFolder,
+} from "./extension-utils";
 import { AuditLog } from "./observability/audit-log";
 import { probeExecutionStatus } from "./observability/operational-status";
 import { ChampServer } from "./server/champ-server";
@@ -561,6 +565,26 @@ export async function activate(
   );
   agentControllerRef.current = agentController;
 
+  const syncActiveRules = (target?: AgentController): void => {
+    const currentFile = resolveActiveRelativeFile();
+    const apply = (ctrl: AgentController): void => {
+      const activeRules = rulesEngine.getActiveRules({
+        mode: ctrl.getMode(),
+        currentFile,
+      });
+      ctrl.setProjectRules(activeRules.map((r) => r.content).join("\n\n"));
+    };
+    if (target) {
+      apply(target);
+      return;
+    }
+    apply(agentController);
+    agentManager?.listSessions(true).forEach((meta) => {
+      const sess = agentManager!.getSession(meta.id);
+      if (sess) apply(sess.controller);
+    });
+  };
+
   // ---- Response cache (TTL-based, opt-in per config) ------------------
   // 5-minute TTL; shared across the session. Cleared on new conversation.
   const responseCache = new ResponseCache(5);
@@ -591,6 +615,14 @@ export async function activate(
   activationContext.register("agentManager", agentManager);
   activationContext.register("sessionStore", sessionStore);
 
+  // Session-scoped token accumulator and active budget ref — shared across
+  // chat turns and MCP sampling so all LLM calls honor accounting & caps.
+  let sessionInputTokens = 0;
+  let sessionOutputTokens = 0;
+  const activeBudgetRef: { current: BudgetEnforcer | undefined } = {
+    current: undefined,
+  };
+
   // ---- MCP (Model Context Protocol) server connections ----------------
   mcpClientManager = new MCPClientManager();
   mcpClientManager.analytics = new McpAnalytics();
@@ -610,17 +642,37 @@ export async function activate(
     maxTokens,
   ) => {
     const provider = inlineProviderRef.current;
-    if (!provider) throw new Error("No provider configured");
-    const llmMessages = messages.map((m) => ({
-      role: m.role,
-      content: m.content,
-    }));
-    let result = "";
-    for await (const delta of provider.chat(llmMessages, { maxTokens })) {
-      if (delta.type === "text") result += delta.text;
-    }
-    void serverName; // used for future routing/logging
-    return result;
+    return executeMcpSampling({
+      provider,
+      serverName,
+      messages,
+      maxTokens,
+      budget: activeBudgetRef.current,
+      metrics,
+      auditLog,
+      onUsage: (usage) => {
+        sessionInputTokens += usage.inputTokens;
+        sessionOutputTokens += usage.outputTokens;
+        const activeProvider = provider?.name ?? "";
+        const activeModel = provider?.config.model ?? "";
+        const costUsd = estimateCost(
+          activeProvider,
+          activeModel,
+          sessionInputTokens,
+          sessionOutputTokens,
+        );
+        chatViewProvider?.broadcastSessionTokenUsage(
+          sessionInputTokens,
+          sessionOutputTokens,
+          costUsd,
+        );
+        chatViewProvider?.syncBudgetOperationalStatus(
+          sessionInputTokens,
+          sessionOutputTokens,
+          costUsd,
+        );
+      },
+    });
   };
 
   // Tracks which cloud providers have an API key set. Updated by loadProvider()
@@ -1173,41 +1225,76 @@ export async function activate(
   // User and workspace skills are loaded from disk after — they have
   // higher precedence so the user can override any built-in.
   const skillRegistry = new SkillRegistry();
-  for (const { text } of BUILT_IN_SKILL_TEXTS) {
-    try {
-      skillRegistry.register(SkillLoader.parseFile(text, "built-in"));
-    } catch (err) {
-      console.error("Champ: failed to load built-in skill:", err);
+  const registerBuiltInSkills = (): void => {
+    for (const { text } of BUILT_IN_SKILL_TEXTS) {
+      try {
+        skillRegistry.register(SkillLoader.parseFile(text, "built-in"));
+      } catch (err) {
+        console.error("Champ: failed to load built-in skill:", err);
+      }
     }
-  }
-  // Skill loading is fire-and-forget — built-in skills are already
-  // registered, disk skills are async bonuses that don't need to block.
-  void loadSkillsFromDirectory(
-    skillRegistry,
-    workspaceRoot ? path.join(workspaceRoot, ".champ", "skills") : null,
-    "workspace",
-  );
-  void loadSkillsFromDirectory(
-    skillRegistry,
-    path.join(os.homedir(), ".champ", "skills"),
-    "user",
-  );
+  };
+  registerBuiltInSkills();
 
-  // Watch user/workspace skill directories for live reload.
+  let skillReloadQueue: Promise<void> = Promise.resolve();
+  const reloadAllSkills = (): Promise<void> => {
+    skillReloadQueue = skillReloadQueue
+      .then(async () => {
+        const activeWorkspace = resolveActiveWorkspaceFolder() ?? workspaceRoot;
+        const [userSkills, workspaceSkills] = await Promise.all([
+          readSkillsFromDirectory(
+            path.join(os.homedir(), ".champ", "skills"),
+            "user",
+          ),
+          readSkillsFromDirectory(
+            activeWorkspace
+              ? path.join(activeWorkspace, ".champ", "skills")
+              : null,
+            "workspace",
+          ),
+        ]);
+        skillRegistry.clear();
+        registerBuiltInSkills();
+        for (const skill of userSkills) skillRegistry.register(skill);
+        for (const skill of workspaceSkills) skillRegistry.register(skill);
+      })
+      .catch((err) => {
+        console.error("Champ: failed to reload skills:", err);
+      });
+    return skillReloadQueue;
+  };
+  // Initial disk skill load is fire-and-forget — built-ins are already registered.
+  void reloadAllSkills();
+
+  // Watch workspace skill and rule directories for live reload.
   if (workspaceRoot) {
     const wsSkillsWatcher = vscode.workspace.createFileSystemWatcher(
       new vscode.RelativePattern(workspaceRoot, ".champ/skills/*.md"),
     );
-    const reloadWorkspaceSkills = () =>
-      loadSkillsFromDirectory(
-        skillRegistry,
-        path.join(workspaceRoot, ".champ", "skills"),
-        "workspace",
-      );
-    wsSkillsWatcher.onDidChange(() => void reloadWorkspaceSkills());
-    wsSkillsWatcher.onDidCreate(() => void reloadWorkspaceSkills());
-    wsSkillsWatcher.onDidDelete(() => void reloadWorkspaceSkills());
+    wsSkillsWatcher.onDidChange(() => void reloadAllSkills());
+    wsSkillsWatcher.onDidCreate(() => void reloadAllSkills());
+    wsSkillsWatcher.onDidDelete(() => void reloadAllSkills());
     context.subscriptions.push(wsSkillsWatcher);
+
+    const wsRulesWatcher = vscode.workspace.createFileSystemWatcher(
+      new vscode.RelativePattern(workspaceRoot, ".champ/rules/*.md"),
+    );
+    const reloadWorkspaceRules = async (): Promise<void> => {
+      const folder = resolveActiveWorkspaceFolder();
+      rulesEngine.clearProjectRules();
+      if (folder && vscode.workspace.isTrusted) {
+        await rulesEngine
+          .loadRulesFromDirectory(path.join(folder, ".champ", "rules"))
+          .catch((err) => {
+            console.warn("Champ: failed to reload workspace rules:", err);
+          });
+      }
+      syncActiveRules();
+    };
+    wsRulesWatcher.onDidChange(() => void reloadWorkspaceRules());
+    wsRulesWatcher.onDidCreate(() => void reloadWorkspaceRules());
+    wsRulesWatcher.onDidDelete(() => void reloadWorkspaceRules());
+    context.subscriptions.push(wsRulesWatcher);
   }
 
   // ---- Chat view ------------------------------------------------------
@@ -1298,10 +1385,6 @@ export async function activate(
       }
     }
   });
-  // Session-scoped token accumulator — reset on every newChat / session switch.
-  let sessionInputTokens = 0;
-  let sessionOutputTokens = 0;
-
   // Metrics + session persistence — fires on every LLM turn completion.
   chatViewProvider.onStreamCompleted((usage) => {
     if (usage) {
@@ -1516,13 +1599,8 @@ export async function activate(
           let activeSession = agentManager?.getActive();
           if (!activeSession && agentManager) {
             activeSession = agentManager.createSession();
-            // Ensure new sessions inherit current project rules.
-            const rulesContent = rulesEngine
-              .getActiveRules({ mode: "agent" })
-              .map((r) => r.content)
-              .join("\n\n");
-            if (rulesContent)
-              activeSession.controller.setProjectRules(rulesContent);
+            // Ensure new sessions inherit current active rules.
+            syncActiveRules(activeSession.controller);
             if (sessionAnalytics) {
               activeSession.controller.setAnalytics(sessionAnalytics, "champ");
             }
@@ -1725,12 +1803,8 @@ export async function activate(
         const session = agentManager.createSession();
         if (sessionAnalytics)
           session.controller.setAnalytics(sessionAnalytics, "champ");
-        // Ensure new sessions inherit current project rules.
-        const rulesContent = rulesEngine
-          .getActiveRules({ mode: "agent" })
-          .map((r) => r.content)
-          .join("\n\n");
-        if (rulesContent) session.controller.setProjectRules(rulesContent);
+        // Ensure new sessions inherit current active rules.
+        syncActiveRules(session.controller);
         if (memoryBank) session.controller.setMemoryBank(memoryBank);
         session.controller.setGlobalMemoryBank(globalMemoryBank);
         chatViewProvider?.setAgent(session.controller);
@@ -2365,12 +2439,8 @@ export async function activate(
       if (sessionAnalytics) {
         session.controller.setAnalytics(sessionAnalytics, "champ");
       }
-      // Ensure new sessions inherit current project rules.
-      const rulesContent = rulesEngine
-        .getActiveRules({ mode: "agent" })
-        .map((r) => r.content)
-        .join("\n\n");
-      if (rulesContent) session.controller.setProjectRules(rulesContent);
+      // Ensure new sessions inherit current active rules.
+      syncActiveRules(session.controller);
       if (memoryBank) session.controller.setMemoryBank(memoryBank);
       session.controller.setGlobalMemoryBank(globalMemoryBank);
       // Swap the chat view to the new session's controller.
@@ -2405,12 +2475,8 @@ export async function activate(
           const fresh = agentManager.createSession();
           if (sessionAnalytics)
             fresh.controller.setAnalytics(sessionAnalytics, "champ");
-          // Ensure new sessions inherit current project rules.
-          const rulesContent = rulesEngine
-            .getActiveRules({ mode: "agent" })
-            .map((r) => r.content)
-            .join("\n\n");
-          if (rulesContent) fresh.controller.setProjectRules(rulesContent);
+          // Ensure new sessions inherit current active rules.
+          syncActiveRules(fresh.controller);
           if (memoryBank) fresh.controller.setMemoryBank(memoryBank);
           fresh.controller.setGlobalMemoryBank(globalMemoryBank);
           chatViewProvider?.setAgent(fresh.controller);
@@ -3863,29 +3929,24 @@ export async function activate(
           `Champ config: source=${result.usedSource} provider=${activeName ?? "(none)"} model=${activeModel ?? "(none)"}`,
         );
       }
-      // Load project rules from .champ/rules/*.md
+      // Load project rules from .champ/rules/*.md (trusted workspaces only)
       const activeRulesFolder = resolveActiveWorkspaceFolder();
-      if (activeRulesFolder) {
+      rulesEngine.clearProjectRules();
+      if (activeRulesFolder && vscode.workspace.isTrusted) {
         const rulesDir = path.join(activeRulesFolder, ".champ", "rules");
-        rulesEngine.clearProjectRules();
         await rulesEngine.loadRulesFromDirectory(rulesDir).catch((err) => {
           console.warn(`Champ: failed to load rules from ${rulesDir}:`, err);
         });
       }
-      if (cachedYamlConfig?.userRules) {
-        rulesEngine.setUserRules(cachedYamlConfig.userRules);
-      }
-      // Wire active rules into the agent controller so every system prompt
-      // includes them. getActiveRules() returns always + user rules.
-      const activeRules = rulesEngine.getActiveRules({ mode: "agent" });
-      const rulesContent = activeRules.map((r) => r.content).join("\n\n");
-      agentController.setProjectRules(rulesContent);
+      rulesEngine.setUserRules(cachedYamlConfig?.userRules ?? "");
+      // Wire active rules (including auto-attached rules for the active file)
+      // into the main controller and every session controller.
+      syncActiveRules();
       if (memoryBank) agentController.setMemoryBank(memoryBank);
       agentController.setGlobalMemoryBank(globalMemoryBank);
       agentManager?.listSessions(true).forEach((meta) => {
         const sess = agentManager!.getSession(meta.id);
         if (sess) {
-          sess.controller.setProjectRules(rulesContent);
           if (memoryBank) sess.controller.setMemoryBank(memoryBank);
           sess.controller.setGlobalMemoryBank(globalMemoryBank);
         }
@@ -4065,6 +4126,7 @@ export async function activate(
             project: workspaceRoot,
           })
         : undefined;
+      activeBudgetRef.current = budget;
       agentController.setBudget(budget);
       agentManager?.setBudget(budget);
       const budgetRemaining = budget?.remaining();
@@ -4808,12 +4870,8 @@ export async function activate(
       }
       if (agentManager.listSessions(true).length === 0) {
         const initSession = agentManager.createSession();
-        // Ensure new sessions inherit current project rules.
-        const rulesContent = rulesEngine
-          .getActiveRules({ mode: "agent" })
-          .map((r) => r.content)
-          .join("\n\n");
-        if (rulesContent) initSession.controller.setProjectRules(rulesContent);
+        // Ensure new sessions inherit current active rules.
+        syncActiveRules(initSession.controller);
         if (memoryBank) initSession.controller.setMemoryBank(memoryBank);
         initSession.controller.setGlobalMemoryBank(globalMemoryBank);
       }
@@ -4891,16 +4949,21 @@ export async function activate(
   );
 
   // Reload provider when the active editor moves to a different workspace
-  // folder so that the correct .champ/config.yaml is used per project.
+  // folder, and always re-evaluate auto-attached rules for the active file.
   let _lastActiveFolder: string | undefined = workspaceRoot ?? undefined;
   context.subscriptions.push(
     vscode.window.onDidChangeActiveTextEditor(async (editor) => {
-      if (!editor) return;
+      if (!editor) {
+        syncActiveRules();
+        return;
+      }
       const newFolder = resolveActiveWorkspaceFolder();
       if (newFolder !== _lastActiveFolder) {
         _lastActiveFolder = newFolder;
         await loadProvider();
+        return;
       }
+      syncActiveRules();
     }),
   );
 
@@ -5500,24 +5563,23 @@ function buildAvailableModels(
 }
 
 /**
- * Read every .md file from the given directory and register it as a
- * skill of the given source. Existing skills with the same name are
- * compared via the registry's source-precedence rules. Errors during
- * file read or skill parsing are logged but don't crash activation.
+ * Read every .md file from the given directory and return parsed Skill objects
+ * for the given source. Errors during file read or skill parsing are logged
+ * but don't crash activation.
  */
-async function loadSkillsFromDirectory(
-  registry: SkillRegistry,
+async function readSkillsFromDirectory(
   dir: string | null,
   source: "user" | "workspace",
-): Promise<void> {
-  if (!dir) return;
+): Promise<import("./skills/types").Skill[]> {
+  if (!dir) return [];
   let entries: [string, vscode.FileType][];
   try {
     entries = await vscode.workspace.fs.readDirectory(vscode.Uri.file(dir));
   } catch {
     // Directory doesn't exist — that's fine, no skills to load.
-    return;
+    return [];
   }
+  const loaded: import("./skills/types").Skill[] = [];
   for (const [name, type] of entries) {
     if ((type & vscode.FileType.File) === 0) continue;
     if (!name.endsWith(".md")) continue;
@@ -5527,8 +5589,7 @@ async function loadSkillsFromDirectory(
         vscode.Uri.file(filePath),
       );
       const text = new TextDecoder().decode(data);
-      const skill = SkillLoader.parseFile(text, source, filePath);
-      registry.register(skill);
+      loaded.push(SkillLoader.parseFile(text, source, filePath));
     } catch (err) {
       console.error(
         `Champ: failed to load skill from ${filePath}:`,
@@ -5536,6 +5597,7 @@ async function loadSkillsFromDirectory(
       );
     }
   }
+  return loaded;
 }
 
 /**

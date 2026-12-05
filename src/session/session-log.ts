@@ -146,14 +146,51 @@ function redactText(text: string): string {
   return secretScanner.scan(text).redacted;
 }
 
+const SENSITIVE_KEY_RE =
+  /^(?:password|passwd|pwd|api[_-]?key|apikey|secret|secret[_-]?key|access[_-]?token|auth[_-]?token|private[_-]?key|authorization|credentials?)$/i;
+
+/**
+ * Recursively redact strings inside tool inputs/arguments so secrets nested
+ * inside objects or arrays cannot survive session-log persistence.
+ */
+function redactUnknown(
+  value: unknown,
+  seen: WeakSet<object>,
+  parentKey?: string,
+): unknown {
+  if (typeof value === "string") {
+    if (parentKey && SENSITIVE_KEY_RE.test(parentKey) && value.length > 0) {
+      return "[REDACTED]";
+    }
+    return redactText(value);
+  }
+  if (Array.isArray(value)) {
+    if (seen.has(value)) return "[Circular]";
+    seen.add(value);
+    const out = value.map((item) => redactUnknown(item, seen));
+    seen.delete(value);
+    return out;
+  }
+  if (typeof value === "object" && value !== null) {
+    if (seen.has(value)) return "[Circular]";
+    seen.add(value);
+    const out: Record<string, unknown> = {};
+    for (const [key, entry] of Object.entries(value)) {
+      out[key] = redactUnknown(entry, seen, key);
+    }
+    seen.delete(value);
+    return out;
+  }
+  return value;
+}
+
 function redactRecord(
   record: Record<string, unknown>,
 ): Record<string, unknown> {
-  const out: Record<string, unknown> = {};
-  for (const [key, value] of Object.entries(record)) {
-    out[key] = typeof value === "string" ? redactText(value) : value;
-  }
-  return out;
+  return redactUnknown(record, new WeakSet<object>()) as Record<
+    string,
+    unknown
+  >;
 }
 
 function redactBlock(block: ContentBlock): ContentBlock {

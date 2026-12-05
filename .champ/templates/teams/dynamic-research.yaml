@@ -17,6 +17,7 @@ execution:
   checkpoints: true
   mode: auto
   maxDynamicAgents: 10
+  allowedSpawnTools: [publish_channel]
 
 agents:
   - id: orchestrator

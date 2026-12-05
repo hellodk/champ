@@ -66,6 +66,11 @@ function truncateForMetrics(text: string, limit = 3000): string {
   return `${text.slice(0, half)}\n... [truncated ${dropped} chars] ...\n${text.slice(-half)}`;
 }
 
+export interface ToolLoopBudgetGuard {
+  hasHeadroom: () => boolean;
+  recordUsage: (inputTokens: number, outputTokens: number) => void;
+}
+
 export class ToolCallingLoop {
   private readonly secretScanner = new SecretScanner();
   private readonly promptGuard = new PromptGuard();
@@ -77,6 +82,7 @@ export class ToolCallingLoop {
     private readonly metrics?: MetricsCollector,
     private readonly responseCache?: ResponseCache,
     private readonly maxIterations: number = MAX_ITERATIONS,
+    private readonly budgetGuard?: ToolLoopBudgetGuard,
   ) {}
 
   async run(
@@ -111,6 +117,19 @@ export class ToolCallingLoop {
           },
           usedTools,
           error: "Aborted",
+          status: "cancelled",
+          toolFailures,
+        };
+      }
+      if (this.budgetGuard && !this.budgetGuard.hasHeadroom()) {
+        return {
+          text: finalText,
+          usage: {
+            inputTokens: totalInputTokens,
+            outputTokens: totalOutputTokens,
+          },
+          usedTools,
+          error: "Token budget exhausted",
           status: "cancelled",
           toolFailures,
         };
@@ -292,6 +311,9 @@ export class ToolCallingLoop {
 
       totalInputTokens += iterInputTokens;
       totalOutputTokens += iterOutputTokens;
+      if (iterInputTokens > 0 || iterOutputTokens > 0) {
+        this.budgetGuard?.recordUsage(iterInputTokens, iterOutputTokens);
+      }
 
       if (iterError) {
         return {

@@ -145,6 +145,11 @@ describe("RulesEngine.loadRulesFromDirectory", () => {
   beforeEach(() => {
     engine = new RulesEngine("/workspace");
     vi.resetAllMocks();
+    vi.mocked(fs.realpath).mockImplementation(async (p) => String(p));
+    vi.mocked(fs.lstat).mockResolvedValue({
+      isSymbolicLink: () => false,
+      isFile: () => true,
+    } as any);
   });
 
   it("loads an always rule from a plain .md file (no frontmatter)", async () => {

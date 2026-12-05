@@ -55,15 +55,27 @@ describe("validatePublicHttpUrl", () => {
       "http://169.254.169.254/",
       "http://172.16.0.1",
       "http://172.31.255.255",
-    ])("rejects %s as private/link-local address", (url) => {
+      "http://100.64.0.1",
+      "http://100.100.100.200",
+      "http://100.127.255.254",
+      "http://[::ffff:100.64.0.1]/",
+    ])("rejects %s as private/link-local/CGNAT address", (url) => {
       const result = validatePublicHttpUrl(url);
       expect(result.ok).toBe(false);
       if (!result.ok) {
         expect(result.reason.toLowerCase()).toMatch(
-          /private|link-local|internal/,
+          /private|link-local|cgnat|internal/,
         );
       }
     });
+
+    it.each(["http://100.63.255.254", "http://100.128.0.1"])(
+      "allows public IPv4 outside 100.64.0.0/10: %s",
+      (url) => {
+        const result = validatePublicHttpUrl(url);
+        expect(result.ok).toBe(true);
+      },
+    );
   });
 
   describe("rejects mDNS hostnames", () => {

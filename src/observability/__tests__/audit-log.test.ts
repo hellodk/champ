@@ -347,4 +347,31 @@ describe("AuditLog", () => {
       second.closeSync();
     }
   });
+
+  it("preserves chain and genesis across record() and rotate() on logs larger than the 8KB tail window", async () => {
+    await auditLog.initialize();
+    for (let i = 0; i < 40; i++) {
+      auditLog.record("tool_call", `entry-${i}-${"a".repeat(250)}`);
+    }
+    const stat = fs.statSync(auditLog.logPath);
+    expect(stat.size).toBeGreaterThan(8 * 1024);
+
+    // Continue chaining with a new AuditLog instance (triggers readTailHashSync)
+    await auditLog.close();
+    const resumed = new AuditLog(tmpDir);
+    await resumed.initialize();
+    resumed.record("tool_call", "tail-entry");
+    await resumed.close();
+
+    const archive = await AuditLog.rotate(tmpDir);
+    expect(archive).toBeDefined();
+
+    const genesis = fs
+      .readFileSync(`${auditLog.logPath}.genesis`, "utf-8")
+      .trim();
+    const verifiedArchive = await AuditLog.verifyFile(archive!);
+    expect(verifiedArchive.valid).toBe(true);
+    expect(verifiedArchive.totalEntries).toBe(41);
+    expect(verifiedArchive.lastHash).toBe(genesis);
+  });
 });

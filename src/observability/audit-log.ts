@@ -12,6 +12,7 @@
 import * as fs from "fs";
 import * as path from "path";
 import * as crypto from "crypto";
+import * as readline from "readline";
 import { SecretScanner } from "../safety/secret-scanner";
 
 export type AuditActionType =
@@ -47,7 +48,55 @@ const LOG_FILE_MODE = 0o600;
 const LOG_DIR_MODE = 0o700;
 const LOCK_STALE_MS = 10_000;
 const LOCK_TIMEOUT_MS = 5_000;
+const TAIL_READ_BYTES = 8 * 1024;
+const MAX_TAIL_READ_BYTES = 256 * 1024;
 const SLEEP_BUF = new Int32Array(new SharedArrayBuffer(4));
+
+/**
+ * Read the hash from the last non-empty JSONL line of `logPath` using a
+ * bounded tail read rather than loading the entire audit log into memory.
+ */
+function readLastAuditHashSync(logPath: string): string | null {
+  const fd = fs.openSync(logPath, "r");
+  try {
+    const stat = fs.fstatSync(fd);
+    if (stat.size === 0) return null;
+
+    let windowBytes = Math.min(stat.size, TAIL_READ_BYTES);
+    while (true) {
+      const start = Math.max(0, stat.size - windowBytes);
+      const len = stat.size - start;
+      const buf = Buffer.allocUnsafe(len);
+      const bytesRead = fs.readSync(fd, buf, 0, len, start);
+      const text = buf.subarray(0, bytesRead).toString("utf-8");
+
+      // Trim trailing newlines so we inspect the last actual entry line.
+      const trimmedEnd = text.replace(/[\r\n]+$/, "");
+      const lastNewline = trimmedEnd.lastIndexOf("\n");
+      if (
+        lastNewline !== -1 ||
+        start === 0 ||
+        windowBytes >= MAX_TAIL_READ_BYTES
+      ) {
+        const lastLine =
+          lastNewline !== -1 ? trimmedEnd.slice(lastNewline + 1) : trimmedEnd;
+        if (!lastLine) return null;
+        const parsed = JSON.parse(lastLine) as Partial<AuditEntry>;
+        if (
+          typeof parsed.hash === "string" &&
+          /^[0-9a-f]{64}$/.test(parsed.hash)
+        ) {
+          return parsed.hash;
+        }
+        return null;
+      }
+
+      windowBytes = Math.min(stat.size, windowBytes * 2, MAX_TAIL_READ_BYTES);
+    }
+  } finally {
+    fs.closeSync(fd);
+  }
+}
 
 function sleepMsSync(ms: number): void {
   try {
@@ -120,14 +169,8 @@ export class AuditLog {
 
   private readTailHashSync(): string {
     try {
-      const content = fs.readFileSync(this.logPath, "utf-8");
-      const lines = content.trim().split("\n").filter(Boolean);
-      if (lines.length > 0) {
-        const last = JSON.parse(lines[lines.length - 1]) as AuditEntry;
-        if (typeof last.hash === "string" && /^[0-9a-f]{64}$/.test(last.hash)) {
-          return last.hash;
-        }
-      }
+      const hash = readLastAuditHashSync(this.logPath);
+      if (hash) return hash;
     } catch {
       // New or unreadable log — fall back to genesis hash.
     }
@@ -310,38 +353,52 @@ export class AuditLog {
         // 50MB limit — reading into memory would risk OOM
         return { valid: false, totalEntries: -1, tooLarge: true };
       }
-      const content = await fs.promises.readFile(logPath, "utf-8");
-      const lines = content.trim().split("\n").filter(Boolean);
-      if (lines.length === 0) {
+      const stream = fs.createReadStream(logPath, { encoding: "utf-8" });
+      const rl = readline.createInterface({
+        input: stream,
+        crlfDelay: Infinity,
+      });
+      let prevHash = genesisHash;
+      let totalEntries = 0;
+      let firstBrokenAt: number | undefined;
+      try {
+        for await (const line of rl) {
+          if (!line.trim()) continue;
+          totalEntries++;
+          if (firstBrokenAt !== undefined) continue;
+          let entry: AuditEntry;
+          try {
+            entry = JSON.parse(line) as AuditEntry;
+          } catch {
+            firstBrokenAt = totalEntries;
+            continue;
+          }
+          const { hash, ...rest } = entry;
+          const expected = crypto
+            .createHash("sha256")
+            .update(prevHash + JSON.stringify(rest))
+            .digest("hex");
+          if (expected !== hash) {
+            firstBrokenAt = totalEntries;
+            continue;
+          }
+          prevHash = hash;
+        }
+      } finally {
+        rl.close();
+        stream.destroy();
+      }
+      if (totalEntries === 0) {
         return { valid: true, totalEntries: 0, lastHash: genesisHash };
       }
-      let prevHash = genesisHash;
-      for (let i = 0; i < lines.length; i++) {
-        let entry: AuditEntry;
-        try {
-          entry = JSON.parse(lines[i]) as AuditEntry;
-        } catch {
-          return {
-            valid: false,
-            totalEntries: lines.length,
-            firstBrokenAt: i + 1,
-          };
-        }
-        const { hash, ...rest } = entry;
-        const expected = crypto
-          .createHash("sha256")
-          .update(prevHash + JSON.stringify(rest))
-          .digest("hex");
-        if (expected !== hash) {
-          return {
-            valid: false,
-            totalEntries: lines.length,
-            firstBrokenAt: i + 1,
-          };
-        }
-        prevHash = hash;
+      if (firstBrokenAt !== undefined) {
+        return {
+          valid: false,
+          totalEntries,
+          firstBrokenAt,
+        };
       }
-      return { valid: true, totalEntries: lines.length, lastHash: prevHash };
+      return { valid: true, totalEntries, lastHash: prevHash };
     } catch (err: unknown) {
       if ((err as NodeJS.ErrnoException).code === "ENOENT") {
         // File doesn't exist — not tampered, just empty/new log
@@ -362,11 +419,7 @@ export class AuditLog {
     const active = path.join(champDir, "audit.log");
     let lastHash = "0".repeat(64);
     try {
-      const content = await fs.promises.readFile(active, "utf-8");
-      const lines = content.trim().split("\n").filter(Boolean);
-      if (lines.length > 0) {
-        lastHash = (JSON.parse(lines[lines.length - 1]) as AuditEntry).hash;
-      }
+      lastHash = readLastAuditHashSync(active) ?? "0".repeat(64);
     } catch {
       return undefined; // no active log to rotate
     }
