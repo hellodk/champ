@@ -233,11 +233,16 @@ function optional<T extends string>(
   return value === undefined ? {} : ({ [key]: value } as Record<string, T>);
 }
 
-/** Atomic write: temp file beside the target, then rename over it. */
+/** Atomic write: unique temp file beside the target, then rename over it. */
 async function writeAtomic(file: string, contents: string): Promise<void> {
-  const tmp = `${file}.tmp`;
-  await fs.promises.writeFile(tmp, contents, { encoding: "utf8" });
-  await fs.promises.rename(tmp, file);
+  const tmp = `${file}.${process.pid}.${Date.now()}.tmp`;
+  try {
+    await fs.promises.writeFile(tmp, contents, { encoding: "utf8" });
+    await fs.promises.rename(tmp, file);
+  } catch (err) {
+    await fs.promises.unlink(tmp).catch(() => {});
+    throw err;
+  }
 }
 
 /** Fold one parsed record into the reader state; false if not understood. */
@@ -335,7 +340,7 @@ function parseLog(raw: string): ParsedLog {
     }
 
     if (!terminated) break; // torn tail: everything after is suspect
-    out.goodBytes = newline + 1;
+    out.goodBytes = Buffer.byteLength(raw.slice(0, newline + 1), "utf8");
     offset = newline + 1;
   }
 
@@ -435,7 +440,7 @@ export class SessionLog {
     // A crash mid-append leaves an unterminated line. Drop those bytes so the
     // next append cannot be glued onto a partial record, then restore the
     // record if it was in fact complete.
-    if (raw.length > parsed.goodBytes) {
+    if (Buffer.byteLength(raw, "utf8") > parsed.goodBytes) {
       try {
         await fs.promises.truncate(file, parsed.goodBytes);
         if (parsed.rewriteTail !== null) {
@@ -599,7 +604,7 @@ export class SessionLog {
     const survivors = this.messages.slice(
       Math.min(checkpoint.upTo, this.messages.length),
     );
-    const rebased: SessionCheckpoint = { ...checkpoint, upTo: 0 };
+    const rebased: SessionCheckpoint = { ...checkpoint, seq: 1, upTo: 0 };
 
     const lines = [
       jsonLine(headerRecord(this.meta)),

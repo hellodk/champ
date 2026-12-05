@@ -11,16 +11,29 @@ function start() {
 }
 
 describe("extended TUI state", () => {
-  it("cycles through the new screens", () => {
+  it("cycles through the 4 primary tabs and sub-views cleanly", () => {
     let state = start();
-    const seen = new Set<string>();
-    for (let index = 0; index < 12; index += 1) {
+    const primary = new Set<string>();
+    for (let index = 0; index < 4; index += 1) {
       state = tuiReducer(state, { type: "screen/next" });
-      seen.add(state.screen);
+      primary.add(state.screen);
     }
-    for (const screen of ["tasks", "plan", "context", "usage", "mcp"]) {
-      expect(seen.has(screen)).toBe(true);
+    expect([...primary]).toEqual(["sessions", "review", "providers", "chat"]);
+
+    const chatSubs = new Set<string>();
+    for (let index = 0; index < 4; index += 1) {
+      state = tuiReducer(state, { type: "screen/sub-next" });
+      chatSubs.add(state.screen);
     }
+    expect([...chatSubs]).toEqual(["plan", "context", "tasks", "chat"]);
+
+    state = tuiReducer(state, { type: "screen/set", screen: "providers" });
+    const settingsSubs = new Set<string>();
+    for (let index = 0; index < 4; index += 1) {
+      state = tuiReducer(state, { type: "screen/sub-next" });
+      settingsSubs.add(state.screen);
+    }
+    expect([...settingsSubs]).toEqual(["config", "mcp", "help", "providers"]);
   });
 
   it("keeps the composer in sync with the prompt and clears it on submit", () => {

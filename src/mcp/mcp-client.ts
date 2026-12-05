@@ -177,6 +177,8 @@ export class MCPSSEConnection {
     }
   >();
   private sseAbort: AbortController | null = null;
+  private reconnectTimer: ReturnType<typeof setTimeout> | null = null;
+  private disposed = false;
   private reconnectAttempts = 0;
   private static readonly MAX_RECONNECTS = 10;
   readonly tools: MCPTool[] = [];
@@ -205,6 +207,11 @@ export class MCPSSEConnection {
   }
 
   async connect(): Promise<void> {
+    this.disposed = false;
+    if (this.reconnectTimer) {
+      clearTimeout(this.reconnectTimer);
+      this.reconnectTimer = null;
+    }
     this.sseAbort = new AbortController();
     // Start background SSE listener before initialize (server may push init response via SSE)
     void this.listenSSE();
@@ -277,9 +284,14 @@ export class MCPSSEConnection {
           this.error = `SSE connection lost after ${MCPSSEConnection.MAX_RECONNECTS} retries`;
           // After all retries are exhausted, schedule one final passive retry after 60s
           // to recover from transient network blips without spamming reconnects.
-          if (!this.sseAbort?.signal.aborted) {
-            setTimeout(() => {
-              if (!this.connected && !this.sseAbort?.signal.aborted) {
+          if (!this.disposed && !this.sseAbort?.signal.aborted) {
+            this.reconnectTimer = setTimeout(() => {
+              this.reconnectTimer = null;
+              if (
+                !this.disposed &&
+                !this.connected &&
+                !this.sseAbort?.signal.aborted
+              ) {
                 this.reconnectAttempts = 0;
                 this.error = undefined;
                 void this.listenSSE();
@@ -352,6 +364,11 @@ export class MCPSSEConnection {
   }
 
   disconnect(): void {
+    this.disposed = true;
+    if (this.reconnectTimer) {
+      clearTimeout(this.reconnectTimer);
+      this.reconnectTimer = null;
+    }
     this.sseAbort?.abort();
     this.sseAbort = null;
     for (const [, pending] of this.pendingRequests) {
@@ -556,8 +573,24 @@ export class MCPClientManager {
     const connection = this.connections.get(serverName);
     if (connection?.sseConnection) {
       connection.sseConnection.disconnect();
-    } else if (connection?.process) {
-      connection.process.kill();
+    } else if (connection) {
+      for (const [, pending] of connection.pendingRequests) {
+        clearTimeout(pending.timer);
+        pending.reject(new Error(`MCP server "${serverName}" disconnected`));
+      }
+      connection.pendingRequests.clear();
+      if (connection.process) {
+        const proc = connection.process;
+        proc.kill("SIGTERM");
+        const escalation = setTimeout(() => {
+          try {
+            if (!proc.killed && proc.exitCode === null) proc.kill("SIGKILL");
+          } catch {
+            // Best-effort escalation if child already exited.
+          }
+        }, 2_000);
+        escalation.unref?.();
+      }
     }
     this.connections.delete(serverName);
   }

@@ -69,10 +69,14 @@ function findCell(
 }
 
 async function openTasksScreen(view: ReturnType<typeof render>): Promise<void> {
-  for (let i = 0; i < 6; i += 1) {
-    view.stdin.write("\t");
-    await new Promise((resolve) => setTimeout(resolve, 20));
+  view.stdin.write("\x10"); // Ctrl+P command palette
+  await new Promise((resolve) => setTimeout(resolve, 20));
+  for (const ch of "tasks") {
+    view.stdin.write(ch);
+    await new Promise((resolve) => setTimeout(resolve, 10));
   }
+  view.stdin.write("\r");
+  await new Promise((resolve) => setTimeout(resolve, 20));
 }
 
 describe("Ink TUI", () => {
@@ -159,16 +163,25 @@ describe("Ink TUI", () => {
     const view = render(<App runtime={runtime()} />);
     const frame = view.lastFrame() ?? "";
     expect(frame).toContain("CHAMP");
-    expect(frame).toContain("1 Ch…");
-    expect(frame).toContain("2 Pr…");
-    expect(frame).toContain("3 Co…");
+    expect(frame).toContain("1 Chat");
+    expect(frame).toContain("2 Sessions");
+    expect(frame).toContain("3 Review");
+    expect(frame).toContain("4 Settings");
     expect(frame).toContain("qwen3.5-4b");
     expect(frame).toContain("›");
   });
 
-  it("switches screens with the tab key", async () => {
+  it("switches primary screens with the tab key", async () => {
     const view = render(<App runtime={runtime()} />);
     await waitReady(view);
+    view.stdin.write("\t");
+    await vi.waitFor(() => {
+      expect(view.lastFrame()).toContain("Sessions");
+    });
+    view.stdin.write("\t");
+    await vi.waitFor(() => {
+      expect(view.lastFrame()).toContain("Review");
+    });
     view.stdin.write("\t");
     await vi.waitFor(() => {
       expect(view.lastFrame()).toContain("Endpoints");

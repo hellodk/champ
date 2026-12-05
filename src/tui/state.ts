@@ -92,6 +92,47 @@ export type TuiScreen =
   | "usage"
   | "mcp";
 
+export type TuiPrimaryTab = "chat" | "sessions" | "review" | "settings";
+
+export const PRIMARY_GROUPS: ReadonlyArray<{
+  id: TuiPrimaryTab;
+  label: string;
+  defaultScreen: TuiScreen;
+  screens: readonly TuiScreen[];
+}> = [
+  {
+    id: "chat",
+    label: "Chat",
+    defaultScreen: "chat",
+    screens: ["chat", "plan", "context", "tasks"],
+  },
+  {
+    id: "sessions",
+    label: "Sessions",
+    defaultScreen: "sessions",
+    screens: ["sessions", "usage"],
+  },
+  {
+    id: "review",
+    label: "Review",
+    defaultScreen: "review",
+    screens: ["review"],
+  },
+  {
+    id: "settings",
+    label: "Settings",
+    defaultScreen: "providers",
+    screens: ["providers", "config", "mcp", "help"],
+  },
+];
+
+export function primaryGroupFor(screen: TuiScreen) {
+  return (
+    PRIMARY_GROUPS.find((group) => group.screens.includes(screen)) ??
+    PRIMARY_GROUPS[0]!
+  );
+}
+
 export interface TuiSessionSummary {
   id: string;
   label: string;
@@ -252,6 +293,8 @@ export interface TuiState {
 export type TuiAction =
   | { type: "screen/set"; screen: TuiScreen }
   | { type: "screen/next" }
+  | { type: "screen/sub-next" }
+  | { type: "screen/sub-prev" }
   | { type: "input/set"; value: string }
   | { type: "turn/start"; text?: string; keepInput?: boolean }
   | {
@@ -371,19 +414,6 @@ export interface TuiInitialState {
   operationalStatus?: OperationalStatusSnapshot;
 }
 
-const SCREENS: TuiScreen[] = [
-  "chat",
-  "providers",
-  "config",
-  "help",
-  "sessions",
-  "review",
-  "tasks",
-  "plan",
-  "context",
-  "usage",
-  "mcp",
-];
 export const TRANSCRIPT_PAGE_SIZE = 18;
 const MAX_MESSAGES = 2000;
 const MAX_TURNS = 500;
@@ -994,8 +1024,27 @@ export function tuiReducer(state: TuiState, action: TuiAction): TuiState {
     case "screen/set":
       return { ...state, screen: action.screen };
     case "screen/next": {
-      const index = SCREENS.indexOf(state.screen);
-      return { ...state, screen: SCREENS[(index + 1) % SCREENS.length] };
+      const group = primaryGroupFor(state.screen);
+      const index = PRIMARY_GROUPS.findIndex((entry) => entry.id === group.id);
+      const nextGroup = PRIMARY_GROUPS[(index + 1) % PRIMARY_GROUPS.length]!;
+      return { ...state, screen: nextGroup.defaultScreen };
+    }
+    case "screen/sub-next": {
+      const group = primaryGroupFor(state.screen);
+      const index = group.screens.indexOf(state.screen);
+      const nextScreen =
+        group.screens[(index + 1) % group.screens.length] ??
+        group.defaultScreen;
+      return { ...state, screen: nextScreen };
+    }
+    case "screen/sub-prev": {
+      const group = primaryGroupFor(state.screen);
+      const index = group.screens.indexOf(state.screen);
+      const prevScreen =
+        group.screens[
+          (index - 1 + group.screens.length) % group.screens.length
+        ] ?? group.defaultScreen;
+      return { ...state, screen: prevScreen };
     }
     case "input/set":
       return {

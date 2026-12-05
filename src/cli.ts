@@ -1680,21 +1680,25 @@ async function main(): Promise<number> {
   }
 
   if (pendingTeamCommand) {
-    return runTeamCommand(pendingTeamCommand, {
-      workspace,
-      provider,
-      toolRegistry,
-      stdout: plainStdout,
-      stderr: (text) => process.stderr.write(text),
-      yes: flags.yes,
-      permissionProfile,
-      maxIterations: flags.maxIterations,
-      executionContext: {
-        policy,
-        onBeforeMutation,
-        headless: !process.stdin.isTTY,
-      },
-    });
+    try {
+      return await runTeamCommand(pendingTeamCommand, {
+        workspace,
+        provider,
+        toolRegistry,
+        stdout: plainStdout,
+        stderr: (text) => process.stderr.write(text),
+        yes: flags.yes,
+        permissionProfile,
+        maxIterations: flags.maxIterations,
+        executionContext: {
+          policy,
+          onBeforeMutation,
+          headless: !process.stdin.isTTY,
+        },
+      });
+    } finally {
+      await headlessMcpRegistry?.disposeAll();
+    }
   }
 
   const controller = new AgentController(provider, toolRegistry, workspace);
@@ -3169,6 +3173,8 @@ async function main(): Promise<number> {
       `champ: ${err instanceof Error ? err.message : String(err)}\n`,
     );
     code = EXIT_FAILURE;
+  } finally {
+    await headlessMcpRegistry?.disposeAll();
   }
 
   // Drop the signal listener instead of process.exit() so buffered stdout

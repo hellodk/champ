@@ -47,7 +47,7 @@ describe("TUI session and review screens (#148)", () => {
   it("renders Sessions and Review tabs", async () => {
     const view = render(<App runtime={runtime()} />);
     await ready(view);
-    await tabTo(view, 4);
+    await tabTo(view, 1);
     expect(view.lastFrame()).toContain("Sessions");
     await tabTo(view, 1);
     expect(view.lastFrame()).toContain("Review");
@@ -73,7 +73,7 @@ describe("TUI session and review screens (#148)", () => {
     });
     const view = render(<App runtime={rt} />);
     await ready(view);
-    await tabTo(view, 4);
+    await tabTo(view, 1);
     await vi.waitFor(() => {
       expect(view.lastFrame()).toContain("fix parser");
     });
@@ -107,7 +107,7 @@ describe("TUI session and review screens (#148)", () => {
     });
     const view = render(<App runtime={rt} />);
     await ready(view);
-    await tabTo(view, 4);
+    await tabTo(view, 1);
     await vi.waitFor(() => {
       expect(view.lastFrame()).toContain("plan release");
     });
@@ -142,7 +142,7 @@ describe("TUI session and review screens (#148)", () => {
     });
     const view = render(<App runtime={rt} />);
     await ready(view);
-    await tabTo(view, 5);
+    await tabTo(view, 2);
     await vi.waitFor(() => {
       expect(view.lastFrame()).toContain("rev_1");
     });
@@ -221,8 +221,35 @@ describe("TUI session and review screens (#148)", () => {
     const view = render(<App runtime={runtime()} />);
     await ready(view);
     await tabTo(view, 3);
+    for (let i = 0; i < 3; i += 1) {
+      view.stdin.write("]");
+      await new Promise((resolve) => setTimeout(resolve, 20));
+    }
     expect(view.lastFrame()).toContain("Sessions: type to filter");
     expect(view.lastFrame()).toContain("Review: A accept, R reject");
+    view.unmount();
+  });
+
+  it("exposes all 17 configuration keys in Config view and editor", async () => {
+    const rt = runtime({
+      initialScreen: "config",
+      listConfig: vi.fn(async () => [
+        { key: "provider", value: "ollama" },
+        { key: "tui.transcript.verbosity", value: "medium" },
+        { key: "tui.transcript.showCost", value: "true" },
+      ]),
+    });
+    const view = render(<App runtime={rt} />);
+    await vi.waitFor(() => {
+      expect(view.lastFrame()).toContain("tui.transcript.showCost = true");
+    });
+    view.stdin.write("s");
+    await vi.waitFor(() => {
+      const frame = view.lastFrame() ?? "";
+      expect(frame).toContain("Set config value (17 keys)");
+      expect(frame).toContain("tui.transcript.verbosity");
+      expect(frame).toContain("tui.transcript.showCost");
+    });
     view.unmount();
   });
 });

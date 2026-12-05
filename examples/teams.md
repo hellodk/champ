@@ -86,10 +86,11 @@ Pub/sub channels exist for advanced flows (`publish_channel` tool +
 
 ## Real-world examples
 
-See [`docs/devops-team/team-directory.md`](../docs/devops-team/team-directory.md)
-for a seven-agent DevOps team (standup synthesiser + task router across CI/CD,
-K8s, security, networking specialists) with ready-made YAML under
-`.champ/teams/devops-*.yaml`.
+See the ready-made YAML definitions under [`.champ/teams/`](../.champ/teams/)
+(`devops-standup.yaml`, `devops-task-routing.yaml`,
+`devops-incident-response.yaml`, `devops-deployment-review.yaml`,
+`platform-engineering-team.yaml`, `demo-mobile-cicd.yaml`, `nginx-ui.yaml`)
+for multi-agent DevOps and platform workflows.
 
 ## UI helpers
 

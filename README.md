@@ -1,6 +1,6 @@
 # Champ — AI Coding Agent for VS Code & Terminal
 
-Open-source coding agent for **VS Code** and the **terminal (`champ` CLI)** with local-first LLM support, multi-agent orchestration, a watcher-fresh RAG codebase index, skills, project rules, and defense-in-depth safety. Built in TypeScript with TDD (220+ test files, 2,000+ unit tests).
+Open-source coding agent for **VS Code** and the **terminal (`champ` CLI)** with local-first LLM support, multi-agent orchestration, a watcher-fresh RAG codebase index, skills, project rules, and defense-in-depth safety. Built in TypeScript with TDD (400+ test files across unit, integration, and E2E suites).
 
 ```
 User ─▶ VS Code / CLI ─▶ AgentController ─┬─▶ EndpointRegistry (7 providers)
@@ -14,7 +14,7 @@ User ─▶ VS Code / CLI ─▶ AgentController ─┬─▶ EndpointRegistry (
 ## Index
 
 - [Install](#install)
-  - [Headless CLI (Linux / macOS one-liner)](#headless-cli-no-vs-code)
+  - [Headless CLI (no VS Code)](#headless-cli-no-vs-code)
   - [VS Code Extension](#vs-code-extension)
 - [Quick Start](#quick-start)
 - [Features](#features)
@@ -104,19 +104,22 @@ code --install-extension champ-<version>.vsix
    echo "explain src/cli.ts" | champ
    champ                      # full-screen TUI (when stdin is a terminal)
    champ --repl               # line REPL instead of the TUI
+   champ --json "summarize"   # structured JSONL events on stdout
+   champ --rpc                # newline-delimited JSON-RPC server on stdin/stdout
    champ --sessions           # list stored workspace sessions
    champ --list-skills        # list built-in, user, and workspace skills
+   champ doctor               # check runtime, providers, embeddings, git, browser & isolation
    ```
 
-Approvals prompt when a human is attached to the terminal. Non-interactive runs without `--yes` deny approval-requiring actions; `-y` opts in to auto-approval. Model replies go to `stdout` and diagnostics go to `stderr`, so `champ "..." > plan.md` captures only the answer.
+Approvals prompt when a human is attached to the terminal. Non-interactive runs without `--permission-profile autonomous` (or `--yes`) deny approval-requiring actions; `-y` opts in to auto-approval. Model replies go to `stdout` and diagnostics go to `stderr`, so `champ "..." > plan.md` captures only the answer.
 
-The CLI exposes the same 17 non-SSH built-in tools as the extension (terminal, git, web search, URL fetch, browser, codebase search, docs, delegation and more) plus MCP tools from `mcp.servers`. `web_search` reads its Brave key from `BRAVE_API_KEY` or the OS keyring entry `brave-search-api-key`.
+The CLI exposes the same 18 non-SSH built-in tools as the extension (`read_file`, `edit_file`, `apply_hunks`, `create_file`, `delete_file`, `list_directory`, `grep_search`, `file_search`, `run_terminal_cmd`, `run_tests`, `generate_diagram`, `generate_doc`, `browser`, `fetch_url`, `git`, `codebase_search`, `web_search`, `delegate_task`) plus MCP tools from `mcp.servers`. `web_search` reads its Brave key from `BRAVE_API_KEY` or the OS keyring entry `brave-search-api-key`.
 
 ### VS Code Extension
 
 1. Open the **Champ** sidebar in VS Code.
 2. Run **`Champ: Configure Provider`** (`Ctrl+Shift+P` / `Cmd+Shift+P`) or reuse endpoints already saved by `champ setup`.
-3. Chat in **Agent**, **Ask**, **Manual**, **Plan**, or **Composer** mode. Destructive actions prompt before running unless `yoloMode` is enabled.
+3. Chat in **Agent**, **Ask**, **Manual**, **Plan**, or **Composer** mode. Destructive actions prompt before running unless `champ.permissionProfile: "autonomous"` or `champ.yoloMode` is enabled.
 
 ---
 
@@ -165,13 +168,14 @@ The CLI exposes the same 17 non-SSH built-in tools as the extension (terminal, g
 - PromptGuard screens user input and tool outputs for injection patterns
 - Symlink-aware path-traversal guards on every file tool
 - Hash-chained audit log with tamper verification
-- Per-action approval prompts by default, optional `yoloMode`, and team safety modes (`safe`/`supervised`/`auto`)
+- Per-action approval prompts by default, operator `permissionProfile` floor (`read-only` / `supervised` / `autonomous`), optional `yoloMode`, enterprise policy rules (`champ policy`), and team safety modes (`safe`/`supervised`/`auto`)
+- Optional OS-level command isolation (`CHAMP_REQUIRE_OS_ISOLATION=1` with Bubblewrap)
 
 ### Observability
 
 - Bounded metrics buffers and authenticated Prometheus `/metrics` on the local API server
 - Optional OTLP analytics export
-- Hash-chained audit log (`Champ: Verify Audit Log`) and timing-safe local API server (`Champ: Show API Server Info`)
+- Hash-chained audit log (`Champ: Verify Audit Log`), timing-safe local API server (`Champ: Show API Server Info`), and `champ doctor` diagnostics
 
 ---
 
@@ -214,7 +218,13 @@ champ config migrate
 | `champ model failover <on\|off> [--max-attempts <n>]`     | Opt in to safe, bounded failover                      |
 | `champ config show \| migrate [--dry-run]`               | Inspect redacted config or import legacy YAML         |
 | `champ config set <key> <value> \| edit`                  | Edit a typed setting in place or open `$EDITOR`       |
+| `champ doctor`                                           | Check runtime, providers, embeddings, git & isolation |
 | `champ review list \| show \| accept \| reject <id>`     | Inspect and accept/reject recorded file edits         |
+| `champ policy show \| validate`                          | Inspect and validate enterprise policy rules          |
+| `champ index [--status \| --rebuild \| --clear \| --watch]` | Manage the workspace semantic RAG index            |
+| `champ team list \| run \| history \| resume`            | List, run, inspect, and resume `.champ/teams/` DAGs   |
+| `champ board list \| add \| move \| assign \| remove`    | Manage the local `.champ/board.json` Kanban board     |
+| `champ browser check \| install`                         | Check WebDriver/CDP/Playwright adapter configuration  |
 | `champ update [--check \| --force \| --ref <ref>]`       | Update the `champ` CLI installation from upstream git |
 
 ### VS Code commands
@@ -253,9 +263,14 @@ pnpm dlx @vscode/vsce package --no-dependencies
 - [Documentation Index](docs/README.md)
 - [User Guide (Install, CLI, Extension, Skills, Teams)](docs/USER_GUIDE.md)
 - [Configuration & Model Guide](docs/CONFIG.md)
+- [Tools Reference](docs/TOOLS_REFERENCE.md)
+- [Enterprise Policy](docs/POLICY.md)
+- [RPC SDK](docs/SDK.md)
 - [Architecture Overview](docs/ARCHITECTURE.md)
 - [Interfaces & System Prompts Reference](docs/REFERENCE.md)
 - [Operations, Security & Publishing](docs/OPERATIONS.md)
+- [Releasing](docs/RELEASING.md)
+- [Examples & Sample Configs](examples/README.md)
 
 ---
 

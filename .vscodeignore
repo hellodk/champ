@@ -14,7 +14,6 @@ graphify-out/**
 .champ/**
 .superpowers/**
 .worktrees/**
-deprecated/**
 docs/**
 examples/**
 marketplace/**
@@ -28,6 +27,7 @@ plugin-promt.txt
 GROUND_RULES.md
 .gitignore
 .gitattributes
+.mailmap
 .npmignore
 tsconfig.json
 esbuild.mjs

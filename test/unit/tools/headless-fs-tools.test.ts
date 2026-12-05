@@ -534,6 +534,31 @@ describe("headless delete_file", () => {
     expect(res.success).toBe(false);
     expect(res.output).toContain(OUTSIDE);
   });
+
+  it("stages create_file and delete_file when StagedEdits is present", async () => {
+    const staged = new StagedEdits();
+    const stagedCtx = makeContext({ stagedEdits: staged });
+    const createRes = await headlessCreateFileTool.execute(
+      { path: "staged-new.txt", content: "hello\n" },
+      stagedCtx,
+    );
+    expect(createRes.success).toBe(true);
+    expect(fs.existsSync(path.join(workspace, "staged-new.txt"))).toBe(false);
+
+    const existingAbs = write("staged-del.txt", "bye\n");
+    const delRes = await headlessDeleteFileTool.execute(
+      { path: "staged-del.txt" },
+      stagedCtx,
+    );
+    expect(delRes.success).toBe(true);
+    expect(fs.existsSync(existingAbs)).toBe(true);
+
+    await staged.flush();
+    expect(
+      fs.readFileSync(path.join(workspace, "staged-new.txt"), "utf8"),
+    ).toBe("hello\n");
+    expect(fs.existsSync(existingAbs)).toBe(false);
+  });
 });
 
 // ---------------------------------------------------------------------------

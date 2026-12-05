@@ -1,23 +1,20 @@
 /**
  * bash-run-button.ts
  *
- * Post-render DOM enhancement: injects a "▶ Run" button on every
- * ```bash``` or ```sh``` fenced code block in the chat webview. When
- * clicked, sends a RunInTerminalRequest to the extension host and
- * renders streaming output inline below the code block.
- *
- * NOTE: This module documents the logic that is inlined directly into
- * webview-ui/dist/main.js (which is a hand-written vanilla JS file, not
- * produced by esbuild). When modifying this file, apply the same changes
- * to the injectRunButtons() function in main.js.
- *
- * Call injectRunButtons() after any DOM mutation that adds new code blocks.
+ * Authoritative implementation for injecting "▶ Run" buttons onto ```bash```
+ * and ```sh``` fenced code blocks and streaming terminal output inline.
+ * Bundled into `webview-ui/dist/components.js` via `webview-ui/src/index.tsx`
+ * and exposed on `window.ChampPanels`.
  */
 
 declare function acquireVsCodeApi(): { postMessage: (msg: unknown) => void };
 declare const vscode: { postMessage: (msg: unknown) => void } | undefined;
 
 function getVsCode(): { postMessage: (msg: unknown) => void } {
+  const win = window as unknown as {
+    vscode?: { postMessage: (msg: unknown) => void };
+  };
+  if (win.vscode) return win.vscode;
   if (typeof vscode !== "undefined") return vscode;
   return acquireVsCodeApi();
 }
@@ -25,7 +22,9 @@ function getVsCode(): { postMessage: (msg: unknown) => void } {
 const RUN_BTN_TITLE =
   "Run this command (sandboxed only when OS isolation is active; otherwise runs with full user OS permissions)";
 
-export function injectRunButtons(): void {
+export function injectRunButtons(
+  onPreReady?: (pre: HTMLPreElement) => void,
+): void {
   const codeBlocks = document.querySelectorAll<HTMLElement>(
     'pre > code[class*="language-bash"]:not([data-run-injected]), ' +
       'pre > code[class*="language-sh"]:not([data-run-injected])',
@@ -38,6 +37,7 @@ export function injectRunButtons(): void {
 
     const btn = document.createElement("button");
     btn.textContent = "▶ Run";
+    btn.setAttribute("data-champ-run-btn", "true");
     btn.title = RUN_BTN_TITLE;
     btn.style.cssText = [
       "position:absolute",
@@ -88,6 +88,7 @@ export function injectRunButtons(): void {
 
     pre.style.position = "relative";
     pre.appendChild(btn);
+    onPreReady?.(pre);
   });
 }
 
@@ -117,7 +118,7 @@ export function handleTerminalChunk(msg: {
     const pre = outputDiv.previousElementSibling as HTMLPreElement | null;
     if (pre) {
       const btn = pre.querySelector<HTMLButtonElement>(
-        `button[title='${RUN_BTN_TITLE}']`,
+        "button[data-champ-run-btn='true']",
       );
       if (btn) {
         btn.disabled = false;

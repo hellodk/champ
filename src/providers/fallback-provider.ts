@@ -6,6 +6,7 @@
  * delta, the active provider owns the response: no later provider output is
  * concatenated onto a partial answer.
  */
+import { classifyFailure } from "../config/runtime-status";
 import type {
   LLMProvider,
   LLMMessage,
@@ -15,6 +16,13 @@ import type {
   ModelInfo,
   CompleteOptions,
 } from "./types";
+
+function isNonRetryableFallbackError(error: unknown): boolean {
+  const kind = classifyFailure(error);
+  return (
+    kind === "auth" || kind === "model_not_found" || kind === "memory_admission"
+  );
+}
 
 /** A delta that makes the response visible to the caller and therefore final. */
 function isCommittedDelta(delta: StreamDelta): boolean {
@@ -56,14 +64,20 @@ export class FallbackProvider implements LLMProvider {
     messages: LLMMessage[],
     options?: ChatOptions,
   ): AsyncIterable<StreamDelta> {
-    yield* this.run((provider) => provider.chat(messages, options));
+    yield* this.run((provider) => provider.chat(messages, options), {
+      abortSignal: options?.abortSignal,
+      requireTools: Boolean(options?.tools && options.tools.length > 0),
+    });
   }
 
   async *complete(
     prompt: string,
     options?: CompleteOptions,
   ): AsyncIterable<StreamDelta> {
-    yield* this.run((provider) => provider.complete(prompt, options));
+    yield* this.run((provider) => provider.complete(prompt, options), {
+      abortSignal: options?.abortSignal,
+      requireTools: false,
+    });
   }
 
   /**
@@ -73,11 +87,29 @@ export class FallbackProvider implements LLMProvider {
    */
   private async *run(
     invoke: (provider: LLMProvider) => AsyncIterable<StreamDelta>,
+    opts: { abortSignal?: AbortSignal; requireTools?: boolean } = {},
   ): AsyncIterable<StreamDelta> {
     let lastError: Error | undefined;
     let lastTrivialDeltas: StreamDelta[] = [];
-    for (const provider of this.providers) {
+    const primarySupportsTools = this.providers[0]?.supportsToolUse() ?? false;
+    for (let idx = 0; idx < this.providers.length; idx++) {
+      const provider = this.providers[idx]!;
+      if (opts.abortSignal?.aborted) {
+        throw lastError ?? new Error("Request aborted");
+      }
+      // Never silently downgrade a tool-capable primary to a fallback without tool support.
+      if (
+        idx > 0 &&
+        opts.requireTools &&
+        primarySupportsTools &&
+        !provider.supportsToolUse()
+      ) {
+        continue;
+      }
       for (let attempt = 0; attempt < Math.max(1, this.maxRetries); attempt++) {
+        if (opts.abortSignal?.aborted) {
+          throw lastError ?? new Error("Request aborted");
+        }
         let iterator: AsyncIterator<StreamDelta> | undefined;
         const buffered: StreamDelta[] = [];
         let probeError: Error | undefined;
@@ -109,10 +141,21 @@ export class FallbackProvider implements LLMProvider {
             /* best-effort cleanup */
           }
           if (errorDelta) {
-            lastError = new Error(errorDelta.error ?? "provider error");
+            const message = errorDelta.error ?? "provider error";
+            if (isNonRetryableFallbackError(message)) {
+              for (const delta of buffered) yield delta;
+              return;
+            }
+            lastError = new Error(message);
             break; // error delta → move to the next provider, no retry
           }
           if (probeError) {
+            if (
+              opts.abortSignal?.aborted ||
+              isNonRetryableFallbackError(probeError)
+            ) {
+              throw probeError;
+            }
             lastError = probeError;
             continue; // thrown error → retry this provider, then move on
           }

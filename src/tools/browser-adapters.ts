@@ -458,6 +458,35 @@ class WebDriverAdapter implements BrowserAdapter {
   ): Promise<void> {
     const sessionId = await this.sessionIdFor(options);
     await this.request("POST", `/session/${sessionId}/url`, { url }, options);
+    try {
+      const landed = await this.request(
+        "GET",
+        `/session/${sessionId}/url`,
+        undefined,
+        options,
+      );
+      if (typeof landed === "string" && /^https?:\/\//i.test(landed)) {
+        const verdict = await validatePublicHttpUrlAsync(landed);
+        if (!verdict.ok) {
+          await this.request(
+            "POST",
+            `/session/${sessionId}/url`,
+            { url: "about:blank" },
+            options,
+          ).catch(() => undefined);
+          throw new Error(
+            `Redirect to blocked URL rejected: ${verdict.reason}`,
+          );
+        }
+      }
+    } catch (err) {
+      if (
+        err instanceof Error &&
+        err.message.startsWith("Redirect to blocked URL rejected:")
+      ) {
+        throw err;
+      }
+    }
   }
 
   async click(
@@ -538,7 +567,8 @@ class PlaywrightAdapter implements BrowserAdapter {
     this.browser = await browserType.launch({ headless: true });
     this.page = await this.browser.newPage();
     if (typeof this.page.route === "function") {
-      // Guard redirects and subresource fetches against private/loopback SSRF.
+      // Guard redirects and subresource fetches against private/loopback SSRF
+      // and disallow unexpected local file/ws schemes.
       await this.page.route("**/*", async (route) => {
         const reqUrl = route.request().url();
         if (/^https?:\/\//i.test(reqUrl)) {
@@ -547,8 +577,14 @@ class PlaywrightAdapter implements BrowserAdapter {
             await route.abort("blockedbyclient");
             return;
           }
+          await route.continue();
+          return;
         }
-        await route.continue();
+        if (/^(?:about:blank|data:|blob:)/i.test(reqUrl)) {
+          await route.continue();
+          return;
+        }
+        await route.abort("blockedbyclient");
       });
     }
     return this.page;
@@ -720,6 +756,27 @@ class CdpAdapter implements BrowserAdapter {
     const result = asRecord(await this.send("Page.navigate", { url }));
     if (typeof result?.errorText === "string" && result.errorText) {
       throw new Error(result.errorText);
+    }
+    try {
+      const landed = await this.evaluate("window.location.href");
+      if (typeof landed === "string" && /^https?:\/\//i.test(landed)) {
+        const verdict = await validatePublicHttpUrlAsync(landed);
+        if (!verdict.ok) {
+          await this.send("Page.navigate", { url: "about:blank" }).catch(
+            () => undefined,
+          );
+          throw new Error(
+            `Redirect to blocked URL rejected: ${verdict.reason}`,
+          );
+        }
+      }
+    } catch (err) {
+      if (
+        err instanceof Error &&
+        err.message.startsWith("Redirect to blocked URL rejected:")
+      ) {
+        throw err;
+      }
     }
   }
 

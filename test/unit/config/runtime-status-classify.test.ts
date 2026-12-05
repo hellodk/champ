@@ -8,6 +8,10 @@ describe("classifyFailure", () => {
     ["HTTP 403 forbidden", "auth"],
     ["HTTP 404 model not found", "model_not_found"],
     ["HTTP 429 rate limit exceeded", "rate_limit"],
+    [
+      "HTTP 507 Insufficient Storage (model memory-admission failure)",
+      "memory_admission",
+    ],
     ["HTTP 503 service unavailable", "server"],
     ["fetch failed: ECONNREFUSED", "network"],
     ["something unexpected", "unknown"],

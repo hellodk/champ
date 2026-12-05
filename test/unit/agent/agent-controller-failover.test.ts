@@ -183,4 +183,73 @@ describe("AgentController safe failover", () => {
 
     expect(alternate.chat).not.toHaveBeenCalled();
   });
+
+  it("does not fail over on 507 model memory-admission failures", async () => {
+    const primary = makeProvider("primary", "primary", [
+      {
+        type: "error",
+        error:
+          "Request failed: 507 Insufficient Storage — model memory-admission failure",
+      },
+    ]);
+    const alternate = makeProvider("alternate", "alternate", [done()]);
+    const controller = new AgentController(primary, tools);
+    controller.setSmartRouter(
+      routerWithFailover(decision(), primary, alternate),
+    );
+
+    await controller.processMessage("hello");
+
+    expect(alternate.chat).not.toHaveBeenCalled();
+  });
+
+  it("visits every failover candidate in order when maxAttempts > 1", async () => {
+    const thirdTarget = { endpointId: "ep_c", modelId: "third" };
+    const primary = makeProvider("primary", "primary", [
+      { type: "error", error: "HTTP 503 unavailable" },
+    ]);
+    const second = makeProvider("second", "alternate", [
+      { type: "error", error: "HTTP 503 unavailable" },
+    ]);
+    const third = makeProvider("third", "third", [
+      { type: "text", text: "third recovered" },
+      done(),
+    ]);
+    const multiDecision: RouteDecision = {
+      ...decision(),
+      failover: { enabled: true, maxAttempts: 2 },
+      candidates: [primaryTarget, altTarget, thirdTarget],
+      alternatives: [altTarget, thirdTarget],
+    };
+    const router = {
+      ...routerWithFailover(multiDecision, primary, second),
+      safeAlternatives: vi.fn(() => [altTarget, thirdTarget]),
+      resolveTarget: vi.fn(
+        (target: { endpointId: string; modelId: string }) => ({
+          model: {
+            id: target.modelId,
+            providerName: target.endpointId,
+            providerType: "ollama",
+            capabilities: ["general"],
+            speed: "medium",
+            contextWindow: 4096,
+            sizeHint: "",
+            quantizationLevel: "",
+            source: "discovered",
+          },
+          provider: target.endpointId === "ep_b" ? second : third,
+          reason: "failover",
+        }),
+      ),
+    } as unknown as SmartRouter;
+
+    const controller = new AgentController(primary, tools);
+    controller.setSmartRouter(router);
+
+    const result = await controller.processMessage("hello");
+
+    expect(result.text).toContain("third recovered");
+    expect(second.chat).toHaveBeenCalledTimes(1);
+    expect(third.chat).toHaveBeenCalledTimes(1);
+  });
 });

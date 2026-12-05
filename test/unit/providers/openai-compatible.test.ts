@@ -532,9 +532,50 @@ describe("OpenAICompatibleProvider HTTP error detail (#180)", () => {
     const error = deltas.find((d) => d.type === "error");
     expect(error).toBeDefined();
     expect(error?.type === "error" && error.error).toContain(
+      "model memory-admission failure",
+    );
+    expect(error?.type === "error" && error.error).toContain(
       "KV cache full — free 2 GiB",
     );
     expect(JSON.stringify(deltas)).not.toContain("sk-should-not-leak");
+  });
+
+  it("reports 507 on /completions as a model memory-admission failure and detects context_length from /v1/models", async () => {
+    mockFetch.mockReset();
+    mockFetch.mockImplementation(async (url: string) => {
+      const target = String(url);
+      if (target.endsWith("/props")) return new Response("{}", { status: 404 });
+      if (target.endsWith("/models")) {
+        return new Response(
+          JSON.stringify({
+            data: [{ id: "omlx-model", context_length: 32768 }],
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      }
+      return new Response(
+        JSON.stringify({ error: { message: "KV admission rejected" } }),
+        { status: 507, statusText: "Insufficient Storage" },
+      );
+    });
+
+    const p = new OpenAICompatibleProvider({
+      provider: "openai-compatible",
+      model: "omlx-model",
+      baseUrl: "http://localhost:9000/v1",
+      maxTokens: 512,
+      temperature: 0.7,
+    });
+    await p.ready();
+    const deltas: StreamDelta[] = [];
+    for await (const delta of p.complete("hello")) {
+      deltas.push(delta);
+    }
+    expect(p.modelInfo().contextWindow).toBe(32768);
+    const error = deltas.find((d) => d.type === "error");
+    expect(error?.type === "error" && error.error).toContain(
+      "model memory-admission failure",
+    );
   });
 });
 

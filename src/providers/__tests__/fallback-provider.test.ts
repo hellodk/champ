@@ -235,4 +235,52 @@ describe("FallbackProvider", () => {
     const result = await collectDeltas(fp);
     expect(result[0]).toEqual({ type: "text", text: "third wins" });
   });
+
+  it("does not fall back on terminal auth or 507 memory-admission errors", async () => {
+    const authPrimary = makeProvider("p1", [
+      { type: "error", error: "HTTP 401 Unauthorized" },
+    ]);
+    const fallback = makeProvider("p2", [{ type: "text", text: "never" }]);
+    const authRes = await collectDeltas(
+      new FallbackProvider([authPrimary, fallback]),
+    );
+    expect(authRes).toEqual([
+      { type: "error", error: "HTTP 401 Unauthorized" },
+    ]);
+
+    const memPrimary = makeProvider("p1", [
+      { type: "error", error: "507 model memory-admission failure" },
+    ]);
+    const memRes = await collectDeltas(
+      new FallbackProvider([memPrimary, fallback]),
+    );
+    expect(memRes).toEqual([
+      { type: "error", error: "507 model memory-admission failure" },
+    ]);
+  });
+
+  it("skips fallback providers lacking tool use when tools are required", async () => {
+    const primary = makeProvider("p1", [], new Error("network down"));
+    const noTools: LLMProvider = {
+      ...makeProvider("no-tools", [{ type: "text", text: "wrong" }]),
+      supportsToolUse: () => false,
+    };
+    const withTools = makeProvider("with-tools", [
+      { type: "text", text: "with tools" },
+    ]);
+    const fp = new FallbackProvider([primary, noTools, withTools]);
+    const out: StreamDelta[] = [];
+    for await (const d of fp.chat([], {
+      tools: [
+        {
+          name: "read_file",
+          description: "read",
+          parameters: { type: "object", properties: {}, required: [] },
+        },
+      ],
+    })) {
+      out.push(d);
+    }
+    expect(out[0]).toEqual({ type: "text", text: "with tools" });
+  });
 });

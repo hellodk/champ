@@ -6,6 +6,7 @@ import { McpMarketplacePanel } from "./components/McpMarketplacePanel";
 import { MemoryPanel } from "./components/MemoryPanel";
 import { TeamBuilderPanel } from "./components/TeamBuilderPanel";
 import { RulesEditorPanel } from "./components/RulesEditorPanel";
+import { handleTerminalChunk, injectRunButtons } from "./bash-run-button";
 
 function App(): JSX.Element {
   const isMemoryPanel = (
@@ -39,16 +40,23 @@ function mountRulesEditor(container: HTMLElement): void {
   render(<RulesEditorPanel />, container);
 }
 
-// Expose mount functions for the separate WebviewPanel HTML scripts
+// Expose mount functions and shared DOM helpers for the webview scripts
 declare global {
   interface Window {
     ChampPanels: {
       mountTeamBuilder: (container: HTMLElement) => void;
       mountRulesEditor: (container: HTMLElement) => void;
+      injectRunButtons: typeof injectRunButtons;
+      handleTerminalChunk: typeof handleTerminalChunk;
     };
   }
 }
 
 // The bundle is compiled as an IIFE with globalName "ChampPanels" by
 // esbuild.webview.mjs — so we attach to `window.ChampPanels` directly.
-Object.assign(window.ChampPanels ?? {}, { mountTeamBuilder, mountRulesEditor });
+Object.assign(window.ChampPanels ?? {}, {
+  mountTeamBuilder,
+  mountRulesEditor,
+  injectRunButtons,
+  handleTerminalChunk,
+});

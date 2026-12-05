@@ -1,0 +1,39 @@
+import { describe, expect, it } from "vitest";
+import { readFileSync } from "node:fs";
+import path from "node:path";
+
+const ROOT = path.resolve(__dirname, "../../..");
+
+describe("webview source/build parity and ownership", () => {
+  it("keeps static assets byte-identical to webview-ui/dist", () => {
+    for (const file of ["main.js", "main.css", "workflow.css"]) {
+      const src = readFileSync(
+        path.join(ROOT, "webview-ui/static", file),
+        "utf8",
+      );
+      const dist = readFileSync(
+        path.join(ROOT, "webview-ui/dist", file),
+        "utf8",
+      );
+      expect(dist, `webview-ui/dist/${file} diverged from static/`).toBe(src);
+    }
+  });
+
+  it("delegates bash run buttons from main.js to ChampPanels instead of duplicating logic", () => {
+    const mainJs = readFileSync(
+      path.join(ROOT, "webview-ui/static/main.js"),
+      "utf8",
+    );
+    expect(mainJs).toContain("window.ChampPanels?.injectRunButtons");
+    expect(mainJs).toContain("window.ChampPanels?.handleTerminalChunk");
+    expect(mainJs).not.toContain("data-champ-run-btn");
+
+    const componentsJs = readFileSync(
+      path.join(ROOT, "webview-ui/dist/components.js"),
+      "utf8",
+    );
+    expect(componentsJs).toContain("injectRunButtons");
+    expect(componentsJs).toContain("handleTerminalChunk");
+    expect(componentsJs).toContain("data-champ-run-btn");
+  });
+});

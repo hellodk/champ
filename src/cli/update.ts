@@ -436,12 +436,29 @@ function versionsMatchExactly(
   return compareSemver(reported, target) === 0 && reported === target;
 }
 
-function resolvePnpmCommand(exec: ExecFn, cwd: string): string[] {
+function execOptions(
+  command: string,
+  base: { cwd: string; env?: Record<string, string | undefined> },
+  platform: NodeJS.Platform = process.platform,
+): { cwd: string; env?: Record<string, string | undefined>; shell?: boolean } {
+  if (platform === "win32" && /\.(?:cmd|bat)$/i.test(command)) {
+    return { ...base, shell: true };
+  }
+  return base;
+}
+
+function resolvePnpmCommand(
+  exec: ExecFn,
+  cwd: string,
+  platform: NodeJS.Platform = process.platform,
+): string[] {
+  const pnpmBin = platform === "win32" ? "pnpm.cmd" : "pnpm";
   try {
-    exec("pnpm", ["--version"], { cwd });
-    return ["pnpm"];
+    exec(pnpmBin, ["--version"], execOptions(pnpmBin, { cwd }, platform));
+    return [pnpmBin];
   } catch {
-    return ["corepack", "pnpm"];
+    const corepackBin = platform === "win32" ? "corepack.cmd" : "corepack";
+    return [corepackBin, "pnpm"];
   }
 }
 
@@ -797,13 +814,18 @@ function installWithRollback(input: GlobalInstallInput): void {
         "--ignore-scripts",
         tarballPath,
       ],
-      opts,
+      execOptions(pnpm[0], opts),
     );
-    const binary = path.join(binDir, "champ");
+    const posixBinary = path.join(binDir, "champ");
+    const winBinary = path.join(binDir, "champ.cmd");
+    const binary =
+      process.platform === "win32" && exists(winBinary)
+        ? winBinary
+        : posixBinary;
     if (!exists(binary)) {
       throw new Error(`installed binary missing at ${binary}`);
     }
-    const version = exec(binary, ["--version"], opts);
+    const version = exec(binary, ["--version"], execOptions(binary, opts));
     if (!versionsMatchExactly(version, targetVersion)) {
       throw new Error(
         `installed version mismatch: expected ${targetVersion}, got ${version.trim() || "(no output)"}`,

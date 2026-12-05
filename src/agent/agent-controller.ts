@@ -1187,13 +1187,15 @@ export class AgentController {
         let failoverCandidates: FailoverCandidate[] = [];
         let failoverAttempt = 0;
         const retryable = (failure: FailureClass): boolean =>
-          failure !== "auth" && failure !== "model_not_found";
+          failure !== "auth" &&
+          failure !== "model_not_found" &&
+          failure !== "memory_admission";
         const resolveCandidates = (
           failure: FailureClass,
         ): FailoverCandidate[] => {
           if (!retryable(failure)) return [];
           if (failoverAttempt > 0) {
-            return failoverCandidates.slice(failoverAttempt);
+            return failoverCandidates;
           }
           if (!routeDecision || !runtimeTarget || !this.smartRouter) return [];
           const targets =
@@ -1208,7 +1210,12 @@ export class AgentController {
             if (!route) continue;
             if (route.provider.supportsToolUse() !== originalToolFormat)
               continue;
-            if (route.model.contextWindow !== originalContextWindow) continue;
+            if (
+              originalContextWindow > 0 &&
+              (route.model.contextWindow <= 0 ||
+                route.model.contextWindow < originalContextWindow)
+            )
+              continue;
             found.push({ target, provider: route.provider });
           }
           return found;

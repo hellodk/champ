@@ -162,4 +162,107 @@ describe("cli setup hardening", () => {
     expect(line).toMatch(/^Verification: inference ok\b/);
     expect(line).toContain("inference ok (m1)");
   });
+
+  it("runs connection, discovery, inference, optional tool-calling, and reports readiness", async () => {
+    const { registry, lines } = harness();
+    const prompts: SetupPrompts = {
+      choose: async () => "vllm",
+      input: vi
+        .fn()
+        .mockResolvedValueOnce("http://localhost:8000/v1")
+        .mockResolvedValueOnce("Local vLLM"),
+      secret: async () => undefined,
+      confirm: async () => true,
+      pickModel: async () => "m1",
+      confirmToolProbe: async () => true,
+    };
+
+    const result = await runSetup({
+      registry,
+      prompts,
+      writeLine: (line) => lines.push(line),
+      probeFetch: (async (url: RequestInfo | URL) => {
+        if (String(url).endsWith("/chat/completions")) {
+          return new Response(
+            JSON.stringify({ choices: [{ message: { content: "ok" } }] }),
+            { status: 200, headers: { "content-type": "application/json" } },
+          );
+        }
+        return new Response(JSON.stringify({ data: [{ id: "m1" }] }), {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        });
+      }) as typeof fetch,
+    });
+
+    expect(result.saved).toBe(true);
+    expect(result.verified).toBe(true);
+    expect(result.verification).toMatchObject({
+      connectionOk: true,
+      inferenceOk: true,
+      inferenceTested: true,
+      toolCalling: "passed",
+      readiness: "ready",
+    });
+    expect(lines.some((l) => l.startsWith("Verification: inference ok"))).toBe(
+      true,
+    );
+    expect(
+      lines.some((l) => l.startsWith("Verification: tool-calling ok")),
+    ).toBe(true);
+    expect(lines.some((l) => l.startsWith("Readiness: ready"))).toBe(true);
+  });
+
+  it("marks readiness partial and verified=false when connectivity succeeds but inference fails", async () => {
+    const home = fs.mkdtempSync(
+      path.join(os.tmpdir(), "champ-setup-inf-fail-"),
+    );
+    dirs.push(home);
+    const registryFetch = (async (url: RequestInfo | URL) => {
+      if (String(url).endsWith("/chat/completions")) {
+        return new Response(JSON.stringify({ error: "model load failed" }), {
+          status: 507,
+        });
+      }
+      return new Response(JSON.stringify({ data: [{ id: "m1" }] }), {
+        status: 200,
+        headers: { "content-type": "application/json" },
+      });
+    }) as typeof fetch;
+    const registry = new EndpointRegistry({
+      repository: new EndpointRepository({ homeDir: home }),
+      credentials: new ChainCredentialStore({ keyring: keyring(), env: {} }),
+      discovery: { discoverModels, testEndpoint },
+      now: () => "2026-11-23T05:00:00.000Z",
+      fetch: registryFetch,
+    });
+    const lines: string[] = [];
+
+    const result = await runSetup({
+      registry,
+      prompts: {
+        choose: async () => "vllm",
+        input: vi
+          .fn()
+          .mockResolvedValueOnce("http://localhost:8000/v1")
+          .mockResolvedValueOnce("oMLX"),
+        secret: async () => undefined,
+        confirm: async () => true,
+        pickModel: async () => "m1",
+      },
+      writeLine: (line) => lines.push(line),
+      probeFetch: registryFetch,
+    });
+
+    expect(result.saved).toBe(true);
+    expect(result.verified).toBe(false);
+    expect(result.verification).toMatchObject({
+      connectionOk: true,
+      inferenceOk: false,
+      inferenceTested: true,
+      toolCalling: "skipped",
+      readiness: "partial",
+    });
+    expect(lines.some((l) => l.startsWith("Readiness: partial"))).toBe(true);
+  });
 });

@@ -19,6 +19,8 @@ import { render, useApp, useInput } from "ink";
 import { Box, Text } from "./ink-style";
 import {
   initialTuiState,
+  PRIMARY_GROUPS,
+  primaryGroupFor,
   tuiReducer,
   type EndpointSummary,
   type TuiReviewSummary,
@@ -124,19 +126,33 @@ const SCREENS: Array<{ id: TuiScreen; label: string }> = [
   { id: "mcp", label: "MCP" },
 ];
 
+const SCREEN_LABELS: Record<TuiScreen, string> = {
+  chat: "Chat",
+  providers: "Providers",
+  config: "Config",
+  help: "Help",
+  sessions: "Sessions",
+  review: "Review",
+  tasks: "Tasks",
+  plan: "Plan",
+  context: "Context",
+  usage: "Usage",
+  mcp: "MCP",
+};
+
 /** Context-sensitive hints replace a flat key dump in the footer. */
 const FOOTER_HINTS: Record<TuiScreen, string> = {
-  chat: "? help · ^P palette · ^E activity · ^T verbosity · Tab",
-  providers: "↑↓ select · U models · R refresh · P pool · O scope · ? help",
-  config: "S set · I editor · ? help",
-  help: "? advanced · Esc chat",
-  sessions: "F2 rename · F fork · Del delete · Ctrl-T tab · ? help",
-  review: "A accept · R reject · ? help",
-  tasks: "↑↓ select · A start · X cancel · Esc chat",
-  plan: "Enter advance · 1-9 block step · Esc chat",
-  context: "C checkpoint · K compact · Z undo · Y redo · Esc chat",
-  usage: "↑↓ history · Esc chat",
-  mcp: "↑↓ select · R restart · Esc chat",
+  chat: "? help · ^P palette · [ ] sub-view · ^E activity · Tab",
+  providers: "↑↓ select · U models · R refresh · [ ] sub-view · Tab",
+  config: "S set · I editor · [ ] sub-view · Tab",
+  help: "? advanced · [ ] sub-view · Esc chat",
+  sessions: "F2 rename · F fork · Del delete · [ ] sub-view · Tab",
+  review: "A accept · R reject · ? help · Tab",
+  tasks: "↑↓ select · A start · X cancel · [ ] sub-view · Esc chat",
+  plan: "Enter advance · 1-9 block step · [ ] sub-view · Esc chat",
+  context: "C checkpoint · K compact · Z undo · Y redo · [ ] sub-view",
+  usage: "↑↓ history · [ ] sub-view · Esc chat",
+  mcp: "↑↓ select · R restart · [ ] sub-view · Esc chat",
 };
 
 function renderMarkdownSegments(
@@ -1834,6 +1850,26 @@ export function App({
       dispatch({ type: "screen/next" });
       return;
     }
+    if (!modelPicker.open && !configDraft.open && !setupOpen) {
+      if (key.ctrl && key.rightArrow) {
+        dispatch({ type: "screen/sub-next" });
+        return;
+      }
+      if (key.ctrl && key.leftArrow) {
+        dispatch({ type: "screen/sub-prev" });
+        return;
+      }
+      const canUseBracketSubNav =
+        state.screen !== "chat" && state.screen !== "sessions";
+      if (canUseBracketSubNav && input === "]") {
+        dispatch({ type: "screen/sub-next" });
+        return;
+      }
+      if (canUseBracketSubNav && input === "[") {
+        dispatch({ type: "screen/sub-prev" });
+        return;
+      }
+    }
 
     if (state.screen === "chat") {
       if (key.pageUp) {
@@ -2452,8 +2488,9 @@ export function App({
     ? toolDetailLines(inspectedToolRecord)
     : [];
   const activeTabId = state.sessionTabs[state.activeSessionTab];
+  const activeGroup = primaryGroupFor(state.screen);
   const tabLabels = layoutTabs(
-    SCREENS.map((screen) => screen.label),
+    PRIMARY_GROUPS.map((group) => group.label),
     termSize.columns,
   );
   const footerCells = footerSegments({
@@ -2491,19 +2528,34 @@ export function App({
         </Text>
       </Box>
 
-      <Box paddingX={1}>
-        {SCREENS.map((screen, index) => (
-          <Box key={screen.id} marginRight={2}>
-            <Text
-              bold={state.screen === screen.id}
-              color={
-                state.screen === screen.id ? palette.accent : palette.muted
-              }
-            >
-              {`${index + 1} ${tabLabels[index]}`}
-            </Text>
+      <Box paddingX={1} justifyContent="space-between">
+        <Box>
+          {PRIMARY_GROUPS.map((group, index) => (
+            <Box key={group.id} marginRight={2}>
+              <Text
+                bold={activeGroup.id === group.id}
+                color={
+                  activeGroup.id === group.id ? palette.accent : palette.muted
+                }
+              >
+                {`${index + 1} ${tabLabels[index]}`}
+              </Text>
+            </Box>
+          ))}
+        </Box>
+        {activeGroup.screens.length > 1 && (
+          <Box>
+            {activeGroup.screens.map((sub, idx) => (
+              <Text
+                key={sub}
+                bold={state.screen === sub}
+                color={state.screen === sub ? palette.accent : palette.muted}
+              >
+                {`${idx > 0 ? " · " : ""}${SCREEN_LABELS[sub]}`}
+              </Text>
+            ))}
           </Box>
-        ))}
+        )}
       </Box>
 
       {state.screen === "chat" && (
@@ -2761,7 +2813,7 @@ export function App({
             color={palette.text}
           >{`registry:  ~/.champ/providers.json`}</Text>
           <Text color={palette.text}>{`yaml:      ~/.champ/config.yaml`}</Text>
-          {configEntries.slice(0, 12).map((entry) => (
+          {configEntries.map((entry) => (
             <Text key={entry.key} color={palette.muted}>
               {`${entry.key} = ${entry.value || "(unset)"}`}
             </Text>
@@ -2775,9 +2827,9 @@ export function App({
               paddingX={1}
             >
               <Text bold color={palette.panelTitle}>
-                Set config value
+                Set config value ({CONFIG_KEYS.length} keys)
               </Text>
-              {CONFIG_KEYS.slice(0, 12).map((entry) => (
+              {CONFIG_KEYS.map((entry) => (
                 <Text
                   key={entry.key}
                   color={

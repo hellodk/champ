@@ -116,6 +116,16 @@ export class IndexingService {
   private manifestComplete = false;
   private statusSnapshot: IndexingStatusSnapshot = { state: "unavailable" };
   private statusListeners = new Set<(status: IndexingStatusSnapshot) => void>();
+  private mutationQueue: Promise<void> = Promise.resolve();
+
+  private enqueueMutation<T>(fn: () => Promise<T>): Promise<T> {
+    const next = this.mutationQueue.then(fn, fn);
+    this.mutationQueue = next.then(
+      () => undefined,
+      () => undefined,
+    );
+    return next;
+  }
 
   private setStatus(status: IndexingStatusSnapshot): void {
     this.statusSnapshot = status;
@@ -289,6 +299,10 @@ export class IndexingService {
    * first; only a fully successful build replaces the working index on disk.
    */
   async reindexFile(filePath: string): Promise<ReindexResult> {
+    return this.enqueueMutation(() => this._reindexFile(filePath));
+  }
+
+  private async _reindexFile(filePath: string): Promise<ReindexResult> {
     const result = emptyReindexResult();
     if (!this.embeddingService) return result;
     const replacingPersistedIndex = await this.hasPersistedIndex();
@@ -370,11 +384,14 @@ export class IndexingService {
    * @returns The number of chunks removed.
    */
   async deleteByFile(filePath: string): Promise<number> {
-    if (!this.embeddingService) return 0;
-    const removed = await this.vectorStore.deleteByFile(filePath);
-    this.fileStates.delete(this.relativeKey(filePath));
-    if (removed > 0) this.scheduleSaveIndex();
-    return removed;
+    return this.enqueueMutation(async () => {
+      if (!this.embeddingService) return 0;
+      const removed = await this.vectorStore.deleteByFile(filePath);
+      const key = this.relativeKey(filePath);
+      const hadState = this.fileStates.delete(key);
+      if (removed > 0 || hadState) this.scheduleSaveIndex();
+      return removed;
+    });
   }
 
   dispose(): void {
@@ -498,8 +515,8 @@ export class IndexingService {
       console.warn(`Champ: could not persist index: ${persistError}`);
       (await this.embeddingService?.saveCache?.()) ?? Promise.resolve();
       const existingFileCount =
-        typeof (this.vectorStore as { filePaths?: () => string[] }).filePaths ===
-        "function"
+        typeof (this.vectorStore as { filePaths?: () => string[] })
+          .filePaths === "function"
           ? this.vectorStore.filePaths().length
           : 0;
       this.setStatus({
@@ -707,6 +724,26 @@ export class IndexingService {
         // Migrating a pre-manifest cache: derive complete file state now so
         // an incremental update never writes a partial manifest.
         this.fileStates = await this.scanWorkspaceFiles(true);
+      }
+      if (this.vectorStore.size() === 0) {
+        const indexPath = this.indexCachePath();
+        await fsp.rm(indexPath, { force: true }).catch(() => {});
+        await fsp
+          .rm(manifestPathFor(indexPath), { force: true })
+          .catch(() => {});
+        await fsp
+          .rm(generationPointerPath(indexPath), { force: true })
+          .catch(() => {});
+        await fsp
+          .rm(generationsDirFor(indexPath), { recursive: true, force: true })
+          .catch(() => {});
+        this.manifestComplete = true;
+        this.setStatus({
+          state: "ready",
+          detail: this.embeddingModelId ?? undefined,
+          filesIndexed: 0,
+        });
+        return;
       }
       const manifest = this.buildManifest(this.vectorStore, this.fileStates);
       await this.replaceIndexFiles(this.vectorStore, manifest);

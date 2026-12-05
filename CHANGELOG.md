@@ -5,6 +5,139 @@ All notable changes to Champ will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.10.5] — 2026-12-05
+
+### Fixed
+
+- **CLI command validation, model details, and turn outcomes** (#320) — reject
+  unknown single-token commands instead of sending typos to an LLM; fail empty
+  turns cleanly; clarify `champ models --details` unprobed vs failed metadata;
+  shorten local cache labels; expand CLI/RPC regression coverage.
+
+## [2.10.4] — 2026-12-05
+
+### Fixed
+
+- **Security, budget, and runtime hardening** (#314) — reject workspace rule
+  symlinks/non-regular files gated on workspace trust; enforce `VALID_TEAM_TOOLS`
+  plus static team allowlist on dynamic `SPAWN`; block CGNAT `100.64.0.0/10`
+  and hex-normalized IPv4-mapped IPv6 in `url-guard`; recursively redact nested
+  secrets in session logs; route MCP sampling through `BudgetEnforcer`,
+  `MetricsCollector`, and `AuditLog`; add shared `TeamTokenBudget` throttling;
+  guard terminal DAG dependencies; cap MCP stdio stdout and filter child env;
+  use bounded tail reads in `AuditLog`; normalize Windows rule paths.
+
+## [2.10.3] — 2026-12-05
+
+### Fixed
+
+- **Installer & updater cleanup** (#313) — scan `PATH` prefixes and active
+  prefix for shadowing `champ` binaries/shims/stale `node_modules/champ` after
+  install verification, clean writable artifacts, and print exact removal/PATH
+  guidance when anything remains.
+
+## [2.10.2] — 2026-12-02
+
+### Fixed
+
+- **Atomic release publishing** (#309) — verify CLI `--version` smoke test,
+  VSIX contents, `install.sh` parity, and `.sha256.sig` before tagging, and
+  publish draft GitHub releases idempotently without uploading duplicate
+  `install.sh` assets.
+
+## [2.10.1] — 2026-12-02
+
+### Fixed
+
+- **P1–P3 audit remediation** (#308) — harden `fetch_url` redirect SSRF and
+  20 KB streamed limit, `web_search` timeouts, Gemini stream aborts, SSE terminal
+  statuses, team rejection persistence, index persistence errors, cross-process
+  `AuditLog` locking, transactional `generate_doc`/`generate_diagram` writes,
+  recursive `ToolRegistry` arg validation, git/browser per-action approvals and
+  Playwright SSRF route blocking, host-confirmed diff overlay hunks, and
+  CLI/script updater rollback verification.
+
+## [2.10.0] — 2026-12-02
+
+### Added
+
+- **Operational visibility & safe UX** (#306) — always-visible operational
+  status panel in VS Code webview and Ink TUI; action-specific approvals and
+  previews across git, browser, shell, test, and file tools; live agent team
+  DAG state; conflict-safe diff review with durable hunk decisions; top-level
+  `champ doctor` diagnostics.
+
+### Fixed
+
+- **Execution, containment, and diff isolation** (#304) — route `run_tests`
+  through `ExecutionBackend`; spawn SSH with `shell: false`; enforce `realpath`
+  containment on `generate_diagram` and `resolveInWorkspace`; preserve exact
+  diff hunk reconstruction; isolate `git_commit` staging with `--only`; fail
+  closed on `CHAMP_REQUIRE_OS_ISOLATION=1` when Bubblewrap is unavailable.
+- **pnpm-global prefix inference** (#303) — detect `pnpm-global` install
+  prefixes in `champ update` and warn on `PATH` shadowing.
+
+## [2.9.0] – [2.9.5] — 2026-11-30 – 2026-12-01
+
+### Added & Fixed
+
+- **2.9.5** (#300, #301) — clarify release installer fallback wording.
+- **2.9.4** (#298, #299) — harden probe cleanup and add release `install.sh`
+  with signed tarball verification.
+- **2.9.3** (#295, #297) — report explicit version transitions in `champ update`.
+- **2.9.2** (#293, #294) — fix CLI slash command gaps, abort/OSC11 leaks, and
+  override `cross-spawn` to patched releases.
+- **2.9.1** (#290) — harden team/index paths and honor `champ.maxIterations`.
+- **2.9.0** (#288, #289) — harden security, shell policy, indexing integrity,
+  and cost estimation; show edit diffs in TUI approval/review screens; drop bold
+  SGR under `NO_COLOR`.
+
+## [2.8.0] – [2.8.9] — 2026-11-28 – 2026-11-29
+
+### Added & Fixed
+
+- **2.8.9** (#276, #277, #278, #281) — verifiable coding turns (`apply_hunks`,
+  ranked repo map, post-mutation verification pass), typed team roles, TUI
+  cursor editing, and theme probe hardening.
+- **2.8.6 – 2.8.8** (#271–#275) — release signing public key installation,
+  quarantined stale artifacts, hardened releases/audit/telemetry/alerts, bound
+  `SPAWN` and abort-aware critique, RPC EOF hardening, and safe file mutations.
+- **2.8.0 – 2.8.5** (#231–#248) — mouse selection & clipboard copy (OSC 52 /
+  local helpers) in TUI, `/copy`, deleted-CWD startup resilience, and P0/security
+  hardening across command sandboxes, path resolution, and scanners.
+
+## [2.4.0] – [2.7.2] — 2026-11-28
+
+### Added & Fixed
+
+- **2.7.x** (#213–#229) — turn-based collapsible TUI transcript, per-request
+  usage/context telemetry, resume reconstruction, visible tool target redaction,
+  and live `/compact` preserving `/checkpoint` boundaries.
+- **2.5.0 – 2.6.0** (#208–#211) — consolidated endpoint onboarding and
+  scoped model routing (`champ model use/smart/scope/pool/failover`).
+- **2.4.0** (#198–#207) — `Lifecycle` + `ActivationContext` DI, polyglot AST
+  declaration chunking + reciprocal rank fusion, traceable execution correlation,
+  and TUI rendering optimizations.
+
+## [2.1.0] – [2.3.0] — 2026-11-25
+
+### Added & Fixed
+
+- **2.3.0** (#190–#196) — TUI backscroll redesign, paste support, alternate
+  screen buffer, approval previews, and context/retry hardening.
+- **2.1.0 – 2.2.2** (#166–#175) — automated versioned release workflow (`release.yml`),
+  both VSIX and CLI tarball artifacts, and TUI theme alignment.
+
+## [2.0.1] – [2.0.5] — 2026-09-12 – 2026-11-25
+
+### Added & Fixed
+
+- **Headless CLI & TUI** — standalone `champ` binary (`dist/cli.js`), Ink TUI,
+  JSONL sessions (`--session`), `--json` events, `--rpc` SDK (`src/sdk/`),
+  `champ setup`/`provider`/`models`/`config`/`policy`/`index`/`team`/`board`/`update`,
+  explicit permission profiles, and W3C WebDriver default browser architecture
+  (#139–#161).
+
 ## [2.0.0] — 2026-09-01
 
 ### Added

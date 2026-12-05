@@ -72,7 +72,7 @@ Neither `dist/extension.js` nor `dist/cli.js` embeds a browser runtime. Playwrig
 ## Agent Loop & Context Engine
 
 1. **Ingress**: `AgentController.processMessage` runs `PromptGuard` + `PiiScanner` on input, selects model via `SmartRouter` (or CLI/registry selection), filters tools by mode (`ask`/`plan` = read-only), and prepends `RepoMapBuilder` workspace outline on the first turn.
-2. **Iteration Loop** (bounded by `maxIterations`, default 25):
+2. **Iteration Loop** (bounded by `maxIterations`, default `25` in the CLI and `50` in VS Code's `champ.maxIterations` setting):
    - Checks `AbortSignal` and yields cleanly; only flushes `stagedEdits` when not aborted.
    - Fits messages via `ContextManager` + `ContextSummariser` (provider-anchored token accounting; summaries persisted; `atomicGroups` keeps native `tool_use`/`tool_result` and prompt-based `<tool_call>`/`<tool_result>` pairs intact; clamps oversized tool outputs symmetrically while preserving `<tool_result>` wrappers).
    - Consults `ResponseCache` (SHA256 of messages + tools, first iteration only).
@@ -143,4 +143,4 @@ Neither `dist/extension.js` nor `dist/cli.js` embeds a browser runtime. Playwrig
 
 - **`MetricsCollector` & `ChampServer`**: bounded metric ring buffers, Prometheus `/metrics`, `/health`, `/chat`, `/run-team` guarded by timing-safe bearer auth (`0600` token file).
 - **`AnalyticsExporter`**: OTLP/JSON export respecting `vscode.env.isTelemetryEnabled`.
-- **Webview & Host Latency**: lazy dynamic imports in `src/extension.ts`, rAF-batched streaming deltas, floating pickers, and shared `Map`-based router deduplication.
+- **Webview & Host Latency**: lazy dynamic imports in `src/extension.ts`, rAF-batched streaming deltas, floating pickers, and shared `Map`-based router deduplication. `webview-ui/src/` owns Preact panels and migrated TypeScript helpers bundled into `webview-ui/dist/components.js`, while `webview-ui/static/` holds the legacy chat shell (`webview-ui/README.md`).
