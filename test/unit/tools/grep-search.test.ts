@@ -102,8 +102,12 @@ describe("grep_search tool", () => {
     "should handle no matches gracefully",
     { skip: !ripgrepAvailable },
     async () => {
+      // Construct the pattern dynamically so this test file itself does not match.
+      const nonexistent = ["xyz", "nonexistent", "pattern", "12345abc"].join(
+        "_",
+      );
       const result = await grepSearchTool.execute(
-        { query: "xyznonexistentpattern_unique_12345abc" },
+        { query: nonexistent },
         context,
       );
       expect(result.success).toBe(true);
