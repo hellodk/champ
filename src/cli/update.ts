@@ -448,6 +448,8 @@ function resolvePnpmCommand(exec: ExecFn, cwd: string): string[] {
 interface GlobalInstallInput {
   exec: ExecFn;
   exists: (target: string) => boolean;
+  readFile: (target: string, encoding: BufferEncoding) => string;
+  readdir: (target: string) => string[];
   rename: (from: string, to: string) => void;
   rm: (target: string, opts: { recursive: boolean; force: boolean }) => void;
   env: NodeJS.ProcessEnv;
@@ -459,6 +461,294 @@ interface GlobalInstallInput {
   stderr: (text: string) => void;
 }
 
+function shellQuoteArg(value: string): string {
+  if (/^[A-Za-z0-9_./:=+-]+$/.test(value)) return value;
+  return `'${value.replace(/'/g, "'\\''")}'`;
+}
+
+function psQuoteArg(value: string): string {
+  return `'${value.replace(/'/g, "''")}'`;
+}
+
+export function formatCleanupCommand(paths: string[]): string {
+  if (process.platform === "win32") {
+    return `Remove-Item -Recurse -Force ${paths.map(psQuoteArg).join(", ")}`;
+  }
+  return `rm -rf ${paths.map(shellQuoteArg).join(" ")}`;
+}
+
+function safeRealpath(target: string): string {
+  try {
+    return fs.realpathSync(target);
+  } catch {
+    return path.resolve(target);
+  }
+}
+
+function readPackageName(
+  moduleDir: string,
+  exists: (target: string) => boolean,
+  readFile: (target: string, encoding: BufferEncoding) => string,
+): string | null {
+  const pkgPath = path.join(moduleDir, "package.json");
+  if (!exists(pkgPath)) return null;
+  try {
+    const parsed = JSON.parse(readFile(pkgPath, "utf8")) as { name?: unknown };
+    return typeof parsed.name === "string" ? parsed.name : null;
+  } catch {
+    return null;
+  }
+}
+
+function isSafeChampModuleDir(
+  moduleDir: string,
+  exists: (target: string) => boolean,
+  readFile: (target: string, encoding: BufferEncoding) => string,
+): boolean {
+  if (!exists(moduleDir)) return false;
+  if (exists(path.join(moduleDir, ".git"))) return false;
+  return readPackageName(moduleDir, exists, readFile) === "champ";
+}
+
+function collectPnpmModuleDirs(
+  basePrefix: string,
+  exists: (target: string) => boolean,
+  readFile: (target: string, encoding: BufferEncoding) => string,
+  readdir: (target: string) => string[],
+): string[] {
+  const dirs: string[] = [];
+  const globalV5 = path.join(basePrefix, "pnpm-global", "5");
+  const topModule = path.join(globalV5, "node_modules", "champ");
+  if (isSafeChampModuleDir(topModule, exists, readFile)) {
+    dirs.push(topModule);
+  }
+  const storeDir = path.join(globalV5, ".pnpm");
+  if (exists(storeDir)) {
+    try {
+      for (const entry of readdir(storeDir)) {
+        if (entry.startsWith("champ@")) {
+          dirs.push(path.join(storeDir, entry));
+        }
+      }
+    } catch {
+      // Ignore unreadable store directory
+    }
+  }
+  return dirs;
+}
+
+function isChampBinaryArtifact(
+  binPath: string,
+  installedBinary: string,
+  hasAssociatedModule: boolean,
+  exists: (target: string) => boolean,
+  readFile: (target: string, encoding: BufferEncoding) => string,
+): boolean {
+  if (!exists(binPath)) return false;
+  if (sameDirectory(path.dirname(binPath), path.dirname(installedBinary))) {
+    return false;
+  }
+  const resolvedBin = safeRealpath(binPath);
+  const resolvedInstalled = safeRealpath(installedBinary);
+  const isDistinctTarget =
+    process.platform === "win32"
+      ? resolvedBin.toLowerCase() !== resolvedInstalled.toLowerCase()
+      : resolvedBin !== resolvedInstalled;
+  if (!isDistinctTarget) return false;
+
+  if (hasAssociatedModule) return true;
+
+  try {
+    const stat = fs.lstatSync(binPath);
+    if (stat.isSymbolicLink()) {
+      const linkTarget = fs.readlinkSync(binPath);
+      return (
+        /(?:node_modules[/\\]champ|pnpm-global|dist[/\\]cli\.js|[/\\]bin[/\\]champ(?:\.cmd|\.exe)?)/i.test(
+          linkTarget,
+        ) || /node_modules[/\\]champ/i.test(resolvedBin)
+      );
+    }
+    if (stat.isFile() && stat.size > 0 && stat.size <= 8192) {
+      const content = readFile(binPath, "utf8");
+      return /(?:node_modules[/\\]+champ|pnpm-global|dist[/\\]+cli\.js|\bexec\s+[^\r\n]*[/\\]champ\b)/i.test(
+        content,
+      );
+    }
+  } catch {
+    return false;
+  }
+  return false;
+}
+
+export interface PreviousInstallCleanupResult {
+  removed: string[];
+  manual: string[];
+  shadowing?: string;
+}
+
+/**
+ * Clean safe, verified previous `champ` installations (shadowing shims on
+ * PATH and stale npm/pnpm `champ` module directories), or emit exact manual
+ * commands if any item cannot be safely removed automatically.
+ */
+export function cleanupPreviousInstallations(input: {
+  installedBinary: string;
+  prefix: string;
+  env: NodeJS.ProcessEnv;
+  exists: (target: string) => boolean;
+  readFile: (target: string, encoding: BufferEncoding) => string;
+  readdir: (target: string) => string[];
+  rm: (target: string, opts: { recursive: boolean; force: boolean }) => void;
+  stderr: (text: string) => void;
+}): PreviousInstallCleanupResult {
+  const {
+    installedBinary,
+    prefix,
+    env,
+    exists,
+    readFile,
+    readdir,
+    rm,
+    stderr,
+  } = input;
+  const targetDir = path.dirname(path.resolve(installedBinary));
+  const autoRemovable: string[] = [];
+  const manualOnly: string[] = [];
+  const seenPaths = new Set<string>();
+  const seenDirs = new Set<string>();
+
+  const addUnique = (list: string[], target: string): void => {
+    const resolved = path.resolve(target);
+    const key =
+      process.platform === "win32" ? resolved.toLowerCase() : resolved;
+    if (seenPaths.has(key)) return;
+    seenPaths.add(key);
+    list.push(resolved);
+  };
+
+  for (const modDir of [
+    path.join(prefix, "lib", "node_modules", "champ"),
+    path.join(prefix, "node_modules", "champ"),
+  ]) {
+    if (isSafeChampModuleDir(modDir, exists, readFile)) {
+      addUnique(autoRemovable, modDir);
+    }
+  }
+
+  const rawPath = env.PATH ?? env.Path ?? "";
+  const binNames =
+    process.platform === "win32"
+      ? ["champ.cmd", "champ.exe", "champ.ps1", "champ"]
+      : ["champ"];
+
+  for (const entry of rawPath.split(path.delimiter)) {
+    const dir = entry.trim();
+    if (!dir) continue;
+    const resolvedDir = path.resolve(dir);
+    const dirKey =
+      process.platform === "win32" ? resolvedDir.toLowerCase() : resolvedDir;
+    if (seenDirs.has(dirKey) || sameDirectory(resolvedDir, targetDir)) {
+      continue;
+    }
+    seenDirs.add(dirKey);
+
+    const entryBins = binNames
+      .map((name) => path.join(resolvedDir, name))
+      .filter((candidate) => exists(candidate));
+
+    const entryPrefix =
+      path.basename(resolvedDir).toLowerCase() === "bin"
+        ? path.dirname(resolvedDir)
+        : resolvedDir;
+
+    const moduleDirs: string[] = [];
+    if (!sameDirectory(entryPrefix, prefix)) {
+      for (const candidateMod of [
+        path.join(entryPrefix, "lib", "node_modules", "champ"),
+        path.join(entryPrefix, "node_modules", "champ"),
+        ...collectPnpmModuleDirs(entryPrefix, exists, readFile, readdir),
+      ]) {
+        if (
+          exists(candidateMod) &&
+          !exists(path.join(candidateMod, ".git")) &&
+          (candidateMod.includes(`${path.sep}.pnpm${path.sep}`) ||
+            readPackageName(candidateMod, exists, readFile) === "champ")
+        ) {
+          moduleDirs.push(candidateMod);
+        }
+      }
+    }
+
+    const hasAssociatedModule = moduleDirs.length > 0;
+    for (const binPath of entryBins) {
+      if (
+        isChampBinaryArtifact(
+          binPath,
+          installedBinary,
+          hasAssociatedModule,
+          exists,
+          readFile,
+        )
+      ) {
+        addUnique(autoRemovable, binPath);
+      } else {
+        addUnique(manualOnly, binPath);
+      }
+    }
+    for (const modDir of moduleDirs) {
+      addUnique(autoRemovable, modDir);
+    }
+  }
+
+  const removed: string[] = [];
+  const failed: string[] = [];
+  for (const item of autoRemovable) {
+    try {
+      rm(item, { recursive: true, force: true });
+      removed.push(item);
+    } catch {
+      failed.push(item);
+    }
+  }
+
+  if (removed.length > 0) {
+    stderr(
+      `[champ] removed previous installation item(s):\n${removed.map((p) => `  - ${p}\n`).join("")}`,
+    );
+  }
+
+  const remainingShadow = findShadowingBinary(installedBinary, env, exists);
+  const manualTargets = [...new Set([...manualOnly, ...failed])];
+  if (
+    remainingShadow &&
+    !manualTargets.includes(path.resolve(remainingShadow))
+  ) {
+    manualTargets.unshift(path.resolve(remainingShadow));
+  }
+
+  if (remainingShadow) {
+    stderr(
+      `champ: warning: updated ${installedBinary}, but ${remainingShadow} appears earlier on PATH.\n`,
+    );
+  }
+  if (manualTargets.length > 0) {
+    stderr(
+      `champ: remove the previous installation item(s) manually:\n  ${formatCleanupCommand(manualTargets)}\n`,
+    );
+  }
+  if (remainingShadow) {
+    const pathCmd =
+      process.platform === "win32"
+        ? `$env:Path = "${targetDir};$env:Path"`
+        : `export PATH="${targetDir}:$PATH"`;
+    stderr(
+      `champ: or put ${targetDir} ahead of ${remainingShadow} on PATH:\n  ${pathCmd}\n`,
+    );
+  }
+
+  return { removed, manual: manualTargets, shadowing: remainingShadow };
+}
+
 /**
  * Install into an isolated pnpm global dir. The previous global dir is held as
  * a sibling and restored if the new binary cannot report the target version.
@@ -467,6 +757,8 @@ function installWithRollback(input: GlobalInstallInput): void {
   const {
     exec,
     exists,
+    readFile,
+    readdir,
     rename,
     rm,
     env,
@@ -518,13 +810,16 @@ function installWithRollback(input: GlobalInstallInput): void {
       );
     }
     if (hadInstall) rm(backupDir, { recursive: true, force: true });
-    const shadowing = findShadowingBinary(binary, env, exists);
-    if (shadowing) {
-      stderr(
-        `champ: warning: updated ${binary}, but ${shadowing} appears earlier on PATH.\n` +
-          `champ: remove ${shadowing} or put ${binDir} ahead of it on PATH.\n`,
-      );
-    }
+    cleanupPreviousInstallations({
+      installedBinary: binary,
+      prefix,
+      env,
+      exists,
+      readFile,
+      readdir,
+      rm,
+      stderr,
+    });
   } catch (err) {
     if (hadInstall) {
       if (exists(failedDir)) rm(failedDir, { recursive: true, force: true });
@@ -700,6 +995,8 @@ export async function runUpdateCommand(
           installWithRollback({
             exec,
             exists,
+            readFile,
+            readdir,
             rename,
             rm,
             env,
@@ -901,6 +1198,8 @@ export async function runUpdateCommand(
       installWithRollback({
         exec,
         exists,
+        readFile,
+        readdir,
         rename,
         rm,
         env,
