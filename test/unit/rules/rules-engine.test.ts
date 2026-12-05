@@ -5,6 +5,7 @@
 import { describe, it, expect, beforeEach, vi } from "vitest";
 import { RulesEngine } from "@/rules/rules-engine";
 import * as fs from "fs/promises";
+import * as path from "path";
 
 vi.mock("fs/promises");
 
@@ -145,7 +146,9 @@ describe("RulesEngine.loadRulesFromDirectory", () => {
   beforeEach(() => {
     engine = new RulesEngine("/workspace");
     vi.resetAllMocks();
-    vi.mocked(fs.realpath).mockImplementation(async (p) => String(p));
+    vi.mocked(fs.realpath).mockImplementation(async (p) =>
+      path.resolve(String(p)),
+    );
     vi.mocked(fs.lstat).mockResolvedValue({
       isSymbolicLink: () => false,
       isFile: () => true,

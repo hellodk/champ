@@ -23,6 +23,21 @@
 import * as fs from "fs/promises";
 import * as path from "path";
 
+function isWithinBoundary(target: string, base: string): boolean {
+  const caseInsensitive =
+    process.platform === "win32" || process.platform === "darwin";
+  const normTarget = caseInsensitive
+    ? path.normalize(target).toLowerCase()
+    : path.normalize(target);
+  const normBase = caseInsensitive
+    ? path.normalize(base).toLowerCase()
+    : path.normalize(base);
+  const baseWithSep = normBase.endsWith(path.sep)
+    ? normBase
+    : normBase + path.sep;
+  return normTarget === normBase || normTarget.startsWith(baseWithSep);
+}
+
 export type RuleType = "always" | "auto-attached" | "agent-requested";
 export type RuleSource = "project" | "user" | "team";
 
@@ -139,11 +154,10 @@ export class RulesEngine {
 
     if (this.workspaceRoot) {
       try {
-        const realWorkspace = await fs.realpath(this.workspaceRoot);
-        if (
-          !realBase.startsWith(realWorkspace + path.sep) &&
-          realBase !== realWorkspace
-        ) {
+        const realWorkspace = await fs.realpath(
+          path.resolve(this.workspaceRoot),
+        );
+        if (!isWithinBoundary(realBase, realWorkspace)) {
           return [];
         }
       } catch {
@@ -157,10 +171,7 @@ export class RulesEngine {
       const filePath = path.join(directory, entry);
       // Guard against path traversal (e.g. "../../../etc/passwd.md")
       const resolvedFile = path.resolve(filePath);
-      if (
-        !resolvedFile.startsWith(resolvedBase + path.sep) &&
-        resolvedFile !== resolvedBase
-      ) {
+      if (!isWithinBoundary(resolvedFile, resolvedBase)) {
         continue;
       }
       // Reject symlinks and non-regular files so workspace rules cannot expose
@@ -170,11 +181,8 @@ export class RulesEngine {
         if (st.isSymbolicLink() || !st.isFile()) {
           continue;
         }
-        const realFile = await fs.realpath(filePath);
-        if (
-          !realFile.startsWith(realBase + path.sep) &&
-          realFile !== realBase
-        ) {
+        const realFile = await fs.realpath(resolvedFile);
+        if (!isWithinBoundary(realFile, realBase)) {
           continue;
         }
       } catch {
