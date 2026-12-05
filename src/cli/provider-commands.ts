@@ -642,6 +642,10 @@ export async function runProviderCommand(
 
       case "config-validate": {
         const diagnostics = await requireSettings(deps).validate();
+        if (diagnostics.length === 0) {
+          deps.stdout("ok\tconfig\tconfiguration is valid\n");
+          return 0;
+        }
         for (const diagnostic of diagnostics) {
           deps.stdout(
             `${diagnostic.level}\t${diagnostic.code}\t${diagnostic.message}\n`,

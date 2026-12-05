@@ -154,6 +154,28 @@ describe("cli arg parser — mode detection", () => {
     expect(opts.task).toBe("list files");
   });
 
+  it("rejects unknown top-level command typos instead of running them as prompts", () => {
+    const r = parse(["docter"]);
+    expect(r.kind).toBe("error");
+    if (r.kind === "error") {
+      expect(r.message).toMatch(/unknown command "docter"/);
+      expect(r.message).toMatch(/doctor/);
+      expect(r.message).toMatch(/quoted argument/);
+    }
+  });
+
+  it("keeps genuine one-word prompts as task runs", () => {
+    const opts = run(parse(["hello"]));
+    expect(opts.mode).toBe("oneshot");
+    expect(opts.task).toBe("hello");
+  });
+
+  it("allows explicit prompt after -- even if command-shaped", () => {
+    const opts = run(parse(["--", "foobar"]));
+    expect(opts.mode).toBe("oneshot");
+    expect(opts.task).toBe("foobar");
+  });
+
   it("forces the REPL with --repl / -r even when stdin is piped", () => {
     const piped = run(parse(["--repl"], false));
     expect(piped.mode).toBe("repl");

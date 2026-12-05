@@ -348,6 +348,7 @@ export async function executeTurn({
     } as import("../agent/agent-controller").ProcessMessageOptions);
     const sanitizedText = sanitizeChatbotBoilerplate(result.text ?? "");
     if (!sawText && sanitizedText) events.onText?.(sanitizedText);
+    const noAnswer = !sanitizedText.trim();
 
     // Prefer actual executed provider/model metadata returned by processMessage
     // (accurate under SmartRouter & failover), falling back to getProvider().
@@ -409,6 +410,19 @@ export async function executeTurn({
       ? firstTokenTime - startTime
       : undefined;
 
+    const computedStatus = turnStatus({
+      text: sanitizedText,
+      ...(streamError
+        ? { error: streamError }
+        : noAnswer && !abort.signal.aborted
+          ? { error: "no final answer produced" }
+          : {}),
+      aborted: abort.signal.aborted,
+    });
+    const finalStatus =
+      computedStatus === "success"
+        ? (result.status ?? computedStatus)
+        : computedStatus;
     events.onDone?.({
       tools,
       usage,
@@ -438,9 +452,7 @@ export async function executeTurn({
       turnId: correlation.turnId,
       traceId: correlation.traceContext?.traceId,
       spanId: correlation.traceContext?.spanId,
-      status:
-        result.status ??
-        turnStatus({ text: sanitizedText, aborted: abort.signal.aborted }),
+      status: finalStatus,
     });
     for (const entry of result.toolCalls) {
       if (!entry.result.success) continue;
@@ -450,11 +462,19 @@ export async function executeTurn({
     }
     const outcome = {
       text: sanitizedText,
-      ...(streamError ? { error: streamError } : {}),
+      ...(streamError
+        ? { error: streamError }
+        : noAnswer && !abort.signal.aborted
+          ? { error: "no final answer produced" }
+          : {}),
       aborted: abort.signal.aborted,
       ...(mutatedPaths.size > 0 ? { mutatedPaths: [...mutatedPaths] } : {}),
     };
-    return { ...outcome, status: result.status ?? turnStatus(outcome) };
+    const status = turnStatus(outcome);
+    return {
+      ...outcome,
+      status: status === "success" ? (result.status ?? status) : status,
+    };
   } catch (err) {
     const message = err instanceof Error ? err.message : String(err);
     const outcome = {

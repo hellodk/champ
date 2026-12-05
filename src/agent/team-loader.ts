@@ -112,7 +112,8 @@ export class TeamLoader {
         const raw = await fs.readFile(filePath, "utf-8");
         teams.push(this.parseYaml(raw, filePath));
       } catch (err) {
-        console.warn(`Champ TeamLoader: skipping "${entry}":`, err);
+        const message = err instanceof Error ? err.message : String(err);
+        console.warn(`Champ TeamLoader: skipping "${entry}": ${message}`);
       }
     }
     return teams;
