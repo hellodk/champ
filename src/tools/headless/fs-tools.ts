@@ -465,20 +465,29 @@ export const headlessCreateFileTool: Tool = {
       } catch (err) {
         if (!isMissingFileError(err)) throw err;
       }
-      if (existing === undefined && context.stagedEdits?.has(resolved)) {
-        existing = context.stagedEdits.getCurrent(resolved) ?? "";
-      }
+      const staged = context.stagedEdits;
+      const stagedHas = Boolean(staged && staged.has(resolved));
+      const stagedDeleted = Boolean(stagedHas && staged?.isDeleted(resolved));
+      const effectiveExisting = stagedDeleted
+        ? undefined
+        : stagedHas
+          ? (staged!.getCurrent(resolved) ?? existing ?? "")
+          : existing;
 
-      if (existing !== undefined) {
+      if (effectiveExisting !== undefined) {
         if (!overwrite) {
           return {
             success: false,
             output: `${relativePath} already exists. Set overwrite: true to replace it explicitly.`,
           };
         }
-        const preview = buildEditPreview(existing, content, relativePath) ?? {
+        const preview = buildEditPreview(
+          effectiveExisting,
+          content,
+          relativePath,
+        ) ?? {
           type: "diff" as const,
-          content: `Old:\n${existing}\nNew:\n${content}`,
+          content: `Old:\n${effectiveExisting}\nNew:\n${content}`,
           label: `Overwrite: ${relativePath}`,
         };
         const approved = await context.requestApproval(
@@ -493,12 +502,20 @@ export const headlessCreateFileTool: Tool = {
         }
       }
 
-      await atomicWriteFile(resolved, content);
+      const canStage = Boolean(
+        staged && typeof staged.stageCreate === "function",
+      );
+      if (canStage) {
+        staged!.stageCreate(resolved, content, relativePath, existing);
+      } else {
+        await atomicWriteFile(resolved, content);
+      }
       context.auditLog?.record("file_edit", `create:${relativePath}`);
       return {
         success: true,
-        output:
-          existing === undefined
+        output: canStage
+          ? `Staged ${effectiveExisting === undefined ? "create" : "overwrite"} for ${relativePath} (will apply when turn completes)`
+          : effectiveExisting === undefined
             ? `Created ${relativePath}`
             : `Overwrote ${relativePath}`,
         metadata: { filesCreated: [relativePath] },
@@ -545,18 +562,46 @@ export const headlessDeleteFileTool: Tool = {
     if (!resolved) return refused(relativePath);
 
     try {
-      const stat = await fsp.stat(resolved).catch(() => null);
+      const stat = await fsp.stat(resolved).catch((err) => {
+        if (isMissingFileError(err)) return null;
+        throw err;
+      });
       if (stat?.isDirectory()) {
         return {
           success: false,
           output: `Refused: "${relativePath}" is a directory. delete_file only removes files.`,
         };
       }
-      await fsp.unlink(resolved);
+      const staged = context.stagedEdits;
+      const canStage = Boolean(
+        staged && typeof staged.stageDelete === "function",
+      );
+      let originalContent: string | undefined;
+      let found = false;
+      if (stat) {
+        originalContent = await fsp.readFile(resolved, "utf-8");
+        found = true;
+      } else if (staged?.has(resolved) && !staged.isDeleted(resolved)) {
+        originalContent = staged.getOriginal(resolved);
+        found = true;
+      }
+      if (!found) {
+        return {
+          success: false,
+          output: `Failed to delete ${relativePath}: file not found`,
+        };
+      }
+      if (canStage) {
+        staged!.stageDelete(resolved, originalContent, relativePath);
+      } else {
+        await fsp.unlink(resolved);
+      }
       context.auditLog?.record("file_edit", `delete:${relativePath}`);
       return {
         success: true,
-        output: `Deleted ${relativePath}`,
+        output: canStage
+          ? `Staged delete for ${relativePath} (will apply when turn completes)`
+          : `Deleted ${relativePath}`,
         metadata: { filesDeleted: [relativePath] },
       };
     } catch (err) {

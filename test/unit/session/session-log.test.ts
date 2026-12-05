@@ -530,4 +530,31 @@ describe("SessionLog — durable sink redacts secrets", () => {
       secretC,
     );
   });
+
+  it("repairs a torn tail accurately when earlier records contain multi-byte UTF-8", async () => {
+    const log = await SessionLog.create(ws, { id: "utf8-tail" });
+    await log.appendMessages([user("emoji 🚀 café 日本語")]);
+    fs.appendFileSync(log.path, '{"kind":"messages","truncated', "utf8");
+
+    const reopened = await SessionLog.open(ws, "utf8-tail");
+    expect(reopened).not.toBeNull();
+    expect(reopened!.replay().messages).toEqual([user("emoji 🚀 café 日本語")]);
+  });
+
+  it("keeps sequence numbers strictly monotonic after compact()", async () => {
+    const log = await SessionLog.create(ws, { id: "seq-monotonic" });
+    await log.appendMessages([user("a")]);
+    await log.markCheckpoint({ label: "cp1" });
+    await log.appendMessages([user("b")]);
+    await log.markCheckpoint({ label: "cp2" });
+    await log.appendMessages([user("c")]);
+    await log.compact();
+    await log.appendMessages([assistant("d")]);
+
+    const seqs = lines(ws, "seq-monotonic")
+      .map((l) => JSON.parse(l) as { kind: string; seq?: number })
+      .filter((r) => r.kind !== "header")
+      .map((r) => r.seq);
+    expect(seqs).toEqual([1, 2, 3]);
+  });
 });

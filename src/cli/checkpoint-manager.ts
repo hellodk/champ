@@ -61,8 +61,13 @@ export class CliCheckpointManager {
         const content = await fs.readFile(resolved);
         totalBytes += content.byteLength;
         snapshots.push({ filePath: relPath, content, existed: true });
-      } catch {
-        snapshots.push({ filePath: relPath, content: null, existed: false });
+      } catch (err) {
+        const code = (err as NodeJS.ErrnoException | null)?.code;
+        if (code === "ENOENT" || code === "ENOTDIR") {
+          snapshots.push({ filePath: relPath, content: null, existed: false });
+        } else {
+          throw err;
+        }
       }
     }
 

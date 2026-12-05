@@ -103,4 +103,40 @@ describe("browser tool SSRF guard", () => {
     expect(abortMock).toHaveBeenCalledWith("blockedbyclient");
     expect(continueMock).not.toHaveBeenCalled();
   });
+
+  it("rejects WebDriver post-navigation redirects to loopback/private URLs", async () => {
+    const { createBrowserAdapter } = await import("@/tools/browser-adapters");
+    const fetchMock = vi.fn(async (input: string | URL, init?: RequestInit) => {
+      const target = String(input);
+      const method = init?.method ?? "GET";
+      if (target.endsWith("/session") && method === "POST") {
+        return new Response(
+          JSON.stringify({ value: { sessionId: "s1", capabilities: {} } }),
+          { status: 200 },
+        );
+      }
+      if (target.endsWith("/session/s1/url") && method === "GET") {
+        return new Response(
+          JSON.stringify({ value: "http://127.0.0.1:8080/internal" }),
+          { status: 200 },
+        );
+      }
+      return new Response(JSON.stringify({ value: null }), { status: 200 });
+    });
+
+    const adapter = createBrowserAdapter(
+      {
+        protocol: "webdriver",
+        webdriverUrl: "http://127.0.0.1:4444",
+        playwrightBrowser: "chromium",
+        capabilities: {},
+        timeoutMs: 5000,
+      },
+      { fetch: fetchMock as never },
+    );
+
+    await expect(
+      adapter.navigate("https://93.184.216.34/start"),
+    ).rejects.toThrow(/Redirect to blocked URL rejected/i);
+  });
 });

@@ -996,6 +996,15 @@ export class TeamRunner {
                   return;
                 }
 
+                // Aborted — stop immediately without burning retries or marking failed.
+                if (options.abortSignal?.aborted) {
+                  agentState.status = "skipped";
+                  agentState.skipReason = "aborted";
+                  hasIncomplete = true;
+                  emit();
+                  return;
+                }
+
                 // Failed — retry if attempts remain
                 if (attempts < maxAttempts) {
                   agentState.retryCount++;
@@ -1003,6 +1012,14 @@ export class TeamRunner {
                     `TeamRunner: retrying "${agentDef.id}" (attempt ${attempts + 1}/${maxAttempts})`,
                   );
                 }
+              }
+
+              if (options.abortSignal?.aborted) {
+                agentState.status = "skipped";
+                agentState.skipReason = "aborted";
+                hasIncomplete = true;
+                emit();
+                return;
               }
 
               // Never started because a sibling in this batch spent the
@@ -1023,8 +1040,11 @@ export class TeamRunner {
               }
 
               // All attempts exhausted
-              agentState.status =
-                output?.status === "partial" ? "partial" : "failed";
+              agentState.status = options.abortSignal?.aborted
+                ? "skipped"
+                : output?.status === "partial"
+                  ? "partial"
+                  : "failed";
               hasIncomplete = true;
               emit();
             }),

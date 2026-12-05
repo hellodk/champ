@@ -299,6 +299,12 @@ describe("incremental freshness (issue #107)", () => {
 
       // Deleting an unknown file removes nothing.
       expect(await svc.deleteByFile(path.join(wsRoot, "nope.ts"))).toBe(0);
+
+      // Deleting the last remaining file clears persisted index cleanly.
+      expect(await svc.deleteByFile(fileB)).toBe(1);
+      await (svc as unknown as { saveIndex(): Promise<void> }).saveIndex();
+      expect(svc.getStatus().state).toBe("ready");
+      expect(svc.getStatus().filesIndexed).toBe(0);
     } finally {
       svc.dispose();
     }

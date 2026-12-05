@@ -2,10 +2,22 @@
 
 | Guide | Covers |
 |---|---|
-| [User Guide](USER_GUIDE.md) | Installation (CLI one-liner & VS Code `.vsix`), provider setup, VS Code modes/tools/@-context, headless CLI, skills, rules, agent teams, custom agents, MCP, shortcuts, and troubleshooting |
+| [User Guide](USER_GUIDE.md) | Installation (CLI & VS Code `.vsix`), provider setup, VS Code modes/tools/@-context, headless CLI, skills, rules, agent teams, custom agents, MCP, shortcuts, and troubleshooting |
 | [Configuration & Models](CONFIG.md) | Config precedence (`providers.json`, `.champ/provider.json`, `~/.champ/config.yaml`), full YAML schema (incl. SSH, triggers, routing, telemetry), migration, and model/hardware sizing |
-| [Architecture](ARCHITECTURE.md) | Extension host/CLI architecture, agent loop, context engine, hallucination mitigation, `EndpointRegistry` & `SmartRouter`, SEA measurements, DAG/team runners, RAG index, safety, and observability |
+| [Tools Reference](TOOLS_REFERENCE.md) | Agent-facing tool contracts (`git`, `web_search`, SSH tools, and protocol-neutral `browser` adapters) |
+| [Enterprise Policy](POLICY.md) | Policy layer precedence, rule format, permission profiles, workspace trust, managed-file fail-closed behavior, and `champ policy show/validate` |
+| [RPC SDK](SDK.md) | Client contract (`src/sdk/index.ts`) for `champ --rpc` newline-delimited JSON-RPC control |
+| [Architecture](ARCHITECTURE.md) | Extension host/CLI architecture, browser adapters, agent loop, context engine, hallucination mitigation, `EndpointRegistry` & `SmartRouter`, SEA measurements, DAG/team runners, RAG index, safety, and observability |
 | [Interfaces & System Prompts](REFERENCE.md) | Core TypeScript module contracts (`LLMProvider`, `Tool`, `EndpointRegistry`, `AgentController`, webview messages) and system prompt/mode/agent templates |
-| [Operations, Security & Publishing](OPERATIONS.md) | Development workflow, `scripts/champ` unified CLI, Marketplace/Open VSX publishing checklist, SAST/SCA/secret scanning, and Grafana telemetry dashboard |
-| [Enterprise Policy](POLICY.md) | Policy layer precedence, rule format, workspace trust, managed-file fail-closed behavior, and `champ policy show/validate` |
+| [Operations, Security & Publishing](OPERATIONS.md) | Development workflow, `scripts/champ` unified CLI, Marketplace/Open VSX publishing checklist, SAST/SCA/secret scanning, signed CLI releases, and Grafana telemetry dashboard |
+| [Releasing](RELEASING.md) | Version source of truth, two-stage GitHub release automation, recovery triggers, and local version/install commands |
 | [Grafana Dashboard](grafana/champ-analytics-dashboard.json) | Importable JSON dashboard for Champ observability metrics |
+
+## Planning & Verification Records
+
+| Document | Covers |
+|---|---|
+| [Engineering Roadmap](IMPLEMENTATION_PLAN.md) | Current CI baseline, completed/active/outstanding workstreams, and acceptance criteria policy |
+| [Reliability & Security Plan (2026-11-30)](implementation-plan-2026-11-30.md) | P0/P1 defect inventory, fixes, and test gates |
+| [Review Findings Verification](REVIEW_FINDINGS_VERIFICATION.md) | File:line verification evidence and re-check commands for issue #260 |
+| [Historical Phase 0 Audit (Archive)](archive/IMPLEMENTATION_PLAN_PHASE0_2.0.2.md) | Archived `champ 2.0.2` Phase 0 baseline audit |

@@ -69,6 +69,22 @@ async function responseErrorDetail(response: Response): Promise<string> {
   return sanitizeErrorDetail(raw);
 }
 
+/** Map known HTTP error statuses to actionable provider-level diagnostics. */
+function httpStatusHint(status: number): string {
+  switch (status) {
+    case 500:
+      return "likely a context window overflow or the model crashed. Try 'New chat' to clear history.";
+    case 507:
+      return "model memory-admission failure (server/KV-cache memory exhausted for this model or context size) — reduce prompt/context size or unload another model on the server.";
+    case 400:
+      return "malformed request. Check the model name in your config.";
+    case 404:
+      return "endpoint not found. Does your baseUrl end with /v1 (e.g. http://host:8000/v1)?";
+    default:
+      return "";
+  }
+}
+
 export class OpenAICompatibleProvider implements LLMProvider {
   readonly name: string;
   readonly config: LLMProviderConfig;
@@ -184,13 +200,30 @@ export class OpenAICompatibleProvider implements LLMProvider {
       );
       if (res.ok) {
         const data = (await res.json()) as {
-          data?: Array<{ id: string; max_context_length?: number }>;
+          data?: Array<{
+            id: string;
+            max_context_length?: number;
+            context_length?: number;
+            context_window?: number;
+            max_model_len?: number;
+            meta?: { n_ctx_train?: number };
+          }>;
         };
         const model = data.data?.find((m) => m.id === this.config.model);
-        if (model?.max_context_length) {
-          this.detectedContextWindow = model.max_context_length;
+        const rawCtx =
+          model?.max_context_length ??
+          model?.context_length ??
+          model?.context_window ??
+          model?.max_model_len ??
+          model?.meta?.n_ctx_train;
+        if (
+          typeof rawCtx === "number" &&
+          Number.isFinite(rawCtx) &&
+          rawCtx > 0
+        ) {
+          this.detectedContextWindow = rawCtx;
           console.log(
-            `Champ: detected context window ${model.max_context_length} from /v1/models`,
+            `Champ: detected context window ${rawCtx} from /v1/models`,
           );
           return;
         }
@@ -302,18 +335,7 @@ export class OpenAICompatibleProvider implements LLMProvider {
 
         if (!response.ok || !response.body) {
           const detail = await responseErrorDetail(response);
-          let hint = "";
-          if (response.status === 500) {
-            hint =
-              "likely a context window overflow or the model crashed. Try 'New chat' to clear history.";
-          } else if (response.status === 507) {
-            hint = "server storage is full — free space or reduce the prompt.";
-          } else if (response.status === 400) {
-            hint = "malformed request. Check the model name in your config.";
-          } else if (response.status === 404) {
-            hint =
-              "endpoint not found. Does your baseUrl end with /v1 (e.g. http://host:8000/v1)?";
-          }
+          const hint = httpStatusHint(response.status);
           const diagnostics = `model=${self.config.model} endpoint=${self.safeEndpoint()} status=${response.status} attempts=${retryCount + 1}`;
           const extra = [hint, detail ? `server: ${detail}` : ""]
             .filter(Boolean)
@@ -428,10 +450,14 @@ export class OpenAICompatibleProvider implements LLMProvider {
 
       if (!response.ok || !response.body) {
         const detail = await responseErrorDetail(response);
+        const hint = httpStatusHint(response.status);
         const diagnostics = `model=${this.config.model} endpoint=${this.safeEndpoint()} status=${response.status} attempts=${retryCount + 1}`;
+        const extra = [hint, detail ? `server: ${detail}` : ""]
+          .filter(Boolean)
+          .join(" ");
         yield {
           type: "error",
-          error: `Completion request failed: ${response.status} ${response.statusText} (${diagnostics})${detail ? ` — ${detail}` : ""}`,
+          error: `Completion request failed: ${response.status} ${response.statusText} (${diagnostics})${extra ? ` — ${extra}` : ""}`,
         };
         yield { type: "done", usage: { inputTokens: 0, outputTokens: 0 } };
         return;

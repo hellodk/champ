@@ -146,7 +146,7 @@ Switch modes from the dropdown or `Cmd/Ctrl + Shift + M`:
 
 ### Tools & Safety
 
-19 tools cover file I/O (`read_file`, `edit_file`, `create_file`, `delete_file`, `list_directory`), search (`grep_search`, `file_search`, `codebase_search`, `web_search`), shell/git/browser (`run_terminal_cmd`, `run_tests`, `git`, `browser`), SSH (`remote_run_terminal`, `remote_edit_file`), diagrams/docs (`generate_diagram`, `generate_doc`), delegation (`delegate_task`), and MCP (`mcp_<server>_<tool>`). The CLI and TUI expose the same set except the two SSH tools, which require the extension's connection pool.
+19 built-in tools in VS Code cover file I/O (`read_file`, `edit_file`, `apply_hunks`, `create_file`, `delete_file`, `list_directory`), search (`grep_search`, `file_search`, `codebase_search`, `web_search`), shell/git/web/browser (`run_terminal_cmd`, `run_tests`, `git`, `fetch_url`, `browser`), SSH (`remote_run_terminal_cmd`; `remote_edit_file` is not yet registered until SFTP transport is implemented), diagrams/docs (`generate_diagram`, `generate_doc`), delegation (`delegate_task`), and MCP (`mcp_<server>_<tool>`). The CLI and TUI expose the same 18 non-SSH built-in tools (SSH requires the extension's connection pool).
 
 Permission profiles are an operator-set security floor: `read-only` denies every state-changing tool, `supervised` prompts for them, and `autonomous` allows them without a prompt. The profile comes from `--permission-profile`, `agent.permissionProfile`, `CHAMP_PERMISSION_PROFILE`, then `--yes`/`agent.yoloMode`, in that order. An explicit profile cannot be weakened by model output, project policy, or a sub-agent. Terminal execution passes through `CommandSandbox`, outbound tool results pass through `SecretScanner` + `PromptGuard`, and file paths are symlink-guarded.
 
@@ -164,6 +164,10 @@ Permission profiles are an operator-set security floor: `read-only` denies every
 ```bash
 champ "<task>"                             # one-shot run
 champ -y "Fix the tests"                   # auto-approve writes
+champ --commit "Fix the tests"             # commit agent-touched files after a successful turn
+champ --json "Summarize the repo"          # emit structured JSONL events on stdout
+champ --rpc                                # newline-delimited JSON-RPC server on stdin/stdout
+champ doctor                               # run runtime, provider, index, git, browser & isolation checks
 champ                                      # full-screen TUI (when stdin is a terminal)
 champ --tui                                # force the full-screen TUI
 champ --repl                               # line REPL instead of the TUI (even with piped input)
@@ -177,15 +181,15 @@ champ index --clear                        # delete vectors and manifest
 champ index --watch                        # rebuild when content hashes change
 ```
 
-Key flags: `--cwd <dir>`, `--provider <name>`, `--base-url <url>`, `--model <id>`, `--api-key <key>`, `--max-iter <n>`, `--skill <name>`, `--file <path>`, `--list-skills`, `--no-skills`, `--embedding-model <id>`, `--embedding-provider <name>`, `-h`/`--help`, `-v`/`--version`.
+Key flags: `--cwd <dir>`, `--provider <name>`, `--base-url <url>`, `--model <id>`, `--api-key <key>`, `--permission-profile <read-only|supervised|autonomous>`, `--max-iter <n>`, `--theme <dark|light>`, `--skill <name>`, `--file <path>`, `--list-skills`, `--no-skills`, `--embedding-model <id>`, `--embedding-provider <name>`, `-h`/`--help`, `-v`/`--version`.
 
-The TUI has Chat, Providers, Config, Help, Sessions and Review screens. Press `Tab` to cycle screens, `Esc` to return to Chat or dismiss completion, `Ctrl-C` to abort a turn or exit, and `A` on the Providers screen to add an endpoint. In Chat, typing `/` opens a command popup (`↑↓` select, `Tab`/`Enter` accept, `Esc` dismiss); `PgUp`/`PgDn` scroll the transcript, and `Up`/`Down` recall prompt history when the input is not empty. Config actions: `S` set a value, `I` open the config in `$EDITOR`, `V` validate, `D` doctor, `E` redacted export. Sessions: `↑↓` select, `Enter` resume. Review: `↑↓` select, `A` accept, `R` reject.
+The TUI consolidates navigation into 4 primary tabs (`Chat`, `Sessions`, `Review`, `Settings`) with sub-views (`Chat`: Chat · Plan · Context · Tasks; `Sessions`: Sessions · Usage; `Settings`: Providers · Config · MCP · Help). Press `Tab` to cycle primary tabs, `[` / `]` (or `Ctrl+Left` / `Ctrl+Right`, or `Ctrl+P` palette) to switch sub-views, `Esc` to return to Chat or dismiss completion, `Ctrl-C` to abort a turn or exit, and `A` on the Providers screen to add an endpoint. In Chat, typing `/` opens a command popup (`↑↓` select, `Tab`/`Enter` accept, `Esc` dismiss); `PgUp`/`PgDn` scroll the transcript, and `Up`/`Down` recall prompt history when the input is not empty. Config actions: `S` set a value (all 17 keys), `I` open the config in `$EDITOR`, `V` validate, `D` doctor, `E` redacted export. Sessions: `↑↓` select, `Enter` resume. Review: `↑↓` select, `A` accept, `R` reject.
 
 Drag inside the Session panel to select transcript text; releasing the drag copies the selection. `Ctrl+Shift+C` copies an active selection in terminals that pass the shortcut through; terminals that consume it can use copy-on-release. Copies go to the local clipboard helper (`pbcopy`, `wl-copy`, `xclip`) when one is available, and over OSC 52 (DCS-wrapped in tmux/screen) for SSH, tmux, screen or other remote sessions. `CHAMP_TUI_MOUSE=0` disables mouse capture and the selection/copy feature, and also disables wheel scrolling.
 
 REPL and TUI commands: `/skills`, `/<skill> [args]`, `/session`, `/sessions`, `/checkpoint [label]`, `/compact`, `/help`, `/exit`. `/models` is an alias for `/model`. `champ review list` (or the TUI Review screen) inspects edits recorded after each turn; `accept` keeps them, `reject` restores the previous file contents.
 
-Tools: all 17 non-SSH built-ins are available in the CLI, including terminal, git, browser, fetch, web search, codebase search, tests, docs and delegation. MCP servers from `mcp.servers` are connected at startup and their tools appear as `mcp_<server>_<tool>`. `web_search` needs `BRAVE_API_KEY` in the environment or the `brave-search-api-key` OS keyring entry.
+Tools: all 18 non-SSH built-ins are available in the CLI, including terminal, git, browser, fetch, web search, codebase search, tests, docs, `apply_hunks`, and delegation. MCP servers from `mcp.servers` are connected at startup and their tools appear as `mcp_<server>_<tool>`. `web_search` needs `BRAVE_API_KEY` in the environment or the `brave-search-api-key` OS keyring entry.
 
 Semantic RAG: `codebase_search` uses the same embedding index as the extension. An endpoint with an `embedding` model (or `indexing.embeddingModel` in `~/.champ/config.yaml` / `--embedding-model`) enables vector search; the index is initialized lazily on the first semantic query and `[rag] …` diagnostics go to `stderr`. Without an embedding model the tool falls back to ripgrep keyword search.
 
@@ -275,7 +279,7 @@ The CLI/TUI read the same `mcp.servers` list at startup. `${{ secrets.KEY }}` to
 
 ## Troubleshooting
 
-- **`champ: command not found`**: run `export PATH="$(npm config get prefix)/bin:$PATH"`.
+- **`champ: command not found`**: run `export PATH="$HOME/.local/bin:$PATH"` (or add your `pnpm bin --global` directory to `PATH`) and run `champ doctor`.
 - **`Cannot find module dist/cli.js`**: run `node esbuild.mjs`.
 - **`no provider configured`**: run `champ setup`, migrate with `champ config migrate`, or pass `--provider`/`--base-url`.
 - **Unreachable endpoint / 401**: run `champ provider test <id>`; check `baseUrl` (include `/v1` for OpenAI-compatible/vLLM/llama.cpp) and keyring/env credentials.

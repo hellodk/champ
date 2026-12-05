@@ -12,6 +12,7 @@ export type FailureClass =
   | "rate_limit"
   | "auth"
   | "model_not_found"
+  | "memory_admission"
   | "server"
   | "network"
   | "unknown";
@@ -40,6 +41,7 @@ export interface RuntimeStateOptions {
 const HARD_FAILURE_CLASSES: ReadonlySet<FailureClass> = new Set([
   "auth",
   "model_not_found",
+  "memory_admission",
   "server",
   "network",
   "unknown",
@@ -64,6 +66,10 @@ export function classifyFailure(error: unknown): FailureClass {
     return "model_not_found";
   if (/\b429\b|rate.?limit|quota|too many requests/.test(lower))
     return "rate_limit";
+  if (
+    /\b507\b|memory.?admission|kv.?cache.*full|insufficient.*memory/.test(lower)
+  )
+    return "memory_admission";
   if (/\b5\d\d\b|server error|service unavailable|internal error/.test(lower))
     return "server";
   if (/fetch failed|network|econn|enotfound|socket|connection/.test(lower))

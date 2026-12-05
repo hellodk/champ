@@ -15,7 +15,7 @@ Summary of public module contracts and prompt templates. Exhaustive TypeScript d
 ## LLM Providers & Endpoint Registry
 
 - **`LLMProvider` (`src/providers/types.ts`)**: `name`, `config: LLMProviderConfig`, `chat(messages, options?)`, `complete(prompt, options?)`, `supportsToolUse()`, `supportsStreaming()`, `countTokens(text)`, `modelInfo()`, `dispose()`.
-- **`StreamDelta`**: `{ type: "text" | "tool_call" | "usage" | "done" | "error", ... }` (tool deltas carry `id`, `name`, `arguments`, `index`).
+- **`StreamDelta`**: `{ type: "text" | "reasoning" | "tool_call_start" | "tool_call_delta" | "tool_call_end" | "done" | "error" | "terminal_chunk", ... }` (tool deltas carry `toolCall` on start, `toolCallId`/`argumentsDelta` on delta, and execution results on end).
 - **`EndpointRepository` & `EndpointRegistry` (`src/config/provider-model.ts`, `provider-repository.ts`, `endpoint-registry.ts`)**: manages `Endpoint` (`id`, `name`, `provider: ProviderKind`, `baseUrl`, `credential: CredentialRef`, `enabled`, `isDefault`, `supportsTools`, `contextWindow`, `models[]`), `ProvidersDocument` (`version: 1`, `endpoints`, `assignments`, `routingMode`), atomic locked R/W, `discover(id)`, `test(id)`, `resolveAssignment(task)`.
 - **`CredentialStore` (`src/config/credential-store.ts`)**: `ChainCredentialStore`, `EnvCredentialStore`, `VsCodeSecretCredentialStore` (`get`, `set`, `delete`, `unavailableReason`).
 - **`ProviderFactory` (`src/providers/factory.ts`)**: `createFromChampConfig(config, secrets)` and `createFromEndpoint(endpoint, { model, secretProvider, contextWindow? })`.
@@ -27,7 +27,7 @@ Summary of public module contracts and prompt templates. Exhaustive TypeScript d
 
 - **`Tool` & `ToolRegistry` (`src/tools/types.ts`, `src/tools/registry.ts`)**: `name`, `description`, `parameters` (JSON Schema), `requiresApproval`, `execute(args, context)`, `getPreview?(args)`, `register`, `unregister`, `execute`.
 - **`AgentController` (`src/agent/agent-controller.ts`)**: `processMessage(userMessage, options)`, `setMode(mode: "agent" | "ask" | "manual" | "plan" | "composer")`, `setProvider`, `setProjectRules`, `setRepoMapProvider`, `setMemoryBank`, `getHistory`, `setHistory`, `reset`.
-- **`MultiAgentRunner` & `AgentOrchestrator` (`src/agent/multi-agent-runner.ts`, `orchestrator.ts`)**: `DAGNode` (`name`, `condition?(memory)`, `next?(output, memory)`), `SharedMemory` (`getOutput`, `set`, pub/sub channels).
+- **`MultiAgentRunner` & `AgentOrchestrator` (`src/agent/multi-agent-runner.ts`)**: `DAGNode` (`name`, `condition?(memory)`, `next?(output, memory)`), `SharedMemory` (`getOutput`, `set`, pub/sub channels).
 - **`TeamRunner` (`src/agent/team-runner.ts`)**: runs YAML DAG definitions, `resumeFromCheckpoint`, token budgets, `BLOCKED`/`SPAWN` protocols.
 
 ---

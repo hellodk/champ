@@ -85,6 +85,28 @@ const DEFAULT_DENY_PATTERNS: Array<{ pattern: RegExp; reason: string }> = [
     pattern: /\bchmod\s+(-[a-zA-Z]*R[a-zA-Z]*\s+)?777\s+\//,
     reason: "recursive chmod 777 on root is dangerous",
   },
+  {
+    pattern: /\b(?:del|erase)\s+(?:\/[fqs]\s+)+/i,
+    reason: "recursive or forced Windows file deletion is dangerous",
+  },
+  {
+    pattern: /\b(?:rmdir|rd)\s+(?:\/[sq]\s+)+/i,
+    reason: "recursive Windows directory deletion is dangerous",
+  },
+  {
+    pattern: /\b(?:format\s+[a-z]:|diskpart)\b/i,
+    reason: "Windows disk formatting/partitioning commands are dangerous",
+  },
+  {
+    pattern: /\bRemove-Item\b[^\n]*-Recurse\b[^\n]*-Force\b/i,
+    reason: "recursive forced PowerShell deletion is dangerous",
+  },
+  {
+    pattern:
+      /\b(?:iwr|irm|Invoke-WebRequest|Invoke-RestMethod)\b[^|]*\|\s*(?:iex|Invoke-Expression)\b/i,
+    reason:
+      "piping remote PowerShell payload into Invoke-Expression executes untrusted code",
+  },
 ];
 
 export class CommandSandbox {

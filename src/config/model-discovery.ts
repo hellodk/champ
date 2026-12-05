@@ -524,6 +524,153 @@ function buildInferenceProbeRequest(
   };
 }
 
+export interface ToolCallingProbeResult {
+  ok: boolean;
+  supported: boolean;
+  statusCode?: number;
+  latencyMs?: number;
+  detail?: string;
+  error?: string;
+}
+
+/**
+ * Optional 1-turn tool-calling capability check used during setup verification.
+ * Confirms the server accepts a tool schema and returns a valid non-error response.
+ */
+export async function testToolCalling(
+  endpoint: Endpoint,
+  model: string,
+  secret: string | undefined,
+  deps: DiscoveryDeps,
+): Promise<ToolCallingProbeResult> {
+  const baseUrl =
+    endpoint.baseUrl ?? catalogEntry(endpoint.provider).defaultBaseUrl;
+  if (!baseUrl) {
+    return {
+      ok: false,
+      supported: false,
+      error: `No baseUrl configured for ${endpoint.name}`,
+    };
+  }
+  const requestTimeoutMs = deps.requestTimeoutMs ?? DEFAULT_REQUEST_TIMEOUT_MS;
+  const deadlineMs = deps.testDeadlineMs ?? DEFAULT_TEST_DEADLINE_MS;
+  const startedAt = Date.now();
+  const headers = buildAuthHeaders(endpoint, secret);
+  const trimmed = baseUrl.replace(/\/+$/, "");
+
+  const toolDef = {
+    type: "function",
+    function: {
+      name: "ping_tool",
+      description: "Verification ping",
+      parameters: { type: "object", properties: {}, required: [] },
+    },
+  };
+
+  let url: string;
+  let body: Record<string, unknown>;
+  if (endpoint.provider === "claude") {
+    const base = trimmed.replace(/\/v1$/, "");
+    url = `${base}/v1/messages`;
+    body = {
+      model,
+      max_tokens: 16,
+      messages: [{ role: "user", content: "ping" }],
+      tools: [
+        {
+          name: "ping_tool",
+          description: "Verification ping",
+          input_schema: { type: "object", properties: {}, required: [] },
+        },
+      ],
+    };
+  } else if (endpoint.provider === "gemini") {
+    const base = /\/v1beta$/i.test(trimmed) ? trimmed : `${trimmed}/v1beta`;
+    url = `${base}/models/${encodeURIComponent(model)}:generateContent`;
+    body = {
+      contents: [{ parts: [{ text: "ping" }] }],
+      tools: [
+        {
+          functionDeclarations: [
+            {
+              name: "ping_tool",
+              description: "Verification ping",
+              parameters: { type: "object", properties: {} },
+            },
+          ],
+        },
+      ],
+      generationConfig: { maxOutputTokens: 16 },
+    };
+  } else if (endpoint.provider === "ollama") {
+    const base = trimmed.replace(/\/v1$/, "");
+    url = `${base}/api/chat`;
+    body = {
+      model,
+      stream: false,
+      messages: [{ role: "user", content: "ping" }],
+      tools: [toolDef],
+      options: { num_predict: 16 },
+    };
+  } else {
+    const base = trimmed.replace(/\/v1$/, "");
+    url = `${base}/v1/chat/completions`;
+    body = {
+      model,
+      max_tokens: 16,
+      stream: false,
+      messages: [{ role: "user", content: "ping" }],
+      tools: [toolDef],
+    };
+  }
+
+  return runWithDeadline<ToolCallingProbeResult>(
+    deadlineMs,
+    async (signal) => {
+      try {
+        const res = await resilientFetch(
+          url,
+          {
+            method: "POST",
+            headers: { "content-type": "application/json", ...headers },
+            body: JSON.stringify(body),
+          },
+          { signal, timeoutMs: requestTimeoutMs, maxRetries: 0 },
+          deps.fetch,
+        );
+        const latencyMs = Date.now() - startedAt;
+        if (!res.ok) {
+          return {
+            ok: false,
+            supported: false,
+            statusCode: res.status,
+            latencyMs,
+            error: `HTTP ${res.status}`,
+          };
+        }
+        return {
+          ok: true,
+          supported: true,
+          statusCode: res.status,
+          latencyMs,
+          detail: `tool schema accepted (${model})`,
+        };
+      } catch (err) {
+        return {
+          ok: false,
+          supported: false,
+          error: err instanceof Error ? err.message : String(err),
+        };
+      }
+    },
+    () => ({
+      ok: false,
+      supported: false,
+      error: `Timed out after ${deadlineMs}ms`,
+    }),
+  );
+}
+
 /**
  * Probe a list of endpoints with bounded concurrency (`<= 4`) under a shared deadline.
  */

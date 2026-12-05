@@ -10,7 +10,9 @@ import {
 import type { EndpointRegistry } from "../config/endpoint-registry";
 import {
   discoverModels,
+  testToolCalling,
   type EndpointTestResult,
+  type ToolCallingProbeResult,
 } from "../config/model-discovery";
 import {
   catalogEntry,
@@ -39,6 +41,8 @@ export interface SetupPrompts {
   pickTasks?(
     tasks: readonly TaskAssignment[],
   ): Promise<readonly TaskAssignment[] | undefined>;
+  /** Optional confirmation for running the tool-calling capability probe. */
+  confirmToolProbe?(): Promise<boolean>;
 }
 
 export interface RunSetupDeps {
@@ -47,14 +51,27 @@ export interface RunSetupDeps {
   writeLine: (line: string) => void;
   probeFetch?: typeof fetch;
   discover?: typeof discoverModels;
+  runToolCallTest?: typeof testToolCalling;
+  verifyToolCalling?: boolean;
   now?: () => string;
+}
+
+export interface SetupVerificationSummary {
+  connectionOk: boolean;
+  discovery: "discovered" | "manual";
+  discoveredCount: number;
+  inferenceOk: boolean;
+  inferenceTested: boolean;
+  toolCalling: "passed" | "unsupported" | "skipped";
+  readiness: "ready" | "partial" | "not_ready";
 }
 
 export interface RunSetupResult {
   saved: boolean;
   endpointId?: string;
-  /** Result of the post-save connectivity/auth verification, when available. */
+  /** True only when both connectivity+auth and inference verification succeeded. */
   verified?: boolean;
+  verification?: SetupVerificationSummary;
 }
 
 /**
@@ -259,23 +276,114 @@ export async function runSetup(deps: RunSetupDeps): Promise<RunSetupResult> {
     }
   }
 
-  let verified: boolean | undefined;
+  let connectionResult: EndpointTestResult;
   try {
-    const testResult = await deps.registry.test(savedEndpoint.id, {
+    connectionResult = await deps.registry.test(savedEndpoint.id, {
       model: chosenModel,
     });
-    verified = testResult.ok;
-    deps.writeLine(formatVerificationLine(testResult));
   } catch (err) {
-    verified = false;
-    deps.writeLine(
-      formatVerificationLine({
+    connectionResult = {
+      ok: false,
+      mode: "connectivity+auth",
+      error: err instanceof Error ? err.message : String(err),
+    };
+  }
+  deps.writeLine(formatVerificationLine(connectionResult));
+  deps.writeLine(
+    lastDiscovered.length > 0
+      ? `Discovery: ${lastDiscovered.length} model(s) discovered (selected ${chosenModel})`
+      : `Discovery: manual model selected (${chosenModel})`,
+  );
+
+  let inferenceResult: EndpointTestResult | undefined;
+  if (connectionResult.ok) {
+    try {
+      inferenceResult = await deps.registry.test(savedEndpoint.id, {
+        inference: true,
+        model: chosenModel,
+      });
+    } catch (err) {
+      inferenceResult = {
         ok: false,
-        mode: "connectivity+auth",
+        mode: "inference",
         error: err instanceof Error ? err.message : String(err),
-      }),
+      };
+    }
+    deps.writeLine(formatVerificationLine(inferenceResult));
+  } else {
+    deps.writeLine(
+      "Verification: inference skipped (connectivity+auth check failed)",
     );
   }
+
+  let toolCallingStatus: SetupVerificationSummary["toolCalling"] = "skipped";
+  if (inferenceResult?.ok) {
+    const shouldProbeTools =
+      deps.verifyToolCalling ??
+      (deps.prompts.confirmToolProbe
+        ? await deps.prompts.confirmToolProbe()
+        : false);
+    if (shouldProbeTools) {
+      const toolProbeFn = deps.runToolCallTest ?? testToolCalling;
+      let toolResult: ToolCallingProbeResult;
+      try {
+        toolResult = await toolProbeFn(
+          savedEndpoint,
+          chosenModel,
+          capturedKey,
+          { fetch: fetchFn, now: nowFn },
+        );
+      } catch (err) {
+        toolResult = {
+          ok: false,
+          supported: false,
+          error: err instanceof Error ? err.message : String(err),
+        };
+      }
+      toolCallingStatus = toolResult.ok ? "passed" : "unsupported";
+      deps.writeLine(
+        `Verification: tool-calling ${toolResult.ok ? "ok" : "UNSUPPORTED"}${
+          toolResult.statusCode ? ` status=${toolResult.statusCode}` : ""
+        }${toolResult.latencyMs ? ` ${toolResult.latencyMs}ms` : ""}${
+          toolResult.detail || toolResult.error
+            ? ` (${toolResult.detail ?? toolResult.error})`
+            : ""
+        }`,
+      );
+    } else {
+      deps.writeLine("Verification: tool-calling skipped (optional)");
+    }
+  } else {
+    deps.writeLine("Verification: tool-calling skipped");
+  }
+
+  const inferenceOk = Boolean(inferenceResult?.ok);
+  const readiness: SetupVerificationSummary["readiness"] = !connectionResult.ok
+    ? "not_ready"
+    : inferenceOk
+      ? "ready"
+      : "partial";
+  const verification: SetupVerificationSummary = {
+    connectionOk: connectionResult.ok,
+    discovery: lastDiscovered.length > 0 ? "discovered" : "manual",
+    discoveredCount: lastDiscovered.length,
+    inferenceOk,
+    inferenceTested: Boolean(inferenceResult),
+    toolCalling: toolCallingStatus,
+    readiness,
+  };
+  const verified = verification.connectionOk && verification.inferenceOk;
+  deps.writeLine(
+    `Readiness: ${readiness} (connection=${verification.connectionOk ? "pass" : "fail"}, discovery=${
+      verification.discoveredCount > 0 ? verification.discoveredCount : "manual"
+    }, inference=${
+      verification.inferenceTested
+        ? verification.inferenceOk
+          ? "pass"
+          : "fail"
+        : "skipped"
+    }, tool_calling=${verification.toolCalling})`,
+  );
 
   deps.writeLine(
     `Saved endpoint ${savedEndpoint.id} (${savedEndpoint.name}: ${savedEndpoint.provider} -> ${savedEndpoint.baseUrl ?? "default"}, model ${chosenModel})`,
@@ -297,7 +405,12 @@ export async function runSetup(deps: RunSetupDeps): Promise<RunSetupResult> {
     }
   }
 
-  return { saved: true, endpointId: savedEndpoint.id, verified };
+  return {
+    saved: true,
+    endpointId: savedEndpoint.id,
+    verified,
+    verification,
+  };
 }
 
 function askLine(question: string): Promise<string | undefined> {
@@ -441,6 +554,14 @@ export function createTerminalSetupPrompts(): SetupPrompts {
         if (match) chosen.add(match);
       }
       return [...chosen];
+    },
+    async confirmToolProbe() {
+      const raw = await askLine(
+        "Run optional tool-calling capability test? [y/N]: ",
+      );
+      if (raw === undefined) return false;
+      const trimmed = raw.trim().toLowerCase();
+      return trimmed === "y" || trimmed === "yes";
     },
   };
 }

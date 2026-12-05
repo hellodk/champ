@@ -31,7 +31,7 @@ Uses the Brave Search API with `BRAVE_API_KEY`. Results are capped at 10 per cal
 
 ## `remote_run_terminal_cmd` / `remote_edit_file`
 
-Extension-only SSH tools. They reuse the command sandbox and the extension's SSH connection pool. The CLI does not register them because it has no connection pool.
+Extension-only SSH tools. `remote_run_terminal_cmd` reuses the command sandbox and the extension's SSH connection pool (`remote_edit_file` is not yet registered in the extension until real SFTP transport is implemented). The CLI does not register them because it has no connection pool.
 
 ## `browser` — protocol-neutral browser automation
 

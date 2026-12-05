@@ -92,7 +92,6 @@ describe("packaging + repo hygiene (#102)", () => {
       ".champ/**",
       ".superpowers/**",
       ".worktrees/**",
-      "deprecated/**",
       "docs/**",
       "test-reports/**",
       "examples/**",
@@ -178,10 +177,14 @@ describe("packaging + repo hygiene (#102)", () => {
     expect(manifest.scripts?.prepack).toBe("node esbuild.mjs --production");
   });
 
+  it("keeps .mailmap out of the VSIX package", () => {
+    expect(readLines(".vscodeignore")).toContain(".mailmap");
+  });
+
   it("documents installing the headless CLI (#139)", () => {
     const readme = readFileSync(path.join(ROOT, "README.md"), "utf8");
     expect(readme).toContain("Headless CLI");
-    expect(readme).toContain("npm pack");
+    expect(readme).toContain("pnpm pack");
     expect(readme).toContain("champ --version");
   });
 

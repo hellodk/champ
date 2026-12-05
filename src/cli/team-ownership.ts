@@ -15,6 +15,7 @@ import type {
 /** Tools that can change files or external repository state. */
 export const MUTATING_TEAM_TOOLS = new Set([
   "edit_file",
+  "apply_hunks",
   "create_file",
   "delete_file",
   "git",

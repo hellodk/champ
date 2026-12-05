@@ -538,7 +538,12 @@ export class ModelRouter {
       return [];
     }
     if (!sameTarget(decision.target, failed)) return [];
-    if (error === "auth" || error === "model_not_found") return [];
+    if (
+      error === "auth" ||
+      error === "model_not_found" ||
+      error === "memory_admission"
+    )
+      return [];
     return decision.alternatives.slice(0, decision.failover.maxAttempts);
   }
 

@@ -159,6 +159,26 @@ describe("endpoint onboarding", () => {
     expect(fetch).toHaveBeenCalledTimes(2);
   });
 
+  it("rejects redirects to plaintext public hosts or unsupported protocols", async () => {
+    const downgradeFetch = vi.fn(async () =>
+      redirectResponse("http://remote.example.com/v1/models"),
+    );
+    const downgrade = await onboardEndpoint(
+      { url: "https://api.example.com/v1", apiKey: "secret" },
+      { fetch: downgradeFetch as never, now: () => "2026-01-01T00:00:00.000Z" },
+    );
+    expect(downgrade.error).toContain("Plain HTTP is only allowed");
+    expect(downgradeFetch).toHaveBeenCalledTimes(1);
+
+    const fileFetch = vi.fn(async () => redirectResponse("file:///etc/passwd"));
+    const fileRes = await onboardEndpoint(
+      { url: "https://api.example.com/v1", apiKey: "secret" },
+      { fetch: fileFetch as never, now: () => "2026-01-01T00:00:00.000Z" },
+    );
+    expect(fileRes.error).toContain("http or https");
+    expect(fileFetch).toHaveBeenCalledTimes(1);
+  });
+
   it("returns an actionable error for malformed responses and supports manual entry", async () => {
     const fetch = vi.fn(async () => jsonResponse({ unexpected: true }));
     const result = await onboardEndpoint(

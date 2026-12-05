@@ -104,6 +104,33 @@ describe("LocalExecutionBackend", () => {
     expect(fs.existsSync(marker)).toBe(false);
     fs.rmSync(dir, { recursive: true, force: true });
   });
+
+  it("kills the process tree on abortSignal cancellation", async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "champ-abort-tree-"));
+    const marker = path.join(dir, "survived");
+    const backend = new LocalExecutionBackend();
+    const controller = new AbortController();
+    const grandchild = `setTimeout(() => require('fs').writeFileSync(${JSON.stringify(marker)}, 'survived'), 5000)`;
+    const parent =
+      `require('child_process').spawn(process.execPath, ['-e', ${JSON.stringify(grandchild)}], { stdio: 'ignore' });` +
+      `setInterval(() => {}, 1000);`;
+    setTimeout(() => controller.abort(), 120);
+    const result = await backend.execute(
+      request({
+        argv: [process.execPath, "-e", parent],
+        abortSignal: controller.signal,
+        limits: { timeoutMs: 5000, maxOutputBytes: 1000 },
+      }),
+    );
+    expect(result.timedOut).toBe(false);
+    expect(
+      result.signal === "SIGTERM" ||
+        (process.platform === "win32" && result.exitCode !== 0),
+    ).toBe(true);
+    await new Promise((resolve) => setTimeout(resolve, 200));
+    expect(fs.existsSync(marker)).toBe(false);
+    fs.rmSync(dir, { recursive: true, force: true });
+  });
 });
 
 describe("BubblewrapExecutionBackend", () => {

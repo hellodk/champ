@@ -7,11 +7,13 @@
  */
 import { randomUUID } from "crypto";
 import {
+  MAX_PROVIDER_DISCOVERY_RESPONSE_BYTES,
   parseGeminiModels,
   parseOllamaTags,
   parseOpenAIModels,
   type DiscoveryDeps,
 } from "./model-discovery";
+import { readCappedText } from "../utils/http-body-limits";
 import type { DiscoveredModel, Endpoint, ProviderKind } from "./provider-model";
 
 export type OnboardingProtocol =
@@ -143,25 +145,44 @@ async function fetchJson(
             warnings,
           };
         }
-        const next = new URL(location, current);
-        if (next.protocol !== "https:" && next.protocol !== "http:") {
-          return { error: "Redirect uses an unsupported protocol", warnings };
+        let next: URL;
+        try {
+          next = new URL(location, current);
+        } catch {
+          return { error: "Redirect Location header is invalid", warnings };
+        }
+        const redirectCheck = validateEndpointUrl(next.toString());
+        if (!redirectCheck.ok || !redirectCheck.url) {
+          return {
+            error: redirectCheck.error ?? "Redirect target rejected",
+            warnings,
+          };
         }
         if (next.origin !== current.origin) {
           warnings.push(
             "cross-origin redirect detected; credentials were not forwarded",
           );
-          activeHeaders = stripCredentials(headers);
+          activeHeaders = stripCredentials(activeHeaders);
         }
-        current = next;
+        current = redirectCheck.url;
         continue;
       }
 
       if (!response.ok) {
         return { error: `HTTP ${response.status}`, warnings };
       }
+      const capped = await readCappedText(
+        response,
+        MAX_PROVIDER_DISCOVERY_RESPONSE_BYTES,
+      );
+      if (capped.truncated) {
+        return {
+          error: "Endpoint response exceeds the 1MB size limit",
+          warnings,
+        };
+      }
       try {
-        return { payload: await response.json(), warnings };
+        return { payload: JSON.parse(capped.text) as unknown, warnings };
       } catch {
         return { error: "Endpoint returned invalid JSON", warnings };
       }
