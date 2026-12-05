@@ -168,7 +168,7 @@ describe("champ CLI — skills and rules integration", () => {
           ".champ/rules/always.md",
           "---\ntype: always\n---\nALWAYS_RULE_MARKER_123",
         );
-        const res = await s.run(["-y", "hello"]);
+        const res = await s.run(["-y", "say hello"]);
         expect(res.code).toBe(0);
         expect(s.mock.requests).toHaveLength(1);
         expect(extractSystemText(s.mock.requests[0])).toContain(
@@ -191,13 +191,13 @@ describe("champ CLI — skills and rules integration", () => {
           ".champ/rules/scoped.md",
           "---\ntype: auto-attached\nglob: src/**\n---\nSCOPED_SRC_RULE",
         );
-        const hit = await s.run(["-y", "--file", "src/a.ts", "hello"]);
+        const hit = await s.run(["-y", "--file", "src/a.ts", "say hello"]);
         expect(hit.code).toBe(0);
         expect(extractSystemText(s.mock.requests[0])).toContain(
           "SCOPED_SRC_RULE",
         );
 
-        const miss = await s.run(["-y", "--file", "README.md", "hello"]);
+        const miss = await s.run(["-y", "--file", "README.md", "say hello"]);
         expect(miss.code).toBe(0);
         expect(extractSystemText(s.mock.requests[1])).not.toContain(
           "SCOPED_SRC_RULE",

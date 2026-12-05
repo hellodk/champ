@@ -1,4 +1,7 @@
-import { describe, it, expect } from "vitest";
+import { describe, it, expect, vi } from "vitest";
+import * as fs from "fs/promises";
+import * as os from "os";
+import * as path from "path";
 import { TeamLoader } from "@/agent/team-loader";
 
 const VALID_YAML = `
@@ -106,6 +109,30 @@ describe("TeamLoader", () => {
     const loader = new TeamLoader("/nonexistent-workspace-xyz");
     const teams = await loader.loadAll();
     expect(teams).toEqual([]);
+  });
+
+  it("skips broken team definitions with a concise warning and no stack trace", async () => {
+    const ws = await fs.mkdtemp(path.join(os.tmpdir(), "champ-team-warn-"));
+    const warnSpy = vi.spyOn(console, "warn").mockImplementation(() => {});
+    try {
+      const teamsDir = path.join(ws, ".champ", "teams");
+      await fs.mkdir(teamsDir, { recursive: true });
+      await fs.writeFile(path.join(teamsDir, "broken.yaml"), FORWARD_REF_YAML);
+      await fs.writeFile(path.join(teamsDir, "valid.yaml"), VALID_YAML);
+
+      const teams = await new TeamLoader(ws).loadAll();
+      expect(teams).toHaveLength(1);
+      expect(teams[0].name).toBe("DevOps Platform Team");
+      expect(warnSpy).toHaveBeenCalledTimes(1);
+      const [message] = warnSpy.mock.calls[0];
+      expect(String(message)).toContain('skipping "broken.yaml"');
+      expect(String(message)).toContain("nonexistent");
+      expect(String(message)).not.toMatch(/\n\s+at\s+/);
+      expect(warnSpy.mock.calls[0]).toHaveLength(1);
+    } finally {
+      warnSpy.mockRestore();
+      await fs.rm(ws, { recursive: true, force: true });
+    }
   });
 
   it("applies defaults to agents that omit optional fields", () => {

@@ -121,7 +121,7 @@ describe("champ CLI — end to end", () => {
       ]);
       try {
         const configPath = writeChampConfig(ws, { baseUrl: mock.baseUrl });
-        const run = await runCli(["--session", "sess-e2e", "hello"], {
+        const run = await runCli(["--session", "sess-e2e", "say hello"], {
           cwd: ws,
           configPath,
         });
@@ -168,7 +168,7 @@ describe("champ CLI — end to end", () => {
           "utf8",
         );
 
-        const run = await runCli(["--session", "broken", "hello"], {
+        const run = await runCli(["--session", "broken", "say hello"], {
           cwd: ws,
           configPath,
         });

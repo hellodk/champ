@@ -718,6 +718,53 @@ export function parseCliArgs(
   return { kind: "run", options: { mode, task, flags } };
 }
 
+const TOP_LEVEL_COMMANDS = [
+  "index",
+  "doctor",
+  "team",
+  "board",
+  "update",
+  "browser",
+  "provider",
+  "models",
+  "model",
+  "config",
+  "policy",
+  "review",
+  "setup",
+] as const;
+
+const KNOWN_COMMANDS = new Set<string>(TOP_LEVEL_COMMANDS);
+
+function editDistance(a: string, b: string): number {
+  const m = a.length;
+  const n = b.length;
+  const dp = Array.from({ length: m + 1 }, () => Array<number>(n + 1).fill(0));
+  for (let i = 0; i <= m; i++) dp[i][0] = i;
+  for (let j = 0; j <= n; j++) dp[0][j] = j;
+  for (let ii = 1; ii <= m; ii++) {
+    for (let jj = 1; jj <= n; jj++) {
+      dp[ii][jj] = Math.min(
+        dp[ii - 1][jj] + 1,
+        dp[ii][jj - 1] + 1,
+        dp[ii - 1][jj - 1] + (a[ii - 1] === b[jj - 1] ? 0 : 1),
+      );
+    }
+  }
+  return dp[m][n];
+}
+
+function suggestTopLevelCommands(head: string): string[] {
+  return TOP_LEVEL_COMMANDS.map((cmd) => ({
+    cmd,
+    d: editDistance(head, cmd),
+  }))
+    .filter((entry) => entry.d <= 2)
+    .sort((a, b) => a.d - b.d)
+    .map((entry) => entry.cmd)
+    .slice(0, 3);
+}
+
 function parseProviderCommand(
   positionals: string[],
   flags: CliFlags,
@@ -726,65 +773,22 @@ function parseProviderCommand(
   const head = positionals[0];
   if (!head) return null;
 
-  const known = new Set([
-    "index",
-    "doctor",
-    "team",
-    "board",
-    "update",
-    "browser",
-    "provider",
-    "models",
-    "model",
-    "config",
-    "policy",
-    "review",
-    "setup",
-    "migrate",
-    "onboard",
-    "tools",
-    "tool",
-    "skills",
-  ]);
-  if (!known.has(head)) {
-    // Only reject command-shaped single tokens that look like typos of known commands.
-    // Genuine one-word prompts (e.g. "hello") are allowed to preserve existing behavior.
+  if (!KNOWN_COMMANDS.has(head)) {
+    // Reject single command-shaped tokens (e.g. `champ foobar`, `champ docter`)
+    // so typos and unknown subcommands never silently call the model.
     if (
       !sawEndOfFlags &&
       positionals.length === 1 &&
       /^[a-z][a-z0-9-]*$/.test(head)
     ) {
-      const candidates = [...known];
-      const dist = (a: string, b: string): number => {
-        const m = a.length,
-          n = b.length;
-        const dp = Array.from({ length: m + 1 }, () =>
-          Array<number>(n + 1).fill(0),
-        );
-        for (let i = 0; i <= m; i++) dp[i][0] = i;
-        for (let j = 0; j <= n; j++) dp[0][j] = j;
-        for (let ii = 1; ii <= m; ii++)
-          for (let jj = 1; jj <= n; jj++)
-            dp[ii][jj] = Math.min(
-              dp[ii - 1][jj] + 1,
-              dp[ii][jj - 1] + 1,
-              dp[ii - 1][jj - 1] + (a[ii - 1] === b[jj - 1] ? 0 : 1),
-            );
-        return dp[m][n];
-      };
-      const scored = candidates
-        .map((k) => ({ k, d: dist(head, k) }))
-        .sort((a, b) => a.d - b.d);
-      const suggestions = scored
-        .filter((s) => s.d <= 2)
-        .map((s) => s.k)
-        .slice(0, 3);
-      if (suggestions.length > 0) {
-        const hint = ` Did you mean: ${suggestions.join(", ")}?`;
-        return error(
-          `unknown command "${head}".${hint} To run a prompt, pass it as one quoted argument or after --.`,
-        );
-      }
+      const suggestions = suggestTopLevelCommands(head);
+      const hint =
+        suggestions.length > 0
+          ? ` Did you mean: ${suggestions.join(", ")}?`
+          : "";
+      return error(
+        `unknown command "${head}".${hint} Run "champ --help" for commands, or pass a multi-word quoted argument or "-- <prompt>".`,
+      );
     }
     return null;
   }
