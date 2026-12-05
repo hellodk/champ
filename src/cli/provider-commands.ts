@@ -16,6 +16,7 @@ import {
   type EndpointRegistry,
 } from "../config/endpoint-registry";
 import {
+  friendlyModelLabel,
   modelEvidenceSummary,
   runtimeStatusSummary,
 } from "../config/model-display";
@@ -353,20 +354,25 @@ export async function runProviderCommand(
             continue;
           }
           for (const m of models) {
-            if (!selection) {
+            if (!cmd.details) {
               deps.stdout(`${ep.id}/${m.id}\n`);
               continue;
             }
             const context =
               m.overrides?.contextWindow ?? m.contextWindow ?? ep.contextWindow;
-            const status = runtimeStatusSummary(deps.registry.runtime, {
+            const evidence = modelEvidenceSummary(m);
+            const rawStatus = runtimeStatusSummary(deps.registry.runtime, {
               endpointId: ep.id,
               modelId: m.id,
             });
+            const status = rawStatus === "unknown" ? "untested" : rawStatus;
+            const label = friendlyModelLabel(m);
+            const target = `${ep.id}/${m.id}`;
+            const display = label ? `${label} (${target})` : target;
             deps.stdout(
-              `${ep.id}/${m.id}\tname=${ep.name}\tctx=${context ?? "unknown"}\t` +
-                `evidence=${modelEvidenceSummary(m)}\tstatus=${status}\t` +
-                `lastSeen=${m.lastSeenAt ?? "unknown"}\n`,
+              `${display}\tname=${ep.name}\tctx=${context ?? "not-probed"}\t` +
+                `evidence=${evidence === "none" ? "not-probed" : evidence}\t` +
+                `status=${status}\tlastSeen=${m.lastSeenAt ?? "never"}\n`,
             );
           }
         }
@@ -642,6 +648,10 @@ export async function runProviderCommand(
 
       case "config-validate": {
         const diagnostics = await requireSettings(deps).validate();
+        if (diagnostics.length === 0) {
+          deps.stdout("ok\tconfig\tconfiguration is valid\n");
+          return 0;
+        }
         for (const diagnostic of diagnostics) {
           deps.stdout(
             `${diagnostic.level}\t${diagnostic.code}\t${diagnostic.message}\n`,

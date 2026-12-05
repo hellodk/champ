@@ -341,7 +341,7 @@ describe("champ CLI — one-shot agent turn (dist/cli.js)", () => {
         const unknownProvider = await s.run([
           "--provider",
           "not-a-provider",
-          "task",
+          "do task",
         ]);
         expect(unknownProvider.code).toBe(2);
         expect(unknownProvider.stderr).toContain(
@@ -434,7 +434,7 @@ describe("champ CLI — one-shot agent turn (dist/cli.js)", () => {
           "utf8",
         );
 
-        const result = await s.run(["--yes", "hello"]);
+        const result = await s.run(["--yes", "say hello"]);
         expect(result.code).toBe(0);
         const messages = s.mock.requests[0]?.messages as
           | Array<{ role: string; content: string }>
@@ -746,6 +746,59 @@ describe("champ CLI — canonical sessions", () => {
     },
     TIMEOUT,
   );
+
+  it(
+    "resumes an imported legacy session and replays its history to the model",
+    async () => {
+      const s = await scenario(() => [
+        frames.text("You asked me to remember pineapple."),
+        frames.finish("stop"),
+        frames.usage(80, 8),
+        frames.done,
+      ]);
+      try {
+        const legacy = path.join(s.ws, "legacy.json");
+        fs.writeFileSync(
+          legacy,
+          JSON.stringify({
+            version: 1,
+            metadata: { id: "happy", mode: "agent" },
+            history: [
+              { role: "user", content: "remember pineapple" },
+              { role: "assistant", content: "I will remember pineapple." },
+            ],
+          }),
+        );
+
+        const imported = await s.run(["--import-session", legacy]);
+        expect(imported.code).toBe(0);
+        expect(imported.stdout).toContain(
+          "Imported 2 messages into session legacy-happy",
+        );
+
+        const resumed = await s.run([
+          "--session",
+          "legacy-happy",
+          "--yes",
+          "what should I remember?",
+        ]);
+        expect(resumed.timedOut).toBe(false);
+        expect(resumed.code).toBe(0);
+        expect(resumed.stderr).toContain("resumed session legacy-happy");
+        expect(resumed.stdout).toContain("You asked me to remember pineapple.");
+
+        const req = s.mock.requests[0] as {
+          messages: Array<{ role: string; content: unknown }>;
+        };
+        const wire = JSON.stringify(req.messages);
+        expect(wire).toContain("remember pineapple");
+        expect(wire).toContain("I will remember pineapple.");
+      } finally {
+        await s.close();
+      }
+    },
+    TIMEOUT,
+  );
 });
 
 describe("champ CLI — structured JSONL output", () => {
@@ -897,6 +950,177 @@ describe("champ CLI — structured JSONL output", () => {
         });
       } finally {
         await new Promise<void>((resolve) => failing.close(() => resolve()));
+      }
+    },
+    TIMEOUT,
+  );
+
+  it(
+    "fails non-zero when a turn produces no final answer (plain and --json)",
+    async () => {
+      const s = await scenario((_body, index) => {
+        if (index % 2 === 0) {
+          return [
+            frames.toolCall("call_read", "read_file", { path: "package.json" }),
+            frames.finish("tool_calls"),
+            frames.usage(50, 10),
+            frames.done,
+          ];
+        }
+        return [frames.finish("stop"), frames.usage(60, 0), frames.done];
+      });
+      try {
+        fs.writeFileSync(
+          path.join(s.ws, "package.json"),
+          JSON.stringify({ name: "demo" }),
+        );
+        const plain = await s.run(["read package.json only"]);
+        expect(plain.code).toBe(1);
+        expect(plain.stderr).toContain("champ: no final answer produced");
+
+        const jsonRun = await s.run(["--json", "read package.json only"]);
+        expect(jsonRun.code).toBe(1);
+        const parsed = events(jsonRun.stdout);
+        expect(
+          parsed.find((e) => e.type === "message.completed"),
+        ).toMatchObject({
+          type: "message.completed",
+          text: "",
+          status: "failed",
+        });
+        expect(parsed.at(-1)).toMatchObject({
+          type: "session.completed",
+          status: "failed",
+        });
+      } finally {
+        await s.close();
+      }
+    },
+    TIMEOUT,
+  );
+
+  it(
+    "fails --json headless supervised denial when no final answer is produced",
+    async () => {
+      const s = await scenario((_body, index) => {
+        if (index === 0) {
+          return [
+            frames.toolCall("call_cmd", "run_terminal_cmd", {
+              command: "echo CHAMP_TEST_OK",
+            }),
+            frames.finish("tool_calls"),
+            frames.usage(50, 10),
+            frames.done,
+          ];
+        }
+        return [frames.finish("stop"), frames.usage(60, 0), frames.done];
+      });
+      try {
+        const result = await s.run([
+          "--json",
+          "--permission-profile",
+          "supervised",
+          "run echo command",
+        ]);
+        expect(result.code).toBe(1);
+        const parsed = events(result.stdout);
+        expect(parsed.find((e) => e.type === "tool.failed")).toMatchObject({
+          type: "tool.failed",
+          name: "run_terminal_cmd",
+        });
+        expect(
+          parsed.find((e) => e.type === "message.completed"),
+        ).toMatchObject({
+          type: "message.completed",
+          status: "failed",
+        });
+        expect(parsed.at(-1)).toMatchObject({
+          type: "session.completed",
+          status: "failed",
+        });
+      } finally {
+        await s.close();
+      }
+    },
+    TIMEOUT,
+  );
+
+  it(
+    "surfaces context-window overflow errors clearly in plain and --json modes",
+    async () => {
+      const s = await scenario(() => [
+        frames.text("should not run"),
+        frames.finish("stop"),
+        frames.done,
+      ]);
+      try {
+        const configPath = path.join(s.ws, "small-ctx.yaml");
+        fs.writeFileSync(
+          configPath,
+          [
+            "provider: openai-compatible",
+            "providers:",
+            "  openai-compatible:",
+            `    baseUrl: "${s.mock.baseUrl}"`,
+            '    model: "mock-model"',
+            "    apiKey: test-key",
+            "    contextWindow: 100",
+            "    maxTokens: 50",
+            "",
+          ].join("\n"),
+        );
+        const emptyHome = path.join(s.ws, "ctx-home");
+        fs.mkdirSync(emptyHome, { recursive: true });
+        const longPrompt = `Summarize this text: ${"word ".repeat(300)}`;
+
+        const plain = await runCli([longPrompt], {
+          cwd: s.ws,
+          configPath,
+          env: { CHAMP_HOME: emptyHome },
+        });
+        expect(plain.code).toBe(1);
+        expect(plain.stderr).toMatch(/context window/i);
+
+        const jsonRun = await runCli(["--json", longPrompt], {
+          cwd: s.ws,
+          configPath,
+          env: { CHAMP_HOME: emptyHome },
+        });
+        expect(jsonRun.code).toBe(1);
+        const parsed = events(jsonRun.stdout);
+        expect(parsed.find((e) => e.type === "error")).toMatchObject({
+          type: "error",
+          message: expect.stringMatching(/context window/i),
+        });
+        expect(parsed.at(-1)).toMatchObject({
+          type: "session.completed",
+          status: "failed",
+        });
+        expect(s.mock.requests).toHaveLength(0);
+      } finally {
+        await s.close();
+      }
+    },
+    TIMEOUT,
+  );
+
+  it(
+    "rejects unknown single-token commands before calling the model",
+    async () => {
+      const s = await scenario(() => [frames.text("unused"), frames.done]);
+      try {
+        const unknown = await s.run(["foobar"]);
+        expect(unknown.code).toBe(2);
+        expect(unknown.stderr).toContain('unknown command "foobar"');
+
+        const typo = await s.run(["docter"]);
+        expect(typo.code).toBe(2);
+        expect(typo.stderr).toContain('unknown command "docter"');
+        expect(typo.stderr).toContain("doctor");
+
+        expect(s.mock.requests).toHaveLength(0);
+      } finally {
+        await s.close();
       }
     },
     TIMEOUT,
@@ -1128,6 +1352,138 @@ describe("champ CLI — subprocess RPC", () => {
         expect(response(lines, 1)).toMatchObject({
           ok: true,
           result: { status: "success" },
+        });
+        expect(fs.readFileSync(path.join(s.ws, "hello.txt"), "utf8")).toBe(
+          "before\n",
+        );
+      } finally {
+        await s.close();
+      }
+    },
+    TIMEOUT,
+  );
+
+  it(
+    "supports get_session, set_mode, and approve_tool=true to apply edits",
+    async () => {
+      const s = await scenario((_body, index) => {
+        if (index === 0) {
+          return [
+            frames.toolCall("call_edit", "edit_file", {
+              path: "hello.txt",
+              old_content: "before",
+              new_content: "after",
+            }),
+            frames.finish("tool_calls"),
+            frames.usage(100, 5),
+            frames.done,
+          ];
+        }
+        return [
+          frames.text("Applied the edit."),
+          frames.finish("stop"),
+          frames.usage(120, 6),
+          frames.done,
+        ];
+      });
+      try {
+        fs.writeFileSync(path.join(s.ws, "hello.txt"), "before\n", "utf8");
+        const initial = [
+          { id: 1, method: "set_mode", params: { mode: "plan" } },
+          { id: 2, method: "set_mode", params: { mode: "agent" } },
+          { id: 3, method: "get_session" },
+          { id: 4, method: "prompt", params: { text: "edit hello.txt" } },
+        ];
+        const approval = {
+          id: 5,
+          method: "approve_tool",
+          params: { approved: true, token: "approval-1" },
+        };
+        const result = await s.run(["--rpc"], {
+          stdin: `${initial.map((r) => JSON.stringify(r)).join("\n")}\n`,
+          dialog: [
+            {
+              match: '"method":"approval.required"',
+              stream: "stdout",
+              send: `${JSON.stringify(approval)}\n`,
+              end: true,
+            },
+          ],
+        });
+
+        expect(result.timedOut).toBe(false);
+        expect(result.code).toBe(0);
+        const lines = rpcLines(result.stdout);
+        expect(response(lines, 1)).toMatchObject({
+          ok: true,
+          result: { mode: "plan" },
+        });
+        expect(response(lines, 2)).toMatchObject({
+          ok: true,
+          result: { mode: "agent" },
+        });
+        expect(response(lines, 3)).toMatchObject({ ok: true });
+        expect(response(lines, 5)).toMatchObject({
+          ok: true,
+          result: { approved: true },
+        });
+        expect(response(lines, 4)).toMatchObject({
+          ok: true,
+          result: { text: "Applied the edit.", status: "success" },
+        });
+        expect(fs.readFileSync(path.join(s.ws, "hello.txt"), "utf8")).toBe(
+          "after\n",
+        );
+      } finally {
+        await s.close();
+      }
+    },
+    TIMEOUT,
+  );
+
+  it(
+    "aborts an in-flight prompt via the RPC abort method",
+    async () => {
+      const s = await scenario(() => [
+        frames.toolCall("call_edit", "edit_file", {
+          path: "hello.txt",
+          old_content: "before",
+          new_content: "after",
+        }),
+        frames.finish("tool_calls"),
+        frames.usage(100, 5),
+        frames.done,
+      ]);
+      try {
+        fs.writeFileSync(path.join(s.ws, "hello.txt"), "before\n", "utf8");
+        const prompt = {
+          id: 1,
+          method: "prompt",
+          params: { text: "edit hello.txt" },
+        };
+        const abortReq = { id: 2, method: "abort" };
+        const result = await s.run(["--rpc"], {
+          stdin: `${JSON.stringify(prompt)}\n`,
+          dialog: [
+            {
+              match: '"method":"approval.required"',
+              stream: "stdout",
+              send: `${JSON.stringify(abortReq)}\n`,
+              end: true,
+            },
+          ],
+        });
+
+        expect(result.timedOut).toBe(false);
+        expect(result.code).toBe(0);
+        const lines = rpcLines(result.stdout);
+        expect(response(lines, 2)).toMatchObject({
+          ok: true,
+          result: { aborted: true },
+        });
+        expect(response(lines, 1)).toMatchObject({
+          ok: true,
+          result: { aborted: true, status: "cancelled" },
         });
         expect(fs.readFileSync(path.join(s.ws, "hello.txt"), "utf8")).toBe(
           "before\n",

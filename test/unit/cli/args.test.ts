@@ -49,14 +49,14 @@ describe("champ policy commands", () => {
 
   it("parses and validates --permission-profile", () => {
     expect(
-      run(parse(["task", "--permission-profile", "read-only"])).flags
+      run(parse(["do task", "--permission-profile", "read-only"])).flags
         .permissionProfile,
     ).toBe("read-only");
     expect(
-      run(parse(["task", "--permission-profile=autonomous"])).flags
+      run(parse(["do task", "--permission-profile=autonomous"])).flags
         .permissionProfile,
     ).toBe("autonomous");
-    expect(parse(["task", "--permission-profile", "everything"]).kind).toBe(
+    expect(parse(["do task", "--permission-profile", "everything"]).kind).toBe(
       "error",
     );
   });
@@ -154,6 +154,43 @@ describe("cli arg parser — mode detection", () => {
     expect(opts.task).toBe("list files");
   });
 
+  it("rejects unknown top-level command typos instead of running them as prompts", () => {
+    const r = parse(["docter"]);
+    expect(r.kind).toBe("error");
+    if (r.kind === "error") {
+      expect(r.message).toMatch(/unknown command "docter"/);
+      expect(r.message).toMatch(/doctor/);
+      expect(r.message).toMatch(/quoted argument/);
+    }
+  });
+
+  it("rejects unrelated unknown single-token commands instead of calling the model", () => {
+    for (const argv of [["foobar"], ["--yes", "foobar"], ["status"]]) {
+      const r = parse(argv);
+      expect(r.kind).toBe("error");
+      if (r.kind === "error") {
+        expect(r.message).toMatch(/unknown command/);
+        expect(r.message).toContain("--help");
+      }
+    }
+  });
+
+  it("keeps quoted/freeform multi-word and capitalized prompts as task runs", () => {
+    const multi = run(parse(["fix the tests"]));
+    expect(multi.mode).toBe("oneshot");
+    expect(multi.task).toBe("fix the tests");
+
+    const greeting = run(parse(["Hello!"]));
+    expect(greeting.mode).toBe("oneshot");
+    expect(greeting.task).toBe("Hello!");
+  });
+
+  it("allows explicit prompt after -- even if command-shaped", () => {
+    const opts = run(parse(["--", "foobar"]));
+    expect(opts.mode).toBe("oneshot");
+    expect(opts.task).toBe("foobar");
+  });
+
   it("forces the REPL with --repl / -r even when stdin is piped", () => {
     const piped = run(parse(["--repl"], false));
     expect(piped.mode).toBe("repl");
@@ -173,9 +210,9 @@ describe("cli arg parser — mode detection", () => {
 
 describe("cli arg parser — flags", () => {
   it("parses the boolean --yes / -y flag", () => {
-    expect(run(parse(["task", "--yes"])).flags.yes).toBe(true);
-    expect(run(parse(["task", "-y"])).flags.yes).toBe(true);
-    expect(run(parse(["task"])).flags.yes).toBe(false);
+    expect(run(parse(["do task", "--yes"])).flags.yes).toBe(true);
+    expect(run(parse(["do task", "-y"])).flags.yes).toBe(true);
+    expect(run(parse(["do task"])).flags.yes).toBe(false);
   });
 
   it("rejects a value flag followed by another flag", () => {
@@ -193,7 +230,7 @@ describe("cli arg parser — flags", () => {
   });
 
   it("parses --cwd with a separate value", () => {
-    expect(run(parse(["--cwd", "/work", "task"])).flags.cwd).toBe("/work");
+    expect(run(parse(["--cwd", "/work", "do task"])).flags.cwd).toBe("/work");
   });
 
   it("parses --flag=value form", () => {
@@ -204,7 +241,7 @@ describe("cli arg parser — flags", () => {
         "--base-url=http://127.0.0.1:8000/v1",
         "--api-key=secret",
         "--provider=openai-compatible",
-        "task",
+        "do task",
       ]),
     );
     expect(opts.flags.cwd).toBe("/other");
@@ -213,7 +250,7 @@ describe("cli arg parser — flags", () => {
     expect(opts.flags.apiKey).toBe("secret");
     expect(opts.flags.provider).toBe("openai-compatible");
     expect(opts.mode).toBe("oneshot");
-    expect(opts.task).toBe("task");
+    expect(opts.task).toBe("do task");
   });
 
   it("defaults cwd to the current directory when unset", () => {
@@ -245,7 +282,9 @@ describe("cli arg parser — flags", () => {
   });
 
   it("parses --max-iter as a positive integer", () => {
-    expect(run(parse(["--max-iter", "7", "task"])).flags.maxIterations).toBe(7);
+    expect(run(parse(["--max-iter", "7", "do task"])).flags.maxIterations).toBe(
+      7,
+    );
   });
 
   it("rejects a non-numeric or non-positive --max-iter", () => {
@@ -294,10 +333,10 @@ describe("cli arg parser — errors", () => {
 
 describe("cli arg parser — sessions (issue #72)", () => {
   it("parses --session with a separate value", () => {
-    const opts = run(parse(["--session", "sess-abc", "task"]));
+    const opts = run(parse(["--session", "sess-abc", "do task"]));
     expect(opts.flags.session).toBe("sess-abc");
     expect(opts.mode).toBe("oneshot");
-    expect(opts.task).toBe("task");
+    expect(opts.task).toBe("do task");
   });
 
   it("parses --session=value form", () => {
@@ -355,7 +394,7 @@ describe("cli arg parser — sessions (issue #72)", () => {
   });
 
   it("leaves sessions off for ordinary runs", () => {
-    const opts = run(parse(["task"]));
+    const opts = run(parse(["do task"]));
     expect(opts.flags.session).toBeUndefined();
     expect(opts.flags.listSessions).toBe(false);
   });
@@ -405,10 +444,12 @@ describe("cli arg parser — skills and file flags", () => {
   });
 
   it("parses --file src/a.ts and --file=src/a.ts", () => {
-    expect(run(parse(["--file", "src/a.ts", "task"])).flags.file).toBe(
+    expect(run(parse(["--file", "src/a.ts", "do task"])).flags.file).toBe(
       "src/a.ts",
     );
-    expect(run(parse(["--file=src/a.ts", "task"])).flags.file).toBe("src/a.ts");
+    expect(run(parse(["--file=src/a.ts", "do task"])).flags.file).toBe(
+      "src/a.ts",
+    );
   });
 
   it("returns list-skills for --list-skills", () => {
@@ -439,8 +480,8 @@ describe("cli arg parser — skills and file flags", () => {
   });
 
   it("sets --no-skills", () => {
-    expect(run(parse(["--no-skills", "task"])).flags.noSkills).toBe(true);
-    expect(run(parse(["task"])).flags.noSkills).toBe(false);
+    expect(run(parse(["--no-skills", "do task"])).flags.noSkills).toBe(true);
+    expect(run(parse(["do task"])).flags.noSkills).toBe(false);
   });
 
   it("USAGE contains all four new flags and two new command lines", () => {
@@ -624,9 +665,9 @@ describe("cli arg parser — setup and provider commands", () => {
       expect(
         parseCliArgs(["update", "--check"], { stdinIsTTY: true }).kind,
       ).toBe("update");
-      expect(run(parseCliArgs(["hello"], { stdinIsTTY: true })).flags.cwd).toBe(
-        dir,
-      );
+      expect(
+        run(parseCliArgs(["say hello"], { stdinIsTTY: true })).flags.cwd,
+      ).toBe(dir);
     } finally {
       cwdSpy.mockRestore();
       if (previousPwd === undefined) delete process.env.PWD;

@@ -237,6 +237,26 @@ describe("cli provider commands", () => {
     expect(parsed.effective?.source).toBe(parsed.selection?.source);
   });
 
+  it("config validate prints explicit success when configuration is valid and exits 0", async () => {
+    const { deps, registry, home, out } = createCmdHarness();
+    const ep = await registry.add({
+      name: "Active",
+      provider: "vllm",
+      baseUrl: "http://localhost:8000/v1",
+      models: [{ id: "active-model" }],
+    });
+    await registry.setAssignment("default", ep.id, "active-model");
+    fs.mkdirSync(path.join(home, ".champ"), { recursive: true });
+    fs.writeFileSync(
+      path.join(home, ".champ", "config.yaml"),
+      "provider: openai-compatible\n",
+    );
+
+    const code = await runProviderCommand({ name: "config-validate" }, deps);
+    expect(code).toBe(0);
+    expect(out.join("")).toBe("ok\tconfig\tconfiguration is valid\n");
+  });
+
   it("config validate reports invalid YAML and exits 1", async () => {
     const { deps, home, out } = createCmdHarness();
     fs.mkdirSync(path.join(home, ".champ"), { recursive: true });
@@ -556,7 +576,33 @@ describe("cli provider commands", () => {
     expect(text).toContain("name=Local Ollama");
     expect(text).toContain("ctx=8192");
     expect(text).toContain("evidence=chat:probe");
-    expect(text).toContain("status=");
+    expect(text).toContain("status=untested");
+  });
+
+  it("models --details marks unprobed metadata clearly and shortens local cache paths", async () => {
+    const { deps, registry, out } = createCmdHarness();
+    const rawPath =
+      "/home/user/.cache/huggingface/hub/models--mlx-community--Qwen2.5-Coder-7B/snapshots/abc123";
+    const ep = await registry.add({
+      name: "Local MLX",
+      provider: "openai-compatible",
+      baseUrl: "http://localhost:8080/v1",
+      models: [{ id: rawPath }],
+    });
+
+    const code = await runProviderCommand(
+      { name: "models", details: true },
+      deps,
+    );
+    expect(code).toBe(0);
+    const text = out.join("");
+    expect(text).toContain(
+      `mlx-community/Qwen2.5-Coder-7B (${ep.id}/${rawPath})`,
+    );
+    expect(text).toContain("ctx=not-probed");
+    expect(text).toContain("evidence=not-probed");
+    expect(text).toContain("status=untested");
+    expect(text).toContain("lastSeen=never");
   });
 
   it("provider test supports --inference mode", async () => {

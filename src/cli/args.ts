@@ -314,6 +314,7 @@ export function parseCliArgs(
   const positionals: string[] = [];
   let explicitStdin = false;
   let endOfFlags = false;
+  let sawEndOfFlags = false;
 
   for (let i = 0; i < argv.length; i++) {
     const arg = argv[i];
@@ -324,6 +325,7 @@ export function parseCliArgs(
     }
     if (arg === "--") {
       endOfFlags = true;
+      sawEndOfFlags = true;
       continue;
     }
 
@@ -661,7 +663,11 @@ export function parseCliArgs(
   }
 
   if (!endOfFlags && !flags.skill) {
-    const commandResult = parseProviderCommand(positionals, flags);
+    const commandResult = parseProviderCommand(
+      positionals,
+      flags,
+      sawEndOfFlags,
+    );
     if (commandResult) {
       return commandResult;
     }
@@ -712,12 +718,80 @@ export function parseCliArgs(
   return { kind: "run", options: { mode, task, flags } };
 }
 
+const TOP_LEVEL_COMMANDS = [
+  "index",
+  "doctor",
+  "team",
+  "board",
+  "update",
+  "browser",
+  "provider",
+  "models",
+  "model",
+  "config",
+  "policy",
+  "review",
+  "setup",
+] as const;
+
+const KNOWN_COMMANDS = new Set<string>(TOP_LEVEL_COMMANDS);
+
+function editDistance(a: string, b: string): number {
+  const m = a.length;
+  const n = b.length;
+  const dp = Array.from({ length: m + 1 }, () => Array<number>(n + 1).fill(0));
+  for (let i = 0; i <= m; i++) dp[i][0] = i;
+  for (let j = 0; j <= n; j++) dp[0][j] = j;
+  for (let ii = 1; ii <= m; ii++) {
+    for (let jj = 1; jj <= n; jj++) {
+      dp[ii][jj] = Math.min(
+        dp[ii - 1][jj] + 1,
+        dp[ii][jj - 1] + 1,
+        dp[ii - 1][jj - 1] + (a[ii - 1] === b[jj - 1] ? 0 : 1),
+      );
+    }
+  }
+  return dp[m][n];
+}
+
+function suggestTopLevelCommands(head: string): string[] {
+  return TOP_LEVEL_COMMANDS.map((cmd) => ({
+    cmd,
+    d: editDistance(head, cmd),
+  }))
+    .filter((entry) => entry.d <= 2)
+    .sort((a, b) => a.d - b.d)
+    .map((entry) => entry.cmd)
+    .slice(0, 3);
+}
+
 function parseProviderCommand(
   positionals: string[],
   flags: CliFlags,
+  sawEndOfFlags = false,
 ): CliParseResult | null {
   const head = positionals[0];
   if (!head) return null;
+
+  if (!KNOWN_COMMANDS.has(head)) {
+    // Reject single command-shaped tokens (e.g. `champ foobar`, `champ docter`)
+    // so typos and unknown subcommands never silently call the model.
+    if (
+      !sawEndOfFlags &&
+      positionals.length === 1 &&
+      /^[a-z][a-z0-9-]*$/.test(head)
+    ) {
+      const suggestions = suggestTopLevelCommands(head);
+      const hint =
+        suggestions.length > 0
+          ? ` Did you mean: ${suggestions.join(", ")}?`
+          : "";
+      return error(
+        `unknown command "${head}".${hint} Run "champ --help" for commands, or pass a multi-word quoted argument or "-- <prompt>".`,
+      );
+    }
+    return null;
+  }
 
   switch (head) {
     case "index": {

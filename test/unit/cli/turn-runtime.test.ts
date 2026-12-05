@@ -187,6 +187,31 @@ describe("executeTurn", () => {
     expect(outcome.status).toBe("partial");
   });
 
+  it("fails when no final answer is produced", async () => {
+    const onDone = vi.fn();
+    const controller = {
+      onStreamDelta() {
+        return () => {};
+      },
+      async processMessage() {
+        return { text: "", toolCalls: [], aborted: false };
+      },
+    };
+
+    const outcome = await executeTurn({
+      controller: controller as any,
+      text: "hi",
+      events: { onDone },
+    });
+
+    expect(outcome.status).toBe("failed");
+    expect(outcome.error).toBe("no final answer produced");
+    expect(outcome.text).toBe("");
+    expect(onDone).toHaveBeenCalledWith(
+      expect.objectContaining({ status: "failed" }),
+    );
+  });
+
   it("classifies failed, cancelled and successful outcomes", () => {
     expect(turnStatus({ text: "ok", aborted: false })).toBe("success");
     expect(turnStatus({ text: "", error: "boom", aborted: false })).toBe(

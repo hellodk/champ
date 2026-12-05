@@ -206,6 +206,40 @@ describe("subprocess RPC", () => {
     });
   });
 
+  it("resolves a pending approval when approve_tool approves it", async () => {
+    const lines = await serve(
+      [
+        { id: 1, method: "prompt", params: { text: "apply edit" } },
+        {
+          id: 2,
+          method: "approve_tool",
+          params: { approved: true, token: "approval-1" },
+        },
+      ],
+      {
+        execute: async (_text, _events, requestApproval) => {
+          const approved = await requestApproval("edit a file");
+          return {
+            text: approved ? "applied" : "",
+            aborted: false,
+            status: approved ? "success" : "cancelled",
+          };
+        },
+      },
+    );
+
+    expect(lines).toContainEqual({
+      id: 2,
+      ok: true,
+      result: { approved: true },
+    });
+    expect(lines).toContainEqual({
+      id: 1,
+      ok: true,
+      result: { text: "applied", aborted: false, status: "success" },
+    });
+  });
+
   it("aborts an active prompt and denies its pending approval", async () => {
     const abort = vi.fn(() => true);
     const lines = await serve(

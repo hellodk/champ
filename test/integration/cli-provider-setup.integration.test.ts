@@ -132,7 +132,7 @@ describe("champ CLI provider registry integration", () => {
           true,
         );
 
-        const turnRes = await runCli(["-y", "hi"], {
+        const turnRes = await runCli(["-y", "say hi"], {
           cwd: ws,
           env: { HOME: home },
         });
@@ -161,7 +161,7 @@ describe("champ CLI provider registry integration", () => {
       const configPath = writeChampConfig(ws, { baseUrl: mock.baseUrl });
 
       try {
-        const res = await runCli(["-y", "hi"], {
+        const res = await runCli(["-y", "say hi"], {
           cwd: ws,
           configPath,
           env: { HOME: home },
@@ -228,7 +228,7 @@ describe("champ CLI provider registry integration", () => {
             flagMock.baseUrl,
             "--model",
             "flag-model",
-            "hi",
+            "say hi",
           ],
           { cwd: ws, env: { HOME: home } },
         );
@@ -304,7 +304,7 @@ describe("champ CLI provider registry integration", () => {
       );
 
       try {
-        const res = await runCli(["-y", "hi"], {
+        const res = await runCli(["-y", "say hi"], {
           cwd: ws,
           env: { HOME: home },
         });

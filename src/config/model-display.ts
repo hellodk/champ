@@ -34,3 +34,37 @@ export function runtimeStatusSummary(
   if ((runtime.get(target)?.inFlight ?? 0) > 0) return "busy";
   return runtime.get(target)?.lastSuccessAt ? "ok" : "unknown";
 }
+
+/**
+ * Derive a readable short label when a model ID is a raw local cache path
+ * (e.g. HuggingFace `models--org--repo/snapshots/<hash>` or a GGUF file path).
+ */
+export function friendlyModelLabel(model: DiscoveredModel): string | undefined {
+  if (model.displayName && model.displayName.trim() !== model.id) {
+    return model.displayName.trim();
+  }
+  const id = model.id;
+  const looksLikePath =
+    id.startsWith("/") ||
+    id.startsWith("~/") ||
+    /^[A-Za-z]:[\\/]/.test(id) ||
+    id.includes("models--");
+  if (!looksLikePath) return undefined;
+
+  const hfMatch = id.match(/models--([^/\\]+)/);
+  if (hfMatch) {
+    return hfMatch[1].replace(/--/g, "/");
+  }
+
+  const segments = id.split(/[\\/]+/).filter(Boolean);
+  if (segments.length === 0) return undefined;
+  const last = segments[segments.length - 1];
+  if (
+    segments.length >= 2 &&
+    (/^snapshots?$/i.test(segments[segments.length - 2]) ||
+      /^model\./i.test(last))
+  ) {
+    return segments[segments.length - 2];
+  }
+  return last;
+}

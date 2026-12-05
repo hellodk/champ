@@ -3153,7 +3153,15 @@ async function main(): Promise<number> {
         else if (outcome.status === "failed" || outcome.status === "partial") {
           process.stderr.write(`champ: ${outcome.error ?? "turn failed"}\n`);
           code = EXIT_FAILURE;
-        } else code = EXIT_OK;
+        } else {
+          // Guard: a turn with no visible answer should not be reported as success.
+          if (!outcome.text.trim()) {
+            process.stderr.write("champ: no final answer produced\n");
+            code = EXIT_FAILURE;
+          } else {
+            code = EXIT_OK;
+          }
+        }
       }
     }
   } catch (err) {
