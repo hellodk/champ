@@ -51,11 +51,33 @@ const CREDENTIAL_HEADERS = [
   "api-key",
 ];
 
+function normalizeHostname(host: string): string {
+  return host.toLowerCase().replace(/^\[|\]$/g, "");
+}
+
+function isUnsafeMetadataOrLinkLocalHost(host: string): boolean {
+  const hostname = normalizeHostname(host);
+  if (
+    hostname === "0.0.0.0" ||
+    hostname === "::" ||
+    hostname === "metadata" ||
+    hostname === "metadata.google.internal"
+  ) {
+    return true;
+  }
+  if (/^169\.254\./.test(hostname)) return true;
+  if (/^::ffff:169\.254\./.test(hostname)) return true;
+  if (/^fe80:/i.test(hostname)) return true;
+  return false;
+}
+
 function privateHttpHost(host: string): boolean {
-  const hostname = host.toLowerCase().replace(/^\[|\]$/g, "");
+  const hostname = normalizeHostname(host);
+  if (isUnsafeMetadataOrLinkLocalHost(hostname)) return false;
   if (
     hostname === "localhost" ||
     hostname === "::1" ||
+    /^::ffff:127\./.test(hostname) ||
     hostname.endsWith(".local") ||
     hostname.endsWith(".lan") ||
     !hostname.includes(".")
@@ -64,6 +86,7 @@ function privateHttpHost(host: string): boolean {
   }
   if (/^127\./.test(hostname) || /^10\./.test(hostname)) return true;
   if (/^192\.168\./.test(hostname)) return true;
+  if (/^f[cd][0-9a-f]{2}:/i.test(hostname)) return true;
   const private172 = hostname.match(/^172\.(\d+)\./);
   return (
     !!private172 && Number(private172[1]) >= 16 && Number(private172[1]) <= 31
@@ -80,6 +103,12 @@ export function validateEndpointUrl(raw: string): UrlValidation {
   if (parsed.protocol !== "https:" && parsed.protocol !== "http:") {
     return { ok: false, error: "Endpoint URL must use http or https" };
   }
+  if (isUnsafeMetadataOrLinkLocalHost(parsed.hostname)) {
+    return {
+      ok: false,
+      error: "Metadata, unspecified, and link-local addresses are not allowed",
+    };
+  }
   if (parsed.protocol === "http:" && !privateHttpHost(parsed.hostname)) {
     return {
       ok: false,
@@ -87,6 +116,32 @@ export function validateEndpointUrl(raw: string): UrlValidation {
     };
   }
   return { ok: true, url: parsed };
+}
+
+/** Validate redirect transitions so remote endpoints cannot downgrade or pivot into local/metadata hosts. */
+export function validateRedirectTarget(current: URL, next: URL): UrlValidation {
+  const baseCheck = validateEndpointUrl(next.toString());
+  if (!baseCheck.ok || !baseCheck.url) {
+    return baseCheck;
+  }
+  if (next.username || next.password) {
+    return { ok: false, error: "Redirect target must not include credentials" };
+  }
+  if (current.protocol === "https:" && next.protocol === "http:") {
+    return {
+      ok: false,
+      error:
+        "Plain HTTP is only allowed for localhost, loopback and LAN hosts; HTTPS downgrade blocked",
+    };
+  }
+  if (!privateHttpHost(current.hostname) && privateHttpHost(next.hostname)) {
+    return {
+      ok: false,
+      error:
+        "Redirect from remote endpoint to private or loopback host is not allowed",
+    };
+  }
+  return { ok: true, url: baseCheck.url };
 }
 
 function stripCredentials(
@@ -151,7 +206,7 @@ async function fetchJson(
         } catch {
           return { error: "Redirect Location header is invalid", warnings };
         }
-        const redirectCheck = validateEndpointUrl(next.toString());
+        const redirectCheck = validateRedirectTarget(current, next);
         if (!redirectCheck.ok || !redirectCheck.url) {
           return {
             error: redirectCheck.error ?? "Redirect target rejected",

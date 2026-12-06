@@ -6,6 +6,9 @@
  * truncated so callers can fail closed instead of parsing a partial body.
  */
 
+export const MAX_PROVIDER_ERROR_BODY_BYTES = 8 * 1024;
+const MAX_PROVIDER_ERROR_DETAIL_CHARS = 1000;
+
 export interface CappedText {
   text: string;
   truncated: boolean;
@@ -89,4 +92,71 @@ export async function readCappedJson(
   } catch {
     return null;
   }
+}
+
+/** Scrub credential-bearing lines and inline tokens from provider error bodies. */
+export function sanitizeProviderErrorDetail(
+  text: string,
+  maxChars = MAX_PROVIDER_ERROR_DETAIL_CHARS,
+): string {
+  const cleaned = text
+    .split(/\r?\n/)
+    .filter(
+      (line) =>
+        !/api[_-]?key|authorization|bearer|token|secret|password/i.test(line),
+    )
+    .join(" ")
+    .replace(/\bsk-[A-Za-z0-9_-]{8,}/g, "[redacted]")
+    .replace(/\bBearer\s+[A-Za-z0-9._~+/=-]{6,}/gi, "Bearer [redacted]")
+    .replace(/\b([a-z][a-z0-9+.-]*:\/\/)[^\s/@:]+:[^\s/@]+@/gi, "$1[redacted]@")
+    .replace(/\s+/g, " ")
+    .trim();
+  if (cleaned.length <= maxChars) return cleaned;
+  return `${cleaned.slice(0, maxChars - 1)}…`;
+}
+
+/**
+ * Bounded read of a provider error body. Stops buffering at `maxBytes`,
+ * extracts structured diagnostic messages when JSON fits, and redacts credentials.
+ */
+export async function readProviderErrorDetail(
+  response: Response,
+  maxBytes = MAX_PROVIDER_ERROR_BODY_BYTES,
+): Promise<string> {
+  let raw = "";
+  let truncated = false;
+  try {
+    const capped = await readCappedText(response, maxBytes);
+    raw = capped.text;
+    truncated = capped.truncated;
+  } catch {
+    return "";
+  }
+  if (!raw) return "";
+  try {
+    const parsed = JSON.parse(raw) as {
+      error?: { message?: unknown } | string;
+      message?: unknown;
+      detail?: unknown;
+    };
+    const candidates = [
+      typeof parsed.error === "object" ? parsed.error?.message : parsed.error,
+      parsed.message,
+      parsed.detail,
+    ];
+    for (const candidate of candidates) {
+      if (typeof candidate === "string" && candidate.trim()) {
+        const sanitized = sanitizeProviderErrorDetail(candidate);
+        return truncated && sanitized && !sanitized.endsWith("…")
+          ? `${sanitized}…`
+          : sanitized;
+      }
+    }
+  } catch {
+    // Plain-text or truncated JSON bodies still return a bounded sanitized snippet.
+  }
+  const sanitized = sanitizeProviderErrorDetail(raw);
+  return truncated && sanitized && !sanitized.endsWith("…")
+    ? `${sanitized}…`
+    : sanitized;
 }

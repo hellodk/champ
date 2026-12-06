@@ -181,8 +181,31 @@ describe("cli setup hardening", () => {
       registry,
       prompts,
       writeLine: (line) => lines.push(line),
-      probeFetch: (async (url: RequestInfo | URL) => {
+      probeFetch: (async (url: RequestInfo | URL, init?: RequestInit) => {
         if (String(url).endsWith("/chat/completions")) {
+          const parsedBody = init?.body
+            ? (JSON.parse(String(init.body)) as { tools?: unknown[] })
+            : {};
+          if (Array.isArray(parsedBody.tools) && parsedBody.tools.length > 0) {
+            return new Response(
+              JSON.stringify({
+                choices: [
+                  {
+                    message: {
+                      tool_calls: [
+                        {
+                          id: "call_1",
+                          type: "function",
+                          function: { name: "ping_tool", arguments: "{}" },
+                        },
+                      ],
+                    },
+                  },
+                ],
+              }),
+              { status: 200, headers: { "content-type": "application/json" } },
+            );
+          }
           return new Response(
             JSON.stringify({ choices: [{ message: { content: "ok" } }] }),
             { status: 200, headers: { "content-type": "application/json" } },
@@ -198,7 +221,10 @@ describe("cli setup hardening", () => {
     expect(result.saved).toBe(true);
     expect(result.verified).toBe(true);
     expect(result.verification).toMatchObject({
+      connectivityOk: true,
+      authOk: true,
       connectionOk: true,
+      discoveryOk: true,
       inferenceOk: true,
       inferenceTested: true,
       toolCalling: "passed",
@@ -257,12 +283,263 @@ describe("cli setup hardening", () => {
     expect(result.saved).toBe(true);
     expect(result.verified).toBe(false);
     expect(result.verification).toMatchObject({
+      connectivityOk: true,
+      authOk: true,
       connectionOk: true,
+      discoveryOk: true,
       inferenceOk: false,
       inferenceTested: true,
       toolCalling: "skipped",
       readiness: "partial",
     });
     expect(lines.some((l) => l.startsWith("Readiness: partial"))).toBe(true);
+  });
+
+  it("distinguishes connectivity from auth failure on HTTP 401", async () => {
+    const home = fs.mkdtempSync(path.join(os.tmpdir(), "champ-setup-401-"));
+    dirs.push(home);
+    const registryFetch = (async () =>
+      new Response(JSON.stringify({ error: "invalid api key" }), {
+        status: 401,
+      })) as typeof fetch;
+    const registry = new EndpointRegistry({
+      repository: new EndpointRepository({ homeDir: home }),
+      credentials: new ChainCredentialStore({ keyring: keyring(), env: {} }),
+      discovery: { discoverModels, testEndpoint },
+      now: () => "2026-11-23T05:00:00.000Z",
+      fetch: registryFetch,
+    });
+    const lines: string[] = [];
+
+    const result = await runSetup({
+      registry,
+      prompts: {
+        choose: async () => "vllm",
+        input: vi
+          .fn()
+          .mockResolvedValueOnce("http://localhost:8000/v1")
+          .mockResolvedValueOnce("manual-m1")
+          .mockResolvedValueOnce("Protected vLLM"),
+        secret: async () => "sk-wrong",
+        confirm: async () => true,
+        pickModel: async () => undefined,
+      },
+      writeLine: (line) => lines.push(line),
+      probeFetch: registryFetch,
+    });
+
+    expect(result.saved).toBe(true);
+    expect(result.verified).toBe(false);
+    expect(result.verification).toMatchObject({
+      connectivityOk: true,
+      authOk: false,
+      connectionOk: false,
+      discoveryOk: false,
+      discovery: "manual",
+      discoveredCount: 0,
+      inferenceOk: false,
+      inferenceTested: false,
+      toolCalling: "skipped",
+      readiness: "not_ready",
+    });
+    expect(lines.some((l) => l.includes("connectivity=pass, auth=fail"))).toBe(
+      true,
+    );
+  });
+
+  it("reports connectivityOk=false and readiness=not_ready when endpoint is unreachable", async () => {
+    const home = fs.mkdtempSync(path.join(os.tmpdir(), "champ-setup-offline-"));
+    dirs.push(home);
+    const offlineFetch = (async () => {
+      throw new Error("ECONNREFUSED");
+    }) as typeof fetch;
+    const registry = new EndpointRegistry({
+      repository: new EndpointRepository({ homeDir: home }),
+      credentials: new ChainCredentialStore({ keyring: keyring(), env: {} }),
+      discovery: { discoverModels, testEndpoint },
+      now: () => "2026-11-23T05:00:00.000Z",
+      fetch: offlineFetch,
+    });
+
+    const result = await runSetup({
+      registry,
+      prompts: {
+        choose: async () => "ollama",
+        input: vi
+          .fn()
+          .mockResolvedValueOnce("http://localhost:11434")
+          .mockResolvedValueOnce("qwen3:8b")
+          .mockResolvedValueOnce("Offline Ollama"),
+        secret: async () => undefined,
+        confirm: async () => true,
+        pickModel: async () => undefined,
+      },
+      writeLine: () => {},
+      probeFetch: offlineFetch,
+    });
+
+    expect(result.saved).toBe(true);
+    expect(result.verified).toBe(false);
+    expect(result.verification).toMatchObject({
+      connectivityOk: false,
+      authOk: false,
+      connectionOk: false,
+      discoveryOk: false,
+      discovery: "manual",
+      inferenceOk: false,
+      inferenceTested: false,
+      toolCalling: "skipped",
+      readiness: "not_ready",
+    });
+  });
+
+  it("reports toolCalling truthfully for unknown, unsupported, and error probe responses", async () => {
+    const runProbeCase = async (
+      toolResponse: Response | Error,
+      expectedStatus: "unknown" | "unsupported" | "error",
+    ) => {
+      const home = fs.mkdtempSync(
+        path.join(os.tmpdir(), `champ-setup-tool-${expectedStatus}-`),
+      );
+      dirs.push(home);
+      const customFetch = (async (
+        url: RequestInfo | URL,
+        init?: RequestInit,
+      ) => {
+        if (String(url).endsWith("/chat/completions")) {
+          const parsedBody = init?.body
+            ? (JSON.parse(String(init.body)) as { tools?: unknown[] })
+            : {};
+          if (Array.isArray(parsedBody.tools) && parsedBody.tools.length > 0) {
+            if (toolResponse instanceof Error) throw toolResponse;
+            return toolResponse;
+          }
+          return new Response(
+            JSON.stringify({ choices: [{ message: { content: "ok" } }] }),
+            { status: 200, headers: { "content-type": "application/json" } },
+          );
+        }
+        return new Response(JSON.stringify({ data: [{ id: "m1" }] }), {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        });
+      }) as typeof fetch;
+
+      const registry = new EndpointRegistry({
+        repository: new EndpointRepository({ homeDir: home }),
+        credentials: new ChainCredentialStore({ keyring: keyring(), env: {} }),
+        discovery: { discoverModels, testEndpoint },
+        now: () => "2026-11-23T05:00:00.000Z",
+        fetch: customFetch,
+      });
+
+      const result = await runSetup({
+        registry,
+        prompts: {
+          choose: async () => "vllm",
+          input: vi
+            .fn()
+            .mockResolvedValueOnce("http://localhost:8000/v1")
+            .mockResolvedValueOnce("Local vLLM"),
+          secret: async () => undefined,
+          confirm: async () => true,
+          pickModel: async () => "m1",
+          confirmToolProbe: async () => true,
+        },
+        writeLine: () => {},
+        probeFetch: customFetch,
+      });
+
+      expect(result.verification?.inferenceOk).toBe(true);
+      expect(result.verification?.toolCalling).toBe(expectedStatus);
+      expect(result.verification?.readiness).toBe("ready");
+    };
+
+    await runProbeCase(
+      new Response(
+        JSON.stringify({ choices: [{ message: { content: "ok" } }] }),
+        { status: 200, headers: { "content-type": "application/json" } },
+      ),
+      "unknown",
+    );
+    await runProbeCase(
+      new Response(JSON.stringify({ error: "tool calling is not supported" }), {
+        status: 400,
+        headers: { "content-type": "application/json" },
+      }),
+      "unsupported",
+    );
+    await runProbeCase(
+      new Response(JSON.stringify({ error: "internal server error" }), {
+        status: 500,
+        headers: { "content-type": "application/json" },
+      }),
+      "error",
+    );
+  });
+
+  it("runs the full 4-step CLI onboarding flow when source and security prompts are provided", async () => {
+    const { registry, lines } = harness();
+    const persisted: Array<{
+      permissionProfile: string;
+      indexingEnabled: boolean;
+    }> = [];
+    const prompts: SetupPrompts = {
+      chooseSource: async (_hasExisting, detectLocal) => {
+        const found = await detectLocal();
+        expect(found[0]?.baseUrl).toBe("http://localhost:11434");
+        return { source: "local", detectedEndpoint: found[0] };
+      },
+      choose: async () => "ollama",
+      input: vi
+        .fn()
+        .mockResolvedValueOnce("http://localhost:11434")
+        .mockResolvedValueOnce("Local Ollama"),
+      secret: async () => undefined,
+      confirm: async () => true,
+      pickModel: async () => "qwen3-coder",
+      chooseSecurityProfile: async () => "supervised",
+      toggleSemanticIndexing: async () => true,
+    };
+
+    const result = await runSetup({
+      registry,
+      prompts,
+      writeLine: (line) => lines.push(line),
+      probeFetch: (async (url: RequestInfo | URL) => {
+        if (String(url).endsWith("/api/tags")) {
+          return new Response(
+            JSON.stringify({
+              models: [{ name: "qwen3-coder", model: "qwen3-coder" }],
+            }),
+            { status: 200, headers: { "content-type": "application/json" } },
+          );
+        }
+        if (String(url).endsWith("/api/generate")) {
+          return new Response(JSON.stringify({ response: "ok" }), {
+            status: 200,
+            headers: { "content-type": "application/json" },
+          });
+        }
+        return new Response("not found", { status: 404 });
+      }) as typeof fetch,
+      persistSecuritySettings: async (settings) => {
+        persisted.push(settings);
+      },
+    });
+
+    expect(result.saved).toBe(true);
+    expect(result.permissionProfile).toBe("supervised");
+    expect(result.indexingEnabled).toBe(true);
+    expect(result.verificationDetail).toMatchObject({
+      connectivity: "reachable",
+      authentication: "not_required",
+      discovery: { status: "ok", count: 1 },
+      inference: "passed",
+      readiness: "ready",
+    });
+    expect(persisted).toEqual([
+      { permissionProfile: "supervised", indexingEnabled: true },
+    ]);
   });
 });

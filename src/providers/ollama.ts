@@ -23,6 +23,7 @@ import {
   resolveEffectiveContextWindow,
 } from "@/config/context-window";
 import { mergeEffectiveDecode } from "@/config/decode-profile";
+import { readProviderErrorDetail } from "../utils/http-body-limits";
 
 const DEFAULT_BASE_URL = "http://localhost:11434";
 
@@ -329,14 +330,9 @@ export class OllamaProvider implements LLMProvider {
       );
 
       if (!response.ok) {
-        let errorDetail = `${response.status} ${response.statusText}`;
-        try {
-          const body = await response.text();
-          const parsed = JSON.parse(body) as { error?: string };
-          if (parsed.error) errorDetail = parsed.error;
-        } catch {
-          /* keep status text */
-        }
+        const detail = await readProviderErrorDetail(response);
+        const errorDetail =
+          detail || `${response.status} ${response.statusText}`;
         yield { type: "error", error: `Ollama request failed: ${errorDetail}` };
         yield { type: "done", usage: { inputTokens: 0, outputTokens: 0 } };
         return;
@@ -402,14 +398,9 @@ export class OllamaProvider implements LLMProvider {
       );
 
       if (!response.ok) {
-        let errorDetail = `${response.status} ${response.statusText}`;
-        try {
-          const body = await response.text();
-          const parsed = JSON.parse(body) as { error?: string };
-          if (parsed.error) errorDetail = parsed.error;
-        } catch {
-          /* keep status text */
-        }
+        const detail = await readProviderErrorDetail(response);
+        const errorDetail =
+          detail || `${response.status} ${response.statusText}`;
         yield { type: "error", error: `Ollama request failed: ${errorDetail}` };
         yield { type: "done", usage: { inputTokens: 0, outputTokens: 0 } };
         return;

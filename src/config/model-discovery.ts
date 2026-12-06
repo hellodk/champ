@@ -38,6 +38,23 @@ export interface EndpointTestResult {
   error?: string;
 }
 
+export type ToolCallingStatus =
+  | "passed"
+  | "unsupported"
+  | "unknown"
+  | "skipped"
+  | "error";
+
+export interface ToolCallingProbeResult {
+  ok: boolean;
+  supported: boolean;
+  status: ToolCallingStatus;
+  statusCode?: number;
+  latencyMs?: number;
+  detail?: string;
+  error?: string;
+}
+
 export interface TestEndpointOptions {
   inference?: boolean;
   model?: string;
@@ -524,31 +541,66 @@ function buildInferenceProbeRequest(
   };
 }
 
-export interface ToolCallingProbeResult {
-  ok: boolean;
-  supported: boolean;
-  statusCode?: number;
-  latencyMs?: number;
-  detail?: string;
-  error?: string;
-}
-
 /**
  * Optional 1-turn tool-calling capability check used during setup verification.
- * Confirms the server accepts a tool schema and returns a valid non-error response.
+ * Reports `"passed"` only when a tool call is returned, `"unsupported"` when
+ * the server rejects tool schemas, `"unknown"` when 200 JSON omits a tool call,
+ * `"skipped"` when preconditions are missing, and `"error"` on transport/5xx failure.
  */
+function hasToolCallInPayload(
+  provider: Endpoint["provider"],
+  payload: unknown,
+): boolean {
+  if (!payload || typeof payload !== "object") return false;
+  if (provider === "claude") {
+    const content = (payload as { content?: Array<{ type?: unknown }> })
+      .content;
+    return (
+      Array.isArray(content) && content.some((b) => b?.type === "tool_use")
+    );
+  }
+  if (provider === "gemini") {
+    const parts = (
+      payload as {
+        candidates?: Array<{
+          content?: { parts?: Array<{ functionCall?: unknown }> };
+        }>;
+      }
+    ).candidates?.[0]?.content?.parts;
+    return (
+      Array.isArray(parts) && parts.some((p) => p?.functionCall !== undefined)
+    );
+  }
+  const obj = payload as {
+    choices?: Array<{ message?: { tool_calls?: unknown } }>;
+    message?: { tool_calls?: unknown };
+  };
+  const toolCalls =
+    obj.choices?.[0]?.message?.tool_calls ?? obj.message?.tool_calls;
+  return Array.isArray(toolCalls) && toolCalls.length > 0;
+}
+
 export async function testToolCalling(
   endpoint: Endpoint,
   model: string,
   secret: string | undefined,
   deps: DiscoveryDeps,
 ): Promise<ToolCallingProbeResult> {
-  const baseUrl =
-    endpoint.baseUrl ?? catalogEntry(endpoint.provider).defaultBaseUrl;
+  const entry = catalogEntry(endpoint.provider);
+  if (entry.auth === "required" && !secret) {
+    return {
+      ok: false,
+      supported: false,
+      status: "skipped",
+      error: `No API key configured for ${endpoint.name}`,
+    };
+  }
+  const baseUrl = endpoint.baseUrl ?? entry.defaultBaseUrl;
   if (!baseUrl) {
     return {
       ok: false,
       supported: false,
+      status: "skipped",
       error: `No baseUrl configured for ${endpoint.name}`,
     };
   }
@@ -574,8 +626,8 @@ export async function testToolCalling(
     url = `${base}/v1/messages`;
     body = {
       model,
-      max_tokens: 16,
-      messages: [{ role: "user", content: "ping" }],
+      max_tokens: 32,
+      messages: [{ role: "user", content: "Call ping_tool." }],
       tools: [
         {
           name: "ping_tool",
@@ -588,7 +640,7 @@ export async function testToolCalling(
     const base = /\/v1beta$/i.test(trimmed) ? trimmed : `${trimmed}/v1beta`;
     url = `${base}/models/${encodeURIComponent(model)}:generateContent`;
     body = {
-      contents: [{ parts: [{ text: "ping" }] }],
+      contents: [{ parts: [{ text: "Call ping_tool." }] }],
       tools: [
         {
           functionDeclarations: [
@@ -600,7 +652,7 @@ export async function testToolCalling(
           ],
         },
       ],
-      generationConfig: { maxOutputTokens: 16 },
+      generationConfig: { maxOutputTokens: 32 },
     };
   } else if (endpoint.provider === "ollama") {
     const base = trimmed.replace(/\/v1$/, "");
@@ -608,19 +660,20 @@ export async function testToolCalling(
     body = {
       model,
       stream: false,
-      messages: [{ role: "user", content: "ping" }],
+      messages: [{ role: "user", content: "Call ping_tool." }],
       tools: [toolDef],
-      options: { num_predict: 16 },
+      options: { num_predict: 32 },
     };
   } else {
     const base = trimmed.replace(/\/v1$/, "");
     url = `${base}/v1/chat/completions`;
     body = {
       model,
-      max_tokens: 16,
+      max_tokens: 32,
       stream: false,
-      messages: [{ role: "user", content: "ping" }],
+      messages: [{ role: "user", content: "Call ping_tool." }],
       tools: [toolDef],
+      tool_choice: "auto",
     };
   }
 
@@ -640,25 +693,77 @@ export async function testToolCalling(
         );
         const latencyMs = Date.now() - startedAt;
         if (!res.ok) {
+          let errorSnippet = "";
+          try {
+            const cappedErr = await readCappedText(res, 8 * 1024);
+            errorSnippet = cappedErr.text;
+          } catch {
+            // Keep HTTP status classification even if body read fails.
+          }
+          const isUnsupported =
+            res.status === 501 ||
+            ((res.status === 400 || res.status === 404 || res.status === 422) &&
+              /tool|function|unsupported|not\s+support/i.test(errorSnippet));
           return {
             ok: false,
             supported: false,
+            status: isUnsupported ? "unsupported" : "error",
             statusCode: res.status,
             latencyMs,
             error: `HTTP ${res.status}`,
           };
         }
+        const capped = await readCappedText(
+          res,
+          MAX_PROVIDER_DISCOVERY_RESPONSE_BYTES,
+        );
+        if (capped.truncated) {
+          return {
+            ok: false,
+            supported: false,
+            status: "error",
+            statusCode: res.status,
+            latencyMs,
+            error: "Response exceeds the provider response limit (1MB)",
+          };
+        }
+        let payload: unknown;
+        try {
+          payload = JSON.parse(capped.text);
+        } catch {
+          return {
+            ok: false,
+            supported: false,
+            status: "unknown",
+            statusCode: res.status,
+            latencyMs,
+            detail: "Non-JSON response from tool-calling probe",
+          };
+        }
+        if (hasToolCallInPayload(endpoint.provider, payload)) {
+          return {
+            ok: true,
+            supported: true,
+            status: "passed",
+            statusCode: res.status,
+            latencyMs,
+            detail: `tool call returned (${model})`,
+          };
+        }
         return {
-          ok: true,
-          supported: true,
+          ok: false,
+          supported: false,
+          status: "unknown",
           statusCode: res.status,
           latencyMs,
-          detail: `tool schema accepted (${model})`,
+          detail: `tool schema accepted without tool call (${model})`,
         };
       } catch (err) {
         return {
           ok: false,
           supported: false,
+          status: "error",
+          latencyMs: Date.now() - startedAt,
           error: err instanceof Error ? err.message : String(err),
         };
       }
@@ -666,6 +771,8 @@ export async function testToolCalling(
     () => ({
       ok: false,
       supported: false,
+      status: "error",
+      latencyMs: Date.now() - startedAt,
       error: `Timed out after ${deadlineMs}ms`,
     }),
   );

@@ -179,6 +179,102 @@ describe("endpoint onboarding", () => {
     expect(fileFetch).toHaveBeenCalledTimes(1);
   });
 
+  it("allows same-origin and local-to-local redirects while preserving headers on same-origin", async () => {
+    const fetch = vi.fn(
+      async (input: RequestInfo | URL, init?: RequestInit) => {
+        const url = String(input);
+        const headers = (init?.headers ?? {}) as Record<string, string>;
+        if (url === "https://api.example.com/v1/models") {
+          return redirectResponse("https://api.example.com/v2/models");
+        }
+        expect(headers.Authorization).toBe("Bearer secret");
+        return jsonResponse({ data: [{ id: "model-a" }] });
+      },
+    );
+
+    const sameOrigin = await onboardEndpoint(
+      { url: "https://api.example.com/v1", apiKey: "secret" },
+      { fetch: fetch as never, now: () => "2026-01-01T00:00:00.000Z" },
+    );
+    expect(sameOrigin.error).toBeUndefined();
+    expect(sameOrigin.models.map((m) => m.id)).toEqual(["model-a"]);
+    expect(sameOrigin.warnings).toEqual([]);
+
+    const localFetch = vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url === "http://localhost:11434/api/tags") {
+        return redirectResponse("http://127.0.0.1:11434/api/tags");
+      }
+      return jsonResponse({
+        models: [{ name: "qwen3:8b", model: "qwen3:8b" }],
+      });
+    });
+    const localHop = await onboardEndpoint(
+      { url: "http://localhost:11434" },
+      { fetch: localFetch as never, now: () => "2026-01-01T00:00:00.000Z" },
+    );
+    expect(localHop.error).toBeUndefined();
+    expect(localHop.models.map((m) => m.id)).toEqual(["qwen3:8b"]);
+  });
+
+  it("blocks HTTPS-to-local downgrades, remote-to-private SSRF pivots, metadata, embedded credentials, and redirect loops", async () => {
+    const downgradeToLocal = vi.fn(async () =>
+      redirectResponse("http://localhost:11434/api/tags"),
+    );
+    const localDowngradeRes = await onboardEndpoint(
+      { url: "https://api.example.com/v1", apiKey: "secret" },
+      {
+        fetch: downgradeToLocal as never,
+        now: () => "2026-01-01T00:00:00.000Z",
+      },
+    );
+    expect(localDowngradeRes.error).toContain("downgrade");
+    expect(downgradeToLocal).toHaveBeenCalledTimes(1);
+
+    const ssrfPivot = vi.fn(async () =>
+      redirectResponse("https://127.0.0.1:8080/v1/models"),
+    );
+    const ssrfRes = await onboardEndpoint(
+      { url: "https://api.example.com/v1", apiKey: "secret" },
+      { fetch: ssrfPivot as never, now: () => "2026-01-01T00:00:00.000Z" },
+    );
+    expect(ssrfRes.error).toContain("private or loopback host");
+    expect(ssrfPivot).toHaveBeenCalledTimes(1);
+
+    const metadataFetch = vi.fn(async () =>
+      redirectResponse("https://169.254.169.254/latest/meta-data"),
+    );
+    const metadataRes = await onboardEndpoint(
+      { url: "https://api.example.com/v1" },
+      { fetch: metadataFetch as never, now: () => "2026-01-01T00:00:00.000Z" },
+    );
+    expect(metadataRes.error).toContain(
+      "Metadata, unspecified, and link-local",
+    );
+
+    const embeddedCredsFetch = vi.fn(async () =>
+      redirectResponse("https://user:pass@cdn.example.com/v1/models"),
+    );
+    const embeddedCredsRes = await onboardEndpoint(
+      { url: "https://api.example.com/v1" },
+      {
+        fetch: embeddedCredsFetch as never,
+        now: () => "2026-01-01T00:00:00.000Z",
+      },
+    );
+    expect(embeddedCredsRes.error).toContain("must not include credentials");
+
+    const loopFetch = vi.fn(async () =>
+      redirectResponse("https://api.example.com/v1/models"),
+    );
+    const loopRes = await onboardEndpoint(
+      { url: "https://api.example.com/v1" },
+      { fetch: loopFetch as never, now: () => "2026-01-01T00:00:00.000Z" },
+    );
+    expect(loopRes.error).toContain("Too many redirects");
+    expect(loopFetch).toHaveBeenCalledTimes(3);
+  });
+
   it("returns an actionable error for malformed responses and supports manual entry", async () => {
     const fetch = vi.fn(async () => jsonResponse({ unexpected: true }));
     const result = await onboardEndpoint(
