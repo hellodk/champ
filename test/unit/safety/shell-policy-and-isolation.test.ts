@@ -172,4 +172,30 @@ describe("Execution Isolation (Issue #285)", () => {
       networkRestricted: true,
     });
   });
+
+  it("states network restriction status in approval preview and audit log (#346)", async () => {
+    const localBackend = new LocalExecutionBackend({
+      platform: "linux",
+      commandExists: () => false,
+    });
+    const auditRecord = vi.fn();
+    const ctx: ToolContext = {
+      signal: new AbortController().signal,
+      workspaceRoot: process.cwd(),
+      executionBackend: localBackend,
+      auditLog: { record: auditRecord } as never,
+    };
+
+    const preview = runTerminalTool.getPreview?.({ command: "echo hi" }, ctx);
+    expect(preview?.networkRestricted).toBe(false);
+    expect(preview?.warning).toMatch(/network/i);
+
+    const result = await runTerminalTool.execute({ command: "echo hi" }, ctx);
+    expect(result.success).toBe(false);
+    expect(result.output).toMatch(/allowNetwork:\s*false/i);
+    expect(auditRecord).toHaveBeenCalledWith(
+      "terminal_run",
+      expect.stringContaining("networkRestricted=false"),
+    );
+  });
 });

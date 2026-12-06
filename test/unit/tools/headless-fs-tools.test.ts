@@ -784,3 +784,145 @@ describe("registry approval flow", () => {
     expect(context.requestApproval).not.toHaveBeenCalled();
   });
 });
+
+// ---------------------------------------------------------------------------
+// Symlink boundary & cycle safety (#345)
+// ---------------------------------------------------------------------------
+
+function trySymlink(
+  target: string,
+  linkPath: string,
+  type: "dir" | "file" | "junction" = "dir",
+): boolean {
+  try {
+    fs.symlinkSync(target, linkPath, type);
+    return true;
+  } catch (err) {
+    const code = (err as NodeJS.ErrnoException).code;
+    if (code === "EPERM" || code === "EACCES" || code === "ENOTSUP") {
+      return false;
+    }
+    throw err;
+  }
+}
+
+describe("headless search symlink boundary (#345)", () => {
+  let outsideDir: string;
+
+  beforeEach(() => {
+    outsideDir = fs.mkdtempSync(path.join(os.tmpdir(), "champ-outside-"));
+    fs.writeFileSync(
+      path.join(outsideDir, "outside-secret.txt"),
+      "CHAMP_OUTSIDE_WORKSPACE_MARKER\n",
+      "utf-8",
+    );
+  });
+
+  afterEach(() => {
+    fs.rmSync(outsideDir, { recursive: true, force: true });
+  });
+
+  it("grep_search does not follow directory symlinks outside the workspace", async () => {
+    write("inside.txt", "CHAMP_INSIDE_MARKER\n");
+    const created = trySymlink(
+      outsideDir,
+      path.join(workspace, "linked-outside"),
+      "dir",
+    );
+    if (!created) return;
+
+    const outsideRes = await headlessGrepSearchTool.execute(
+      { query: "CHAMP_OUTSIDE_WORKSPACE_MARKER" },
+      context,
+    );
+    expect(outsideRes.success).toBe(true);
+    expect(outsideRes.output).toBe("No matches found");
+
+    const insideRes = await headlessGrepSearchTool.execute(
+      { query: "CHAMP_INSIDE_MARKER" },
+      context,
+    );
+    expect(insideRes.success).toBe(true);
+    expect(insideRes.output).toContain("inside.txt:1:CHAMP_INSIDE_MARKER");
+  });
+
+  it("file_search does not enumerate files inside directory symlinks outside the workspace", async () => {
+    write("inside-target.txt", "ok");
+    const created = trySymlink(
+      outsideDir,
+      path.join(workspace, "linked-outside"),
+      "dir",
+    );
+    if (!created) return;
+
+    const outsideRes = await headlessFileSearchTool.execute(
+      { query: "outside-secret" },
+      context,
+    );
+    expect(outsideRes.success).toBe(true);
+    expect(outsideRes.output).toContain("No files found");
+
+    const insideRes = await headlessFileSearchTool.execute(
+      { query: "inside-target" },
+      context,
+    );
+    expect(insideRes.success).toBe(true);
+    expect(insideRes.output).toBe("inside-target.txt");
+  });
+
+  it("does not follow symlinked files pointing outside the workspace", async () => {
+    const created = trySymlink(
+      path.join(outsideDir, "outside-secret.txt"),
+      path.join(workspace, "secret-link.txt"),
+      "file",
+    );
+    if (!created) return;
+
+    const grepRes = await headlessGrepSearchTool.execute(
+      { query: "CHAMP_OUTSIDE_WORKSPACE_MARKER" },
+      context,
+    );
+    expect(grepRes.output).toBe("No matches found");
+
+    const fileRes = await headlessFileSearchTool.execute(
+      { query: "secret-link" },
+      context,
+    );
+    expect(fileRes.output).toContain("No files found");
+  });
+
+  it("terminates promptly on ancestor symlink loops and dangling links", async () => {
+    write("nested/keep.txt", "LOOP_SAFE_MARKER");
+    const loopCreated = trySymlink(
+      workspace,
+      path.join(workspace, "nested", "back-to-root"),
+      "dir",
+    );
+    if (!loopCreated) return;
+
+    trySymlink(
+      path.join(outsideDir, "does-not-exist"),
+      path.join(workspace, "dangling-dir"),
+      "dir",
+    );
+    trySymlink(
+      path.join(outsideDir, "does-not-exist.txt"),
+      path.join(workspace, "dangling-file.txt"),
+      "file",
+    );
+
+    const grepRes = await headlessGrepSearchTool.execute(
+      { query: "LOOP_SAFE_MARKER" },
+      context,
+    );
+    expect(grepRes.success).toBe(true);
+    expect(grepRes.output).toContain("nested/keep.txt:1:LOOP_SAFE_MARKER");
+
+    const fileRes = await headlessFileSearchTool.execute(
+      { query: "keep.txt" },
+      context,
+    );
+    expect(fileRes.success).toBe(true);
+    expect(fileRes.output).toBe("nested/keep.txt");
+  });
+});

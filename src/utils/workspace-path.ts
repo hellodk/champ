@@ -57,6 +57,29 @@ function isInsideBoundary(
 }
 
 /**
+ * Verify that an existing path on disk resolves (via realpath) inside the
+ * canonical workspace root. Returns the canonical path if inside, or null
+ * if it escapes the workspace or cannot be resolved.
+ */
+export function resolveCanonicalInWorkspace(
+  workspaceRoot: string,
+  targetPath: string,
+): string | null {
+  try {
+    const root = path.resolve(workspaceRoot);
+    const realRoot = getCanonicalRoot(root);
+    const realTarget = fs.realpathSync(targetPath);
+    const isCaseInsensitive =
+      process.platform === "darwin" || process.platform === "win32";
+    return isInsideBoundary(realTarget, realRoot, isCaseInsensitive)
+      ? realTarget
+      : null;
+  } catch {
+    return null;
+  }
+}
+
+/**
  * Resolve a user-supplied relative path against the workspace root and
  * verify it stays within the workspace. Returns null if the path would
  * escape the workspace.

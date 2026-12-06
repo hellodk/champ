@@ -81,6 +81,7 @@ export interface ToolPreview {
   targetPaths?: string[];
   cwd?: string;
   isolation?: string;
+  networkRestricted?: boolean;
   warning?: string;
 }
 

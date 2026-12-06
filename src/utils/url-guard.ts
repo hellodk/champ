@@ -31,6 +31,10 @@ function ipv4RangeLabel(host: string): string | null {
   if (/^100\.(6[4-9]|[7-9]\d|1[01]\d|12[0-7])(\.|$)/.test(host))
     return "a shared/CGNAT IPv4 address (100.64.0.0/10)";
   if (/^0(\.|$)/.test(host)) return "an unspecified IPv4 address (0.0.0.0/8)";
+  if (/^(22[4-9]|23\d)(\.|$)/.test(host))
+    return "a multicast IPv4 address (224.0.0.0/4)";
+  if (/^(24\d|25[0-5])(\.|$)/.test(host))
+    return "a reserved IPv4 address (240.0.0.0/4)";
   return null;
 }
 
@@ -40,14 +44,14 @@ function ipv6RangeLabel(host: string): string | null {
 
   const lower = bare.toLowerCase();
 
-  // IPv4-mapped tails (::ffff:127.0.0.1 or URL-normalized ::ffff:7f00:1) fall back to IPv4 rules.
+  // IPv4-mapped (::ffff:...) and IPv4-compatible (::...) tails fall back to IPv4 rules.
   const lastGroup = lower.split(":").pop() ?? "";
   if (lastGroup.includes(".")) {
     const label = ipv4RangeLabel(lastGroup);
     return label ? `${label}, embedded in IPv6 "${host}"` : null;
   }
   const mappedHex =
-    /^(?:::ffff:|(?:0{1,4}:){5}ffff:)([0-9a-f]{1,4}):([0-9a-f]{1,4})$/.exec(
+    /^(?:::ffff:|(?:0{1,4}:){5}ffff:|::|(?:0{1,4}:){6})([0-9a-f]{1,4}):([0-9a-f]{1,4})$/.exec(
       lower,
     );
   if (mappedHex) {
@@ -66,6 +70,7 @@ function ipv6RangeLabel(host: string): string | null {
     return "a unique-local IPv6 address (fc00::/7)";
   if (/^fe[89ab]/.test(firstGroup))
     return "a link-local IPv6 address (fe80::/10)";
+  if (/^ff/.test(firstGroup)) return "a multicast IPv6 address (ff00::/8)";
 
   return null;
 }
@@ -132,12 +137,15 @@ export type UrlResolveResult =
     }
   | { ok: false; reason: string };
 
+const DEFAULT_DNS_TIMEOUT_MS = 5_000;
+
 export async function resolvePublicHttpUrl(
   raw: string,
   options?: {
     lookupFn?: (
       hostname: string,
     ) => Promise<Array<{ address: string; family: number }>>;
+    timeoutMs?: number;
   },
 ): Promise<UrlResolveResult> {
   const syncResult = validatePublicHttpUrl(raw);
@@ -165,8 +173,17 @@ export async function resolvePublicHttpUrl(
         const records = await dns.lookup(host, { all: true });
         return records;
       });
+    const timeoutMs = options?.timeoutMs ?? DEFAULT_DNS_TIMEOUT_MS;
 
-    const addresses = await lookupFn(hostname);
+    const addresses = await Promise.race([
+      lookupFn(hostname),
+      new Promise<never>((_resolve, reject) =>
+        setTimeout(
+          () => reject(new Error(`DNS lookup timed out after ${timeoutMs}ms`)),
+          timeoutMs,
+        ),
+      ),
+    ]);
     if (addresses.length === 0) {
       return {
         ok: false,
@@ -191,6 +208,11 @@ export async function resolvePublicHttpUrl(
             reason: `${PRIVATE_MSG}: "${hostname}" resolves to ${record.address} which is ${label}`,
           };
         }
+      } else {
+        return {
+          ok: false,
+          reason: `${PRIVATE_MSG}: "${hostname}" resolved to unsupported address family ${record.family}`,
+        };
       }
     }
 

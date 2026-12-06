@@ -41,6 +41,7 @@ describe("LocalExecutionBackend", () => {
     const backend = new LocalExecutionBackend();
     const result = await backend.execute(
       request({
+        allowNetwork: true,
         envAllowlist: ["PATH"],
         argv: [
           process.execPath,
@@ -95,6 +96,7 @@ describe("LocalExecutionBackend", () => {
       `setInterval(() => {}, 1000);`;
     const result = await backend.execute(
       request({
+        allowNetwork: true,
         argv: [process.execPath, "-e", parent],
         limits: { timeoutMs: 300, maxOutputBytes: 1000 },
       }),
@@ -117,6 +119,7 @@ describe("LocalExecutionBackend", () => {
     setTimeout(() => controller.abort(), 120);
     const result = await backend.execute(
       request({
+        allowNetwork: true,
         argv: [process.execPath, "-e", parent],
         abortSignal: controller.signal,
         limits: { timeoutMs: 5000, maxOutputBytes: 1000 },
@@ -164,7 +167,12 @@ describe("Windows shell fallback", () => {
       spawn: capturingSpawn(captured),
     });
     await backend.execute(
-      request({ argv: undefined, command: "echo hi", shell: "bash" }),
+      request({
+        allowNetwork: true,
+        argv: undefined,
+        command: "echo hi",
+        shell: "bash",
+      }),
     );
     expect(captured.cmd).toBe("bash");
     expect(captured.args).toEqual(["-c", "echo hi"]);
@@ -178,7 +186,12 @@ describe("Windows shell fallback", () => {
       spawn: capturingSpawn(captured),
     });
     await backend.execute(
-      request({ argv: undefined, command: "Write-Output hi", shell: "bash" }),
+      request({
+        allowNetwork: true,
+        argv: undefined,
+        command: "Write-Output hi",
+        shell: "bash",
+      }),
     );
     expect(captured.cmd).toBe("powershell");
     expect(captured.args).toEqual([
@@ -197,7 +210,12 @@ describe("Windows shell fallback", () => {
       spawn: capturingSpawn(captured),
     });
     await backend.execute(
-      request({ argv: undefined, command: "echo hi", shell: "sh" }),
+      request({
+        allowNetwork: true,
+        argv: undefined,
+        command: "echo hi",
+        shell: "sh",
+      }),
     );
     expect(captured.cmd).toBe("cmd");
     expect(captured.args).toEqual(["/d", "/c", "echo hi"]);
@@ -211,7 +229,12 @@ describe("Windows shell fallback", () => {
       spawn: capturingSpawn(captured),
     });
     await backend.execute(
-      request({ argv: undefined, command: "Get-Date", shell: "powershell" }),
+      request({
+        allowNetwork: true,
+        argv: undefined,
+        command: "Get-Date",
+        shell: "powershell",
+      }),
     );
     expect(captured.cmd).toBe("powershell");
     expect(captured.args).toEqual([
@@ -222,7 +245,12 @@ describe("Windows shell fallback", () => {
     ]);
 
     await backend.execute(
-      request({ argv: undefined, command: "dir", shell: "cmd" }),
+      request({
+        allowNetwork: true,
+        argv: undefined,
+        command: "dir",
+        shell: "cmd",
+      }),
     );
     expect(captured.cmd).toBe("cmd");
     expect(captured.args).toEqual(["/d", "/c", "dir"]);
@@ -236,7 +264,12 @@ describe("Windows shell fallback", () => {
       spawn: capturingSpawn(captured),
     });
     await backend.execute(
-      request({ argv: undefined, command: "echo hi", shell: "bash" }),
+      request({
+        allowNetwork: true,
+        argv: undefined,
+        command: "echo hi",
+        shell: "bash",
+      }),
     );
     expect(captured.cmd).toBe("bash");
     expect(captured.args).toEqual(["-c", "echo hi"]);
@@ -433,6 +466,7 @@ describe("execution resource limits", () => {
     });
     const result = await backend.execute(
       request({
+        allowNetwork: true,
         limits: { timeoutMs: 5_000, maxOutputBytes: 10_000, memoryMb: 256 },
       }),
     );
@@ -454,6 +488,7 @@ describe("execution resource limits", () => {
     });
     await backend.execute(
       request({
+        allowNetwork: true,
         limits: {
           timeoutMs: 5_000,
           maxOutputBytes: 10_000,
@@ -527,5 +562,95 @@ describe("createExecutionBackend", () => {
       probeVersion: () => null,
     });
     expect(backend.isolation.level).toBe("none");
+    expect(backend.isolation.networkRestricted).toBe(false);
+  });
+
+  it("fails closed before spawn when allowNetwork=false falls back to local backend (#346)", async () => {
+    const spawnSpy = vi.fn();
+    const backend = createExecutionBackend({
+      platform: "linux",
+      commandExists: () => false,
+      probeVersion: () => null,
+      spawn: spawnSpy as never,
+    });
+
+    const result = await backend.execute(request({ allowNetwork: false }));
+    expect(result.exitCode).not.toBe(0);
+    expect(result.output).toMatch(/allowNetwork:\s*false/i);
+    expect(result.isolation.level).toBe("none");
+    expect(result.isolation.networkRestricted).toBe(false);
+    expect(spawnSpy).not.toHaveBeenCalled();
+  });
+
+  it("allows allowNetwork=true on local fallback while reporting unsandboxed status (#346)", async () => {
+    const spawnSpy = vi.fn((_cmd: string, _args: readonly string[]) => {
+      const child = new EventEmitter() as EventEmitter & {
+        stdout: EventEmitter;
+        stderr: EventEmitter;
+        pid: number;
+        kill: () => boolean;
+      };
+      child.stdout = new EventEmitter();
+      child.stderr = new EventEmitter();
+      child.pid = 42;
+      child.kill = () => true;
+      setImmediate(() => {
+        child.stdout.emit("data", Buffer.from("ok"));
+        child.emit("close", 0, null);
+      });
+      return child as never;
+    });
+
+    const backend = createExecutionBackend({
+      platform: "linux",
+      commandExists: () => false,
+      probeVersion: () => null,
+      spawn: spawnSpy as never,
+    });
+
+    const result = await backend.execute(request({ allowNetwork: true }));
+    expect(result.exitCode).toBe(0);
+    expect(result.isolation.level).toBe("none");
+    expect(result.isolation.networkRestricted).toBe(false);
+    expect(spawnSpy).toHaveBeenCalledTimes(1);
+  });
+
+  it("permits allowNetwork=false on local fallback only with explicit CHAMP_ALLOW_UNSANDBOXED_NETWORK=1 opt-in (#346)", async () => {
+    const spawnSpy = vi.fn((_cmd: string, _args: readonly string[]) => {
+      const child = new EventEmitter() as EventEmitter & {
+        stdout: EventEmitter;
+        stderr: EventEmitter;
+        pid: number;
+        kill: () => boolean;
+      };
+      child.stdout = new EventEmitter();
+      child.stderr = new EventEmitter();
+      child.pid = 43;
+      child.kill = () => true;
+      setImmediate(() => {
+        child.stdout.emit("data", Buffer.from("ok"));
+        child.emit("close", 0, null);
+      });
+      return child as never;
+    });
+
+    const opts = executionBackendOptionsFromEnv({
+      CHAMP_ALLOW_UNSANDBOXED_NETWORK: "1",
+    });
+    expect(opts.allowUnsandboxedNetworkFallback).toBe(true);
+
+    const backend = createExecutionBackend({
+      ...opts,
+      platform: "linux",
+      commandExists: () => false,
+      probeVersion: () => null,
+      spawn: spawnSpy as never,
+    });
+
+    const result = await backend.execute(request({ allowNetwork: false }));
+    expect(result.exitCode).toBe(0);
+    expect(result.isolation.level).toBe("none");
+    expect(result.isolation.networkRestricted).toBe(false);
+    expect(spawnSpy).toHaveBeenCalledTimes(1);
   });
 });
