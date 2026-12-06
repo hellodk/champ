@@ -55,7 +55,7 @@ beforeAll(async () => {
   const raw = execFileSync(
     "npm",
     ["pack", "--ignore-scripts", "--json", "--pack-destination", packDir],
-    { cwd: ROOT, encoding: "utf8" },
+    { cwd: ROOT, encoding: "utf8", shell: process.platform === "win32" },
   );
   const report = JSON.parse(raw) as Array<{
     filename: string;

@@ -45,13 +45,13 @@ describe("TUI field cursor through useInput (#280)", () => {
     const view = render(React.createElement(App, { runtime: rt }));
     try {
       await vi.waitFor(() => {
-        expect(view.lastFrame()).toContain("Configuration");
+        expect(view.lastFrame()).toContain("Settings");
       });
       await new Promise((resolve) => setTimeout(resolve, 50));
 
-      await press(view, "s");
+      await press(view, "\r");
       await vi.waitFor(() => {
-        expect(view.lastFrame()).toContain("Set config value");
+        expect(plain(view.lastFrame())).toContain("value:");
       });
 
       await press(view, "ac");

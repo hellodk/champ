@@ -244,8 +244,10 @@ describe("champ CLI — end to end", () => {
     expect(source.startsWith("#!/usr/bin/env node")).toBe(true);
     // Headless guarantee: nothing in the bundle can require the VS Code API.
     expect(source).not.toContain('require("vscode")');
-    // Executable, so `bin` installs and local runs both work.
-    expect(fs.statSync(artifact).mode & 0o111).not.toBe(0);
+    // Executable, so `bin` installs and local runs both work (POSIX mode bits).
+    if (process.platform !== "win32") {
+      expect(fs.statSync(artifact).mode & 0o111).not.toBe(0);
+    }
 
     const manifest = JSON.parse(
       fs.readFileSync(path.join(ROOT, "package.json"), "utf8"),

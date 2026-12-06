@@ -385,7 +385,7 @@ describe("MemoryBank: global path at ~/.champ", () => {
     const customHome = "/custom/home";
     const globalBank = new GlobalMemoryBank(customHome);
     const filePath = (globalBank as unknown as { filePath: string }).filePath;
-    expect(filePath).toContain(customHome);
+    expect(filePath).toContain(path.normalize(customHome));
     expect(filePath).toContain(".champ");
   });
 });
