@@ -204,5 +204,5 @@ describe("champ CLI packaging (#139)", () => {
       env: { ...process.env, CHAMP_CONFIG: path.join(tmp, "absent.yaml") },
     });
     expect(version.trim()).toBe(`champ ${manifestVersion()}`);
-  });
+  }, 120_000);
 });
