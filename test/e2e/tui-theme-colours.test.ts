@@ -52,7 +52,7 @@ function runtime(theme: "dark" | "light", stale = false): TuiRuntime {
 function accentSequence(frame: string): string {
   const match = /((?:\u001b\[[0-9;]+m)+)1 Chat/.exec(frame);
   if (!match) throw new Error("no colour sequence found for the accent role");
-  const colorMatch = /\u001b\[(38;[0-9;]+)m/.exec(match[1]);
+  const colorMatch = /\u001b\[(38;[0-9;]+|3[0-7]|9[0-7])m/.exec(match[1]);
   if (!colorMatch) {
     throw new Error("no foreground colour SGR found for the accent role");
   }
