@@ -120,9 +120,13 @@ describe("TeamLoader", () => {
       await fs.writeFile(path.join(teamsDir, "broken.yaml"), FORWARD_REF_YAML);
       await fs.writeFile(path.join(teamsDir, "valid.yaml"), VALID_YAML);
 
-      const teams = await new TeamLoader(ws).loadAll();
+      const loader = new TeamLoader(ws);
+      const teams = await loader.loadAll();
       expect(teams).toHaveLength(1);
       expect(teams[0].name).toBe("DevOps Platform Team");
+      expect(loader.warnings).toHaveLength(1);
+      expect(loader.warnings[0]?.file).toBe("broken.yaml");
+      expect(loader.warnings[0]?.message).toContain("nonexistent");
       expect(warnSpy).toHaveBeenCalledTimes(1);
       const [message] = warnSpy.mock.calls[0];
       expect(String(message)).toContain('skipping "broken.yaml"');

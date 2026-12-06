@@ -465,7 +465,11 @@ export async function executeTurn({
       ...(streamError
         ? { error: streamError }
         : noAnswer && !abort.signal.aborted
-          ? { error: "no final answer produced" }
+          ? {
+              error:
+                `no final answer produced (model=${model ?? "unknown"}${providerName ? ` provider=${providerName}` : ""}, tools=${tools}, ${durationMs}ms). ` +
+                "The model returned no user-visible reply. Try a larger/capable model, re-run with --json for details, or use --permission-profile autonomous/--yes if tool approvals blocked progress.",
+            }
           : {}),
       aborted: abort.signal.aborted,
       ...(mutatedPaths.size > 0 ? { mutatedPaths: [...mutatedPaths] } : {}),

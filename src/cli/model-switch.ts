@@ -63,6 +63,29 @@ function secretReader(
 }
 
 /**
+ * Split `<endpointId>/<modelId>` or `<endpointName>/<modelId>` only when the
+ * prefix matches a known endpoint, preserving model IDs that contain slashes.
+ */
+export function parseEndpointModelTarget(
+  rawModel: string,
+  endpoints: readonly Pick<Endpoint, "id" | "name">[],
+): { endpointId?: string; model: string } {
+  const slash = rawModel.indexOf("/");
+  if (slash <= 0) return { model: rawModel };
+  const maybeEndpoint = rawModel.slice(0, slash);
+  const maybeModel = rawModel.slice(slash + 1);
+  if (!maybeModel) return { model: rawModel };
+  const match = endpoints.find(
+    (ep) =>
+      ep.id === maybeEndpoint ||
+      ep.name.toLowerCase() === maybeEndpoint.toLowerCase(),
+  );
+  return match
+    ? { endpointId: match.id, model: maybeModel }
+    : { model: rawModel };
+}
+
+/**
  * Build and install the provider for a model selection. The controller is
  * touched only after the rebuild succeeds, so a failed build leaves the old
  * model active.
@@ -93,8 +116,9 @@ export async function switchLiveModel(
     });
   } else if (deps.registryChoice) {
     const { endpoint, credentials } = deps.registryChoice;
+    const { model } = parseEndpointModelTarget(params.model, [endpoint]);
     nextProvider = await deps.factory.createFromEndpoint(endpoint, {
-      model: params.model,
+      model,
       secretProvider: secretReader(deps, endpoint, credentials),
     });
   } else {

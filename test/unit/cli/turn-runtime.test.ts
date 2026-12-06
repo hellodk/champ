@@ -196,6 +196,14 @@ describe("executeTurn", () => {
       async processMessage() {
         return { text: "", toolCalls: [], aborted: false };
       },
+      getProvider: () => ({
+        name: "test-provider",
+        modelInfo: () => ({
+          id: "test-model",
+          name: "test-model",
+          contextWindow: 8192,
+        }),
+      }),
     };
 
     const outcome = await executeTurn({
@@ -205,7 +213,8 @@ describe("executeTurn", () => {
     });
 
     expect(outcome.status).toBe("failed");
-    expect(outcome.error).toBe("no final answer produced");
+    expect(outcome.error).toContain("no final answer produced");
+    expect(outcome.error).toContain("test-model");
     expect(outcome.text).toBe("");
     expect(onDone).toHaveBeenCalledWith(
       expect.objectContaining({ status: "failed" }),

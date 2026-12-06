@@ -87,11 +87,15 @@ function validateExecutionNumber(
   }
 }
 
+export type TeamLoadWarning = { file: string; message: string };
+
 export class TeamLoader {
+  public readonly warnings: TeamLoadWarning[] = [];
   constructor(private readonly workspaceRoot: string) {}
 
   /** Load all team definitions from .champ/teams/. Returns [] if directory absent. */
   async loadAll(): Promise<TeamDefinition[]> {
+    this.warnings.length = 0;
     const dir = path.join(this.workspaceRoot, ".champ", "teams");
     let entries: string[];
     try {
@@ -113,6 +117,7 @@ export class TeamLoader {
         teams.push(this.parseYaml(raw, filePath));
       } catch (err) {
         const message = err instanceof Error ? err.message : String(err);
+        this.warnings.push({ file: entry, message });
         console.warn(`Champ TeamLoader: skipping "${entry}": ${message}`);
       }
     }

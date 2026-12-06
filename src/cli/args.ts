@@ -162,6 +162,13 @@ Usage:
   champ -                 Read the task from stdin
   echo "<t>" | champ      Same as above (piped stdin)
   champ --sessions        List stored sessions for the workspace
+
+Quick start:
+  champ setup                                     Configure a provider/endpoint
+  champ doctor                                    Check config, model, and tool health
+  champ "explain this repo"                       One-shot task (uses configured default model)
+  champ --model ep_XXXX/<model> "fix the bug"    One-shot with explicit endpoint/model (see: champ models)
+  champ --tui                                     Interactive full-screen UI
   champ setup             Guided interactive provider setup
   champ doctor            Run comprehensive system, provider, tool, and isolation diagnostics
   champ provider <cmd>    Manage endpoints: list | add | edit <id> | remove <id> | test <id> [--inference] | discover <id>

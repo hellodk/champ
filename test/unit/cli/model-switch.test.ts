@@ -7,6 +7,7 @@ import { AgentController } from "@/agent/agent-controller";
 import { SystemPromptBuilder } from "@/agent/system-prompt-builder";
 import {
   formatLiveStatus,
+  parseEndpointModelTarget,
   switchLiveModel,
   type ModelSwitchDeps,
 } from "@/cli/model-switch";
@@ -146,5 +147,47 @@ describe("live model switching (#178)", () => {
       }),
     ).rejects.toThrow("build failed");
     expect(ctrl.getProvider().config.model).toBe("old-model");
+  });
+
+  it("splits endpointId/modelId only when the prefix matches a configured endpoint", async () => {
+    const endpoints = [
+      { id: "ep-omlx", name: "Local oMLX" },
+      { id: "ep-vllm", name: "vLLM" },
+    ];
+    expect(
+      parseEndpointModelTarget("ep-omlx/mlx-community/Qwen3", endpoints),
+    ).toEqual({ endpointId: "ep-omlx", model: "mlx-community/Qwen3" });
+    expect(
+      parseEndpointModelTarget("local omlx/mlx-community/Qwen3", endpoints),
+    ).toEqual({ endpointId: "ep-omlx", model: "mlx-community/Qwen3" });
+    expect(parseEndpointModelTarget("mlx-community/Qwen3", endpoints)).toEqual({
+      model: "mlx-community/Qwen3",
+    });
+
+    const active = endpoint("ep-omlx", "old-model");
+    const ctrl = controllerWith("old-model");
+    await switchLiveModel(
+      deps({
+        registryChoice: {
+          endpoint: active,
+          credentials: { get: async () => undefined },
+        },
+      }),
+      ctrl,
+      { model: "ep-omlx/mlx-community/Qwen3" },
+    );
+    expect(ctrl.getProvider().config.model).toBe("mlx-community/Qwen3");
+
+    await switchLiveModel(
+      deps({
+        registryChoice: {
+          endpoint: active,
+          credentials: { get: async () => undefined },
+        },
+      }),
+      ctrl,
+      { model: "unsloth/Qwen3" },
+    );
+    expect(ctrl.getProvider().config.model).toBe("unsloth/Qwen3");
   });
 });

@@ -110,7 +110,11 @@ import {
   selectActiveModel,
   selectProviderAsDefault,
 } from "./config/active-model";
-import { formatLiveStatus, switchLiveModel } from "./cli/model-switch";
+import {
+  formatLiveStatus,
+  parseEndpointModelTarget,
+  switchLiveModel,
+} from "./cli/model-switch";
 import {
   ModelSelectionService,
   type SelectionTask,
@@ -123,6 +127,7 @@ import {
 } from "./config/provider-model";
 import { EndpointRepository } from "./config/provider-repository";
 import {
+  friendlyModelLabel,
   modelEvidenceSummary,
   runtimeStatusSummary,
 } from "./config/model-display";
@@ -324,10 +329,16 @@ async function resolveProviderFromRegistry(
   const selector = new ModelSelectionService(repository, (msg) =>
     process.stderr.write(`${msg}\n`),
   );
+  // Accept "endpointId/modelId" as --model value (matches `champ models` output).
+  const parsedModel =
+    flags.model && !flags.provider
+      ? parseEndpointModelTarget(flags.model, doc.endpoints)
+      : { endpointId: undefined, model: flags.model };
   const selected = selector.resolveFromDocument(doc, {
     task: taskKind,
     workspaceDir: workspace,
-    preferredModel: flags.model,
+    preferredEndpoint: parsedModel.endpointId,
+    preferredModel: parsedModel.model,
     currentFile: flags.file,
     routingRules: config.routing?.rules,
     tieBreak: config.routing?.tieBreak,
@@ -470,6 +481,11 @@ interface SessionOptions {
   onBeforeMutation?: (paths: string[]) => Promise<void>;
   /** Output of `champ provider list` for `/model`. */
   onModel?: () => Promise<string>;
+  /** Live model switch for `/model <id>`. */
+  onSwitchModel?: (params: {
+    provider?: string;
+    model: string;
+  }) => Promise<{ model: string; provider: string }>;
   /** Output of `champ config export --redact` for `/export`. */
   onExport?: () => Promise<string>;
   /** Output of `champ index` for `/index`. */
@@ -751,13 +767,20 @@ function createSessionRecorder(
 /** Listing shown by `--sessions` and the REPL `/sessions` command. */
 async function sessionsReport(workspace: string): Promise<string> {
   const dir = SessionLog.dirFor(workspace);
-  const sessions = await SessionLog.list(workspace);
+  const sessions = (await SessionLog.list(workspace)).filter(
+    (session) => session.messages > 0 || session.checkpoints > 0,
+  );
   if (sessions.length === 0) return `no sessions in ${dir}\n`;
 
   const rows = sessions.map((session) => {
-    const last = new Date(session.lastActivityAt).toISOString();
+    const last = new Date(session.lastActivityAt).toLocaleString("en-IN", {
+      timeZone: "Asia/Kolkata",
+      dateStyle: "medium",
+      timeStyle: "medium",
+      hour12: false,
+    });
     const model = session.meta.model ? `  model=${session.meta.model}` : "";
-    return `${session.meta.id}  messages=${session.messages}  checkpoints=${session.checkpoints}  last=${last}${model}`;
+    return `${session.meta.id}  messages=${session.messages}  checkpoints=${session.checkpoints}  last=${last} IST${model}`;
   });
   return `sessions in ${dir}\n${rows.join("\n")}\n`;
 }
@@ -1074,13 +1097,26 @@ async function runRepl(
           process.stderr.write(`[champ] ${result.message}\n`);
           break;
         }
-        case "/model":
-          if (opts.onModel) {
+        case "/model": {
+          const arg = rest.join(" ").trim();
+          if (arg && opts.onSwitchModel) {
+            try {
+              const switched = await opts.onSwitchModel({ model: arg });
+              process.stderr.write(
+                `[champ] model: ${switched.model} (${switched.provider})\n`,
+              );
+            } catch (err) {
+              process.stderr.write(
+                `[champ] model switch failed: ${err instanceof Error ? err.message : String(err)}\n`,
+              );
+            }
+          } else if (opts.onModel) {
             process.stderr.write(await opts.onModel());
           } else {
             process.stderr.write("[champ] model information unavailable\n");
           }
           break;
+        }
         case "/mode": {
           const name = rest[0];
           const modes = ["agent", "ask", "manual", "plan", "composer"];
@@ -1552,13 +1588,33 @@ async function main(): Promise<number> {
     });
     return captured || "[champ] no output\n";
   };
-  const onModel = () =>
-    captureCommand((out) =>
-      runProviderCommand(
-        { name: "provider-list" },
-        { ...commandDeps, stdout: out },
-      ),
+  const onModel = async () => {
+    const endpoints = await endpointRegistry.list();
+    const active = controller.getProvider();
+    const activeModel =
+      active.config.model ?? active.modelInfo().id ?? "unknown";
+    const lines = [
+      `Active model: ${activeModel} (${active.name})`,
+      "",
+      "Available endpoints/models:",
+    ];
+    for (const ep of endpoints) {
+      const marker = ep.enabled ? "" : " [disabled]";
+      lines.push(`- ${ep.id}  ${ep.name}  (${ep.provider})${marker}`);
+      for (const m of ep.models.slice(0, 20)) {
+        const label = friendlyModelLabel(m);
+        const id = `${ep.id}/${m.id}`;
+        lines.push(`  - ${label ? `${label}  (${id})` : id}`);
+      }
+      if (ep.models.length > 20)
+        lines.push(`  - ... ${ep.models.length - 20} more`);
+    }
+    lines.push(
+      "",
+      'Switch: /model <endpoint-id>/<model>  (or: champ --model <endpoint-id>/<model> "task")',
     );
+    return lines.join("\n") + "\n";
+  };
   const onExport = () =>
     captureCommand((out) =>
       runProviderCommand(
@@ -1880,7 +1936,8 @@ async function main(): Promise<number> {
 
   if (headless) {
     process.stderr.write(
-      `[champ] non-interactive run with ${permissionProfile} profile: actions requiring approval are denied\n`,
+      `[champ] non-interactive run with ${permissionProfile} profile: actions requiring approval are denied. ` +
+        `Use --yes / --permission-profile autonomous for trusted runs, or run interactively (--tui/--repl).\n`,
     );
   }
 
@@ -2644,7 +2701,9 @@ async function main(): Promise<number> {
           }
         },
         listSessions: async () => {
-          const sessions = await SessionLog.list(workspace);
+          const sessions = (await SessionLog.list(workspace)).filter(
+            (session) => session.messages > 0 || session.checkpoints > 0,
+          );
           return Promise.all(
             sessions.map(async (session) => {
               const log = await SessionLog.open(workspace, session.meta.id);
@@ -3050,6 +3109,18 @@ async function main(): Promise<number> {
           permissionProfile,
           onBeforeMutation,
           onModel,
+          onSwitchModel: async (params) => {
+            if (params.provider) return switchModel(params);
+            const parsed = parseEndpointModelTarget(
+              params.model,
+              await endpointRegistry.list(),
+            );
+            return switchModel(
+              parsed.endpointId
+                ? { provider: parsed.endpointId, model: parsed.model }
+                : { model: parsed.model },
+            );
+          },
           onExport,
           onIndex,
           model: provider.config.model,
@@ -3160,7 +3231,9 @@ async function main(): Promise<number> {
         } else {
           // Guard: a turn with no visible answer should not be reported as success.
           if (!outcome.text.trim()) {
-            process.stderr.write("champ: no final answer produced\n");
+            process.stderr.write(
+              `champ: ${outcome.error ?? "no final answer produced"}\n`,
+            );
             code = EXIT_FAILURE;
           } else {
             code = EXIT_OK;

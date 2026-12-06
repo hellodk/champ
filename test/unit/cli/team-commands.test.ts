@@ -185,6 +185,20 @@ agents:
     expect(text).toContain("completed");
     expect(text).toContain("IST");
   });
+
+  it("prints skipped team YAML warnings to stderr on list even when no valid teams load", async () => {
+    await writeTeam("broken", "agents: not-an-array\n");
+    const warnSpy = vi.spyOn(console, "warn").mockImplementation(() => {});
+    try {
+      const code = await runTeamCommand({ name: "list" }, deps());
+      expect(code).toBe(0);
+      expect(out.join("")).toContain("No teams found");
+      expect(err.join("")).toContain("Warnings (1 team file(s) skipped):");
+      expect(err.join("")).toContain("broken.yaml");
+    } finally {
+      warnSpy.mockRestore();
+    }
+  });
 });
 
 describe("champ team run", () => {
