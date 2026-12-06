@@ -1,11 +1,11 @@
 import {
+  filterSettings,
   formatSettingValue,
-  getSettingDefinition,
+  getSettingControl,
   SETTINGS_CATEGORIES,
-  settingsForCategory,
+  type SettingDefinition,
   type SettingsCategory,
 } from "../../config/settings-registry";
-import { CONFIG_KEYS } from "../../cli/config-editor";
 import type { PermissionOperationalProfile } from "../../observability/operational-status";
 import { truncateWithEllipsis } from "../chrome";
 import { Box, Text } from "../ink-style";
@@ -13,12 +13,47 @@ import type { McpServerStatus } from "../mcp";
 import type { TuiConfigEntry } from "../runtime";
 import { allowTextStyle, type Palette } from "../theme";
 
-export type SettingsCategoryFilter = "All" | SettingsCategory;
+export type SettingsCategoryFilter = SettingsCategory;
 
 export const SETTINGS_FILTER_TABS: readonly SettingsCategoryFilter[] = [
-  "All",
   ...SETTINGS_CATEGORIES,
 ] as const;
+
+export interface InlineSettingEdit {
+  key: string;
+  value: string;
+  cursor: number;
+  error: string | null;
+}
+
+export function getVisibleSettings(
+  category: SettingsCategoryFilter,
+  searchQuery: string,
+  advanced: boolean,
+): readonly SettingDefinition[] {
+  const trimmed = searchQuery.trim();
+  if (trimmed.length > 0) {
+    return filterSettings(trimmed, { includeAdvanced: advanced });
+  }
+  if (category === "MCP") return [];
+  return filterSettings("", { category, includeAdvanced: advanced });
+}
+
+function maskSegment(text: string): string {
+  return "•".repeat(text.length);
+}
+
+function formatInlineDisplay(def: SettingDefinition, rawValue: string): string {
+  const control = getSettingControl(def);
+  const effective = rawValue !== "" ? rawValue : String(def.default ?? "");
+  if (control === "toggle") {
+    return effective === "true" ? "[✓ On]" : "[○ Off]";
+  }
+  if (control === "select") {
+    return `‹ ${formatSettingValue(def, rawValue)} ›`;
+  }
+  return formatSettingValue(def, rawValue);
+}
 
 export function SettingsScreen({
   category,
@@ -30,10 +65,12 @@ export function SettingsScreen({
   policyProfile,
   columns,
   palette,
-  configDraft,
-  configSegments,
-  diagnostics,
-  doctorLines,
+  selectedIndex,
+  searchQuery,
+  searchActive,
+  advanced,
+  inlineEdit,
+  inlineEditSegments,
 }: {
   category: SettingsCategoryFilter;
   entries: readonly TuiConfigEntry[];
@@ -44,25 +81,27 @@ export function SettingsScreen({
   policyProfile: PermissionOperationalProfile;
   columns: number;
   palette: Palette;
-  configDraft: { key: string; value: string; cursor: number; open: boolean };
-  configSegments: { before: string; at: string; after: string };
-  diagnostics: readonly string[];
-  doctorLines: readonly string[];
+  selectedIndex: number;
+  searchQuery: string;
+  searchActive: boolean;
+  advanced: boolean;
+  inlineEdit: InlineSettingEdit | null;
+  inlineEditSegments: { before: string; at: string; after: string };
 }) {
   const budget = Math.max(32, columns - 6);
   const byKey = new Map(entries.map((entry) => [entry.key, entry.value]));
-  const defs =
-    category === "All"
-      ? undefined
-      : category === "MCP"
-        ? []
-        : settingsForCategory(category);
+  const hasSearch = searchQuery.trim().length > 0;
+  const defs = getVisibleSettings(category, searchQuery, advanced);
+  const clampedIndex =
+    defs.length === 0
+      ? 0
+      : Math.min(Math.max(0, selectedIndex), defs.length - 1);
 
   return (
     <Box flexDirection="column">
       <Text color={palette.muted}>
         {truncateWithEllipsis(
-          "←→ category · S set value · I open editor · V validate · D doctor · E export · Tab screen",
+          "←→ category · ↑↓ select · Space/Enter edit · / search · A advanced · D diagnostics · I editor · E export",
           budget,
         )}
       </Text>
@@ -71,14 +110,26 @@ export function SettingsScreen({
           {SETTINGS_FILTER_TABS.map((tab, idx) => (
             <Text
               key={tab}
-              bold={allowTextStyle() && tab === category}
-              color={tab === category ? palette.accent : palette.muted}
+              bold={allowTextStyle() && tab === category && !hasSearch}
+              color={
+                tab === category && !hasSearch ? palette.accent : palette.muted
+              }
             >
               {`${idx > 0 ? " · " : ""}${tab}`}
             </Text>
           ))}
         </Text>
       </Box>
+      {(searchActive || hasSearch) && (
+        <Box marginTop={1}>
+          <Text color={palette.accent}>
+            {truncateWithEllipsis(
+              `Search: ${searchQuery}${searchActive ? "▌" : ""} (${defs.length} match${defs.length === 1 ? "" : "es"} · Esc clear)`,
+              budget,
+            )}
+          </Text>
+        </Box>
+      )}
       <Text color={palette.text}>
         {truncateWithEllipsis(
           `workspace: ${workspace} · routing: ${routingMode} · model: ${model}`,
@@ -91,8 +142,16 @@ export function SettingsScreen({
           budget,
         )}
       </Text>
+      {advanced && (
+        <Text color={palette.muted}>
+          {truncateWithEllipsis(
+            "advanced:  ON · stores: ~/.champ/config.yaml, ~/.champ/providers.json",
+            budget,
+          )}
+        </Text>
+      )}
 
-      {category === "MCP" ? (
+      {category === "MCP" && !hasSearch ? (
         <Box flexDirection="column" marginTop={1}>
           <Text bold={allowTextStyle()} color={palette.panelTitle}>
             MCP & Integrations
@@ -119,104 +178,85 @@ export function SettingsScreen({
             )}
           </Text>
         </Box>
-      ) : defs ? (
+      ) : defs.length === 0 ? (
         <Box flexDirection="column" marginTop={1}>
-          {defs.map((def) => {
+          <Text color={palette.warning}>
+            No settings match the current filter.
+          </Text>
+        </Box>
+      ) : (
+        <Box flexDirection="column" marginTop={1}>
+          {defs.map((def, idx) => {
+            const isSelected = idx === clampedIndex;
+            const isEditing = inlineEdit?.key === def.key;
+            const control = getSettingControl(def);
             const raw = byKey.get(def.key) ?? "";
-            const shown = formatSettingValue(def, raw);
+            const shown = formatInlineDisplay(def, raw);
             const restart = def.restartRequired ? " [restart]" : "";
+            const categoryBadge = hasSearch ? ` · ${def.category}` : "";
+            const keySuffix = advanced ? ` (${def.key})` : "";
+            const scopeSuffix = def.scope ? ` · scope: ${def.scope}` : "";
+            const consequence = def.help ?? def.description;
+
             return (
               <Box key={def.key} flexDirection="column">
-                <Text color={palette.text}>
+                <Text
+                  bold={allowTextStyle() && isSelected}
+                  color={isSelected ? palette.accent : palette.text}
+                >
                   {truncateWithEllipsis(
-                    `${def.label} (${def.key}) = ${shown}${restart}`,
+                    `${isSelected ? "▸" : " "} ${def.label}${keySuffix} = ${shown}${restart}${categoryBadge}`,
                     budget,
                   )}
                 </Text>
-                <Text color={palette.muted}>
-                  {truncateWithEllipsis(
-                    `  ${def.description} · store: ${def.store}`,
-                    budget,
-                  )}
-                </Text>
+                {isSelected && (
+                  <Text color={palette.muted}>
+                    {truncateWithEllipsis(
+                      `  ${advanced ? `store: ${def.store} · ` : ""}${consequence}${scopeSuffix}`,
+                      budget,
+                    )}
+                  </Text>
+                )}
+                {isEditing && control === "select" && def.options && (
+                  <Text color={palette.accent}>
+                    {truncateWithEllipsis(
+                      `  options: ${def.options
+                        .map((opt) =>
+                          opt === inlineEdit.value ? `[${opt}]` : opt,
+                        )
+                        .join(" · ")} · ←→ choose · Enter save · Esc cancel`,
+                      budget,
+                    )}
+                  </Text>
+                )}
+                {isEditing && control !== "select" && (
+                  <Box flexDirection="column">
+                    <Text color={palette.text}>
+                      {"  value: "}
+                      {control === "secret"
+                        ? maskSegment(inlineEditSegments.before)
+                        : inlineEditSegments.before}
+                      <Text inverse>
+                        {control === "secret" && inlineEditSegments.at !== " "
+                          ? "•"
+                          : inlineEditSegments.at}
+                      </Text>
+                      {control === "secret"
+                        ? maskSegment(inlineEditSegments.after)
+                        : inlineEditSegments.after}
+                      {"  (Enter save · Esc cancel)"}
+                    </Text>
+                  </Box>
+                )}
+                {isEditing && inlineEdit.error && (
+                  <Text color={palette.error}>
+                    {truncateWithEllipsis(`  ${inlineEdit.error}`, budget)}
+                  </Text>
+                )}
               </Box>
             );
           })}
         </Box>
-      ) : (
-        <Box flexDirection="column" marginTop={1}>
-          <Text color={palette.text}>
-            {"registry:  ~/.champ/providers.json"}
-          </Text>
-          <Text color={palette.text}>{"yaml:      ~/.champ/config.yaml"}</Text>
-          {entries.map((entry) => {
-            const def = getSettingDefinition(entry.key);
-            const restart = def?.restartRequired ? " [restart]" : "";
-            const shown = def?.sensitive
-              ? "••••••••"
-              : entry.value || "(unset)";
-            return (
-              <Text key={entry.key} color={palette.muted}>
-                {truncateWithEllipsis(
-                  `${entry.key} = ${shown}${restart}  — ${entry.description}`,
-                  budget,
-                )}
-              </Text>
-            );
-          })}
-        </Box>
-      )}
-
-      {configDraft.open && (
-        <Box
-          flexDirection="column"
-          marginTop={1}
-          borderStyle="round"
-          borderColor={palette.border}
-          paddingX={1}
-        >
-          <Text bold={allowTextStyle()} color={palette.panelTitle}>
-            Set config value ({CONFIG_KEYS.length} keys)
-          </Text>
-          {CONFIG_KEYS.map((entry) => (
-            <Text
-              key={entry.key}
-              color={
-                entry.key === configDraft.key ? palette.accent : palette.muted
-              }
-              bold={entry.key === configDraft.key}
-            >
-              {truncateWithEllipsis(
-                `${entry.key === configDraft.key ? "▸" : " "} ${entry.key} — ${entry.description}`,
-                Math.max(28, budget - 2),
-              )}
-            </Text>
-          ))}
-          <Text color={palette.text}>
-            {"value: "}
-            {configSegments.before}
-            <Text inverse>{configSegments.at}</Text>
-            {configSegments.after}
-          </Text>
-          <Text color={palette.muted}>
-            ←→ move · Home/End · ↑↓/Tab key · Enter save · Esc cancel
-          </Text>
-        </Box>
-      )}
-
-      {diagnostics.length > 0 && (
-        <Box flexDirection="column" marginTop={1}>
-          {diagnostics.slice(-20).map((line, index) => (
-            <Text key={`${index}-${line}`} color={palette.muted}>
-              {truncateWithEllipsis(line, budget)}
-            </Text>
-          ))}
-        </Box>
-      )}
-      {doctorLines.length > 0 && (
-        <Text
-          color={palette.muted}
-        >{`doctor: ${doctorLines.length} checks`}</Text>
       )}
     </Box>
   );

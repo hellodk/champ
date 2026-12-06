@@ -278,7 +278,7 @@ describe("Ink TUI", () => {
       const frame = view.lastFrame() ?? "";
       expect(frame).toContain("Ran 1 command");
       expect(frame).toContain("The host is my-host.local.");
-      expect(frame).toContain("Qwen3-4B-Q4_K_M");
+      expect(frame).not.toContain("Qwen3-4B-Q4_K_M");
       expect(frame).not.toContain("/home/dk/models/");
       expect(frame).not.toContain("[turn]");
       expect(frame).not.toContain("SYSTEM");
@@ -303,6 +303,7 @@ describe("Ink TUI", () => {
     await vi.waitFor(() => {
       const frame = view.lastFrame() ?? "";
       expect(frame).toContain("high");
+      expect(frame).toContain("Qwen3-4B-Q4_K_M");
       expect(frame).toContain("my-host.local");
     });
   });

@@ -1,5 +1,5 @@
 import { Box, Text } from "../ink-style";
-import { layoutBreakpoint, truncateWithEllipsis } from "../chrome";
+import { layoutBreakpoint } from "../chrome";
 import { allowTextStyle, type Palette } from "../theme";
 
 export function ChatComposer({
@@ -8,29 +8,23 @@ export function ChatComposer({
   placeholder,
   lines,
   badge,
-  model,
-  verbosity,
   busy,
   queuedCount,
   hint,
-  columns = 80,
 }: {
   palette: Palette;
   railColor: string;
   placeholder: string;
   lines: string[];
   badge: string;
-  model: string;
-  verbosity: string;
+  model?: string;
+  verbosity?: string;
   busy: boolean;
   queuedCount: number;
   hint: string;
   columns?: number;
 }) {
   const first = lines[0] ?? "";
-  const compact = layoutBreakpoint(columns) === "compact";
-  const maxMeta = Math.max(14, columns - hint.length - 6);
-  const metaTail = compact ? ` · ${model}` : ` · ${model} · ${verbosity}`;
   return (
     <Box flexDirection="column" paddingX={1} marginTop={1}>
       <Text color={first === "" ? palette.muted : palette.text}>
@@ -55,9 +49,6 @@ export function ChatComposer({
           <Text color={railColor}>{"┃ "}</Text>
           <Text bold={allowTextStyle()} color={palette.accent}>
             {badge}
-          </Text>
-          <Text color={palette.muted}>
-            {truncateWithEllipsis(metaTail, maxMeta)}
           </Text>
           {busy && <Text color={palette.warning}>{" · working…"}</Text>}
           {queuedCount > 0 && (

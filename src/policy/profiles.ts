@@ -47,12 +47,12 @@ const PROFILE_STRICTNESS: Record<PermissionProfile, number> = {
 export function strictestPermissionProfile(
   parent?: PermissionProfile,
   agentConstraint?: PermissionProfile,
-): PermissionProfile | undefined {
-  if (!parent) return agentConstraint;
-  if (!agentConstraint) return parent;
-  return PROFILE_STRICTNESS[agentConstraint] > PROFILE_STRICTNESS[parent]
+): PermissionProfile {
+  const floor = parent ?? DEFAULT_PERMISSION_PROFILE;
+  if (!agentConstraint) return floor;
+  return PROFILE_STRICTNESS[agentConstraint] > PROFILE_STRICTNESS[floor]
     ? agentConstraint
-    : parent;
+    : floor;
 }
 
 /** Strict parser: an unknown profile fails closed with an actionable message. */

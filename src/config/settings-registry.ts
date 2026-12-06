@@ -22,6 +22,8 @@ export const SETTINGS_CATEGORIES: readonly SettingsCategory[] = [
 
 export type SettingValueType = "string" | "boolean" | "number" | "enum";
 export type SettingStore = "config.yaml" | "providers.json";
+export type SettingScope = "global" | "workspace" | "session";
+export type SettingControl = "toggle" | "select" | "text" | "number" | "secret";
 
 export interface SettingDefinition {
   key: string;
@@ -35,6 +37,10 @@ export interface SettingDefinition {
   sensitive: boolean;
   restartRequired: boolean;
   store: SettingStore;
+  advanced?: boolean;
+  scope?: SettingScope;
+  control?: SettingControl;
+  help?: string;
 }
 
 function validateOptionalHttpUrl(raw: string): string | null {
@@ -62,6 +68,9 @@ export const SETTINGS_REGISTRY: readonly SettingDefinition[] = [
     sensitive: false,
     restartRequired: true,
     store: "config.yaml",
+    scope: "global",
+    control: "text",
+    help: "Provider used for new sessions unless overridden",
   },
   {
     key: "provider.baseUrl",
@@ -74,6 +83,9 @@ export const SETTINGS_REGISTRY: readonly SettingDefinition[] = [
     sensitive: false,
     restartRequired: true,
     store: "providers.json",
+    scope: "global",
+    control: "text",
+    help: "HTTP(S) endpoint URL for the active provider",
   },
   {
     key: "provider.model",
@@ -85,6 +97,9 @@ export const SETTINGS_REGISTRY: readonly SettingDefinition[] = [
     sensitive: false,
     restartRequired: false,
     store: "providers.json",
+    scope: "global",
+    control: "text",
+    help: "Model selected automatically on startup",
   },
   {
     key: "agent.defaultMode",
@@ -97,6 +112,9 @@ export const SETTINGS_REGISTRY: readonly SettingDefinition[] = [
     sensitive: false,
     restartRequired: false,
     store: "config.yaml",
+    scope: "workspace",
+    control: "select",
+    help: "Initial interaction mode for agent runs",
   },
   {
     key: "agent.permissionProfile",
@@ -109,6 +127,9 @@ export const SETTINGS_REGISTRY: readonly SettingDefinition[] = [
     sensitive: false,
     restartRequired: false,
     store: "config.yaml",
+    scope: "workspace",
+    control: "select",
+    help: "Controls whether file edits and commands require approval",
   },
   {
     key: "agent.yoloMode",
@@ -120,6 +141,9 @@ export const SETTINGS_REGISTRY: readonly SettingDefinition[] = [
     sensitive: false,
     restartRequired: false,
     store: "config.yaml",
+    scope: "session",
+    control: "toggle",
+    help: "Skips confirmation prompts for tool calls",
   },
   {
     key: "agent.promptGuard.enabled",
@@ -131,6 +155,9 @@ export const SETTINGS_REGISTRY: readonly SettingDefinition[] = [
     sensitive: false,
     restartRequired: false,
     store: "config.yaml",
+    scope: "global",
+    control: "toggle",
+    help: "Blocks suspicious instruction overrides in tool output",
   },
   {
     key: "indexing.enabled",
@@ -276,6 +303,37 @@ export function validateSettingInput(
     return def.validation(text);
   }
   return null;
+}
+
+export function getSettingControl(def: SettingDefinition): SettingControl {
+  if (def.control) return def.control;
+  if (def.sensitive) return "secret";
+  if (def.type === "boolean") return "toggle";
+  if (def.type === "enum") return "select";
+  if (def.type === "number") return "number";
+  return "text";
+}
+
+export function filterSettings(
+  query: string,
+  options?: { category?: SettingsCategory; includeAdvanced?: boolean },
+): readonly SettingDefinition[] {
+  const needle = query.trim().toLowerCase();
+  const includeAdvanced = options?.includeAdvanced ?? false;
+  const base = options?.category
+    ? settingsForCategory(options.category)
+    : SETTINGS_REGISTRY;
+  return base.filter((entry) => {
+    if (!includeAdvanced && entry.advanced) return false;
+    if (!needle) return true;
+    return (
+      entry.label.toLowerCase().includes(needle) ||
+      entry.description.toLowerCase().includes(needle) ||
+      entry.category.toLowerCase().includes(needle) ||
+      (entry.help?.toLowerCase().includes(needle) ?? false) ||
+      (includeAdvanced && entry.key.toLowerCase().includes(needle))
+    );
+  });
 }
 
 export function formatSettingValue(

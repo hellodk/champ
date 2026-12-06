@@ -33,7 +33,7 @@ async function waitForProviders(
   view: ReturnType<typeof render>,
 ): Promise<void> {
   await vi.waitFor(() => {
-    expect(view.lastFrame()).toContain("Endpoints");
+    expect(view.lastFrame()).toContain("Models");
   });
   await new Promise((resolve) => setTimeout(resolve, 40));
 }

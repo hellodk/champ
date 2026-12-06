@@ -19,6 +19,7 @@ import { render, useApp, useInput } from "ink";
 import { Box, Text } from "./ink-style";
 import {
   initialTuiState,
+  latestActivityGroupId,
   PRIMARY_GROUPS,
   primaryGroupFor,
   tuiReducer,
@@ -28,13 +29,18 @@ import {
   type TuiSessionSummary,
 } from "./state";
 import {
-  formatCompactDuration,
   formatCompactTokens,
   isTranscriptVerbosity,
   nextVerbosity,
   shortModelName,
   type TranscriptVerbosity,
 } from "./activity";
+import {
+  getTuiDiagnosticsLogs,
+  installTuiConsoleInterceptor,
+  subscribeTuiDiagnosticsLogs,
+  type TuiDiagnosticLogEntry,
+} from "./console-bridge";
 import {
   buildTurnTranscriptLines,
   computeTranscriptViewportLines,
@@ -72,6 +78,7 @@ import { sessionLineage } from "./session-ops";
 import { toolDetailLines } from "./tool-events";
 import type { ToolPreview } from "../tools/types";
 import type { TuiConfigEntry, TuiRuntime, TuiTeamRunSummary } from "./runtime";
+import type { OperationalStatusSnapshot } from "../observability/operational-status";
 import { dedupeEndpointSummaries, resolveTuiSelection } from "./endpoints";
 import { filterSessions } from "../session/search";
 import { filterModels, modelLabel } from "./model-picker";
@@ -102,10 +109,17 @@ import {
   type OnboardingViewState,
 } from "./screens/onboarding";
 import {
+  getVisibleSettings,
   SETTINGS_FILTER_TABS,
   SettingsScreen,
+  type InlineSettingEdit,
   type SettingsCategoryFilter,
 } from "./screens/settings";
+import {
+  getSettingControl,
+  getSettingDefinition,
+  validateSettingInput,
+} from "../config/settings-registry";
 import {
   ONBOARDING_SECURITY_PROFILES,
   ONBOARDING_SOURCE_OPTIONS,
@@ -414,6 +428,22 @@ function truncate(text: string, width: number): string {
   return flat.length <= width ? flat : `${flat.slice(0, width - 1)}…`;
 }
 
+function formatTaskElapsed(
+  startedAt?: string,
+  finishedAt?: string,
+): string | null {
+  if (!startedAt) return null;
+  const start = Date.parse(startedAt);
+  if (!Number.isFinite(start)) return null;
+  const end = finishedAt ? Date.parse(finishedAt) : Date.now();
+  if (!Number.isFinite(end)) return null;
+  const seconds = Math.max(0, Math.round((end - start) / 1000));
+  if (seconds < 60) return `${seconds}s`;
+  const minutes = Math.floor(seconds / 60);
+  const rem = seconds % 60;
+  return rem > 0 ? `${minutes}m ${rem}s` : `${minutes}m`;
+}
+
 function sanitizePaste(text: string): string {
   return text.replace(/[\x00-\x08\x0B-\x1F\x7F]/g, "").replace(/\r?\n/g, " ");
 }
@@ -540,6 +570,16 @@ export function App({
     };
   });
 
+  const [detailsOpen, setDetailsOpen] = useState(false);
+  const [diagLogs, setDiagLogs] = useState<readonly TuiDiagnosticLogEntry[]>(
+    () => getTuiDiagnosticsLogs(),
+  );
+  useEffect(() => {
+    return subscribeTuiDiagnosticsLogs(() => {
+      setDiagLogs([...getTuiDiagnosticsLogs()]);
+    });
+  }, []);
+
   const [termSize, setTermSize] = useState(() => ({
     columns: process.stdout.columns ?? 80,
     rows: process.stdout.rows,
@@ -635,14 +675,20 @@ export function App({
     filter: string;
     cursor: number;
   }>({ open: false, endpointId: "", filter: "", cursor: 0 });
-  const [configDraft, setConfigDraft] = useState<{
-    key: string;
-    value: string;
-    cursor: number;
-    open: boolean;
-  }>({ key: CONFIG_KEYS[0].key, value: "", cursor: 0, open: false });
+  const [inlineEdit, setInlineEdit] = useState<InlineSettingEdit | null>(null);
   const [setupCursor, setSetupCursor] = useState(0);
-  const configSegments = cursorSegments(configDraft.value, configDraft.cursor);
+  const inlineEditSegments = cursorSegments(
+    inlineEdit?.value ?? "",
+    inlineEdit?.cursor ?? 0,
+  );
+  const [settingsCursor, setSettingsCursor] = useState(0);
+  const [settingsSearch, setSettingsSearch] = useState<{
+    active: boolean;
+    query: string;
+  }>({ active: false, query: "" });
+  const [settingsAdvanced, setSettingsAdvanced] = useState(false);
+  const [diagnosticsOpen, setDiagnosticsOpen] = useState(false);
+  const [modelDetailsInspect, setModelDetailsInspect] = useState(false);
   const [configEntries, setConfigEntries] = useState<TuiConfigEntry[]>([]);
   const [sessionPrompt, setSessionPrompt] = useState<{
     kind: "rename" | "fork";
@@ -652,7 +698,7 @@ export function App({
     initialOnboardingState(),
   );
   const [settingsCategory, setSettingsCategory] =
-    useState<SettingsCategoryFilter>("All");
+    useState<SettingsCategoryFilter>("General");
   const [teamRuns, setTeamRuns] = useState<TuiTeamRunSummary[]>([]);
   const [taskDetailOpen, setTaskDetailOpen] = useState(false);
   const [mcpInspected, setMcpInspected] = useState<{
@@ -850,6 +896,12 @@ export function App({
         description: "Run 4-step provider, model, and security setup",
         keywords: ["onboarding", "setup", "wizard", "provider"],
       },
+      {
+        id: "action:diagnostics",
+        label: "Diagnostics",
+        description: "Run doctor checks and view configuration diagnostics",
+        keywords: ["diagnostics", "doctor", "health", "validate"],
+      },
     ],
     [runtimeCommands],
   );
@@ -979,28 +1031,7 @@ export function App({
                 summary,
                 status: "completed",
               });
-
-              const totalTokens = summary.inputTokens + summary.outputTokens;
-              const statusParts: string[] = [];
-              if (summary.durationMs !== undefined) {
-                statusParts.push(formatCompactDuration(summary.durationMs));
-              }
-              if (totalTokens > 0) {
-                statusParts.push(`${formatCompactTokens(totalTokens)} tokens`);
-              }
-              if (
-                summary.costKnown &&
-                summary.costUsd !== null &&
-                summary.costUsd !== undefined &&
-                summary.costSource !== "local"
-              ) {
-                statusParts.push(`$${summary.costUsd.toFixed(4)}`);
-              }
-              dispatch({
-                type: "status/set",
-                text:
-                  statusParts.length > 0 ? statusParts.join(" · ") : "Ready",
-              });
+              dispatch({ type: "status/set", text: "Ready" });
             },
           },
           (description, preview) =>
@@ -1795,23 +1826,60 @@ export function App({
     [mcpInspected?.name, runtime, state.mcpServers],
   );
 
-  const saveConfig = useCallback(async () => {
-    if (!runtime.setConfig) return;
-    try {
-      const message = await runtime.setConfig(
-        configDraft.key,
-        configDraft.value,
+  const saveInlineSetting = useCallback(
+    async (key: string, value: string) => {
+      const def = getSettingDefinition(key);
+      if (def) {
+        const validationError = validateSettingInput(def, value);
+        if (validationError) {
+          setInlineEdit((prev) =>
+            prev && prev.key === key
+              ? { ...prev, error: validationError }
+              : { key, value, cursor: value.length, error: validationError },
+          );
+          dispatch({ type: "status/set", text: validationError });
+          return;
+        }
+      }
+      if (!runtime.setConfig) return;
+      try {
+        const message = await runtime.setConfig(key, value);
+        dispatch({ type: "status/set", text: message });
+        setInlineEdit(null);
+        if (runtime.listConfig) setConfigEntries(await runtime.listConfig());
+      } catch (err) {
+        const message = err instanceof Error ? err.message : String(err);
+        setInlineEdit((prev) =>
+          prev && prev.key === key ? { ...prev, error: message } : prev,
+        );
+        dispatch({ type: "status/set", text: message });
+      }
+    },
+    [runtime],
+  );
+
+  const openDiagnostics = useCallback(() => {
+    setDiagnosticsOpen(true);
+    void runtime
+      .doctor()
+      .then((report) => {
+        setDoctorLines(report.lines);
+        dispatch({
+          type: "diagnostics/set",
+          lines: report.lines,
+        });
+        dispatch({
+          type: "status/set",
+          text: report.healthy ? "Doctor: healthy" : "Doctor: problems found",
+        });
+      })
+      .catch((err: unknown) =>
+        dispatch({
+          type: "status/set",
+          text: err instanceof Error ? err.message : String(err),
+        }),
       );
-      dispatch({ type: "status/set", text: message });
-      setConfigDraft({ ...configDraft, value: "", cursor: 0, open: false });
-      if (runtime.listConfig) setConfigEntries(await runtime.listConfig());
-    } catch (err) {
-      dispatch({
-        type: "status/set",
-        text: err instanceof Error ? err.message : String(err),
-      });
-    }
-  }, [runtime, configDraft]);
+  }, [runtime]);
 
   const copySelection = useCallback(async () => {
     const text = extractSelection(
@@ -1952,6 +2020,8 @@ export function App({
       if (key.return && selected) {
         if (selected.id === "action:onboarding") {
           openOnboarding();
+        } else if (selected.id === "action:diagnostics") {
+          openDiagnostics();
         } else if (selected.screen) {
           dispatch({ type: "screen/set", screen: selected.screen });
         } else {
@@ -2032,16 +2102,29 @@ export function App({
         setSelection(null);
         return;
       }
+      if (diagnosticsOpen) {
+        setDiagnosticsOpen(false);
+        return;
+      }
       if (modelPicker.open) {
         setModelPicker({ open: false, endpointId: "", filter: "", cursor: 0 });
         return;
       }
-      if (configDraft.open) {
-        setConfigDraft({ ...configDraft, open: false, value: "", cursor: 0 });
+      if (inlineEdit) {
+        setInlineEdit(null);
+        return;
+      }
+      if (state.screen === "config" && settingsSearch.active) {
+        setSettingsSearch({ active: false, query: "" });
+        setSettingsCursor(0);
         return;
       }
       if (state.inspectedToolId) {
         dispatch({ type: "tool/inspect", toolId: undefined });
+        return;
+      }
+      if (detailsOpen) {
+        setDetailsOpen(false);
         return;
       }
       if (state.screen === "chat" && suggestions.length > 0) {
@@ -2538,11 +2621,53 @@ export function App({
       return;
     }
 
-    if (key.tab && !(state.screen === "config" && configDraft.open)) {
+    if (diagnosticsOpen) {
+      if (key.return || input.toLowerCase() === "q") {
+        setDiagnosticsOpen(false);
+        return;
+      }
+      if (input.toLowerCase() === "r") {
+        openDiagnostics();
+        return;
+      }
+      if (input.toLowerCase() === "v") {
+        void runtime
+          .validate()
+          .then((lines) => {
+            dispatch({
+              type: "diagnostics/set",
+              lines: lines.length ? lines : ["configuration is valid"],
+            });
+            dispatch({ type: "status/set", text: "Validation complete" });
+          })
+          .catch((err: unknown) =>
+            dispatch({
+              type: "status/set",
+              text: err instanceof Error ? err.message : String(err),
+            }),
+          );
+        return;
+      }
+      return;
+    }
+
+    if (
+      key.tab &&
+      !(
+        state.screen === "config" &&
+        (Boolean(inlineEdit) || settingsSearch.active)
+      )
+    ) {
       dispatch({ type: "screen/next" });
       return;
     }
-    if (!modelPicker.open && !configDraft.open && !setupOpen) {
+    if (
+      !modelPicker.open &&
+      !inlineEdit &&
+      !setupOpen &&
+      !diagnosticsOpen &&
+      !(state.screen === "config" && settingsSearch.active)
+    ) {
       if (key.ctrl && key.rightArrow) {
         dispatch({ type: "screen/sub-next" });
         return;
@@ -2612,7 +2737,11 @@ export function App({
         return;
       }
       if (key.ctrl && input === "e") {
-        dispatch({ type: "activity/toggle-latest" });
+        if (latestActivityGroupId(state.turns)) {
+          dispatch({ type: "activity/toggle-latest" });
+        } else {
+          setDetailsOpen((prev) => !prev);
+        }
         return;
       }
       if (key.ctrl && input === "t") {
@@ -2708,6 +2837,10 @@ export function App({
               cursor: 0,
             });
           }
+          return;
+        }
+        if (input === "I" && !modelPicker.filter) {
+          setModelDetailsInspect((shown) => !shown);
           return;
         }
         if (input === "M" && !modelPicker.filter && endpoint) {
@@ -2868,19 +3001,54 @@ export function App({
     }
 
     if (state.screen === "config") {
-      if (configDraft.open) {
-        const index = CONFIG_KEYS.findIndex(
-          (entry) => entry.key === configDraft.key,
-        );
+      const visibleDefs = getVisibleSettings(
+        settingsCategory,
+        settingsSearch.query,
+        settingsAdvanced,
+      );
+      const clampedCursor =
+        visibleDefs.length === 0
+          ? 0
+          : Math.min(Math.max(0, settingsCursor), visibleDefs.length - 1);
+
+      if (inlineEdit) {
+        const def = getSettingDefinition(inlineEdit.key);
+        const control = def ? getSettingControl(def) : "text";
+        if (control === "select" && def?.options && def.options.length > 0) {
+          if (key.leftArrow || key.rightArrow) {
+            const delta = key.leftArrow ? -1 : 1;
+            const currentIdx = Math.max(
+              0,
+              def.options.indexOf(inlineEdit.value),
+            );
+            const nextOpt =
+              def.options[
+                (currentIdx + delta + def.options.length) % def.options.length
+              ];
+            setInlineEdit({
+              ...inlineEdit,
+              value: nextOpt,
+              cursor: nextOpt.length,
+              error: null,
+            });
+            return;
+          }
+          if (key.return) {
+            void saveInlineSetting(inlineEdit.key, inlineEdit.value);
+            return;
+          }
+          return;
+        }
         const field: CursorField = {
-          value: configDraft.value,
-          cursor: configDraft.cursor,
+          value: inlineEdit.value,
+          cursor: inlineEdit.cursor,
         };
         const apply = (next: CursorField) =>
-          setConfigDraft({
-            ...configDraft,
+          setInlineEdit({
+            ...inlineEdit,
             value: next.value,
             cursor: next.cursor,
+            error: null,
           });
         if (key.leftArrow) {
           apply(moveCursor(field, "left"));
@@ -2898,25 +3066,8 @@ export function App({
           apply(moveCursor(field, "end"));
           return;
         }
-        if (key.tab || key.downArrow || key.upArrow) {
-          const step = key.upArrow ? -1 : 1;
-          const next =
-            CONFIG_KEYS[
-              (index + step + CONFIG_KEYS.length) % CONFIG_KEYS.length
-            ];
-          const existingValue =
-            mergedConfigEntries.find((entry) => entry.key === next.key)
-              ?.value ?? "";
-          setConfigDraft({
-            ...configDraft,
-            key: next.key,
-            value: existingValue,
-            cursor: existingValue.length,
-          });
-          return;
-        }
         if (key.return) {
-          void saveConfig();
+          void saveInlineSetting(inlineEdit.key, inlineEdit.value);
           return;
         }
         if (key.backspace || (key.delete && !key.meta)) {
@@ -2938,6 +3089,48 @@ export function App({
         }
         return;
       }
+
+      if (settingsSearch.active) {
+        if (key.return) {
+          setSettingsSearch((prev) => ({ ...prev, active: false }));
+          return;
+        }
+        if (key.backspace || key.delete) {
+          setSettingsSearch((prev) => ({
+            ...prev,
+            query: prev.query.slice(0, -1),
+          }));
+          setSettingsCursor(0);
+          return;
+        }
+        if (
+          input.length > 0 &&
+          !key.ctrl &&
+          !key.meta &&
+          !input.startsWith("\x1b")
+        ) {
+          const clean = sanitizePaste(input);
+          if (clean.length > 0) {
+            setSettingsSearch((prev) => ({
+              ...prev,
+              query: prev.query + clean,
+            }));
+            setSettingsCursor(0);
+          }
+        }
+        return;
+      }
+
+      if (key.upArrow) {
+        setSettingsCursor((c) => Math.max(0, c - 1));
+        return;
+      }
+      if (key.downArrow) {
+        setSettingsCursor((c) =>
+          Math.min(Math.max(0, visibleDefs.length - 1), c + 1),
+        );
+        return;
+      }
       if (key.leftArrow || key.rightArrow) {
         const idx = SETTINGS_FILTER_TABS.indexOf(settingsCategory);
         const delta = key.leftArrow ? -1 : 1;
@@ -2947,23 +3140,57 @@ export function App({
               SETTINGS_FILTER_TABS.length
           ],
         );
+        setSettingsCursor(0);
         return;
       }
-      if (/^[1-7]$/.test(input)) {
+      if (/^[1-6]$/.test(input)) {
         const target = SETTINGS_FILTER_TABS[Number(input) - 1];
-        if (target) setSettingsCategory(target);
+        if (target) {
+          setSettingsCategory(target);
+          setSettingsCursor(0);
+        }
         return;
       }
-      if (input.toLowerCase() === "s") {
-        const firstKey = CONFIG_KEYS[0].key;
-        const initialValue =
-          mergedConfigEntries.find((entry) => entry.key === firstKey)?.value ??
-          "";
-        setConfigDraft({
-          key: firstKey,
+      if (input === "/") {
+        setSettingsSearch((prev) => ({ ...prev, active: true }));
+        return;
+      }
+      if (input.toLowerCase() === "a") {
+        setSettingsAdvanced((shown) => !shown);
+        setSettingsCursor(0);
+        return;
+      }
+      if (key.return || input === " " || input.toLowerCase() === "s") {
+        const selectedDef = visibleDefs[clampedCursor];
+        if (!selectedDef) return;
+        const control = getSettingControl(selectedDef);
+        const currentRaw =
+          mergedConfigEntries.find((entry) => entry.key === selectedDef.key)
+            ?.value ?? "";
+        const effectiveValue =
+          currentRaw !== "" ? currentRaw : String(selectedDef.default ?? "");
+        if (control === "toggle" && (key.return || input === " ")) {
+          const nextValue = effectiveValue === "true" ? "false" : "true";
+          void saveInlineSetting(selectedDef.key, nextValue);
+          return;
+        }
+        if (
+          control === "select" &&
+          selectedDef.options?.length &&
+          input === " "
+        ) {
+          const idx = Math.max(0, selectedDef.options.indexOf(effectiveValue));
+          const nextValue =
+            selectedDef.options[(idx + 1) % selectedDef.options.length];
+          void saveInlineSetting(selectedDef.key, nextValue);
+          return;
+        }
+        const initialValue = control === "select" ? effectiveValue : currentRaw;
+        setInlineEdit({
+          key: selectedDef.key,
           value: initialValue,
           cursor: initialValue.length,
-          open: true,
+          error: null,
         });
         return;
       }
@@ -2982,6 +3209,7 @@ export function App({
         return;
       }
       if (input.toLowerCase() === "v") {
+        setDiagnosticsOpen(true);
         void runtime
           .validate()
           .then((lines) => {
@@ -2998,27 +3226,7 @@ export function App({
             }),
           );
       } else if (input.toLowerCase() === "d") {
-        void runtime
-          .doctor()
-          .then((report) => {
-            setDoctorLines(report.lines);
-            dispatch({
-              type: "diagnostics/set",
-              lines: report.lines,
-            });
-            dispatch({
-              type: "status/set",
-              text: report.healthy
-                ? "Doctor: healthy"
-                : "Doctor: problems found",
-            });
-          })
-          .catch((err: unknown) =>
-            dispatch({
-              type: "status/set",
-              text: err instanceof Error ? err.message : String(err),
-            }),
-          );
+        openDiagnostics();
       } else if (input.toLowerCase() === "e") {
         void runtime
           .exportRedacted()
@@ -3032,6 +3240,7 @@ export function App({
             }),
           );
       }
+      return;
     }
 
     if (state.screen === "sessions") {
@@ -3327,6 +3536,19 @@ export function App({
               ))}
             </Panel>
           )}
+          {!inspectedToolRecord && detailsOpen && (
+            <Panel
+              title="Details & diagnostics (Ctrl-E / Esc to close)"
+              palette={palette}
+            >
+              <OperationalTelemetrySummary
+                op={state.operationalStatus}
+                diagLogs={diagLogs}
+                palette={palette}
+                columns={termSize.columns}
+              />
+            </Panel>
+          )}
           {suggestions.length > 0 && (
             <Box
               flexDirection="column"
@@ -3379,8 +3601,6 @@ export function App({
                   )
             }
             badge={formatModeBadge(activeMode)}
-            model={displayModel}
-            verbosity={state.transcriptConfig.verbosity}
             busy={state.busy}
             queuedCount={
               [...queuedPrompts.current.values()].filter(
@@ -3394,7 +3614,7 @@ export function App({
       )}
 
       {state.screen === "providers" && (
-        <Panel title="Endpoints" palette={palette}>
+        <Panel title="Models" palette={palette}>
           <Text color={palette.muted}>
             ↑↓ select · U pick model · W onboarding · R refresh · E edit · A add
             · T test · ? help
@@ -3408,9 +3628,25 @@ export function App({
             />
           ) : (
             <>
+              <Box flexDirection="column" marginTop={1}>
+                <Text bold color={palette.text}>
+                  {`Active model: ${state.selectedModel ? modelLabel(state.selectedModel) : (runtime.header.model ?? "none")}${(() => {
+                    const activeEp = state.endpoints.find(
+                      (ep) => ep.id === state.selectedEndpointId,
+                    );
+                    return activeEp
+                      ? ` · ${activeEp.name} (${activeEp.provider})`
+                      : "";
+                  })()}`}
+                </Text>
+                <Text color={palette.accent}>
+                  {`Routing: ${state.operationalStatus.routing.mode}${state.operationalStatus.routing.reason ? ` (${state.operationalStatus.routing.reason})` : ""}`}
+                </Text>
+              </Box>
               {state.endpoints.length === 0 ? (
                 <Text color={palette.warning}>
-                  No endpoints. Press W for onboarding or A to add one.
+                  No providers configured. Press W for onboarding or A to add
+                  one.
                 </Text>
               ) : (
                 state.endpoints.map((item: EndpointSummary, index) => {
@@ -3453,7 +3689,7 @@ export function App({
                     {`Select model — ${endpoint.name}`}
                   </Text>
                   <Text color={palette.muted}>
-                    {`filter: ${modelPicker.filter || "(type to filter)"} · 1-9 quick pick · ↑↓ · Enter select · M manual · Esc clear`}
+                    {`filter: ${modelPicker.filter || "(type to filter)"} · 1-9 quick pick · ↑↓ · Enter select · I details · M manual · Esc clear`}
                   </Text>
                   {filteredModels.slice(0, 12).map((model, index) => {
                     const selected = index === modelPicker.cursor;
@@ -3469,7 +3705,7 @@ export function App({
                         >
                           {`${selected ? "▸" : " "} ${index + 1}. ${modelLabel(model)}${active ? " ✓" : ""}`}
                         </Text>
-                        {detail && (
+                        {modelDetailsInspect && detail && (
                           <Text color={palette.muted}>
                             {`    pinned=${detail.pinned ? "yes" : "no"} ctx=${detail.context ?? "unknown"} evidence=${detail.evidence ?? "none"} status=${detail.status ?? "unknown"}`}
                           </Text>
@@ -3534,8 +3770,8 @@ export function App({
         </Panel>
       )}
 
-      {state.screen === "config" && (
-        <Panel title="Configuration" palette={palette}>
+      {state.screen === "config" && !diagnosticsOpen && (
+        <Panel title="Settings" palette={palette}>
           <SettingsScreen
             category={settingsCategory}
             entries={mergedConfigEntries}
@@ -3546,11 +3782,34 @@ export function App({
             policyProfile={state.operationalStatus.permissions.profile}
             columns={termSize.columns}
             palette={palette}
-            configDraft={configDraft}
-            configSegments={configSegments}
-            diagnostics={state.diagnostics}
-            doctorLines={doctorLines}
+            selectedIndex={settingsCursor}
+            searchQuery={settingsSearch.query}
+            searchActive={settingsSearch.active}
+            advanced={settingsAdvanced}
+            inlineEdit={inlineEdit}
+            inlineEditSegments={inlineEditSegments}
           />
+        </Panel>
+      )}
+
+      {diagnosticsOpen && (
+        <Panel title="Diagnostics" palette={palette}>
+          <Text color={palette.muted}>
+            R re-run doctor · V validate config · Esc/Enter close
+          </Text>
+          {doctorLines.length === 0 && state.diagnostics.length === 0 ? (
+            <Text color={palette.muted}>Running diagnostics…</Text>
+          ) : (
+            <Box flexDirection="column" marginTop={1}>
+              {(state.diagnostics.length > 0 ? state.diagnostics : doctorLines)
+                .slice(-20)
+                .map((line, index) => (
+                  <Text key={`${index}-${line}`} color={palette.text}>
+                    {truncate(line, Math.max(32, termSize.columns - 6))}
+                  </Text>
+                ))}
+            </Box>
+          )}
         </Panel>
       )}
 
@@ -3679,24 +3938,38 @@ export function App({
           {state.tasks.length === 0 ? (
             <Text color={palette.warning}>No tasks yet.</Text>
           ) : (
-            state.tasks.map((task, index) => (
-              <Text
-                key={task.id}
-                bold={index === taskCursor}
-                color={
-                  task.status === "failed"
-                    ? palette.error
-                    : index === taskCursor
-                      ? palette.accent
-                      : palette.text
-                }
-              >
-                {truncate(
-                  `${index === taskCursor ? "▸" : " "} ${task.status === "running" ? "⠋" : task.status === "done" ? "✓" : task.status === "failed" ? "✗" : "○"} ${task.id} [${task.status}] ${task.sessionId}${task.background ? " · background" : ""} — ${task.label}`,
-                  Math.max(32, termSize.columns - 6),
-                )}
-              </Text>
-            ))
+            state.tasks.map((task, index) => {
+              const icon =
+                task.status === "running"
+                  ? "⠋"
+                  : task.status === "done"
+                    ? "✓"
+                    : task.status === "failed"
+                      ? "✗"
+                      : "○";
+              const elapsed = formatTaskElapsed(
+                task.startedAt,
+                task.finishedAt,
+              );
+              return (
+                <Text
+                  key={task.id}
+                  bold={index === taskCursor}
+                  color={
+                    task.status === "failed"
+                      ? palette.error
+                      : index === taskCursor
+                        ? palette.accent
+                        : palette.text
+                  }
+                >
+                  {truncate(
+                    `${index === taskCursor ? "▸" : " "} ${icon} ${task.label} [${task.status}]${task.background ? " · background" : ""}${elapsed ? ` · ${elapsed}` : ""}`,
+                    Math.max(32, termSize.columns - 6),
+                  )}
+                </Text>
+              );
+            })
           )}
           {taskDetailOpen &&
             state.tasks[
@@ -3714,17 +3987,21 @@ export function App({
                     state.tasks[
                       Math.min(taskCursor, Math.max(0, state.tasks.length - 1))
                     ];
+                  const elapsed = formatTaskElapsed(
+                    selected.startedAt,
+                    selected.finishedAt,
+                  );
                   return (
                     <>
                       <Text bold color={palette.panelTitle}>
-                        {`Task ${selected.id}`}
+                        {`Task: ${selected.label} (${selected.id})`}
                       </Text>
                       <Text color={palette.text}>
                         {`session: ${selected.sessionId} · status: ${selected.status} · created: ${selected.createdAt}`}
                       </Text>
                       {selected.startedAt && (
                         <Text color={palette.muted}>
-                          {`started: ${selected.startedAt}${selected.finishedAt ? ` · finished: ${selected.finishedAt}` : ""}`}
+                          {`started: ${selected.startedAt}${selected.finishedAt ? ` · finished: ${selected.finishedAt}` : ""}${elapsed ? ` · elapsed: ${elapsed}` : ""}`}
                         </Text>
                       )}
                     </>
@@ -3828,6 +4105,15 @@ export function App({
           <Text color={palette.muted}>
             {`undo=${canUndo(state.recovery)} redo=${canRedo(state.recovery)}`}
           </Text>
+          <Text bold color={palette.panelTitle}>
+            Operational telemetry & diagnostics
+          </Text>
+          <OperationalTelemetrySummary
+            op={state.operationalStatus}
+            diagLogs={diagLogs}
+            palette={palette}
+            columns={termSize.columns}
+          />
         </Panel>
       )}
 
@@ -4038,81 +4324,6 @@ export function App({
         </Box>
       )}
 
-      {(() => {
-        const op = state.operationalStatus;
-        const execLabel = op.execution.isolated
-          ? "OS-isolated"
-          : "NON-ISOLATED";
-        const execColor = op.execution.isolated
-          ? palette.success
-          : palette.warning;
-        const provColor =
-          op.provider.state === "connected"
-            ? palette.success
-            : op.provider.state === "loading"
-              ? palette.muted
-              : palette.error;
-        const idxColor =
-          op.index.state === "ready"
-            ? palette.success
-            : op.index.state === "persistence_failed"
-              ? palette.error
-              : op.index.state === "indexing"
-                ? palette.accent
-                : palette.muted;
-        const ctxStr =
-          op.context.limitTokens > 0
-            ? `${formatCompactTokens(op.context.usedTokens)}/${formatCompactTokens(op.context.limitTokens)} (${formatCompactTokens(op.context.remainingTokens)} left)`
-            : `${formatCompactTokens(op.context.usedTokens)} tok`;
-        const compactStr =
-          op.context.compactionState === "compacting"
-            ? " compacting"
-            : op.context.compactions > 0
-              ? ` compacted×${op.context.compactions}`
-              : "";
-        const budgetStr =
-          op.budget.remainingTokens !== null
-            ? `${formatCompactTokens(op.budget.consumedTokens)}/${formatCompactTokens(op.budget.remainingTokens)} left`
-            : `${formatCompactTokens(op.budget.consumedTokens)} tok ($${op.budget.consumedUsd.toFixed(4)})`;
-        const taskStr =
-          op.task.state === "idle"
-            ? "idle"
-            : op.task.state === "cancelling"
-              ? "cancelling…"
-              : op.task.state === "cancelled"
-                ? "cancelled"
-                : `${op.task.iteration}/${op.task.maxIterations}${op.task.currentTool ? ` ${op.task.currentTool}` : ""}${op.task.elapsedMs !== undefined ? ` ${(op.task.elapsedMs / 1000).toFixed(1)}s` : ""}`;
-        return (
-          <Box flexDirection="column" paddingX={1}>
-            {breakpoint === "compact" ? (
-              <Text color={palette.muted}>
-                <Text color={provColor}>{`prov:${op.provider.state}`}</Text>
-                {" · "}
-                <Text bold color={execColor}>{`exec:${execLabel}`}</Text>
-                {` · perm:${op.permissions.profile} · task:${truncate(taskStr, 16)}`}
-              </Text>
-            ) : (
-              <>
-                <Text color={palette.muted}>
-                  <Text color={provColor}>{`prov:${op.provider.state}`}</Text>
-                  {` · model:${truncate(op.model.id, breakpoint === "wide" ? 20 : 14)}`}
-                  {breakpoint === "wide" ? ` (${op.model.provider})` : ""}
-                  {` · route:${op.routing.mode}${breakpoint === "wide" && op.routing.reason ? `(${truncate(op.routing.reason, 20)})` : ""}`}
-                  {" · "}
-                  <Text bold color={execColor}>{`exec:${execLabel}`}</Text>
-                  {` · perm:${op.permissions.profile}`}
-                </Text>
-                <Text color={palette.muted}>
-                  {`ctx:${truncate(ctxStr, 28)}${compactStr} · `}
-                  <Text color={idxColor}>{`idx:${op.index.state}`}</Text>
-                  {` · budget:${truncate(budgetStr, 24)} · task:${truncate(taskStr, 24)}`}
-                </Text>
-              </>
-            )}
-          </Box>
-        );
-      })()}
-
       <Box justifyContent="space-between" paddingX={1}>
         <Text color={palette.muted}>{footerLine.left}</Text>
         <Text color={palette.muted}>{footerLine.right}</Text>
@@ -4131,7 +4342,99 @@ export function App({
   );
 }
 
+function OperationalTelemetrySummary({
+  op,
+  diagLogs,
+  palette,
+  columns,
+}: {
+  op: OperationalStatusSnapshot;
+  diagLogs: readonly TuiDiagnosticLogEntry[];
+  palette: Palette;
+  columns: number;
+}) {
+  const execLabel = op.execution.isolated ? "OS-isolated" : "NON-ISOLATED";
+  const execColor = op.execution.isolated ? palette.success : palette.warning;
+  const provColor =
+    op.provider.state === "connected"
+      ? palette.success
+      : op.provider.state === "loading"
+        ? palette.muted
+        : palette.error;
+  const idxColor =
+    op.index.state === "ready"
+      ? palette.success
+      : op.index.state === "persistence_failed"
+        ? palette.error
+        : op.index.state === "indexing"
+          ? palette.accent
+          : palette.muted;
+  const ctxStr =
+    op.context.limitTokens > 0
+      ? `${formatCompactTokens(op.context.usedTokens)}/${formatCompactTokens(op.context.limitTokens)} (${formatCompactTokens(op.context.remainingTokens)} left)`
+      : `${formatCompactTokens(op.context.usedTokens)} tok`;
+  const compactStr =
+    op.context.compactionState === "compacting"
+      ? " compacting"
+      : op.context.compactions > 0
+        ? ` compacted×${op.context.compactions}`
+        : "";
+  const budgetStr =
+    op.budget.remainingTokens !== null
+      ? `${formatCompactTokens(op.budget.consumedTokens)}/${formatCompactTokens(op.budget.remainingTokens)} left`
+      : `${formatCompactTokens(op.budget.consumedTokens)} tok ($${op.budget.consumedUsd.toFixed(4)})`;
+  const taskStr =
+    op.task.state === "idle"
+      ? "idle"
+      : op.task.state === "cancelling"
+        ? "cancelling…"
+        : op.task.state === "cancelled"
+          ? "cancelled"
+          : `${op.task.iteration}/${op.task.maxIterations}${op.task.currentTool ? ` ${op.task.currentTool}` : ""}${op.task.elapsedMs !== undefined ? ` ${(op.task.elapsedMs / 1000).toFixed(1)}s` : ""}`;
+  const recentLogs = diagLogs.slice(-5);
+  const maxLogWidth = Math.max(24, columns - 8);
+  return (
+    <Box flexDirection="column">
+      <Text color={palette.muted}>
+        <Text color={provColor}>{`prov:${op.provider.state}`}</Text>
+        {` · model:${op.model.id} (${op.model.provider}) · route:${op.routing.mode}${op.routing.reason ? ` (${op.routing.reason})` : ""}`}
+      </Text>
+      <Text color={palette.muted}>
+        <Text bold color={execColor}>{`exec:${execLabel}`}</Text>
+        {` · perm:${op.permissions.profile} · `}
+        <Text color={idxColor}>{`idx:${op.index.state}`}</Text>
+        {` · ctx:${ctxStr}${compactStr}`}
+      </Text>
+      <Text color={palette.muted}>
+        {`budget:${budgetStr} · task:${taskStr}`}
+      </Text>
+      {recentLogs.length > 0 && (
+        <Box flexDirection="column" marginTop={1}>
+          <Text bold color={palette.panelTitle}>
+            Recent diagnostics
+          </Text>
+          {recentLogs.map((entry) => (
+            <Text
+              key={entry.id}
+              color={
+                entry.level === "error"
+                  ? palette.error
+                  : entry.level === "warn"
+                    ? palette.warning
+                    : palette.muted
+              }
+            >
+              {truncate(`[${entry.level}] ${entry.message}`, maxLogWidth)}
+            </Text>
+          ))}
+        </Box>
+      )}
+    </Box>
+  );
+}
+
 export async function runTui(runtime: TuiRuntime): Promise<void> {
+  const restoreConsole = installTuiConsoleInterceptor();
   // Alternate screen buffer (\x1b[?1049h). Terminal mouse capture is opt-in
   // via CHAMP_TUI_MOUSE=1 so that terminals preserve native text selection and
   // copy behaviour (click-drag highlight, Ctrl+Shift+C, Cmd+C, right-click copy)
@@ -4175,6 +4478,7 @@ export async function runTui(runtime: TuiRuntime): Promise<void> {
         boot={{ theme, endpoints }}
         frameCapture={frameCapture}
       />,
+      { patchConsole: false },
     );
     await instance.waitUntilExit();
   } finally {
@@ -4182,5 +4486,6 @@ export async function runTui(runtime: TuiRuntime): Promise<void> {
     process.stdout.write = originalWrite;
     process.off("exit", restoreOnExit);
     process.stdout.write(`${mouseOff}\x1b[?25h\x1b[?1049l`);
+    restoreConsole();
   }
 }

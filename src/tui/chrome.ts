@@ -127,7 +127,7 @@ export function formatResponsiveFooter({
   screen,
   model,
   provider,
-  mode,
+  mode: _mode,
   verbosity,
   contextPercent,
 }: ResponsiveFooterInput): { left: string; right: string } {
@@ -144,19 +144,20 @@ export function formatResponsiveFooter({
   const leftBudget = Math.max(12, usable - right.length - 2);
 
   if (bp === "compact") {
-    const parts = [model, provider].filter(Boolean);
+    const parts = (screen === "chat" ? [provider] : [model, provider]).filter(
+      Boolean,
+    );
     return {
       left: truncateWithEllipsis(parts.join(" · "), leftBudget),
       right,
     };
   }
 
-  const parts = [model, provider].filter(Boolean);
-  if (screen === "chat") {
-    parts.push(mode);
-    if (bp === "wide") {
-      parts.push(`verbosity:${verbosity}`);
-    }
+  const parts = (screen === "chat" ? [provider] : [model, provider]).filter(
+    Boolean,
+  );
+  if (screen === "chat" && (bp === "wide" || verbosity !== "low")) {
+    parts.push(`verbosity:${verbosity}`);
   }
   if (contextPercent > 0) {
     parts.push(`ctx ${contextPercent}%`);
