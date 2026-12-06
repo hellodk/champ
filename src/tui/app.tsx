@@ -61,13 +61,17 @@ import {
   usageTotals,
 } from "./insights";
 import { mcpSummary } from "./mcp";
-import { buildPaletteActions, filterPaletteActions } from "./palette";
+import {
+  buildPaletteActions,
+  filterPaletteActions,
+  formatPaletteCommandInput,
+} from "./palette";
 import { planProgress, type PlanStepInput } from "./plan";
 import { canRedo, canUndo, type RecoverySnapshot } from "./recovery";
 import { sessionLineage } from "./session-ops";
 import { toolDetailLines } from "./tool-events";
 import type { ToolPreview } from "../tools/types";
-import type { TuiConfigEntry, TuiRuntime } from "./runtime";
+import type { TuiConfigEntry, TuiRuntime, TuiTeamRunSummary } from "./runtime";
 import { dedupeEndpointSummaries, resolveTuiSelection } from "./endpoints";
 import { filterSessions } from "../session/search";
 import { filterModels, modelLabel } from "./model-picker";
@@ -80,13 +84,34 @@ import {
   type ThemeName,
 } from "./theme";
 import {
-  APPROVAL_HINT,
   approvalDecision,
+  approvalHintForPolicy,
+  formatHeaderLine,
+  formatResponsiveFooter,
   formatSetupValue,
+  layoutBreakpoint,
   layoutTabs,
 } from "./chrome";
 import { ApprovalPanel } from "./screens/approval";
 import { ChatComposer, chatHint, chatPlaceholder } from "./screens/chat";
+import {
+  initialOnboardingState,
+  OnboardingScreen,
+  providersForOnboardingSource,
+  STEP2_FOCUS_ORDER,
+  type OnboardingViewState,
+} from "./screens/onboarding";
+import {
+  SETTINGS_FILTER_TABS,
+  SettingsScreen,
+  type SettingsCategoryFilter,
+} from "./screens/settings";
+import {
+  ONBOARDING_SECURITY_PROFILES,
+  ONBOARDING_SOURCE_OPTIONS,
+} from "../config/onboarding-flow";
+import { catalogEntry } from "../config/provider-catalog";
+import type { ProviderKind, TaskAssignment } from "../config/provider-model";
 import {
   canonicalChatCommand,
   CHAT_COMMAND_HELP,
@@ -623,6 +648,17 @@ export function App({
     kind: "rename" | "fork";
     value: string;
   } | null>(null);
+  const [onboarding, setOnboarding] = useState<OnboardingViewState>(() =>
+    initialOnboardingState(),
+  );
+  const [settingsCategory, setSettingsCategory] =
+    useState<SettingsCategoryFilter>("All");
+  const [teamRuns, setTeamRuns] = useState<TuiTeamRunSummary[]>([]);
+  const [taskDetailOpen, setTaskDetailOpen] = useState(false);
+  const [mcpInspected, setMcpInspected] = useState<{
+    name: string;
+    tools: string[];
+  } | null>(null);
   const [poolPrompt, setPoolPrompt] = useState<{
     kind: "create" | "select";
     value: string;
@@ -744,6 +780,11 @@ export function App({
         if (alive) dispatch({ type: "context/set", snapshot });
       });
     }
+    if (state.screen === "tasks" && runtime.listTeamRuns) {
+      void runtime.listTeamRuns().then((runs) => {
+        if (alive) setTeamRuns(runs);
+      });
+    }
     if (state.screen === "usage" && runtime.listUsage) {
       void runtime.listUsage().then((records) => {
         if (alive) dispatch({ type: "usage/set", records });
@@ -782,8 +823,34 @@ export function App({
     };
   }, [runtime]);
 
+  const mergedConfigEntries = useMemo(() => {
+    const byKey = new Map(configEntries.map((entry) => [entry.key, entry]));
+    const rows = CONFIG_KEYS.map((def) => {
+      const existing = byKey.get(def.key);
+      return {
+        key: def.key,
+        value: existing?.value ?? "",
+        description: existing?.description || def.description,
+      };
+    });
+    for (const entry of configEntries) {
+      if (!CONFIG_KEYS.some((def) => def.key === entry.key)) {
+        rows.push(entry);
+      }
+    }
+    return rows;
+  }, [configEntries]);
+
   const paletteActions = useMemo(
-    () => buildPaletteActions(SCREENS, runtimeCommands),
+    () => [
+      ...buildPaletteActions(SCREENS, runtimeCommands),
+      {
+        id: "action:onboarding",
+        label: "Onboarding",
+        description: "Run 4-step provider, model, and security setup",
+        keywords: ["onboarding", "setup", "wizard", "provider"],
+      },
+    ],
     [runtimeCommands],
   );
   const visiblePaletteActions = useMemo(
@@ -1041,6 +1108,12 @@ export function App({
           dispatch({ type: "screen/set", screen: "sessions" });
           return;
         }
+        if (text === "/onboard" || text === "/setup") {
+          dispatch({ type: "input/set", value: "" });
+          setOnboarding({ ...initialOnboardingState(), open: true });
+          dispatch({ type: "screen/set", screen: "providers" });
+          return;
+        }
         if (canonical === "/copy") {
           dispatch({ type: "input/set", value: "" });
           let copyText = extractSelection(
@@ -1162,6 +1235,196 @@ export function App({
       }
     }
   }, [state.busy]);
+
+  const openOnboarding = useCallback(() => {
+    setOnboarding({ ...initialOnboardingState(), open: true });
+    dispatch({ type: "screen/set", screen: "providers" });
+  }, []);
+
+  const detectOnboardingLocal = useCallback(async () => {
+    setOnboarding((prev) => ({
+      ...prev,
+      detectingLocal: true,
+      error: undefined,
+    }));
+    try {
+      const detected = runtime.detectLocalEndpoints
+        ? await runtime.detectLocalEndpoints()
+        : [];
+      setOnboarding((prev) => ({
+        ...prev,
+        detectingLocal: false,
+        detectedLocal: detected,
+        error:
+          detected.length === 0
+            ? "No local endpoints responded on known localhost ports"
+            : undefined,
+      }));
+    } catch (err) {
+      setOnboarding((prev) => ({
+        ...prev,
+        detectingLocal: false,
+        error: err instanceof Error ? err.message : String(err),
+      }));
+    }
+  }, [runtime]);
+
+  const testOnboardingConnection = useCallback(async () => {
+    setOnboarding((prev) => ({
+      ...prev,
+      testingConnection: true,
+      error: undefined,
+    }));
+    try {
+      if (runtime.verifyOnboardingConnection) {
+        const result = await runtime.verifyOnboardingConnection({
+          provider: onboarding.provider,
+          baseUrl: onboarding.baseUrl,
+          apiKey: onboarding.apiKey || undefined,
+          model: onboarding.selectedModel || undefined,
+          runToolProbe: true,
+        });
+        setOnboarding((prev) => ({
+          ...prev,
+          testingConnection: false,
+          verification: result.verification,
+          discoveredModels: result.models,
+          modelCursor: 0,
+          selectedModel:
+            result.models[0]?.id ??
+            prev.selectedModel ??
+            catalogEntry(prev.provider).defaultModel ??
+            "",
+          editingManualModel: result.models.length === 0,
+        }));
+        return;
+      }
+      const endpoints = await runtime.refreshEndpoints();
+      const firstMatch = endpoints.find(
+        (ep) => ep.provider === onboarding.provider,
+      );
+      setOnboarding((prev) => ({
+        ...prev,
+        testingConnection: false,
+        verification: {
+          connectivity: "reachable",
+          authentication: prev.apiKey ? "ok" : "not_required",
+          discovery: {
+            status: firstMatch?.models.length ? "ok" : "manual",
+            count: firstMatch?.models.length ?? 0,
+          },
+          inference: "not_run",
+          toolCalling: "skipped",
+          readiness: "partial",
+        },
+        discoveredModels: (firstMatch?.models ?? []).map((id) => ({ id })),
+      }));
+    } catch (err) {
+      setOnboarding((prev) => ({
+        ...prev,
+        testingConnection: false,
+        error: err instanceof Error ? err.message : String(err),
+      }));
+    }
+  }, [
+    onboarding.apiKey,
+    onboarding.baseUrl,
+    onboarding.provider,
+    onboarding.selectedModel,
+    runtime,
+  ]);
+
+  const finishOnboarding = useCallback(async () => {
+    const model = (
+      onboarding.editingManualModel || onboarding.discoveredModels.length === 0
+        ? onboarding.manualModel || onboarding.selectedModel
+        : onboarding.selectedModel
+    ).trim();
+    if (!model) {
+      setOnboarding((prev) => ({
+        ...prev,
+        error: "Select or enter a coding model before finishing",
+      }));
+      return;
+    }
+    const chosenTasks = (
+      Object.entries(onboarding.tasks) as Array<[TaskAssignment, boolean]>
+    )
+      .filter(([, enabled]) => enabled)
+      .map(([task]) => task);
+    setOnboarding((prev) => ({ ...prev, saving: true, error: undefined }));
+    try {
+      let savedEndpointId: string | undefined;
+      let statusMessage = "";
+      if (runtime.completeOnboarding) {
+        const res = await runtime.completeOnboarding({
+          name: onboarding.endpointName,
+          provider: onboarding.provider,
+          baseUrl: onboarding.baseUrl || undefined,
+          apiKey: onboarding.apiKey || undefined,
+          model,
+          tasks: chosenTasks,
+          permissionProfile: onboarding.securityProfile,
+          enableIndexing: onboarding.enableIndexing,
+        });
+        savedEndpointId = res.endpointId;
+        statusMessage = res.message;
+      } else {
+        statusMessage = await runtime.addEndpoint({
+          name: onboarding.endpointName || onboarding.provider,
+          provider: onboarding.provider,
+          baseUrl: onboarding.baseUrl || undefined,
+          apiKey: onboarding.apiKey || undefined,
+          model,
+        });
+      }
+      const refreshed = dedupeEndpointSummaries(
+        await runtime.refreshEndpoints(),
+        savedEndpointId,
+      );
+      dispatch({ type: "endpoints/set", endpoints: refreshed });
+      const targetEndpoint =
+        refreshed.find((ep) => ep.id === savedEndpointId) ??
+        refreshed[refreshed.length - 1];
+      if (targetEndpoint) {
+        if (!runtime.completeOnboarding) {
+          await runtime.selectModel(targetEndpoint.id, model);
+        }
+        dispatch({
+          type: "model/select",
+          endpointId: targetEndpoint.id,
+          model,
+        });
+      }
+      if (!runtime.completeOnboarding && runtime.setConfig) {
+        await runtime.setConfig(
+          "agent.permissionProfile",
+          onboarding.securityProfile,
+        );
+        await runtime.setConfig(
+          "indexing.enabled",
+          String(onboarding.enableIndexing),
+        );
+      }
+      dispatch({
+        type: "status/operational",
+        patch: { permissions: { profile: onboarding.securityProfile } },
+      });
+      dispatch({ type: "status/set", text: statusMessage });
+      setOnboarding((prev) => ({
+        ...prev,
+        saving: false,
+        step: "done",
+        savedEndpointId: targetEndpoint?.id ?? savedEndpointId,
+      }));
+    } catch (err) {
+      setOnboarding((prev) => ({
+        ...prev,
+        saving: false,
+        error: err instanceof Error ? err.message : String(err),
+      }));
+    }
+  }, [onboarding, runtime]);
 
   const openSetup = useCallback(
     (target?: EndpointSummary) => {
@@ -1497,6 +1760,41 @@ export function App({
     [runtime],
   );
 
+  const disconnectMcp = useCallback(
+    async (name: string) => {
+      if (!runtime.disconnectMcpServer) return;
+      try {
+        dispatch({
+          type: "status/set",
+          text: await runtime.disconnectMcpServer(name),
+        });
+      } catch (err) {
+        dispatch({
+          type: "status/set",
+          text: err instanceof Error ? err.message : String(err),
+        });
+      }
+      if (runtime.listMcpServers) {
+        dispatch({ type: "mcp/set", servers: await runtime.listMcpServers() });
+      }
+    },
+    [runtime],
+  );
+
+  const inspectMcp = useCallback(
+    async (name: string) => {
+      if (mcpInspected?.name === name) {
+        setMcpInspected(null);
+        return;
+      }
+      const tools = runtime.listMcpTools
+        ? await runtime.listMcpTools(name)
+        : (state.mcpServers.find((s) => s.name === name)?.toolNames ?? []);
+      setMcpInspected({ name, tools });
+    },
+    [mcpInspected?.name, runtime, state.mcpServers],
+  );
+
   const saveConfig = useCallback(async () => {
     if (!runtime.setConfig) return;
     try {
@@ -1545,10 +1843,20 @@ export function App({
 
   useInput((input, key) => {
     if (approval) {
-      const decision = approvalDecision(input, key);
+      const policyProfile = state.operationalStatus.permissions.profile;
+      const decision = approvalDecision(input, key, policyProfile);
       if (decision !== null) {
         approval.resolve(decision);
         setApproval(null);
+      } else if (
+        policyProfile === "read-only" &&
+        (input.trim().toLowerCase() === "y" ||
+          input.trim().toLowerCase() === "yes")
+      ) {
+        dispatch({
+          type: "status/set",
+          text: "Read-only policy blocks approval — press n or Esc to deny",
+        });
       }
       return;
     }
@@ -1615,31 +1923,42 @@ export function App({
     }
 
     if (state.paletteOpen) {
-      const selected =
-        visiblePaletteActions[
-          Math.min(
-            state.paletteCursor,
-            Math.max(0, visiblePaletteActions.length - 1),
-          )
-        ];
+      const maxPaletteIndex = Math.max(0, visiblePaletteActions.length - 1);
+      const clampedPaletteCursor = Math.min(
+        state.paletteCursor,
+        maxPaletteIndex,
+      );
+      const selected = visiblePaletteActions[clampedPaletteCursor];
       if (key.escape) {
         dispatch({ type: "palette/close" });
         return;
       }
       if (key.upArrow) {
-        dispatch({ type: "palette/cursor", delta: -1 });
+        dispatch({
+          type: "palette/cursor",
+          delta: -1,
+          max: maxPaletteIndex,
+        });
         return;
       }
       if (key.downArrow) {
-        dispatch({ type: "palette/cursor", delta: 1 });
+        dispatch({
+          type: "palette/cursor",
+          delta: 1,
+          max: maxPaletteIndex,
+        });
         return;
       }
       if (key.return && selected) {
-        if (selected.screen) {
+        if (selected.id === "action:onboarding") {
+          openOnboarding();
+        } else if (selected.screen) {
           dispatch({ type: "screen/set", screen: selected.screen });
         } else {
-          const name = selected.id.replace(/^command:/, "");
-          dispatch({ type: "input/set", value: `/${name} ` });
+          dispatch({
+            type: "input/set",
+            value: formatPaletteCommandInput(selected.id),
+          });
           dispatch({ type: "screen/set", screen: "chat" });
         }
         dispatch({ type: "palette/close" });
@@ -1721,6 +2040,10 @@ export function App({
         setConfigDraft({ ...configDraft, open: false, value: "", cursor: 0 });
         return;
       }
+      if (state.inspectedToolId) {
+        dispatch({ type: "tool/inspect", toolId: undefined });
+        return;
+      }
       if (state.screen === "chat" && suggestions.length > 0) {
         dispatch({ type: "input/set", value: "" });
         setCompletionIndex(0);
@@ -1728,6 +2051,22 @@ export function App({
       }
       if (state.setup.open) {
         dispatch({ type: "setup/cancel" });
+        return;
+      }
+      if (onboarding.open) {
+        if (
+          onboarding.step === 3 &&
+          onboarding.editingManualModel &&
+          onboarding.discoveredModels.length > 0
+        ) {
+          setOnboarding((prev) => ({
+            ...prev,
+            editingManualModel: false,
+            error: undefined,
+          }));
+        } else {
+          setOnboarding(initialOnboardingState());
+        }
         return;
       }
       if (state.busy) {
@@ -1756,6 +2095,369 @@ export function App({
         setCompletionIndex(0);
         return;
       }
+    }
+
+    if (onboarding.open && state.screen === "providers") {
+      const sources = ONBOARDING_SOURCE_OPTIONS.filter(
+        (opt) => opt.kind !== "existing" || state.endpoints.length > 0,
+      );
+      if (key.escape) {
+        if (
+          onboarding.step === 3 &&
+          onboarding.editingManualModel &&
+          onboarding.discoveredModels.length > 0
+        ) {
+          setOnboarding((prev) => ({
+            ...prev,
+            editingManualModel: false,
+            error: undefined,
+          }));
+        } else {
+          setOnboarding(initialOnboardingState());
+        }
+        return;
+      }
+
+      if (onboarding.step === 1) {
+        if (key.upArrow) {
+          setOnboarding((prev) => {
+            const nextCursor = Math.max(0, prev.sourceCursor - 1);
+            return {
+              ...prev,
+              sourceCursor: nextCursor,
+              source: sources[nextCursor]?.kind ?? prev.source,
+            };
+          });
+          return;
+        }
+        if (key.downArrow) {
+          setOnboarding((prev) => {
+            const nextCursor = Math.min(
+              sources.length - 1,
+              prev.sourceCursor + 1,
+            );
+            return {
+              ...prev,
+              sourceCursor: nextCursor,
+              source: sources[nextCursor]?.kind ?? prev.source,
+            };
+          });
+          return;
+        }
+        if (input.toLowerCase() === "d") {
+          void detectOnboardingLocal();
+          return;
+        }
+        if (/^[1-4]$/.test(input) && onboarding.detectedLocal.length > 0) {
+          const picked = onboarding.detectedLocal[Number(input) - 1];
+          if (picked) {
+            setOnboarding((prev) => ({
+              ...prev,
+              step: 2,
+              source: "local",
+              provider: picked.provider,
+              baseUrl: picked.baseUrl,
+              endpointName: picked.label,
+              discoveredModels: picked.models,
+              selectedModel:
+                picked.models[0]?.id ??
+                catalogEntry(picked.provider).defaultModel ??
+                "",
+              step2Focus: "test",
+              error: undefined,
+            }));
+          }
+          return;
+        }
+        if (key.return) {
+          const chosen = sources[onboarding.sourceCursor] ?? sources[0];
+          if (chosen.kind === "existing") {
+            setOnboarding(initialOnboardingState());
+            dispatch({ type: "screen/set", screen: "chat" });
+            return;
+          }
+          const candidates = providersForOnboardingSource(chosen.kind);
+          const nextProvider = candidates[0];
+          const entry = catalogEntry(nextProvider);
+          setOnboarding((prev) => ({
+            ...prev,
+            step: 2,
+            source: chosen.kind,
+            provider: nextProvider,
+            baseUrl: entry.defaultBaseUrl ?? "",
+            endpointName: entry.label,
+            selectedModel: entry.defaultModel ?? "",
+            step2Focus: "provider",
+            error: undefined,
+          }));
+        }
+        return;
+      }
+
+      if (onboarding.step === 2) {
+        if (key.ctrl && input.toLowerCase() === "t") {
+          void testOnboardingConnection();
+          return;
+        }
+        if (key.tab || key.downArrow || key.upArrow) {
+          const idx = STEP2_FOCUS_ORDER.indexOf(onboarding.step2Focus);
+          const delta = key.upArrow ? -1 : 1;
+          const nextFocus =
+            STEP2_FOCUS_ORDER[
+              (idx + delta + STEP2_FOCUS_ORDER.length) %
+                STEP2_FOCUS_ORDER.length
+            ];
+          setOnboarding((prev) => ({ ...prev, step2Focus: nextFocus }));
+          return;
+        }
+        if (
+          onboarding.step2Focus === "provider" &&
+          (key.leftArrow || key.rightArrow)
+        ) {
+          const candidates = providersForOnboardingSource(onboarding.source);
+          const idx = Math.max(0, candidates.indexOf(onboarding.provider));
+          const nextProvider: ProviderKind =
+            candidates[
+              (idx + (key.leftArrow ? -1 : 1) + candidates.length) %
+                candidates.length
+            ];
+          const entry = catalogEntry(nextProvider);
+          setOnboarding((prev) => ({
+            ...prev,
+            provider: nextProvider,
+            baseUrl: entry.defaultBaseUrl ?? "",
+            endpointName: entry.label,
+            selectedModel: entry.defaultModel ?? "",
+            verification: undefined,
+            discoveredModels: [],
+          }));
+          return;
+        }
+        if (key.return) {
+          if (onboarding.step2Focus === "test") {
+            void testOnboardingConnection();
+          } else if (onboarding.step2Focus === "back") {
+            setOnboarding((prev) => ({ ...prev, step: 1, error: undefined }));
+          } else {
+            setOnboarding((prev) => ({
+              ...prev,
+              step: 3,
+              editingManualModel: prev.discoveredModels.length === 0,
+              manualModel:
+                prev.discoveredModels.length === 0
+                  ? prev.manualModel || prev.selectedModel
+                  : prev.manualModel,
+              error: undefined,
+            }));
+          }
+          return;
+        }
+        if (
+          onboarding.step2Focus === "baseUrl" ||
+          onboarding.step2Focus === "apiKey" ||
+          onboarding.step2Focus === "endpointName"
+        ) {
+          const field = onboarding.step2Focus;
+          if (key.backspace || (key.delete && !key.meta)) {
+            setOnboarding((prev) => ({
+              ...prev,
+              [field]: prev[field].slice(0, -1),
+              error: undefined,
+            }));
+            return;
+          }
+          if (
+            input.length > 0 &&
+            !key.ctrl &&
+            !key.meta &&
+            !input.startsWith("\x1b")
+          ) {
+            const clean = sanitizePaste(input);
+            if (clean) {
+              setOnboarding((prev) => ({
+                ...prev,
+                [field]: prev[field] + clean,
+                error: undefined,
+              }));
+            }
+          }
+        }
+        return;
+      }
+
+      if (onboarding.step === 3) {
+        if (
+          onboarding.editingManualModel ||
+          onboarding.discoveredModels.length === 0
+        ) {
+          if (key.return) {
+            const candidate = (
+              onboarding.manualModel || onboarding.selectedModel
+            ).trim();
+            if (!candidate) {
+              setOnboarding((prev) => ({
+                ...prev,
+                error: "Enter a model id to continue",
+              }));
+              return;
+            }
+            setOnboarding((prev) => ({
+              ...prev,
+              selectedModel: candidate,
+              step: 4,
+              error: undefined,
+            }));
+            return;
+          }
+          if (key.backspace || (key.delete && !key.meta)) {
+            setOnboarding((prev) => ({
+              ...prev,
+              manualModel: prev.manualModel.slice(0, -1),
+              error: undefined,
+            }));
+            return;
+          }
+          if (
+            input.length > 0 &&
+            !key.ctrl &&
+            !key.meta &&
+            !input.startsWith("\x1b")
+          ) {
+            const clean = sanitizePaste(input);
+            if (clean) {
+              setOnboarding((prev) => ({
+                ...prev,
+                manualModel: prev.manualModel + clean,
+                error: undefined,
+              }));
+            }
+          }
+          return;
+        }
+
+        if (key.upArrow) {
+          setOnboarding((prev) => {
+            const next = Math.max(0, prev.modelCursor - 1);
+            return {
+              ...prev,
+              modelCursor: next,
+              selectedModel:
+                prev.discoveredModels[next]?.id ?? prev.selectedModel,
+            };
+          });
+          return;
+        }
+        if (key.downArrow) {
+          setOnboarding((prev) => {
+            const next = Math.min(
+              prev.discoveredModels.length - 1,
+              prev.modelCursor + 1,
+            );
+            return {
+              ...prev,
+              modelCursor: next,
+              selectedModel:
+                prev.discoveredModels[next]?.id ?? prev.selectedModel,
+            };
+          });
+          return;
+        }
+        const lower = input.toLowerCase();
+        if (lower === "m") {
+          setOnboarding((prev) => ({
+            ...prev,
+            editingManualModel: true,
+            manualModel: prev.selectedModel,
+          }));
+          return;
+        }
+        if (lower === "c" || lower === "e" || lower === "p") {
+          const task: TaskAssignment =
+            lower === "c" ? "chat" : lower === "e" ? "embedding" : "completion";
+          setOnboarding((prev) => ({
+            ...prev,
+            tasks: { ...prev.tasks, [task]: !prev.tasks[task] },
+          }));
+          return;
+        }
+        if (lower === "b") {
+          setOnboarding((prev) => ({ ...prev, step: 2, error: undefined }));
+          return;
+        }
+        if (key.return) {
+          setOnboarding((prev) => ({ ...prev, step: 4, error: undefined }));
+        }
+        return;
+      }
+
+      if (onboarding.step === 4) {
+        if (key.upArrow) {
+          setOnboarding((prev) => {
+            const next = Math.max(0, prev.securityCursor - 1);
+            return {
+              ...prev,
+              securityCursor: next,
+              securityProfile:
+                ONBOARDING_SECURITY_PROFILES[next]?.profile ??
+                prev.securityProfile,
+            };
+          });
+          return;
+        }
+        if (key.downArrow) {
+          setOnboarding((prev) => {
+            const next = Math.min(
+              ONBOARDING_SECURITY_PROFILES.length - 1,
+              prev.securityCursor + 1,
+            );
+            return {
+              ...prev,
+              securityCursor: next,
+              securityProfile:
+                ONBOARDING_SECURITY_PROFILES[next]?.profile ??
+                prev.securityProfile,
+            };
+          });
+          return;
+        }
+        const lower = input.toLowerCase();
+        if (lower === "i") {
+          setOnboarding((prev) => ({
+            ...prev,
+            enableIndexing: !prev.enableIndexing,
+          }));
+          return;
+        }
+        if (lower === "m") {
+          setOnboarding((prev) => ({
+            ...prev,
+            configureMcpLater: !prev.configureMcpLater,
+          }));
+          return;
+        }
+        if (lower === "b") {
+          setOnboarding((prev) => ({ ...prev, step: 3, error: undefined }));
+          return;
+        }
+        if (key.return) {
+          void finishOnboarding();
+        }
+        return;
+      }
+
+      if (onboarding.step === "done") {
+        if (input === "1" || key.return) {
+          setOnboarding(initialOnboardingState());
+          dispatch({ type: "screen/set", screen: "chat" });
+        } else if (input === "2") {
+          setOnboarding(initialOnboardingState());
+        } else if (input === "3") {
+          setOnboarding(initialOnboardingState());
+          dispatch({ type: "screen/set", screen: "config" });
+        }
+        return;
+      }
+      return;
     }
 
     const setupOpen = state.screen === "providers" && state.setup.open;
@@ -2120,6 +2822,7 @@ export function App({
 
       if (key.upArrow) dispatch({ type: "endpoints/cursor", delta: -1 });
       else if (key.downArrow) dispatch({ type: "endpoints/cursor", delta: 1 });
+      else if (input.toLowerCase() === "w") openOnboarding();
       else if (input.toLowerCase() === "a") openSetup();
       else if (input.toLowerCase() === "e" && endpoint) openSetup(endpoint);
       else if (input.toLowerCase() === "u") {
@@ -2195,13 +2898,20 @@ export function App({
           apply(moveCursor(field, "end"));
           return;
         }
-        if (key.tab) {
-          const next = CONFIG_KEYS[(index + 1) % CONFIG_KEYS.length];
+        if (key.tab || key.downArrow || key.upArrow) {
+          const step = key.upArrow ? -1 : 1;
+          const next =
+            CONFIG_KEYS[
+              (index + step + CONFIG_KEYS.length) % CONFIG_KEYS.length
+            ];
+          const existingValue =
+            mergedConfigEntries.find((entry) => entry.key === next.key)
+              ?.value ?? "";
           setConfigDraft({
             ...configDraft,
             key: next.key,
-            value: "",
-            cursor: 0,
+            value: existingValue,
+            cursor: existingValue.length,
           });
           return;
         }
@@ -2228,11 +2938,31 @@ export function App({
         }
         return;
       }
+      if (key.leftArrow || key.rightArrow) {
+        const idx = SETTINGS_FILTER_TABS.indexOf(settingsCategory);
+        const delta = key.leftArrow ? -1 : 1;
+        setSettingsCategory(
+          SETTINGS_FILTER_TABS[
+            (idx + delta + SETTINGS_FILTER_TABS.length) %
+              SETTINGS_FILTER_TABS.length
+          ],
+        );
+        return;
+      }
+      if (/^[1-7]$/.test(input)) {
+        const target = SETTINGS_FILTER_TABS[Number(input) - 1];
+        if (target) setSettingsCategory(target);
+        return;
+      }
       if (input.toLowerCase() === "s") {
+        const firstKey = CONFIG_KEYS[0].key;
+        const initialValue =
+          mergedConfigEntries.find((entry) => entry.key === firstKey)?.value ??
+          "";
         setConfigDraft({
-          key: CONFIG_KEYS[0].key,
-          value: "",
-          cursor: 0,
+          key: firstKey,
+          value: initialValue,
+          cursor: initialValue.length,
           open: true,
         });
         return;
@@ -2354,6 +3084,8 @@ export function App({
         setTaskCursor((cursor) =>
           Math.min(Math.max(0, state.tasks.length - 1), cursor + 1),
         );
+      } else if (key.return && selected) {
+        setTaskDetailOpen((open) => !open);
       } else if (input.toLowerCase() === "a" && selected) {
         dispatch({ type: "tasks/start", sessionId: selected.sessionId });
       } else if (input.toLowerCase() === "x" && selected) {
@@ -2419,8 +3151,12 @@ export function App({
         setMcpCursor((cursor) =>
           Math.min(Math.max(0, state.mcpServers.length - 1), cursor + 1),
         );
+      } else if (key.return && server) {
+        void inspectMcp(server.name);
       } else if (input.toLowerCase() === "r" && server) {
         void restartMcp(server.name);
+      } else if (input.toLowerCase() === "x" && server) {
+        void disconnectMcp(server.name);
       }
       return;
     }
@@ -2471,10 +3207,11 @@ export function App({
     ? state.toolRecords[state.inspectedToolId]
     : undefined;
   const toolDetails = inspectedToolRecord
-    ? toolDetailLines(inspectedToolRecord)
+    ? toolDetailLines(inspectedToolRecord, 1200)
     : [];
   const activeTabId = state.sessionTabs[state.activeSessionTab];
   const activeGroup = primaryGroupFor(state.screen);
+  const breakpoint = layoutBreakpoint(termSize.columns);
   const tabLabels = layoutTabs(
     PRIMARY_GROUPS.map((group) => group.label),
     termSize.columns,
@@ -2489,23 +3226,35 @@ export function App({
       ? `${line.slice(0, state.composer.col)}▌${line.slice(state.composer.col)}`
       : line;
 
-  const headerLeft = `champ  ${truncate(runtime.header.workspace, Math.max(10, Math.floor(termSize.columns * 0.45)))}  ${formatModeBadge(activeMode).toLowerCase()}  ● ${state.busy ? "working" : "connected"}`;
-  const headerRight = `${displayModel}${session ? ` · ${truncate(session, 10)}` : ""}`;
+  const { left: headerLeft, right: headerRight } = formatHeaderLine({
+    columns: termSize.columns,
+    workspace: runtime.header.workspace,
+    mode: formatModeBadge(activeMode).toLowerCase(),
+    busy: state.busy,
+    model: displayModel,
+    session,
+  });
+  const footerLine = formatResponsiveFooter({
+    columns: termSize.columns,
+    screen: state.screen,
+    model: displayModel,
+    provider: footerProvider,
+    mode: formatModeBadge(activeMode).toLowerCase(),
+    verbosity: state.transcriptConfig.verbosity,
+    contextPercent: state.context.limit > 0 ? budget.percent : 0,
+  });
   return (
     <Box flexDirection="column" height="100%" width="100%">
       <Box justifyContent="space-between" paddingX={1}>
-        <Text color={palette.muted}>
-          {truncate(headerLeft, Math.max(20, termSize.columns - 28))}
-        </Text>
-        <Text color={palette.muted}>
-          {truncate(
-            headerRight,
-            Math.max(10, Math.floor(termSize.columns * 0.35)),
-          )}
-        </Text>
+        <Text color={palette.muted}>{headerLeft}</Text>
+        {headerRight ? <Text color={palette.muted}>{headerRight}</Text> : null}
       </Box>
 
-      <Box paddingX={1} justifyContent="space-between">
+      <Box
+        paddingX={1}
+        flexDirection={breakpoint === "compact" ? "column" : "row"}
+        justifyContent="space-between"
+      >
         <Box>
           {PRIMARY_GROUPS.map((group, index) => (
             <Box key={group.id} marginRight={2}>
@@ -2564,7 +3313,10 @@ export function App({
             )}
           </Box>
           {inspectedToolRecord && (
-            <Panel title="Tool detail (Ctrl-E to close)" palette={palette}>
+            <Panel
+              title="Tool detail (Ctrl-E / Esc to close)"
+              palette={palette}
+            >
               {toolDetails.map((line) => (
                 <Box key={line.label} flexDirection="column">
                   <Text bold color={palette.accent}>
@@ -2605,7 +3357,11 @@ export function App({
                 Math.max(20, termSize.columns - 8),
               )}
               preview={approval.preview}
-              hint={APPROVAL_HINT}
+              hint={approvalHintForPolicy(
+                state.operationalStatus.permissions.profile,
+              )}
+              policyProfile={state.operationalStatus.permissions.profile}
+              columns={termSize.columns}
               palette={palette}
             />
           )}
@@ -2631,7 +3387,8 @@ export function App({
                 (entry) => entry.status === "queued",
               ).length
             }
-            hint={chatHint(state.busy)}
+            hint={chatHint(state.busy, termSize.columns)}
+            columns={termSize.columns}
           />
         </Box>
       )}
@@ -2639,206 +3396,161 @@ export function App({
       {state.screen === "providers" && (
         <Panel title="Endpoints" palette={palette}>
           <Text color={palette.muted}>
-            ↑↓ select · U pick model · R refresh · E edit · A add · T test · ?
-            help
+            ↑↓ select · U pick model · W onboarding · R refresh · E edit · A add
+            · T test · ? help
           </Text>
-          {state.endpoints.length === 0 ? (
-            <Text color={palette.warning}>
-              No endpoints. Press A to add one.
-            </Text>
+          {onboarding.open ? (
+            <OnboardingScreen
+              state={onboarding}
+              hasExisting={state.endpoints.length > 0}
+              columns={termSize.columns}
+              palette={palette}
+            />
           ) : (
-            state.endpoints.map((item: EndpointSummary, index) => {
-              const active = index === state.cursor;
-              const selectedModel =
-                item.id === state.selectedEndpointId
-                  ? (state.selectedModel ?? item.models[0])
-                  : item.models[0];
-              return (
-                <Box key={item.id} flexDirection="column" marginTop={1}>
-                  <Text
-                    bold={active}
-                    color={active ? palette.accent : palette.text}
-                  >
-                    {`${active ? "▸" : " "} ${item.name} (${item.provider})`}
+            <>
+              {state.endpoints.length === 0 ? (
+                <Text color={palette.warning}>
+                  No endpoints. Press W for onboarding or A to add one.
+                </Text>
+              ) : (
+                state.endpoints.map((item: EndpointSummary, index) => {
+                  const active = index === state.cursor;
+                  const selectedModel =
+                    item.id === state.selectedEndpointId
+                      ? (state.selectedModel ?? item.models[0])
+                      : item.models[0];
+                  return (
+                    <Box key={item.id} flexDirection="column" marginTop={1}>
+                      <Text
+                        bold={active}
+                        color={active ? palette.accent : palette.text}
+                      >
+                        {`${active ? "▸" : " "} ${item.name} (${item.provider})`}
+                      </Text>
+                      <Text color={palette.muted}>
+                        {`  ${truncate(item.baseUrl, 54)} · ${selectedModel ? modelLabel(selectedModel) : "no models"}`}
+                      </Text>
+                      {item.id === state.selectedEndpointId &&
+                        state.selectedModel &&
+                        !item.models.includes(state.selectedModel) && (
+                          <Text
+                            color={palette.warning}
+                          >{`  ⚠ assigned model missing: ${state.selectedModel}`}</Text>
+                        )}
+                    </Box>
+                  );
+                })
+              )}
+              {modelPicker.open && endpoint && (
+                <Box
+                  flexDirection="column"
+                  marginTop={1}
+                  borderStyle="round"
+                  borderColor={palette.border}
+                  paddingX={1}
+                >
+                  <Text bold color={palette.panelTitle}>
+                    {`Select model — ${endpoint.name}`}
                   </Text>
                   <Text color={palette.muted}>
-                    {`  ${truncate(item.baseUrl, 54)} · ${selectedModel ? modelLabel(selectedModel) : "no models"}`}
+                    {`filter: ${modelPicker.filter || "(type to filter)"} · 1-9 quick pick · ↑↓ · Enter select · M manual · Esc clear`}
                   </Text>
-                  {item.id === state.selectedEndpointId &&
-                    state.selectedModel &&
-                    !item.models.includes(state.selectedModel) && (
-                      <Text
-                        color={palette.warning}
-                      >{`  ⚠ assigned model missing: ${state.selectedModel}`}</Text>
-                    )}
+                  {filteredModels.slice(0, 12).map((model, index) => {
+                    const selected = index === modelPicker.cursor;
+                    const active =
+                      endpoint.id === state.selectedEndpointId &&
+                      model === state.selectedModel;
+                    const detail = endpoint.modelDetails?.[model];
+                    return (
+                      <Box key={model} flexDirection="column">
+                        <Text
+                          bold={selected}
+                          color={selected ? palette.accent : palette.text}
+                        >
+                          {`${selected ? "▸" : " "} ${index + 1}. ${modelLabel(model)}${active ? " ✓" : ""}`}
+                        </Text>
+                        {detail && (
+                          <Text color={palette.muted}>
+                            {`    pinned=${detail.pinned ? "yes" : "no"} ctx=${detail.context ?? "unknown"} evidence=${detail.evidence ?? "none"} status=${detail.status ?? "unknown"}`}
+                          </Text>
+                        )}
+                      </Box>
+                    );
+                  })}
+                  {filteredModels.length === 0 && (
+                    <Text color={palette.warning}>No matching models.</Text>
+                  )}
                 </Box>
-              );
-            })
-          )}
-          {modelPicker.open && endpoint && (
-            <Box
-              flexDirection="column"
-              marginTop={1}
-              borderStyle="round"
-              borderColor={palette.border}
-              paddingX={1}
-            >
-              <Text bold color={palette.panelTitle}>
-                {`Select model — ${endpoint.name}`}
-              </Text>
-              <Text color={palette.muted}>
-                {`filter: ${modelPicker.filter || "(type to filter)"} · 1-9 quick pick · ↑↓ · Enter select · M manual · Esc clear`}
-              </Text>
-              {filteredModels.slice(0, 12).map((model, index) => {
-                const selected = index === modelPicker.cursor;
-                const active =
-                  endpoint.id === state.selectedEndpointId &&
-                  model === state.selectedModel;
-                const detail = endpoint.modelDetails?.[model];
-                return (
-                  <Box key={model} flexDirection="column">
-                    <Text
-                      bold={selected}
-                      color={selected ? palette.accent : palette.text}
-                    >
-                      {`${selected ? "▸" : " "} ${index + 1}. ${modelLabel(model)}${active ? " ✓" : ""}`}
-                    </Text>
-                    {detail && (
-                      <Text color={palette.muted}>
-                        {`    pinned=${detail.pinned ? "yes" : "no"} ctx=${detail.context ?? "unknown"} evidence=${detail.evidence ?? "none"} status=${detail.status ?? "unknown"}`}
-                      </Text>
-                    )}
-                  </Box>
-                );
-              })}
-              {filteredModels.length === 0 && (
-                <Text color={palette.warning}>No matching models.</Text>
               )}
-            </Box>
-          )}
-          {state.setup.open && (
-            <Box
-              flexDirection="column"
-              marginTop={1}
-              borderStyle="round"
-              borderColor={palette.border}
-              paddingX={1}
-            >
-              <Text bold color={palette.panelTitle}>
-                {editingEndpointId ? "Edit endpoint" : "New endpoint"}
-              </Text>
-              {SETUP_FIELDS.map((field) => {
-                const prefix = `${field === setupField ? "▸" : " "} ${field}: `;
-                if (field !== setupField) {
-                  return (
-                    <Text key={field} color={palette.muted}>
-                      {`${prefix}${formatSetupValue(field, state.setup[field])}`}
-                    </Text>
-                  );
-                }
-                const segments = cursorSegments(
-                  formatSetupValue(field, state.setup[field]),
-                  setupCursor,
-                );
-                return (
-                  <Text key={field} color={palette.accent}>
-                    {prefix}
-                    {segments.before}
-                    <Text inverse>{segments.at}</Text>
-                    {segments.after}
+              {!onboarding.open && state.setup.open && (
+                <Box
+                  flexDirection="column"
+                  marginTop={1}
+                  borderStyle="round"
+                  borderColor={palette.border}
+                  paddingX={1}
+                >
+                  <Text bold color={palette.panelTitle}>
+                    {editingEndpointId ? "Edit endpoint" : "New endpoint"}
                   </Text>
-                );
-              })}
-              {state.setup.error && (
-                <Text color={palette.error}>{state.setup.error}</Text>
+                  {SETUP_FIELDS.map((field) => {
+                    const prefix = `${field === setupField ? "▸" : " "} ${field}: `;
+                    if (field !== setupField) {
+                      return (
+                        <Text key={field} color={palette.muted}>
+                          {`${prefix}${formatSetupValue(field, state.setup[field])}`}
+                        </Text>
+                      );
+                    }
+                    const segments = cursorSegments(
+                      formatSetupValue(field, state.setup[field]),
+                      setupCursor,
+                    );
+                    return (
+                      <Text key={field} color={palette.accent}>
+                        {prefix}
+                        {segments.before}
+                        <Text inverse>{segments.at}</Text>
+                        {segments.after}
+                      </Text>
+                    );
+                  })}
+                  {state.setup.error && (
+                    <Text color={palette.error}>{state.setup.error}</Text>
+                  )}
+                  <Text color={palette.muted}>
+                    ←→ move · Home/End · Tab next field · Enter next/save · Esc
+                    cancel
+                  </Text>
+                </Box>
               )}
-              <Text color={palette.muted}>
-                ←→ move · Home/End · Tab next field · Enter next/save · Esc
-                cancel
-              </Text>
-            </Box>
-          )}
-          {endpoint && (
-            <Text
-              color={palette.muted}
-            >{`Selected: ${endpoint.name} · ${state.selectedModel ?? "no model"}`}</Text>
+              {!onboarding.open && endpoint && (
+                <Text
+                  color={palette.muted}
+                >{`Selected: ${endpoint.name} · ${state.selectedModel ?? "no model"}`}</Text>
+              )}
+            </>
           )}
         </Panel>
       )}
 
       {state.screen === "config" && (
         <Panel title="Configuration" palette={palette}>
-          <Text color={palette.muted}>
-            S set value · I open editor · V validate · D doctor · E redacted
-            export · Tab screen
-          </Text>
-          <Text
-            color={palette.text}
-          >{`workspace: ${runtime.header.workspace}`}</Text>
-          <Text
-            color={palette.text}
-          >{`routing:   ${runtime.header.routingMode ?? "auto"}`}</Text>
-          <Text
-            color={palette.text}
-          >{`model:     ${state.selectedModel ?? runtime.header.model}`}</Text>
-          <Text
-            color={palette.text}
-          >{`registry:  ~/.champ/providers.json`}</Text>
-          <Text color={palette.text}>{`yaml:      ~/.champ/config.yaml`}</Text>
-          {configEntries.map((entry) => (
-            <Text key={entry.key} color={palette.muted}>
-              {`${entry.key} = ${entry.value || "(unset)"}`}
-            </Text>
-          ))}
-          {configDraft.open && (
-            <Box
-              flexDirection="column"
-              marginTop={1}
-              borderStyle="round"
-              borderColor={palette.border}
-              paddingX={1}
-            >
-              <Text bold color={palette.panelTitle}>
-                Set config value ({CONFIG_KEYS.length} keys)
-              </Text>
-              {CONFIG_KEYS.map((entry) => (
-                <Text
-                  key={entry.key}
-                  color={
-                    entry.key === configDraft.key
-                      ? palette.accent
-                      : palette.muted
-                  }
-                  bold={entry.key === configDraft.key}
-                >
-                  {`${entry.key === configDraft.key ? "▸" : " "} ${entry.key} — ${entry.description}`}
-                </Text>
-              ))}
-              <Text color={palette.text}>
-                {"value: "}
-                {configSegments.before}
-                <Text inverse>{configSegments.at}</Text>
-                {configSegments.after}
-              </Text>
-              <Text color={palette.muted}>
-                ←→ move · Home/End · Tab next key · Enter save · Esc cancel
-              </Text>
-            </Box>
-          )}
-          {state.diagnostics.length > 0 && (
-            <Box flexDirection="column" marginTop={1}>
-              {state.diagnostics.slice(-20).map((line, index) => (
-                <Text key={`${index}-${line}`} color={palette.muted}>
-                  {truncate(line, 110)}
-                </Text>
-              ))}
-            </Box>
-          )}
-          {doctorLines.length > 0 && (
-            <Text
-              color={palette.muted}
-            >{`doctor: ${doctorLines.length} checks`}</Text>
-          )}
+          <SettingsScreen
+            category={settingsCategory}
+            entries={mergedConfigEntries}
+            mcpServers={state.mcpServers}
+            workspace={runtime.header.workspace}
+            routingMode={runtime.header.routingMode ?? "auto"}
+            model={state.selectedModel ?? runtime.header.model}
+            policyProfile={state.operationalStatus.permissions.profile}
+            columns={termSize.columns}
+            palette={palette}
+            configDraft={configDraft}
+            configSegments={configSegments}
+            diagnostics={state.diagnostics}
+            doctorLines={doctorLines}
+          />
         </Panel>
       )}
 
@@ -2959,10 +3671,10 @@ export function App({
       )}
 
       {state.screen === "tasks" && (
-        <Panel title="Tasks" palette={palette}>
+        <Panel title="Agents & tasks" palette={palette}>
           <Text color={palette.muted}>
-            ↑↓ select · A start · X cancel · background tasks stay queued per
-            session
+            ↑↓ select · Enter details · A start · X cancel · background tasks
+            stay queued per session
           </Text>
           {state.tasks.length === 0 ? (
             <Text color={palette.warning}>No tasks yet.</Text>
@@ -2971,17 +3683,85 @@ export function App({
               <Text
                 key={task.id}
                 bold={index === taskCursor}
-                color={index === taskCursor ? palette.accent : palette.text}
+                color={
+                  task.status === "failed"
+                    ? palette.error
+                    : index === taskCursor
+                      ? palette.accent
+                      : palette.text
+                }
               >
-                {`${index === taskCursor ? "▸" : " "} ${task.id} [${task.status}] ${task.sessionId}${task.background ? " · background" : ""} — ${task.label}`}
+                {truncate(
+                  `${index === taskCursor ? "▸" : " "} ${task.status === "running" ? "⠋" : task.status === "done" ? "✓" : task.status === "failed" ? "✗" : "○"} ${task.id} [${task.status}] ${task.sessionId}${task.background ? " · background" : ""} — ${task.label}`,
+                  Math.max(32, termSize.columns - 6),
+                )}
               </Text>
             ))
           )}
+          {taskDetailOpen &&
+            state.tasks[
+              Math.min(taskCursor, Math.max(0, state.tasks.length - 1))
+            ] && (
+              <Box
+                flexDirection="column"
+                marginTop={1}
+                borderStyle="round"
+                borderColor={palette.border}
+                paddingX={1}
+              >
+                {(() => {
+                  const selected =
+                    state.tasks[
+                      Math.min(taskCursor, Math.max(0, state.tasks.length - 1))
+                    ];
+                  return (
+                    <>
+                      <Text bold color={palette.panelTitle}>
+                        {`Task ${selected.id}`}
+                      </Text>
+                      <Text color={palette.text}>
+                        {`session: ${selected.sessionId} · status: ${selected.status} · created: ${selected.createdAt}`}
+                      </Text>
+                      {selected.startedAt && (
+                        <Text color={palette.muted}>
+                          {`started: ${selected.startedAt}${selected.finishedAt ? ` · finished: ${selected.finishedAt}` : ""}`}
+                        </Text>
+                      )}
+                    </>
+                  );
+                })()}
+              </Box>
+            )}
           {Object.entries(state.sessionExecutions).map(([id, status]) => (
             <Text key={id} color={palette.muted}>
               {`${id}: ${status}`}
             </Text>
           ))}
+          {teamRuns.length > 0 && (
+            <Box flexDirection="column" marginTop={1}>
+              <Text bold color={palette.panelTitle}>
+                Team runs
+              </Text>
+              {teamRuns.slice(0, 4).map((run) => (
+                <Box key={run.runId} flexDirection="column">
+                  <Text color={palette.text}>
+                    {truncate(
+                      `${run.teamName} (${run.runId}) · ${run.status} · ${run.totalTokens} tok`,
+                      Math.max(32, termSize.columns - 6),
+                    )}
+                  </Text>
+                  {run.agents.map((ag) => (
+                    <Text key={ag.id} color={palette.muted}>
+                      {truncate(
+                        `  ${ag.name} [${ag.status}]${ag.model ? ` ${ag.model}` : ""}${ag.currentTool ? ` · ${ag.currentTool}` : ""}${ag.worktreeDiff ? " · worktree diff (review only)" : ""}`,
+                        Math.max(32, termSize.columns - 8),
+                      )}
+                    </Text>
+                  ))}
+                </Box>
+              ))}
+            </Box>
+          )}
         </Panel>
       )}
 
@@ -3075,24 +3855,37 @@ export function App({
 
       {state.screen === "mcp" && (
         <Panel title="MCP servers" palette={palette}>
-          <Text color={palette.muted}>↑↓ select · R restart selected</Text>
+          <Text color={palette.muted}>
+            ↑↓ select · Enter inspect tools · R restart · X disconnect
+          </Text>
           {state.mcpServers.length === 0 ? (
             <Text color={palette.warning}>No MCP servers configured.</Text>
           ) : (
             state.mcpServers.map((server, index) => (
-              <Text
-                key={server.name}
-                bold={index === mcpCursor}
-                color={
-                  server.health === "healthy"
-                    ? palette.success
-                    : server.health === "down"
-                      ? palette.error
-                      : palette.warning
-                }
-              >
-                {`${index === mcpCursor ? "▸" : " "} ${mcpSummary(server)}${index === mcpCursor ? "  ← R to restart" : ""}`}
-              </Text>
+              <Box key={server.name} flexDirection="column">
+                <Text
+                  bold={index === mcpCursor}
+                  color={
+                    server.health === "healthy"
+                      ? palette.success
+                      : server.health === "down"
+                        ? palette.error
+                        : palette.warning
+                  }
+                >
+                  {truncate(
+                    `${index === mcpCursor ? "▸" : " "} ${mcpSummary(server)}${server.authState ? ` · auth:${server.authState}` : ""}${index === mcpCursor ? "  ← R restart · X disconnect" : ""}`,
+                    Math.max(32, termSize.columns - 6),
+                  )}
+                </Text>
+                {mcpInspected?.name === server.name && (
+                  <Box flexDirection="column" paddingLeft={2}>
+                    <Text color={palette.muted}>
+                      {`tools (${mcpInspected.tools.length}): ${mcpInspected.tools.length > 0 ? mcpInspected.tools.join(", ") : "(none registered)"}`}
+                    </Text>
+                  </Box>
+                )}
+              </Box>
             ))
           )}
         </Panel>
@@ -3158,32 +3951,55 @@ export function App({
         </Panel>
       )}
 
-      {state.paletteOpen && (
-        <Box
-          flexDirection="column"
-          borderStyle="round"
-          borderColor={palette.accent}
-          paddingX={1}
-        >
-          <Text bold color={palette.panelTitle}>
-            {`Command palette — ${state.paletteQuery || "type to search"}▌`}
-          </Text>
-          {visiblePaletteActions.slice(0, 10).map((action, index) => (
-            <Text
-              key={action.id}
-              bold={index === state.paletteCursor}
-              color={
-                index === state.paletteCursor ? palette.accent : palette.muted
-              }
+      {state.paletteOpen &&
+        (() => {
+          const maxIdx = Math.max(0, visiblePaletteActions.length - 1);
+          const cursor = Math.min(state.paletteCursor, maxIdx);
+          const windowSize = 10;
+          const start = Math.max(
+            0,
+            Math.min(
+              cursor - windowSize + 1,
+              visiblePaletteActions.length - windowSize,
+            ),
+          );
+          const slice = visiblePaletteActions.slice(start, start + windowSize);
+          const countLabel =
+            visiblePaletteActions.length > windowSize
+              ? ` (${cursor + 1}/${visiblePaletteActions.length})`
+              : "";
+          return (
+            <Box
+              flexDirection="column"
+              borderStyle="round"
+              borderColor={palette.accent}
+              paddingX={1}
             >
-              {`${index === state.paletteCursor ? "▸" : " "} ${action.label} — ${action.description}`}
-            </Text>
-          ))}
-          {visiblePaletteActions.length === 0 && (
-            <Text color={palette.warning}>No matching actions.</Text>
-          )}
-        </Box>
-      )}
+              <Text bold color={palette.panelTitle}>
+                {`Command palette — ${state.paletteQuery || "type to search"}▌${countLabel}`}
+              </Text>
+              {slice.map((action, offset) => {
+                const index = start + offset;
+                const active = index === cursor;
+                return (
+                  <Text
+                    key={action.id}
+                    bold={active}
+                    color={active ? palette.accent : palette.muted}
+                  >
+                    {truncate(
+                      `${active ? "▸" : " "} ${action.label} — ${action.description}`,
+                      Math.max(24, termSize.columns - 6),
+                    )}
+                  </Text>
+                );
+              })}
+              {visiblePaletteActions.length === 0 && (
+                <Text color={palette.warning}>No matching actions.</Text>
+              )}
+            </Box>
+          );
+        })()}
       {poolPrompt && (
         <Box
           flexDirection="column"
@@ -3268,35 +4084,38 @@ export function App({
                 : `${op.task.iteration}/${op.task.maxIterations}${op.task.currentTool ? ` ${op.task.currentTool}` : ""}${op.task.elapsedMs !== undefined ? ` ${(op.task.elapsedMs / 1000).toFixed(1)}s` : ""}`;
         return (
           <Box flexDirection="column" paddingX={1}>
-            <Text color={palette.muted}>
-              <Text color={provColor}>{`prov:${op.provider.state}`}</Text>
-              {` · model:${truncate(op.model.id, 20)} (${op.model.provider})`}
-              {` · route:${op.routing.mode}${op.routing.reason ? `(${truncate(op.routing.reason, 20)})` : ""}`}
-              {" · "}
-              <Text bold color={execColor}>{`exec:${execLabel}`}</Text>
-              {` · perm:${op.permissions.profile}`}
-            </Text>
-            <Text color={palette.muted}>
-              {`ctx:${ctxStr}${compactStr} · `}
-              <Text color={idxColor}>{`idx:${op.index.state}`}</Text>
-              {` · budget:${budgetStr} · task:${taskStr}`}
-            </Text>
+            {breakpoint === "compact" ? (
+              <Text color={palette.muted}>
+                <Text color={provColor}>{`prov:${op.provider.state}`}</Text>
+                {" · "}
+                <Text bold color={execColor}>{`exec:${execLabel}`}</Text>
+                {` · perm:${op.permissions.profile} · task:${truncate(taskStr, 16)}`}
+              </Text>
+            ) : (
+              <>
+                <Text color={palette.muted}>
+                  <Text color={provColor}>{`prov:${op.provider.state}`}</Text>
+                  {` · model:${truncate(op.model.id, breakpoint === "wide" ? 20 : 14)}`}
+                  {breakpoint === "wide" ? ` (${op.model.provider})` : ""}
+                  {` · route:${op.routing.mode}${breakpoint === "wide" && op.routing.reason ? `(${truncate(op.routing.reason, 20)})` : ""}`}
+                  {" · "}
+                  <Text bold color={execColor}>{`exec:${execLabel}`}</Text>
+                  {` · perm:${op.permissions.profile}`}
+                </Text>
+                <Text color={palette.muted}>
+                  {`ctx:${truncate(ctxStr, 28)}${compactStr} · `}
+                  <Text color={idxColor}>{`idx:${op.index.state}`}</Text>
+                  {` · budget:${truncate(budgetStr, 24)} · task:${truncate(taskStr, 24)}`}
+                </Text>
+              </>
+            )}
           </Box>
         );
       })()}
 
       <Box justifyContent="space-between" paddingX={1}>
-        <Text color={palette.muted}>
-          {truncate(
-            `${displayModel} · ${footerProvider}${state.screen === "chat" ? ` · ${formatModeBadge(activeMode).toLowerCase()} · verbosity:${state.transcriptConfig.verbosity}` : ""}${state.context.limit > 0 ? ` · ctx ${budget.percent}%` : ""}`,
-            Math.max(20, termSize.columns - 28),
-          )}
-        </Text>
-        <Text color={palette.muted}>
-          {state.screen === "chat"
-            ? "^P commands  ^T details  ? help"
-            : "Tab  ^P commands  ? help"}
-        </Text>
+        <Text color={palette.muted}>{footerLine.left}</Text>
+        <Text color={palette.muted}>{footerLine.right}</Text>
       </Box>
       {(state.status && state.status !== "Ready") || selectedChars > 0 ? (
         <Box paddingX={1}>

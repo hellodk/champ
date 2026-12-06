@@ -250,4 +250,50 @@ describe("competitive gap surfaces", () => {
       expect(frame).toContain("m/ollama");
     });
   });
+
+  it("closes Tool detail with Escape and populates single-slash commands from palette", async () => {
+    const adapter = runtime({
+      listCommands: vi.fn(async () => [
+        { name: "/checkpoint", description: "mark a context checkpoint" },
+      ]),
+      submit: vi.fn(async (_text, events) => {
+        events.onToolEvent?.({
+          id: "t1",
+          name: "read_file",
+          args: '{"path":"a.ts"}',
+        });
+        events.onToolResultEvent?.({
+          id: "t1",
+          name: "read_file",
+          output: "hello",
+          success: true,
+        });
+        return { text: "", aborted: false };
+      }),
+    });
+    const view = render(<App runtime={adapter} />);
+    await ready(view);
+    view.stdin.write("go");
+    view.stdin.write("\r");
+    await vi.waitFor(() => {
+      expect(view.lastFrame()).toContain("Ctrl-E to expand");
+    });
+    view.stdin.write("\u0005");
+    await vi.waitFor(() => {
+      expect(view.lastFrame()).toContain("Tool detail");
+    });
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    view.stdin.write("\u001b");
+    await vi.waitFor(() => {
+      expect(view.lastFrame()).not.toContain("Tool detail");
+    });
+
+    await paletteTo(view, "checkpoint");
+    await vi.waitFor(() => {
+      const frame = view.lastFrame() ?? "";
+      expect(frame).toContain("/checkpoint ");
+      expect(frame).not.toContain("//checkpoint");
+    });
+    view.unmount();
+  });
 });

@@ -360,7 +360,7 @@ export type TuiAction =
   | { type: "palette/open" }
   | { type: "palette/close" }
   | { type: "palette/query"; value: string }
-  | { type: "palette/cursor"; delta: number }
+  | { type: "palette/cursor"; delta: number; max?: number }
   | { type: "tool/start"; event: ToolStartEvent }
   | { type: "tool/result"; event: ToolResultEvent }
   | { type: "tasks/enqueue"; task: TuiTaskInput }
@@ -1447,11 +1447,14 @@ export function tuiReducer(state: TuiState, action: TuiAction): TuiState {
       return { ...state, paletteOpen: false };
     case "palette/query":
       return { ...state, paletteQuery: action.value, paletteCursor: 0 };
-    case "palette/cursor":
+    case "palette/cursor": {
+      const next = Math.max(0, state.paletteCursor + action.delta);
       return {
         ...state,
-        paletteCursor: Math.max(0, state.paletteCursor + action.delta),
+        paletteCursor:
+          action.max !== undefined ? Math.min(action.max, next) : next,
       };
+    }
     case "tool/start": {
       const record: ToolRecord = { start: action.event };
       return {

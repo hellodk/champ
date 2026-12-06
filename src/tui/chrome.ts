@@ -4,6 +4,16 @@
  * real terminal.
  */
 
+import type { PermissionOperationalProfile } from "../observability/operational-status";
+
+export type TuiBreakpoint = "compact" | "standard" | "wide";
+
+export function layoutBreakpoint(columns: number): TuiBreakpoint {
+  if (columns < 80) return "compact";
+  if (columns < 120) return "standard";
+  return "wide";
+}
+
 export function truncateWithEllipsis(text: string, max: number): string {
   if (max <= 0) return "";
   if (text.length <= max) return text;
@@ -49,19 +59,154 @@ export function footerSegments({
   ];
 }
 
-/** Approval is explicit: only y/yes or n/no resolve the gate. */
+export interface HeaderLineInput {
+  columns: number;
+  workspace: string;
+  mode: string;
+  busy: boolean;
+  model: string;
+  session?: string;
+}
+
+/** Responsive header cells respecting <80 / 80-119 / 120+ breakpoints. */
+export function formatHeaderLine({
+  columns,
+  workspace,
+  mode,
+  busy,
+  model,
+  session,
+}: HeaderLineInput): { left: string; right: string } {
+  const bp = layoutBreakpoint(columns);
+  const usable = Math.max(20, columns - 2);
+  const stateLabel = busy ? "working" : "connected";
+  if (bp === "compact") {
+    const right = columns >= 56 ? "champ" : "";
+    const leftBudget = right ? Math.max(12, usable - right.length - 2) : usable;
+    const left = truncateWithEllipsis(
+      `${model} · ${mode} · ● ${stateLabel}`,
+      leftBudget,
+    );
+    return { left, right };
+  }
+  const sessionBudget = bp === "wide" ? 16 : 10;
+  const rightRaw = `${model}${session ? ` · ${truncateWithEllipsis(session, sessionBudget)}` : ""}`;
+  const rightBudget = Math.max(
+    12,
+    Math.floor(usable * (bp === "wide" ? 0.35 : 0.38)),
+  );
+  const right = truncateWithEllipsis(rightRaw, rightBudget);
+  const leftBudget = Math.max(16, usable - right.length - 2);
+  const wsBudget = Math.max(
+    10,
+    Math.min(
+      bp === "wide" ? 48 : 30,
+      leftBudget - mode.length - stateLabel.length - 13,
+    ),
+  );
+  const left = truncateWithEllipsis(
+    `champ  ${truncateWithEllipsis(workspace, wsBudget)}  ${mode}  ● ${stateLabel}`,
+    leftBudget,
+  );
+  return { left, right };
+}
+
+export interface ResponsiveFooterInput {
+  columns: number;
+  screen: string;
+  model: string;
+  provider: string;
+  mode: string;
+  verbosity: string;
+  contextPercent: number;
+}
+
+/** Responsive footer cells: hides secondary metadata below 80 columns. */
+export function formatResponsiveFooter({
+  columns,
+  screen,
+  model,
+  provider,
+  mode,
+  verbosity,
+  contextPercent,
+}: ResponsiveFooterInput): { left: string; right: string } {
+  const bp = layoutBreakpoint(columns);
+  const usable = Math.max(20, columns - 2);
+  const right =
+    bp === "compact"
+      ? screen === "chat"
+        ? "^P cmds  ^E det  ?"
+        : "Tab  ^P cmds  ?"
+      : screen === "chat"
+        ? "^P commands  ^E details  ? help"
+        : "Tab  ^P commands  ? help";
+  const leftBudget = Math.max(12, usable - right.length - 2);
+
+  if (bp === "compact") {
+    const parts = [model, provider].filter(Boolean);
+    return {
+      left: truncateWithEllipsis(parts.join(" · "), leftBudget),
+      right,
+    };
+  }
+
+  const parts = [model, provider].filter(Boolean);
+  if (screen === "chat") {
+    parts.push(mode);
+    if (bp === "wide") {
+      parts.push(`verbosity:${verbosity}`);
+    }
+  }
+  if (contextPercent > 0) {
+    parts.push(`ctx ${contextPercent}%`);
+  }
+  return {
+    left: truncateWithEllipsis(parts.join(" · "), leftBudget),
+    right,
+  };
+}
+
+/** Approval is explicit: only y/yes or n/no resolve the gate. Read-only blocks approval. */
 export function approvalDecision(
   input: string,
   _key: { return?: boolean; escape?: boolean } = {},
+  policyProfile?: PermissionOperationalProfile,
 ): true | false | null {
   const answer = input.trim().toLowerCase();
-  if (answer === "y" || answer === "yes") return true;
+  if (answer === "y" || answer === "yes") {
+    return policyProfile === "read-only" ? null : true;
+  }
   if (answer === "n" || answer === "no") return false;
   if (_key.escape) return false;
   return null;
 }
 
 export const APPROVAL_HINT = "[y] Approve · [n] Deny · default: Deny";
+
+export function approvalHintForPolicy(
+  policyProfile?: PermissionOperationalProfile,
+): string {
+  if (policyProfile === "read-only") {
+    return "[n] / [Esc] Deny · read-only policy blocks approval";
+  }
+  return APPROVAL_HINT;
+}
+
+export function approvalPolicySummary(
+  policyProfile?: PermissionOperationalProfile,
+): string {
+  switch (policyProfile) {
+    case "read-only":
+      return "read-only policy denies state-changing actions";
+    case "autonomous":
+      return "autonomous policy — explicit approval requested";
+    case "supervised":
+    case "default":
+    default:
+      return "supervised policy requires confirmation";
+  }
+}
 
 export type SetupField =
   | "name"

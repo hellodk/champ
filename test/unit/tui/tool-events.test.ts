@@ -116,4 +116,13 @@ describe("structured tool events", () => {
     );
     expect(detail.error).toBe("ENOENT");
   });
+
+  it("caps oversized detail fields when maxFieldChars is given without mutating full record", () => {
+    const detail = Object.fromEntries(
+      toolDetailLines(record, 40).map((line) => [line.label, line.value]),
+    );
+    expect(detail.output).toContain("chars truncated");
+    expect(detail.output.length).toBeLessThan(80);
+    expect(record.result?.output.length).toBeGreaterThan(200);
+  });
 });
