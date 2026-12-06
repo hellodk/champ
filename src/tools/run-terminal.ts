@@ -38,12 +38,8 @@ function getAdvancedSandbox(): AdvancedCommandSandbox {
   return advancedSandbox;
 }
 
-let defaultBackend: ExecutionBackend | undefined;
 function getDefaultBackend(): ExecutionBackend {
-  defaultBackend ??= createExecutionBackend(
-    executionBackendOptionsFromEnv(process.env),
-  );
-  return defaultBackend;
+  return createExecutionBackend(executionBackendOptionsFromEnv(process.env));
 }
 
 export const runTerminalTool: Tool = {
@@ -78,11 +74,13 @@ export const runTerminalTool: Tool = {
         : (context?.workspaceRoot ?? safeCwd());
     let tag = "UNSANDBOXED — runs with full user OS permissions";
     let isIsolated = false;
+    let networkRestricted = false;
     try {
       const backend = context?.executionBackend ?? getDefaultBackend();
       tag = formatIsolationPreviewTag(backend.isolation);
       isIsolated =
         backend.isolation.level === "os" && backend.isolation.verified;
+      networkRestricted = backend.isolation.networkRestricted ?? isIsolated;
     } catch {
       // If CHAMP_REQUIRE_OS_ISOLATION=1 and bwrap is missing, keep conservative label.
     }
@@ -93,10 +91,11 @@ export const runTerminalTool: Tool = {
       category: "shell",
       cwd,
       isolation: tag,
+      networkRestricted,
       ...(!isIsolated
         ? {
             warning:
-              "Runs without an OS sandbox; command inherits normal user permissions.",
+              "Runs without an OS sandbox; command inherits normal user permissions and network access is not restricted.",
           }
         : {}),
     };
@@ -194,6 +193,12 @@ export const runTerminalTool: Tool = {
 
     // Write combined output to shared buffer so @Terminal context can read it.
     terminalOutputBuffer.write(result.output);
+
+    const networkRestricted = result.isolation?.networkRestricted === true;
+    context.auditLog?.record(
+      "terminal_run",
+      `tool=run_terminal_cmd isolation=${result.isolation?.level ?? "unknown"} networkRestricted=${networkRestricted} exitCode=${result.exitCode ?? "null"}`,
+    );
 
     return {
       success: result.exitCode === 0 && !result.timedOut,

@@ -26,6 +26,8 @@ export interface ExecutionIsolation {
   verified: boolean;
   /** Honest report of whether memory/CPU/file-size limits can be enforced. */
   resourceLimits: "enforced" | "none";
+  /** Honest report of whether outbound network access is restricted. */
+  networkRestricted?: boolean;
   reason?: string;
 }
 
@@ -423,6 +425,11 @@ export interface LocalBackendOptions {
   spawn?: SpawnFn;
   commandExists?: CommandExistsFn;
   requireIsolation?: "none" | "os";
+  /**
+   * Explicit opt-in to run `allowNetwork: false` requests on the unsandboxed
+   * local backend when OS isolation is unavailable. Off by default (fail closed).
+   */
+  allowUnsandboxedNetworkFallback?: boolean;
 }
 
 export class LocalExecutionBackend implements ExecutionBackend {
@@ -433,6 +440,7 @@ export class LocalExecutionBackend implements ExecutionBackend {
   private readonly spawnFn: SpawnFn;
   private readonly commandExists?: CommandExistsFn;
   private readonly requireIsolation?: "none" | "os";
+  private readonly allowUnsandboxedNetworkFallback: boolean;
 
   constructor(opts: LocalBackendOptions = {}) {
     this.platform = opts.platform ?? process.platform;
@@ -440,6 +448,9 @@ export class LocalExecutionBackend implements ExecutionBackend {
     this.spawnFn = opts.spawn ?? spawn;
     this.commandExists = opts.commandExists;
     this.requireIsolation = opts.requireIsolation;
+    this.allowUnsandboxedNetworkFallback = Boolean(
+      opts.allowUnsandboxedNetworkFallback,
+    );
     this.isolation = {
       // A detached process group is not OS isolation: the child still has
       // ambient filesystem and credential access.
@@ -452,6 +463,7 @@ export class LocalExecutionBackend implements ExecutionBackend {
         commandAvailable(opts.commandExists, "prlimit", this.platform)
           ? "enforced"
           : "none",
+      networkRestricted: false,
       reason:
         "process-tree termination only; no filesystem, network or syscall isolation",
     };
@@ -466,6 +478,13 @@ export class LocalExecutionBackend implements ExecutionBackend {
         request.allowNetwork
           ? "OS isolation required but unavailable on non-isolated backend"
           : "cannot enforce allowNetwork: false on non-isolated backend when isolation is required",
+        this.isolation,
+      );
+    }
+
+    if (!request.allowNetwork && !this.allowUnsandboxedNetworkFallback) {
+      return failure(
+        "cannot enforce allowNetwork: false on unsandboxed local backend; set CHAMP_ALLOW_UNSANDBOXED_NETWORK=1 (or allowUnsandboxedNetworkFallback: true) to explicitly permit unsandboxed network access",
         this.isolation,
       );
     }
@@ -511,6 +530,7 @@ export class BubblewrapExecutionBackend implements ExecutionBackend {
   private readonly allowFallback: boolean;
   private readonly commandExists?: CommandExistsFn;
   private readonly requireIsolation?: "none" | "os";
+  private readonly allowUnsandboxedNetworkFallback: boolean;
 
   constructor(opts: BubblewrapBackendOptions = {}) {
     this.platform = opts.platform ?? process.platform;
@@ -519,6 +539,9 @@ export class BubblewrapExecutionBackend implements ExecutionBackend {
     this.allowFallback = opts.allowFallback ?? false;
     this.commandExists = opts.commandExists;
     this.requireIsolation = opts.requireIsolation;
+    this.allowUnsandboxedNetworkFallback = Boolean(
+      opts.allowUnsandboxedNetworkFallback,
+    );
     this.isolation = probeBubblewrap(this.platform, opts);
   }
 
@@ -539,6 +562,7 @@ export class BubblewrapExecutionBackend implements ExecutionBackend {
         spawn: this.spawnFn,
         commandExists: this.commandExists,
         requireIsolation: this.requireIsolation,
+        allowUnsandboxedNetworkFallback: this.allowUnsandboxedNetworkFallback,
       }).execute(request);
     }
 
@@ -593,7 +617,12 @@ export class BubblewrapExecutionBackend implements ExecutionBackend {
       shell: false,
       stdio: ["ignore", "pipe", "pipe"],
     });
-    return runChild(child, request, this.isolation, this.platform);
+    return runChild(
+      child,
+      request,
+      { ...this.isolation, networkRestricted: !request.allowNetwork },
+      this.platform,
+    );
   }
 }
 
@@ -606,6 +635,7 @@ function probeBubblewrap(
       level: "none",
       verified: false,
       resourceLimits: "none",
+      networkRestricted: false,
       reason: `bubblewrap is not supported on ${platform}`,
     };
   }
@@ -626,6 +656,7 @@ function probeBubblewrap(
       resourceLimits: commandAvailable(opts.commandExists, "prlimit")
         ? "enforced"
         : "none",
+      networkRestricted: false,
       reason: "bwrap binary not found",
     };
   }
@@ -643,6 +674,7 @@ function probeBubblewrap(
         resourceLimits: commandAvailable(opts.commandExists, "prlimit")
           ? "enforced"
           : "none",
+        networkRestricted: false,
         reason: "bwrap --version probe did not identify bubblewrap",
       };
     }
@@ -653,6 +685,7 @@ function probeBubblewrap(
       resourceLimits: commandAvailable(opts.commandExists, "prlimit")
         ? "enforced"
         : "none",
+      networkRestricted: false,
       reason: `bwrap version probe failed: ${err instanceof Error ? err.message : String(err)}`,
     };
   }
@@ -663,6 +696,7 @@ function probeBubblewrap(
     resourceLimits: commandAvailable(opts.commandExists, "prlimit")
       ? "enforced"
       : "none",
+    networkRestricted: true,
   };
 }
 
@@ -679,6 +713,8 @@ export function executionBackendOptionsFromEnv(
 ): ExecutionBackendOptions {
   return {
     requireIsolation: env.CHAMP_REQUIRE_OS_ISOLATION === "1" ? "os" : "none",
+    allowUnsandboxedNetworkFallback:
+      env.CHAMP_ALLOW_UNSANDBOXED_NETWORK === "1",
   };
 }
 
@@ -709,12 +745,12 @@ export function formatIsolationNotice(
   const detail = isolation.reason ?? isolation.mechanism ?? backendName;
   if (isolation.level === "os" && isolation.verified) {
     return (
-      `Execution backend: ${isolation.level} (${detail}, verified=true, resourceLimits=${isolation.resourceLimits}) ` +
+      `Execution backend: ${isolation.level} (${detail}, verified=true, resourceLimits=${isolation.resourceLimits}, networkRestricted=${isolation.networkRestricted ?? true}) ` +
       `— OS sandbox active (workspace-only writes, network disabled).`
     );
   }
   return (
-    `WARNING — UNSANDBOXED execution (${isolation.level}: ${detail}, verified=${isolation.verified}, resourceLimits=${isolation.resourceLimits}) ` +
+    `WARNING — UNSANDBOXED execution (${isolation.level}: ${detail}, verified=${isolation.verified}, resourceLimits=${isolation.resourceLimits}, networkRestricted=false) ` +
     `— NO workspace or network sandbox is active; commands run with your normal user OS permissions.`
   );
 }

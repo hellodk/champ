@@ -127,6 +127,12 @@ interface PlaywrightRoute {
   }): Promise<void>;
 }
 
+interface PlaywrightWebSocketRoute {
+  url(): string;
+  connectToServer(): unknown;
+  close(options?: { code?: number; reason?: string }): Promise<void>;
+}
+
 interface PlaywrightPage {
   goto(url: string): Promise<unknown>;
   screenshot(): Promise<Buffer | string>;
@@ -137,6 +143,10 @@ interface PlaywrightPage {
   route?(
     url: string,
     handler: (route: PlaywrightRoute) => Promise<void> | void,
+  ): Promise<void>;
+  routeWebSocket?(
+    url: string,
+    handler: (ws: PlaywrightWebSocketRoute) => Promise<void> | void,
   ): Promise<void>;
 }
 
@@ -395,6 +405,14 @@ function resolveOptions(
  * running the driver in an isolated container/network namespace with egress
  * firewall rules blocking RFC 1918, loopback, and link-local 169.254.0.0/16,
  * or routing browser traffic through an IP-pinning egress proxy).
+ */
+/**
+ * WebDriver-backed browser adapter.
+ *
+ * Residual network-policy limitation: external WebDriver servers manage their
+ * own browser process and DNS/TCP stack outside Champ's Node process, so Champ
+ * cannot intercept subresource sockets or pin DNS for WebDriver sessions.
+ * Pre-navigation URL validation still runs in `browser.ts`.
  */
 class WebDriverAdapter implements BrowserAdapter {
   readonly protocol: BrowserProtocol;
@@ -776,6 +794,22 @@ class PlaywrightAdapter implements BrowserAdapter {
         await route.abort("blockedbyclient");
       });
     }
+    if (typeof this.page.routeWebSocket === "function") {
+      await this.page.routeWebSocket("**/*", async (ws) => {
+        const wsUrl = ws.url();
+        if (!/^wss?:\/\//i.test(wsUrl)) {
+          await ws.close({ code: 1008, reason: "Blocked by network policy" });
+          return;
+        }
+        const httpEquivalent = wsUrl.replace(/^ws(s?):\/\//i, "http$1://");
+        const pinned = await this.resolveAndPinHost(httpEquivalent);
+        if (!pinned) {
+          await ws.close({ code: 1008, reason: "Blocked by network policy" });
+          return;
+        }
+        ws.connectToServer();
+      });
+    }
     return this.page;
   }
 
@@ -855,6 +889,14 @@ class PlaywrightAdapter implements BrowserAdapter {
  * `--host-resolver-rules` or running it inside a network-isolated container /
  * namespace with egress firewall rules blocking RFC 1918, loopback, and
  * link-local 169.254.0.0/16).
+ */
+/**
+ * External Chrome DevTools Protocol (CDP) browser adapter.
+ *
+ * Residual network-policy limitation: `CdpAdapter` attaches to an externally
+ * launched browser over WebSocket; Champ cannot control its launch-time
+ * `--host-resolver-rules` or OS network namespace unless the external browser
+ * is already sandboxed. Pre-navigation validation still runs in `browser.ts`.
  */
 class CdpAdapter implements BrowserAdapter {
   readonly protocol: BrowserProtocol = "cdp";

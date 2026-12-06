@@ -29,7 +29,10 @@ import type {
   ToolPreview,
 } from "../types";
 import { applyFileHunks, type FileHunk } from "../apply-file-hunks";
-import { resolveInWorkspace } from "../../utils/workspace-path";
+import {
+  resolveCanonicalInWorkspace,
+  resolveInWorkspace,
+} from "../../utils/workspace-path";
 import { atomicWriteFile } from "../../utils/atomic-write";
 import { formatNumberedLines } from "../../utils/line-numbering";
 import {
@@ -84,6 +87,8 @@ const SKIP_DIRS = new Set([
   ".champ",
 ]);
 
+/** Hard cap on directories traversed by a single `grep_search` / `file_search` call. */
+const MAX_DIRS_SCANNED = 20_000;
 /** Hard cap on files touched by a single `grep_search` / `file_search` call. */
 const MAX_FILES_SCANNED = 50_000;
 /** Hard cap on grep matches reported back to the model. */
@@ -668,6 +673,65 @@ export const headlessListDirectoryTool: Tool = {
 };
 
 // ---------------------------------------------------------------------------
+// Shared workspace file walker (no symlink traversal)
+// ---------------------------------------------------------------------------
+
+/**
+ * Walk regular files within `root` without following symlinks.
+ *
+ * Security policy: symlinks (both directory and file) are never followed
+ * during recursive search so traversal cannot escape the canonical workspace
+ * root or get trapped in symlink cycles. Canonical directory paths and a
+ * directory budget provide defence-in-depth against filesystem races.
+ */
+async function walkWorkspaceFiles(
+  root: string,
+  abortSignal: AbortSignal,
+  onFile: (fullPath: string, relPath: string) => Promise<boolean> | boolean,
+): Promise<void> {
+  if (!resolveCanonicalInWorkspace(root, root)) return;
+
+  const visitedDirs = new Set<string>();
+  const queue: string[] = [root];
+  let dirsScanned = 0;
+
+  while (queue.length > 0) {
+    if (abortSignal.aborted) break;
+    const dir = queue.pop()!;
+
+    const realDir = resolveCanonicalInWorkspace(root, dir);
+    if (!realDir || visitedDirs.has(realDir)) continue;
+    visitedDirs.add(realDir);
+    if (++dirsScanned > MAX_DIRS_SCANNED) break;
+
+    let entries: fs.Dirent[];
+    try {
+      entries = await fsp.readdir(dir, { withFileTypes: true });
+    } catch {
+      continue; // unreadable or vanished dir — skip, don't fail the search
+    }
+
+    for (const entry of entries) {
+      if (abortSignal.aborted) return;
+      if (entry.isSymbolicLink()) continue;
+
+      const full = path.join(dir, entry.name);
+      if (entry.isDirectory()) {
+        if (!SKIP_DIRS.has(entry.name)) queue.push(full);
+        continue;
+      }
+      if (!entry.isFile()) continue;
+
+      const rel = path.relative(root, full).split(path.sep).join("/");
+      if (rel.startsWith("..") || path.isAbsolute(rel)) continue;
+
+      const shouldContinue = await onFile(full, rel);
+      if (!shouldContinue) return;
+    }
+  }
+}
+
+// ---------------------------------------------------------------------------
 // grep_search
 // ---------------------------------------------------------------------------
 
@@ -727,56 +791,33 @@ export const headlessGrepSearchTool: Tool = {
     const matches: string[] = [];
     let truncated = false;
     let scanned = 0;
-    const queue: string[] = [root];
 
-    outer: while (queue.length > 0) {
-      if (context.abortSignal.aborted) break;
-      const dir = queue.pop()!;
+    await walkWorkspaceFiles(root, context.abortSignal, async (full, rel) => {
+      if (includeRe && !includeRe.test(rel)) return true;
+      if (excludeRe && excludeRe.test(rel)) return true;
+      if (++scanned > MAX_FILES_SCANNED) return false;
 
-      let entries: fs.Dirent[];
+      let text: string;
       try {
-        entries = await fsp.readdir(dir, { withFileTypes: true });
+        if (fs.statSync(full).size > MAX_GREP_FILE_BYTES) return true;
+        text = await fsp.readFile(full, "utf-8");
       } catch {
-        continue; // unreadable dir — skip, don't fail the search
+        return true;
       }
+      if (text.includes("\0")) return true; // binary
 
-      for (const entry of entries) {
-        if (context.abortSignal.aborted) break outer;
-        const full = path.join(dir, entry.name);
-
-        if (isDirectoryEntry(dir, entry)) {
-          if (!SKIP_DIRS.has(entry.name)) queue.push(full);
-          continue;
-        }
-        if (!entry.isFile()) continue;
-
-        const rel = path.relative(root, full).split(path.sep).join("/");
-        if (rel.startsWith("..")) continue;
-        if (includeRe && !includeRe.test(rel)) continue;
-        if (excludeRe && excludeRe.test(rel)) continue;
-        if (++scanned > MAX_FILES_SCANNED) break outer;
-
-        let text: string;
-        try {
-          if (fs.statSync(full).size > MAX_GREP_FILE_BYTES) continue;
-          text = await fsp.readFile(full, "utf-8");
-        } catch {
-          continue;
-        }
-        if (text.includes("\0")) continue; // binary
-
-        const lines = text.split("\n");
-        for (let i = 0; i < lines.length; i++) {
-          if (regex.test(lines[i])) {
-            matches.push(`${rel}:${i + 1}:${lines[i]}`);
-            if (matches.length >= MAX_GREP_RESULTS) {
-              truncated = true;
-              break outer;
-            }
+      const lines = text.split("\n");
+      for (let i = 0; i < lines.length; i++) {
+        if (regex.test(lines[i])) {
+          matches.push(`${rel}:${i + 1}:${lines[i]}`);
+          if (matches.length >= MAX_GREP_RESULTS) {
+            truncated = true;
+            return false;
           }
         }
       }
-    }
+      return true;
+    });
 
     if (matches.length === 0)
       return { success: true, output: "No matches found" };
@@ -826,38 +867,15 @@ export const headlessFileSearchTool: Tool = {
     const root = context.workspaceRoot;
     const found: string[] = [];
     let scanned = 0;
-    const queue: string[] = [root];
 
-    outer: while (queue.length > 0) {
-      if (context.abortSignal.aborted) break;
-      const dir = queue.pop()!;
-
-      let entries: fs.Dirent[];
-      try {
-        entries = await fsp.readdir(dir, { withFileTypes: true });
-      } catch {
-        continue;
+    await walkWorkspaceFiles(root, context.abortSignal, (_full, rel) => {
+      if (++scanned > MAX_FILES_SCANNED) return false;
+      if (rel.toLowerCase().includes(needle)) {
+        found.push(rel);
+        if (found.length >= MAX_FILE_SEARCH_RESULTS) return false;
       }
-
-      for (const entry of entries) {
-        if (context.abortSignal.aborted) break outer;
-        const full = path.join(dir, entry.name);
-
-        if (isDirectoryEntry(dir, entry)) {
-          if (!SKIP_DIRS.has(entry.name)) queue.push(full);
-          continue;
-        }
-        if (!entry.isFile()) continue;
-        if (++scanned > MAX_FILES_SCANNED) break outer;
-
-        const rel = path.relative(root, full).split(path.sep).join("/");
-        if (rel.startsWith("..")) continue;
-        if (rel.toLowerCase().includes(needle)) {
-          found.push(rel);
-          if (found.length >= MAX_FILE_SEARCH_RESULTS) break outer;
-        }
-      }
-    }
+      return true;
+    });
 
     if (found.length === 0) {
       return { success: true, output: `No files found matching "${query}"` };

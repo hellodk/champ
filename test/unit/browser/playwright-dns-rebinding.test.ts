@@ -12,6 +12,7 @@ import {
   type DnsLookupFn,
   type PinnedRequestFn,
 } from "@/tools/browser-adapters";
+import { resolvePublicHttpUrl } from "@/utils/url-guard";
 
 type RouteHandler = (route: {
   request(): {
@@ -29,12 +30,19 @@ type RouteHandler = (route: {
   }): Promise<void>;
 }) => Promise<void> | void;
 
+type WebSocketRouteHandler = (ws: {
+  url(): string;
+  connectToServer(): unknown;
+  close(options?: { code?: number; reason?: string }): Promise<void>;
+}) => Promise<void> | void;
+
 function makePlaywrightHarness(deps: {
   lookupDns?: DnsLookupFn;
   pinnedRequest?: PinnedRequestFn;
   browserName?: "chromium" | "firefox";
 }) {
   let registeredHandler: RouteHandler | undefined;
+  let registeredWsHandler: WebSocketRouteHandler | undefined;
   let currentUrl = "about:blank";
   const launch = vi.fn().mockImplementation(async () => ({
     newPage: vi.fn().mockResolvedValue({
@@ -43,6 +51,13 @@ function makePlaywrightHarness(deps: {
         .mockImplementation(async (_pat: string, handler: RouteHandler) => {
           registeredHandler = handler;
         }),
+      routeWebSocket: vi
+        .fn()
+        .mockImplementation(
+          async (_pat: string, handler: WebSocketRouteHandler) => {
+            registeredWsHandler = handler;
+          },
+        ),
       goto: vi.fn().mockImplementation(async (url: string) => {
         currentUrl = url;
         if (registeredHandler && /^https?:\/\//i.test(url)) {
@@ -85,6 +100,7 @@ function makePlaywrightHarness(deps: {
     adapter,
     launch,
     getHandler: () => registeredHandler!,
+    getWsHandler: () => registeredWsHandler!,
   };
 }
 
@@ -228,5 +244,85 @@ describe("Playwright DNS rebinding protection", () => {
       { address: "93.184.216.35", family: 4 },
       expect.any(Object),
     );
+  });
+
+  it("rejects mixed public and private DNS answers", async () => {
+    const lookupDns = vi.fn<DnsLookupFn>().mockResolvedValue([
+      { address: "93.184.216.34", family: 4 },
+      { address: "169.254.169.254", family: 4 },
+    ]);
+    const pinnedRequest = vi.fn<PinnedRequestFn>();
+
+    const { adapter, getHandler } = makePlaywrightHarness({
+      lookupDns,
+      pinnedRequest,
+    });
+
+    await adapter.navigate("about:blank");
+    const abort = vi.fn().mockResolvedValue(undefined);
+    await getHandler()({
+      request: () => ({ url: () => "https://mixed.example/data" }),
+      continue: vi.fn(),
+      abort,
+      fulfill: vi.fn(),
+    });
+
+    expect(abort).toHaveBeenCalledWith("blockedbyclient");
+    expect(pinnedRequest).not.toHaveBeenCalled();
+  });
+
+  it("blocks WebSocket connections to private or rebinding destinations and allows public ones", async () => {
+    const lookupDns = vi
+      .fn<DnsLookupFn>()
+      .mockResolvedValueOnce([{ address: "93.184.216.34", family: 4 }])
+      .mockResolvedValueOnce([{ address: "10.0.0.5", family: 4 }]);
+
+    const { adapter, getWsHandler } = makePlaywrightHarness({ lookupDns });
+    await adapter.navigate("about:blank");
+    const wsHandler = getWsHandler();
+
+    const publicConnect = vi.fn();
+    const publicClose = vi.fn().mockResolvedValue(undefined);
+    await wsHandler({
+      url: () => "wss://public.example/stream",
+      connectToServer: publicConnect,
+      close: publicClose,
+    });
+    expect(publicConnect).toHaveBeenCalledTimes(1);
+    expect(publicClose).not.toHaveBeenCalled();
+
+    const privateConnect = vi.fn();
+    const privateClose = vi.fn().mockResolvedValue(undefined);
+    await wsHandler({
+      url: () => "ws://internal.example/socket",
+      connectToServer: privateConnect,
+      close: privateClose,
+    });
+    expect(privateConnect).not.toHaveBeenCalled();
+    expect(privateClose).toHaveBeenCalledWith(
+      expect.objectContaining({ code: 1008 }),
+    );
+  });
+
+  it("blocks multicast, reserved, CGNAT, IPv4-compatible IPv6, and DNS timeouts", async () => {
+    for (const badIp of [
+      "http://224.0.0.1/",
+      "http://240.0.0.1/",
+      "http://100.100.100.200/latest/meta-data/",
+      "http://[::127.0.0.1]/",
+      "http://[ff02::1]/",
+    ]) {
+      const res = await resolvePublicHttpUrl(badIp);
+      expect(res.ok, badIp).toBe(false);
+    }
+
+    const timeoutRes = await resolvePublicHttpUrl("https://slow.example/", {
+      lookupFn: () => new Promise(() => {}),
+      timeoutMs: 25,
+    });
+    expect(timeoutRes.ok).toBe(false);
+    if (!timeoutRes.ok) {
+      expect(timeoutRes.reason).toMatch(/timed out/i);
+    }
   });
 });

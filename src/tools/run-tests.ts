@@ -21,12 +21,8 @@ import { safeCwd } from "../utils/safe-cwd";
 const MAX_OUTPUT_BYTES = 512 * 1024;
 const ENV_ALLOWLIST = ["PATH", "HOME", "LANG", "LC_ALL", "TMPDIR"];
 
-let defaultBackend: ExecutionBackend | undefined;
 function getDefaultBackend(): ExecutionBackend {
-  defaultBackend ??= createExecutionBackend(
-    executionBackendOptionsFromEnv(process.env),
-  );
-  return defaultBackend;
+  return createExecutionBackend(executionBackendOptionsFromEnv(process.env));
 }
 
 const NPM_UNCONFIGURED_TEST_SCRIPT = /no test specified/i;
@@ -207,8 +203,14 @@ export const runTestsTool: Tool = {
   getPreview(args: Record<string, unknown>, context?: ToolExecutionContext) {
     const pattern = args.pattern as string | undefined;
     let tag = "UNSANDBOXED — runs with full user OS permissions";
+    let isIsolated = false;
+    let networkRestricted = false;
     try {
-      tag = formatIsolationPreviewTag(getDefaultBackend().isolation);
+      const backend = context?.executionBackend ?? getDefaultBackend();
+      tag = formatIsolationPreviewTag(backend.isolation);
+      isIsolated =
+        backend.isolation.level === "os" && backend.isolation.verified;
+      networkRestricted = backend.isolation.networkRestricted ?? isIsolated;
     } catch {
       // Conservative label if strict OS isolation fails backend creation.
     }
@@ -227,8 +229,10 @@ export const runTestsTool: Tool = {
       category: "test_execution" as const,
       ...(context?.workspaceRoot ? { cwd: context.workspaceRoot } : {}),
       isolation: tag,
-      warning:
-        "Running tests executes project-defined scripts and code in the workspace.",
+      networkRestricted,
+      warning: isIsolated
+        ? "Running tests executes project-defined scripts and code in the workspace (network restricted)."
+        : "Running tests executes project-defined scripts and code in the workspace; network access is not restricted without an OS sandbox.",
     };
   },
 
@@ -292,6 +296,12 @@ export const runTestsTool: Tool = {
         if (stream === "stdout") context.reportProgress?.(text);
       },
     });
+
+    const networkRestricted = result.isolation?.networkRestricted === true;
+    context.auditLog?.record(
+      "terminal_run",
+      `tool=run_tests isolation=${result.isolation?.level ?? "unknown"} networkRestricted=${networkRestricted} exitCode=${result.exitCode ?? "null"}`,
+    );
 
     if (result.timedOut) {
       return {
