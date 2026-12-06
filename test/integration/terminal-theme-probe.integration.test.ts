@@ -64,33 +64,40 @@ async function buildChild(): Promise<string> {
   return outfile;
 }
 
-describe("OSC 11 probe over a real pseudo-terminal (#279)", () => {
-  it("consumes a BEL-terminated reply, restores modes, and leaks no bytes", async () => {
-    const childPath = await buildChild();
-    const child = spawn(
-      "script",
-      ["-qec", `${process.execPath} ${JSON.stringify(childPath)}`, "/dev/null"],
-      {
-        stdio: ["pipe", "pipe", "pipe"],
-        env: { ...process.env, TERM: "xterm-256color" },
-      },
-    );
-    const output = track(child);
+describe.skipIf(process.platform === "win32")(
+  "OSC 11 probe over a real pseudo-terminal (#279)",
+  () => {
+    it("consumes a BEL-terminated reply, restores modes, and leaks no bytes", async () => {
+      const childPath = await buildChild();
+      const child = spawn(
+        "script",
+        [
+          "-qec",
+          `${process.execPath} ${JSON.stringify(childPath)}`,
+          "/dev/null",
+        ],
+        {
+          stdio: ["pipe", "pipe", "pipe"],
+          env: { ...process.env, TERM: "xterm-256color" },
+        },
+      );
+      const output = track(child);
 
-    try {
-      await output.waitFor("READY");
-      // The query is written only after raw/no-echo mode is active. Waiting
-      // for it avoids racing the line discipline's echo of injected input.
-      await output.waitFor("\u001b]11;?\u001b\\");
-      child.stdin.write("\u001b]11;rgb:0000/0000/0000\u0007");
-      await output.waitFor("REPLY_NULL=");
+      try {
+        await output.waitFor("READY");
+        // The query is written only after raw/no-echo mode is active. Waiting
+        // for it avoids racing the line discipline's echo of injected input.
+        await output.waitFor("\u001b]11;?\u001b\\");
+        child.stdin.write("\u001b]11;rgb:0000/0000/0000\u0007");
+        await output.waitFor("REPLY_NULL=");
 
-      expect(output.normalized).toContain("THEME=dark");
-      expect(output.normalized).toContain("\nMODES_EQUAL=true");
-      expect(output.normalized).toContain("\nREPLY_NULL=false");
-      expect(output.normalized).not.toContain("rgb:");
-    } finally {
-      child.kill("SIGKILL");
-    }
-  }, 20000);
-});
+        expect(output.normalized).toContain("THEME=dark");
+        expect(output.normalized).toContain("\nMODES_EQUAL=true");
+        expect(output.normalized).toContain("\nREPLY_NULL=false");
+        expect(output.normalized).not.toContain("rgb:");
+      } finally {
+        child.kill("SIGKILL");
+      }
+    }, 20000);
+  },
+);

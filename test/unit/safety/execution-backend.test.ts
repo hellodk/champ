@@ -133,6 +133,129 @@ describe("LocalExecutionBackend", () => {
   });
 });
 
+describe("Windows shell fallback", () => {
+  function capturingSpawn(captured: { cmd?: string; args?: string[] }) {
+    return ((cmd: string, args: string[]) => {
+      captured.cmd = cmd;
+      captured.args = args;
+      const child = new EventEmitter() as EventEmitter & {
+        stdout: EventEmitter;
+        stderr: EventEmitter;
+        pid: number;
+        kill: () => boolean;
+      };
+      child.stdout = new EventEmitter();
+      child.stderr = new EventEmitter();
+      child.pid = 1;
+      child.kill = () => true;
+      setImmediate(() => {
+        child.stdout.emit("data", Buffer.from("ok"));
+        child.emit("close", 0, null);
+      });
+      return child as never;
+    }) as never;
+  }
+
+  it("uses bash on win32 when bash is available", async () => {
+    const captured: { cmd?: string; args?: string[] } = {};
+    const backend = new LocalExecutionBackend({
+      platform: "win32",
+      commandExists: (name) => name === "bash",
+      spawn: capturingSpawn(captured),
+    });
+    await backend.execute(
+      request({ argv: undefined, command: "echo hi", shell: "bash" }),
+    );
+    expect(captured.cmd).toBe("bash");
+    expect(captured.args).toEqual(["-c", "echo hi"]);
+  });
+
+  it("falls back to powershell on win32 when bash is absent", async () => {
+    const captured: { cmd?: string; args?: string[] } = {};
+    const backend = new LocalExecutionBackend({
+      platform: "win32",
+      commandExists: (name) => name === "powershell" || name === "cmd",
+      spawn: capturingSpawn(captured),
+    });
+    await backend.execute(
+      request({ argv: undefined, command: "Write-Output hi", shell: "bash" }),
+    );
+    expect(captured.cmd).toBe("powershell");
+    expect(captured.args).toEqual([
+      "-NoProfile",
+      "-NonInteractive",
+      "-Command",
+      "Write-Output hi",
+    ]);
+  });
+
+  it("falls back to cmd on win32 when bash and powershell are absent", async () => {
+    const captured: { cmd?: string; args?: string[] } = {};
+    const backend = new LocalExecutionBackend({
+      platform: "win32",
+      commandExists: (name) => name === "cmd",
+      spawn: capturingSpawn(captured),
+    });
+    await backend.execute(
+      request({ argv: undefined, command: "echo hi", shell: "sh" }),
+    );
+    expect(captured.cmd).toBe("cmd");
+    expect(captured.args).toEqual(["/d", "/c", "echo hi"]);
+  });
+
+  it("supports explicit powershell and cmd shells", async () => {
+    const captured: { cmd?: string; args?: string[] } = {};
+    const backend = new LocalExecutionBackend({
+      platform: "win32",
+      commandExists: () => true,
+      spawn: capturingSpawn(captured),
+    });
+    await backend.execute(
+      request({ argv: undefined, command: "Get-Date", shell: "powershell" }),
+    );
+    expect(captured.cmd).toBe("powershell");
+    expect(captured.args).toEqual([
+      "-NoProfile",
+      "-NonInteractive",
+      "-Command",
+      "Get-Date",
+    ]);
+
+    await backend.execute(
+      request({ argv: undefined, command: "dir", shell: "cmd" }),
+    );
+    expect(captured.cmd).toBe("cmd");
+    expect(captured.args).toEqual(["/d", "/c", "dir"]);
+  });
+
+  it("does not fall back to powershell on linux when bash is requested", async () => {
+    const captured: { cmd?: string; args?: string[] } = {};
+    const backend = new LocalExecutionBackend({
+      platform: "linux",
+      commandExists: (name) => name === "powershell",
+      spawn: capturingSpawn(captured),
+    });
+    await backend.execute(
+      request({ argv: undefined, command: "echo hi", shell: "bash" }),
+    );
+    expect(captured.cmd).toBe("bash");
+    expect(captured.args).toEqual(["-c", "echo hi"]);
+  });
+
+  it("rejects unsupported shell values", async () => {
+    const backend = new LocalExecutionBackend({ platform: "win32" });
+    const result = await backend.execute(
+      request({
+        argv: undefined,
+        command: "echo hi",
+        shell: "zsh" as never,
+      }),
+    );
+    expect(result.exitCode).not.toBe(0);
+    expect(result.output).toMatch(/unsupported shell/i);
+  });
+});
+
 describe("BubblewrapExecutionBackend", () => {
   it("only advertises OS isolation after a successful bwrap probe", () => {
     const unavailable = new BubblewrapExecutionBackend({

@@ -123,24 +123,40 @@ export function validatePublicHttpUrl(raw: string): UrlGuardResult {
   return { ok: true, url: raw };
 }
 
-export async function validatePublicHttpUrlAsync(
+export type UrlResolveResult =
+  | {
+      ok: true;
+      url: string;
+      hostname: string;
+      addresses: Array<{ address: string; family: number }>;
+    }
+  | { ok: false; reason: string };
+
+export async function resolvePublicHttpUrl(
   raw: string,
   options?: {
     lookupFn?: (
       hostname: string,
     ) => Promise<Array<{ address: string; family: number }>>;
   },
-): Promise<UrlGuardResult> {
+): Promise<UrlResolveResult> {
   const syncResult = validatePublicHttpUrl(raw);
   if (!syncResult.ok) return syncResult;
 
   try {
     const parsed = new URL(raw);
     const hostname = parsed.hostname;
+    const bare = hostname.startsWith("[") ? hostname.slice(1, -1) : hostname;
+    const ipFamily = net.isIP(bare);
 
     // If hostname is already an IP literal, the sync validation already verified its ranges
-    if (net.isIP(hostname)) {
-      return syncResult;
+    if (ipFamily) {
+      return {
+        ok: true,
+        url: raw,
+        hostname: hostname.toLowerCase(),
+        addresses: [{ address: bare, family: ipFamily }],
+      };
     }
 
     const lookupFn =
@@ -151,6 +167,13 @@ export async function validatePublicHttpUrlAsync(
       });
 
     const addresses = await lookupFn(hostname);
+    if (addresses.length === 0) {
+      return {
+        ok: false,
+        reason: `Could not resolve hostname "${raw}": no addresses returned`,
+      };
+    }
+
     for (const record of addresses) {
       if (record.family === 4) {
         const label = ipv4RangeLabel(record.address);
@@ -170,6 +193,13 @@ export async function validatePublicHttpUrlAsync(
         }
       }
     }
+
+    return {
+      ok: true,
+      url: raw,
+      hostname: hostname.toLowerCase(),
+      addresses,
+    };
   } catch (err) {
     const message = err instanceof Error ? err.message : String(err);
     return {
@@ -177,6 +207,17 @@ export async function validatePublicHttpUrlAsync(
       reason: `Could not resolve hostname "${raw}": ${message}`,
     };
   }
+}
 
-  return syncResult;
+export async function validatePublicHttpUrlAsync(
+  raw: string,
+  options?: {
+    lookupFn?: (
+      hostname: string,
+    ) => Promise<Array<{ address: string; family: number }>>;
+  },
+): Promise<UrlGuardResult> {
+  const resolved = await resolvePublicHttpUrl(raw, options);
+  if (!resolved.ok) return resolved;
+  return { ok: true, url: resolved.url };
 }

@@ -17,7 +17,10 @@ import type { ResponseCache } from "../providers/response-cache";
 import type { ToolRegistry } from "../tools/registry";
 import type { ToolExecutionContext } from "../tools/types";
 import type { MetricsCollector } from "../observability/metrics-collector";
-import { ContextWindowManager } from "../providers/context-manager";
+import {
+  ContextWindowManager,
+  isContextOverflowOrMemoryError,
+} from "../providers/context-manager";
 import { createContextSummariser } from "../providers/context-summariser";
 import { truncateToolOutput } from "../utils/tool-output-budget";
 import { SecretScanner } from "../safety/secret-scanner";
@@ -207,86 +210,153 @@ export class ToolCallingLoop {
           }
         }
 
+        toolsAllowed = iteration < this.maxIterations;
+        const chatTools =
+          toolsAllowed && toolDefs.length > 0
+            ? toolDefs
+            : toolsAllowed
+              ? []
+              : undefined;
+        const estimateToolsOption =
+          chatTools && chatTools.length > 0 ? { tools: chatTools } : undefined;
+
         // Fit the growing history into the provider's window before every call
         // (#138): the loop re-sends everything each iteration, and a couple of
         // large tool results can overflow a small local model's window before
         // the iteration cap is reached.
-        const fitted = await contextManager.fitWithSummary(
+        let fitted = await contextManager.fitWithSummary(
           history,
           createContextSummariser(this.provider, this.context.abortSignal),
+          estimateToolsOption,
         );
         // Compaction replaced the dropped prefix with a summary, so `fitted` is
         // no longer a prefix of the next iteration's history. Any measurement
         // taken now would be stale, so none is recorded (AC 3).
-        const compacted = fitted.length < history.length;
+        let compacted = fitted.length < history.length;
 
-        toolsAllowed = iteration < this.maxIterations;
-        const stream = this.provider.chat(fitted, {
-          tools:
-            toolsAllowed && toolDefs.length > 0
-              ? toolDefs
-              : toolsAllowed
-                ? []
-                : undefined,
-          abortSignal: this.context.abortSignal,
-          // Deterministic decode profile for tool turns (ticket #120).
-          taskHint: "toolcall",
-        });
+        let overflowRetries = 0;
+        const MAX_OVERFLOW_RETRIES = 1;
+        while (true) {
+          let iterEmitted = false;
+          let retryCompacted = false;
+          iterError = undefined;
+          const stream = this.provider.chat(fitted, {
+            tools: chatTools,
+            abortSignal: this.context.abortSignal,
+            // Deterministic decode profile for tool turns (ticket #120).
+            taskHint: "toolcall",
+          });
 
-        for await (const delta of stream) {
-          if (delta.type === "text" && delta.text) {
-            iterText += delta.text;
-            onChunk?.(delta.text);
-          } else if (delta.type === "tool_call_start" && delta.toolCall) {
-            const id =
-              delta.toolCall.id ??
-              `call_${Date.now()}_${openToolCalls.size + finishedToolCallIds.size}`;
-            const name = delta.toolCall.name;
-            // Arguments may be fully populated in the start delta (Ollama native)
-            // or accumulated via tool_call_delta (Claude / OpenAI)
-            const startArgs = delta.toolCall.arguments;
-            if (startArgs && Object.keys(startArgs).length > 0) {
-              if (!finishedToolCallIds.has(id)) {
-                finishedToolCallIds.add(id);
-                openToolCalls.delete(id);
-                pendingToolCalls.push({ id, name, args: startArgs });
+          try {
+            for await (const delta of stream) {
+              if (delta.type === "text" && delta.text) {
+                iterEmitted = true;
+                iterText += delta.text;
+                onChunk?.(delta.text);
+              } else if (delta.type === "tool_call_start" && delta.toolCall) {
+                iterEmitted = true;
+                const id =
+                  delta.toolCall.id ??
+                  `call_${Date.now()}_${openToolCalls.size + finishedToolCallIds.size}`;
+                const name = delta.toolCall.name;
+                // Arguments may be fully populated in the start delta (Ollama native)
+                // or accumulated via tool_call_delta (Claude / OpenAI)
+                const startArgs = delta.toolCall.arguments;
+                if (startArgs && Object.keys(startArgs).length > 0) {
+                  if (!finishedToolCallIds.has(id)) {
+                    finishedToolCallIds.add(id);
+                    openToolCalls.delete(id);
+                    pendingToolCalls.push({ id, name, args: startArgs });
+                  }
+                } else if (!finishedToolCallIds.has(id)) {
+                  const existing = openToolCalls.get(id);
+                  openToolCalls.set(id, {
+                    id,
+                    name: name || existing?.name || "",
+                    args: existing?.args ?? "",
+                  });
+                }
+              } else if (delta.type === "tool_call_delta") {
+                const slot = openToolCalls.get(delta.toolCallId);
+                if (slot) slot.args += delta.argumentsDelta ?? "";
+              } else if (delta.type === "tool_call_end") {
+                if (delta.toolCallId) {
+                  const slot = openToolCalls.get(delta.toolCallId);
+                  if (slot) sealToolCall(slot.id, slot.name, slot.args);
+                } else {
+                  for (const slot of [...openToolCalls.values()]) {
+                    sealToolCall(slot.id, slot.name, slot.args);
+                  }
+                }
+              } else if (delta.type === "error") {
+                if (
+                  !iterEmitted &&
+                  isContextOverflowOrMemoryError(delta.error) &&
+                  overflowRetries < MAX_OVERFLOW_RETRIES
+                ) {
+                  const nextFitted = await contextManager.compactForRetry(
+                    fitted,
+                    createContextSummariser(
+                      this.provider,
+                      this.context.abortSignal,
+                    ),
+                    estimateToolsOption,
+                  );
+                  if (nextFitted) {
+                    fitted = nextFitted;
+                    compacted = true;
+                    overflowRetries += 1;
+                    retryCompacted = true;
+                    break;
+                  }
+                }
+                iterError = delta.error;
+              } else if (delta.type === "done") {
+                if (delta.usage) {
+                  iterInputTokens = delta.usage.inputTokens ?? 0;
+                  iterOutputTokens = delta.usage.outputTokens ?? 0;
+                  // Anchor the next fit on the provider's authoritative prompt token
+                  // count for the prefix it just saw (#137). Only usable when the
+                  // request was not compacted, so the prefix still describes the
+                  // growing history.
+                  if (!compacted) {
+                    contextManager.recordUsage(
+                      fitted,
+                      iterInputTokens,
+                      estimateToolsOption,
+                    );
+                  }
+                }
+                break;
               }
-            } else if (!finishedToolCallIds.has(id)) {
-              const existing = openToolCalls.get(id);
-              openToolCalls.set(id, {
-                id,
-                name: name || existing?.name || "",
-                args: existing?.args ?? "",
-              });
             }
-          } else if (delta.type === "tool_call_delta") {
-            const slot = openToolCalls.get(delta.toolCallId);
-            if (slot) slot.args += delta.argumentsDelta ?? "";
-          } else if (delta.type === "tool_call_end") {
-            if (delta.toolCallId) {
-              const slot = openToolCalls.get(delta.toolCallId);
-              if (slot) sealToolCall(slot.id, slot.name, slot.args);
-            } else {
-              for (const slot of [...openToolCalls.values()]) {
-                sealToolCall(slot.id, slot.name, slot.args);
+          } catch (err) {
+            const errMsg = err instanceof Error ? err.message : String(err);
+            if (
+              !iterEmitted &&
+              isContextOverflowOrMemoryError(errMsg) &&
+              overflowRetries < MAX_OVERFLOW_RETRIES
+            ) {
+              const nextFitted = await contextManager.compactForRetry(
+                fitted,
+                createContextSummariser(
+                  this.provider,
+                  this.context.abortSignal,
+                ),
+                estimateToolsOption,
+              );
+              if (nextFitted) {
+                fitted = nextFitted;
+                compacted = true;
+                overflowRetries += 1;
+                retryCompacted = true;
               }
             }
-          } else if (delta.type === "error") {
-            iterError = delta.error;
-          } else if (delta.type === "done") {
-            if (delta.usage) {
-              iterInputTokens = delta.usage.inputTokens ?? 0;
-              iterOutputTokens = delta.usage.outputTokens ?? 0;
-              // Anchor the next fit on the provider's authoritative prompt token
-              // count for the prefix it just saw (#137). Only usable when the
-              // request was not compacted, so the prefix still describes the
-              // growing history.
-              if (!compacted) {
-                contextManager.recordUsage(fitted, iterInputTokens);
-              }
+            if (!retryCompacted) {
+              throw err;
             }
-            break;
           }
+          if (!retryCompacted) break;
         }
         for (const slot of openToolCalls.values()) {
           sealToolCall(slot.id, slot.name, slot.args);

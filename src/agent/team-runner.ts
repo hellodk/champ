@@ -39,7 +39,13 @@ import {
   DEFAULT_PERMISSION_PROFILE,
   strictestPermissionProfile,
 } from "../policy/profiles";
-import { WorktreeManager, type WorktreeHandle } from "./delegation/safety";
+import {
+  OwnershipRegistry,
+  WorktreeManager,
+  type WorktreeHandle,
+} from "./delegation/safety";
+import { StagedEdits } from "./staged-edits";
+import { MUTATING_TEAM_TOOLS } from "../cli/team-ownership";
 
 export type TeamRunEvent =
   | { type: "state_update"; state: TeamRunState }
@@ -78,7 +84,11 @@ function isValidSpawnRequest(value: unknown): value is SpawnRequest {
     (request.tools === undefined ||
       (Array.isArray(request.tools) &&
         request.tools.every((tool) => typeof tool === "string"))) &&
-    (request.outputKey === undefined || typeof request.outputKey === "string")
+    (request.outputKey === undefined ||
+      typeof request.outputKey === "string") &&
+    (request.owns === undefined ||
+      (Array.isArray(request.owns) &&
+        request.owns.every((p) => typeof p === "string")))
   );
 }
 
@@ -144,22 +154,62 @@ interface CheckpointManifest {
 
 /** Serialize manifest updates so parallel agents get distinct sequences. */
 const checkpointLocks = new Map<string, Promise<unknown>>();
+/** Serialize staged edit flushes per run so conflict checks are atomic. */
+const flushLocks = new Map<string, Promise<unknown>>();
 
-function withCheckpointLock<T>(key: string, fn: () => Promise<T>): Promise<T> {
-  const previous = checkpointLocks.get(key) ?? Promise.resolve();
+function withSerialLock<T>(
+  locks: Map<string, Promise<unknown>>,
+  key: string,
+  fn: () => Promise<T>,
+): Promise<T> {
+  const previous = locks.get(key) ?? Promise.resolve();
   const run = previous.then(fn, fn);
   const stored: Promise<unknown> = run.then(
     (value) => {
-      if (checkpointLocks.get(key) === stored) checkpointLocks.delete(key);
+      if (locks.get(key) === stored) locks.delete(key);
       return value;
     },
     (err) => {
-      if (checkpointLocks.get(key) === stored) checkpointLocks.delete(key);
+      if (locks.get(key) === stored) locks.delete(key);
       throw err;
     },
   );
-  checkpointLocks.set(key, stored);
+  locks.set(key, stored);
   return stored as Promise<T>;
+}
+
+function withCheckpointLock<T>(key: string, fn: () => Promise<T>): Promise<T> {
+  return withSerialLock(checkpointLocks, key, fn);
+}
+
+function withFlushLock<T>(key: string, fn: () => Promise<T>): Promise<T> {
+  return withSerialLock(flushLocks, key, fn);
+}
+
+const MUTATING_PATH_ARG_KEYS = [
+  "filePath",
+  "file_path",
+  "path",
+  "targetPath",
+  "filename",
+] as const;
+
+function extractMutatingTargetPath(
+  toolName: string,
+  args: Record<string, unknown>,
+  workspaceRoot: string,
+): string | undefined {
+  if (!MUTATING_TEAM_TOOLS.has(toolName)) return undefined;
+  for (const key of MUTATING_PATH_ARG_KEYS) {
+    const raw = args[key];
+    if (typeof raw === "string" && raw.trim().length > 0) {
+      const resolved = path.resolve(workspaceRoot, raw.trim());
+      const rel = path.relative(workspaceRoot, resolved).replace(/\\/g, "/");
+      if (rel && !rel.startsWith("..")) return rel;
+      return resolved.replace(/\\/g, "/");
+    }
+  }
+  return undefined;
 }
 
 function snapshotChecksum(snapshot: Record<string, unknown>): string {
@@ -552,6 +602,10 @@ export class TeamRunner {
     );
     const filesChanged: string[] = [];
     const worktreeDiffs: Record<string, string> = {};
+    const ownership = new OwnershipRegistry();
+    const fileOwnership: Record<string, string[]> = {
+      ...(team.fileOwnership ?? {}),
+    };
 
     const buildState = (
       status: TeamRunState["status"] = "running",
@@ -744,24 +798,6 @@ export class TeamRunner {
                 (effectiveModel || effectiveProvider.config.model);
               agentState.provider = effectiveProvider.name;
 
-              // Build scoped tool registry for this agent. Copy middleware
-              // (audit, and anything else registered on the parent) with the tools,
-              // plus a telemetry hook to track the active tool invocation.
-              let scopedRegistry: ToolRegistry | undefined;
-              if (agentDef.tools.length > 0) {
-                scopedRegistry = toolRegistry.scoped(agentDef.tools);
-                scopedRegistry.use(async (ctx, next) => {
-                  agentState.currentTool = ctx.toolName;
-                  emit();
-                  try {
-                    return await next();
-                  } finally {
-                    agentState.currentTool = undefined;
-                    emit();
-                  }
-                });
-              }
-
               const effectiveAgentProfile = strictestPermissionProfile(
                 options.permissionProfile ?? DEFAULT_PERMISSION_PROFILE,
                 team.agentPermissions?.[agentDef.id],
@@ -771,6 +807,73 @@ export class TeamRunner {
                 team.execution.isolatedWorktree ||
                 team.agentIsolation?.[agentDef.id],
               );
+
+              // Claim declared file ownership before starting parallel work in
+              // the shared workspace so overlapping agents fail closed.
+              let ownershipClaimed = false;
+              if (!useIsolatedWorktree) {
+                const declaredPaths = fileOwnership[agentDef.id];
+                if (declaredPaths && declaredPaths.length > 0) {
+                  try {
+                    ownership.claim(agentDef.id, declaredPaths, "exclusive");
+                    ownershipClaimed = true;
+                  } catch (err) {
+                    const msg =
+                      err instanceof Error ? err.message : String(err);
+                    agentState.status = "failed";
+                    agentState.output = msg;
+                    agentState.validationWarnings.push(msg);
+                    agentState.endTime = Date.now();
+                    hasIncomplete = true;
+                    emit();
+                    return;
+                  }
+                }
+              }
+
+              // Build scoped tool registry for this agent. Copy middleware
+              // (audit, and anything else registered on the parent) with the tools,
+              // plus runtime ownership locking and telemetry hooks.
+              let scopedRegistry: ToolRegistry | undefined;
+              if (agentDef.tools.length > 0) {
+                scopedRegistry = toolRegistry.scoped(agentDef.tools);
+                scopedRegistry.use(async (ctx, next) => {
+                  agentState.currentTool = ctx.toolName;
+                  emit();
+                  try {
+                    if (!useIsolatedWorktree) {
+                      const targetPath = extractMutatingTargetPath(
+                        ctx.toolName,
+                        ctx.args,
+                        ctx.context.workspaceRoot || workspaceRoot,
+                      );
+                      if (targetPath) {
+                        const existing = ownership.claimsFor(agentDef.id);
+                        const nextPaths = existing.includes(targetPath)
+                          ? existing
+                          : [...existing, targetPath];
+                        try {
+                          ownership.claim(agentDef.id, nextPaths, "exclusive");
+                          ownershipClaimed = true;
+                        } catch (err) {
+                          const msg =
+                            err instanceof Error ? err.message : String(err);
+                          agentState.validationWarnings.push(msg);
+                          return {
+                            success: false,
+                            output: msg,
+                          };
+                        }
+                      }
+                    }
+                    return await next();
+                  } finally {
+                    agentState.currentTool = undefined;
+                    emit();
+                  }
+                });
+              }
+
               let worktreeHandle: WorktreeHandle | undefined;
               if (useIsolatedWorktree) {
                 if (!options.workspaceRoot) {
@@ -860,6 +963,14 @@ export class TeamRunner {
                     timeoutMs,
                   );
 
+                  // Create a per-attempt StagedEdits buffer so concurrent agents
+                  // verify disk state atomically before flushing their edits.
+                  const agentStagedEdits = new StagedEdits();
+                  const attemptExecutionContext: TeamExecutionContext = {
+                    ...effectiveExecutionContext,
+                    stagedEdits: agentStagedEdits,
+                  };
+
                   // Create a per-attempt agent wired to the timeout's abort signal
                   // so that AbortController.abort() cascades into ToolCallingLoop
                   const agent = new TeamAgent(
@@ -890,7 +1001,7 @@ export class TeamRunner {
                     options.auditLog,
                     effectiveAgentProfile,
                     options.maxIterations,
-                    effectiveExecutionContext,
+                    attemptExecutionContext,
                     teamTokenBudget,
                   );
 
@@ -982,11 +1093,48 @@ export class TeamRunner {
 
                   if (output.success) {
                     if (output.status === "partial") {
+                      agentStagedEdits.clear();
                       agentState.status = "partial";
                       hasIncomplete = true;
                       emit();
                       return;
                     }
+
+                    if (agentStagedEdits.size() > 0) {
+                      try {
+                        const flushed = await withFlushLock(runId, () =>
+                          agentStagedEdits.flush(timeoutController.signal),
+                        );
+                        for (const change of flushed) {
+                          if (!filesChanged.includes(change.relativePath)) {
+                            filesChanged.push(change.relativePath);
+                          }
+                          attemptExecutionContext.editReviewTracker?.record({
+                            path: change.relativePath,
+                            oldContent: change.oldContent,
+                            newContent: change.newContent,
+                          });
+                        }
+                      } catch (flushErr) {
+                        agentStagedEdits.clear();
+                        const msg =
+                          flushErr instanceof Error
+                            ? flushErr.message
+                            : String(flushErr);
+                        agentState.validationWarnings.push(msg);
+                        output = {
+                          success: false,
+                          output: `Agent "${agentDef.id}" staged edits conflict: ${msg}`,
+                          error: msg,
+                        };
+                        agentState.output = output.output;
+                      }
+                    }
+                  } else {
+                    agentStagedEdits.clear();
+                  }
+
+                  if (output.success) {
                     agentState.status = "done";
 
                     if (team.execution.checkpoints) {
@@ -1099,6 +1247,9 @@ export class TeamRunner {
                 hasIncomplete = true;
                 emit();
               } finally {
+                if (ownershipClaimed) {
+                  ownership.release(agentDef.id);
+                }
                 if (worktreeHandle) {
                   let diffCaptured = false;
                   try {
@@ -1239,6 +1390,9 @@ export class TeamRunner {
 
           // Accept the spawned agent
           allAgents.push(newAgentDef);
+          if (request.owns && request.owns.length > 0) {
+            fileOwnership[request.id] = [...request.owns];
+          }
           spawnedCount++;
           newAgentsThisGroup++;
 

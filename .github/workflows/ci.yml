@@ -55,8 +55,12 @@ jobs:
       - run: pnpm run test:unit
 
   integration-tests:
-    name: Integration Tests
-    runs-on: ubuntu-latest
+    name: Integration Tests (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
     steps:
       - uses: actions/checkout@v4
       - uses: pnpm/action-setup@v4
@@ -68,13 +72,26 @@ jobs:
       - run: pnpm install --frozen-lockfile
       - run: pnpm run test:integration
 
+  integration-status:
+    name: Integration Tests
+    needs: integration-tests
+    if: always()
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check matrix result
+        run: |
+          if [[ "${{ needs['integration-tests'].result }}" != "success" ]]; then
+            echo "one or more Integration matrix jobs failed"
+            exit 1
+          fi
+
   e2e-tests:
     name: E2E Tests (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-latest]
+        os: [ubuntu-latest, macos-latest, windows-latest]
     steps:
       - uses: actions/checkout@v4
       - uses: pnpm/action-setup@v4
@@ -85,6 +102,9 @@ jobs:
           cache: pnpm
       - run: pnpm install --frozen-lockfile
       - run: pnpm exec playwright install --with-deps chromium
+        if: runner.os != 'Windows'
+      - run: pnpm exec playwright install chromium
+        if: runner.os == 'Windows'
       - run: pnpm run test:e2e
 
   # Branch protection requires the "E2E Tests" context. The matrix renames its

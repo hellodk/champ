@@ -6,7 +6,13 @@
  * extension and CLI ship no browser binary and no mandatory browser package.
  */
 
-import { validatePublicHttpUrlAsync } from "../utils/url-guard";
+import * as http from "http";
+import * as https from "https";
+import {
+  resolvePublicHttpUrl,
+  validatePublicHttpUrl,
+  validatePublicHttpUrlAsync,
+} from "../utils/url-guard";
 
 const PLAYWRIGHT_MODULE = "playwright";
 const W3C_ELEMENT_KEY = "element-6066-11e4-a52e-4f735466cecf";
@@ -72,10 +78,30 @@ export interface CdpSocket {
 
 export type WebSocketFactory = (url: string) => CdpSocket;
 
+export type DnsLookupFn = (
+  hostname: string,
+) => Promise<Array<{ address: string; family: number }>>;
+
+export type PinnedRequestFn = (
+  url: string,
+  pinned: { address: string; family: number },
+  init: {
+    method: string;
+    headers: Record<string, string>;
+    body?: Buffer;
+  },
+) => Promise<{
+  status: number;
+  headers: Record<string, string>;
+  body: Buffer;
+}>;
+
 export interface BrowserAdapterDeps {
   fetch?: FetchLike;
   webSocket?: WebSocketFactory;
   importPlaywright?: () => Promise<unknown>;
+  lookupDns?: DnsLookupFn;
+  pinnedRequest?: PinnedRequestFn;
 }
 
 export interface BrowserRuntimeStatus {
@@ -83,6 +109,22 @@ export interface BrowserRuntimeStatus {
   endpoint: string;
   ok: boolean;
   message: string;
+}
+
+interface PlaywrightRoute {
+  request(): {
+    url(): string;
+    method?(): string;
+    headers?(): Record<string, string>;
+    postDataBuffer?(): Buffer | null;
+  };
+  continue(): Promise<void>;
+  abort(errorCode?: string): Promise<void>;
+  fulfill?(response: {
+    status?: number;
+    headers?: Record<string, string>;
+    body?: Buffer | string;
+  }): Promise<void>;
 }
 
 interface PlaywrightPage {
@@ -94,11 +136,7 @@ interface PlaywrightPage {
   url?(): string;
   route?(
     url: string,
-    handler: (route: {
-      request(): { url(): string };
-      continue(): Promise<void>;
-      abort(errorCode?: string): Promise<void>;
-    }) => Promise<void> | void,
+    handler: (route: PlaywrightRoute) => Promise<void> | void,
   ): Promise<void>;
 }
 
@@ -108,7 +146,10 @@ interface PlaywrightBrowser {
 }
 
 interface PlaywrightBrowserType {
-  launch(options: { headless: boolean }): Promise<PlaywrightBrowser>;
+  launch(options: {
+    headless: boolean;
+    args?: string[];
+  }): Promise<PlaywrightBrowser>;
 }
 
 type PlaywrightModule = Record<PlaywrightBrowserName, PlaywrightBrowserType>;
@@ -341,6 +382,20 @@ function resolveOptions(
   };
 }
 
+/**
+ * W3C WebDriver adapter (`webdriver` and `remote` protocols).
+ *
+ * Driver-side network isolation note:
+ * WebDriver drives an out-of-process browser whose DNS resolution and TCP
+ * connections occur inside the external browser/driver process. Champ
+ * validates the initial target URL and the post-navigation landed URL via
+ * `validatePublicHttpUrlAsync`, but cannot intercept subresource fetches or
+ * prevent mid-session DNS rebinding inside the driver. Deployments using
+ * `webdriver` or `remote` MUST enforce driver-side network isolation (e.g.,
+ * running the driver in an isolated container/network namespace with egress
+ * firewall rules blocking RFC 1918, loopback, and link-local 169.254.0.0/16,
+ * or routing browser traffic through an IP-pinning egress proxy).
+ */
 class WebDriverAdapter implements BrowserAdapter {
   readonly protocol: BrowserProtocol;
   private sessionId: string | undefined;
@@ -544,15 +599,125 @@ class WebDriverAdapter implements BrowserAdapter {
   }
 }
 
+const CHROMIUM_HOST_RESOLVER_RULES =
+  "--host-resolver-rules=MAP localhost ~NOTFOUND,MAP *.localhost ~NOTFOUND,MAP *.local ~NOTFOUND";
+
+async function defaultPinnedRequest(
+  rawUrl: string,
+  pinned: { address: string; family: number },
+  init: {
+    method: string;
+    headers: Record<string, string>;
+    body?: Buffer;
+  },
+): Promise<{
+  status: number;
+  headers: Record<string, string>;
+  body: Buffer;
+}> {
+  const parsed = new URL(rawUrl);
+  const transport = parsed.protocol === "https:" ? https : http;
+  const requestHeaders: Record<string, string> = { ...init.headers };
+  delete requestHeaders["content-length"];
+
+  return new Promise((resolve, reject) => {
+    const req = transport.request(
+      rawUrl,
+      {
+        method: init.method,
+        headers: requestHeaders,
+        ...(parsed.protocol === "https:"
+          ? { servername: parsed.hostname }
+          : {}),
+        lookup: (
+          _hostname: string,
+          options: unknown,
+          callback: (...args: unknown[]) => void,
+        ) => {
+          if (
+            typeof options === "object" &&
+            options !== null &&
+            "all" in options &&
+            (options as { all?: boolean }).all
+          ) {
+            callback(null, [
+              { address: pinned.address, family: pinned.family },
+            ]);
+            return;
+          }
+          callback(null, pinned.address, pinned.family);
+        },
+      } as https.RequestOptions,
+      (res) => {
+        const chunks: Buffer[] = [];
+        res.on("data", (chunk: Buffer | string) => {
+          chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk));
+        });
+        res.on("end", () => {
+          const flatHeaders: Record<string, string> = {};
+          for (const [key, val] of Object.entries(res.headers)) {
+            if (typeof val === "string") flatHeaders[key] = val;
+            else if (Array.isArray(val)) flatHeaders[key] = val.join(", ");
+          }
+          resolve({
+            status: res.statusCode ?? 200,
+            headers: flatHeaders,
+            body: Buffer.concat(chunks),
+          });
+        });
+      },
+    );
+    req.on("error", reject);
+    if (init.body && init.body.byteLength > 0) {
+      req.write(init.body);
+    }
+    req.end();
+  });
+}
+
 class PlaywrightAdapter implements BrowserAdapter {
   readonly protocol: BrowserProtocol = "playwright";
   private browser: PlaywrightBrowser | undefined;
   private page: PlaywrightPage | undefined;
+  private readonly pinnedHosts = new Map<
+    string,
+    { address: string; family: number }
+  >();
 
   constructor(
     private readonly browserName: PlaywrightBrowserName,
     private readonly importPlaywright: () => Promise<unknown>,
+    private readonly lookupDns?: DnsLookupFn,
+    private readonly pinnedRequest: PinnedRequestFn = defaultPinnedRequest,
   ) {}
+
+  private async resolveAndPinHost(
+    reqUrl: string,
+  ): Promise<{ address: string; family: number } | null> {
+    const syncVerdict = validatePublicHttpUrl(reqUrl);
+    if (!syncVerdict.ok) return null;
+
+    let parsed: URL;
+    try {
+      parsed = new URL(reqUrl);
+    } catch {
+      return null;
+    }
+
+    const hostname = parsed.hostname.toLowerCase();
+    const existing = this.pinnedHosts.get(hostname);
+    if (existing) return existing;
+
+    const resolved = await resolvePublicHttpUrl(reqUrl, {
+      lookupFn: this.lookupDns,
+    });
+    if (!resolved.ok || resolved.addresses.length === 0) return null;
+
+    const preferred =
+      resolved.addresses.find((a) => a.family === 4) ?? resolved.addresses[0];
+    this.pinnedHosts.set(hostname, preferred);
+    return preferred;
+  }
 
   private async ensurePage(): Promise<PlaywrightPage> {
     if (this.page) return this.page;
@@ -564,17 +729,41 @@ class PlaywrightAdapter implements BrowserAdapter {
         `Playwright adapter does not provide ${this.browserName}`,
       );
     }
-    this.browser = await browserType.launch({ headless: true });
+    const launchOptions: { headless: boolean; args?: string[] } = {
+      headless: true,
+    };
+    if (this.browserName === "chromium") {
+      launchOptions.args = [CHROMIUM_HOST_RESOLVER_RULES];
+    }
+    this.browser = await browserType.launch(launchOptions);
     this.page = await this.browser.newPage();
     if (typeof this.page.route === "function") {
       // Guard redirects and subresource fetches against private/loopback SSRF
-      // and disallow unexpected local file/ws schemes.
+      // and DNS rebinding by pinning each validated hostname to its initial
+      // public IP for the duration of the session and fulfilling via that IP.
       await this.page.route("**/*", async (route) => {
-        const reqUrl = route.request().url();
+        const req = route.request();
+        const reqUrl = req.url();
         if (/^https?:\/\//i.test(reqUrl)) {
-          const verdict = await validatePublicHttpUrlAsync(reqUrl);
-          if (!verdict.ok) {
+          const pinned = await this.resolveAndPinHost(reqUrl);
+          if (!pinned) {
             await route.abort("blockedbyclient");
+            return;
+          }
+          if (typeof route.fulfill === "function") {
+            try {
+              const response = await this.pinnedRequest(reqUrl, pinned, {
+                method: typeof req.method === "function" ? req.method() : "GET",
+                headers: typeof req.headers === "function" ? req.headers() : {},
+                body:
+                  typeof req.postDataBuffer === "function"
+                    ? (req.postDataBuffer() ?? undefined)
+                    : undefined,
+              });
+              await route.fulfill(response);
+            } catch {
+              await route.abort("failed");
+            }
             return;
           }
           await route.continue();
@@ -598,10 +787,22 @@ class PlaywrightAdapter implements BrowserAdapter {
     await page.goto(url);
     const landed = typeof page.url === "function" ? page.url() : undefined;
     if (landed && /^https?:\/\//i.test(landed)) {
-      const verdict = await validatePublicHttpUrlAsync(landed);
-      if (!verdict.ok) {
-        await page.goto("about:blank").catch(() => undefined);
-        throw new Error(`Redirect to blocked URL rejected: ${verdict.reason}`);
+      let landedHost: string | undefined;
+      try {
+        landedHost = new URL(landed).hostname.toLowerCase();
+      } catch {
+        landedHost = undefined;
+      }
+      if (!landedHost || !this.pinnedHosts.has(landedHost)) {
+        const verdict = await validatePublicHttpUrlAsync(landed, {
+          lookupFn: this.lookupDns,
+        });
+        if (!verdict.ok) {
+          await page.goto("about:blank").catch(() => undefined);
+          throw new Error(
+            `Redirect to blocked URL rejected: ${verdict.reason}`,
+          );
+        }
       }
     }
     void options;
@@ -634,12 +835,27 @@ class PlaywrightAdapter implements BrowserAdapter {
 
   async close(): Promise<void> {
     this.page = undefined;
+    this.pinnedHosts.clear();
     const browser = this.browser;
     this.browser = undefined;
     if (browser) await browser.close();
   }
 }
 
+/**
+ * Chrome DevTools Protocol (CDP) adapter.
+ *
+ * Driver-side network isolation note:
+ * CDP connects to an external browser instance over WebSocket; DNS resolution
+ * and TCP connections happen inside that browser process. Champ validates the
+ * initial target URL and the post-navigation `window.location.href` via
+ * `validatePublicHttpUrlAsync`, but cannot prevent mid-session DNS rebinding
+ * inside an unisolated remote browser. Deployments using `cdp` MUST enforce
+ * driver-side network isolation (e.g., launching the browser with
+ * `--host-resolver-rules` or running it inside a network-isolated container /
+ * namespace with egress firewall rules blocking RFC 1918, loopback, and
+ * link-local 169.254.0.0/16).
+ */
 class CdpAdapter implements BrowserAdapter {
   readonly protocol: BrowserProtocol = "cdp";
   private socket: CdpSocket | undefined;
@@ -880,6 +1096,8 @@ export function createBrowserAdapter(
       return new PlaywrightAdapter(
         settings.playwrightBrowser,
         importPlaywright,
+        deps.lookupDns,
+        deps.pinnedRequest,
       );
     }
   }

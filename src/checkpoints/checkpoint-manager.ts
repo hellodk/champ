@@ -16,9 +16,16 @@
  * Checkpoints are persisted to disk via CheckpointStore, allowing
  * restoration across extension restarts.
  */
+import * as crypto from "crypto";
+import * as path from "path";
 import * as vscode from "vscode";
 import { resolveInWorkspace } from "../utils/workspace-path";
 import { CheckpointStore } from "./checkpoint-store";
+
+function hashBytes(content: Uint8Array | null): string | null {
+  if (content === null) return null;
+  return crypto.createHash("sha256").update(content).digest("hex");
+}
 
 /** Only a genuine missing-file error may be recorded as "did not exist". */
 function isMissingFileError(err: unknown): boolean {
@@ -42,6 +49,12 @@ export interface FileSnapshot {
   filePath: string;
   content: Uint8Array | null;
   existed: boolean;
+  contentHash?: string | null;
+  postHash?: string | null;
+}
+
+export interface CheckpointRestoreOptions {
+  force?: boolean;
 }
 
 export interface Checkpoint {
@@ -203,13 +216,15 @@ export class CheckpointManager {
           break;
         }
         totalBytes += bytes;
+        const bytesData =
+          data instanceof Uint8Array
+            ? data
+            : new Uint8Array(data as ArrayBufferLike);
         snapshots.push({
           filePath: relPath,
-          content:
-            data instanceof Uint8Array
-              ? data
-              : new Uint8Array(data as ArrayBufferLike),
+          content: bytesData,
           existed: true,
+          contentHash: hashBytes(bytesData),
         });
       } catch (err) {
         // Only a missing file may be recorded as "did not exist". Permission
@@ -219,6 +234,7 @@ export class CheckpointManager {
           filePath: relPath,
           content: null,
           existed: false,
+          contentHash: null,
         });
       }
     }
@@ -268,17 +284,117 @@ export class CheckpointManager {
   }
 
   /**
+   * Record the post-mutation on-disk hashes for a checkpoint's snapshots.
+   * Subsequent restores compare disk state against these hashes so external
+   * edits made after the checkpointed operation are detected.
+   */
+  async recordPostCheckpointHashes(checkpointId: string): Promise<void> {
+    const cp = this.checkpoints.find((c) => c.id === checkpointId);
+    if (!cp) {
+      throw new Error(`Checkpoint ${checkpointId} not found`);
+    }
+    for (const snap of cp.snapshots) {
+      const resolved = resolveInWorkspace(this.workspaceRoot, snap.filePath);
+      if (!resolved) continue;
+      snap.postHash = await this.readDiskHash(resolved);
+    }
+    if (this.store) {
+      await this.store.save(cp);
+    }
+  }
+
+  private async readDiskHash(resolvedPath: string): Promise<string | null> {
+    const uri = vscode.Uri.file(resolvedPath);
+    try {
+      const data = await vscode.workspace.fs.readFile(uri);
+      const bytes =
+        data instanceof Uint8Array
+          ? data
+          : new Uint8Array(data as ArrayBufferLike);
+      return hashBytes(bytes);
+    } catch (err) {
+      if (isMissingFileError(err)) return null;
+      throw err;
+    }
+  }
+
+  private async checkRestoreSafety(
+    checkpointId: string,
+    fromIndex: number,
+  ): Promise<void> {
+    const latestByFile = new Map<string, FileSnapshot>();
+    for (let i = fromIndex; i < this.checkpoints.length; i++) {
+      for (const snap of this.checkpoints[i].snapshots) {
+        latestByFile.set(snap.filePath, snap);
+      }
+    }
+
+    const openDocs = vscode.workspace.textDocuments ?? [];
+    const dirtyFiles: string[] = [];
+    const modifiedFiles: string[] = [];
+
+    for (const [filePath, snap] of latestByFile) {
+      const resolved = resolveInWorkspace(this.workspaceRoot, filePath);
+      if (!resolved) continue;
+      const normalizedResolved = path.resolve(resolved);
+
+      const isDirty = openDocs.some(
+        (doc) =>
+          doc.isDirty && path.resolve(doc.uri.fsPath) === normalizedResolved,
+      );
+      if (isDirty) {
+        dirtyFiles.push(filePath);
+      }
+
+      if (snap.postHash !== undefined) {
+        const expectedHash = snap.postHash;
+        try {
+          const diskHash = await this.readDiskHash(resolved);
+          if (diskHash !== expectedHash) {
+            modifiedFiles.push(filePath);
+          }
+        } catch {
+          modifiedFiles.push(filePath);
+        }
+      }
+    }
+
+    if (dirtyFiles.length > 0 || modifiedFiles.length > 0) {
+      const parts: string[] = [];
+      if (dirtyFiles.length > 0) {
+        parts.push(`unsaved editor buffers: ${dirtyFiles.join(", ")}`);
+      }
+      if (modifiedFiles.length > 0) {
+        parts.push(`externally modified on disk: ${modifiedFiles.join(", ")}`);
+      }
+      throw new Error(
+        `Refusing to restore checkpoint "${checkpointId}" (${parts.join("; ")}). Pass { force: true } to overwrite.`,
+      );
+    }
+  }
+
+  /**
    * Restore to the given checkpoint. All later checkpoints are
    * discarded; the requested checkpoint becomes the most recent one
    * (inclusive on index, but we drop it and everything after so the
    * restore "becomes" the new latest state).
    *
+   * Refuses if any target file has unsaved dirty editor buffers or has been
+   * externally modified on disk since the checkpoint, unless `force: true`.
+   *
    * Deleted checkpoints are also removed from disk if storage is configured.
    */
-  async restore(checkpointId: string): Promise<CheckpointRestoreResult> {
+  async restore(
+    checkpointId: string,
+    options?: CheckpointRestoreOptions,
+  ): Promise<CheckpointRestoreResult> {
     const idx = this.checkpoints.findIndex((c) => c.id === checkpointId);
     if (idx === -1) {
       throw new Error(`Checkpoint ${checkpointId} not found`);
+    }
+
+    if (!options?.force) {
+      await this.checkRestoreSafety(checkpointId, idx);
     }
 
     const failures: CheckpointRestoreFailure[] = [];

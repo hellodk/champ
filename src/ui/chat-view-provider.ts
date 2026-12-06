@@ -14,6 +14,10 @@ import * as os from "os";
 import { randomUUID } from "crypto";
 import { execFile } from "child_process";
 import { upsertProviderInYaml } from "../config/yaml-writer";
+import {
+  detectKnownLocalEndpoints,
+  verifyProviderConnection,
+} from "../config/onboarding-flow";
 import { commandSuggestions } from "../cli/commands";
 import {
   type AgentController,
@@ -36,6 +40,7 @@ import {
   createSkillAutocompleteResponse,
   createProviderStatus,
   createFirstRunWelcome,
+  createSettingsRegistry,
   isUserMessage,
   isSetMode,
   isNewChat,
@@ -68,6 +73,9 @@ import {
   isRunTeamRequest,
   isOpenConfigFileRequest,
   isRescanModelsRequest,
+  isDetectLocalEndpointsRequest,
+  isVerifyOnboardingProviderRequest,
+  isCompleteOnboardingRequest,
   isResetToAutoRequest,
   isFetchMcpMarketplaceRequest,
   isMcpMarketplaceInstallRequest,
@@ -538,6 +546,40 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
   }
 
   /**
+   * Broadcast registry-driven settings metadata and current values to the webview.
+   */
+  broadcastSettingsRegistry(
+    values?: Record<string, string | boolean | number>,
+  ): void {
+    this.postMessage(
+      createSettingsRegistry(values ?? this.collectCurrentSettingValues()),
+    );
+  }
+
+  private collectCurrentSettingValues(): Record<
+    string,
+    string | boolean | number
+  > {
+    const values: Record<string, string | boolean | number> = {};
+    const provider = this.operationalStatus.provider;
+    if (provider?.name) values.provider = provider.name;
+    const model = this.operationalStatus.model;
+    if (model?.id) values["provider.model"] = model.id;
+    const perm = this.operationalStatus.permissions;
+    if (perm?.profile) values["agent.permissionProfile"] = perm.profile;
+    try {
+      const cfg = vscode.workspace.getConfiguration("champ");
+      const yolo = cfg?.get?.<boolean>("yoloMode");
+      if (typeof yolo === "boolean") values["permissions.yoloMode"] = yolo;
+      const ac = cfg?.get?.<boolean>("autocomplete.enabled");
+      if (typeof ac === "boolean") values["autocomplete.enabled"] = ac;
+    } catch {
+      // Ignore in minimal test environments where workspace config is stubbed.
+    }
+    return values;
+  }
+
+  /**
    * Broadcast per-session cumulative token usage and an estimated cost
    * to the webview footer counter. Call this after every streamEnd.
    */
@@ -718,6 +760,7 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
         this.postMessage(createConversationHistory(this.agent.getHistory()));
         this.syncPermissionsToStatus();
         this.postMessage(createOperationalStatus(this.operationalStatus));
+        this.broadcastSettingsRegistry();
         // The webview just resolved — re-broadcast all state so it
         // picks up provider status, session list, etc. that were
         // sent before the webview was ready.
@@ -775,6 +818,58 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
         // template. The extension command sets a globalState flag so
         // it doesn't reappear.
         void vscode.commands.executeCommand("champ.firstRunDismiss");
+      } else if (isDetectLocalEndpointsRequest(msg)) {
+        const endpoints = await detectKnownLocalEndpoints({
+          fetch: globalThis.fetch,
+          now: () => new Date().toISOString(),
+        });
+        this.postMessage({ type: "onboardingLocalDetected", endpoints });
+      } else if (isVerifyOnboardingProviderRequest(msg)) {
+        const resolvedKey =
+          msg.apiKey?.trim() ||
+          (this.apiKeyResolver
+            ? await this.apiKeyResolver(msg.provider)
+            : undefined);
+        const result = await verifyProviderConnection(
+          {
+            provider: msg.provider,
+            baseUrl: msg.baseUrl,
+            apiKey: resolvedKey,
+            model: msg.model,
+            runToolProbe: msg.runToolProbe,
+          },
+          { fetch: globalThis.fetch, now: () => new Date().toISOString() },
+        );
+        this.postMessage({
+          type: "onboardingVerification",
+          verification: result.verification,
+          models: result.models,
+        });
+      } else if (isCompleteOnboardingRequest(msg)) {
+        try {
+          await this.persistProviderSettings(
+            msg.provider,
+            msg.model,
+            msg.baseUrl,
+          );
+          if (msg.permissionProfile) {
+            this.updateOperationalStatus({
+              permissions: {
+                profile: msg.permissionProfile,
+                yoloMode: msg.permissionProfile === "autonomous",
+              },
+            });
+          }
+          await vscode.commands.executeCommand("champ.firstRunDismiss");
+          await vscode.commands.executeCommand("champ.reloadProvider");
+          if (msg.enableIndexing) {
+            void vscode.commands.executeCommand("champ.indexWorkspace");
+          }
+        } catch (err) {
+          void vscode.window.showErrorMessage(
+            `Champ: cannot complete onboarding: ${err instanceof Error ? err.message : String(err)}`,
+          );
+        }
       } else if (isAttachFileRequest(msg)) {
         // Decode the base64 content and store it until the next
         // user message is sent. The enrichment happens in
