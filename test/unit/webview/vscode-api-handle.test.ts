@@ -113,6 +113,7 @@ describe("webview VS Code API handle", () => {
       "TeamBuilderPanel",
       "RulesEditorPanel",
       "MemoryPanel",
+      "OnboardingPanel",
     ];
 
     for (const panel of panels) {

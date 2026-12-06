@@ -37,10 +37,12 @@ export interface ExecutionLimits {
   fileSizeMb?: number;
 }
 
+export type ExecutionShell = "bash" | "sh" | "powershell" | "cmd";
+
 export interface ExecutionRequest {
   /** Raw shell command. Requires `shell`; is not parsed by this module. */
   command?: string;
-  shell?: "bash" | "sh";
+  shell?: ExecutionShell;
   /** Preferred, shell-free argv form. */
   argv?: string[];
   cwd: string;
@@ -109,10 +111,12 @@ type CommandExistsFn = (command: string) => boolean;
 function commandAvailable(
   commandExists: CommandExistsFn | undefined,
   name: string,
+  platform: NodeJS.Platform = process.platform,
 ): boolean {
   if (commandExists) return commandExists(name);
   try {
-    execFileSync("which", [name], { stdio: "ignore" });
+    const locator = platform === "win32" ? "where" : "which";
+    execFileSync(locator, [name], { stdio: "ignore" });
     return true;
   } catch {
     return false;
@@ -182,7 +186,10 @@ function validateRequest(request: ExecutionRequest): string | null {
   if (!request.command && (!request.argv || request.argv.length === 0)) {
     return "execution request has no command or argv";
   }
-  if (request.command && !["bash", "sh"].includes(request.shell ?? "bash")) {
+  if (
+    request.command &&
+    !["bash", "sh", "powershell", "cmd"].includes(request.shell ?? "bash")
+  ) {
     return "unsupported shell";
   }
   if (!request.cwd || !path.isAbsolute(request.cwd)) {
@@ -258,9 +265,35 @@ function buildEnv(
   return env;
 }
 
-function argvFor(request: ExecutionRequest): string[] {
+function shellArgv(shell: ExecutionShell, command: string): string[] {
+  if (shell === "powershell") {
+    return ["powershell", "-NoProfile", "-NonInteractive", "-Command", command];
+  }
+  if (shell === "cmd") {
+    return ["cmd", "/d", "/c", command];
+  }
+  return [shell, "-c", command];
+}
+
+function argvFor(
+  request: ExecutionRequest,
+  platform: NodeJS.Platform,
+  commandExists?: CommandExistsFn,
+): string[] {
   if (request.argv?.length) return [...request.argv];
-  return [request.shell === "sh" ? "sh" : "bash", "-c", request.command!];
+  const requested = request.shell ?? "bash";
+  const command = request.command!;
+  if (
+    platform === "win32" &&
+    (requested === "bash" || requested === "sh") &&
+    !commandAvailable(commandExists, requested, platform)
+  ) {
+    if (commandAvailable(commandExists, "powershell", platform)) {
+      return shellArgv("powershell", command);
+    }
+    return shellArgv("cmd", command);
+  }
+  return shellArgv(requested, command);
 }
 
 function killTree(
@@ -416,7 +449,7 @@ export class LocalExecutionBackend implements ExecutionBackend {
       verified: false,
       resourceLimits:
         this.platform === "linux" &&
-        commandAvailable(opts.commandExists, "prlimit")
+        commandAvailable(opts.commandExists, "prlimit", this.platform)
           ? "enforced"
           : "none",
       reason:
@@ -437,7 +470,7 @@ export class LocalExecutionBackend implements ExecutionBackend {
       );
     }
 
-    const argv = argvFor(request);
+    const argv = argvFor(request, this.platform, this.commandExists);
     const wrapped = withResourceLimits(
       argv[0],
       argv.slice(1),
@@ -537,7 +570,7 @@ export class BubblewrapExecutionBackend implements ExecutionBackend {
       args.push("--bind", resolved, resolved);
     }
     args.push("--chdir", request.cwd, "--");
-    args.push(...argvFor(request));
+    args.push(...argvFor(request, this.platform, this.commandExists));
 
     const wrapped = withResourceLimits(
       "bwrap",
@@ -572,9 +605,7 @@ function probeBubblewrap(
     return {
       level: "none",
       verified: false,
-      resourceLimits: commandAvailable(opts.commandExists, "prlimit")
-        ? "enforced"
-        : "none",
+      resourceLimits: "none",
       reason: `bubblewrap is not supported on ${platform}`,
     };
   }

@@ -45,6 +45,7 @@ import type { ToolExecutionContext, ToolResult } from "../tools/types";
 import {
   atomicGroups,
   ContextWindowManager,
+  isContextOverflowOrMemoryError,
 } from "../providers/context-manager";
 import { executionStatus, type ExecutionStatus } from "./execution-status";
 import { shouldRunVerification } from "./verification-pass";
@@ -1022,8 +1023,14 @@ export class AgentController {
           toolsForPrompt,
           repoMapForPrompt,
         );
+        const estimateToolsOption = usePromptBased
+          ? undefined
+          : { tools: allTools };
         const budget = contextManager.availableTokens(rawMessages);
-        let estimated = contextManager.estimateTokens(rawMessages);
+        let estimated = contextManager.estimateTokens(
+          rawMessages,
+          estimateToolsOption,
+        );
 
         // Reduce nonessential prompt material before touching a user turn
         // (#176): the repo map is generated context, the tool catalogue can
@@ -1043,7 +1050,10 @@ export class AgentController {
             toolsForPrompt,
             repoMapForPrompt,
           );
-          estimated = contextManager.estimateTokens(rawMessages);
+          estimated = contextManager.estimateTokens(
+            rawMessages,
+            estimateToolsOption,
+          );
         }
         if (estimated > budget && toolsForPrompt.length > 0) {
           const before = activeProvider.countTokens(
@@ -1059,7 +1069,10 @@ export class AgentController {
             toolsForPrompt,
             repoMapForPrompt,
           );
-          estimated = contextManager.estimateTokens(rawMessages);
+          estimated = contextManager.estimateTokens(
+            rawMessages,
+            estimateToolsOption,
+          );
         }
 
         // Fit into context window — summarises dropped turns via LLM instead of
@@ -1070,9 +1083,10 @@ export class AgentController {
             compactions: compactionsCount,
           });
         }
-        const messagesToSend = await contextManager.fitWithSummary(
+        let messagesToSend = await contextManager.fitWithSummary(
           rawMessages,
           createContextSummariser(activeProvider, options.abortSignal),
+          estimateToolsOption,
         );
         if (messagesToSend.length < rawMessages.length) {
           compactionsCount += 1;
@@ -1089,7 +1103,10 @@ export class AgentController {
         // Still over budget after reductions and history compaction: nothing
         // safe is left to drop. Report the components actually consuming the
         // window and stop before any request reaches the provider (#176).
-        const fittedEstimate = contextManager.estimateTokens(messagesToSend);
+        let fittedEstimate = contextManager.estimateTokens(
+          messagesToSend,
+          estimateToolsOption,
+        );
         if (fittedEstimate > budget) {
           const tokenText = (message: LLMMessage): string =>
             typeof message.content === "string"
@@ -1224,6 +1241,9 @@ export class AgentController {
         // A failure is only replayed when no delta reached the UI and no tool
         // call started — there is nothing to duplicate in that window.
         let errorOccurred = false;
+        let currentRequestMessages = requestMessages;
+        let overflowCompactionRetries = 0;
+        const MAX_OVERFLOW_COMPACTION_RETRIES = 1;
         while (true) {
           if (failoverAttempt > 0) {
             const next = failoverCandidates[failoverAttempt - 1];
@@ -1232,7 +1252,7 @@ export class AgentController {
             runtimeTarget = next.target;
           }
 
-          const stream = activeProvider.chat(requestMessages, {
+          const stream = activeProvider.chat(currentRequestMessages, {
             // Native tool defs only when the provider says it supports them.
             tools: usePromptBased ? undefined : allTools,
             abortSignal: options.abortSignal,
@@ -1252,6 +1272,7 @@ export class AgentController {
           let firstTokenTime = 0;
           let emittedInAttempt = false;
           let retryFailure: FailureClass | null = null;
+          let retryAfterOverflowCompaction = false;
           const releaseRuntime = runtimeTarget
             ? this.routingRuntime?.beginRequest(runtimeTarget)
             : undefined;
@@ -1391,6 +1412,7 @@ export class AgentController {
                 contextManager.recordUsage(
                   messagesToSend,
                   delta.usage.inputTokens,
+                  estimateToolsOption,
                 );
                 const requestInfo = activeProvider.modelInfo();
                 this.emitStatus({
@@ -1424,6 +1446,36 @@ export class AgentController {
                 emittedInAttempt = true;
                 break;
               } else if (delta.type === "error") {
+                if (
+                  !emittedInAttempt &&
+                  isContextOverflowOrMemoryError(delta.error) &&
+                  overflowCompactionRetries < MAX_OVERFLOW_COMPACTION_RETRIES
+                ) {
+                  const compacted = await contextManager.compactForRetry(
+                    currentRequestMessages,
+                    createContextSummariser(
+                      activeProvider,
+                      options.abortSignal,
+                    ),
+                    estimateToolsOption,
+                  );
+                  if (compacted) {
+                    currentRequestMessages = compacted;
+                    messagesToSend = compacted;
+                    fittedEstimate = contextManager.estimateTokens(
+                      compacted,
+                      estimateToolsOption,
+                    );
+                    compactionsCount += 1;
+                    overflowCompactionRetries += 1;
+                    this.emitStatus({
+                      phase: "compacted",
+                      compactions: compactionsCount,
+                    });
+                    retryAfterOverflowCompaction = true;
+                    break;
+                  }
+                }
                 const failure = classifyFailure(delta.error);
                 if (runtimeTarget) {
                   this.routingRuntime?.recordFailure(runtimeTarget, failure);
@@ -1448,19 +1500,52 @@ export class AgentController {
               }
             }
           } catch (err) {
-            const failure = classifyFailure(err);
-            if (runtimeTarget) {
-              this.routingRuntime?.recordFailure(runtimeTarget, failure);
-              emitRoutingFailure(failure);
+            const errMsg = err instanceof Error ? err.message : String(err);
+            if (
+              !emittedInAttempt &&
+              isContextOverflowOrMemoryError(errMsg) &&
+              overflowCompactionRetries < MAX_OVERFLOW_COMPACTION_RETRIES
+            ) {
+              const compacted = await contextManager.compactForRetry(
+                currentRequestMessages,
+                createContextSummariser(activeProvider, options.abortSignal),
+                estimateToolsOption,
+              );
+              if (compacted) {
+                currentRequestMessages = compacted;
+                messagesToSend = compacted;
+                fittedEstimate = contextManager.estimateTokens(
+                  compacted,
+                  estimateToolsOption,
+                );
+                compactionsCount += 1;
+                overflowCompactionRetries += 1;
+                this.emitStatus({
+                  phase: "compacted",
+                  compactions: compactionsCount,
+                });
+                retryAfterOverflowCompaction = true;
+              }
             }
-            if (!emittedInAttempt && resolveCandidates(failure).length > 0) {
-              failoverCandidates = resolveCandidates(failure);
-              retryFailure = failure;
-            } else {
-              throw err;
+            if (!retryAfterOverflowCompaction) {
+              const failure = classifyFailure(err);
+              if (runtimeTarget) {
+                this.routingRuntime?.recordFailure(runtimeTarget, failure);
+                emitRoutingFailure(failure);
+              }
+              if (!emittedInAttempt && resolveCandidates(failure).length > 0) {
+                failoverCandidates = resolveCandidates(failure);
+                retryFailure = failure;
+              } else {
+                throw err;
+              }
             }
           } finally {
             releaseRuntime?.();
+          }
+
+          if (retryAfterOverflowCompaction) {
+            continue;
           }
 
           if (retryFailure !== null) {

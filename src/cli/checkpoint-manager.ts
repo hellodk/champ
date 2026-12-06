@@ -15,6 +15,17 @@ export interface FileSnapshot {
   filePath: string;
   content: Uint8Array | null;
   existed: boolean;
+  contentHash?: string | null;
+  postHash?: string | null;
+}
+
+export interface CliCheckpointRestoreOptions {
+  force?: boolean;
+}
+
+function hashBytes(content: Uint8Array | null): string | null {
+  if (content === null) return null;
+  return crypto.createHash("sha256").update(content).digest("hex");
 }
 
 export interface Checkpoint {
@@ -60,11 +71,21 @@ export class CliCheckpointManager {
         if (totalBytes + stat.size > MAX_SNAPSHOT_BYTES) break;
         const content = await fs.readFile(resolved);
         totalBytes += content.byteLength;
-        snapshots.push({ filePath: relPath, content, existed: true });
+        snapshots.push({
+          filePath: relPath,
+          content,
+          existed: true,
+          contentHash: hashBytes(content),
+        });
       } catch (err) {
         const code = (err as NodeJS.ErrnoException | null)?.code;
         if (code === "ENOENT" || code === "ENOTDIR") {
-          snapshots.push({ filePath: relPath, content: null, existed: false });
+          snapshots.push({
+            filePath: relPath,
+            content: null,
+            existed: false,
+            contentHash: null,
+          });
         } else {
           throw err;
         }
@@ -86,10 +107,75 @@ export class CliCheckpointManager {
     return checkpoint;
   }
 
-  async restore(checkpointId: string): Promise<void> {
+  async recordPostCheckpointHashes(checkpointId: string): Promise<void> {
+    await this.loaded;
+    const cp = this.checkpoints.find((c) => c.id === checkpointId);
+    if (!cp) throw new Error(`Checkpoint ${checkpointId} not found`);
+
+    for (const snap of cp.snapshots) {
+      const resolved = resolveInWorkspace(this.workspaceRoot, snap.filePath);
+      if (!resolved) continue;
+      snap.postHash = await this.readDiskHash(resolved);
+    }
+    await this.store.save(cp);
+  }
+
+  private async readDiskHash(resolvedPath: string): Promise<string | null> {
+    try {
+      const content = await fs.readFile(resolvedPath);
+      return hashBytes(content);
+    } catch (err) {
+      const code = (err as NodeJS.ErrnoException | null)?.code;
+      if (code === "ENOENT" || code === "ENOTDIR") return null;
+      throw err;
+    }
+  }
+
+  private async checkRestoreSafety(
+    checkpointId: string,
+    fromIndex: number,
+  ): Promise<void> {
+    const latestByFile = new Map<string, FileSnapshot>();
+    for (let i = fromIndex; i < this.checkpoints.length; i++) {
+      for (const snap of this.checkpoints[i].snapshots) {
+        latestByFile.set(snap.filePath, snap);
+      }
+    }
+
+    const modifiedFiles: string[] = [];
+    for (const [filePath, snap] of latestByFile) {
+      const resolved = resolveInWorkspace(this.workspaceRoot, filePath);
+      if (!resolved) continue;
+      if (snap.postHash === undefined) continue;
+      const expectedHash = snap.postHash;
+      try {
+        const diskHash = await this.readDiskHash(resolved);
+        if (diskHash !== expectedHash) {
+          modifiedFiles.push(filePath);
+        }
+      } catch {
+        modifiedFiles.push(filePath);
+      }
+    }
+
+    if (modifiedFiles.length > 0) {
+      throw new Error(
+        `Refusing to restore checkpoint "${checkpointId}" (externally modified on disk: ${modifiedFiles.join(", ")}). Pass --force or { force: true } to overwrite.`,
+      );
+    }
+  }
+
+  async restore(
+    checkpointId: string,
+    options?: CliCheckpointRestoreOptions,
+  ): Promise<void> {
     await this.loaded;
     const idx = this.checkpoints.findIndex((c) => c.id === checkpointId);
     if (idx === -1) throw new Error(`Checkpoint ${checkpointId} not found`);
+
+    if (!options?.force) {
+      await this.checkRestoreSafety(checkpointId, idx);
+    }
 
     for (let i = this.checkpoints.length - 1; i >= idx; i--) {
       for (const snap of this.checkpoints[i].snapshots) {

@@ -21,6 +21,11 @@ export function truncateWithEllipsis(text: string, max: number): string {
   return `${text.slice(0, max - 1)}…`;
 }
 
+export function truncateSingleLine(text: string, width: number): string {
+  const flat = text.replace(/\s+/g, " ").trim();
+  return truncateWithEllipsis(flat, width);
+}
+
 /** Trim tab labels so the numbered strip occupies exactly one row. */
 export function layoutTabs(labels: string[], columns: number): string[] {
   const count = Math.max(1, labels.length);
