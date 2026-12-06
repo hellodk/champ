@@ -3,6 +3,7 @@
  * Validates command execution, output capture, timeout, and sandboxing.
  */
 import { describe, it, expect, beforeEach, vi } from "vitest";
+import { createExecutionBackend } from "@/safety/execution-backend";
 import { runTerminalTool } from "@/tools/run-terminal";
 import type { ToolExecutionContext } from "@/tools/types";
 
@@ -16,6 +17,9 @@ describe("run_terminal_cmd tool", () => {
       abortSignal: new AbortController().signal,
       reportProgress: vi.fn(),
       requestApproval: vi.fn().mockResolvedValue(true),
+      executionBackend: createExecutionBackend({
+        allowUnsandboxedNetworkFallback: true,
+      }),
     };
   });
 
