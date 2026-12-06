@@ -1,4 +1,5 @@
 import { Box, Text } from "../ink-style";
+import { layoutBreakpoint, truncateWithEllipsis } from "../chrome";
 import { allowTextStyle, type Palette } from "../theme";
 
 export function ChatComposer({
@@ -12,6 +13,7 @@ export function ChatComposer({
   busy,
   queuedCount,
   hint,
+  columns = 80,
 }: {
   palette: Palette;
   railColor: string;
@@ -23,8 +25,12 @@ export function ChatComposer({
   busy: boolean;
   queuedCount: number;
   hint: string;
+  columns?: number;
 }) {
   const first = lines[0] ?? "";
+  const compact = layoutBreakpoint(columns) === "compact";
+  const maxMeta = Math.max(14, columns - hint.length - 6);
+  const metaTail = compact ? ` · ${model}` : ` · ${model} · ${verbosity}`;
   return (
     <Box flexDirection="column" paddingX={1} marginTop={1}>
       <Text color={first === "" ? palette.muted : palette.text}>
@@ -45,12 +51,14 @@ export function ChatComposer({
         </Text>
       ))}
       <Box justifyContent="space-between">
-        <Box marginRight={1} flexShrink={0}>
+        <Box marginRight={1}>
           <Text color={railColor}>{"┃ "}</Text>
           <Text bold={allowTextStyle()} color={palette.accent}>
             {badge}
           </Text>
-          <Text color={palette.muted}>{` · ${model} · ${verbosity}`}</Text>
+          <Text color={palette.muted}>
+            {truncateWithEllipsis(metaTail, maxMeta)}
+          </Text>
           {busy && <Text color={palette.warning}>{" · working…"}</Text>}
           {queuedCount > 0 && (
             <Text color={palette.warning}>{` · queued: ${queuedCount}`}</Text>
@@ -68,7 +76,16 @@ export function chatPlaceholder(busy: boolean): string {
     : "type a message";
 }
 
-export function chatHint(busy: boolean): string {
+export function chatHint(busy: boolean, columns = 80): string {
+  const bp = layoutBreakpoint(columns);
+  if (bp === "compact") {
+    return busy ? "Enter queue · Esc stop" : "Enter send · / cmds · ? help";
+  }
+  if (bp === "standard") {
+    return busy
+      ? "Enter queue · Esc stop · ^E details"
+      : "Enter send · / cmds · ^U/^D scroll · ^T verb";
+  }
   return busy
     ? "Enter queue · Esc stop · ^E activity · ^T verbosity"
     : "Enter send · / commands · ^U/^D scroll · ^T verbosity";

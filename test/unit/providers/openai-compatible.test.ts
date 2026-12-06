@@ -675,4 +675,66 @@ describe("OpenAICompatibleProvider live streaming (#215)", () => {
     expect(deltas.filter((d) => d.type === "done")).toHaveLength(1);
     expect(deltas).toContainEqual({ type: "text", text: "Recovered" });
   });
+
+  it("bounds oversized streaming error bodies, redacts inline secrets, and preserves 507 status/hint", async () => {
+    const encoder = new TextEncoder();
+    let chunksPulled = 0;
+    let cancelled = false;
+    const hugeStream = new ReadableStream<Uint8Array>({
+      pull(controller) {
+        chunksPulled += 1;
+        if (chunksPulled === 1) {
+          controller.enqueue(
+            encoder.encode(
+              "upstream failure sk-secret-inline-token Bearer topsecret123 " +
+                "a".repeat(4096),
+            ),
+          );
+          return;
+        }
+        controller.enqueue(encoder.encode("b".repeat(16384)));
+      },
+      cancel() {
+        cancelled = true;
+      },
+    });
+
+    mockFetch.mockReset();
+    mockFetch.mockImplementation(async (url: string) => {
+      if (String(url).endsWith("/chat/completions")) {
+        return new Response(hugeStream, {
+          status: 507,
+          statusText: "Insufficient Storage",
+        });
+      }
+      return new Response("{}", { status: 404 });
+    });
+
+    const provider = new OpenAICompatibleProvider({
+      provider: "openai-compatible",
+      model: "omlx-model",
+      baseUrl: "http://localhost:9000/v1",
+      maxTokens: 512,
+      temperature: 0.7,
+    });
+
+    const deltas: StreamDelta[] = [];
+    for await (const delta of provider.chat([
+      { role: "user", content: "hi" },
+    ])) {
+      deltas.push(delta);
+    }
+
+    expect(cancelled).toBe(true);
+    expect(chunksPulled).toBeLessThanOrEqual(3);
+    const error = deltas.find((d) => d.type === "error");
+    expect(error?.type).toBe("error");
+    if (error?.type === "error") {
+      expect(error.error).toContain("507");
+      expect(error.error).toContain("model memory-admission failure");
+      expect(error.error).not.toContain("sk-secret-inline-token");
+      expect(error.error).not.toContain("topsecret123");
+      expect(error.error.length).toBeLessThan(1500);
+    }
+  });
 });

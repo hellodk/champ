@@ -16,6 +16,10 @@ import type {
   TeamExecutionConfig,
   TeamDefaults,
 } from "./team-definition";
+import {
+  parseOptionalPermissionProfile,
+  type PermissionProfile,
+} from "../policy/profiles";
 import { AGENT_ROLES, type AgentRole } from "./team-roles";
 
 export const VALID_TEAM_TOOLS = new Set([
@@ -145,6 +149,8 @@ export class TeamLoader {
     const rawAgents = doc.agents as Record<string, unknown>[];
     const ids = new Set<string>();
     const fileOwnership: Record<string, string[]> = {};
+    const agentPermissions: Record<string, PermissionProfile> = {};
+    const agentIsolation: Record<string, boolean> = {};
     const agents: Required<TeamAgentDefinition>[] = rawAgents.map((a, i) => {
       if (!a || typeof a !== "object") {
         throw new Error(
@@ -210,6 +216,19 @@ export class TeamLoader {
       fileOwnership[id] = Array.isArray(a.owns)
         ? a.owns.map((pattern) => String(pattern).trim()).filter(Boolean)
         : [];
+      const agentProfile = parseOptionalPermissionProfile(
+        a.permissionProfile,
+        `Agent "${id}" permissionProfile`,
+      );
+      if (agentProfile) {
+        agentPermissions[id] = agentProfile;
+      }
+      if (a.isolatedWorktree !== undefined) {
+        if (typeof a.isolatedWorktree !== "boolean") {
+          throw new Error(`Agent "${id}" isolatedWorktree must be a boolean`);
+        }
+        agentIsolation[id] = a.isolatedWorktree;
+      }
 
       return {
         id,
@@ -270,6 +289,9 @@ export class TeamLoader {
       allowedSpawnTools: Array.isArray(execRaw.allowedSpawnTools)
         ? (execRaw.allowedSpawnTools as unknown[]).map(String)
         : undefined,
+      ...(execRaw.isolatedWorktree !== undefined
+        ? { isolatedWorktree: Boolean(execRaw.isolatedWorktree) }
+        : {}),
     };
 
     if (execution.allowedSpawnTools) {
@@ -341,6 +363,8 @@ export class TeamLoader {
       defaults,
       sourcePath,
       fileOwnership,
+      ...(Object.keys(agentPermissions).length > 0 ? { agentPermissions } : {}),
+      ...(Object.keys(agentIsolation).length > 0 ? { agentIsolation } : {}),
     };
   }
 

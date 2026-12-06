@@ -18,22 +18,24 @@ describe("extended TUI state", () => {
       state = tuiReducer(state, { type: "screen/next" });
       primary.add(state.screen);
     }
-    expect([...primary]).toEqual(["sessions", "review", "providers", "chat"]);
+    // 4 primary groups: chat -> agents(tasks) -> models(providers) -> settings(config) -> chat
+    expect([...primary]).toEqual(["tasks", "providers", "config", "chat"]);
 
     const chatSubs = new Set<string>();
-    for (let index = 0; index < 4; index += 1) {
+    for (let index = 0; index < 3; index += 1) {
       state = tuiReducer(state, { type: "screen/sub-next" });
       chatSubs.add(state.screen);
     }
-    expect([...chatSubs]).toEqual(["plan", "context", "tasks", "chat"]);
+    expect([...chatSubs]).toEqual(["sessions", "review", "chat"]);
 
     state = tuiReducer(state, { type: "screen/set", screen: "providers" });
     const settingsSubs = new Set<string>();
-    for (let index = 0; index < 4; index += 1) {
+    for (let index = 0; index < 3; index += 1) {
       state = tuiReducer(state, { type: "screen/sub-next" });
       settingsSubs.add(state.screen);
     }
-    expect([...settingsSubs]).toEqual(["config", "mcp", "help", "providers"]);
+    // providers group has only 1 screen
+    expect([...settingsSubs]).toEqual(["providers"]);
   });
 
   it("keeps the composer in sync with the prompt and clears it on submit", () => {

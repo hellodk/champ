@@ -168,6 +168,22 @@ export async function runProviderCommand(
           registry: deps.registry,
           prompts,
           writeLine: (line) => deps.stderr(`${line}\n`),
+          persistSecuritySettings: async ({
+            permissionProfile,
+            indexingEnabled,
+          }) => {
+            const cfgPath = path.join(champHome(), "config.yaml");
+            await setConfigValue({
+              configPath: cfgPath,
+              key: "agent.permissionProfile",
+              value: permissionProfile,
+            });
+            await setConfigValue({
+              configPath: cfgPath,
+              key: "indexing.enabled",
+              value: String(indexingEnabled),
+            });
+          },
         });
         return res.saved ? 0 : 1;
       }

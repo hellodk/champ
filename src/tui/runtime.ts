@@ -5,6 +5,16 @@
  * hands this adapter across, so both frontends share providers, tools, rules,
  * sessions, policies and turn execution.
  */
+import type {
+  DiscoveredModel,
+  ProviderKind,
+  TaskAssignment,
+} from "../config/provider-model";
+import type {
+  DetectedLocalEndpoint,
+  OnboardingVerificationSnapshot,
+} from "../config/onboarding-flow";
+import type { PermissionProfile } from "../policy/profiles";
 import type { CommandSuggestion } from "../cli/commands";
 import type { ToolPreview } from "../tools/types";
 import type { TuiSelection } from "./endpoints";
@@ -123,6 +133,23 @@ export interface TuiSessionSummary {
   preview?: string;
 }
 
+export interface TuiTeamRunSummary {
+  runId: string;
+  teamName: string;
+  status: string;
+  totalTokens: number;
+  agents: Array<{
+    id: string;
+    name: string;
+    status: string;
+    model?: string;
+    tokenCount: number;
+    currentTool?: string;
+    worktreeDiff?: string;
+  }>;
+  worktreeDiffs?: Record<string, string>;
+}
+
 export interface TuiConfigEntry {
   key: string;
   value: string;
@@ -187,6 +214,9 @@ export interface TuiRuntime {
   deleteSession?(id: string): Promise<string>;
   listMcpServers?(): Promise<McpServerStatus[]>;
   restartMcpServer?(name: string): Promise<string>;
+  disconnectMcpServer?(name: string): Promise<string>;
+  listMcpTools?(name: string): Promise<string[]>;
+  listTeamRuns?(): Promise<TuiTeamRunSummary[]>;
   listCheckpoints?(): Promise<RecoverySnapshot[]>;
   rewindTo?(checkpointId: string): Promise<string>;
   getContext?(): Promise<ContextSnapshot>;
@@ -194,5 +224,27 @@ export interface TuiRuntime {
   listPlan?(): Promise<PlanStepInput[]>;
   getMetrics?(): MetricsCollector | undefined;
   getAnalytics?(): AgentAnalytics | null | undefined;
+  /** Optional 4-step onboarding helpers shared with CLI setup. */
+  detectLocalEndpoints?(): Promise<DetectedLocalEndpoint[]>;
+  verifyOnboardingConnection?(input: {
+    provider: ProviderKind;
+    baseUrl: string;
+    apiKey?: string;
+    model?: string;
+    runToolProbe?: boolean;
+  }): Promise<{
+    verification: OnboardingVerificationSnapshot;
+    models: DiscoveredModel[];
+  }>;
+  completeOnboarding?(input: {
+    name: string;
+    provider: ProviderKind;
+    baseUrl?: string;
+    apiKey?: string;
+    model: string;
+    tasks: TaskAssignment[];
+    permissionProfile: PermissionProfile;
+    enableIndexing: boolean;
+  }): Promise<{ endpointId?: string; message: string }>;
   exit(): void;
 }

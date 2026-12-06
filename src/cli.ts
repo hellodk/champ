@@ -173,6 +173,11 @@ import {
   usageFromRequest,
 } from "./tui/runtime-mapping";
 import { reconstructTurnsFromHistory } from "./tui/session-resume";
+import { TeamRunStore } from "./ui/team-run-store";
+import {
+  detectKnownLocalEndpoints,
+  verifyProviderConnection,
+} from "./config/onboarding-flow";
 import {
   createDefaultOperationalStatus,
   probeExecutionStatus,
@@ -2870,6 +2875,37 @@ async function main(): Promise<number> {
           await headlessMcpRegistry.reconnect(name);
           return `restarted ${name}`;
         },
+        disconnectMcpServer: async (name) => {
+          if (!headlessMcpRegistry) return "no MCP servers are configured";
+          const known = headlessMcpRegistry
+            .getStatus()
+            .some((status) => status.name === name);
+          if (!known) throw new Error(`unknown MCP server "${name}"`);
+          await headlessMcpRegistry.disconnect(name);
+          return `disconnected ${name}`;
+        },
+        listMcpTools: async (name) =>
+          headlessMcpRegistry ? headlessMcpRegistry.getToolNames(name) : [],
+        listTeamRuns: async () => {
+          const store = new TeamRunStore(workspace);
+          const records = await store.loadAll();
+          return records.slice(0, 8).map((rec) => ({
+            runId: rec.state.runId,
+            teamName: rec.state.teamName,
+            status: rec.state.status,
+            totalTokens: rec.state.totalTokens,
+            agents: rec.state.agents.map((a) => ({
+              id: a.id,
+              name: a.name,
+              status: a.status,
+              model: a.model,
+              tokenCount: a.tokenCount,
+              currentTool: a.currentTool,
+              worktreeDiff: a.worktreeDiff,
+            })),
+            worktreeDiffs: rec.state.worktreeDiffs,
+          }));
+        },
         listCheckpoints: async () => {
           if (!sessionLog) return [];
           const raw = await fs.promises.readFile(sessionLog.path, "utf8");
@@ -3085,6 +3121,67 @@ async function main(): Promise<number> {
               { ...commandDeps, stdout: out },
             ),
           ),
+        detectLocalEndpoints: () =>
+          detectKnownLocalEndpoints({
+            fetch,
+            now: () => new Date().toISOString(),
+          }),
+        verifyOnboardingConnection: (input) =>
+          verifyProviderConnection(input, {
+            fetch,
+            now: () => new Date().toISOString(),
+          }),
+        completeOnboarding: async (input) => {
+          const endpoint = await endpointRegistry.add({
+            name: input.name.trim() || input.provider,
+            provider: input.provider,
+            baseUrl: input.baseUrl?.trim() || undefined,
+            isDefault: (await endpointRegistry.list()).length === 0,
+            models: [{ id: input.model }],
+          });
+          if (input.apiKey?.trim()) {
+            await endpointRegistry.setCredential(
+              endpoint.id,
+              input.apiKey.trim(),
+            );
+          }
+          await endpointRegistry.setAssignment(
+            "default",
+            endpoint.id,
+            input.model,
+          );
+          await endpointRegistry.setAssignment(
+            "coding",
+            endpoint.id,
+            input.model,
+          );
+          for (const task of input.tasks) {
+            await endpointRegistry.setAssignment(
+              task,
+              endpoint.id,
+              input.model,
+            );
+          }
+          await setConfigValue({
+            configPath: configPath(),
+            key: "agent.permissionProfile",
+            value: input.permissionProfile,
+          });
+          await setConfigValue({
+            configPath: configPath(),
+            key: "indexing.enabled",
+            value: String(input.enableIndexing),
+          });
+          try {
+            await switchModel({ provider: endpoint.id, model: input.model });
+          } catch {
+            // Provider rebuild may still require daemon/model availability; assignment is saved.
+          }
+          return {
+            endpointId: endpoint.id,
+            message: `Configured ${endpoint.name} (${input.model}) with ${input.permissionProfile} profile`,
+          };
+        },
         exit: () => {
           process.exitCode = EXIT_OK;
         },

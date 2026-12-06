@@ -72,19 +72,36 @@ export function toolSummary(record: ToolRecord, width: number): string {
   return truncate(redactToolText(summary), width);
 }
 
-export function toolDetailLines(record: ToolRecord): ToolDetailLine[] {
+function capDetailValue(value: string, maxChars?: number): string {
+  if (!maxChars || maxChars <= 0 || value.length <= maxChars) return value;
+  const hidden = value.length - maxChars;
+  return `${value.slice(0, maxChars)}\n… (+${hidden} chars truncated)`;
+}
+
+export function toolDetailLines(
+  record: ToolRecord,
+  maxFieldChars?: number,
+): ToolDetailLine[] {
   const lines: ToolDetailLine[] = [
     { label: "tool", value: record.start.name },
-    { label: "arguments", value: redactToolText(record.start.args) },
+    {
+      label: "arguments",
+      value: capDetailValue(redactToolText(record.start.args), maxFieldChars),
+    },
     {
       label: "output",
-      value: record.result ? redactToolText(record.result.output) : "(pending)",
+      value: record.result
+        ? capDetailValue(redactToolText(record.result.output), maxFieldChars)
+        : "(pending)",
     },
   ];
   const result = record.result;
   if (!result) return lines;
   if (result.stderr) {
-    lines.push({ label: "stderr", value: redactToolText(result.stderr) });
+    lines.push({
+      label: "stderr",
+      value: capDetailValue(redactToolText(result.stderr), maxFieldChars),
+    });
   }
   lines.push({ label: "exit code", value: String(result.exitCode ?? "-") });
   lines.push({
@@ -93,7 +110,10 @@ export function toolDetailLines(record: ToolRecord): ToolDetailLine[] {
   });
   lines.push({ label: "approval", value: result.approval ?? "auto" });
   if (result.error) {
-    lines.push({ label: "error", value: redactToolText(result.error) });
+    lines.push({
+      label: "error",
+      value: capDetailValue(redactToolText(result.error), maxFieldChars),
+    });
   }
   if (result.fileEditDiff) {
     lines.push({
@@ -107,7 +127,10 @@ export function toolDetailLines(record: ToolRecord): ToolDetailLine[] {
     );
     lines.push({
       label: "diff",
-      value: redactToolText(preview?.content ?? "(no textual change)"),
+      value: capDetailValue(
+        redactToolText(preview?.content ?? "(no textual change)"),
+        maxFieldChars,
+      ),
     });
   }
   return lines;

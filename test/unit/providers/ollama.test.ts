@@ -550,4 +550,41 @@ describe("served context window truth (#119)", () => {
     }
     expect(capped.modelInfo().contextWindow).toBe(4096);
   });
+
+  it("caps oversized error bodies and redacts credentials in Ollama error responses", async () => {
+    const encoder = new TextEncoder();
+    let cancelled = false;
+    const oversizedError = new ReadableStream<Uint8Array>({
+      start(controller) {
+        controller.enqueue(
+          encoder.encode(
+            "out of memory sk-ollama-secret-123456 " + "x".repeat(32768),
+          ),
+        );
+      },
+      cancel() {
+        cancelled = true;
+      },
+    });
+
+    mockFetch
+      .mockResolvedValueOnce({ ok: false, status: 404 })
+      .mockResolvedValueOnce(
+        new Response(oversizedError, {
+          status: 400,
+          statusText: "Bad Request",
+        }),
+      );
+
+    const deltas: Array<{ type: string; error?: string }> = [];
+    for await (const d of provider.chat([{ role: "user", content: "hi" }])) {
+      deltas.push(d as { type: string; error?: string });
+    }
+
+    expect(cancelled).toBe(true);
+    const err = deltas.find((d) => d.type === "error");
+    expect(err?.error).toContain("Ollama request failed:");
+    expect(err?.error).not.toContain("sk-ollama-secret-123456");
+    expect((err?.error ?? "").length).toBeLessThan(1200);
+  });
 });

@@ -7,6 +7,8 @@ export interface McpServerStatus {
   status: "running" | "stopped" | "restarting";
   health: McpHealth;
   tools: number;
+  toolNames?: string[];
+  authState?: "configured" | "missing" | "none";
   error?: string;
   lastChecked?: string;
 }

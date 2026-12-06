@@ -34,6 +34,27 @@ export function isPermissionProfile(
   );
 }
 
+const PROFILE_STRICTNESS: Record<PermissionProfile, number> = {
+  autonomous: 0,
+  supervised: 1,
+  "read-only": 2,
+};
+
+/**
+ * Combine an operator profile with a per-agent constraint without ever
+ * weakening the operator floor.
+ */
+export function strictestPermissionProfile(
+  parent?: PermissionProfile,
+  agentConstraint?: PermissionProfile,
+): PermissionProfile | undefined {
+  if (!parent) return agentConstraint;
+  if (!agentConstraint) return parent;
+  return PROFILE_STRICTNESS[agentConstraint] > PROFILE_STRICTNESS[parent]
+    ? agentConstraint
+    : parent;
+}
+
 /** Strict parser: an unknown profile fails closed with an actionable message. */
 export function parsePermissionProfile(
   value: unknown,

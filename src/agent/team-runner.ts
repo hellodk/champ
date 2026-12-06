@@ -35,6 +35,8 @@ import type { LLMProvider } from "../providers/types";
 import { ToolRegistry } from "../tools/registry";
 import type { TeamRunStore } from "../ui/team-run-store";
 import { quoteCost } from "../config/budget";
+import { strictestPermissionProfile } from "../policy/profiles";
+import { WorktreeManager, type WorktreeHandle } from "./delegation/safety";
 
 export type TeamRunEvent =
   | { type: "state_update"; state: TeamRunState }
@@ -111,6 +113,10 @@ export interface TeamRunOptions {
   maxIterations?: number;
   /** Shared execution-control context forwarded to every team agent's tools. */
   executionContext?: TeamExecutionContext;
+  /** Opt-in isolated git worktree execution for agents (review-only diff, never auto-merged). */
+  isolatedWorktree?: boolean;
+  /** Optional injected WorktreeManager (defaults to `new WorktreeManager()`). */
+  worktreeManager?: Pick<WorktreeManager, "create">;
 }
 
 interface CheckpointEnvelope {
@@ -542,6 +548,7 @@ export class TeamRunner {
       ].filter((tool) => VALID_TEAM_TOOLS.has(tool)),
     );
     const filesChanged: string[] = [];
+    const worktreeDiffs: Record<string, string> = {};
 
     const buildState = (
       status: TeamRunState["status"] = "running",
@@ -569,6 +576,7 @@ export class TeamRunner {
         tokenBudget: team.execution.totalTokenBudget,
         filesChanged,
         mode: team.execution.mode,
+        ...(Object.keys(worktreeDiffs).length > 0 ? { worktreeDiffs } : {}),
       };
     };
 
@@ -751,6 +759,34 @@ export class TeamRunner {
                 });
               }
 
+              const effectiveAgentProfile = strictestPermissionProfile(
+                options.permissionProfile,
+                team.agentPermissions?.[agentDef.id],
+              );
+              const useIsolatedWorktree = Boolean(
+                options.isolatedWorktree ||
+                team.execution.isolatedWorktree ||
+                team.agentIsolation?.[agentDef.id],
+              );
+              let worktreeHandle: WorktreeHandle | undefined;
+              if (useIsolatedWorktree && options.workspaceRoot) {
+                const mgr = options.worktreeManager ?? new WorktreeManager();
+                const wtTaskId = `${runId}-${agentDef.id}`.replace(
+                  /[^A-Za-z0-9_-]/g,
+                  "-",
+                );
+                worktreeHandle = await mgr.create(
+                  options.workspaceRoot,
+                  wtTaskId,
+                );
+              }
+              const effectiveExecutionContext = worktreeHandle
+                ? {
+                    ...options.executionContext,
+                    workspaceRoot: worktreeHandle.path,
+                  }
+                : options.executionContext;
+
               let attempts = 0;
               const maxAttempts = team.execution.retries + 1;
               const tokenBudget = team.execution.totalTokenBudget;
@@ -777,212 +813,257 @@ export class TeamRunner {
               };
               let output: import("./agents/types").AgentOutput | undefined;
 
-              while (attempts < maxAttempts) {
-                if (overBudget()) {
-                  budgetExhausted = true;
-                  break;
-                }
-                attempts++;
+              try {
+                while (attempts < maxAttempts) {
+                  if (overBudget()) {
+                    budgetExhausted = true;
+                    break;
+                  }
+                  attempts++;
 
-                const timeoutMs = team.execution.timeoutSeconds * 1000;
-                const timeoutController = new AbortController();
-                // If the parent run or shared budget already aborted, cancel immediately
-                if (
-                  options.abortSignal?.aborted ||
-                  budgetAbortController.signal.aborted
-                ) {
-                  timeoutController.abort();
-                }
-                const parentAbortHandler = (): void =>
-                  timeoutController.abort();
-                options.abortSignal?.addEventListener(
-                  "abort",
-                  parentAbortHandler,
-                  { once: true },
-                );
-                budgetAbortController.signal.addEventListener(
-                  "abort",
-                  parentAbortHandler,
-                  { once: true },
-                );
-                const timeoutTimer = setTimeout(
-                  () => timeoutController.abort(),
-                  timeoutMs,
-                );
+                  const timeoutMs = team.execution.timeoutSeconds * 1000;
+                  const timeoutController = new AbortController();
+                  // If the parent run or shared budget already aborted, cancel immediately
+                  if (
+                    options.abortSignal?.aborted ||
+                    budgetAbortController.signal.aborted
+                  ) {
+                    timeoutController.abort();
+                  }
+                  const parentAbortHandler = (): void =>
+                    timeoutController.abort();
+                  options.abortSignal?.addEventListener(
+                    "abort",
+                    parentAbortHandler,
+                    { once: true },
+                  );
+                  budgetAbortController.signal.addEventListener(
+                    "abort",
+                    parentAbortHandler,
+                    { once: true },
+                  );
+                  const timeoutTimer = setTimeout(
+                    () => timeoutController.abort(),
+                    timeoutMs,
+                  );
 
-                // Create a per-attempt agent wired to the timeout's abort signal
-                // so that AbortController.abort() cascades into ToolCallingLoop
-                const agent = new TeamAgent(
-                  agentDef,
-                  effectiveProvider,
-                  (chunk: string) => {
+                  // Create a per-attempt agent wired to the timeout's abort signal
+                  // so that AbortController.abort() cascades into ToolCallingLoop
+                  const agent = new TeamAgent(
+                    agentDef,
+                    effectiveProvider,
+                    (chunk: string) => {
+                      options.onEvent?.({
+                        type: "agent_stream",
+                        agentId: agentDef.id,
+                        chunk,
+                      });
+                    },
+                    scopedRegistry,
+                    timeoutController.signal,
+                    // Approval routing (issue #105 + P0-5): only an explicit
+                    // autonomous profile may approve without a human. Team mode
+                    // "auto" controls per-agent gates, not tool approval.
+                    effectiveAgentProfile === "autonomous"
+                      ? async () => true
+                      : options.requestApproval
+                        ? (description, preview) =>
+                            options.requestApproval!(
+                              description,
+                              agentDef.id,
+                              preview,
+                            )
+                        : undefined,
+                    options.auditLog,
+                    effectiveAgentProfile,
+                    options.maxIterations,
+                    effectiveExecutionContext,
+                    teamTokenBudget,
+                  );
+
+                  try {
+                    output = await agent.execute(
+                      { userRequest, context: [] },
+                      memory,
+                    );
+                  } catch (err) {
+                    const msg =
+                      err instanceof Error ? err.message : String(err);
+                    output = {
+                      success: false as const,
+                      output: budgetAbortController.signal.aborted
+                        ? `Agent "${agentDef.id}" stopped: token budget exhausted`
+                        : timeoutController.signal.aborted
+                          ? `Agent "${agentDef.id}" timed out after ${team.execution.timeoutSeconds}s`
+                          : `Agent "${agentDef.id}" error: ${msg}`,
+                      error: msg,
+                    };
+                  } finally {
+                    clearTimeout(timeoutTimer);
+                    options.abortSignal?.removeEventListener(
+                      "abort",
+                      parentAbortHandler,
+                    );
+                    budgetAbortController.signal.removeEventListener(
+                      "abort",
+                      parentAbortHandler,
+                    );
+                  }
+
+                  agentState.output = output.output;
+                  agentState.endTime = Date.now();
+                  recordAttemptUsage();
+                  if (
+                    overBudget() &&
+                    !output.success &&
+                    !output.error?.startsWith("BLOCKED:")
+                  ) {
+                    budgetExhausted = true;
+                    break;
+                  }
+
+                  // BLOCKED state — pause and let user decide
+                  if (output.error?.startsWith("BLOCKED:")) {
+                    agentState.status = "blocked";
+                    agentState.blockedReason = output.error
+                      .slice("BLOCKED:".length)
+                      .trim();
+                    emit();
                     options.onEvent?.({
-                      type: "agent_stream",
+                      type: "blocked",
                       agentId: agentDef.id,
-                      chunk,
+                      reason: agentState.blockedReason,
                     });
-                  },
-                  scopedRegistry,
-                  timeoutController.signal,
-                  // Approval routing (issue #105 + P0-5): only an explicit
-                  // autonomous profile may approve without a human. Team mode
-                  // "auto" controls per-agent gates, not tool approval.
-                  options.permissionProfile === "autonomous"
-                    ? async () => true
-                    : options.requestApproval
-                      ? (description, preview) =>
-                          options.requestApproval!(
-                            description,
-                            agentDef.id,
-                            preview,
-                          )
-                      : undefined,
-                  options.auditLog,
-                  options.permissionProfile,
-                  options.maxIterations,
-                  options.executionContext,
-                  teamTokenBudget,
-                );
 
-                try {
-                  output = await agent.execute(
-                    { userRequest, context: [] },
-                    memory,
-                  );
-                } catch (err) {
-                  const msg = err instanceof Error ? err.message : String(err);
-                  output = {
-                    success: false as const,
-                    output: budgetAbortController.signal.aborted
-                      ? `Agent "${agentDef.id}" stopped: token budget exhausted`
-                      : timeoutController.signal.aborted
-                        ? `Agent "${agentDef.id}" timed out after ${team.execution.timeoutSeconds}s`
-                        : `Agent "${agentDef.id}" error: ${msg}`,
-                    error: msg,
-                  };
-                } finally {
-                  clearTimeout(timeoutTimer);
-                  options.abortSignal?.removeEventListener(
-                    "abort",
-                    parentAbortHandler,
-                  );
-                  budgetAbortController.signal.removeEventListener(
-                    "abort",
-                    parentAbortHandler,
-                  );
-                }
+                    const resolution = options.onBlocked
+                      ? await options.onBlocked(
+                          agentDef.id,
+                          agentState.blockedReason,
+                        )
+                      : { action: "skip" as const };
 
-                agentState.output = output.output;
-                agentState.endTime = Date.now();
-                recordAttemptUsage();
-                if (
-                  overBudget() &&
-                  !output.success &&
-                  !output.error?.startsWith("BLOCKED:")
-                ) {
-                  budgetExhausted = true;
-                  break;
-                }
+                    if (resolution.action === "skip") {
+                      agentState.status = "skipped";
+                      memory.set(agentDef.outputKey, null);
+                      memory.setOutput(agentDef.outputKey, {
+                        success: true,
+                        output: "",
+                        error: undefined,
+                      });
+                      emit();
+                      return;
+                    }
 
-                // BLOCKED state — pause and let user decide
-                if (output.error?.startsWith("BLOCKED:")) {
-                  agentState.status = "blocked";
-                  agentState.blockedReason = output.error
-                    .slice("BLOCKED:".length)
-                    .trim();
-                  emit();
-                  options.onEvent?.({
-                    type: "blocked",
-                    agentId: agentDef.id,
-                    reason: agentState.blockedReason,
-                  });
+                    // retry: inject extra context, reset status, loop
+                    if (resolution.context) {
+                      memory.set(
+                        `${agentDef.id}_retry_context`,
+                        resolution.context,
+                      );
+                    }
+                    agentState.status = "running";
+                    agentState.retryCount++;
+                    emit();
+                    continue;
+                  }
 
-                  const resolution = options.onBlocked
-                    ? await options.onBlocked(
-                        agentDef.id,
-                        agentState.blockedReason,
-                      )
-                    : { action: "skip" as const };
+                  if (output.success) {
+                    if (output.status === "partial") {
+                      agentState.status = "partial";
+                      hasIncomplete = true;
+                      emit();
+                      return;
+                    }
+                    agentState.status = "done";
 
-                  if (resolution.action === "skip") {
-                    agentState.status = "skipped";
-                    memory.set(agentDef.outputKey, null);
-                    memory.setOutput(agentDef.outputKey, {
-                      success: true,
-                      output: "",
-                      error: undefined,
-                    });
+                    if (team.execution.checkpoints) {
+                      try {
+                        await writeCheckpoint(
+                          workspaceRoot,
+                          runId,
+                          agentDef.id,
+                          memory,
+                        );
+                      } catch (err) {
+                        // Persistence is the completion gate: without a valid
+                        // checkpoint the agent must not be reported as done.
+                        agentState.status = "failed";
+                        hasIncomplete = true;
+                        emit();
+                        throw err;
+                      }
+                    }
+
+                    // Surface template variable warnings
+                    const templateWarnings = memory.get(
+                      `${agentDef.id}_template_warnings`,
+                    );
+                    if (Array.isArray(templateWarnings)) {
+                      agentState.validationWarnings.push(
+                        ...templateWarnings.map((w) => `Template: ${w}`),
+                      );
+                    }
+
+                    // File existence validation for "files" output format
+                    if (agentDef.outputFormat === "files") {
+                      const warnings = await validateFilesExist(
+                        output.output,
+                        workspaceRoot,
+                      );
+                      agentState.validationWarnings.push(...warnings);
+                      filesChanged.push(
+                        ...extractMentionedFiles(output.output, workspaceRoot),
+                      );
+                    }
+
                     emit();
                     return;
                   }
 
-                  // retry: inject extra context, reset status, loop
-                  if (resolution.context) {
-                    memory.set(
-                      `${agentDef.id}_retry_context`,
-                      resolution.context,
-                    );
-                  }
-                  agentState.status = "running";
-                  agentState.retryCount++;
-                  emit();
-                  continue;
-                }
-
-                if (output.success) {
-                  if (output.status === "partial") {
-                    agentState.status = "partial";
+                  if (budgetExhausted) {
+                    agentState.status = "budget_exhausted";
+                    agentState.skipReason = `token budget exhausted (${totalTokens.toLocaleString()}/${tokenBudget.toLocaleString()})`;
+                    for (const [, st] of agentStates) {
+                      if (st.status === "pending") {
+                        st.status = "budget_exhausted";
+                        st.skipReason = agentState.skipReason;
+                      }
+                    }
                     hasIncomplete = true;
                     emit();
                     return;
                   }
-                  agentState.status = "done";
 
-                  if (team.execution.checkpoints) {
-                    try {
-                      await writeCheckpoint(
-                        workspaceRoot,
-                        runId,
-                        agentDef.id,
-                        memory,
-                      );
-                    } catch (err) {
-                      // Persistence is the completion gate: without a valid
-                      // checkpoint the agent must not be reported as done.
-                      agentState.status = "failed";
-                      hasIncomplete = true;
-                      emit();
-                      throw err;
-                    }
+                  // Aborted — stop immediately without burning retries or marking failed.
+                  if (options.abortSignal?.aborted) {
+                    agentState.status = "skipped";
+                    agentState.skipReason = "aborted";
+                    hasIncomplete = true;
+                    emit();
+                    return;
                   }
 
-                  // Surface template variable warnings
-                  const templateWarnings = memory.get(
-                    `${agentDef.id}_template_warnings`,
-                  );
-                  if (Array.isArray(templateWarnings)) {
-                    agentState.validationWarnings.push(
-                      ...templateWarnings.map((w) => `Template: ${w}`),
+                  // Failed — retry if attempts remain
+                  if (attempts < maxAttempts) {
+                    agentState.retryCount++;
+                    console.info(
+                      `TeamRunner: retrying "${agentDef.id}" (attempt ${attempts + 1}/${maxAttempts})`,
                     );
                   }
+                }
 
-                  // File existence validation for "files" output format
-                  if (agentDef.outputFormat === "files") {
-                    const warnings = await validateFilesExist(
-                      output.output,
-                      workspaceRoot,
-                    );
-                    agentState.validationWarnings.push(...warnings);
-                    filesChanged.push(
-                      ...extractMentionedFiles(output.output, workspaceRoot),
-                    );
-                  }
-
+                if (options.abortSignal?.aborted) {
+                  agentState.status = "skipped";
+                  agentState.skipReason = "aborted";
+                  hasIncomplete = true;
                   emit();
                   return;
                 }
 
-                if (budgetExhausted) {
+                // Never started because a sibling in this batch spent the
+                // remaining budget. That is a budget stop, not a skip: later
+                // groups are the ones marked skipped by the group-level check.
+                if (budgetExhausted && attempts === 0) {
                   agentState.status = "budget_exhausted";
                   agentState.skipReason = `token budget exhausted (${totalTokens.toLocaleString()}/${tokenBudget.toLocaleString()})`;
                   for (const [, st] of agentStates) {
@@ -996,57 +1077,28 @@ export class TeamRunner {
                   return;
                 }
 
-                // Aborted — stop immediately without burning retries or marking failed.
-                if (options.abortSignal?.aborted) {
-                  agentState.status = "skipped";
-                  agentState.skipReason = "aborted";
-                  hasIncomplete = true;
-                  emit();
-                  return;
-                }
-
-                // Failed — retry if attempts remain
-                if (attempts < maxAttempts) {
-                  agentState.retryCount++;
-                  console.info(
-                    `TeamRunner: retrying "${agentDef.id}" (attempt ${attempts + 1}/${maxAttempts})`,
-                  );
-                }
-              }
-
-              if (options.abortSignal?.aborted) {
-                agentState.status = "skipped";
-                agentState.skipReason = "aborted";
+                // All attempts exhausted
+                agentState.status = options.abortSignal?.aborted
+                  ? "skipped"
+                  : output?.status === "partial"
+                    ? "partial"
+                    : "failed";
                 hasIncomplete = true;
                 emit();
-                return;
-              }
-
-              // Never started because a sibling in this batch spent the
-              // remaining budget. That is a budget stop, not a skip: later
-              // groups are the ones marked skipped by the group-level check.
-              if (budgetExhausted && attempts === 0) {
-                agentState.status = "budget_exhausted";
-                agentState.skipReason = `token budget exhausted (${totalTokens.toLocaleString()}/${tokenBudget.toLocaleString()})`;
-                for (const [, st] of agentStates) {
-                  if (st.status === "pending") {
-                    st.status = "budget_exhausted";
-                    st.skipReason = agentState.skipReason;
+              } finally {
+                if (worktreeHandle) {
+                  try {
+                    const diffText = (await worktreeHandle.diff()).trim();
+                    if (diffText) {
+                      agentState.worktreeDiff = diffText;
+                      worktreeDiffs[agentDef.id] = diffText;
+                    }
+                  } catch {
+                    // Diff capture failure must not hide agent status or skip cleanup.
                   }
+                  await worktreeHandle.cleanup();
                 }
-                hasIncomplete = true;
-                emit();
-                return;
               }
-
-              // All attempts exhausted
-              agentState.status = options.abortSignal?.aborted
-                ? "skipped"
-                : output?.status === "partial"
-                  ? "partial"
-                  : "failed";
-              hasIncomplete = true;
-              emit();
             }),
           );
         }

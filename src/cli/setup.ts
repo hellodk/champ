@@ -13,6 +13,7 @@ import {
   testToolCalling,
   type EndpointTestResult,
   type ToolCallingProbeResult,
+  type ToolCallingStatus,
 } from "../config/model-discovery";
 import {
   catalogEntry,
@@ -26,6 +27,17 @@ import type {
   TaskAssignment,
 } from "../config/provider-model";
 import { runWizard } from "../config/setup-wizard";
+import {
+  buildVerificationSnapshot,
+  detectKnownLocalEndpoints,
+  formatModelFactLine,
+  ONBOARDING_SECURITY_PROFILES,
+  ONBOARDING_SOURCE_OPTIONS,
+  type DetectedLocalEndpoint,
+  type OnboardingSourceKind,
+  type OnboardingVerificationSnapshot,
+} from "../config/onboarding-flow";
+import type { PermissionProfile } from "../policy/profiles";
 import { resilientFetch } from "../providers/http-resilience";
 import { buildProbeUrl } from "../utils/probe-url";
 
@@ -37,12 +49,27 @@ export interface SetupPrompts {
   secret(label: string): Promise<string | undefined>;
   confirm(label: string, initial?: boolean): Promise<boolean>;
   pickModel(models: DiscoveredModel[]): Promise<string | undefined>;
+  /** Optional Step 1 source picker (local / cloud / custom / existing). */
+  chooseSource?(
+    hasExisting: boolean,
+    detectLocal: () => Promise<DetectedLocalEndpoint[]>,
+  ): Promise<
+    | {
+        source: OnboardingSourceKind;
+        detectedEndpoint?: DetectedLocalEndpoint;
+      }
+    | undefined
+  >;
   /** Optional task-assignment step. Omitted by callers that keep the default routing. */
   pickTasks?(
     tasks: readonly TaskAssignment[],
   ): Promise<readonly TaskAssignment[] | undefined>;
   /** Optional confirmation for running the tool-calling capability probe. */
   confirmToolProbe?(): Promise<boolean>;
+  /** Optional Step 4 security profile picker. */
+  chooseSecurityProfile?(): Promise<PermissionProfile | undefined>;
+  /** Optional Step 4 semantic indexing opt-in. */
+  toggleSemanticIndexing?(): Promise<boolean>;
 }
 
 export interface RunSetupDeps {
@@ -53,25 +80,37 @@ export interface RunSetupDeps {
   discover?: typeof discoverModels;
   runToolCallTest?: typeof testToolCalling;
   verifyToolCalling?: boolean;
+  persistSecuritySettings?: (input: {
+    permissionProfile: PermissionProfile;
+    indexingEnabled: boolean;
+  }) => Promise<void>;
   now?: () => string;
 }
 
 export interface SetupVerificationSummary {
+  connectivityOk: boolean;
+  authOk: boolean;
   connectionOk: boolean;
+  discoveryOk: boolean;
   discovery: "discovered" | "manual";
   discoveredCount: number;
   inferenceOk: boolean;
   inferenceTested: boolean;
-  toolCalling: "passed" | "unsupported" | "skipped";
+  toolCalling: ToolCallingStatus;
   readiness: "ready" | "partial" | "not_ready";
 }
 
 export interface RunSetupResult {
   saved: boolean;
   endpointId?: string;
+  /** True when user opted to keep existing endpoint configuration in Step 1. */
+  keptExisting?: boolean;
   /** True only when both connectivity+auth and inference verification succeeded. */
   verified?: boolean;
   verification?: SetupVerificationSummary;
+  verificationDetail?: OnboardingVerificationSnapshot;
+  permissionProfile?: PermissionProfile;
+  indexingEnabled?: boolean;
 }
 
 /**
@@ -98,22 +137,67 @@ export async function runSetup(deps: RunSetupDeps): Promise<RunSetupResult> {
   let lastDiscovered: DiscoveredModel[] = [];
   let userCancelledModelPick = false;
 
+  const existingBefore = await deps.registry.list();
+  let allowedProviders: readonly ProviderKind[] | undefined;
+  let detectedEndpoint: DetectedLocalEndpoint | undefined;
+
+  if (deps.prompts.chooseSource) {
+    const sourceChoice = await deps.prompts.chooseSource(
+      existingBefore.length > 0,
+      () => detectKnownLocalEndpoints({ fetch: fetchFn, now: nowFn }),
+    );
+    if (!sourceChoice) {
+      return { saved: false };
+    }
+    if (sourceChoice.source === "existing") {
+      const current =
+        existingBefore.find((ep) => ep.isDefault) ?? existingBefore[0];
+      deps.writeLine(
+        current
+          ? `Keeping existing endpoint ${current.id} (${current.name}).`
+          : "No existing endpoints found.",
+      );
+      return {
+        saved: Boolean(current),
+        endpointId: current?.id,
+        keptExisting: Boolean(current),
+      };
+    }
+    detectedEndpoint = sourceChoice.detectedEndpoint;
+    const option = ONBOARDING_SOURCE_OPTIONS.find(
+      (item) => item.kind === sourceChoice.source,
+    );
+    if (option && option.providers.length > 0) {
+      allowedProviders = option.providers;
+    }
+  }
+
+  const catalogSlice = allowedProviders
+    ? PROVIDER_CATALOG.filter((entry) => allowedProviders!.includes(entry.kind))
+    : PROVIDER_CATALOG;
+
   const outcome = await runWizard({
-    providers: PROVIDER_CATALOG.map((entry) => ({
+    providers: catalogSlice.map((entry) => ({
       id: entry.kind,
       cloud: entry.cloud,
       auth: entry.auth,
     })),
-    pickProvider: async () =>
-      deps.prompts.choose(
-        PROVIDER_CATALOG.map((entry) => ({
+    pickProvider: async () => {
+      if (detectedEndpoint) return detectedEndpoint.provider;
+      if (catalogSlice.length === 1) return catalogSlice[0].kind;
+      return deps.prompts.choose(
+        catalogSlice.map((entry) => ({
           label: entry.label,
           value: entry.kind,
         })),
-      ),
+      );
+    },
     inputBaseUrl: async (providerId) => {
       const entry = catalogEntry(providerId as ProviderKind);
-      const initial = entry.defaultBaseUrl ?? "";
+      const initial =
+        detectedEndpoint && detectedEndpoint.provider === providerId
+          ? detectedEndpoint.baseUrl
+          : (entry.defaultBaseUrl ?? "");
       const entered = await deps.prompts.input("Base URL", initial);
       if (entered === undefined) return undefined;
       const trimmed = entered.trim();
@@ -276,6 +360,27 @@ export async function runSetup(deps: RunSetupDeps): Promise<RunSetupResult> {
     }
   }
 
+  let permissionProfile: PermissionProfile | undefined;
+  let indexingEnabled = false;
+  if (deps.prompts.chooseSecurityProfile) {
+    permissionProfile = await deps.prompts.chooseSecurityProfile();
+    if (!permissionProfile) {
+      permissionProfile = "supervised";
+    }
+    if (deps.prompts.toggleSemanticIndexing) {
+      indexingEnabled = await deps.prompts.toggleSemanticIndexing();
+    }
+    if (deps.persistSecuritySettings) {
+      await deps.persistSecuritySettings({
+        permissionProfile,
+        indexingEnabled,
+      });
+    }
+    deps.writeLine(
+      `Security: profile=${permissionProfile}, semantic_indexing=${indexingEnabled ? "enabled" : "disabled"}`,
+    );
+  }
+
   let connectionResult: EndpointTestResult;
   try {
     connectionResult = await deps.registry.test(savedEndpoint.id, {
@@ -328,7 +433,7 @@ export async function runSetup(deps: RunSetupDeps): Promise<RunSetupResult> {
       let toolResult: ToolCallingProbeResult;
       try {
         toolResult = await toolProbeFn(
-          savedEndpoint,
+          { ...savedEndpoint, models: [{ id: chosenModel }] },
           chosenModel,
           capturedKey,
           { fetch: fetchFn, now: nowFn },
@@ -337,12 +442,19 @@ export async function runSetup(deps: RunSetupDeps): Promise<RunSetupResult> {
         toolResult = {
           ok: false,
           supported: false,
+          status: "error",
           error: err instanceof Error ? err.message : String(err),
         };
       }
-      toolCallingStatus = toolResult.ok ? "passed" : "unsupported";
+      toolCallingStatus = toolResult.status;
+      const toolLabel =
+        toolResult.status === "passed"
+          ? "ok"
+          : toolResult.status === "unsupported"
+            ? "UNSUPPORTED"
+            : toolResult.status;
       deps.writeLine(
-        `Verification: tool-calling ${toolResult.ok ? "ok" : "UNSUPPORTED"}${
+        `Verification: tool-calling ${toolLabel}${
           toolResult.statusCode ? ` status=${toolResult.statusCode}` : ""
         }${toolResult.latencyMs ? ` ${toolResult.latencyMs}ms` : ""}${
           toolResult.detail || toolResult.error
@@ -357,14 +469,27 @@ export async function runSetup(deps: RunSetupDeps): Promise<RunSetupResult> {
     deps.writeLine("Verification: tool-calling skipped");
   }
 
+  const connectivityOk =
+    connectionResult.ok ||
+    (connectionResult.statusCode !== undefined &&
+      connectionResult.statusCode > 0);
+  const authOk =
+    connectionResult.ok &&
+    connectionResult.statusCode !== 401 &&
+    connectionResult.statusCode !== 403;
+  const discoveryOk = lastDiscovered.length > 0;
   const inferenceOk = Boolean(inferenceResult?.ok);
-  const readiness: SetupVerificationSummary["readiness"] = !connectionResult.ok
-    ? "not_ready"
-    : inferenceOk
+  const readiness: SetupVerificationSummary["readiness"] =
+    connectivityOk && authOk && inferenceOk
       ? "ready"
-      : "partial";
+      : connectivityOk && authOk
+        ? "partial"
+        : "not_ready";
   const verification: SetupVerificationSummary = {
-    connectionOk: connectionResult.ok,
+    connectivityOk,
+    authOk,
+    connectionOk: connectivityOk && authOk,
+    discoveryOk,
     discovery: lastDiscovered.length > 0 ? "discovered" : "manual",
     discoveredCount: lastDiscovered.length,
     inferenceOk,
@@ -372,11 +497,23 @@ export async function runSetup(deps: RunSetupDeps): Promise<RunSetupResult> {
     toolCalling: toolCallingStatus,
     readiness,
   };
-  const verified = verification.connectionOk && verification.inferenceOk;
+  const verified =
+    verification.connectivityOk &&
+    verification.authOk &&
+    verification.inferenceOk;
+  const verificationDetail = buildVerificationSnapshot({
+    connectivityOk,
+    authOk,
+    authMode: entry.auth,
+    hasApiKey: Boolean(capturedKey),
+    discoveredCount: lastDiscovered.length,
+    inferenceTested: Boolean(inferenceResult),
+    inferenceOk,
+    toolCalling: toolCallingStatus,
+    detail: connectionResult.error ?? inferenceResult?.error,
+  });
   deps.writeLine(
-    `Readiness: ${readiness} (connection=${verification.connectionOk ? "pass" : "fail"}, discovery=${
-      verification.discoveredCount > 0 ? verification.discoveredCount : "manual"
-    }, inference=${
+    `Readiness: ${readiness} (connectivity=${verification.connectivityOk ? "pass" : "fail"}, auth=${verification.authOk ? "pass" : "fail"}, discovery=${verification.discoveryOk ? `ok(${verification.discoveredCount})` : "manual"}, inference=${
       verification.inferenceTested
         ? verification.inferenceOk
           ? "pass"
@@ -410,6 +547,9 @@ export async function runSetup(deps: RunSetupDeps): Promise<RunSetupResult> {
     endpointId: savedEndpoint.id,
     verified,
     verification,
+    verificationDetail,
+    ...(permissionProfile !== undefined ? { permissionProfile } : {}),
+    ...(deps.prompts.chooseSecurityProfile ? { indexingEnabled } : {}),
   };
 }
 
@@ -520,9 +660,54 @@ export function createTerminalSetupPrompts(): SetupPrompts {
       if (!trimmed) return initial;
       return trimmed === "y" || trimmed === "yes";
     },
+    async chooseSource(hasExisting, detectLocal) {
+      process.stderr.write("\nStep 1 — Inference source\n");
+      const options = ONBOARDING_SOURCE_OPTIONS.filter(
+        (opt) => opt.kind !== "existing" || hasExisting,
+      );
+      for (let i = 0; i < options.length; i++) {
+        process.stderr.write(
+          `  ${i + 1}) ${options[i].label} — ${options[i].description}\n`,
+        );
+      }
+      process.stderr.write("  d) Detect local endpoints (localhost only)\n");
+      const raw = await askLine(`Select [1-${options.length} or d]: `);
+      if (raw === undefined) return undefined;
+      const trimmed = raw.trim().toLowerCase();
+      if (trimmed === "d") {
+        const found = await detectLocal();
+        if (found.length === 0) {
+          process.stderr.write(
+            "  No local endpoints detected on known ports.\n",
+          );
+          return { source: "local" };
+        }
+        for (let i = 0; i < found.length; i++) {
+          process.stderr.write(
+            `  ${i + 1}) ${found[i].label} (${found[i].baseUrl}, ${found[i].models.length} models)\n`,
+          );
+        }
+        const pick = await askLine(
+          `Use detected endpoint [1-${found.length}, or Enter for manual]: `,
+        );
+        const idx = Number.parseInt((pick ?? "").trim(), 10);
+        if (Number.isInteger(idx) && idx >= 1 && idx <= found.length) {
+          return { source: "local", detectedEndpoint: found[idx - 1] };
+        }
+        return { source: "local" };
+      }
+      const num = Number.parseInt(trimmed, 10);
+      if (Number.isInteger(num) && num >= 1 && num <= options.length) {
+        return { source: options[num - 1].kind };
+      }
+      const match = options.find((opt) => opt.kind === trimmed);
+      return match ? { source: match.kind } : undefined;
+    },
     async pickModel(models) {
       for (let i = 0; i < models.length; i++) {
-        process.stderr.write(`  ${i + 1}) ${models[i].id}\n`);
+        process.stderr.write(
+          `  ${i + 1}) ${models[i].id}\n     ${formatModelFactLine(models[i], "discovered")}\n`,
+        );
       }
       const raw = await askLine(`Select model [1-${models.length}]: `);
       if (raw === undefined) return undefined;
@@ -532,6 +717,35 @@ export function createTerminalSetupPrompts(): SetupPrompts {
       }
       const trimmed = raw.trim();
       return trimmed || undefined;
+    },
+    async chooseSecurityProfile() {
+      process.stderr.write("\nStep 4 — Security & execution\n");
+      for (let i = 0; i < ONBOARDING_SECURITY_PROFILES.length; i++) {
+        const opt = ONBOARDING_SECURITY_PROFILES[i];
+        process.stderr.write(`  ${i + 1}) ${opt.label} — ${opt.description}\n`);
+      }
+      const raw = await askLine(
+        `Default permission profile [1-${ONBOARDING_SECURITY_PROFILES.length}, Enter=1]: `,
+      );
+      if (raw === undefined || !raw.trim()) return "supervised";
+      const num = Number.parseInt(raw.trim(), 10);
+      if (
+        Number.isInteger(num) &&
+        num >= 1 &&
+        num <= ONBOARDING_SECURITY_PROFILES.length
+      ) {
+        return ONBOARDING_SECURITY_PROFILES[num - 1].profile;
+      }
+      const match = ONBOARDING_SECURITY_PROFILES.find(
+        (opt) => opt.profile === raw.trim().toLowerCase(),
+      );
+      return match?.profile ?? "supervised";
+    },
+    async toggleSemanticIndexing() {
+      const raw = await askLine("Enable semantic indexing now? [y/N]: ");
+      if (raw === undefined) return false;
+      const trimmed = raw.trim().toLowerCase();
+      return trimmed === "y" || trimmed === "yes";
     },
     async pickTasks(tasks) {
       for (let i = 0; i < tasks.length; i++) {

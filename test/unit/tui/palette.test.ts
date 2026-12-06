@@ -3,6 +3,7 @@ import type { CommandSuggestion } from "@/cli/commands";
 import {
   buildPaletteActions,
   filterPaletteActions,
+  formatPaletteCommandInput,
   fuzzyScore,
 } from "@/tui/palette";
 
@@ -40,5 +41,21 @@ describe("command palette", () => {
 
   it("returns every action for an empty query in stable order", () => {
     expect(filterPaletteActions(actions, "")).toEqual(actions);
+  });
+
+  it("formats slash commands with a single leading slash and deduplicates entries", () => {
+    const deduped = buildPaletteActions(screens, [
+      ...slash,
+      { name: "compact", description: "duplicate without slash" },
+    ]);
+    expect(
+      deduped.filter((item) => item.id === "command:/compact"),
+    ).toHaveLength(1);
+    expect(formatPaletteCommandInput("command:/checkpoint")).toBe(
+      "/checkpoint ",
+    );
+    expect(formatPaletteCommandInput("command:checkpoint")).toBe(
+      "/checkpoint ",
+    );
   });
 });

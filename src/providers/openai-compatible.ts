@@ -21,52 +21,13 @@ import type {
 import { resilientFetch } from "./http-resilience";
 import { inputBudget, PER_MESSAGE_TOKEN_OVERHEAD } from "./context-manager";
 import { mergeEffectiveDecode } from "@/config/decode-profile";
+import { readProviderErrorDetail } from "../utils/http-body-limits";
 
 const DEFAULT_CONTEXT_WINDOW = 8192;
 
-/** Never echo credentials that a server might reflect back in an error body. */
-function sanitizeErrorDetail(text: string): string {
-  return text
-    .split(/\r?\n/)
-    .filter(
-      (line) =>
-        !/api[_-]?key|authorization|bearer|token|secret|password/i.test(line),
-    )
-    .join(" ")
-    .replace(/\s+/g, " ")
-    .trim()
-    .slice(0, 1000);
-}
-
-/** Read only the diagnostic fields of an error body, never raw headers. */
+/** Read only the bounded, redacted diagnostic fields of an error body, never raw headers. */
 async function responseErrorDetail(response: Response): Promise<string> {
-  let raw: string;
-  try {
-    raw = await response.text();
-  } catch {
-    return "";
-  }
-  if (!raw) return "";
-  try {
-    const parsed = JSON.parse(raw) as {
-      error?: { message?: unknown } | string;
-      message?: unknown;
-      detail?: unknown;
-    };
-    const candidates = [
-      typeof parsed.error === "object" ? parsed.error?.message : parsed.error,
-      parsed.message,
-      parsed.detail,
-    ];
-    for (const candidate of candidates) {
-      if (typeof candidate === "string" && candidate.trim()) {
-        return sanitizeErrorDetail(candidate);
-      }
-    }
-  } catch {
-    // Plain-text bodies are still useful, after credential scrubbing.
-  }
-  return sanitizeErrorDetail(raw);
+  return readProviderErrorDetail(response);
 }
 
 /** Map known HTTP error statuses to actionable provider-level diagnostics. */

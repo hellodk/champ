@@ -18,22 +18,42 @@ export function buildPaletteActions(
   screens: ReadonlyArray<{ id: TuiScreen; label: string }>,
   slash: ReadonlyArray<CommandSuggestion>,
 ): PaletteAction[] {
-  const actions: PaletteAction[] = screens.map((screen) => ({
-    id: `screen:${screen.id}`,
-    label: screen.label,
-    description: `Open the ${screen.label.toLowerCase()} screen`,
-    keywords: [screen.id],
-    screen: screen.id,
-  }));
+  const seen = new Set<string>();
+  const actions: PaletteAction[] = screens.map((screen) => {
+    const id = `screen:${screen.id}`;
+    seen.add(id);
+    return {
+      id,
+      label: screen.label,
+      description: `Open the ${screen.label.toLowerCase()} screen`,
+      keywords: [screen.id],
+      screen: screen.id,
+    };
+  });
   for (const command of slash) {
+    const normalized = command.name.startsWith("/")
+      ? command.name
+      : `/${command.name}`;
+    const id = `command:${normalized}`;
+    if (seen.has(id)) continue;
+    seen.add(id);
     actions.push({
-      id: `command:${command.name}`,
-      label: command.name,
+      id,
+      label: normalized,
       description: command.description,
-      keywords: command.description.toLowerCase().split(/\W+/).filter(Boolean),
+      keywords: [
+        normalized.slice(1).toLowerCase(),
+        ...command.description.toLowerCase().split(/\W+/).filter(Boolean),
+      ],
     });
   }
   return actions;
+}
+
+/** Format a command palette command action as a single-slash composer input. */
+export function formatPaletteCommandInput(actionId: string): string {
+  const raw = actionId.replace(/^command:/, "");
+  return `${raw.startsWith("/") ? raw : `/${raw}`} `;
 }
 
 /** Subsequence score with a bonus at word starts; null means no match. */
