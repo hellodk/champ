@@ -36,4 +36,20 @@ describe("webview source/build parity and ownership", () => {
     expect(componentsJs).toContain("handleTerminalChunk");
     expect(componentsJs).toContain("data-champ-run-btn");
   });
+
+  it("delegates onboarding from main.js to ChampPanels.mountOnboarding", () => {
+    const mainJs = readFileSync(
+      path.join(ROOT, "webview-ui/static/main.js"),
+      "utf8",
+    );
+    expect(mainJs).toContain("window.ChampPanels?.mountOnboarding");
+    expect(mainJs).not.toContain("function renderOnboardingPanel");
+
+    const componentsJs = readFileSync(
+      path.join(ROOT, "webview-ui/dist/components.js"),
+      "utf8",
+    );
+    expect(componentsJs).toContain("mountOnboarding");
+    expect(componentsJs).toContain("Step 1 of 4");
+  });
 });

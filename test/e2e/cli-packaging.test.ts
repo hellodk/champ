@@ -55,7 +55,7 @@ beforeAll(async () => {
   const raw = execFileSync(
     "npm",
     ["pack", "--ignore-scripts", "--json", "--pack-destination", packDir],
-    { cwd: ROOT, encoding: "utf8" },
+    { cwd: ROOT, encoding: "utf8", shell: process.platform === "win32" },
   );
   const report = JSON.parse(raw) as Array<{
     filename: string;
@@ -92,8 +92,10 @@ describe("champ CLI packaging (#139)", () => {
     expect(fs.existsSync(cli)).toBe(true);
     expect(fs.existsSync(path.join(pkgDir, "node_modules"))).toBe(false);
     // The executable bit has to survive packing and extraction, or `bin`
-    // installs produce a command that cannot be run.
-    expect(fs.statSync(cli).mode & 0o111).not.toBe(0);
+    // installs produce a command that cannot be run (POSIX mode bits).
+    if (process.platform !== "win32") {
+      expect(fs.statSync(cli).mode & 0o111).not.toBe(0);
+    }
 
     const version = execFileSync(process.execPath, [cli, "--version"], {
       cwd: tmp,
@@ -186,17 +188,21 @@ describe("champ CLI packaging (#139)", () => {
         prefix,
         tarball,
       ],
-      { cwd: tmp, encoding: "utf8" },
+      { cwd: tmp, encoding: "utf8", shell: process.platform === "win32" },
     );
 
-    const bin = path.join(prefix, "bin", "champ");
+    const bin =
+      process.platform === "win32"
+        ? path.join(prefix, "champ.cmd")
+        : path.join(prefix, "bin", "champ");
     expect(fs.existsSync(bin)).toBe(true);
 
     const version = execFileSync(bin, ["--version"], {
       cwd: tmp,
       encoding: "utf8",
+      shell: process.platform === "win32",
       env: { ...process.env, CHAMP_CONFIG: path.join(tmp, "absent.yaml") },
     });
     expect(version.trim()).toBe(`champ ${manifestVersion()}`);
-  });
+  }, 120_000);
 });

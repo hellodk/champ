@@ -212,6 +212,40 @@
     acRow.append(acLabel, acDesc, acToggle);
 
     settingsPanel.append(pmSection, yoloRow, acRow);
+
+    // ---- Registry-driven settings metadata (SETTINGS_REGISTRY bridge) ----
+    if (state.settingsRegistry && Array.isArray(state.settingsRegistry.settings)) {
+      const regSection = el('div', { class: 'settings-section settings-registry-section' });
+      const regHeader = el('div', { class: 'settings-row' });
+      const regTitle = el('div', { class: 'settings-section-title' }, ['All Settings']);
+      const advToggle = el('button', { class: 'settings-action-btn' }, [
+        state.showAdvancedSettings ? 'Hide Advanced' : 'Show Advanced',
+      ]);
+      advToggle.addEventListener('click', () => {
+        state.showAdvancedSettings = !state.showAdvancedSettings;
+        renderSettingsPanel();
+      });
+      regHeader.append(regTitle, advToggle);
+      regSection.append(regHeader);
+
+      const vals = state.settingsRegistry.values || {};
+      const visibleSettings = state.settingsRegistry.settings.filter(
+        (s) => state.showAdvancedSettings || !s.advanced,
+      );
+      for (const s of visibleSettings) {
+        const row = el('div', { class: 'settings-row' });
+        const labelText = s.restartRequired ? `${s.label} (restart)` : s.label;
+        const labelEl = el('span', { class: 'settings-label', title: s.help || s.description }, [labelText]);
+        const rawVal = Object.prototype.hasOwnProperty.call(vals, s.key) ? vals[s.key] : s.default;
+        const displayVal = s.sensitive
+          ? (rawVal ? '••••••••' : '(unset)')
+          : (rawVal === '' || rawVal === undefined ? '(unset)' : String(rawVal));
+        const descEl = el('span', { class: 'settings-desc' }, [`${s.category} · ${displayVal}`]);
+        row.append(labelEl, descEl);
+        regSection.append(row);
+      }
+      settingsPanel.append(regSection);
+    }
   }
 
   const settingsBtn = iconButton('codicon-settings-gear', 'Settings', () => {
@@ -2502,105 +2536,16 @@
   }
 
   // -------------------------------------------------------------------
-  // Onboarding (first-run) panel
+  // Onboarding (first-run) panel — delegated to Preact OnboardingPanel
   // -------------------------------------------------------------------
 
-  /**
-   * Render the onboarding picker in the messages area. Shows a set of
-   * radio-button template options with a Create + Skip button. Replaces
-   * whatever was previously in messagesContainer.
-   */
-  function renderOnboardingPanel(templates) {
+  function mountOnboardingPanel(templates) {
     messagesContainer.innerHTML = '';
-    const panel = el('div', { class: 'onboarding-panel' });
-    panel.append(
-      el('div', { class: 'onboarding-title' }, ['Welcome to Champ']),
-      el('div', { class: 'onboarding-subtitle' }, [
-        'No configuration found. Pick a starter template to create .champ/config.yaml:',
-      ]),
-    );
-
-    let selectedId = templates.length > 0 ? templates[0].id : null;
-
-    const radioGroup = el('div', { class: 'onboarding-radios' });
-    for (const t of templates) {
-      const row = el('label', { class: 'onboarding-radio-row' });
-      const radio = el('input', { type: 'radio', name: 'onboarding-template' });
-      radio.value = t.id;
-      if (t.id === selectedId) radio.checked = true;
-      radio.addEventListener('change', () => {
-        selectedId = t.id;
-      });
-      const textGroup = el('div', { class: 'onboarding-radio-text' });
-      textGroup.append(
-        el('div', { class: 'onboarding-radio-label' }, [t.label]),
-        el('div', { class: 'onboarding-radio-desc' }, [t.description]),
-      );
-      row.append(radio, textGroup);
-      radioGroup.append(row);
-    }
-    panel.append(radioGroup);
-
-    const actions = el('div', { class: 'onboarding-actions' });
-    const createBtn = el('button', { class: 'onboarding-create' }, ['Create Config & Test']);
-    createBtn.addEventListener('click', () => {
-      if (!selectedId) return;
-      vscode.postMessage({ type: 'firstRunSelectRequest', templateId: selectedId });
-      // Step 3: show the test-query nudge after config is written.
-      // The file watcher will reload the provider; we just pre-fill the textarea.
-      messagesContainer.innerHTML = '';
-      const step3 = el('div', { class: 'onboarding-panel' });
-      step3.append(
-        el('div', { class: 'onboarding-title' }, ['Almost ready!']),
-        el('div', { class: 'onboarding-subtitle' }, [
-          'Config written. The provider is loading — send a test message to confirm everything works.',
-        ]),
-      );
-      const testQueries = [
-        'Say hello and tell me which AI model you are.',
-        'List the files in the current directory.',
-        'What is 2 + 2? Show your reasoning.',
-      ];
-      const queryList = el('div', { class: 'onboarding-radios' });
-      let selectedQuery = testQueries[0];
-      for (const q of testQueries) {
-        const row = el('label', { class: 'onboarding-radio-row' });
-        const radio = el('input', { type: 'radio', name: 'test-query' });
-        radio.value = q;
-        if (q === selectedQuery) radio.checked = true;
-        radio.addEventListener('change', () => { selectedQuery = q; });
-        const textGroup = el('div', { class: 'onboarding-radio-text' });
-        textGroup.append(el('div', { class: 'onboarding-radio-label' }, [q]));
-        row.append(radio, textGroup);
-        queryList.append(row);
-      }
-      const sendBtn = el('button', { class: 'onboarding-create' }, ['Send Test Message']);
-      sendBtn.addEventListener('click', () => {
-        textarea.value = selectedQuery;
-        textarea.dispatchEvent(new Event('input'));
-        textarea.focus();
-        renderEmptyState();
-        vscode.postMessage({ type: 'firstRunDismissRequest' });
-      });
-      const skipStep3Btn = el('button', { class: 'onboarding-skip secondary' }, ['Skip']);
-      skipStep3Btn.addEventListener('click', () => {
-        renderEmptyState();
-        vscode.postMessage({ type: 'firstRunDismissRequest' });
-      });
-      const step3Actions = el('div', { class: 'onboarding-actions' });
-      step3Actions.append(sendBtn, skipStep3Btn);
-      step3.append(queryList, step3Actions);
-      messagesContainer.append(step3);
+    window.ChampPanels?.mountOnboarding?.(messagesContainer, {
+      templates: templates || [],
+      onDismiss: renderEmptyState,
+      onComplete: renderEmptyState,
     });
-    const skipBtn = el('button', { class: 'onboarding-skip secondary' }, ['Skip']);
-    skipBtn.addEventListener('click', () => {
-      vscode.postMessage({ type: 'firstRunDismissRequest' });
-      renderEmptyState();
-    });
-    actions.append(createBtn, skipBtn);
-    panel.append(actions);
-
-    messagesContainer.append(panel);
   }
 
   // -------------------------------------------------------------------
@@ -2807,7 +2752,22 @@
         if (!settingsPanel.hasAttribute('hidden')) renderSettingsPanel();
         break;
       case 'firstRunWelcome':
-        renderOnboardingPanel(msg.templates || []);
+        mountOnboardingPanel(msg.templates || []);
+        break;
+      case 'settingsRegistry':
+        state.settingsRegistry = {
+          categories: msg.categories || [],
+          settings: msg.settings || [],
+          values: msg.values || {},
+        };
+        window.dispatchEvent(new CustomEvent('champ:settingsRegistry', { detail: msg }));
+        if (!settingsPanel.hasAttribute('hidden')) renderSettingsPanel();
+        break;
+      case 'onboardingLocalDetected':
+        window.dispatchEvent(new CustomEvent('champ:onboardingLocalDetected', { detail: msg }));
+        break;
+      case 'onboardingVerification':
+        window.dispatchEvent(new CustomEvent('champ:onboardingVerification', { detail: msg }));
         break;
       case 'sessionList':
         // Update active session and restore its history.

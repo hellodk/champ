@@ -1,0 +1,1 @@
+CHAMP_LOCAL_CI_FAST=1 node scripts/run-local-ci.mjs

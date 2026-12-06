@@ -56,6 +56,7 @@ export const workspace = {
     dispose: vi.fn(),
   }),
   openTextDocument: vi.fn(),
+  textDocuments: [] as Array<{ uri: { fsPath: string }; isDirty: boolean }>,
   asRelativePath: vi.fn((path: string) => path),
 };
 
