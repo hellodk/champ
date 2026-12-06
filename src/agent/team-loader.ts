@@ -57,6 +57,27 @@ const DEFAULT_EXECUTION: TeamExecutionConfig = {
   mode: "auto",
 };
 
+function parseOptionalBoolean(
+  value: unknown,
+  field: string,
+  defaultValue: boolean,
+): boolean;
+function parseOptionalBoolean(
+  value: unknown,
+  field: string,
+): boolean | undefined;
+function parseOptionalBoolean(
+  value: unknown,
+  field: string,
+  defaultValue?: boolean,
+): boolean | undefined {
+  if (value === undefined) return defaultValue;
+  if (typeof value !== "boolean") {
+    throw new Error(`${field} must be a boolean`);
+  }
+  return value;
+}
+
 /** Identifiers are used as single filename segments for checkpoints. */
 export const SAFE_TEAM_ID = /^[A-Za-z0-9_-]+$/;
 
@@ -223,11 +244,12 @@ export class TeamLoader {
       if (agentProfile) {
         agentPermissions[id] = agentProfile;
       }
-      if (a.isolatedWorktree !== undefined) {
-        if (typeof a.isolatedWorktree !== "boolean") {
-          throw new Error(`Agent "${id}" isolatedWorktree must be a boolean`);
-        }
-        agentIsolation[id] = a.isolatedWorktree;
+      const isolatedWorktree = parseOptionalBoolean(
+        a.isolatedWorktree,
+        `Agent "${id}" isolatedWorktree`,
+      );
+      if (isolatedWorktree !== undefined) {
+        agentIsolation[id] = isolatedWorktree;
       }
 
       return {
@@ -243,7 +265,11 @@ export class TeamLoader {
         maxTokens: Number(a.maxTokens ?? 4096),
         outputKey: String(a.outputKey ?? id).trim(),
         outputFormat: outputFormat as "text" | "json" | "files",
-        selfCritique: Boolean(a.selfCritique ?? false),
+        selfCritique: parseOptionalBoolean(
+          a.selfCritique,
+          `Agent "${id}" selfCritique`,
+          false,
+        ),
         selfCritiqueMinContextWindow: Number(
           a.selfCritiqueMinContextWindow ?? 32768,
         ),
@@ -276,8 +302,10 @@ export class TeamLoader {
         execRaw.timeoutSeconds ?? DEFAULT_EXECUTION.timeoutSeconds,
       ),
       retries: Number(execRaw.retries ?? DEFAULT_EXECUTION.retries),
-      checkpoints: Boolean(
-        execRaw.checkpoints ?? DEFAULT_EXECUTION.checkpoints,
+      checkpoints: parseOptionalBoolean(
+        execRaw.checkpoints,
+        "execution.checkpoints",
+        DEFAULT_EXECUTION.checkpoints,
       ),
       mode:
         (execRaw.mode as "auto" | "safe" | "supervised") ??
@@ -290,7 +318,12 @@ export class TeamLoader {
         ? (execRaw.allowedSpawnTools as unknown[]).map(String)
         : undefined,
       ...(execRaw.isolatedWorktree !== undefined
-        ? { isolatedWorktree: Boolean(execRaw.isolatedWorktree) }
+        ? {
+            isolatedWorktree: parseOptionalBoolean(
+              execRaw.isolatedWorktree,
+              "execution.isolatedWorktree",
+            ),
+          }
         : {}),
     };
 

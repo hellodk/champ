@@ -3,7 +3,9 @@ import { CONFIG_KEYS } from "@/cli/config-editor";
 import {
   SETTINGS_CATEGORIES,
   SETTINGS_REGISTRY,
+  filterSettings,
   formatSettingValue,
+  getSettingControl,
   getSettingDefinition,
   settingsForCategory,
   validateSettingInput,
@@ -51,5 +53,49 @@ describe("settings registry", () => {
     expect(
       formatSettingValue({ ...def!, sensitive: true }, "secret-value"),
     ).toBe("••••••••");
+  });
+
+  it("derives inline control types and filters settings by label, description, category, and advanced flag", () => {
+    expect(getSettingControl(getSettingDefinition("agent.yoloMode")!)).toBe(
+      "toggle",
+    );
+    expect(
+      getSettingControl(getSettingDefinition("agent.permissionProfile")!),
+    ).toBe("select");
+    expect(getSettingControl(getSettingDefinition("provider.baseUrl")!)).toBe(
+      "text",
+    );
+    expect(
+      getSettingControl({
+        ...getSettingDefinition("provider")!,
+        sensitive: true,
+        control: undefined,
+      }),
+    ).toBe("secret");
+    expect(
+      getSettingControl({
+        ...getSettingDefinition("provider")!,
+        type: "number",
+        control: undefined,
+      }),
+    ).toBe("number");
+
+    const byLabel = filterSettings("injection");
+    expect(byLabel.map((s) => s.key)).toContain("agent.promptGuard.enabled");
+
+    const byCategory = filterSettings("Permissions");
+    expect(byCategory.map((s) => s.key)).toEqual([
+      "agent.permissionProfile",
+      "agent.yoloMode",
+      "agent.promptGuard.enabled",
+    ]);
+
+    // Raw keys only match when includeAdvanced is true
+    expect(filterSettings("tui.transcript.showCost")).toEqual([]);
+    expect(
+      filterSettings("tui.transcript.showCost", { includeAdvanced: true }).map(
+        (s) => s.key,
+      ),
+    ).toEqual(["tui.transcript.showCost"]);
   });
 });

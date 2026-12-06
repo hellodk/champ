@@ -195,6 +195,16 @@ export interface WorktreeManagerOptions {
   baseDir?: string;
 }
 
+function sanitizedGitEnv(): NodeJS.ProcessEnv {
+  const env = { ...process.env };
+  delete env.GIT_DIR;
+  delete env.GIT_WORK_TREE;
+  delete env.GIT_INDEX_FILE;
+  delete env.GIT_OBJECT_DIRECTORY;
+  delete env.GIT_ALTERNATE_OBJECT_DIRECTORIES;
+  return env;
+}
+
 export class WorktreeManager {
   private readonly run: WorktreeRunner;
   private readonly baseDir: string;
@@ -204,7 +214,10 @@ export class WorktreeManager {
     this.run =
       opts.run ??
       (async (command, args, cwd) => {
-        const { stdout } = await execFileAsync(command, args, { cwd });
+        const { stdout } = await execFileAsync(command, args, {
+          cwd,
+          env: sanitizedGitEnv(),
+        });
         return stdout;
       });
   }
@@ -222,12 +235,17 @@ export class WorktreeManager {
     );
     return {
       path: target,
-      diff: () =>
-        this.run(
+      diff: async () => {
+        // Mark untracked files with intent-to-add so `git diff HEAD` captures
+        // tracked, staged, unstaged, and new untracked files without mutating
+        // the main repository.
+        await this.run("git", ["-C", target, "add", "-N", "--", "."], target);
+        return this.run(
           "git",
           ["-C", target, "diff", "--no-ext-diff", "HEAD"],
-          workspaceRoot,
-        ),
+          target,
+        );
+      },
       cleanup: async () => {
         await this.run(
           "git",

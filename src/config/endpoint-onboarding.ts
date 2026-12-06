@@ -6,6 +6,7 @@
  * entered; a cross-origin redirect is followed without them.
  */
 import { randomUUID } from "crypto";
+import { isIP } from "node:net";
 import {
   MAX_PROVIDER_DISCOVERY_RESPONSE_BYTES,
   parseGeminiModels,
@@ -55,41 +56,129 @@ function normalizeHostname(host: string): string {
   return host.toLowerCase().replace(/^\[|\]$/g, "");
 }
 
+function parseIpv4ToUint32(ip: string): number | null {
+  if (isIP(ip) !== 4) return null;
+  const parts = ip.split(".").map(Number);
+  return (
+    ((parts[0] << 24) | (parts[1] << 16) | (parts[2] << 8) | parts[3]) >>> 0
+  );
+}
+
+function parseIpv6ToBigInt(ip: string): bigint | null {
+  if (isIP(ip) !== 6) return null;
+  const [leftRaw, rightRaw] = ip.split("::");
+  const expandSide = (side: string): number[] => {
+    if (!side) return [];
+    const out: number[] = [];
+    for (const seg of side.split(":")) {
+      if (seg.includes(".")) {
+        const v4 = parseIpv4ToUint32(seg);
+        if (v4 === null) return [];
+        out.push((v4 >>> 16) & 0xffff, v4 & 0xffff);
+      } else {
+        out.push(parseInt(seg, 16));
+      }
+    }
+    return out;
+  };
+  const left = expandSide(leftRaw);
+  const right = rightRaw !== undefined ? expandSide(rightRaw) : [];
+  const zeros = Math.max(0, 8 - left.length - right.length);
+  const groups = [...left, ...Array<number>(zeros).fill(0), ...right];
+  if (groups.length !== 8) return null;
+  let value = 0n;
+  for (const g of groups) {
+    value = (value << 16n) | BigInt(g);
+  }
+  return value;
+}
+
+function inIpv4Cidr(
+  ipUint32: number,
+  network: string,
+  prefix: number,
+): boolean {
+  const netUint32 = parseIpv4ToUint32(network);
+  if (netUint32 === null) return false;
+  const mask = prefix === 0 ? 0 : (0xffffffff << (32 - prefix)) >>> 0;
+  return (ipUint32 & mask) === (netUint32 & mask);
+}
+
+function inIpv6Cidr(
+  ipBigInt: bigint,
+  network: string,
+  prefix: number,
+): boolean {
+  const netBigInt = parseIpv6ToBigInt(network);
+  if (netBigInt === null) return false;
+  const shift = BigInt(128 - prefix);
+  return ipBigInt >> shift === netBigInt >> shift;
+}
+
+function isUnsafeIpv4(ipUint32: number): boolean {
+  return (
+    inIpv4Cidr(ipUint32, "0.0.0.0", 8) ||
+    inIpv4Cidr(ipUint32, "169.254.0.0", 16)
+  );
+}
+
+function isPrivateIpv4(ipUint32: number): boolean {
+  return (
+    inIpv4Cidr(ipUint32, "127.0.0.0", 8) ||
+    inIpv4Cidr(ipUint32, "10.0.0.0", 8) ||
+    inIpv4Cidr(ipUint32, "172.16.0.0", 12) ||
+    inIpv4Cidr(ipUint32, "192.168.0.0", 16)
+  );
+}
+
 function isUnsafeMetadataOrLinkLocalHost(host: string): boolean {
   const hostname = normalizeHostname(host);
-  if (
-    hostname === "0.0.0.0" ||
-    hostname === "::" ||
-    hostname === "metadata" ||
-    hostname === "metadata.google.internal"
-  ) {
+  if (hostname === "metadata" || hostname === "metadata.google.internal") {
     return true;
   }
-  if (/^169\.254\./.test(hostname)) return true;
-  if (/^::ffff:169\.254\./.test(hostname)) return true;
-  if (/^fe80:/i.test(hostname)) return true;
+  const ipKind = isIP(hostname);
+  if (ipKind === 4) {
+    const v4 = parseIpv4ToUint32(hostname);
+    return v4 !== null && isUnsafeIpv4(v4);
+  }
+  if (ipKind === 6) {
+    const v6 = parseIpv6ToBigInt(hostname);
+    if (v6 === null) return true;
+    if (inIpv6Cidr(v6, "::", 128) || inIpv6Cidr(v6, "fe80::", 10)) {
+      return true;
+    }
+    if (inIpv6Cidr(v6, "::ffff:0:0", 96)) {
+      const embeddedV4 = Number(v6 & 0xffffffffn) >>> 0;
+      return isUnsafeIpv4(embeddedV4);
+    }
+    return false;
+  }
   return false;
 }
 
 function privateHttpHost(host: string): boolean {
   const hostname = normalizeHostname(host);
   if (isUnsafeMetadataOrLinkLocalHost(hostname)) return false;
-  if (
+  const ipKind = isIP(hostname);
+  if (ipKind === 4) {
+    const v4 = parseIpv4ToUint32(hostname);
+    return v4 !== null && isPrivateIpv4(v4);
+  }
+  if (ipKind === 6) {
+    const v6 = parseIpv6ToBigInt(hostname);
+    if (v6 === null) return false;
+    if (inIpv6Cidr(v6, "::ffff:0:0", 96)) {
+      const embeddedV4 = Number(v6 & 0xffffffffn) >>> 0;
+      return isPrivateIpv4(embeddedV4);
+    }
+    return inIpv6Cidr(v6, "::1", 128) || inIpv6Cidr(v6, "fc00::", 7);
+  }
+  return (
     hostname === "localhost" ||
-    hostname === "::1" ||
-    /^::ffff:127\./.test(hostname) ||
+    hostname.endsWith(".localhost") ||
     hostname.endsWith(".local") ||
     hostname.endsWith(".lan") ||
     !hostname.includes(".")
-  ) {
-    return true;
-  }
-  if (/^127\./.test(hostname) || /^10\./.test(hostname)) return true;
-  if (/^192\.168\./.test(hostname)) return true;
-  if (/^f[cd][0-9a-f]{2}:/i.test(hostname)) return true;
-  const private172 = hostname.match(/^172\.(\d+)\./);
-  return (
-    !!private172 && Number(private172[1]) >= 16 && Number(private172[1]) <= 31
   );
 }
 

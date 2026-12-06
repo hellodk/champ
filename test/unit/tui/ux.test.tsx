@@ -79,7 +79,7 @@ describe("TUI autocomplete and aliases (#151)", () => {
     await type(view, "/models");
     view.stdin.write("\r");
     await vi.waitFor(() => {
-      expect(view.lastFrame()).toContain("Endpoints");
+      expect(view.lastFrame()).toContain("Models");
     });
     expect(rt.submit).not.toHaveBeenCalled();
     view.unmount();

@@ -28,7 +28,7 @@ import { toolDetailLines, type ToolRecord } from "./tool-events";
 /** Default number of transcript lines painted in the chat viewport. */
 export const TRANSCRIPT_VIEWPORT_LINES = 16;
 
-const TERMINAL_CHROME_ROWS = 12;
+const TERMINAL_CHROME_ROWS = 9;
 const MIN_VIEWPORT_LINES = 8;
 
 /**
@@ -49,13 +49,7 @@ export function computeTranscriptViewportLines(terminalRows?: number): number {
   );
 }
 
-export type TranscriptLineKind =
-  | "role"
-  | "body"
-  | "heading"
-  | "list"
-  | "code"
-  | "quote";
+export type TranscriptLineKind = "body" | "heading" | "list" | "code" | "quote";
 
 export interface TranscriptLine {
   /** Stable identity for React keys. */
@@ -164,15 +158,7 @@ export function buildTranscriptLines(
       continue;
     }
 
-    const msgLines: TranscriptLine[] = [
-      {
-        id: `${message.id}:role`,
-        messageId: message.id,
-        kind: "role",
-        role: message.role,
-        text: message.role.toUpperCase(),
-      },
-    ];
+    const msgLines: TranscriptLine[] = [];
 
     markdownToLines(message.text, width).forEach((line, index) => {
       msgLines.push({
@@ -776,7 +762,11 @@ export function buildTurnTranscriptLines(
       for (const line of itemLines) lines.push(line);
     }
 
-    if (turn.summary) {
+    const showTurnFooter =
+      options.config.verbosity === "high" ||
+      turn.status === "aborted" ||
+      turn.status === "failed";
+    if (turn.summary && showTurnFooter) {
       const footerKey = `footer:${turn.id}`;
       activeKeys.add(footerKey);
       const footerText = formatTurnFooter(

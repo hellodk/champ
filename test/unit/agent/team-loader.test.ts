@@ -242,4 +242,66 @@ agents:
 `.trim();
     expect(() => loader.parseYaml(yaml, "test.yaml")).toThrow(/maxParallel/);
   });
+
+  it.each(["false", 1, null])(
+    "rejects non-boolean selfCritique value %s",
+    (val) => {
+      const loader = new TeamLoader("/workspace");
+      const yaml = `
+name: Test
+description: Test
+agents:
+  - id: a
+    name: A
+    role: role
+    systemPrompt: prompt
+    selfCritique: ${JSON.stringify(val)}
+`.trim();
+      expect(() => loader.parseYaml(yaml, "test.yaml")).toThrow(
+        /selfCritique.*boolean/i,
+      );
+    },
+  );
+
+  it.each(["false", 1, null])(
+    "rejects non-boolean execution.checkpoints value %s",
+    (val) => {
+      const loader = new TeamLoader("/workspace");
+      const yaml = `
+name: Test
+description: Test
+execution:
+  checkpoints: ${JSON.stringify(val)}
+agents:
+  - id: a
+    name: A
+    role: role
+    systemPrompt: prompt
+`.trim();
+      expect(() => loader.parseYaml(yaml, "test.yaml")).toThrow(
+        /execution\.checkpoints.*boolean/i,
+      );
+    },
+  );
+
+  it.each(["false", 1, null])(
+    "rejects non-boolean execution.isolatedWorktree value %s",
+    (val) => {
+      const loader = new TeamLoader("/workspace");
+      const yaml = `
+name: Test
+description: Test
+execution:
+  isolatedWorktree: ${JSON.stringify(val)}
+agents:
+  - id: a
+    name: A
+    role: role
+    systemPrompt: prompt
+`.trim();
+      expect(() => loader.parseYaml(yaml, "test.yaml")).toThrow(
+        /execution\.isolatedWorktree.*boolean/i,
+      );
+    },
+  );
 });

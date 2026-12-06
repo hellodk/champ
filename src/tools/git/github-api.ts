@@ -46,7 +46,7 @@ export class GitHubAPI {
         },
       });
       return response.ok;
-    } catch (error) {
+    } catch {
       return false;
     }
   }
@@ -68,7 +68,7 @@ export class GitHubAPI {
       }
       const data = (await response.json()) as { login: string };
       return data.login;
-    } catch (error) {
+    } catch {
       return null;
     }
   }

@@ -2,6 +2,7 @@ import { describe, expect, it, vi } from "vitest";
 import {
   onboardEndpoint,
   validateEndpointUrl,
+  validateRedirectTarget,
 } from "@/config/endpoint-onboarding";
 
 function jsonResponse(body: unknown, status = 200): Response {
@@ -304,5 +305,59 @@ describe("endpoint onboarding", () => {
     );
     expect(fetch).not.toHaveBeenCalled();
     expect(result.error).toBe("cancelled");
+  });
+
+  it("enforces CIDR checks for IPv6 link-local, IPv4-mapped IPv6, public IPv6, and redirects", () => {
+    // IPv6 link-local fe80::/10 (fe80:: - febf::) must be blocked
+    expect(validateEndpointUrl("https://[fe80::1]/v1").ok).toBe(false);
+    expect(validateEndpointUrl("https://[fe81::1]/v1").ok).toBe(false);
+    expect(validateEndpointUrl("https://[febf::1]/v1").ok).toBe(false);
+    // fec0::1 is outside fe80::/10 (HTTPS allowed)
+    expect(validateEndpointUrl("https://[fec0::1]/v1").ok).toBe(true);
+
+    // Unspecified IPv4/IPv6 blocked
+    expect(validateEndpointUrl("https://0.0.0.1/v1").ok).toBe(false);
+    expect(validateEndpointUrl("https://[::]/v1").ok).toBe(false);
+
+    // IPv4-mapped IPv6 (::ffff:0:0/96)
+    expect(validateEndpointUrl("https://[::ffff:169.254.169.254]/v1").ok).toBe(
+      false,
+    );
+    expect(validateEndpointUrl("http://[::ffff:127.0.0.1]/v1").ok).toBe(true);
+    expect(validateEndpointUrl("http://[::ffff:10.0.0.1]/v1").ok).toBe(true);
+    expect(validateEndpointUrl("http://[::ffff:8.8.8.8]/v1").ok).toBe(false);
+
+    // Public IPv6 must NOT be misclassified as private
+    expect(validateEndpointUrl("http://[2606:4700:4700::1111]/v1").ok).toBe(
+      false,
+    );
+    expect(validateEndpointUrl("https://[2606:4700:4700::1111]/v1").ok).toBe(
+      true,
+    );
+
+    // Redirects from public IPv6 to private IPv4/IPv6 must be blocked
+    const publicV6 = new URL("https://[2606:4700:4700::1111]/v1/models");
+    expect(
+      validateRedirectTarget(publicV6, new URL("https://127.0.0.1/v1")).ok,
+    ).toBe(false);
+    expect(
+      validateRedirectTarget(publicV6, new URL("https://10.0.0.1/v1")).ok,
+    ).toBe(false);
+    expect(
+      validateRedirectTarget(publicV6, new URL("https://[::1]/v1")).ok,
+    ).toBe(false);
+    expect(
+      validateRedirectTarget(publicV6, new URL("https://[fd00::1]/v1")).ok,
+    ).toBe(false);
+    expect(
+      validateRedirectTarget(publicV6, new URL("https://[::ffff:127.0.0.1]/v1"))
+        .ok,
+    ).toBe(false);
+    expect(
+      validateRedirectTarget(
+        publicV6,
+        new URL("https://[2606:4700:4700::1001]/v1"),
+      ).ok,
+    ).toBe(true);
   });
 });

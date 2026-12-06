@@ -35,7 +35,10 @@ import type { LLMProvider } from "../providers/types";
 import { ToolRegistry } from "../tools/registry";
 import type { TeamRunStore } from "../ui/team-run-store";
 import { quoteCost } from "../config/budget";
-import { strictestPermissionProfile } from "../policy/profiles";
+import {
+  DEFAULT_PERMISSION_PROFILE,
+  strictestPermissionProfile,
+} from "../policy/profiles";
 import { WorktreeManager, type WorktreeHandle } from "./delegation/safety";
 
 export type TeamRunEvent =
@@ -760,7 +763,7 @@ export class TeamRunner {
               }
 
               const effectiveAgentProfile = strictestPermissionProfile(
-                options.permissionProfile,
+                options.permissionProfile ?? DEFAULT_PERMISSION_PROFILE,
                 team.agentPermissions?.[agentDef.id],
               );
               const useIsolatedWorktree = Boolean(
@@ -769,7 +772,17 @@ export class TeamRunner {
                 team.agentIsolation?.[agentDef.id],
               );
               let worktreeHandle: WorktreeHandle | undefined;
-              if (useIsolatedWorktree && options.workspaceRoot) {
+              if (useIsolatedWorktree) {
+                if (!options.workspaceRoot) {
+                  const errMsg = `Agent "${agentDef.id}" requires isolated worktree execution, but workspaceRoot is not configured`;
+                  agentState.status = "failed";
+                  agentState.output = errMsg;
+                  agentState.validationWarnings.push(errMsg);
+                  agentState.endTime = Date.now();
+                  hasIncomplete = true;
+                  emit();
+                  return;
+                }
                 const mgr = options.worktreeManager ?? new WorktreeManager();
                 const wtTaskId = `${runId}-${agentDef.id}`.replace(
                   /[^A-Za-z0-9_-]/g,
@@ -1087,16 +1100,38 @@ export class TeamRunner {
                 emit();
               } finally {
                 if (worktreeHandle) {
+                  let diffCaptured = false;
                   try {
                     const diffText = (await worktreeHandle.diff()).trim();
                     if (diffText) {
                       agentState.worktreeDiff = diffText;
                       worktreeDiffs[agentDef.id] = diffText;
                     }
-                  } catch {
-                    // Diff capture failure must not hide agent status or skip cleanup.
+                    diffCaptured = true;
+                  } catch (diffErr) {
+                    const msg =
+                      diffErr instanceof Error
+                        ? diffErr.message
+                        : String(diffErr);
+                    agentState.validationWarnings.push(
+                      `Failed to capture worktree diff (worktree preserved at ${worktreeHandle.path}): ${msg}`,
+                    );
+                    emit();
                   }
-                  await worktreeHandle.cleanup();
+                  if (diffCaptured) {
+                    try {
+                      await worktreeHandle.cleanup();
+                    } catch (cleanupErr) {
+                      const msg =
+                        cleanupErr instanceof Error
+                          ? cleanupErr.message
+                          : String(cleanupErr);
+                      agentState.validationWarnings.push(
+                        `Failed to clean up worktree at ${worktreeHandle.path}: ${msg}`,
+                      );
+                      emit();
+                    }
+                  }
                 }
               }
             }),

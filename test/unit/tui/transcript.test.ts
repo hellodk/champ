@@ -36,16 +36,14 @@ describe("TUI transcript lines (#191)", () => {
     expect(wrapTranscriptText("", 40)).toEqual([""]);
   });
 
-  it("emits a role line followed by wrapped body lines per message", () => {
+  it("emits wrapped body lines per message without role headings", () => {
     const lines = buildTranscriptLines(
       [msg("m1", "short"), msg("m2", "one two three four", "assistant")],
       9,
     );
-    expect(lines[0]).toMatchObject({ messageId: "m1", kind: "role" });
-    expect(lines[0].text).toBe("USER");
-    expect(lines[1]).toMatchObject({ messageId: "m1", kind: "body" });
-    expect(lines.slice(2).map((line) => line.text)).toEqual([
-      "ASSISTANT",
+    expect(lines[0]).toMatchObject({ messageId: "m1", kind: "body" });
+    expect(lines[0].text).toBe("short");
+    expect(lines.slice(1).map((line) => line.text)).toEqual([
       "one two",
       "three",
       "four",
@@ -83,10 +81,10 @@ describe("TUI transcript lines (#191)", () => {
       const m1 = msg("m1", "one two three four five six", "assistant");
 
       const narrowLines = buildTranscriptLines([m1], 10, cache);
-      expect(narrowLines.length).toBeGreaterThan(3);
+      expect(narrowLines.length).toBeGreaterThan(2);
 
       const wideLines = buildTranscriptLines([m1], 80, cache);
-      expect(wideLines.length).toBe(2); // Role + 1 body line
+      expect(wideLines.length).toBe(1);
     });
 
     it("prunes evicted message IDs from the cache", () => {
@@ -209,8 +207,20 @@ describe("turn-based transcript line builder (#212)", () => {
       ),
     ).toBe(true);
     expect(lines.some((l) => l.kind === "activity_item")).toBe(false);
+    expect(lines.some((l) => l.kind === "turn_footer")).toBe(false);
+
+    const highLines = buildTurnTranscriptLines(
+      [sampleTurn],
+      {
+        width: 80,
+        config: { ...DEFAULT_TRANSCRIPT_CONFIG, verbosity: "high" },
+        expandedGroups: new Set(),
+        toolRecords,
+      },
+      new TurnTranscriptCache(),
+    );
     expect(
-      lines.some(
+      highLines.some(
         (l) => l.kind === "turn_footer" && l.text.includes("Qwen3-4B"),
       ),
     ).toBe(true);
