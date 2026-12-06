@@ -46,7 +46,8 @@ function runtime(overrides: Partial<TuiRuntime> = {}): TuiRuntime {
 
 async function ready(view: ReturnType<typeof render>): Promise<void> {
   await vi.waitFor(() => {
-    expect(view.lastFrame()).toContain("CHAMP");
+    const frame = view.lastFrame() ?? "";
+    expect(frame.toLowerCase()).toContain("champ");
   });
   await new Promise((resolve) => setTimeout(resolve, 50));
 }

@@ -92,7 +92,7 @@ export type TuiScreen =
   | "usage"
   | "mcp";
 
-export type TuiPrimaryTab = "chat" | "sessions" | "review" | "settings";
+export type TuiPrimaryTab = "chat" | "agents" | "models" | "settings";
 
 export const PRIMARY_GROUPS: ReadonlyArray<{
   id: TuiPrimaryTab;
@@ -104,25 +104,25 @@ export const PRIMARY_GROUPS: ReadonlyArray<{
     id: "chat",
     label: "Chat",
     defaultScreen: "chat",
-    screens: ["chat", "plan", "context", "tasks"],
+    screens: ["chat", "sessions", "review"],
   },
   {
-    id: "sessions",
-    label: "Sessions",
-    defaultScreen: "sessions",
-    screens: ["sessions", "usage"],
+    id: "agents",
+    label: "Agents",
+    defaultScreen: "tasks",
+    screens: ["tasks", "plan", "context", "usage"],
   },
   {
-    id: "review",
-    label: "Review",
-    defaultScreen: "review",
-    screens: ["review"],
+    id: "models",
+    label: "Models",
+    defaultScreen: "providers",
+    screens: ["providers"],
   },
   {
     id: "settings",
     label: "Settings",
-    defaultScreen: "providers",
-    screens: ["providers", "config", "mcp", "help"],
+    defaultScreen: "config",
+    screens: ["config", "mcp", "help"],
   },
 ];
 

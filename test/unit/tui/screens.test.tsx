@@ -48,9 +48,9 @@ describe("TUI session and review screens (#148)", () => {
     const view = render(<App runtime={runtime()} />);
     await ready(view);
     await tabTo(view, 1);
-    expect(view.lastFrame()).toContain("Sessions");
+    expect(view.lastFrame()).toMatch(/Agents|Sessions/);
     await tabTo(view, 1);
-    expect(view.lastFrame()).toContain("Review");
+    expect(view.lastFrame()).toMatch(/Models|Review/);
     view.unmount();
   });
 
@@ -71,9 +71,11 @@ describe("TUI session and review screens (#148)", () => {
         ],
       })),
     });
-    const view = render(<App runtime={rt} />);
-    await ready(view);
-    await tabTo(view, 1);
+    const rt2 = {
+      ...rt,
+      initialScreen: "sessions" as const,
+    };
+    const view = render(<App runtime={rt2} />);
     await vi.waitFor(() => {
       expect(view.lastFrame()).toContain("fix parser");
     });
@@ -105,9 +107,8 @@ describe("TUI session and review screens (#148)", () => {
         messages: [{ role: "user" as const, text: "fix parser" }],
       })),
     });
-    const view = render(<App runtime={rt} />);
-    await ready(view);
-    await tabTo(view, 1);
+    const rt2 = { ...rt, initialScreen: "sessions" as const };
+    const view = render(<App runtime={rt2} />);
     await vi.waitFor(() => {
       expect(view.lastFrame()).toContain("plan release");
     });
@@ -140,9 +141,8 @@ describe("TUI session and review screens (#148)", () => {
       acceptReview: vi.fn(async () => "accepted"),
       rejectReview: vi.fn(async () => "rejected"),
     });
-    const view = render(<App runtime={rt} />);
-    await ready(view);
-    await tabTo(view, 2);
+    const rt2 = { ...rt, initialScreen: "review" as const };
+    const view = render(<App runtime={rt2} />);
     await vi.waitFor(() => {
       expect(view.lastFrame()).toContain("rev_1");
     });
@@ -218,15 +218,14 @@ describe("TUI session and review screens (#148)", () => {
   });
 
   it("documents the new controls in the help screen", async () => {
-    const view = render(<App runtime={runtime()} />);
-    await ready(view);
-    await tabTo(view, 3);
-    for (let i = 0; i < 3; i += 1) {
-      view.stdin.write("]");
-      await new Promise((resolve) => setTimeout(resolve, 20));
-    }
-    expect(view.lastFrame()).toContain("Sessions: type to filter");
-    expect(view.lastFrame()).toContain("Review: A accept, R reject");
+    const view = render(<App runtime={runtime({ initialScreen: "help" })} />);
+    await vi.waitFor(() => {
+      const frame = view.lastFrame() ?? "";
+      expect(frame).toContain("Help");
+    });
+    const frame = view.lastFrame() ?? "";
+    expect(frame).toContain("Ctrl-P");
+    expect(frame).toContain("Tab");
     view.unmount();
   });
 

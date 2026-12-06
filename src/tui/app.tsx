@@ -82,7 +82,6 @@ import {
 import {
   APPROVAL_HINT,
   approvalDecision,
-  footerSegments,
   formatSetupValue,
   layoutTabs,
 } from "./chrome";
@@ -114,45 +113,30 @@ function isEndKey(input: string): boolean {
 
 const SCREENS: Array<{ id: TuiScreen; label: string }> = [
   { id: "chat", label: "Chat" },
-  { id: "providers", label: "Providers" },
-  { id: "config", label: "Config" },
-  { id: "help", label: "Help" },
   { id: "sessions", label: "Sessions" },
   { id: "review", label: "Review" },
-  { id: "tasks", label: "Tasks" },
+  { id: "tasks", label: "Agents" },
   { id: "plan", label: "Plan" },
   { id: "context", label: "Context" },
   { id: "usage", label: "Usage" },
+  { id: "providers", label: "Models" },
+  { id: "config", label: "Settings" },
   { id: "mcp", label: "MCP" },
+  { id: "help", label: "Help" },
 ];
 
 const SCREEN_LABELS: Record<TuiScreen, string> = {
   chat: "Chat",
-  providers: "Providers",
-  config: "Config",
+  providers: "Models",
+  config: "Settings",
   help: "Help",
   sessions: "Sessions",
   review: "Review",
-  tasks: "Tasks",
+  tasks: "Agents",
   plan: "Plan",
   context: "Context",
   usage: "Usage",
   mcp: "MCP",
-};
-
-/** Context-sensitive hints replace a flat key dump in the footer. */
-const FOOTER_HINTS: Record<TuiScreen, string> = {
-  chat: "? help · ^P palette · [ ] sub-view · ^E activity · Tab",
-  providers: "↑↓ select · U models · R refresh · [ ] sub-view · Tab",
-  config: "S set · I editor · [ ] sub-view · Tab",
-  help: "? advanced · [ ] sub-view · Esc chat",
-  sessions: "F2 rename · F fork · Del delete · [ ] sub-view · Tab",
-  review: "A accept · R reject · ? help · Tab",
-  tasks: "↑↓ select · A start · X cancel · [ ] sub-view · Esc chat",
-  plan: "Enter advance · 1-9 block step · [ ] sub-view · Esc chat",
-  context: "C checkpoint · K compact · Z undo · Y redo · [ ] sub-view",
-  usage: "↑↓ history · [ ] sub-view · Esc chat",
-  mcp: "↑↓ select · R restart · [ ] sub-view · Esc chat",
 };
 
 function renderMarkdownSegments(
@@ -412,19 +396,25 @@ function sanitizePaste(text: string): string {
 const ANSI_STYLE = /\x1b\[[0-9;?]*[ -/]*[@-~]/g;
 
 /**
- * Locate the Session panel's content origin in the last painted frame. The tab
- * strip can wrap on narrow terminals, so a fixed row offset is not reliable.
+ * Locate the transcript content origin in the last painted frame.
  */
 function transcriptGeometry(rows: string[]): {
   startRow: number;
   startColumn: number;
 } | null {
-  // Strip ANSI style sequences before inspecting rendered panel borders/title.
   const plainRows = rows.map((row) => row.replace(ANSI_STYLE, ""));
   const title = plainRows.findIndex((row) => row.includes("│ Session"));
-  if (title < 0) return null;
-  const border = plainRows[title]?.indexOf("│") ?? -1;
-  return { startRow: title + 2, startColumn: border >= 0 ? border + 3 : 3 };
+  if (title >= 0) {
+    const border = plainRows[title]?.indexOf("│") ?? -1;
+    return { startRow: title + 2, startColumn: border >= 0 ? border + 3 : 3 };
+  }
+  const tabIdx = plainRows.findIndex((row) => row.includes("1 Chat"));
+  if (tabIdx < 0) {
+    // test/minimal fallback: header + tabs = 2 rows, content starts at row 3, col 3 (paddingX+1)
+    return { startRow: 3, startColumn: 3 };
+  }
+  // transcript box starts right after tab row; paddingX=1 => content at column 3
+  return { startRow: tabIdx + 2, startColumn: 3 };
 }
 
 /**
@@ -2469,10 +2459,6 @@ export function App({
     transcriptTextRef.current,
     selection,
   ).length;
-  const statusText = truncate(
-    `${state.status}${selectedChars > 0 ? ` · Selected ${selectedChars} chars (Ctrl+Shift+C to copy)` : ""}`,
-    100,
-  );
   const endpoint = state.endpoints[state.cursor];
   const session = runtime.header.sessionId;
   const displayModel = shortModelName(
@@ -2493,38 +2479,29 @@ export function App({
     PRIMARY_GROUPS.map((group) => group.label),
     termSize.columns,
   );
-  const footerCells = footerSegments({
-    columns: termSize.columns,
-    status: statusText,
-    middle:
-      state.screen === "chat"
-        ? `${runtime.header.routingMode ?? "auto"} · ${session ?? "no session"}`
-        : `${displayModel} · ${runtime.header.routingMode ?? "auto"} · ${session ?? "no session"}`,
-    hint: FOOTER_HINTS[state.screen],
-  });
+  const footerProvider = (() => {
+    const ep = state.endpoints.find((e) => e.id === state.selectedEndpointId);
+    return ep?.name ?? ep?.provider ?? runtime.header.routingMode ?? "";
+  })();
+  const budget = contextBudget(state.context);
   const composerLine = (line: string, index: number): string =>
     index === state.composer.row
       ? `${line.slice(0, state.composer.col)}▌${line.slice(state.composer.col)}`
       : line;
 
+  const headerLeft = `champ  ${truncate(runtime.header.workspace, Math.max(10, Math.floor(termSize.columns * 0.45)))}  ${formatModeBadge(activeMode).toLowerCase()}  ● ${state.busy ? "working" : "connected"}`;
+  const headerRight = `${displayModel}${session ? ` · ${truncate(session, 10)}` : ""}`;
   return (
     <Box flexDirection="column" height="100%" width="100%">
-      <Box
-        justifyContent="space-between"
-        paddingX={1}
-        borderStyle="double"
-        borderColor={palette.border}
-      >
-        <Text bold color={palette.text}>
-          CHAMP <Text color={palette.accent}>v{runtime.header.version}</Text>
+      <Box justifyContent="space-between" paddingX={1}>
+        <Text color={palette.muted}>
+          {truncate(headerLeft, Math.max(20, termSize.columns - 28))}
         </Text>
         <Text color={palette.muted}>
-          {truncate(displayModel, 20)} ·{" "}
           {truncate(
-            runtime.header.workspace,
-            Math.max(8, termSize.columns - 46),
+            headerRight,
+            Math.max(10, Math.floor(termSize.columns * 0.35)),
           )}
-          {session ? ` · ${truncate(session, 12)}` : ""}
         </Text>
       </Box>
 
@@ -2559,11 +2536,11 @@ export function App({
       </Box>
 
       {state.screen === "chat" && (
-        <Box flexDirection="column" flexGrow={1}>
-          <Panel title="Session" palette={palette}>
+        <Box flexDirection="column" flexGrow={1} paddingX={1}>
+          <Box flexDirection="column" flexGrow={1} minHeight={6}>
             {visible.length === 0 ? (
               <Text color={palette.muted}>
-                Ask anything. Type /help for commands.
+                Ask anything. /help for commands.
               </Text>
             ) : (
               visible.map((line, index) =>
@@ -2578,19 +2555,14 @@ export function App({
                 ),
               )
             )}
-            {(transcriptLines.length === 0 ||
-              state.scrollOffset > 0 ||
+            {(state.scrollOffset > 0 ||
               state.unseen > 0 ||
-              state.transcriptConfig.verbosity !== "low") && (
+              state.truncated) && (
               <Text color={palette.muted}>
-                {`${
-                  transcriptLines.length === 0
-                    ? "line 0 of 0"
-                    : `line ${transcriptStart + 1}-${transcriptEnd} of ${transcriptLines.length}${state.scrollOffset > 0 ? " (scrolled)" : ""}${state.unseen > 0 ? ` ↓ ${state.unseen} new` : ""}${state.truncated ? " (older turns trimmed)" : ""}`
-                } · verbosity: ${state.transcriptConfig.verbosity}`}
+                {`${state.scrollOffset > 0 ? "(scrolled) " : ""}${state.unseen > 0 ? `↓ ${state.unseen} new ` : ""}${state.truncated ? "(older turns trimmed)" : ""}`.trim()}
               </Text>
             )}
-          </Panel>
+          </Box>
           {inspectedToolRecord && (
             <Panel title="Tool detail (Ctrl-E to close)" palette={palette}>
               {toolDetails.map((line) => (
@@ -3314,14 +3286,28 @@ export function App({
       })()}
 
       <Box justifyContent="space-between" paddingX={1}>
-        <Box marginRight={1} flexShrink={0}>
-          <Text color={palette.muted}>{footerCells[0]}</Text>
-        </Box>
-        <Box marginRight={1} flexShrink={0}>
-          <Text color={palette.muted}>{footerCells[1]}</Text>
-        </Box>
-        <Text color={palette.accent}>{footerCells[2]}</Text>
+        <Text color={palette.muted}>
+          {truncate(
+            `${displayModel} · ${footerProvider}${state.screen === "chat" ? ` · ${formatModeBadge(activeMode).toLowerCase()} · verbosity:${state.transcriptConfig.verbosity}` : ""}${state.context.limit > 0 ? ` · ctx ${budget.percent}%` : ""}`,
+            Math.max(20, termSize.columns - 28),
+          )}
+        </Text>
+        <Text color={palette.muted}>
+          {state.screen === "chat"
+            ? "^P commands  ^T details  ? help"
+            : "Tab  ^P commands  ? help"}
+        </Text>
       </Box>
+      {(state.status && state.status !== "Ready") || selectedChars > 0 ? (
+        <Box paddingX={1}>
+          <Text color={palette.muted}>
+            {truncate(
+              `${selectedChars > 0 ? `Selected ${selectedChars} chars (Ctrl+Shift+C to copy)` : ""}${selectedChars > 0 && state.status && state.status !== "Ready" ? " · " : ""}${state.status && state.status !== "Ready" ? state.status : ""}`,
+              Math.max(20, termSize.columns - 4),
+            )}
+          </Text>
+        </Box>
+      ) : null}
     </Box>
   );
 }
@@ -3348,7 +3334,10 @@ export async function runTui(runtime: TuiRuntime): Promise<void> {
   process.stdout.write = ((chunk: string | Uint8Array, ...rest: unknown[]) => {
     if (typeof chunk === "string") {
       const plain = chunk.replace(ANSI_STYLE, "");
-      if (plain.includes("Session") && plain.includes("│")) {
+      if (
+        (plain.includes("Session") && plain.includes("│")) ||
+        plain.includes("1 Chat")
+      ) {
         frameCapture.rows = plain.split("\n");
       }
     }
