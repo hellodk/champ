@@ -111,7 +111,7 @@ describe("champ CLI — end to end", () => {
       expect(empty.timedOut).toBe(false);
       expect(empty.code).toBe(0);
       expect(empty.stdout).toContain("no sessions in");
-      expect(empty.stdout).toContain(".champ/sessions");
+      expect(empty.stdout).toContain(path.join(".champ", "sessions"));
 
       const mock = await startMockOpenAI(() => [
         frames.text("noted"),
