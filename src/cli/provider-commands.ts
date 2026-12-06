@@ -355,7 +355,9 @@ export async function runProviderCommand(
           }
           for (const m of models) {
             if (!cmd.details) {
-              deps.stdout(`${ep.id}/${m.id}\n`);
+              const label = friendlyModelLabel(m);
+              const target = `${ep.id}/${m.id}`;
+              deps.stdout(label ? `${label}  (${target})\n` : `${target}\n`);
               continue;
             }
             const context =

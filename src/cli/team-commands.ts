@@ -101,12 +101,20 @@ export async function runTeamCommand(
       deps.stdout(
         `No teams found in ${path.join(deps.workspace, ".champ", "teams")}\n`,
       );
-      return EXIT_OK;
+    } else {
+      for (const team of teams) {
+        deps.stdout(
+          `${team.name.padEnd(28)} ${String(team.agents.length).padStart(2)} agents  ${team.description}\n`,
+        );
+      }
     }
-    for (const team of teams) {
-      deps.stdout(
-        `${team.name.padEnd(28)} ${String(team.agents.length).padStart(2)} agents  ${team.description}\n`,
+    if (loader.warnings.length > 0) {
+      deps.stderr(
+        `\nWarnings (${loader.warnings.length} team file(s) skipped):\n`,
       );
+      for (const w of loader.warnings) {
+        deps.stderr(`  - ${w.file}: ${w.message}\n`);
+      }
     }
     return EXIT_OK;
   }
