@@ -119,10 +119,18 @@ describe("champ CLI provider registry integration", () => {
           cwd: ws,
           env: { HOME: home },
           dialog: [
-            { match: "Select [1-7]:", send: "7\n" },
+            { match: "Select [1-", send: "3\n" },
             { match: "Base URL", send: `${mock.baseUrl}\n` },
             { match: "Endpoint name", send: "Local Mock\n" },
-            { match: "Make default?", send: "y\n", end: true },
+            { match: "Make default?", send: "y\n" },
+            { match: "Assign tasks", send: "\n" },
+            { match: "Default permission profile", send: "\n" },
+            { match: "Enable semantic indexing now?", send: "n\n" },
+            {
+              match: "Run optional tool-calling capability test?",
+              send: "n\n",
+              end: true,
+            },
           ],
         });
 

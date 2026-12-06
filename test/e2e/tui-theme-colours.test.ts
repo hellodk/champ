@@ -48,11 +48,15 @@ function runtime(theme: "dark" | "light", stale = false): TuiRuntime {
   };
 }
 
-/** Extract the colour sequence ink emitted for the accent-coloured version. */
+/** Extract the colour sequence ink emitted for the accent-coloured active tab. */
 function accentSequence(frame: string): string {
-  const match = /\u001b\[([0-9;]+)mvtest/.exec(frame);
+  const match = /((?:\u001b\[[0-9;]+m)+)1 Chat/.exec(frame);
   if (!match) throw new Error("no colour sequence found for the accent role");
-  return match[1];
+  const colorMatch = /\u001b\[(38;[0-9;]+)m/.exec(match[1]);
+  if (!colorMatch) {
+    throw new Error("no foreground colour SGR found for the accent role");
+  }
+  return colorMatch[1];
 }
 
 async function frameFor(
@@ -63,7 +67,8 @@ async function frameFor(
     React.createElement(App, { runtime: runtime(theme, stale) }),
   );
   await vi.waitFor(() => {
-    expect(view.lastFrame()).toContain("CHAMP");
+    const frame = view.lastFrame() ?? "";
+    expect(frame.toLowerCase()).toContain("champ");
   });
   await new Promise((resolve) => setTimeout(resolve, 50));
   const frame = view.lastFrame() ?? "";

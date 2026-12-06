@@ -34,7 +34,8 @@ describe("TUI NO_COLOR end to end (#258)", () => {
   it("renders a frame without SGR sequences", async () => {
     const view = render(React.createElement(App, { runtime: runtime() }));
     await vi.waitFor(() => {
-      expect(view.lastFrame()).toContain("CHAMP");
+      const frame = view.lastFrame() ?? "";
+      expect(frame.toLowerCase()).toContain("champ");
     });
     const frame = view.lastFrame() ?? "";
     view.unmount();
