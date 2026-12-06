@@ -128,6 +128,16 @@ export class McpRegistry {
     return result;
   }
 
+  getToolNames(serverName: string): string[] {
+    return [...(this.registeredTools.get(serverName) ?? [])];
+  }
+
+  async disconnect(serverName: string): Promise<void> {
+    await this.disconnectServer(serverName);
+    this.connectionErrors.set(serverName, "disconnected");
+    this.onStatusChange?.();
+  }
+
   async disposeAll(): Promise<void> {
     const names = [...this.registeredTools.keys()];
     for (const name of names) {

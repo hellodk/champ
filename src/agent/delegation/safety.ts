@@ -225,7 +225,7 @@ export class WorktreeManager {
       diff: () =>
         this.run(
           "git",
-          ["-C", workspaceRoot, "diff", "--no-ext-diff", "--", target],
+          ["-C", target, "diff", "--no-ext-diff", "HEAD"],
           workspaceRoot,
         ),
       cleanup: async () => {

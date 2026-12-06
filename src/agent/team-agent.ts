@@ -43,6 +43,7 @@ export type TeamExecutionContext = Partial<
     | "editReviewTracker"
     | "auditLog"
     | "headless"
+    | "workspaceRoot"
   >
 >;
 
@@ -340,7 +341,9 @@ export class TeamAgent implements Agent {
       if (this.toolRegistry && this.def.tools.length > 0) {
         // Use tool-calling loop when agent has tools
         const workspaceRoot =
-          memory.getTyped("__workspaceRoot") ?? process.cwd();
+          this.executionContext?.workspaceRoot ??
+          memory.getTyped("__workspaceRoot") ??
+          process.cwd();
         const loop = new ToolCallingLoop(
           this.provider,
           this.toolRegistry,

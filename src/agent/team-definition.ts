@@ -6,6 +6,7 @@
  * any combination of specialized agents can be described here.
  */
 
+import type { PermissionProfile } from "../policy/profiles";
 import type { AgentRole } from "./team-roles";
 
 /** Status of an individual agent within a team run. */
@@ -119,6 +120,8 @@ export interface TeamExecutionConfig {
    * spawned agents may request beyond the union of static agent tools.
    */
   allowedSpawnTools?: string[];
+  /** Opt-in isolated git worktree execution for agents (review-only diff, never auto-merged). */
+  isolatedWorktree?: boolean;
 }
 
 /** Default model + parameters applied to agents that don't override. */
@@ -150,6 +153,10 @@ export interface TeamDefinition {
    * parallel agents that can mutate overlapping paths.
    */
   fileOwnership?: Record<string, string[]>;
+  /** Optional per-agent permission profile constraint (never weakens operator floor). */
+  agentPermissions?: Record<string, PermissionProfile>;
+  /** Optional per-agent worktree isolation opt-in (review-only diff). */
+  agentIsolation?: Record<string, boolean>;
 }
 
 /** Live state of one agent during a team run. */
@@ -176,6 +183,8 @@ export interface TeamAgentRunState {
   skipReason?: string;
   validationWarnings: string[];
   retryCount: number;
+  /** Review-only git diff captured from an opt-in isolated worktree (never auto-merged). */
+  worktreeDiff?: string;
 }
 
 /** Full state of a team run, sent to the TeamPanel. */
@@ -205,4 +214,6 @@ export interface TeamRunState {
   mode: TeamExecutionMode;
   /** Terminal error details when a run fails unexpectedly. */
   error?: string;
+  /** Review-only diffs keyed by agent ID when worktree isolation was enabled. */
+  worktreeDiffs?: Record<string, string>;
 }
