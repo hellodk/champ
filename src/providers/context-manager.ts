@@ -7,11 +7,36 @@
  * group. A group is a message, or an assistant tool call plus the tool-result
  * messages answering it — a pair that providers reject when split (#114).
  */
-import type { LLMMessage, LLMProvider, ContentBlock } from "./types";
+import type {
+  LLMMessage,
+  LLMProvider,
+  ContentBlock,
+  ToolDefinition,
+} from "./types";
 import { truncateToolOutput } from "../utils/tool-output-budget";
 
 const DEFAULT_RESERVED_FOR_OUTPUT = 4096;
 const PER_MESSAGE_OVERHEAD = 4;
+const IMAGE_TOKEN_ESTIMATE = 1024;
+
+export interface EstimateTokensOptions {
+  tools?: ToolDefinition[];
+}
+
+/**
+ * True when a provider error indicates HTTP 507 memory-admission failure or
+ * a context-window overflow that may succeed after aggressive compaction.
+ */
+export function isContextOverflowOrMemoryError(error: string): boolean {
+  const lower = error.toLowerCase();
+  return (
+    /\b507\b/.test(lower) ||
+    /memory.?admission|kv.?cache.*full|insufficient.*memory/.test(lower) ||
+    /context.?window.*overflow|context_length_exceeded|maximum context length|context length.*exceeded|prompt is too long|too many tokens|exceeds.*context|token limit/.test(
+      lower,
+    )
+  );
+}
 
 /**
  * Shared input budget: context window minus the provider's configured output
@@ -218,6 +243,7 @@ export interface UsageAnchor {
   promptTokens: number;
   messageCount: number;
   fingerprint: string;
+  toolsFingerprint?: string;
 }
 
 export class ContextWindowManager {
@@ -252,12 +278,17 @@ export class ContextWindowManager {
    * non-positive count (e.g. providers that omit usage), leaving the manager on
    * the deterministic full-estimate fallback.
    */
-  recordUsage(messages: LLMMessage[], promptTokens: number): void {
+  recordUsage(
+    messages: LLMMessage[],
+    promptTokens: number,
+    options?: EstimateTokensOptions,
+  ): void {
     if (!Number.isFinite(promptTokens) || promptTokens <= 0) return;
     this.anchor = {
       promptTokens,
       messageCount: messages.length,
       fingerprint: this.fingerprint(messages, messages.length),
+      toolsFingerprint: this.toolsFingerprint(options?.tools),
     };
   }
 
@@ -286,18 +317,41 @@ export class ContextWindowManager {
    * exact prefix it covered, the measured count is used for that prefix and
    * only the appended tail is tokenized. Otherwise the whole list is estimated.
    */
-  estimateTokens(messages: LLMMessage[]): number {
+  estimateTokens(
+    messages: LLMMessage[],
+    options?: EstimateTokensOptions,
+  ): number {
     const anchor = this.anchor;
+    const currentToolsFp = this.toolsFingerprint(options?.tools);
     if (
       anchor &&
       messages.length >= anchor.messageCount &&
       this.fingerprint(messages, anchor.messageCount) === anchor.fingerprint
     ) {
+      const extraTools =
+        currentToolsFp !== "" &&
+        currentToolsFp !== (anchor.toolsFingerprint ?? "")
+          ? this.estimateToolsTokens(options?.tools)
+          : 0;
       return (
-        anchor.promptTokens + this.estimateRange(messages, anchor.messageCount)
+        anchor.promptTokens +
+        this.estimateRange(messages, anchor.messageCount) +
+        extraTools
       );
     }
-    return this.estimateRange(messages, 0);
+    return (
+      this.estimateRange(messages, 0) + this.estimateToolsTokens(options?.tools)
+    );
+  }
+
+  private toolsFingerprint(tools?: ToolDefinition[]): string {
+    if (!tools || tools.length === 0) return "";
+    return `${tools.length}:${tools.map((t) => t.name).join(",")}`;
+  }
+
+  private estimateToolsTokens(tools?: ToolDefinition[]): number {
+    if (!tools || tools.length === 0) return 0;
+    return this.provider.countTokens(JSON.stringify(tools));
   }
 
   /**
@@ -307,10 +361,37 @@ export class ContextWindowManager {
   private estimateRange(messages: LLMMessage[], from: number): number {
     let total = 0;
     for (let i = from; i < messages.length; i++) {
-      total += this.provider.countTokens(
-        this.flattenContent(messages[i].content),
-      );
+      const msg = messages[i];
+      total += this.estimateMessageContent(msg.content);
+      if (Array.isArray(msg.toolCalls) && msg.toolCalls.length > 0) {
+        total += this.provider.countTokens(JSON.stringify(msg.toolCalls));
+      }
       total += PER_MESSAGE_OVERHEAD;
+    }
+    return total;
+  }
+
+  private estimateMessageContent(content: string | ContentBlock[]): number {
+    if (typeof content === "string") {
+      return this.provider.countTokens(content);
+    }
+    let total = 0;
+    for (const block of content) {
+      if (block.type === "text") {
+        total += this.provider.countTokens(block.text);
+      } else if (block.type === "tool_result") {
+        total += this.provider.countTokens(block.content);
+      } else if (block.type === "tool_use") {
+        total += this.provider.countTokens(
+          JSON.stringify({
+            id: block.id,
+            name: block.name,
+            input: block.input,
+          }),
+        );
+      } else if (block.type === "image") {
+        total += IMAGE_TOKEN_ESTIMATE;
+      }
     }
     return total;
   }
@@ -325,7 +406,10 @@ export class ContextWindowManager {
     const end = Math.min(count, messages.length);
     let sig = "";
     for (let i = 0; i < end; i++) {
-      sig += `${messages[i].role}:${this.contentLength(messages[i].content)}|`;
+      const tcLen = messages[i].toolCalls
+        ? JSON.stringify(messages[i].toolCalls).length
+        : 0;
+      sig += `${messages[i].role}:${this.contentLength(messages[i].content)}:${tcLen}|`;
     }
     return sig;
   }
@@ -350,9 +434,12 @@ export class ContextWindowManager {
    * groups until it fits, always preserving the system messages and the newest
    * group (so a tool call is never separated from its results).
    */
-  fitMessages(messages: LLMMessage[]): LLMMessage[] {
+  fitMessages(
+    messages: LLMMessage[],
+    options?: EstimateTokensOptions,
+  ): LLMMessage[] {
     const budget = this.availableTokens(messages);
-    if (this.estimateTokens(messages) <= budget) {
+    if (this.estimateTokens(messages, options) <= budget) {
       return messages;
     }
 
@@ -368,7 +455,7 @@ export class ContextWindowManager {
     // Drop oldest groups until the whole set fits.
     while (middle.length > 0) {
       const candidate = [...systemMessages, ...middle.flat(), ...newest];
-      if (this.estimateTokens(candidate) <= budget) {
+      if (this.estimateTokens(candidate, options) <= budget) {
         return candidate;
       }
       middle.shift();
@@ -384,6 +471,7 @@ export class ContextWindowManager {
     return this.capToolResultsInMessages(
       this.clampCandidate(systemMessages, rest, newest, budget),
       budget,
+      options,
     );
   }
 
@@ -427,9 +515,10 @@ export class ContextWindowManager {
   async fitWithSummary(
     messages: LLMMessage[],
     summarize: (dropped: LLMMessage[]) => Promise<string>,
+    options?: EstimateTokensOptions,
   ): Promise<LLMMessage[]> {
     const budget = this.availableTokens(messages);
-    if (this.estimateTokens(messages) <= budget) {
+    if (this.estimateTokens(messages, options) <= budget) {
       return messages;
     }
 
@@ -447,7 +536,7 @@ export class ContextWindowManager {
     const dropped: LLMMessage[] = [];
     while (middle.length > 0) {
       const candidate = [...systemMessages, ...middle.flat(), ...newest];
-      if (this.estimateTokens(candidate) <= budget) {
+      if (this.estimateTokens(candidate, options) <= budget) {
         break;
       }
       dropped.push(...middle.shift()!);
@@ -458,6 +547,7 @@ export class ContextWindowManager {
       return this.capToolResultsInMessages(
         [...systemMessages, ...middle.flat(), ...newest],
         budget,
+        options,
       );
     }
 
@@ -492,7 +582,7 @@ export class ContextWindowManager {
           ...middle.flat(),
           ...newest,
         ];
-        if (this.estimateTokens(withSummary) <= budget) {
+        if (this.estimateTokens(withSummary, options) <= budget) {
           return withSummary;
         }
         middle.shift();
@@ -503,18 +593,79 @@ export class ContextWindowManager {
         ...middle.flat(),
         ...newest,
       ];
-      if (this.estimateTokens(withSummaryFinal) <= budget) {
+      if (this.estimateTokens(withSummaryFinal, options) <= budget) {
         return withSummaryFinal;
       }
       // Summary too large even with all middle dropped — fall back to plain drop.
       console.warn(
-        `Champ: context summariser — summary too large to fit (${this.estimateTokens(withSummaryFinal)} > ${budget}), falling back to drop`,
+        `Champ: context summariser — summary too large to fit (${this.estimateTokens(withSummaryFinal, options)} > ${budget}), falling back to drop`,
       );
-      return this.capToolResultsInMessages(plainDrop, budget);
+      return this.capToolResultsInMessages(plainDrop, budget, options);
     } catch {
       // summarize threw — fall back to plain drop.
-      return this.capToolResultsInMessages(plainDrop, budget);
+      return this.capToolResultsInMessages(plainDrop, budget, options);
     }
+  }
+
+  /**
+   * Aggressively compact `messages` after a provider 507 (memory-admission)
+   * or context-overflow error. Drops at least half of the older non-newest
+   * groups (summarizing them if possible) or shrinks clampable tool results by
+   * 50%. Returns null when nothing can be compacted further.
+   */
+  async compactForRetry(
+    messages: LLMMessage[],
+    summarize: (dropped: LLMMessage[]) => Promise<string>,
+    options?: EstimateTokensOptions,
+  ): Promise<LLMMessage[] | null> {
+    const beforeTokens = this.estimateTokens(messages, options);
+    const systemMessages = messages.filter((m) => m.role === "system");
+    const rest = messages.filter((m) => m.role !== "system");
+    if (rest.length === 0) return null;
+
+    const groups = atomicGroups(rest);
+    if (groups.length > 1) {
+      const newest = groups[groups.length - 1];
+      const middle = groups.slice(0, -1);
+      const dropCount = Math.max(1, Math.ceil(middle.length / 2));
+      const dropped = middle.splice(0, dropCount).flat();
+      const plainDrop = [...systemMessages, ...middle.flat(), ...newest];
+      try {
+        const summaryText = await summarize(dropped);
+        if (summaryText) {
+          const summaryMessage: LLMMessage = {
+            role: "system",
+            content: `[Earlier conversation summary: ${summaryText}]`,
+          };
+          const withSummary = [
+            ...systemMessages,
+            summaryMessage,
+            ...middle.flat(),
+            ...newest,
+          ];
+          if (this.estimateTokens(withSummary, options) < beforeTokens) {
+            return withSummary;
+          }
+        }
+      } catch {
+        // Fall back to plain drop below.
+      }
+      if (
+        plainDrop.length < messages.length ||
+        this.estimateTokens(plainDrop, options) < beforeTokens
+      ) {
+        return plainDrop;
+      }
+    }
+
+    const chunks = clampableChunks(messages);
+    if (chunks.length > 0) {
+      const clamped = clampChunks(messages, chunks, 0.5);
+      if (this.estimateTokens(clamped, options) < beforeTokens) {
+        return clamped;
+      }
+    }
+    return null;
   }
 
   /**
@@ -548,11 +699,12 @@ export class ContextWindowManager {
   private capToolResultsInMessages(
     messages: LLMMessage[],
     budget: number,
+    options?: EstimateTokensOptions,
   ): LLMMessage[] {
     let current = messages;
     let previousChars = Number.POSITIVE_INFINITY;
     for (;;) {
-      const over = this.estimateTokens(current) - budget;
+      const over = this.estimateTokens(current, options) - budget;
       if (over <= 0) return current;
 
       // Every clampable result shrinks by the same ratio, so the pass cannot
@@ -568,22 +720,11 @@ export class ContextWindowManager {
       previousChars = chars;
     }
 
-    if (this.estimateTokens(current) > budget) {
+    if (this.estimateTokens(current, options) > budget) {
       console.warn(
-        `Champ: context window — still over budget after trimming tool results (${this.estimateTokens(current)} > ${budget}); reduce the system prompt (repo map/tool catalogue) or the newest user message`,
+        `Champ: context window — still over budget after trimming tool results (${this.estimateTokens(current, options)} > ${budget}); reduce the system prompt (repo map/tool catalogue) or the newest user message`,
       );
     }
     return current;
-  }
-
-  private flattenContent(content: string | ContentBlock[]): string {
-    if (typeof content === "string") return content;
-    return content
-      .map((block) => {
-        if (block.type === "text") return block.text;
-        if (block.type === "tool_result") return block.content;
-        return "";
-      })
-      .join("");
   }
 }

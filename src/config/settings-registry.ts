@@ -314,6 +314,46 @@ export function getSettingControl(def: SettingDefinition): SettingControl {
   return "text";
 }
 
+export interface SerializedSettingDefinition {
+  key: string;
+  label: string;
+  description: string;
+  category: SettingsCategory;
+  type: SettingValueType;
+  control: SettingControl;
+  default: string | boolean | number;
+  options?: readonly string[];
+  sensitive: boolean;
+  restartRequired: boolean;
+  store: SettingStore;
+  advanced?: boolean;
+  scope?: SettingScope;
+  help?: string;
+}
+
+/**
+ * Serialize `SETTINGS_REGISTRY` into JSON-safe metadata for the extension→webview
+ * settings bridge (omits non-serializable validation callbacks).
+ */
+export function serializeSettingsRegistry(): SerializedSettingDefinition[] {
+  return SETTINGS_REGISTRY.map((entry) => ({
+    key: entry.key,
+    label: entry.label,
+    description: entry.description,
+    category: entry.category,
+    type: entry.type,
+    control: getSettingControl(entry),
+    default: entry.default,
+    ...(entry.options ? { options: [...entry.options] } : {}),
+    sensitive: entry.sensitive,
+    restartRequired: entry.restartRequired,
+    store: entry.store,
+    ...(entry.advanced !== undefined ? { advanced: entry.advanced } : {}),
+    ...(entry.scope ? { scope: entry.scope } : {}),
+    ...(entry.help ? { help: entry.help } : {}),
+  }));
+}
+
 export function filterSettings(
   query: string,
   options?: { category?: SettingsCategory; includeAdvanced?: boolean },

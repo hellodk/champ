@@ -13,6 +13,21 @@ import type { McpMarketplaceEntry } from "../marketplace/mcp-marketplace-client"
 import type { TeamRunState } from "../agent/team-definition";
 import type { OperationalStatusSnapshot } from "../observability/operational-status";
 import type { ToolPreview } from "../tools/types";
+import {
+  SETTINGS_CATEGORIES,
+  serializeSettingsRegistry,
+  type SerializedSettingDefinition,
+} from "../config/settings-registry";
+import type {
+  DetectedLocalEndpoint,
+  OnboardingVerificationSnapshot,
+} from "../config/onboarding-flow";
+import type {
+  DiscoveredModel,
+  ProviderKind,
+  TaskAssignment,
+} from "../config/provider-model";
+import type { PermissionProfile } from "../policy/profiles";
 
 // ---------------------------------------------------------------------------
 // Runtime message guard
@@ -581,7 +596,10 @@ export type ExtensionToWebviewMessage =
   | DiscoveredModelsMessage
   | OperationalStatusMessage
   | DiffConflictMessage
-  | HunkResolutionResultMessage;
+  | HunkResolutionResultMessage
+  | SettingsRegistryMessage
+  | OnboardingLocalDetectedMessage
+  | OnboardingVerificationMessage;
 
 // ---------------------------------------------------------------------------
 // Webview -> Extension Host
@@ -921,7 +939,10 @@ export type WebviewToExtensionMessage =
   | CopyToClipboardRequest
   | ForceApplyDiffRequest
   | DismissConflictingDiffRequest
-  | OpenDiffEditorRequest;
+  | OpenDiffEditorRequest
+  | DetectLocalEndpointsRequest
+  | VerifyOnboardingProviderRequest
+  | CompleteOnboardingRequest;
 
 export interface CopyToClipboardRequest {
   type: "copyToClipboard";
@@ -1425,6 +1446,96 @@ export interface DiscoveredModelsMessage {
   type: "discoveredModels";
   models: Array<{ name: string; size?: string }>;
   error?: string;
+}
+
+/**
+ * Extension → webview: registry-driven settings metadata and current values.
+ */
+export interface SettingsRegistryMessage {
+  type: "settingsRegistry";
+  categories: readonly string[];
+  settings: SerializedSettingDefinition[];
+  values?: Record<string, string | boolean | number>;
+}
+
+export function createSettingsRegistry(
+  values?: Record<string, string | boolean | number>,
+): SettingsRegistryMessage {
+  return {
+    type: "settingsRegistry",
+    categories: SETTINGS_CATEGORIES,
+    settings: serializeSettingsRegistry(),
+    ...(values ? { values } : {}),
+  };
+}
+
+/**
+ * Extension → webview: localhost-only inference endpoints detected during onboarding.
+ */
+export interface OnboardingLocalDetectedMessage {
+  type: "onboardingLocalDetected";
+  endpoints: DetectedLocalEndpoint[];
+}
+
+/**
+ * Extension → webview: multi-stage verification result for onboarding step 2/3.
+ */
+export interface OnboardingVerificationMessage {
+  type: "onboardingVerification";
+  verification: OnboardingVerificationSnapshot;
+  models: DiscoveredModel[];
+}
+
+/**
+ * Webview → extension: probe well-known localhost inference ports during onboarding step 1.
+ */
+export interface DetectLocalEndpointsRequest {
+  type: "detectLocalEndpoints";
+}
+
+export function isDetectLocalEndpointsRequest(
+  msg: WebviewToExtensionMessage,
+): msg is DetectLocalEndpointsRequest {
+  return msg.type === "detectLocalEndpoints";
+}
+
+/**
+ * Webview → extension: run full multi-stage provider verification during onboarding step 2.
+ */
+export interface VerifyOnboardingProviderRequest {
+  type: "verifyOnboardingProvider";
+  provider: ProviderKind;
+  baseUrl: string;
+  apiKey?: string;
+  model?: string;
+  runToolProbe?: boolean;
+}
+
+export function isVerifyOnboardingProviderRequest(
+  msg: WebviewToExtensionMessage,
+): msg is VerifyOnboardingProviderRequest {
+  return msg.type === "verifyOnboardingProvider";
+}
+
+/**
+ * Webview → extension: persist 4-step onboarding choices and reload provider.
+ */
+export interface CompleteOnboardingRequest {
+  type: "completeOnboarding";
+  provider: ProviderKind;
+  model: string;
+  baseUrl?: string;
+  apiKey?: string;
+  endpointName?: string;
+  tasks?: TaskAssignment[];
+  permissionProfile: PermissionProfile;
+  enableIndexing: boolean;
+}
+
+export function isCompleteOnboardingRequest(
+  msg: WebviewToExtensionMessage,
+): msg is CompleteOnboardingRequest {
+  return msg.type === "completeOnboarding";
 }
 
 export function createOperationalStatus(

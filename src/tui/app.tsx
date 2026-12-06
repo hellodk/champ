@@ -29,7 +29,6 @@ import {
   type TuiSessionSummary,
 } from "./state";
 import {
-  formatCompactTokens,
   isTranscriptVerbosity,
   nextVerbosity,
   shortModelName,
@@ -78,10 +77,9 @@ import { sessionLineage } from "./session-ops";
 import { toolDetailLines } from "./tool-events";
 import type { ToolPreview } from "../tools/types";
 import type { TuiConfigEntry, TuiRuntime, TuiTeamRunSummary } from "./runtime";
-import type { OperationalStatusSnapshot } from "../observability/operational-status";
 import { dedupeEndpointSummaries, resolveTuiSelection } from "./endpoints";
 import { filterSessions } from "../session/search";
-import { filterModels, modelLabel } from "./model-picker";
+import { filterModels } from "./model-picker";
 import {
   detectTheme,
   paletteFor,
@@ -95,15 +93,20 @@ import {
   approvalHintForPolicy,
   formatHeaderLine,
   formatResponsiveFooter,
-  formatSetupValue,
   layoutBreakpoint,
   layoutTabs,
+  truncateSingleLine as truncate,
 } from "./chrome";
+import { AgentsScreen } from "./screens/agents";
 import { ApprovalPanel } from "./screens/approval";
 import { ChatComposer, chatHint, chatPlaceholder } from "./screens/chat";
 import {
+  DiagnosticsModal,
+  OperationalTelemetrySummary,
+} from "./screens/diagnostics";
+import { ModelsScreen, SETUP_FIELDS, type SetupField } from "./screens/models";
+import {
   initialOnboardingState,
-  OnboardingScreen,
   providersForOnboardingSource,
   STEP2_FOCUS_ORDER,
   type OnboardingViewState,
@@ -395,17 +398,6 @@ function highlightColor(name: string | undefined, palette: Palette): string {
   }
 }
 
-const SETUP_FIELDS = [
-  "name",
-  "provider",
-  "baseUrl",
-  "credentialId",
-  "apiKey",
-  "model",
-] as const;
-
-type SetupField = (typeof SETUP_FIELDS)[number];
-
 /** Async state resolved by runTui before the first paint. */
 interface TuiBootState {
   theme: ThemeName;
@@ -421,27 +413,6 @@ interface ApprovalRequest {
   description: string;
   preview?: ToolPreview;
   resolve: (approved: boolean) => void;
-}
-
-function truncate(text: string, width: number): string {
-  const flat = text.replace(/\s+/g, " ").trim();
-  return flat.length <= width ? flat : `${flat.slice(0, width - 1)}…`;
-}
-
-function formatTaskElapsed(
-  startedAt?: string,
-  finishedAt?: string,
-): string | null {
-  if (!startedAt) return null;
-  const start = Date.parse(startedAt);
-  if (!Number.isFinite(start)) return null;
-  const end = finishedAt ? Date.parse(finishedAt) : Date.now();
-  if (!Number.isFinite(end)) return null;
-  const seconds = Math.max(0, Math.round((end - start) / 1000));
-  if (seconds < 60) return `${seconds}s`;
-  const minutes = Math.floor(seconds / 60);
-  const rem = seconds % 60;
-  return rem > 0 ? `${minutes}m ${rem}s` : `${minutes}m`;
 }
 
 function sanitizePaste(text: string): string {
@@ -3615,158 +3586,25 @@ export function App({
 
       {state.screen === "providers" && (
         <Panel title="Models" palette={palette}>
-          <Text color={palette.muted}>
-            ↑↓ select · U pick model · W onboarding · R refresh · E edit · A add
-            · T test · ? help
-          </Text>
-          {onboarding.open ? (
-            <OnboardingScreen
-              state={onboarding}
-              hasExisting={state.endpoints.length > 0}
-              columns={termSize.columns}
-              palette={palette}
-            />
-          ) : (
-            <>
-              <Box flexDirection="column" marginTop={1}>
-                <Text bold color={palette.text}>
-                  {`Active model: ${state.selectedModel ? modelLabel(state.selectedModel) : (runtime.header.model ?? "none")}${(() => {
-                    const activeEp = state.endpoints.find(
-                      (ep) => ep.id === state.selectedEndpointId,
-                    );
-                    return activeEp
-                      ? ` · ${activeEp.name} (${activeEp.provider})`
-                      : "";
-                  })()}`}
-                </Text>
-                <Text color={palette.accent}>
-                  {`Routing: ${state.operationalStatus.routing.mode}${state.operationalStatus.routing.reason ? ` (${state.operationalStatus.routing.reason})` : ""}`}
-                </Text>
-              </Box>
-              {state.endpoints.length === 0 ? (
-                <Text color={palette.warning}>
-                  No providers configured. Press W for onboarding or A to add
-                  one.
-                </Text>
-              ) : (
-                state.endpoints.map((item: EndpointSummary, index) => {
-                  const active = index === state.cursor;
-                  const selectedModel =
-                    item.id === state.selectedEndpointId
-                      ? (state.selectedModel ?? item.models[0])
-                      : item.models[0];
-                  return (
-                    <Box key={item.id} flexDirection="column" marginTop={1}>
-                      <Text
-                        bold={active}
-                        color={active ? palette.accent : palette.text}
-                      >
-                        {`${active ? "▸" : " "} ${item.name} (${item.provider})`}
-                      </Text>
-                      <Text color={palette.muted}>
-                        {`  ${truncate(item.baseUrl, 54)} · ${selectedModel ? modelLabel(selectedModel) : "no models"}`}
-                      </Text>
-                      {item.id === state.selectedEndpointId &&
-                        state.selectedModel &&
-                        !item.models.includes(state.selectedModel) && (
-                          <Text
-                            color={palette.warning}
-                          >{`  ⚠ assigned model missing: ${state.selectedModel}`}</Text>
-                        )}
-                    </Box>
-                  );
-                })
-              )}
-              {modelPicker.open && endpoint && (
-                <Box
-                  flexDirection="column"
-                  marginTop={1}
-                  borderStyle="round"
-                  borderColor={palette.border}
-                  paddingX={1}
-                >
-                  <Text bold color={palette.panelTitle}>
-                    {`Select model — ${endpoint.name}`}
-                  </Text>
-                  <Text color={palette.muted}>
-                    {`filter: ${modelPicker.filter || "(type to filter)"} · 1-9 quick pick · ↑↓ · Enter select · I details · M manual · Esc clear`}
-                  </Text>
-                  {filteredModels.slice(0, 12).map((model, index) => {
-                    const selected = index === modelPicker.cursor;
-                    const active =
-                      endpoint.id === state.selectedEndpointId &&
-                      model === state.selectedModel;
-                    const detail = endpoint.modelDetails?.[model];
-                    return (
-                      <Box key={model} flexDirection="column">
-                        <Text
-                          bold={selected}
-                          color={selected ? palette.accent : palette.text}
-                        >
-                          {`${selected ? "▸" : " "} ${index + 1}. ${modelLabel(model)}${active ? " ✓" : ""}`}
-                        </Text>
-                        {modelDetailsInspect && detail && (
-                          <Text color={palette.muted}>
-                            {`    pinned=${detail.pinned ? "yes" : "no"} ctx=${detail.context ?? "unknown"} evidence=${detail.evidence ?? "none"} status=${detail.status ?? "unknown"}`}
-                          </Text>
-                        )}
-                      </Box>
-                    );
-                  })}
-                  {filteredModels.length === 0 && (
-                    <Text color={palette.warning}>No matching models.</Text>
-                  )}
-                </Box>
-              )}
-              {!onboarding.open && state.setup.open && (
-                <Box
-                  flexDirection="column"
-                  marginTop={1}
-                  borderStyle="round"
-                  borderColor={palette.border}
-                  paddingX={1}
-                >
-                  <Text bold color={palette.panelTitle}>
-                    {editingEndpointId ? "Edit endpoint" : "New endpoint"}
-                  </Text>
-                  {SETUP_FIELDS.map((field) => {
-                    const prefix = `${field === setupField ? "▸" : " "} ${field}: `;
-                    if (field !== setupField) {
-                      return (
-                        <Text key={field} color={palette.muted}>
-                          {`${prefix}${formatSetupValue(field, state.setup[field])}`}
-                        </Text>
-                      );
-                    }
-                    const segments = cursorSegments(
-                      formatSetupValue(field, state.setup[field]),
-                      setupCursor,
-                    );
-                    return (
-                      <Text key={field} color={palette.accent}>
-                        {prefix}
-                        {segments.before}
-                        <Text inverse>{segments.at}</Text>
-                        {segments.after}
-                      </Text>
-                    );
-                  })}
-                  {state.setup.error && (
-                    <Text color={palette.error}>{state.setup.error}</Text>
-                  )}
-                  <Text color={palette.muted}>
-                    ←→ move · Home/End · Tab next field · Enter next/save · Esc
-                    cancel
-                  </Text>
-                </Box>
-              )}
-              {!onboarding.open && endpoint && (
-                <Text
-                  color={palette.muted}
-                >{`Selected: ${endpoint.name} · ${state.selectedModel ?? "no model"}`}</Text>
-              )}
-            </>
-          )}
+          <ModelsScreen
+            palette={palette}
+            onboarding={onboarding}
+            endpoints={state.endpoints}
+            selectedEndpointId={state.selectedEndpointId}
+            selectedModel={state.selectedModel}
+            headerModel={runtime.header.model}
+            routing={state.operationalStatus.routing}
+            cursor={state.cursor}
+            endpoint={endpoint}
+            modelPicker={modelPicker}
+            filteredModels={filteredModels}
+            modelDetailsInspect={modelDetailsInspect}
+            setup={state.setup}
+            editingEndpointId={editingEndpointId}
+            setupField={setupField}
+            setupCursor={setupCursor}
+            columns={termSize.columns}
+          />
         </Panel>
       )}
 
@@ -3794,22 +3632,12 @@ export function App({
 
       {diagnosticsOpen && (
         <Panel title="Diagnostics" palette={palette}>
-          <Text color={palette.muted}>
-            R re-run doctor · V validate config · Esc/Enter close
-          </Text>
-          {doctorLines.length === 0 && state.diagnostics.length === 0 ? (
-            <Text color={palette.muted}>Running diagnostics…</Text>
-          ) : (
-            <Box flexDirection="column" marginTop={1}>
-              {(state.diagnostics.length > 0 ? state.diagnostics : doctorLines)
-                .slice(-20)
-                .map((line, index) => (
-                  <Text key={`${index}-${line}`} color={palette.text}>
-                    {truncate(line, Math.max(32, termSize.columns - 6))}
-                  </Text>
-                ))}
-            </Box>
-          )}
+          <DiagnosticsModal
+            palette={palette}
+            diagnostics={state.diagnostics}
+            doctorLines={doctorLines}
+            columns={termSize.columns}
+          />
         </Panel>
       )}
 
@@ -3931,114 +3759,15 @@ export function App({
 
       {state.screen === "tasks" && (
         <Panel title="Agents & tasks" palette={palette}>
-          <Text color={palette.muted}>
-            ↑↓ select · Enter details · A start · X cancel · background tasks
-            stay queued per session
-          </Text>
-          {state.tasks.length === 0 ? (
-            <Text color={palette.warning}>No tasks yet.</Text>
-          ) : (
-            state.tasks.map((task, index) => {
-              const icon =
-                task.status === "running"
-                  ? "⠋"
-                  : task.status === "done"
-                    ? "✓"
-                    : task.status === "failed"
-                      ? "✗"
-                      : "○";
-              const elapsed = formatTaskElapsed(
-                task.startedAt,
-                task.finishedAt,
-              );
-              return (
-                <Text
-                  key={task.id}
-                  bold={index === taskCursor}
-                  color={
-                    task.status === "failed"
-                      ? palette.error
-                      : index === taskCursor
-                        ? palette.accent
-                        : palette.text
-                  }
-                >
-                  {truncate(
-                    `${index === taskCursor ? "▸" : " "} ${icon} ${task.label} [${task.status}]${task.background ? " · background" : ""}${elapsed ? ` · ${elapsed}` : ""}`,
-                    Math.max(32, termSize.columns - 6),
-                  )}
-                </Text>
-              );
-            })
-          )}
-          {taskDetailOpen &&
-            state.tasks[
-              Math.min(taskCursor, Math.max(0, state.tasks.length - 1))
-            ] && (
-              <Box
-                flexDirection="column"
-                marginTop={1}
-                borderStyle="round"
-                borderColor={palette.border}
-                paddingX={1}
-              >
-                {(() => {
-                  const selected =
-                    state.tasks[
-                      Math.min(taskCursor, Math.max(0, state.tasks.length - 1))
-                    ];
-                  const elapsed = formatTaskElapsed(
-                    selected.startedAt,
-                    selected.finishedAt,
-                  );
-                  return (
-                    <>
-                      <Text bold color={palette.panelTitle}>
-                        {`Task: ${selected.label} (${selected.id})`}
-                      </Text>
-                      <Text color={palette.text}>
-                        {`session: ${selected.sessionId} · status: ${selected.status} · created: ${selected.createdAt}`}
-                      </Text>
-                      {selected.startedAt && (
-                        <Text color={palette.muted}>
-                          {`started: ${selected.startedAt}${selected.finishedAt ? ` · finished: ${selected.finishedAt}` : ""}${elapsed ? ` · elapsed: ${elapsed}` : ""}`}
-                        </Text>
-                      )}
-                    </>
-                  );
-                })()}
-              </Box>
-            )}
-          {Object.entries(state.sessionExecutions).map(([id, status]) => (
-            <Text key={id} color={palette.muted}>
-              {`${id}: ${status}`}
-            </Text>
-          ))}
-          {teamRuns.length > 0 && (
-            <Box flexDirection="column" marginTop={1}>
-              <Text bold color={palette.panelTitle}>
-                Team runs
-              </Text>
-              {teamRuns.slice(0, 4).map((run) => (
-                <Box key={run.runId} flexDirection="column">
-                  <Text color={palette.text}>
-                    {truncate(
-                      `${run.teamName} (${run.runId}) · ${run.status} · ${run.totalTokens} tok`,
-                      Math.max(32, termSize.columns - 6),
-                    )}
-                  </Text>
-                  {run.agents.map((ag) => (
-                    <Text key={ag.id} color={palette.muted}>
-                      {truncate(
-                        `  ${ag.name} [${ag.status}]${ag.model ? ` ${ag.model}` : ""}${ag.currentTool ? ` · ${ag.currentTool}` : ""}${ag.worktreeDiff ? " · worktree diff (review only)" : ""}`,
-                        Math.max(32, termSize.columns - 8),
-                      )}
-                    </Text>
-                  ))}
-                </Box>
-              ))}
-            </Box>
-          )}
+          <AgentsScreen
+            palette={palette}
+            tasks={state.tasks}
+            taskCursor={taskCursor}
+            taskDetailOpen={taskDetailOpen}
+            sessionExecutions={state.sessionExecutions}
+            teamRuns={teamRuns}
+            columns={termSize.columns}
+          />
         </Panel>
       )}
 
@@ -4338,97 +4067,6 @@ export function App({
           </Text>
         </Box>
       ) : null}
-    </Box>
-  );
-}
-
-function OperationalTelemetrySummary({
-  op,
-  diagLogs,
-  palette,
-  columns,
-}: {
-  op: OperationalStatusSnapshot;
-  diagLogs: readonly TuiDiagnosticLogEntry[];
-  palette: Palette;
-  columns: number;
-}) {
-  const execLabel = op.execution.isolated ? "OS-isolated" : "NON-ISOLATED";
-  const execColor = op.execution.isolated ? palette.success : palette.warning;
-  const provColor =
-    op.provider.state === "connected"
-      ? palette.success
-      : op.provider.state === "loading"
-        ? palette.muted
-        : palette.error;
-  const idxColor =
-    op.index.state === "ready"
-      ? palette.success
-      : op.index.state === "persistence_failed"
-        ? palette.error
-        : op.index.state === "indexing"
-          ? palette.accent
-          : palette.muted;
-  const ctxStr =
-    op.context.limitTokens > 0
-      ? `${formatCompactTokens(op.context.usedTokens)}/${formatCompactTokens(op.context.limitTokens)} (${formatCompactTokens(op.context.remainingTokens)} left)`
-      : `${formatCompactTokens(op.context.usedTokens)} tok`;
-  const compactStr =
-    op.context.compactionState === "compacting"
-      ? " compacting"
-      : op.context.compactions > 0
-        ? ` compacted×${op.context.compactions}`
-        : "";
-  const budgetStr =
-    op.budget.remainingTokens !== null
-      ? `${formatCompactTokens(op.budget.consumedTokens)}/${formatCompactTokens(op.budget.remainingTokens)} left`
-      : `${formatCompactTokens(op.budget.consumedTokens)} tok ($${op.budget.consumedUsd.toFixed(4)})`;
-  const taskStr =
-    op.task.state === "idle"
-      ? "idle"
-      : op.task.state === "cancelling"
-        ? "cancelling…"
-        : op.task.state === "cancelled"
-          ? "cancelled"
-          : `${op.task.iteration}/${op.task.maxIterations}${op.task.currentTool ? ` ${op.task.currentTool}` : ""}${op.task.elapsedMs !== undefined ? ` ${(op.task.elapsedMs / 1000).toFixed(1)}s` : ""}`;
-  const recentLogs = diagLogs.slice(-5);
-  const maxLogWidth = Math.max(24, columns - 8);
-  return (
-    <Box flexDirection="column">
-      <Text color={palette.muted}>
-        <Text color={provColor}>{`prov:${op.provider.state}`}</Text>
-        {` · model:${op.model.id} (${op.model.provider}) · route:${op.routing.mode}${op.routing.reason ? ` (${op.routing.reason})` : ""}`}
-      </Text>
-      <Text color={palette.muted}>
-        <Text bold color={execColor}>{`exec:${execLabel}`}</Text>
-        {` · perm:${op.permissions.profile} · `}
-        <Text color={idxColor}>{`idx:${op.index.state}`}</Text>
-        {` · ctx:${ctxStr}${compactStr}`}
-      </Text>
-      <Text color={palette.muted}>
-        {`budget:${budgetStr} · task:${taskStr}`}
-      </Text>
-      {recentLogs.length > 0 && (
-        <Box flexDirection="column" marginTop={1}>
-          <Text bold color={palette.panelTitle}>
-            Recent diagnostics
-          </Text>
-          {recentLogs.map((entry) => (
-            <Text
-              key={entry.id}
-              color={
-                entry.level === "error"
-                  ? palette.error
-                  : entry.level === "warn"
-                    ? palette.warning
-                    : palette.muted
-              }
-            >
-              {truncate(`[${entry.level}] ${entry.message}`, maxLogWidth)}
-            </Text>
-          ))}
-        </Box>
-      )}
     </Box>
   );
 }

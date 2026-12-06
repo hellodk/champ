@@ -28,6 +28,10 @@ export class CheckpointStore {
           ? Buffer.from(snap.content).toString("base64")
           : null,
         existed: snap.existed,
+        ...(snap.contentHash !== undefined
+          ? { contentHash: snap.contentHash }
+          : {}),
+        ...(snap.postHash !== undefined ? { postHash: snap.postHash } : {}),
       })),
     };
 
@@ -69,6 +73,12 @@ export class CheckpointStore {
                 ? new Uint8Array(Buffer.from(snap.content, "base64"))
                 : null,
               existed: snap.existed,
+              ...(snap.contentHash !== undefined
+                ? { contentHash: snap.contentHash }
+                : {}),
+              ...(snap.postHash !== undefined
+                ? { postHash: snap.postHash }
+                : {}),
             })),
           };
           checkpoints.push(checkpoint);

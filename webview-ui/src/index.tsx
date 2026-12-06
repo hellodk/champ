@@ -6,6 +6,10 @@ import { McpMarketplacePanel } from "./components/McpMarketplacePanel";
 import { MemoryPanel } from "./components/MemoryPanel";
 import { TeamBuilderPanel } from "./components/TeamBuilderPanel";
 import { RulesEditorPanel } from "./components/RulesEditorPanel";
+import {
+  OnboardingPanel,
+  type OnboardingPanelProps,
+} from "./components/OnboardingPanel";
 import { handleTerminalChunk, injectRunButtons } from "./bash-run-button";
 
 function App(): JSX.Element {
@@ -40,12 +44,24 @@ function mountRulesEditor(container: HTMLElement): void {
   render(<RulesEditorPanel />, container);
 }
 
+// 4-step onboarding wizard — mounted into messagesContainer by main.js
+function mountOnboarding(
+  container: HTMLElement,
+  props: OnboardingPanelProps = {},
+): void {
+  render(<OnboardingPanel {...props} />, container);
+}
+
 // Expose mount functions and shared DOM helpers for the webview scripts
 declare global {
   interface Window {
     ChampPanels: {
       mountTeamBuilder: (container: HTMLElement) => void;
       mountRulesEditor: (container: HTMLElement) => void;
+      mountOnboarding: (
+        container: HTMLElement,
+        props?: OnboardingPanelProps,
+      ) => void;
       injectRunButtons: typeof injectRunButtons;
       handleTerminalChunk: typeof handleTerminalChunk;
     };
@@ -54,9 +70,10 @@ declare global {
 
 // The bundle is compiled as an IIFE with globalName "ChampPanels" by
 // esbuild.webview.mjs — so we attach to `window.ChampPanels` directly.
-Object.assign(window.ChampPanels ?? {}, {
+window.ChampPanels = Object.assign(window.ChampPanels ?? {}, {
   mountTeamBuilder,
   mountRulesEditor,
+  mountOnboarding,
   injectRunButtons,
   handleTerminalChunk,
 });

@@ -25,7 +25,7 @@ beforeAll(async () => {
   const packOutput = execFileSync(
     pnpm[0],
     [...pnpm.slice(1), "pack", "--json", "--pack-destination", packDir],
-    { cwd: ROOT, encoding: "utf8" },
+    { cwd: ROOT, encoding: "utf8", shell: process.platform === "win32" },
   );
   // pnpm prints lifecycle logs before the JSON report.
   const report = JSON.parse(packOutput.slice(packOutput.indexOf("{"))) as {

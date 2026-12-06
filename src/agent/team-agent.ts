@@ -56,6 +56,7 @@ export interface SpawnRequest {
   tools: string[];
   outputKey: string;
   model?: string;
+  owns?: string[];
 }
 
 const SPAWN_LINE_RE = /^SPAWN: (\{.+\})$/gm;
@@ -100,6 +101,9 @@ export function extractSpawnRequests(
             typeof raw.model === "string"
               ? raw.model.trim() || undefined
               : undefined,
+          ...(Array.isArray(raw.owns)
+            ? { owns: (raw.owns as unknown[]).map(String) }
+            : {}),
         });
       }
     } catch (e) {
