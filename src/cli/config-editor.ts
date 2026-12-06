@@ -7,6 +7,11 @@
 import * as fs from "fs/promises";
 import * as nodePath from "path";
 import * as yaml from "js-yaml";
+import {
+  getSettingDefinition,
+  SETTINGS_REGISTRY,
+  validateSettingInput,
+} from "../config/settings-registry";
 
 export interface ConfigKey {
   key: string;
@@ -15,89 +20,14 @@ export interface ConfigKey {
   allowed?: readonly string[];
 }
 
-export const CONFIG_KEYS: readonly ConfigKey[] = [
-  { key: "provider", description: "default provider name", type: "string" },
-  {
-    key: "provider.baseUrl",
-    description: "default endpoint base URL",
-    type: "string",
-  },
-  {
-    key: "provider.model",
-    description: "default endpoint model",
-    type: "string",
-  },
-  {
-    key: "agent.defaultMode",
-    description: "agent | ask | manual | plan | composer",
-    type: "string",
-    allowed: ["agent", "ask", "manual", "plan", "composer"],
-  },
-  {
-    key: "agent.permissionProfile",
-    description: "read-only | supervised | autonomous",
-    type: "string",
-    allowed: ["read-only", "supervised", "autonomous"],
-  },
-  { key: "agent.yoloMode", description: "auto-approve tools", type: "boolean" },
-  {
-    key: "agent.promptGuard.enabled",
-    description: "block prompt injection",
-    type: "boolean",
-  },
-  {
-    key: "indexing.enabled",
-    description: "enable the semantic index",
-    type: "boolean",
-  },
-  {
-    key: "indexing.embeddingModel",
-    description: "embedding model id",
-    type: "string",
-  },
-  {
-    key: "routing.mode",
-    description: "smart | manual",
-    type: "string",
-    allowed: ["smart", "manual"],
-  },
-  {
-    key: "telemetry.enabled",
-    description: "send telemetry events",
-    type: "boolean",
-  },
-  {
-    key: "autocomplete.enabled",
-    description: "editor inline completions",
-    type: "boolean",
-  },
-  {
-    key: "tui.transcript.verbosity",
-    description: "low | medium | high",
-    type: "string",
-    allowed: ["low", "medium", "high"],
-  },
-  {
-    key: "tui.transcript.showModel",
-    description: "show model name in turn footer",
-    type: "boolean",
-  },
-  {
-    key: "tui.transcript.showUsage",
-    description: "show token count in turn footer",
-    type: "boolean",
-  },
-  {
-    key: "tui.transcript.showContext",
-    description: "show context percentage in turn footer",
-    type: "boolean",
-  },
-  {
-    key: "tui.transcript.showCost",
-    description: "show cost in turn footer when known",
-    type: "boolean",
-  },
-] as const;
+export const CONFIG_KEYS: readonly ConfigKey[] = SETTINGS_REGISTRY.filter(
+  (entry) => !entry.sensitive,
+).map((entry) => ({
+  key: entry.key,
+  description: entry.description,
+  type: entry.type === "enum" ? "string" : entry.type,
+  ...(entry.options ? { allowed: entry.options } : {}),
+}));
 
 export interface ConfigFileOptions {
   configPath: string;
@@ -144,6 +74,11 @@ function writePath(doc: Record<string, unknown>, key: string, value: unknown) {
 
 function parseValue(def: ConfigKey, value: string): unknown {
   const text = value.trim();
+  const regDef = getSettingDefinition(def.key);
+  if (regDef) {
+    const err = validateSettingInput(regDef, text);
+    if (err) throw new Error(err);
+  }
   if (def.allowed && !def.allowed.includes(text)) {
     throw new Error(
       `invalid value "${text}" for ${def.key} (expected ${def.allowed.join(" | ")})`,
