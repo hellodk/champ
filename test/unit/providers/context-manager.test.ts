@@ -6,6 +6,7 @@ import { describe, it, expect, beforeEach, vi } from "vitest";
 import {
   ContextWindowManager,
   atomicGroups,
+  isContextOverflowOrMemoryError,
 } from "@/providers/context-manager";
 import type { LLMProvider, LLMMessage } from "@/providers/types";
 
@@ -36,6 +37,35 @@ function createMockProvider(contextWindow: number): LLMProvider {
     dispose: vi.fn(),
   } as unknown as LLMProvider;
 }
+
+describe("isContextOverflowOrMemoryError", () => {
+  it("recognizes explicit HTTP/status 507 memory-admission failures", () => {
+    expect(
+      isContextOverflowOrMemoryError("HTTP 507 Insufficient Storage"),
+    ).toBe(true);
+    expect(isContextOverflowOrMemoryError("status=507")).toBe(true);
+    expect(isContextOverflowOrMemoryError("507 insufficient memory")).toBe(
+      true,
+    );
+    expect(
+      isContextOverflowOrMemoryError("KV cache full: memory admission denied"),
+    ).toBe(true);
+  });
+
+  it("does not compact for an unrelated mention of 507", () => {
+    expect(isContextOverflowOrMemoryError("Model Qwen-507B is available")).toBe(
+      false,
+    );
+    expect(
+      isContextOverflowOrMemoryError("The context window is 507k tokens"),
+    ).toBe(false);
+    expect(
+      isContextOverflowOrMemoryError(
+        "Build step 507 failed for an unrelated reason",
+      ),
+    ).toBe(false);
+  });
+});
 
 describe("ContextWindowManager", () => {
   let manager: ContextWindowManager;

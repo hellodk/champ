@@ -671,9 +671,15 @@ export function createTerminalSetupPrompts(): SetupPrompts {
         );
       }
       process.stderr.write("  d) Detect local endpoints (localhost only)\n");
-      const raw = await askLine(`Select [1-${options.length} or d]: `);
+      const localOption = options.find((opt) => opt.kind === "local");
+      const raw = await askLine(
+        `Select [1-${options.length} or d, Enter=${localOption ? "local" : "cancel"}]: `,
+      );
       if (raw === undefined) return undefined;
       const trimmed = raw.trim().toLowerCase();
+      if (!trimmed) {
+        return localOption ? { source: "local" } : undefined;
+      }
       if (trimmed === "d") {
         const found = await detectLocal();
         if (found.length === 0) {
