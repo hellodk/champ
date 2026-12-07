@@ -29,8 +29,14 @@ export interface EstimateTokensOptions {
  */
 export function isContextOverflowOrMemoryError(error: string): boolean {
   const lower = error.toLowerCase();
+  // A bare occurrence of "507" is not evidence of an HTTP memory-admission
+  // failure (it may be a model name, context size, ticket number, etc.).
+  const explicitHttp507 =
+    /\bHTTP(?:\/\d(?:\.\d)?)?\s+507\b/i.test(error) ||
+    /\bstatus(?:_code)?\s*[:=]\s*507\b/i.test(error) ||
+    /\b507\s+(?:insufficient storage|insufficient memory)\b/i.test(error);
   return (
-    /\b507\b/.test(lower) ||
+    explicitHttp507 ||
     /memory.?admission|kv.?cache.*full|insufficient.*memory/.test(lower) ||
     /context.?window.*overflow|context_length_exceeded|maximum context length|context length.*exceeded|prompt is too long|too many tokens|exceeds.*context|token limit/.test(
       lower,

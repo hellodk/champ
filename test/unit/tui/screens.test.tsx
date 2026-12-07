@@ -519,7 +519,8 @@ describe("TUI session and review screens (#148)", () => {
     await vi.waitFor(() => {
       const frame = tasksView.lastFrame() ?? "";
       expect(frame).toContain("Team runs");
-      expect(frame).toContain("DevOps Review (run_1)");
+      expect(frame).toContain("DevOps Review · completed · 1200 tok");
+      expect(frame).not.toContain("run_1");
       expect(frame).toContain("worktree diff (review only)");
     });
     tasksView.unmount();

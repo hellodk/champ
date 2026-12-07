@@ -45,6 +45,10 @@ export function AgentsScreen({
   const selectedElapsed = selectedTask
     ? formatTaskElapsed(selectedTask.startedAt, selectedTask.finishedAt)
     : null;
+  const sessionExecutionCount = Object.keys(sessionExecutions).length;
+  const sessionExecutionStatuses = [
+    ...new Set(Object.values(sessionExecutions)),
+  ].sort();
 
   return (
     <>
@@ -106,11 +110,11 @@ export function AgentsScreen({
           )}
         </Box>
       )}
-      {Object.entries(sessionExecutions).map(([id, status]) => (
-        <Text key={id} color={palette.muted}>
-          {`${id}: ${status}`}
+      {sessionExecutionCount > 0 && (
+        <Text color={palette.muted}>
+          {`${sessionExecutionCount} session execution(s) · ${sessionExecutionStatuses.join(", ")}`}
         </Text>
-      ))}
+      )}
       {teamRuns.length > 0 && (
         <Box flexDirection="column" marginTop={1}>
           <Text bold color={palette.panelTitle}>
@@ -120,7 +124,7 @@ export function AgentsScreen({
             <Box key={run.runId} flexDirection="column">
               <Text color={palette.text}>
                 {truncateSingleLine(
-                  `${run.teamName} (${run.runId}) · ${run.status} · ${run.totalTokens} tok`,
+                  `${run.teamName} · ${run.status} · ${run.totalTokens} tok`,
                   Math.max(32, columns - 6),
                 )}
               </Text>

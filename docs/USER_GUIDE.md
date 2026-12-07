@@ -69,6 +69,30 @@ Both store endpoints in `~/.champ/providers.json` (permissions `0600`) and keep 
 - **CLI secrets**: stored in OS keyring (`security` on macOS, `secret-tool` on Linux with D-Bus) with environment variable fallback (`ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, `GEMINI_API_KEY`, `OLLAMA_API_KEY`, `LLAMACPP_API_KEY`, `VLLM_API_KEY`, `OPENAI_COMPATIBLE_API_KEY`).
 - **VS Code secrets**: the extension uses `SharedCredentialStore`, which reads the OS keyring first (same logical ref IDs as the CLI), then falls back to encrypted `SecretStorage` for legacy keys (`champ.<provider>.apiKey`).
 
+### Local-first setup (Ollama)
+
+Champ can be used without a cloud API key. Start a local Ollama service, make
+sure at least one model is available, then run the setup wizard:
+
+```bash
+ollama serve
+ollama list
+champ setup
+```
+
+In the CLI source picker, press **Enter** to select **Local** (or choose it
+explicitly). Select Ollama, use `http://localhost:11434` when prompted for the
+local endpoint URL, and choose a model reported by `ollama list`. Verify the
+saved endpoint with:
+
+```bash
+champ provider list
+champ config doctor
+```
+
+The wizard stores endpoint metadata in `~/.champ/providers.json`; credentials
+are stored through the configured secret store, not printed in the terminal.
+
 ### Managing endpoints & models
 
 An **endpoint** is a provider plus its base URL and discovered model list. Endpoints live in `~/.champ/providers.json` (mode `0600`); API keys are stored in the OS keyring or in environment variables, never in that file (see above). Adding a new model means adding or refreshing an endpoint, then selecting a model id from it.

@@ -1,6 +1,6 @@
 # Champ Engineering Roadmap
 
-Authoritative engineering roadmap and quality gates for **Champ** (`package.json` `2.10.7+`, updated 2026-12-06).
+Authoritative engineering roadmap and quality gates for **Champ** (`package.json` `2.11.2`, updated 2026-12-07).
 
 The historical Phase 0 CLI audit (`champ 2.0.2`) is archived at [docs/archive/IMPLEMENTATION_PLAN_PHASE0_2.0.2.md](archive/IMPLEMENTATION_PLAN_PHASE0_2.0.2.md).
 
@@ -49,3 +49,21 @@ All P0, P1, and P2 remediation items from the 2026-12-06 review have been implem
 | **P2** | Incremental module decomposition | **Done**: extracted TUI screens (`models.tsx`, `agents.tsx`, `diagnostics.tsx`, `secondary.tsx`), `team-runtime-safety.ts`, `extension-team-helpers.ts`, `extension-helpers.ts`, and `cli-output-helpers.ts`. |
 | **P2** | Native Windows terminal shell & CI | **Done** (`d6189a7`): `powershell`/`cmd` fallback in `ExecutionBackend` + `windows-latest` CI matrices. |
 | **P2** | Token estimator accuracy & `507` compaction | **Done** (`d6189a7`): `toolCalls`/`tool_use`/`image`/`options.tools` estimation + `compactForRetry()` on `507`. |
+
+## 3. Current follow-up backlog (2026-12-07)
+
+The table above records completed remediation work. The following issues are
+the current follow-up scope; do not treat partial migration/extraction as fully
+complete merely because an earlier slice has merged.
+
+| Issue | Area | Current status / remaining acceptance |
+|---|---|---|
+| [#332](https://github.com/hellodk/champ/issues/332) | Local-first onboarding | CLI Enter now selects Local; this patch adds the Ollama quick-start. Confirm against a clean install. |
+| [#336](https://github.com/hellodk/champ/issues/336) | VS Code settings parity | Open: generic registry-backed settings are displayed read-only; typed editing, validation, and save/apply behavior remain. |
+| [#337](https://github.com/hellodk/champ/issues/337) | Legacy webview migration | Open: Preact panel migrations landed, but legacy chat/composer/tool rendering remains in `webview-ui/static/main.js`. |
+| [#339](https://github.com/hellodk/champ/issues/339) | Context overflow recovery | This patch narrows 507 detection to explicit HTTP/status or memory-admission errors and adds regression tests. |
+| [#340](https://github.com/hellodk/champ/issues/340) | TUI information hierarchy | This patch removes transcript role markers and hides opaque session/run IDs in default lists. Complete 60/80/100/140-column visual QA before closing. |
+| [#341](https://github.com/hellodk/champ/issues/341) | Module decomposition | Incremental extraction has landed; `src/tui/app.tsx` remains large. Continue extracting bounded state/rendering seams with tests. |
+
+The issue tracker is the source of truth for acceptance and closure. Close only
+the items whose acceptance criteria and CI checks are satisfied.
