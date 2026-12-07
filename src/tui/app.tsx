@@ -208,9 +208,9 @@ function lineDisplayText(line: TurnTranscriptLine): string {
     case "spacer":
       return " ";
     case "user_prompt":
-      return `┃ ${body}`;
+      return `  ${body}`;
     case "user_continuation":
-      return `┃ ${body}`;
+      return `  ${body}`;
     case "assistant_first":
       return `  ${body}`;
     case "activity_running":
@@ -225,7 +225,7 @@ function lineDisplayText(line: TurnTranscriptLine): string {
     case "reasoning":
       return `      ${body}`;
     case "turn_footer":
-      return `  Agent · ${body}`;
+      return `  ${body}`;
     case "error":
     case "notice":
     default:
@@ -254,9 +254,7 @@ function renderTurnLine(
     case "user_prompt":
       return (
         <Text key={line.id}>
-          <Text bold color={palette.accent}>
-            {"┃ "}
-          </Text>
+          {"  "}
           <Text bold color={palette.text}>
             {line.text}
           </Text>
@@ -264,11 +262,9 @@ function renderTurnLine(
       );
     case "user_continuation":
       return (
-        <Text key={line.id}>
-          <Text bold color={palette.accent}>
-            {"┃ "}
-          </Text>
-          <Text color={palette.text}>{line.text}</Text>
+        <Text key={line.id} color={palette.text}>
+          {"  "}
+          {line.text}
         </Text>
       );
     case "assistant_first":
@@ -338,12 +334,9 @@ function renderTurnLine(
       );
     case "turn_footer":
       return (
-        <Text key={line.id}>
+        <Text key={line.id} color={palette.muted}>
           {"  "}
-          <Text bold color={palette.accent}>
-            {"Agent"}
-          </Text>
-          <Text color={palette.muted}>{` · ${line.text}`}</Text>
+          {line.text}
         </Text>
       );
     case "error":

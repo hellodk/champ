@@ -136,6 +136,38 @@ describe("Ink TUI", () => {
     });
   });
 
+  it("renders conversation text without user or assistant role prefixes", async () => {
+    const adapter = runtime({
+      submit: vi.fn(async (_text, hooks) => {
+        hooks.onText?.("A direct answer.");
+        hooks.onDone?.({ tools: 0, inputTokens: 12, outputTokens: 7 });
+        return { text: "A direct answer.", aborted: false };
+      }),
+    });
+    const view = render(<App runtime={adapter} />);
+    await waitReady(view);
+
+    // The composer keeps its own prompt rail; only transcript rows lose it.
+    expect(view.lastFrame() ?? "").toContain("┃");
+    view.stdin.write("hello from the user");
+    view.stdin.write("\r");
+    await vi.waitFor(() => {
+      const frame = view.lastFrame() ?? "";
+      expect(frame).toContain("hello from the user");
+      expect(frame).toContain("A direct answer.");
+    });
+
+    const rows = (view.lastFrame() ?? "").split("\n");
+    const userRow =
+      rows.find((row) => row.includes("hello from the user")) ?? "";
+    const assistantRow =
+      rows.find((row) => row.includes("A direct answer.")) ?? "";
+    expect(userRow.trim()).toBe("hello from the user");
+    expect(assistantRow.trim()).toBe("A direct answer.");
+    expect(userRow).not.toContain("┃");
+    expect(assistantRow).not.toContain("Agent ·");
+  });
+
   it("collapses tool output and expands it with Ctrl-E (#193)", async () => {
     const adapter = runtime({
       submit: vi.fn(async (_text, hooks) => {
@@ -392,6 +424,7 @@ describe("Ink TUI", () => {
       const frame = view.lastFrame() ?? "";
       expect(frame).toContain("Request aborted");
       expect(frame).toContain("aborted");
+      expect(frame).not.toContain("Agent ·");
     });
   });
 
