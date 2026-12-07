@@ -114,6 +114,10 @@ describe("webview VS Code API handle", () => {
       "RulesEditorPanel",
       "MemoryPanel",
       "OnboardingPanel",
+      "SettingsPanel",
+      "McpPanel",
+      "AddModelDialogue",
+      "ApprovalDialog",
     ];
 
     for (const panel of panels) {

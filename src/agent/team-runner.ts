@@ -40,12 +40,18 @@ import {
   strictestPermissionProfile,
 } from "../policy/profiles";
 import {
+  claimDeclaredAgentOwnership,
+  claimRuntimeToolTargets,
+  flushAgentStagedEdits,
   OwnershipRegistry,
-  WorktreeManager,
+  resolveMutatingToolTargets,
+  setupAgentWorktree,
+  StagedEdits,
+  teardownAgentWorktree,
+  withSerialLock,
   type WorktreeHandle,
-} from "./delegation/safety";
-import { StagedEdits } from "./staged-edits";
-import { MUTATING_TEAM_TOOLS } from "../cli/team-ownership";
+  type WorktreeManager,
+} from "./team-runtime-safety";
 
 export type TeamRunEvent =
   | { type: "state_update"; state: TeamRunState }
@@ -154,62 +160,9 @@ interface CheckpointManifest {
 
 /** Serialize manifest updates so parallel agents get distinct sequences. */
 const checkpointLocks = new Map<string, Promise<unknown>>();
-/** Serialize staged edit flushes per run so conflict checks are atomic. */
-const flushLocks = new Map<string, Promise<unknown>>();
-
-function withSerialLock<T>(
-  locks: Map<string, Promise<unknown>>,
-  key: string,
-  fn: () => Promise<T>,
-): Promise<T> {
-  const previous = locks.get(key) ?? Promise.resolve();
-  const run = previous.then(fn, fn);
-  const stored: Promise<unknown> = run.then(
-    (value) => {
-      if (locks.get(key) === stored) locks.delete(key);
-      return value;
-    },
-    (err) => {
-      if (locks.get(key) === stored) locks.delete(key);
-      throw err;
-    },
-  );
-  locks.set(key, stored);
-  return stored as Promise<T>;
-}
 
 function withCheckpointLock<T>(key: string, fn: () => Promise<T>): Promise<T> {
   return withSerialLock(checkpointLocks, key, fn);
-}
-
-function withFlushLock<T>(key: string, fn: () => Promise<T>): Promise<T> {
-  return withSerialLock(flushLocks, key, fn);
-}
-
-const MUTATING_PATH_ARG_KEYS = [
-  "filePath",
-  "file_path",
-  "path",
-  "targetPath",
-  "filename",
-] as const;
-
-function extractMutatingTargetPath(
-  toolName: string,
-  args: Record<string, unknown>,
-  workspaceRoot: string,
-): string | undefined {
-  if (!MUTATING_TEAM_TOOLS.has(toolName)) return undefined;
-  for (const key of MUTATING_PATH_ARG_KEYS) {
-    const raw = args[key];
-    if (typeof raw === "string" && raw.trim().length > 0) {
-      const resolved = path.resolve(workspaceRoot, raw.trim());
-      const rel = path.relative(workspaceRoot, resolved).replace(/\\/g, "/");
-      if (rel && !rel.startsWith("..")) return rel;
-      return resolved.replace(/\\/g, "/");
-    }
-  }
-  return undefined;
 }
 
 function snapshotChecksum(snapshot: Record<string, unknown>): string {
@@ -812,22 +765,20 @@ export class TeamRunner {
               // the shared workspace so overlapping agents fail closed.
               let ownershipClaimed = false;
               if (!useIsolatedWorktree) {
-                const declaredPaths = fileOwnership[agentDef.id];
-                if (declaredPaths && declaredPaths.length > 0) {
-                  try {
-                    ownership.claim(agentDef.id, declaredPaths, "exclusive");
-                    ownershipClaimed = true;
-                  } catch (err) {
-                    const msg =
-                      err instanceof Error ? err.message : String(err);
-                    agentState.status = "failed";
-                    agentState.output = msg;
-                    agentState.validationWarnings.push(msg);
-                    agentState.endTime = Date.now();
-                    hasIncomplete = true;
-                    emit();
-                    return;
-                  }
+                const declared = claimDeclaredAgentOwnership(
+                  ownership,
+                  agentDef.id,
+                  fileOwnership[agentDef.id],
+                );
+                ownershipClaimed = declared.claimed;
+                if (declared.error) {
+                  agentState.status = "failed";
+                  agentState.output = declared.error;
+                  agentState.validationWarnings.push(declared.error);
+                  agentState.endTime = Date.now();
+                  hasIncomplete = true;
+                  emit();
+                  return;
                 }
               }
 
@@ -842,26 +793,27 @@ export class TeamRunner {
                   emit();
                   try {
                     if (!useIsolatedWorktree) {
-                      const targetPath = extractMutatingTargetPath(
+                      const targets = resolveMutatingToolTargets(
                         ctx.toolName,
                         ctx.args,
                         ctx.context.workspaceRoot || workspaceRoot,
                       );
-                      if (targetPath) {
-                        const existing = ownership.claimsFor(agentDef.id);
-                        const nextPaths = existing.includes(targetPath)
-                          ? existing
-                          : [...existing, targetPath];
-                        try {
-                          ownership.claim(agentDef.id, nextPaths, "exclusive");
+                      if (targets.length > 0) {
+                        const runtimeClaim = claimRuntimeToolTargets(
+                          ownership,
+                          agentDef.id,
+                          targets,
+                        );
+                        if (runtimeClaim.claimed) {
                           ownershipClaimed = true;
-                        } catch (err) {
-                          const msg =
-                            err instanceof Error ? err.message : String(err);
-                          agentState.validationWarnings.push(msg);
+                        }
+                        if (runtimeClaim.error) {
+                          agentState.validationWarnings.push(
+                            runtimeClaim.error,
+                          );
                           return {
                             success: false,
-                            output: msg,
+                            output: runtimeClaim.error,
                           };
                         }
                       }
@@ -876,25 +828,22 @@ export class TeamRunner {
 
               let worktreeHandle: WorktreeHandle | undefined;
               if (useIsolatedWorktree) {
-                if (!options.workspaceRoot) {
-                  const errMsg = `Agent "${agentDef.id}" requires isolated worktree execution, but workspaceRoot is not configured`;
+                const wtSetup = await setupAgentWorktree({
+                  runId,
+                  agentId: agentDef.id,
+                  workspaceRoot: options.workspaceRoot,
+                  worktreeManager: options.worktreeManager,
+                });
+                if (wtSetup.error) {
                   agentState.status = "failed";
-                  agentState.output = errMsg;
-                  agentState.validationWarnings.push(errMsg);
+                  agentState.output = wtSetup.error;
+                  agentState.validationWarnings.push(wtSetup.error);
                   agentState.endTime = Date.now();
                   hasIncomplete = true;
                   emit();
                   return;
                 }
-                const mgr = options.worktreeManager ?? new WorktreeManager();
-                const wtTaskId = `${runId}-${agentDef.id}`.replace(
-                  /[^A-Za-z0-9_-]/g,
-                  "-",
-                );
-                worktreeHandle = await mgr.create(
-                  options.workspaceRoot,
-                  wtTaskId,
-                );
+                worktreeHandle = wtSetup.handle;
               }
               const effectiveExecutionContext = worktreeHandle
                 ? {
@@ -1100,35 +1049,24 @@ export class TeamRunner {
                       return;
                     }
 
-                    if (agentStagedEdits.size() > 0) {
-                      try {
-                        const flushed = await withFlushLock(runId, () =>
-                          agentStagedEdits.flush(timeoutController.signal),
-                        );
-                        for (const change of flushed) {
-                          if (!filesChanged.includes(change.relativePath)) {
-                            filesChanged.push(change.relativePath);
-                          }
-                          attemptExecutionContext.editReviewTracker?.record({
-                            path: change.relativePath,
-                            oldContent: change.oldContent,
-                            newContent: change.newContent,
-                          });
-                        }
-                      } catch (flushErr) {
-                        agentStagedEdits.clear();
-                        const msg =
-                          flushErr instanceof Error
-                            ? flushErr.message
-                            : String(flushErr);
-                        agentState.validationWarnings.push(msg);
-                        output = {
-                          success: false,
-                          output: `Agent "${agentDef.id}" staged edits conflict: ${msg}`,
-                          error: msg,
-                        };
-                        agentState.output = output.output;
-                      }
+                    const flushResult = await flushAgentStagedEdits({
+                      runId,
+                      stagedEdits: agentStagedEdits,
+                      signal: timeoutController.signal,
+                      filesChanged,
+                      editReviewTracker:
+                        attemptExecutionContext.editReviewTracker,
+                    });
+                    if (flushResult.conflictError) {
+                      agentState.validationWarnings.push(
+                        flushResult.conflictError,
+                      );
+                      output = {
+                        success: false,
+                        output: `Agent "${agentDef.id}" staged edits conflict: ${flushResult.conflictError}`,
+                        error: flushResult.conflictError,
+                      };
+                      agentState.output = output.output;
                     }
                   } else {
                     agentStagedEdits.clear();
@@ -1251,38 +1189,13 @@ export class TeamRunner {
                   ownership.release(agentDef.id);
                 }
                 if (worktreeHandle) {
-                  let diffCaptured = false;
-                  try {
-                    const diffText = (await worktreeHandle.diff()).trim();
-                    if (diffText) {
-                      agentState.worktreeDiff = diffText;
-                      worktreeDiffs[agentDef.id] = diffText;
-                    }
-                    diffCaptured = true;
-                  } catch (diffErr) {
-                    const msg =
-                      diffErr instanceof Error
-                        ? diffErr.message
-                        : String(diffErr);
-                    agentState.validationWarnings.push(
-                      `Failed to capture worktree diff (worktree preserved at ${worktreeHandle.path}): ${msg}`,
-                    );
-                    emit();
-                  }
-                  if (diffCaptured) {
-                    try {
-                      await worktreeHandle.cleanup();
-                    } catch (cleanupErr) {
-                      const msg =
-                        cleanupErr instanceof Error
-                          ? cleanupErr.message
-                          : String(cleanupErr);
-                      agentState.validationWarnings.push(
-                        `Failed to clean up worktree at ${worktreeHandle.path}: ${msg}`,
-                      );
-                      emit();
-                    }
-                  }
+                  await teardownAgentWorktree({
+                    handle: worktreeHandle,
+                    agentId: agentDef.id,
+                    agentState,
+                    worktreeDiffs,
+                    onWarn: emit,
+                  });
                 }
               }
             }),

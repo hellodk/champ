@@ -10,6 +10,19 @@ import {
   OnboardingPanel,
   type OnboardingPanelProps,
 } from "./components/OnboardingPanel";
+import {
+  SettingsPanel,
+  type SettingsPanelProps,
+} from "./components/SettingsPanel";
+import { McpPanel, type McpPanelProps } from "./components/McpPanel";
+import {
+  AddModelDialogue,
+  type AddModelDialogueProps,
+} from "./components/AddModelDialogue";
+import {
+  ApprovalDialog,
+  type ApprovalDialogProps,
+} from "./components/ApprovalDialog";
 import { handleTerminalChunk, injectRunButtons } from "./bash-run-button";
 
 function App(): JSX.Element {
@@ -52,6 +65,65 @@ function mountOnboarding(
   render(<OnboardingPanel {...props} />, container);
 }
 
+function mountSettingsPanel(
+  container: HTMLElement,
+  props: SettingsPanelProps = {},
+): void {
+  render(<SettingsPanel {...props} />, container);
+}
+
+function mountMcpPanel(
+  container: HTMLElement,
+  props: McpPanelProps = {},
+): void {
+  render(<McpPanel {...props} />, container);
+}
+
+function mountAddModelDialogue(
+  container: HTMLElement,
+  props: AddModelDialogueProps = {},
+): void {
+  render(
+    <AddModelDialogue
+      {...props}
+      onClose={() => {
+        render(null, container);
+        props.onClose?.();
+      }}
+    />,
+    container,
+  );
+}
+
+function mountApprovalDialog(
+  container: HTMLElement,
+  props: ApprovalDialogProps,
+): void {
+  const unmount = () => render(null, container);
+  render(
+    <ApprovalDialog
+      {...props}
+      onAllow={() => {
+        unmount();
+        props.onAllow?.();
+      }}
+      onAllowSession={() => {
+        unmount();
+        props.onAllowSession?.();
+      }}
+      onDeny={() => {
+        unmount();
+        props.onDeny?.();
+      }}
+      onDenyStop={() => {
+        unmount();
+        props.onDenyStop?.();
+      }}
+    />,
+    container,
+  );
+}
+
 // Expose mount functions and shared DOM helpers for the webview scripts
 declare global {
   interface Window {
@@ -61,6 +133,19 @@ declare global {
       mountOnboarding: (
         container: HTMLElement,
         props?: OnboardingPanelProps,
+      ) => void;
+      mountSettingsPanel: (
+        container: HTMLElement,
+        props?: SettingsPanelProps,
+      ) => void;
+      mountMcpPanel: (container: HTMLElement, props?: McpPanelProps) => void;
+      mountAddModelDialogue: (
+        container: HTMLElement,
+        props?: AddModelDialogueProps,
+      ) => void;
+      mountApprovalDialog: (
+        container: HTMLElement,
+        props: ApprovalDialogProps,
       ) => void;
       injectRunButtons: typeof injectRunButtons;
       handleTerminalChunk: typeof handleTerminalChunk;
@@ -74,6 +159,10 @@ window.ChampPanels = Object.assign(window.ChampPanels ?? {}, {
   mountTeamBuilder,
   mountRulesEditor,
   mountOnboarding,
+  mountSettingsPanel,
+  mountMcpPanel,
+  mountAddModelDialogue,
+  mountApprovalDialog,
   injectRunButtons,
   handleTerminalChunk,
 });

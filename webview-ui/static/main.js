@@ -141,111 +141,31 @@
   const settingsPanel = el('div', { class: 'settings-panel' });
   settingsPanel.setAttribute('hidden', 'true');
 
-  // Known provider names for the in-webview provider picker.
-  const KNOWN_PROVIDERS = ['claude', 'openai', 'gemini', 'ollama', 'llamacpp', 'vllm', 'openai-compatible'];
-
   function renderSettingsPanel() {
-    settingsPanel.innerHTML = '';
-    const ps = state.providerStatus;
-
-    // ---- Provider + Model quick-switch ----
-    const pmSection = el('div', { class: 'settings-section' });
-    const pmTitle = el('div', { class: 'settings-section-title' }, ['Provider & Model']);
-
-    const providerRow = el('div', { class: 'settings-row' });
-    const providerLabel = el('label', { class: 'settings-label', for: 'sp-provider' }, ['Provider']);
-    const providerSelect = el('select', { id: 'sp-provider', class: 'settings-input' });
-    for (const p of KNOWN_PROVIDERS) {
-      const opt = el('option', { value: p }, [p]);
-      if (ps && ps.providerName === p) opt.selected = true;
-      providerSelect.append(opt);
-    }
-    providerRow.append(providerLabel, providerSelect);
-
-    const modelRow = el('div', { class: 'settings-row' });
-    const modelLabel = el('label', { class: 'settings-label', for: 'sp-model' }, ['Model']);
-    const modelInput = el('input', { id: 'sp-model', class: 'settings-input', type: 'text', placeholder: 'e.g. claude-sonnet-4-20250514' });
-    if (ps && ps.modelName) modelInput.value = ps.modelName;
-    modelRow.append(modelLabel, modelInput);
-
-    const saveRow = el('div', { class: 'settings-row settings-actions' });
-    const saveBtn = el('button', { class: 'settings-action-btn settings-save-btn' }, ['Save & Reload']);
-    saveBtn.addEventListener('click', () => {
-      const provider = providerSelect.value;
-      const model = modelInput.value.trim();
-      if (model) {
-        vscode.postMessage({ type: 'saveSettings', provider, model });
+    window.ChampPanels?.mountSettingsPanel?.(settingsPanel, {
+      providerStatus: state.providerStatus,
+      yoloMode: state.yoloMode,
+      autocompleteEnabled: state.autocompleteEnabled,
+      settingsRegistry: state.settingsRegistry,
+      showAdvancedSettings: state.showAdvancedSettings,
+      onSaved: () => {
         settingsPanel.setAttribute('hidden', 'true');
-        // Show reload indicator immediately — actual update arrives via providerStatus
         headerSubtitle.textContent = 'reloading…';
         modelChip.textContent = '…';
-      }
-    });
-    const openVSCodeBtn = el('button', { class: 'settings-action-btn' }, ['Advanced…']);
-    openVSCodeBtn.addEventListener('click', () => vscode.postMessage({ type: 'openSettingsRequest' }));
-    saveRow.append(saveBtn, openVSCodeBtn);
-
-    pmSection.append(pmTitle, providerRow, modelRow, saveRow);
-
-    // ---- YOLO mode ----
-    const yoloRow = el('div', { class: 'settings-row' });
-    const yoloLabel = el('span', { class: 'settings-label' }, ['YOLO mode']);
-    const yoloDesc = el('span', { class: 'settings-desc' }, ['Skip approval prompts']);
-    const yoloToggle = el('button', { class: `settings-toggle ${state.yoloMode ? 'settings-toggle-on' : ''}` }, [state.yoloMode ? 'ON' : 'OFF']);
-    yoloToggle.addEventListener('click', () => {
-      state.yoloMode = !state.yoloMode;
-      vscode.postMessage({ type: 'setYoloMode', enabled: state.yoloMode });
-      renderSettingsPanel();
-    });
-    yoloRow.append(yoloLabel, yoloDesc, yoloToggle);
-
-    // ---- Autocomplete ----
-    const acRow = el('div', { class: 'settings-row' });
-    const acLabel = el('span', { class: 'settings-label' }, ['Autocomplete']);
-    const acDesc = el('span', { class: 'settings-desc' }, ['Inline code suggestions']);
-    const acToggle = el('button', { class: `settings-toggle ${state.autocompleteEnabled !== false ? 'settings-toggle-on' : ''}` }, [state.autocompleteEnabled !== false ? 'ON' : 'OFF']);
-    acToggle.addEventListener('click', () => {
-      state.autocompleteEnabled = state.autocompleteEnabled === false ? true : false;
-      vscode.postMessage({ type: 'setAutocomplete', enabled: state.autocompleteEnabled !== false });
-      renderSettingsPanel();
-    });
-    acRow.append(acLabel, acDesc, acToggle);
-
-    settingsPanel.append(pmSection, yoloRow, acRow);
-
-    // ---- Registry-driven settings metadata (SETTINGS_REGISTRY bridge) ----
-    if (state.settingsRegistry && Array.isArray(state.settingsRegistry.settings)) {
-      const regSection = el('div', { class: 'settings-section settings-registry-section' });
-      const regHeader = el('div', { class: 'settings-row' });
-      const regTitle = el('div', { class: 'settings-section-title' }, ['All Settings']);
-      const advToggle = el('button', { class: 'settings-action-btn' }, [
-        state.showAdvancedSettings ? 'Hide Advanced' : 'Show Advanced',
-      ]);
-      advToggle.addEventListener('click', () => {
-        state.showAdvancedSettings = !state.showAdvancedSettings;
+      },
+      onYoloChange: (enabled) => {
+        state.yoloMode = enabled;
         renderSettingsPanel();
-      });
-      regHeader.append(regTitle, advToggle);
-      regSection.append(regHeader);
-
-      const vals = state.settingsRegistry.values || {};
-      const visibleSettings = state.settingsRegistry.settings.filter(
-        (s) => state.showAdvancedSettings || !s.advanced,
-      );
-      for (const s of visibleSettings) {
-        const row = el('div', { class: 'settings-row' });
-        const labelText = s.restartRequired ? `${s.label} (restart)` : s.label;
-        const labelEl = el('span', { class: 'settings-label', title: s.help || s.description }, [labelText]);
-        const rawVal = Object.prototype.hasOwnProperty.call(vals, s.key) ? vals[s.key] : s.default;
-        const displayVal = s.sensitive
-          ? (rawVal ? '••••••••' : '(unset)')
-          : (rawVal === '' || rawVal === undefined ? '(unset)' : String(rawVal));
-        const descEl = el('span', { class: 'settings-desc' }, [`${s.category} · ${displayVal}`]);
-        row.append(labelEl, descEl);
-        regSection.append(row);
-      }
-      settingsPanel.append(regSection);
-    }
+      },
+      onAutocompleteChange: (enabled) => {
+        state.autocompleteEnabled = enabled;
+        renderSettingsPanel();
+      },
+      onShowAdvancedChange: (show) => {
+        state.showAdvancedSettings = show;
+        renderSettingsPanel();
+      },
+    });
   }
 
   const settingsBtn = iconButton('codicon-settings-gear', 'Settings', () => {
@@ -481,97 +401,7 @@
   mcpPanel.setAttribute('hidden', 'true');
 
   function renderMcpPanel(servers) {
-    mcpPanel.innerHTML = '';
-    if (!servers || servers.length === 0) {
-      const empty = el('div', { class: 'mcp-empty' });
-      empty.append(
-        el('p', {}, ['No MCP servers configured.']),
-        el('p', { class: 'mcp-help' }, ['Add servers to ']),
-      );
-      const code = el('code', {}, ['.champ/config.yaml']);
-      const link = el('span', { class: 'mcp-help-link', title: 'Open config file' }, ['Open config']);
-      link.addEventListener('click', () => vscode.postMessage({ type: 'openSettingsRequest' }));
-      empty.querySelector('.mcp-help').append(code, document.createTextNode(' — '), link);
-      empty.append(el('p', { class: 'mcp-help' }, ['Example: npx @modelcontextprotocol/server-github']));
-      mcpPanel.append(empty);
-    } else {
-      for (const s of servers) {
-        const row = el('div', { class: 'mcp-row' });
-        const dot = el('span', { class: `mcp-dot ${s.connected ? 'mcp-dot-ok' : 'mcp-dot-err'}` });
-        const name = el('span', { class: 'mcp-name' }, [s.name]);
-        const info = el('span', { class: 'mcp-info' }, [
-          s.connected
-            ? `${s.toolCount} tool${s.toolCount !== 1 ? 's' : ''}`
-            : (s.error
-                ? `Error: ${s.error.slice(0, 60)}`
-                : 'Not connected — check server command in config')
-        ]);
-        const reloadTitle = s.connected ? 'Reload server (full config reload)' : 'Reconnect server';
-        const reloadBtn = el('button', { class: 'mcp-reload', title: reloadTitle }, ['↺']);
-        reloadBtn.addEventListener('click', () => vscode.postMessage({ type: 'reloadMcpServer', serverName: s.name }));
-        const removeBtn = el('button', { class: 'mcp-reload mcp-remove', title: 'Remove this server' }, ['✕']);
-        removeBtn.addEventListener('click', () => {
-          vscode.postMessage({ type: 'mcpConfigSave', server: { name: s.name, transport: 'stdio' }, action: 'delete' });
-        });
-        row.append(dot, name, info, reloadBtn, removeBtn);
-        mcpPanel.append(row);
-      }
-    }
-    // Add server button
-    const addBtn = el('button', { class: 'mcp-add-btn', title: 'Add an MCP server' }, ['+ Add server']);
-    addBtn.addEventListener('click', () => {
-      const existingForm = mcpPanel.querySelector('#mcp-add-form');
-      if (existingForm) { existingForm.remove(); return; }
-      const formEl = el('div', { id: 'mcp-add-form', class: 'mcp-form' });
-      const titleEl = el('div', { class: 'mcp-form-title' }, ['New MCP server']);
-      const nameInput = el('input', { type: 'text', placeholder: 'Server name (e.g. github)', class: 'mcp-input', id: 'mcp-form-name' });
-      const transportSel = el('select', { class: 'mcp-input' });
-      const optStdio = el('option', { value: 'stdio' }, ['stdio — local process']);
-      const optSse = el('option', { value: 'sse' }, ['sse — remote HTTP']);
-      transportSel.append(optStdio, optSse);
-      const cmdInput = el('input', { type: 'text', placeholder: 'Command (e.g. npx @modelcontextprotocol/server-github)', class: 'mcp-input mcp-form-cmd' });
-      const urlInput = el('input', { type: 'text', placeholder: 'URL (e.g. http://localhost:3000)', class: 'mcp-input mcp-form-url', style: 'display:none' });
-      transportSel.addEventListener('change', () => {
-        if (transportSel.value === 'sse') {
-          cmdInput.style.display = 'none';
-          urlInput.style.display = '';
-        } else {
-          cmdInput.style.display = '';
-          urlInput.style.display = 'none';
-        }
-      });
-      const actions = el('div', { class: 'mcp-form-actions' });
-      const saveBtn = el('button', { class: 'mcp-form-save' }, ['Save']);
-      const cancelBtn = el('button', { class: 'mcp-form-cancel secondary' }, ['Cancel']);
-      nameInput.addEventListener('input', () => { nameInput.style.outline = ''; });
-      cmdInput.addEventListener('input', () => { cmdInput.style.outline = ''; });
-      urlInput.addEventListener('input', () => { urlInput.style.outline = ''; });
-      saveBtn.addEventListener('click', () => {
-        const name = nameInput.value.trim();
-        if (!name) { nameInput.style.outline = '1px solid var(--vscode-errorForeground)'; return; }
-        const isSSE = transportSel.value === 'sse';
-        if (isSSE && !urlInput.value.trim()) {
-          urlInput.style.outline = '1px solid var(--vscode-errorForeground)';
-          return;
-        }
-        if (!isSSE && !cmdInput.value.trim()) {
-          cmdInput.style.outline = '1px solid var(--vscode-errorForeground)';
-          return;
-        }
-        const serverCfg = {
-          name,
-          transport: transportSel.value,
-          ...(isSSE ? { url: urlInput.value.trim() } : { command: cmdInput.value.trim() }),
-        };
-        vscode.postMessage({ type: 'mcpConfigSave', server: serverCfg, action: 'add' });
-        formEl.remove();
-      });
-      cancelBtn.addEventListener('click', () => formEl.remove());
-      actions.append(saveBtn, cancelBtn);
-      formEl.append(titleEl, nameInput, transportSel, cmdInput, urlInput, actions);
-      mcpPanel.appendChild(formEl);
-    });
-    mcpPanel.append(addBtn);
+    window.ChampPanels?.mountMcpPanel?.(mcpPanel, { servers: servers || [] });
   }
 
   const mcpBtn = actionBtn('codicon-plug', 'MCP servers', () => {
@@ -2415,101 +2245,23 @@
       return;
     }
 
-    const dialog = el('div', { class: 'approval-dialog' });
-    const desc = el('div', { class: 'approval-desc' }, [description]);
-    const btnRow = el('div', { class: 'approval-btns' });
-
-    if (preview && preview.content) {
-      const previewWrap = el('div', { class: 'approval-preview' });
-      if (preview.label) {
-        previewWrap.appendChild(el('div', { class: 'approval-preview-label' }, [preview.label]));
-      }
-      if (preview.warning) {
-        previewWrap.appendChild(el('div', { class: 'approval-warning' }, ['⚠ ' + preview.warning]));
-      }
-      if (preview.cwd || preview.isolation || (preview.targetPaths && preview.targetPaths.length > 0)) {
-        const metaBox = el('div', { class: 'approval-meta' });
-        if (preview.targetPaths && preview.targetPaths.length > 0) {
-          const row = el('div', { class: 'approval-meta-row' });
-          row.append(
-            el('span', { class: 'approval-meta-key' }, ['Target']),
-            el('span', { class: 'approval-meta-val' }, [preview.targetPaths.join(', ')])
-          );
-          metaBox.appendChild(row);
-        }
-        if (preview.cwd) {
-          const row = el('div', { class: 'approval-meta-row' });
-          row.append(
-            el('span', { class: 'approval-meta-key' }, ['Working dir']),
-            el('span', { class: 'approval-meta-val' }, [preview.cwd])
-          );
-          metaBox.appendChild(row);
-        }
-        if (preview.isolation) {
-          const row = el('div', { class: 'approval-meta-row' });
-          row.append(
-            el('span', { class: 'approval-meta-key' }, ['Isolation']),
-            el('span', { class: 'approval-meta-val' }, [preview.isolation])
-          );
-          metaBox.appendChild(row);
-        }
-        previewWrap.appendChild(metaBox);
-      }
-      if (preview.type === 'diff') {
-        const diffEl = el('div', { class: 'approval-preview-diff' });
-        preview.content.split('\n').forEach(function(line) {
-          if (line.startsWith('-')) {
-            diffEl.appendChild(el('span', { class: 'diff-line del' }, [line]));
-          } else if (line.startsWith('+')) {
-            diffEl.appendChild(el('span', { class: 'diff-line add' }, [line]));
-          } else if (line.trim() !== '') {
-            diffEl.appendChild(el('span', { class: 'diff-line' }, [line]));
-          } else {
-            diffEl.appendChild(document.createElement('br'));
-          }
-        });
-        previewWrap.appendChild(diffEl);
-      } else if (preview.type === 'command') {
-        const codeEl = el('pre', { class: 'approval-preview-cmd' });
-        codeEl.appendChild(el('code', {}, [preview.content]));
-        previewWrap.appendChild(codeEl);
-      }
-      dialog.append(desc, previewWrap);
-    } else {
-      dialog.append(desc);
-    }
-
-    const allowBtn = el('button', { class: 'approval-allow' }, ['Allow']);
-    allowBtn.addEventListener('click', () => {
-      vscode.postMessage({ type: 'approvalResponse', id, approved: true });
-      dialog.remove();
+    const host = el('div');
+    messagesContainer.append(host);
+    window.ChampPanels?.mountApprovalDialog?.(host, {
+      id,
+      description,
+      preview,
+      onAllow: () => host.remove(),
+      onAllowSession: () => {
+        sessionAutoApprove = true;
+        host.remove();
+      },
+      onDeny: () => host.remove(),
+      onDenyStop: () => {
+        host.remove();
+        setStreaming(false);
+      },
     });
-
-    const allowSessionBtn = el('button', { class: 'approval-allow-session' }, ['Allow for Session']);
-    allowSessionBtn.addEventListener('click', () => {
-      sessionAutoApprove = true;
-      vscode.postMessage({ type: 'approvalResponse', id, approved: true });
-      dialog.remove();
-    });
-
-    const denyBtn = el('button', { class: 'approval-deny' }, ['Deny']);
-    denyBtn.addEventListener('click', () => {
-      vscode.postMessage({ type: 'approvalResponse', id, approved: false });
-      dialog.remove();
-    });
-
-    const denyStopBtn = el('button', { class: 'approval-deny-stop' }, ['Deny & Stop']);
-    denyStopBtn.addEventListener('click', () => {
-      vscode.postMessage({ type: 'approvalResponse', id, approved: false });
-      // Also cancel the entire agent loop.
-      vscode.postMessage({ type: 'cancelRequest' });
-      dialog.remove();
-      setStreaming(false);
-    });
-
-    btnRow.append(allowBtn, allowSessionBtn, denyBtn, denyStopBtn);
-    dialog.append(btnRow);
-    messagesContainer.append(dialog);
     messagesContainer.scrollTop = messagesContainer.scrollHeight;
   }
 
@@ -2942,314 +2694,16 @@
   // Add Local Model Dialogue
   // -------------------------------------------------------------------
 
-  const PROVIDER_DEFAULTS = {
-    ollama:              { label: 'Ollama',           sub: 'Local inference',         url: 'http://localhost:11434'     },
-    vllm:                { label: 'vLLM',             sub: 'High-throughput serving', url: 'http://localhost:8000'      },
-    mlx:                 { label: 'Apple MLX',         sub: 'Apple Silicon',           url: 'http://192.168.1.19:8080'  },
-    'openai-compatible': { label: 'OpenAI-compatible', sub: 'LM Studio, llama.cpp',    url: ''                          },
-  };
-
-  const PROVIDER_ICONS = {
-    ollama: '<svg width="18" height="18" viewBox="0 0 18 18" fill="none"><rect x="2" y="3" width="14" height="10" rx="2" stroke="currentColor" stroke-width="1.5" fill="none"/><rect x="4" y="5" width="3" height="2" rx="0.5" fill="currentColor"/><rect x="8" y="5" width="3" height="2" rx="0.5" fill="currentColor"/><rect x="4" y="8.5" width="7" height="1.5" rx="0.5" fill="currentColor" opacity="0.4"/><line x1="5" y1="13" x2="5" y2="15" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/><line x1="13" y1="13" x2="13" y2="15" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/><line x1="4" y1="15" x2="14" y2="15" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/></svg>',
-    vllm:   '<svg width="18" height="18" viewBox="0 0 18 18" fill="none"><rect x="2" y="2" width="14" height="14" rx="2" stroke="currentColor" stroke-width="1.5" fill="none"/><rect x="5" y="5" width="2" height="2" rx="0.4" fill="currentColor"/><rect x="8.5" y="5" width="2" height="2" rx="0.4" fill="currentColor"/><rect x="12" y="5" width="1" height="2" rx="0.4" fill="currentColor" opacity="0.4"/><rect x="5" y="8.5" width="2" height="2" rx="0.4" fill="currentColor" opacity="0.4"/><rect x="8.5" y="8.5" width="2" height="2" rx="0.4" fill="currentColor"/><rect x="12" y="8.5" width="1" height="2" rx="0.4" fill="currentColor"/><rect x="5" y="12" width="2" height="1" rx="0.4" fill="currentColor"/><rect x="8.5" y="12" width="2" height="1" rx="0.4" fill="currentColor" opacity="0.4"/><rect x="12" y="12" width="1" height="1" rx="0.4" fill="currentColor"/></svg>',
-    mlx:    '<svg width="18" height="18" viewBox="0 0 18 18" fill="none"><circle cx="9" cy="9" r="6.5" stroke="currentColor" stroke-width="1.5" fill="none"/><circle cx="9" cy="9" r="2.5" stroke="currentColor" stroke-width="1.5" fill="none"/><line x1="9" y1="2.5" x2="9" y2="6.5" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/><line x1="9" y1="11.5" x2="9" y2="15.5" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/><line x1="2.5" y1="9" x2="6.5" y2="9" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/><line x1="11.5" y1="9" x2="15.5" y2="9" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/></svg>',
-    'openai-compatible': '<svg width="18" height="18" viewBox="0 0 18 18" fill="none"><circle cx="5" cy="9" r="2" stroke="currentColor" stroke-width="1.5" fill="none"/><circle cx="13" cy="9" r="2" stroke="currentColor" stroke-width="1.5" fill="none"/><line x1="7" y1="9" x2="11" y2="9" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/><line x1="5" y1="3" x2="5" y2="7" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/><line x1="5" y1="11" x2="5" y2="15" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/><line x1="13" y1="3" x2="13" y2="7" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/><line x1="13" y1="11" x2="13" y2="15" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/></svg>',
-  };
-
-  const ICON_CHECK = '<svg width="13" height="13" viewBox="0 0 13 13" fill="none"><path d="M2 6.5l3.2 3.2 5.8-5.8" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></svg>';
-  const ICON_X     = '<svg width="12" height="12" viewBox="0 0 12 12" fill="none"><line x1="1.5" y1="1.5" x2="10.5" y2="10.5" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/><line x1="10.5" y1="1.5" x2="1.5" y2="10.5" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/></svg>';
-
   function showAddModelDialogue() {
-    let step = 1;
-    let selectedProvider = 'ollama';
-    let baseUrl = PROVIDER_DEFAULTS.ollama.url;
-    let discoveredModels = [];
-    let selectedModel = null;
-    let discoverError = null;
-    let manualMode = false;
-
-    const overlay = document.createElement('div');
-    overlay.className = 'add-model-overlay';
-    overlay.addEventListener('click', (ev) => {
-      if (ev.target === overlay) closeDialogue();
+    const host = document.createElement('div');
+    document.body.appendChild(host);
+    window.ChampPanels?.mountAddModelDialogue?.(host, {
+      onClose: () => host.remove(),
+      onSaved: ({ model }) => {
+        modelPickerBtn.textContent = model + ' ▾';
+        modelChip.textContent = model;
+      },
     });
-
-    function closeDialogue() { overlay.remove(); }
-
-    function render() {
-      overlay.innerHTML = '';
-
-      const dlg = document.createElement('div');
-      dlg.className = 'add-model-dialogue';
-
-      // Header
-      const hdr = document.createElement('div');
-      hdr.className = 'amd-header';
-      hdr.innerHTML = '<span class="amd-title">Add local model</span>';
-      const closeBtn = document.createElement('button');
-      closeBtn.className = 'amd-close';
-      closeBtn.innerHTML = ICON_X;
-      closeBtn.addEventListener('click', closeDialogue);
-      hdr.appendChild(closeBtn);
-      dlg.appendChild(hdr);
-
-      // Steps bar
-      const steps = ['Provider', 'Connect', 'Pick model'];
-      const stepsEl = document.createElement('div');
-      stepsEl.className = 'amd-steps';
-      steps.forEach((label, i) => {
-        const idx = i + 1;
-        const s = document.createElement('div');
-        s.className = 'amd-step' + (idx < step ? ' done' : idx === step ? ' active' : '');
-        const numContent = idx < step ? ICON_CHECK : '<span>' + idx + '</span>';
-        s.innerHTML = '<div class="amd-step-num">' + numContent + '</div>' + label;
-        stepsEl.appendChild(s);
-        if (i < steps.length - 1) {
-          const conn = document.createElement('div');
-          conn.className = 'amd-connector';
-          stepsEl.appendChild(conn);
-        }
-      });
-      dlg.appendChild(stepsEl);
-
-      // Body
-      const body = document.createElement('div');
-      body.className = 'amd-body';
-
-      if (step === 1) renderStep1(body);
-      else if (step === 2) renderStep2(body);
-      else renderStep3(body);
-
-      dlg.appendChild(body);
-
-      // Footer
-      const footer = document.createElement('div');
-      footer.className = 'amd-footer';
-
-      if (step === 1) {
-        const cancelBtn = document.createElement('button');
-        cancelBtn.className = 'amd-btn amd-btn-secondary';
-        cancelBtn.textContent = 'Cancel';
-        cancelBtn.addEventListener('click', closeDialogue);
-
-        const nextBtn = document.createElement('button');
-        nextBtn.className = 'amd-btn amd-btn-primary';
-        nextBtn.textContent = 'Connect →';
-        nextBtn.addEventListener('click', () => { step = 2; doDiscover(); });
-
-        footer.appendChild(cancelBtn);
-        footer.appendChild(nextBtn);
-
-      } else if (step === 2) {
-        const backBtn = document.createElement('button');
-        backBtn.className = 'amd-btn amd-btn-secondary';
-        backBtn.textContent = '← Back';
-        backBtn.addEventListener('click', () => { step = 1; render(); });
-
-        const retryBtn = document.createElement('button');
-        retryBtn.className = 'amd-btn amd-btn-primary';
-        retryBtn.textContent = discoverError ? 'Retry' : 'Connecting…';
-        retryBtn.disabled = !discoverError;
-        retryBtn.addEventListener('click', () => doDiscover());
-
-        footer.appendChild(backBtn);
-        footer.appendChild(retryBtn);
-
-      } else {
-        const backBtn = document.createElement('button');
-        backBtn.className = 'amd-btn amd-btn-secondary';
-        backBtn.textContent = '← Back';
-        backBtn.addEventListener('click', () => { step = 1; render(); });
-
-        const addBtn = document.createElement('button');
-        addBtn.className = 'amd-btn amd-btn-primary';
-        addBtn.disabled = !selectedModel;
-        addBtn.textContent = selectedModel ? 'Add ' + selectedModel : 'Select a model';
-        addBtn.addEventListener('click', () => {
-          if (!selectedModel) return;
-          const providerKey = selectedProvider === 'mlx' ? 'openai-compatible' : selectedProvider;
-          vscode.postMessage({ type: 'saveSettings', provider: providerKey, model: selectedModel, baseUrl });
-          closeDialogue();
-          modelPickerBtn.textContent = selectedModel + ' ▾';
-          modelChip.textContent = selectedModel;
-        });
-
-        footer.appendChild(backBtn);
-        footer.appendChild(addBtn);
-      }
-
-      dlg.appendChild(footer);
-      overlay.appendChild(dlg);
-    }
-
-    function renderStep1(body) {
-      const grid = document.createElement('div');
-      grid.className = 'amd-provider-grid';
-
-      const iconBgs = { ollama: 'rgba(37,99,235,0.08)', vllm: 'rgba(22,163,74,0.08)', mlx: 'rgba(109,40,217,0.08)', 'openai-compatible': 'rgba(217,119,6,0.08)' };
-      const iconColors = { ollama: '#2563EB', vllm: '#16A34A', mlx: '#6D28D9', 'openai-compatible': '#D97706' };
-
-      for (const [key, def] of Object.entries(PROVIDER_DEFAULTS)) {
-        const card = document.createElement('button');
-        card.className = 'amd-provider-card' + (selectedProvider === key ? ' active' : '');
-        card.innerHTML =
-          '<div class="amd-provider-icon" style="background:' + (iconBgs[key] || '') + ';color:' + (iconColors[key] || 'currentColor') + '">' + (PROVIDER_ICONS[key] || '') + '</div>' +
-          '<div><div class="amd-provider-name">' + def.label + '</div><div class="amd-provider-sub">' + def.sub + '</div></div>';
-        card.addEventListener('click', () => {
-          selectedProvider = key;
-          baseUrl = def.url;
-          render();
-        });
-        grid.appendChild(card);
-      }
-      body.appendChild(grid);
-
-      const field = document.createElement('div');
-      field.className = 'amd-field';
-      field.innerHTML = '<label class="amd-label">Base URL</label>';
-      const input = document.createElement('input');
-      input.className = 'amd-input';
-      input.type = 'text';
-      input.value = baseUrl;
-      input.placeholder = 'http://localhost:11434';
-      input.addEventListener('input', () => { baseUrl = input.value.trim(); });
-      field.appendChild(input);
-      const hint = document.createElement('div');
-      hint.className = 'amd-hint';
-      hint.textContent = selectedProvider === 'openai-compatible' ? 'Enter your server URL.' : 'Change only if using a non-default port.';
-      field.appendChild(hint);
-      body.appendChild(field);
-    }
-
-    function renderStep2(body) {
-      const status = document.createElement('div');
-      status.className = 'amd-status loading';
-      status.innerHTML = '<span>Connecting to ' + baseUrl + '…</span>';
-      body.appendChild(status);
-
-      const field = document.createElement('div');
-      field.className = 'amd-field';
-      field.innerHTML = '<label class="amd-label">Base URL</label>';
-      const row = document.createElement('div');
-      row.className = 'amd-field-row';
-      const input = document.createElement('input');
-      input.className = 'amd-input';
-      input.type = 'text';
-      input.value = baseUrl;
-      input.addEventListener('input', () => { baseUrl = input.value.trim(); });
-      row.appendChild(input);
-      field.appendChild(row);
-      body.appendChild(field);
-    }
-
-    function renderStep3(body) {
-      if (discoverError) {
-        const status = document.createElement('div');
-        status.className = 'amd-status err';
-        status.innerHTML = ICON_X + ' Could not reach ' + baseUrl;
-        body.appendChild(status);
-
-        const field = document.createElement('div');
-        field.className = 'amd-field';
-        field.innerHTML = '<label class="amd-label">Base URL</label>';
-        const row = document.createElement('div');
-        row.className = 'amd-field-row';
-        const input = document.createElement('input');
-        input.className = 'amd-input';
-        input.type = 'text';
-        input.value = baseUrl;
-        input.style.borderColor = 'var(--vscode-inputValidation-errorBorder, #f14c4c)';
-        input.addEventListener('input', () => { baseUrl = input.value.trim(); });
-        row.appendChild(input);
-        field.appendChild(row);
-        const hint = document.createElement('div');
-        hint.className = 'amd-hint error';
-        hint.textContent = discoverError;
-        field.appendChild(hint);
-        body.appendChild(field);
-
-        const manualBtn = document.createElement('button');
-        manualBtn.className = 'amd-manual-link';
-        manualBtn.textContent = 'Enter model ID manually →';
-        manualBtn.addEventListener('click', () => {
-          manualMode = true;
-          discoverError = null;
-          discoveredModels = [];
-          render();
-        });
-        body.appendChild(manualBtn);
-        return;
-      }
-
-      if (manualMode) { renderManual(body); return; }
-
-      const status = document.createElement('div');
-      status.className = 'amd-status ok';
-      status.innerHTML = ICON_CHECK + ' Connected · ' + discoveredModels.length + ' model' + (discoveredModels.length !== 1 ? 's' : '') + ' found';
-      body.appendChild(status);
-
-      discoveredModels.forEach(m => {
-        const row = document.createElement('button');
-        row.className = 'amd-model-row' + (selectedModel === m.name ? ' active' : '');
-        row.innerHTML =
-          '<div style="flex:1"><div class="amd-model-name">' + m.name + '</div>' +
-          (m.size ? '<div class="amd-model-size">' + m.size + '</div>' : '') +
-          '</div><div class="amd-model-check">' + (selectedModel === m.name ? ICON_CHECK : '') + '</div>';
-        row.addEventListener('click', () => { selectedModel = m.name; render(); });
-        body.appendChild(row);
-      });
-
-      if (discoveredModels.length === 0) {
-        const empty = document.createElement('div');
-        empty.style.cssText = 'text-align:center;padding:20px 0;color:var(--vscode-descriptionForeground);font-size:12px';
-        empty.textContent = 'No models found at this endpoint.';
-        body.appendChild(empty);
-      }
-    }
-
-    function renderManual(body) {
-      const field = document.createElement('div');
-      field.className = 'amd-field';
-      field.innerHTML = '<label class="amd-label">Model ID</label>';
-      const input = document.createElement('input');
-      input.className = 'amd-input';
-      input.type = 'text';
-      input.placeholder = 'e.g. llama3.2:latest or BAAI/bge-base-en';
-      input.value = selectedModel || '';
-      input.addEventListener('input', () => { selectedModel = input.value.trim() || null; });
-      field.appendChild(input);
-      const hint = document.createElement('div');
-      hint.className = 'amd-hint';
-      hint.textContent = 'Enter the model name as reported by your provider.';
-      field.appendChild(hint);
-      body.appendChild(field);
-    }
-
-    function doDiscover() {
-      step = 3;
-      discoverError = null;
-      discoveredModels = [];
-      selectedModel = null;
-      render();
-      vscode.postMessage({ type: 'discoverModels', provider: selectedProvider, baseUrl });
-    }
-
-    // Listen for discovery result — per-dialogue instance listener
-    function discoveryListener(event) {
-      if (event.data && event.data.type === 'discoveredModels') {
-        window.removeEventListener('message', discoveryListener);
-        if (event.data.error) {
-          discoverError = event.data.error;
-        } else {
-          discoveredModels = event.data.models || [];
-        }
-        render();
-      }
-    }
-    window.addEventListener('message', discoveryListener);
-
-    render();
-    document.body.appendChild(overlay);
   }
 
   // -------------------------------------------------------------------

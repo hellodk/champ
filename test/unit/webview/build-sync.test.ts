@@ -52,4 +52,24 @@ describe("webview source/build parity and ownership", () => {
     expect(componentsJs).toContain("mountOnboarding");
     expect(componentsJs).toContain("Step 1 of 4");
   });
+
+  it("delegates settings, mcp, add-model, and approval panels from main.js to ChampPanels", () => {
+    const mainJs = readFileSync(
+      path.join(ROOT, "webview-ui/static/main.js"),
+      "utf8",
+    );
+    expect(mainJs).toContain("window.ChampPanels?.mountSettingsPanel");
+    expect(mainJs).toContain("window.ChampPanels?.mountMcpPanel");
+    expect(mainJs).toContain("window.ChampPanels?.mountAddModelDialogue");
+    expect(mainJs).toContain("window.ChampPanels?.mountApprovalDialog");
+
+    const componentsJs = readFileSync(
+      path.join(ROOT, "webview-ui/dist/components.js"),
+      "utf8",
+    );
+    expect(componentsJs).toContain("mountSettingsPanel");
+    expect(componentsJs).toContain("mountMcpPanel");
+    expect(componentsJs).toContain("mountAddModelDialogue");
+    expect(componentsJs).toContain("mountApprovalDialog");
+  });
 });
