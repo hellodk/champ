@@ -24,9 +24,7 @@ import {
   primaryGroupFor,
   tuiReducer,
   type EndpointSummary,
-  type TuiReviewSummary,
   type TuiScreen,
-  type TuiSessionSummary,
 } from "./state";
 import {
   isTranscriptVerbosity,
@@ -59,21 +57,14 @@ import {
 } from "./selection";
 import { isCopyShortcut, writeToClipboard } from "./clipboard";
 import { shouldSubmitOnEnter } from "./composer";
-import {
-  contextBudget,
-  formatIstTimestamp,
-  usageLine,
-  usageTotals,
-} from "./insights";
-import { mcpSummary } from "./mcp";
+import { contextBudget } from "./insights";
 import {
   buildPaletteActions,
   filterPaletteActions,
   formatPaletteCommandInput,
 } from "./palette";
-import { planProgress, type PlanStepInput } from "./plan";
-import { canRedo, canUndo, type RecoverySnapshot } from "./recovery";
-import { sessionLineage } from "./session-ops";
+import { type PlanStepInput } from "./plan";
+import { type RecoverySnapshot } from "./recovery";
 import { toolDetailLines } from "./tool-events";
 import type { ToolPreview } from "../tools/types";
 import type { TuiConfigEntry, TuiRuntime, TuiTeamRunSummary } from "./runtime";
@@ -112,6 +103,15 @@ import {
   type OnboardingViewState,
 } from "./screens/onboarding";
 import {
+  ContextScreen,
+  HelpScreen,
+  McpScreen,
+  PlanScreen,
+  ReviewScreen,
+  SessionsScreen,
+  UsageScreen,
+} from "./screens/secondary";
+import {
   getVisibleSettings,
   SETTINGS_FILTER_TABS,
   SettingsScreen,
@@ -129,11 +129,7 @@ import {
 } from "../config/onboarding-flow";
 import { catalogEntry } from "../config/provider-catalog";
 import type { ProviderKind, TaskAssignment } from "../config/provider-model";
-import {
-  canonicalChatCommand,
-  CHAT_COMMAND_HELP,
-  commandSuggestions,
-} from "../cli/commands";
+import { canonicalChatCommand, commandSuggestions } from "../cli/commands";
 import { CONFIG_KEYS } from "../cli/config-editor";
 import {
   cursorSegments,
@@ -3643,117 +3639,26 @@ export function App({
 
       {state.screen === "sessions" && (
         <Panel title="Sessions" palette={palette}>
-          <Text color={palette.muted}>
-            N rename · F fork · D delete · T tab · [/] switch tab · Enter resume
-            · type to filter
-          </Text>
-          {state.sessionTabs.length > 0 && (
-            <Text color={palette.muted}>
-              {`tabs: ${state.sessionTabs
-                .map(
-                  (id, index) =>
-                    `${index === state.activeSessionTab ? "[" : " "}${id}${index === state.activeSessionTab ? "]" : ""}`,
-                )
-                .join(" ")}`}
-            </Text>
-          )}
-          {activeTabId && (
-            <Text color={palette.accent}>
-              {`lineage: ${sessionLineage(state.sessions, activeTabId)
-                .map((item) => item.label)
-                .join(" → ")}`}
-            </Text>
-          )}
-          <Text color={palette.accent}>
-            {state.sessionFilter
-              ? `filter: ${state.sessionFilter}▌`
-              : "filter: ▌"}
-          </Text>
-          {visibleSessions.length === 0 ? (
-            <Text color={palette.warning}>
-              {state.sessionFilter
-                ? "No sessions match this filter."
-                : "No stored sessions in this workspace."}
-            </Text>
-          ) : (
-            visibleSessions.map((item: TuiSessionSummary, index) => (
-              <Text
-                key={item.id}
-                bold={index === state.sessionCursor}
-                color={
-                  index === state.sessionCursor ? palette.accent : palette.text
-                }
-              >
-                {`${index === state.sessionCursor ? "▸" : " "} ${item.id} — ${truncate(item.label, 44)} · ${item.updatedAt}${item.parentId ? ` · child of ${item.parentId}` : ""}${item.preview ? ` · ${truncate(item.preview, 40)}` : ""}`}
-              </Text>
-            ))
-          )}
+          <SessionsScreen
+            palette={palette}
+            sessions={state.sessions}
+            visibleSessions={visibleSessions}
+            sessionTabs={state.sessionTabs}
+            activeSessionTab={state.activeSessionTab}
+            activeTabId={activeTabId}
+            sessionFilter={state.sessionFilter}
+            sessionCursor={state.sessionCursor}
+          />
         </Panel>
       )}
 
       {state.screen === "review" && (
         <Panel title="Review" palette={palette}>
-          <Text color={palette.muted}>
-            ↑↓ select · A accept · R reject · F force-apply · D keep local file
-            · Tab screen · Esc chat
-          </Text>
-          {state.reviews.length === 0 ? (
-            <Text color={palette.warning}>No recorded edits to review.</Text>
-          ) : (
-            state.reviews.map((item: TuiReviewSummary, index) => (
-              <Text
-                key={item.id}
-                bold={index === state.reviewCursor}
-                color={
-                  item.status === "conflicting"
-                    ? palette.error
-                    : index === state.reviewCursor
-                      ? palette.accent
-                      : palette.text
-                }
-              >
-                {`${index === state.reviewCursor ? "▸" : " "} ${item.id} [${item.status}] ${item.files} file(s) — ${truncate(item.summary, 54)}`}
-              </Text>
-            ))
-          )}
-          {state.reviews[state.reviewCursor]?.conflictReasons && (
-            <Box flexDirection="column" marginTop={1}>
-              <Text bold color={palette.error}>
-                Conflict detected (use F to force apply or D to keep your file):
-              </Text>
-              {Object.entries(
-                state.reviews[state.reviewCursor].conflictReasons ?? {},
-              ).map(([filePath, reason]) => (
-                <Text key={filePath} color={palette.warning}>
-                  {`• ${filePath}: ${reason}`}
-                </Text>
-              ))}
-            </Box>
-          )}
-          {state.reviews[state.reviewCursor]?.diffs?.map((file) => (
-            <Box key={file.path} flexDirection="column" marginTop={1}>
-              <Text bold color={palette.accent}>
-                {file.path}
-              </Text>
-              {file.diff
-                .split("\n")
-                .slice(0, 40)
-                .map((line, index) => (
-                  <Text
-                    key={`${file.path}:${index}`}
-                    color={
-                      line.startsWith("+")
-                        ? palette.success
-                        : line.startsWith("-")
-                          ? palette.error
-                          : palette.muted
-                    }
-                  >
-                    {line.length > 0 ? line : " "}
-                  </Text>
-                ))}
-            </Box>
-          ))}
+          <ReviewScreen
+            palette={palette}
+            reviews={state.reviews}
+            reviewCursor={state.reviewCursor}
+          />
         </Panel>
       )}
 
@@ -3773,74 +3678,20 @@ export function App({
 
       {state.screen === "plan" && (
         <Panel title="Execution plan" palette={palette}>
-          <Text color={palette.muted}>
-            Live tool steps · Enter advance · 1-9 mark blocked
-          </Text>
-          <Text color={palette.accent}>
-            {`${planProgress(state.plan).done}/${planProgress(state.plan).total} · ${planProgress(state.plan).percent}%`}
-          </Text>
-          {state.plan.length === 0 ? (
-            <Text color={palette.warning}>No plan yet — run a prompt.</Text>
-          ) : (
-            state.plan.map((step, index) => (
-              <Text key={step.id} color={palette.text}>
-                {`${index + 1}. [${step.status}] ${step.text}`}
-              </Text>
-            ))
-          )}
+          <PlanScreen palette={palette} plan={state.plan} />
         </Panel>
       )}
 
       {state.screen === "context" && (
         <Panel title="Context" palette={palette}>
-          <Text color={palette.muted}>
-            C checkpoint · K compact · ↑↓ snapshot · Enter rewind · Z undo · Y
-            redo
-          </Text>
-          <Text bold color={palette.accent}>
-            {`${contextBudget(state.context).bar} ${contextBudget(state.context).percent}%`}
-          </Text>
-          <Text color={palette.text}>
-            {`${contextBudget(state.context).used}/${state.context.limit} tokens · ${contextBudget(state.context).remaining} remaining · ${state.context.messages} messages · ${state.context.model}`}
-          </Text>
-          <Text bold color={palette.panelTitle}>
-            Compaction history
-          </Text>
-          {state.context.compactions.length === 0 ? (
-            <Text color={palette.muted}>No checkpoints yet.</Text>
-          ) : (
-            state.context.compactions.map((entry, index) => (
-              <Text key={`${entry.at}-${index}`} color={palette.text}>
-                {`${entry.label} · ${entry.at} · ${entry.elided} elided`}
-              </Text>
-            ))
-          )}
-          <Text bold color={palette.panelTitle}>
-            Recovery snapshots
-          </Text>
-          {recoverySnapshots.length === 0 ? (
-            <Text color={palette.muted}>No snapshots yet.</Text>
-          ) : (
-            recoverySnapshots.map((snapshot, index) => (
-              <Text
-                key={snapshot.id}
-                bold={index === taskCursor}
-                color={index === taskCursor ? palette.accent : palette.text}
-              >
-                {`${index === taskCursor ? "▸" : " "} ${snapshot.label} — ${snapshot.at}${canUndo(state.recovery) && state.recovery.present.id === snapshot.id ? " (present)" : ""}`}
-              </Text>
-            ))
-          )}
-          <Text color={palette.muted}>
-            {`undo=${canUndo(state.recovery)} redo=${canRedo(state.recovery)}`}
-          </Text>
-          <Text bold color={palette.panelTitle}>
-            Operational telemetry & diagnostics
-          </Text>
-          <OperationalTelemetrySummary
-            op={state.operationalStatus}
-            diagLogs={diagLogs}
+          <ContextScreen
             palette={palette}
+            context={state.context}
+            recovery={state.recovery}
+            recoverySnapshots={recoverySnapshots}
+            taskCursor={taskCursor}
+            operationalStatus={state.operationalStatus}
+            diagLogs={diagLogs}
             columns={termSize.columns}
           />
         </Panel>
@@ -3848,121 +3699,29 @@ export function App({
 
       {state.screen === "usage" && (
         <Panel title="Usage & cost" palette={palette}>
-          <Text color={palette.muted}>↑↓ select a turn</Text>
-          <Text color={palette.accent}>
-            {`${usageTotals(state.usage).turns} turns · in=${usageTotals(state.usage).inputTokens} out=${usageTotals(state.usage).outputTokens} cache=${usageTotals(state.usage).cacheReadTokens}/${usageTotals(state.usage).cacheWriteTokens} · ${usageTotals(state.usage).costKnown ? `$${usageTotals(state.usage).costUsd.toFixed(4)}` : `$${usageTotals(state.usage).costUsd.toFixed(4)} (+unknown)`} · ${usageTotals(state.usage).latencyMs}ms`}
-          </Text>
-          {state.usage.length === 0 ? (
-            <Text color={palette.warning}>No usage recorded yet.</Text>
-          ) : (
-            state.usage.map((record, index) => (
-              <Text
-                key={`${record.at}-${index}`}
-                bold={index === taskCursor}
-                color={index === taskCursor ? palette.accent : palette.text}
-              >
-                {`${index === taskCursor ? "▸" : " "} ${formatIstTimestamp(record.at)} — ${usageLine(record)}`}
-              </Text>
-            ))
-          )}
+          <UsageScreen
+            palette={palette}
+            usage={state.usage}
+            taskCursor={taskCursor}
+          />
         </Panel>
       )}
 
       {state.screen === "mcp" && (
         <Panel title="MCP servers" palette={palette}>
-          <Text color={palette.muted}>
-            ↑↓ select · Enter inspect tools · R restart · X disconnect
-          </Text>
-          {state.mcpServers.length === 0 ? (
-            <Text color={palette.warning}>No MCP servers configured.</Text>
-          ) : (
-            state.mcpServers.map((server, index) => (
-              <Box key={server.name} flexDirection="column">
-                <Text
-                  bold={index === mcpCursor}
-                  color={
-                    server.health === "healthy"
-                      ? palette.success
-                      : server.health === "down"
-                        ? palette.error
-                        : palette.warning
-                  }
-                >
-                  {truncate(
-                    `${index === mcpCursor ? "▸" : " "} ${mcpSummary(server)}${server.authState ? ` · auth:${server.authState}` : ""}${index === mcpCursor ? "  ← R restart · X disconnect" : ""}`,
-                    Math.max(32, termSize.columns - 6),
-                  )}
-                </Text>
-                {mcpInspected?.name === server.name && (
-                  <Box flexDirection="column" paddingLeft={2}>
-                    <Text color={palette.muted}>
-                      {`tools (${mcpInspected.tools.length}): ${mcpInspected.tools.length > 0 ? mcpInspected.tools.join(", ") : "(none registered)"}`}
-                    </Text>
-                  </Box>
-                )}
-              </Box>
-            ))
-          )}
+          <McpScreen
+            palette={palette}
+            mcpServers={state.mcpServers}
+            mcpCursor={mcpCursor}
+            mcpInspected={mcpInspected}
+            columns={termSize.columns}
+          />
         </Panel>
       )}
 
       {state.screen === "help" && (
         <Panel title="Help" palette={palette}>
-          <Text bold color={palette.panelTitle}>
-            Essentials
-          </Text>
-          <Text color={palette.text}>
-            Ctrl-P — command palette · Ctrl-O — edit prompt in $EDITOR
-          </Text>
-          <Text color={palette.text}>
-            Tab — cycle screens · Esc — return to chat
-          </Text>
-          <Text color={palette.text}>
-            Enter — submit · Ctrl-Enter — newline · Ctrl-C — abort or exit
-          </Text>
-          <Text color={palette.text}>
-            Providers: U pick model · E edit · A add · T test · R refresh · P
-            pool · O scope
-          </Text>
-          <Text color={palette.text}>
-            Sessions: type to filter, Enter resume · Review: A accept, R reject
-          </Text>
-          {advancedHelp ? (
-            <>
-              <Text bold color={palette.panelTitle}>
-                Advanced
-              </Text>
-              <Text color={palette.muted}>
-                PgUp/PgDn — scroll transcript · Home/End — oldest/newest
-              </Text>
-              <Text color={palette.muted}>
-                Drag in Session — select text (release copies) · Ctrl+Shift+C —
-                copy selection
-              </Text>
-              <Text color={palette.muted}>
-                Up/Down — transcript scroll or prompt history
-              </Text>
-              <Text color={palette.muted}>
-                Ctrl-E — expand or collapse the latest activity group
-              </Text>
-              <Text color={palette.muted}>
-                Ctrl-T — cycle transcript verbosity (low / medium / high)
-              </Text>
-              <Text color={palette.muted}>
-                Config: S set value · I editor · V validate · D doctor · E
-                export
-              </Text>
-              {Object.entries(CHAT_COMMAND_HELP).map(([name, desc]) => (
-                <Text key={name} color={palette.muted}>
-                  {name} — {desc}
-                </Text>
-              ))}
-            </>
-          ) : (
-            <Text color={palette.muted}>
-              ? — show scrollback, config and slash commands
-            </Text>
-          )}
+          <HelpScreen palette={palette} advancedHelp={advancedHelp} />
         </Panel>
       )}
 
