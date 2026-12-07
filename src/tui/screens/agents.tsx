@@ -45,10 +45,18 @@ export function AgentsScreen({
   const selectedElapsed = selectedTask
     ? formatTaskElapsed(selectedTask.startedAt, selectedTask.finishedAt)
     : null;
-  const sessionExecutionCount = Object.keys(sessionExecutions).length;
-  const sessionExecutionStatuses = [
-    ...new Set(Object.values(sessionExecutions)),
-  ].sort();
+  const runningSessions = Object.values(sessionExecutions).filter(
+    (status) => status === "running",
+  ).length;
+  const queuedSessions = Object.values(sessionExecutions).filter(
+    (status) => status === "queued",
+  ).length;
+  const sessionActivity = [
+    runningSessions > 0 ? `${runningSessions} running` : "",
+    queuedSessions > 0 ? `${queuedSessions} queued` : "",
+  ]
+    .filter(Boolean)
+    .join(" · ");
 
   return (
     <>
@@ -110,9 +118,9 @@ export function AgentsScreen({
           )}
         </Box>
       )}
-      {sessionExecutionCount > 0 && (
+      {sessionActivity.length > 0 && (
         <Text color={palette.muted}>
-          {`${sessionExecutionCount} session execution(s) · ${sessionExecutionStatuses.join(", ")}`}
+          {`Session activity · ${sessionActivity}`}
         </Text>
       )}
       {teamRuns.length > 0 && (

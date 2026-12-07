@@ -79,6 +79,7 @@ describe("TUI session and review screens (#148)", () => {
     await vi.waitFor(() => {
       expect(view.lastFrame()).toContain("fix parser");
     });
+    expect(view.lastFrame()).not.toContain("sess_2");
     view.stdin.write("\r");
     await vi.waitFor(() => {
       expect(rt.resumeSession).toHaveBeenCalledWith("sess_2");
@@ -144,8 +145,9 @@ describe("TUI session and review screens (#148)", () => {
     const rt2 = { ...rt, initialScreen: "review" as const };
     const view = render(<App runtime={rt2} />);
     await vi.waitFor(() => {
-      expect(view.lastFrame()).toContain("rev_1");
+      expect(view.lastFrame()).toContain("a.txt");
     });
+    expect(view.lastFrame()).not.toContain("rev_1");
     view.stdin.write("a");
     await vi.waitFor(() => {
       expect(rt.acceptReview).toHaveBeenCalledWith("rev_1");
@@ -177,8 +179,9 @@ describe("TUI session and review screens (#148)", () => {
     });
     const view = render(<App runtime={rt} />);
     await vi.waitFor(() => {
-      expect(view.lastFrame()).toContain("rev_1");
+      expect(view.lastFrame()).toContain("src/a.ts");
     });
+    expect(view.lastFrame()).not.toContain("rev_1");
     expect(view.lastFrame()).toContain("-const old = 1;");
     expect(view.lastFrame()).toContain("+const next = 2;");
     view.unmount();

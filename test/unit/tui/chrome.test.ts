@@ -67,7 +67,7 @@ describe("TUI responsive chrome (#258)", () => {
     expect(formatSetupValue("name", "Local")).toBe("Local");
   });
 
-  it("adapts header and footer across <80, 80-119, and 120+ breakpoints", () => {
+  it("adapts header and footer across <80, 80-119, and 120+ breakpoints without exposing session IDs", () => {
     expect(layoutBreakpoint(64)).toBe("compact");
     expect(layoutBreakpoint(80)).toBe("standard");
     expect(layoutBreakpoint(119)).toBe("standard");
@@ -79,7 +79,6 @@ describe("TUI responsive chrome (#258)", () => {
       mode: "agent",
       busy: false,
       model: "qwen3-coder",
-      session: "sess_12345",
     });
     expect(compactHeader.left).not.toContain("/home/user");
     expect(
@@ -92,10 +91,10 @@ describe("TUI responsive chrome (#258)", () => {
       mode: "agent",
       busy: false,
       model: "qwen3-coder",
-      session: "sess_12345",
     });
     expect(wideHeader.left).toContain("vs-code-plugin");
-    expect(wideHeader.right).toContain("sess_12345");
+    expect(wideHeader.right).toBe("qwen3-coder");
+    expect(wideHeader.right).not.toContain("sess_");
 
     const compactFooter = formatResponsiveFooter({
       columns: 64,

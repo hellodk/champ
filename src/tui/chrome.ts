@@ -70,7 +70,6 @@ export interface HeaderLineInput {
   mode: string;
   busy: boolean;
   model: string;
-  session?: string;
 }
 
 /** Responsive header cells respecting <80 / 80-119 / 120+ breakpoints. */
@@ -80,7 +79,6 @@ export function formatHeaderLine({
   mode,
   busy,
   model,
-  session,
 }: HeaderLineInput): { left: string; right: string } {
   const bp = layoutBreakpoint(columns);
   const usable = Math.max(20, columns - 2);
@@ -94,8 +92,9 @@ export function formatHeaderLine({
     );
     return { left, right };
   }
-  const sessionBudget = bp === "wide" ? 16 : 10;
-  const rightRaw = `${model}${session ? ` · ${truncateWithEllipsis(session, sessionBudget)}` : ""}`;
+  // Session IDs are generated identifiers, not useful orientation in the
+  // persistent chrome. The Sessions screen exposes human-readable labels.
+  const rightRaw = model;
   const rightBudget = Math.max(
     12,
     Math.floor(usable * (bp === "wide" ? 0.35 : 0.38)),
