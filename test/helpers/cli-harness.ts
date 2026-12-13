@@ -51,15 +51,27 @@ export async function buildCli(): Promise<string> {
       "abort-controller": "./shims/abort-controller.cjs",
     },
   });
-  try {
-    fs.renameSync(tempOutfile, CLI_PATH);
-  } catch (err) {
-    const code = (err as NodeJS.ErrnoException | null)?.code;
-    if ((code === "EPERM" || code === "EBUSY") && fs.existsSync(CLI_PATH)) {
-      fs.rmSync(tempOutfile, { force: true });
-      return CLI_PATH;
+  const sleep = (ms: number) =>
+    new Promise<void>((resolve) => setTimeout(resolve, ms));
+  for (let attempt = 0; attempt < 12; attempt++) {
+    try {
+      fs.renameSync(tempOutfile, CLI_PATH);
+      break;
+    } catch (err) {
+      const code = (err as NodeJS.ErrnoException | null)?.code;
+      if (code === "EPERM" || code === "EBUSY") {
+        if (attempt === 11) {
+          if (fs.existsSync(CLI_PATH)) {
+            fs.rmSync(tempOutfile, { force: true });
+            return CLI_PATH;
+          }
+          throw err;
+        }
+        await sleep(50 * (attempt + 1));
+        continue;
+      }
+      throw err;
     }
-    throw err;
   }
   // Same as esbuild.mjs: npm sets +x for `bin` installs, so do it locally.
   if (process.platform !== "win32") {

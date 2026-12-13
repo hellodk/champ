@@ -1,9 +1,14 @@
 import { Box, Text } from "../ink-style";
 import { truncateSingleLine } from "../chrome";
+import {
+  availableListRows,
+  clampListCursor,
+  computeListViewport,
+  visibleSlice,
+} from "../list-viewport";
 import type { TuiTeamRunSummary } from "../runtime";
 import type { TuiTask } from "../tasks";
 import type { Palette } from "../theme";
-import { computeListViewport } from "../list-viewport";
 
 function formatTaskElapsed(
   startedAt?: string,
@@ -29,7 +34,7 @@ export interface AgentsScreenProps {
   sessionExecutions: Record<string, string>;
   teamRuns: TuiTeamRunSummary[];
   columns: number;
-  availableRows?: number;
+  rows?: number;
 }
 
 /** Agents, background tasks, and team runs screen. */
@@ -41,21 +46,30 @@ export function AgentsScreen({
   sessionExecutions,
   teamRuns,
   columns,
-  availableRows = 12,
+  rows,
 }: AgentsScreenProps) {
-  const selectedTask =
-    tasks[Math.min(taskCursor, Math.max(0, tasks.length - 1))];
+  const rowBudget = Math.max(20, columns - 6);
+  const clampedCursor = clampListCursor(taskCursor, tasks.length);
+  const selectedTask = tasks[clampedCursor];
   const selectedElapsed = selectedTask
     ? formatTaskElapsed(selectedTask.startedAt, selectedTask.finishedAt)
     : null;
+  const reservedRows =
+    (taskDetailOpen && selectedTask ? 6 : 0) +
+    (teamRuns.length > 0 ? 5 : 0) +
+    8;
+  const viewport = computeListViewport({
+    totalItems: tasks.length,
+    selectedIndex: clampedCursor,
+    availableRows: availableListRows(rows, reservedRows, 4),
+  });
+  const slice = visibleSlice(tasks, viewport);
   const runningSessions = Object.values(sessionExecutions).filter(
     (status) => status === "running",
   ).length;
   const queuedSessions = Object.values(sessionExecutions).filter(
     (status) => status === "queued",
   ).length;
-  const taskViewport = computeListViewport(tasks.length, taskCursor, Math.max(1, availableRows - 5));
-  const visibleTasks = tasks.slice(taskViewport.start, taskViewport.end);
   const sessionActivity = [
     runningSessions > 0 ? `${runningSessions} running` : "",
     queuedSessions > 0 ? `${queuedSessions} queued` : "",
@@ -66,45 +80,55 @@ export function AgentsScreen({
   return (
     <>
       <Text color={palette.muted}>
-        ↑↓ select · Enter details · A start · X cancel · background tasks stay
-        queued per session
+        {truncateSingleLine(
+          "↑↓ select · PgUp/PgDn · Enter details · A start · X cancel · background tasks stay queued per session",
+          rowBudget,
+        )}
       </Text>
       {tasks.length === 0 ? (
         <Text color={palette.warning}>No tasks yet.</Text>
       ) : (
-        visibleTasks.map((task, offset) => {
-          const index = taskViewport.start + offset;
-          const icon =
-            task.status === "running"
-              ? "⠋"
-              : task.status === "done"
-                ? "✓"
-                : task.status === "failed"
-                  ? "✗"
-                  : "○";
-          const elapsed = formatTaskElapsed(task.startedAt, task.finishedAt);
-          return (
-            <Text
-              key={task.id}
-              bold={index === taskCursor}
-              color={
-                task.status === "failed"
-                  ? palette.error
-                  : index === taskCursor
-                    ? palette.accent
-                    : palette.text
-              }
-            >
-              {truncateSingleLine(
-                `${index === taskCursor ? "▸" : " "} ${icon} ${task.label} [${task.status}]${task.background ? " · background" : ""}${elapsed ? ` · ${elapsed}` : ""}`,
-                Math.max(32, columns - 6),
-              )}
+        <>
+          {viewport.hasAbove && (
+            <Text color={palette.muted}>
+              {`↑ ${viewport.aboveCount} more above`}
             </Text>
-          );
-        })
-      )}
-      {tasks.length > visibleTasks.length && (
-        <Text color={palette.muted}>{`Tasks ${taskViewport.start + 1}-${taskViewport.end} of ${tasks.length} · PgUp/PgDn`}</Text>
+          )}
+          {slice.map(({ item: task, index }) => {
+            const icon =
+              task.status === "running"
+                ? "⠋"
+                : task.status === "done"
+                  ? "✓"
+                  : task.status === "failed"
+                    ? "✗"
+                    : "○";
+            const elapsed = formatTaskElapsed(task.startedAt, task.finishedAt);
+            return (
+              <Text
+                key={task.id}
+                bold={index === clampedCursor}
+                color={
+                  task.status === "failed"
+                    ? palette.error
+                    : index === clampedCursor
+                      ? palette.accent
+                      : palette.text
+                }
+              >
+                {truncateSingleLine(
+                  `${index === clampedCursor ? "▸" : " "} ${icon} ${task.label} [${task.status}]${task.background ? " · background" : ""}${elapsed ? ` · ${elapsed}` : ""}`,
+                  rowBudget,
+                )}
+              </Text>
+            );
+          })}
+          {viewport.hasBelow && (
+            <Text color={palette.muted}>
+              {`↓ ${viewport.belowCount} more below`}
+            </Text>
+          )}
+        </>
       )}
       {taskDetailOpen && selectedTask && (
         <Box
@@ -142,14 +166,14 @@ export function AgentsScreen({
               <Text color={palette.text}>
                 {truncateSingleLine(
                   `${run.teamName} · ${run.status} · ${run.totalTokens} tok`,
-                  Math.max(32, columns - 6),
+                  rowBudget,
                 )}
               </Text>
               {run.agents.map((ag) => (
                 <Text key={ag.id} color={palette.muted}>
                   {truncateSingleLine(
                     `  ${ag.name} [${ag.status}]${ag.model ? ` ${ag.model}` : ""}${ag.currentTool ? ` · ${ag.currentTool}` : ""}${ag.worktreeDiff ? " · worktree diff (review only)" : ""}`,
-                    Math.max(32, columns - 8),
+                    Math.max(18, rowBudget - 2),
                   )}
                 </Text>
               ))}
