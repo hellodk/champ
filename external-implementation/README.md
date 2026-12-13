@@ -1,6 +1,8 @@
 # External implementation artifacts
 
-This directory stores local helper scripts and one-off implementation bundles that should **not** live at the repository root.
+This directory stores local helper scripts, one-off implementation bundles, and **operational docs** for work that should **not** live at the repository root.
+
+**Backlog and environment inventory:** [`PENDING_WORK.md`](./PENDING_WORK.md) (open issues, git worktrees, stashes, next steps).
 
 ## `scripts/`
 
