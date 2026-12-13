@@ -53,6 +53,18 @@ describe("webview source/build parity and ownership", () => {
     expect(componentsJs).toContain("Step 1 of 4");
   });
 
+  it("delegates chat composer, tool activity cards and message editor to typed Preact components", () => {
+    const mainJs = readFileSync(path.join(ROOT, "webview-ui/static/main.js"), "utf8");
+    expect(mainJs).toContain("mountChatComposer");
+    expect(mainJs).toContain("mountToolActivityCard");
+    expect(mainJs).toContain("mountMessageEditor");
+    expect(mainJs).not.toContain("el('div', { class: 'tool-card' })");
+    expect(mainJs).not.toContain("el('textarea', { class: 'msg-edit-input' })");
+    const indexTsx = readFileSync(path.join(ROOT, "webview-ui/src/index.tsx"), "utf8");
+    expect(indexTsx).toContain("mountChatComposer");
+    expect(indexTsx).toContain("ToolActivityCard");
+  });
+
   it("delegates settings, mcp, add-model, and approval panels from main.js to ChampPanels", () => {
     const mainJs = readFileSync(
       path.join(ROOT, "webview-ui/static/main.js"),

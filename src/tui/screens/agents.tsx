@@ -3,6 +3,7 @@ import { truncateSingleLine } from "../chrome";
 import type { TuiTeamRunSummary } from "../runtime";
 import type { TuiTask } from "../tasks";
 import type { Palette } from "../theme";
+import { computeListViewport } from "../list-viewport";
 
 function formatTaskElapsed(
   startedAt?: string,
@@ -28,6 +29,7 @@ export interface AgentsScreenProps {
   sessionExecutions: Record<string, string>;
   teamRuns: TuiTeamRunSummary[];
   columns: number;
+  availableRows?: number;
 }
 
 /** Agents, background tasks, and team runs screen. */
@@ -39,6 +41,7 @@ export function AgentsScreen({
   sessionExecutions,
   teamRuns,
   columns,
+  availableRows = 12,
 }: AgentsScreenProps) {
   const selectedTask =
     tasks[Math.min(taskCursor, Math.max(0, tasks.length - 1))];
@@ -51,6 +54,8 @@ export function AgentsScreen({
   const queuedSessions = Object.values(sessionExecutions).filter(
     (status) => status === "queued",
   ).length;
+  const taskViewport = computeListViewport(tasks.length, taskCursor, Math.max(1, availableRows - 5));
+  const visibleTasks = tasks.slice(taskViewport.start, taskViewport.end);
   const sessionActivity = [
     runningSessions > 0 ? `${runningSessions} running` : "",
     queuedSessions > 0 ? `${queuedSessions} queued` : "",
@@ -67,7 +72,8 @@ export function AgentsScreen({
       {tasks.length === 0 ? (
         <Text color={palette.warning}>No tasks yet.</Text>
       ) : (
-        tasks.map((task, index) => {
+        visibleTasks.map((task, offset) => {
+          const index = taskViewport.start + offset;
           const icon =
             task.status === "running"
               ? "⠋"
@@ -96,6 +102,9 @@ export function AgentsScreen({
             </Text>
           );
         })
+      )}
+      {tasks.length > visibleTasks.length && (
+        <Text color={palette.muted}>{`Tasks ${taskViewport.start + 1}-${taskViewport.end} of ${tasks.length} · PgUp/PgDn`}</Text>
       )}
       {taskDetailOpen && selectedTask && (
         <Box

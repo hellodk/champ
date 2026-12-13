@@ -296,7 +296,7 @@ export function validateSettingInput(
   if (def.type === "boolean" && text !== "true" && text !== "false") {
     return `invalid boolean "${text}" for ${def.key}`;
   }
-  if (def.type === "number" && !Number.isFinite(Number(text))) {
+  if (def.type === "number" && (text.length === 0 || !Number.isFinite(Number(text)))) {
     return `invalid number "${text}" for ${def.key}`;
   }
   if (def.validation) {

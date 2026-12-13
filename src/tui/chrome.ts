@@ -5,6 +5,7 @@
  */
 
 import type { PermissionOperationalProfile } from "../observability/operational-status";
+import { stringCellWidth, truncateCells } from "./display-width";
 
 export type TuiBreakpoint = "compact" | "standard" | "wide";
 
@@ -15,10 +16,7 @@ export function layoutBreakpoint(columns: number): TuiBreakpoint {
 }
 
 export function truncateWithEllipsis(text: string, max: number): string {
-  if (max <= 0) return "";
-  if (text.length <= max) return text;
-  if (max === 1) return "…";
-  return `${text.slice(0, max - 1)}…`;
+  return truncateCells(text, max);
 }
 
 export function truncateSingleLine(text: string, width: number): string {
@@ -85,7 +83,7 @@ export function formatHeaderLine({
   const stateLabel = busy ? "working" : "connected";
   if (bp === "compact") {
     const right = columns >= 56 ? "champ" : "";
-    const leftBudget = right ? Math.max(12, usable - right.length - 2) : usable;
+    const leftBudget = right ? Math.max(12, usable - stringCellWidth(right) - 2) : usable;
     const left = truncateWithEllipsis(
       `${model} · ${mode} · ● ${stateLabel}`,
       leftBudget,
@@ -100,12 +98,12 @@ export function formatHeaderLine({
     Math.floor(usable * (bp === "wide" ? 0.35 : 0.38)),
   );
   const right = truncateWithEllipsis(rightRaw, rightBudget);
-  const leftBudget = Math.max(16, usable - right.length - 2);
+  const leftBudget = Math.max(16, usable - stringCellWidth(right) - 2);
   const wsBudget = Math.max(
     10,
     Math.min(
       bp === "wide" ? 48 : 30,
-      leftBudget - mode.length - stateLabel.length - 13,
+      leftBudget - stringCellWidth(mode) - stringCellWidth(stateLabel) - 13,
     ),
   );
   const left = truncateWithEllipsis(
@@ -145,7 +143,7 @@ export function formatResponsiveFooter({
       : screen === "chat"
         ? "^P commands  ^E details  ? help"
         : "Tab  ^P commands  ? help";
-  const leftBudget = Math.max(12, usable - right.length - 2);
+  const leftBudget = Math.max(12, usable - stringCellWidth(right) - 2);
 
   if (bp === "compact") {
     const parts = (screen === "chat" ? [provider] : [model, provider]).filter(

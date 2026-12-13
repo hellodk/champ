@@ -18,6 +18,7 @@
 | Document | Covers |
 |---|---|
 | [Engineering Roadmap](IMPLEMENTATION_PLAN.md) | Current CI baseline, completed/active/outstanding workstreams, and acceptance criteria policy |
+| [Production UX & Parity Plan](PRODUCTION_UX_IMPLEMENTATION_PLAN.md) | Ordered work to close open TUI/webview/docs issues (#336–#341, #356–#361); sync issues via `scripts/create-production-ux-github-issues.sh` |
 | [Reliability & Security Plan (2026-11-30)](implementation-plan-2026-11-30.md) | P0/P1 defect inventory, fixes, and test gates |
 | [Review Findings Verification](REVIEW_FINDINGS_VERIFICATION.md) | File:line verification evidence and re-check commands for issue #260 |
 | [Historical Phase 0 Audit (Archive)](archive/IMPLEMENTATION_PLAN_PHASE0_2.0.2.md) | Archived `champ 2.0.2` Phase 0 baseline audit |

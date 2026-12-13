@@ -5,6 +5,7 @@
  * session state so Ctrl-E can show what was actually read, written or run.
  */
 import { buildEditPreview } from "../utils/edit-match";
+import { stringCellWidth, truncateCells } from "./display-width";
 
 export interface ToolStartEvent {
   id: string;
@@ -45,13 +46,35 @@ const REDACTIONS: ReadonlyArray<[RegExp, string]> = [
     /\b((?:[A-Za-z_][A-Za-z0-9_]*_)?(?:TOKEN|SECRET|PASSWORD|KEY|API[_-]?KEY)|api[_-]?key)\b\s*[:=]\s*(?:"[^"]*"|'[^']*'|[^\s,}]+)/gi,
     "$1: [redacted]",
   ],
+  [
+    /(["'][^"']*(?:token|secret|password|passwd|api[_-]?key|private[_-]?key|credential|authorization)[^"']*["']\s*:\s*)("(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|[^,\s}\]]+)/gi,
+    '$1"[redacted]"',
+  ],
 ];
 
-export function redactToolText(text: string): string {
+function redactInlineToolText(text: string): string {
   return REDACTIONS.reduce(
     (value, [pattern, replacement]) => value.replace(pattern, replacement),
     text,
   );
+}
+
+const SECRET_JSON_KEY = /(?:api.?key|access.?token|refresh.?token|password|passwd|secret|credential|authorization|bearer|private.?key)/i;
+function redactJsonSecrets(value: unknown, key = ""): unknown {
+  if (SECRET_JSON_KEY.test(key)) return value === undefined || value === null || value === "" ? value : "[redacted]";
+  if (Array.isArray(value)) return value.map((item) => redactJsonSecrets(item));
+  if (value && typeof value === "object") {
+    return Object.fromEntries(Object.entries(value).map(([name, child]) => [name, redactJsonSecrets(child, name)]));
+  }
+  return typeof value === "string" ? redactInlineToolText(value) : value;
+}
+
+export function redactToolText(text: string): string {
+  const trimmed = text.trim();
+  if (trimmed.startsWith("{") || trimmed.startsWith("[")) {
+    try { return JSON.stringify(redactJsonSecrets(JSON.parse(text))); } catch { /* retain bounded textual redaction for non-JSON output */ }
+  }
+  return redactInlineToolText(text);
 }
 
 function flatten(text: string): string {
@@ -61,14 +84,14 @@ function flatten(text: string): string {
 function truncate(text: string, width: number): string {
   const flat = flatten(text);
   if (width <= 0) return "";
-  return flat.length <= width ? flat : `${flat.slice(0, width - 1)}…`;
+  return truncateCells(flat, width);
 }
 
 export function toolSummary(record: ToolRecord, width: number): string {
   const prefix = `${record.start.name}${record.result?.output ? " → " : ""}`;
   const firstLine = record.result?.output.trim().split("\n")[0] ?? "";
   const safeFirstLine = redactToolText(firstLine);
-  const summary = `${prefix}${truncate(safeFirstLine, Math.max(0, width - prefix.length))}`;
+  const summary = `${prefix}${truncate(safeFirstLine, Math.max(0, width - stringCellWidth(prefix)))}`;
   return truncate(redactToolText(summary), width);
 }
 

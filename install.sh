@@ -4,11 +4,14 @@
 #   curl -fsSL https://raw.githubusercontent.com/hellodk/champ/master/scripts/install.sh | bash
 # Download the installer from the latest GitHub Release asset instead:
 #   curl -fsSL https://github.com/hellodk/champ/releases/latest/download/install.sh | bash
+# Install from a local tarball built via scripts/install-from-git.sh:
+#   CHAMP_INSTALL_TARBALL=./champ-<version>.tgz ./scripts/install.sh
 set -euo pipefail
 
 PREFIX="${CHAMP_PREFIX:-$HOME/.local}"
 REPO="${CHAMP_INSTALL_REPO:-hellodk/champ}"
 VERSION="${CHAMP_VERSION:-}"
+LOCAL_TARBALL="${CHAMP_INSTALL_TARBALL:-}"
 API_BASE="${CHAMP_GITHUB_API:-https://api.github.com}"
 RELEASE_BASE="${CHAMP_GITHUB_RELEASES:-https://github.com}"
 
@@ -20,7 +23,9 @@ need_cmd() {
 }
 
 need_cmd node
-need_cmd curl
+if [ -z "$LOCAL_TARBALL" ]; then
+  need_cmd curl
+fi
 
 node_major="$(node -p 'process.versions.node.split(".")[0]')"
 if [ "$node_major" -lt 20 ]; then
@@ -33,39 +38,71 @@ http_get() {
   curl -fsSL --proto '=https' --tlsv1.2 "$url" -o "$out"
 }
 
-if [ -z "$VERSION" ]; then
-  if command -v gh >/dev/null 2>&1; then
-    VERSION="$(gh release view --repo "$REPO" --json tagName -q .tagName 2>/dev/null || true)"
+resolve_version() {
+  case "$VERSION" in
+    v*) TAG="$VERSION" ;;
+    *) TAG="v$VERSION" ;;
+  esac
+  VER="${TAG#v}"
+}
+
+if [ -n "$LOCAL_TARBALL" ]; then
+  if [ ! -f "$LOCAL_TARBALL" ]; then
+    echo "champ install: local tarball not found: $LOCAL_TARBALL" >&2
+    exit 1
   fi
-fi
+  LOCAL_TARBALL="$(cd "$(dirname "$LOCAL_TARBALL")" && pwd)/$(basename "$LOCAL_TARBALL")"
+  if [ -z "$VERSION" ]; then
+    VERSION="$(node -e '
+const fs = require("node:fs");
+const path = require("node:path");
+const { execSync } = require("node:child_process");
+const file = process.argv[1];
+const base = path.basename(file);
+const m = /champ(?:-cli)?-(\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?)\.tgz$/.exec(base);
+if (m) {
+  process.stdout.write(m[1]);
+  process.exit(0);
+}
+const json = execSync(`tar -xOf ${JSON.stringify(file)} package/package.json`, {
+  encoding: "utf8",
+});
+process.stdout.write(JSON.parse(json).version);
+' "$LOCAL_TARBALL")"
+  fi
+  resolve_version
+  ARTIFACT_PATH="$LOCAL_TARBALL"
+  echo "champ install: installing local build $VER (no release signature check)" >&2
+else
+  if [ -z "$VERSION" ]; then
+    if command -v gh >/dev/null 2>&1; then
+      VERSION="$(gh release view --repo "$REPO" --json tagName -q .tagName 2>/dev/null || true)"
+    fi
+  fi
 
-if [ -z "$VERSION" ]; then
-  latest_json="$(mktemp)"
-  trap 'rm -f "$latest_json"' EXIT
-  http_get "$API_BASE/repos/$REPO/releases/latest" "$latest_json"
-  VERSION="$(node -e 'const fs=require("fs"); const j=JSON.parse(fs.readFileSync(process.argv[1],"utf8")); if(!j.tag_name){process.exit(2)} process.stdout.write(j.tag_name)' "$latest_json")"
-  rm -f "$latest_json"
-  trap - EXIT
-fi
+  if [ -z "$VERSION" ]; then
+    latest_json="$(mktemp)"
+    trap 'rm -f "$latest_json"' EXIT
+    http_get "$API_BASE/repos/$REPO/releases/latest" "$latest_json"
+    VERSION="$(node -e 'const fs=require("fs"); const j=JSON.parse(fs.readFileSync(process.argv[1],"utf8")); if(!j.tag_name){process.exit(2)} process.stdout.write(j.tag_name)' "$latest_json")"
+    rm -f "$latest_json"
+    trap - EXIT
+  fi
 
-case "$VERSION" in
-  v*) TAG="$VERSION" ;;
-  *) TAG="v$VERSION" ;;
-esac
-VER="${TAG#v}"
-PKG="champ-cli-$VER.tgz"
-BASE_URL="$RELEASE_BASE/$REPO/releases/download/$TAG"
+  resolve_version
+  PKG="champ-cli-$VER.tgz"
+  BASE_URL="$RELEASE_BASE/$REPO/releases/download/$TAG"
 
-TMP="$(mktemp -d)"
-cleanup() { rm -rf "$TMP"; }
-trap cleanup EXIT
+  TMP="$(mktemp -d)"
+  cleanup() { rm -rf "$TMP"; }
+  trap cleanup EXIT
 
-echo "champ install: downloading $TAG from $REPO" >&2
-http_get "$BASE_URL/$PKG" "$TMP/$PKG"
-http_get "$BASE_URL/$PKG.sha256" "$TMP/$PKG.sha256"
-http_get "$BASE_URL/$PKG.sha256.sig" "$TMP/$PKG.sha256.sig"
+  echo "champ install: downloading $TAG from $REPO" >&2
+  http_get "$BASE_URL/$PKG" "$TMP/$PKG"
+  http_get "$BASE_URL/$PKG.sha256" "$TMP/$PKG.sha256"
+  http_get "$BASE_URL/$PKG.sha256.sig" "$TMP/$PKG.sha256.sig"
 
-node <<'NODE' "$TMP/$PKG" "$TMP/$PKG.sha256" "$TMP/$PKG.sha256.sig"
+  node <<'NODE' "$TMP/$PKG" "$TMP/$PKG.sha256" "$TMP/$PKG.sha256.sig"
 const fs = require("node:fs");
 const crypto = require("node:crypto");
 const [,, artifactPath, checksumPath, sigPath] = process.argv;
@@ -95,6 +132,9 @@ if (actual !== first) {
   process.exit(1);
 }
 NODE
+
+  ARTIFACT_PATH="$TMP/$PKG"
+fi
 
 GLOBAL_DIR="$PREFIX/pnpm-global"
 BIN_DIR="$PREFIX/bin"
@@ -136,7 +176,7 @@ fi
 if ! PATH="$BIN_DIR:$PATH" "${PNPM_CMD[@]}" add -g \
   --global-dir "$GLOBAL_DIR" \
   --global-bin-dir "$BIN_DIR" \
-  "$TMP/$PKG"; then
+  "$ARTIFACT_PATH"; then
   rollback_install
   exit 1
 fi

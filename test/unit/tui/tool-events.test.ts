@@ -51,6 +51,13 @@ describe("structured tool events", () => {
     expect(redactToolText("password: hunter2")).toContain("[redacted]");
   });
 
+  it("redacts JSON-quoted credential properties in structured payloads (#358)", () => {
+    const json = '{"apiKey":"json-secret","refreshToken":"token-secret","credentials":{"nested":{"value":"nested-secret"}}}';
+    expect(redactToolText(json)).not.toContain("json-secret");
+    expect(redactToolText(json)).not.toContain("token-secret");
+    expect(redactToolText(json)).not.toContain("nested-secret");
+  });
+
   it("redacts secrets from tool summaries (#222)", () => {
     const withSecret: ToolRecord = {
       ...record,

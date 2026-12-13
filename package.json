@@ -403,7 +403,7 @@
     "prepack": "node esbuild.mjs --production",
     "vscode:prepublish": "pnpm run package",
     "test": "vitest run",
-    "test:unit": "vitest run --config vitest.config.ts",
+    "test:unit": "vitest run --config vitest.config.ts && vitest run --config webview-ui/vitest.config.ts",
     "test:integration": "vitest run --config vitest.integration.config.ts",
     "test:e2e": "vitest run --config vitest.e2e.config.ts",
     "test:ci:local": "node scripts/run-local-ci.mjs",
