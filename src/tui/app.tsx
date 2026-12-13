@@ -3365,7 +3365,6 @@ export function App({
     selection,
   ).length;
   const endpoint = state.endpoints[state.cursor];
-  const session = runtime.header.sessionId;
   const displayModel = shortModelName(
     state.selectedModel ?? runtime.header.model,
   );
@@ -3401,7 +3400,6 @@ export function App({
     mode: formatModeBadge(activeMode).toLowerCase(),
     busy: state.busy,
     model: displayModel,
-    session,
   });
   const footerLine = formatResponsiveFooter({
     columns: termSize.columns,
@@ -3641,6 +3639,7 @@ export function App({
             activeTabId={activeTabId}
             sessionFilter={state.sessionFilter}
             sessionCursor={state.sessionCursor}
+            columns={termSize.columns}
           />
         </Panel>
       )}

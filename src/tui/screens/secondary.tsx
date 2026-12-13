@@ -33,6 +33,7 @@ export interface SessionsScreenProps {
   activeTabId?: string;
   sessionFilter: string;
   sessionCursor: number;
+  columns: number;
 }
 
 /** Sessions list, tabs, lineage, and filter view. */
@@ -45,6 +46,7 @@ export function SessionsScreen({
   activeTabId,
   sessionFilter,
   sessionCursor,
+  columns,
 }: SessionsScreenProps) {
   return (
     <>
@@ -54,12 +56,16 @@ export function SessionsScreen({
       </Text>
       {sessionTabs.length > 0 && (
         <Text color={palette.muted}>
-          {`tabs: ${sessionTabs
-            .map(
-              (id, index) =>
-                `${index === activeSessionTab ? "[" : " "}${id}${index === activeSessionTab ? "]" : ""}`,
-            )
-            .join(" ")}`}
+          {truncate(
+            `tabs: ${sessionTabs
+              .map((id, index) => {
+                const label = sessions.find((item) => item.id === id)?.label;
+                const safeLabel = label?.trim() || `Session ${index + 1}`;
+                return `${index === activeSessionTab ? "[" : " "}${truncate(safeLabel, 22)}${index === activeSessionTab ? "]" : ""}`;
+              })
+              .join(" ")}`,
+            Math.max(20, columns - 6),
+          )}
         </Text>
       )}
       {activeTabId && (
@@ -79,15 +85,24 @@ export function SessionsScreen({
             : "No stored sessions in this workspace."}
         </Text>
       ) : (
-        visibleSessions.map((item: TuiSessionSummary, index) => (
-          <Text
-            key={item.id}
-            bold={index === sessionCursor}
-            color={index === sessionCursor ? palette.accent : palette.text}
-          >
-            {`${index === sessionCursor ? "▸" : " "} ${item.id} — ${truncate(item.label, 44)} · ${item.updatedAt}${item.parentId ? ` · child of ${item.parentId}` : ""}${item.preview ? ` · ${truncate(item.preview, 40)}` : ""}`}
-          </Text>
-        ))
+        visibleSessions.map((item: TuiSessionSummary, index) => {
+          const label = item.label.trim() || `Session ${index + 1}`;
+          const forkMarker =
+            item.parentId || item.forkedFrom ? " · forked" : "";
+          const preview = item.preview
+            ? ` · ${truncate(item.preview, 32)}`
+            : "";
+          const row = `${index === sessionCursor ? "▸" : " "} ${truncate(label, 36)} · ${item.updatedAt}${forkMarker}${preview}`;
+          return (
+            <Text
+              key={item.id}
+              bold={index === sessionCursor}
+              color={index === sessionCursor ? palette.accent : palette.text}
+            >
+              {truncate(row, Math.max(20, columns - 6))}
+            </Text>
+          );
+        })
       )}
     </>
   );
@@ -127,7 +142,7 @@ export function ReviewScreen({
                   : palette.text
             }
           >
-            {`${index === reviewCursor ? "▸" : " "} ${item.id} [${item.status}] ${item.files} file(s) — ${truncate(item.summary, 54)}`}
+            {`${index === reviewCursor ? "▸" : " "} ${item.status} · ${item.files} file(s) — ${truncate(item.summary, 54)}`}
           </Text>
         ))
       )}

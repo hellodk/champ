@@ -132,7 +132,7 @@ describe("Ink TUI", () => {
       expect(frame).toContain("• first");
       expect(frame).toContain("const");
       expect(frame).toContain("qwen3.5-4b");
-      expect(frame).toContain("sess_1");
+      expect(frame).not.toContain("sess_1");
     });
   });
 
