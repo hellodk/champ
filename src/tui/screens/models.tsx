@@ -32,6 +32,7 @@ export interface ModelsScreenProps {
   selectedModel?: string;
   headerModel?: string;
   routing: OperationalStatusSnapshot["routing"];
+  providerStatus?: OperationalStatusSnapshot["provider"];
   cursor: number;
   endpoint?: EndpointSummary;
   modelPicker: {
@@ -58,6 +59,7 @@ export function ModelsScreen({
   selectedModel,
   headerModel,
   routing,
+  providerStatus,
   cursor,
   endpoint,
   modelPicker,
@@ -100,11 +102,17 @@ export function ModelsScreen({
     ? ` · ${activeEp.name} (${activeEp.provider})`
     : "";
 
+  const healthText = providerStatus
+    ? ` · Health: ${providerStatus.state}${providerStatus.detail ? ` (${providerStatus.detail})` : ""}`
+    : "";
+
   return (
     <>
       <Text color={palette.muted}>
-        ↑↓ select · U pick model · W onboarding · R refresh · E edit · A add · T
-        test · ? help
+        {truncateSingleLine(
+          "↑↓ select · PgUp/PgDn · U pick model · W onboarding · R refresh · E edit · A add · T test · ? help",
+          rowBudget,
+        )}
       </Text>
       {onboarding.open ? (
         <OnboardingScreen
@@ -117,10 +125,23 @@ export function ModelsScreen({
         <>
           <Box flexDirection="column" marginTop={1}>
             <Text bold color={palette.text}>
-              {`Active model: ${activeModelText}${activeEpSuffix}`}
+              {truncateSingleLine(
+                `Active model: ${activeModelText}${activeEpSuffix}`,
+                rowBudget,
+              )}
             </Text>
-            <Text color={palette.accent}>
-              {`Routing: ${routing.mode}${routing.reason ? ` (${routing.reason})` : ""}`}
+            <Text
+              color={
+                providerStatus?.state === "unavailable" ||
+                providerStatus?.state === "auth_error"
+                  ? palette.error
+                  : palette.accent
+              }
+            >
+              {truncateSingleLine(
+                `Routing: ${routing.mode}${routing.reason ? ` (${routing.reason})` : ""}${healthText}`,
+                rowBudget,
+              )}
             </Text>
           </Box>
           {endpoints.length === 0 ? (
@@ -186,10 +207,16 @@ export function ModelsScreen({
               paddingX={1}
             >
               <Text bold color={palette.panelTitle}>
-                {`Select model — ${endpoint.name}`}
+                {truncateSingleLine(
+                  `Select model — ${endpoint.name}`,
+                  Math.max(18, rowBudget - 2),
+                )}
               </Text>
               <Text color={palette.muted}>
-                {`filter: ${modelPicker.filter || "(type to filter)"} · 1-9 quick pick · ↑↓ · Enter select · I details · M manual · Esc clear`}
+                {truncateSingleLine(
+                  `filter: ${modelPicker.filter || "(type to filter)"} · 1-9 quick pick · ↑↓ · PgUp/PgDn · Enter select · I details · M manual · Esc clear`,
+                  Math.max(18, rowBudget - 2),
+                )}
               </Text>
               {pickerViewport.hasAbove && (
                 <Text color={palette.muted}>
@@ -274,9 +301,12 @@ export function ModelsScreen({
             </Box>
           )}
           {!onboarding.open && endpoint && (
-            <Text
-              color={palette.muted}
-            >{`Selected: ${endpoint.name} · ${selectedModel ?? "no model"}`}</Text>
+            <Text color={palette.muted}>
+              {truncateSingleLine(
+                `Selected: ${endpoint.name} · ${selectedModel ? modelLabel(selectedModel) : "no model"}`,
+                rowBudget,
+              )}
+            </Text>
           )}
         </>
       )}

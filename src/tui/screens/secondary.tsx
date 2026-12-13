@@ -258,6 +258,7 @@ export function ReviewScreen({
 export interface PlanScreenProps {
   palette: Palette;
   plan: PlanStep[];
+  taskCursor?: number;
   columns?: number;
   rows?: number;
 }
@@ -266,6 +267,7 @@ export interface PlanScreenProps {
 export function PlanScreen({
   palette,
   plan,
+  taskCursor,
   columns = 80,
   rows,
 }: PlanScreenProps) {
@@ -275,9 +277,13 @@ export function PlanScreen({
     0,
     plan.findIndex((step) => step.status === "active"),
   );
+  const selectedIndex =
+    taskCursor !== undefined
+      ? clampListCursor(taskCursor, plan.length)
+      : activeIdx;
   const viewport = computeListViewport({
     totalItems: plan.length,
-    selectedIndex: activeIdx,
+    selectedIndex,
     availableRows: availableListRows(rows, 10, 4),
   });
   const slice = visibleSlice(plan, viewport);
@@ -285,7 +291,10 @@ export function PlanScreen({
   return (
     <>
       <Text color={palette.muted}>
-        Live tool steps · Enter advance · 1-9 mark blocked
+        {truncate(
+          "Live tool steps · ↑↓/PgUp/PgDn scroll · Enter advance · 1-9 mark blocked",
+          rowBudget,
+        )}
       </Text>
       <Text color={palette.accent}>
         {`${progress.done}/${progress.total} · ${progress.percent}%`}
@@ -299,14 +308,21 @@ export function PlanScreen({
               {`↑ ${viewport.aboveCount} more above`}
             </Text>
           )}
-          {slice.map(({ item: step, index }) => (
-            <Text key={step.id} color={palette.text}>
-              {truncate(
-                `${index + 1}. [${step.status}] ${step.text}`,
-                rowBudget,
-              )}
-            </Text>
-          ))}
+          {slice.map(({ item: step, index }) => {
+            const isSelected = index === selectedIndex;
+            return (
+              <Text
+                key={step.id}
+                bold={isSelected}
+                color={isSelected ? palette.accent : palette.text}
+              >
+                {truncate(
+                  `${isSelected ? "▸" : " "} ${index + 1}. [${step.status}] ${step.text}`,
+                  rowBudget,
+                )}
+              </Text>
+            );
+          })}
           {viewport.hasBelow && (
             <Text color={palette.muted}>
               {`↓ ${viewport.belowCount} more below`}
@@ -585,30 +601,47 @@ export function McpScreen({
 export interface HelpScreenProps {
   palette: Palette;
   advancedHelp: boolean;
+  columns?: number;
 }
 
 /** Keyboard shortcuts and slash command reference screen. */
-export function HelpScreen({ palette, advancedHelp }: HelpScreenProps) {
+export function HelpScreen({
+  palette,
+  advancedHelp,
+  columns = 80,
+}: HelpScreenProps) {
+  const rowBudget = Math.max(20, columns - 6);
   return (
     <>
       <Text bold color={palette.panelTitle}>
         Essentials
       </Text>
       <Text color={palette.text}>
-        Ctrl-P — command palette · Ctrl-O — edit prompt in $EDITOR
+        {truncate(
+          "Ctrl-P — command palette · Ctrl-O — edit prompt in $EDITOR",
+          rowBudget,
+        )}
       </Text>
       <Text color={palette.text}>
-        Tab — cycle screens · Esc — return to chat
+        {truncate("Tab — cycle screens · Esc — return to chat", rowBudget)}
       </Text>
       <Text color={palette.text}>
-        Enter — submit · Ctrl-Enter — newline · Ctrl-C — abort or exit
+        {truncate(
+          "Enter — submit · Ctrl-Enter — newline · Ctrl-C — abort or exit",
+          rowBudget,
+        )}
       </Text>
       <Text color={palette.text}>
-        Providers: U pick model · E edit · A add · T test · R refresh · P pool ·
-        O scope
+        {truncate(
+          "Providers: U pick model · E edit · A add · T test · R refresh · P pool · O scope",
+          rowBudget,
+        )}
       </Text>
       <Text color={palette.text}>
-        Sessions: type to filter, Enter resume · Review: A accept, R reject
+        {truncate(
+          "Sessions: type to filter, Enter resume · Review: A accept, R reject",
+          rowBudget,
+        )}
       </Text>
       {advancedHelp ? (
         <>
@@ -616,33 +649,53 @@ export function HelpScreen({ palette, advancedHelp }: HelpScreenProps) {
             Advanced
           </Text>
           <Text color={palette.muted}>
-            PgUp/PgDn — scroll transcript · Home/End — oldest/newest
+            {truncate(
+              "PgUp/PgDn — scroll transcript · Home/End — oldest/newest",
+              rowBudget,
+            )}
           </Text>
           <Text color={palette.muted}>
-            Drag in Session — select text (release copies) · Ctrl+Shift+C — copy
-            selection
+            {truncate(
+              "Drag in Session — select text (release copies) · Ctrl+Shift+C — copy selection",
+              rowBudget,
+            )}
           </Text>
           <Text color={palette.muted}>
-            Up/Down — transcript scroll or prompt history
+            {truncate(
+              "Up/Down — transcript scroll or prompt history",
+              rowBudget,
+            )}
           </Text>
           <Text color={palette.muted}>
-            Ctrl-E — expand or collapse the latest activity group
+            {truncate(
+              "Ctrl-E — expand or collapse the latest activity group",
+              rowBudget,
+            )}
           </Text>
           <Text color={palette.muted}>
-            Ctrl-T — cycle transcript verbosity (low / medium / high)
+            {truncate(
+              "Ctrl-T — cycle transcript verbosity (low / medium / high)",
+              rowBudget,
+            )}
           </Text>
           <Text color={palette.muted}>
-            Config: S set value · I editor · V validate · D doctor · E export
+            {truncate(
+              "Config: S set value · I editor · V validate · D doctor · E export",
+              rowBudget,
+            )}
           </Text>
           {Object.entries(CHAT_COMMAND_HELP).map(([name, desc]) => (
             <Text key={name} color={palette.muted}>
-              {name} — {desc}
+              {truncate(`${name} — ${desc}`, rowBudget)}
             </Text>
           ))}
         </>
       ) : (
         <Text color={palette.muted}>
-          ? — show scrollback, config and slash commands
+          {truncate(
+            "? — show scrollback, config and slash commands",
+            rowBudget,
+          )}
         </Text>
       )}
     </>

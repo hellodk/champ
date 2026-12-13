@@ -1282,4 +1282,99 @@ describe("ChatViewProvider", () => {
       );
     });
   });
+
+  describe("SETTINGS_REGISTRY & onboarding secret bridge (#336)", () => {
+    it("persists registry setting updates and returns restartRequired without exposing secrets", async () => {
+      const vscode = await import("vscode");
+      const ws = (
+        vscode as unknown as {
+          workspace: {
+            fs: {
+              writeFile: ReturnType<typeof vi.fn>;
+              readFile: ReturnType<typeof vi.fn>;
+            };
+          };
+        }
+      ).workspace;
+      (ws.fs.writeFile as ReturnType<typeof vi.fn>).mockClear();
+      (ws.fs.readFile as ReturnType<typeof vi.fn>).mockRejectedValueOnce(
+        new Error("ENOENT"),
+      );
+
+      const view = createMockWebviewView(postMessage);
+      provider.resolveWebviewView(view as never, {} as never, {} as never);
+      view.fireMessage({
+        type: "updateSetting",
+        key: "indexing.enabled",
+        value: "true",
+      });
+      await vi.waitFor(() => {
+        expect(postMessage).toHaveBeenCalledWith(
+          expect.objectContaining({
+            type: "settingUpdateResult",
+            key: "indexing.enabled",
+            success: true,
+            value: true,
+            restartRequired: true,
+          }),
+        );
+      });
+      expect(ws.fs.writeFile).toHaveBeenCalled();
+    });
+
+    it("stores onboarding API key via apiKeySaver and never writes it to config.yaml", async () => {
+      const vscode = await import("vscode");
+      const ws = (
+        vscode as unknown as {
+          workspace: {
+            fs: {
+              writeFile: ReturnType<typeof vi.fn>;
+            };
+          };
+        }
+      ).workspace;
+      const writeFile = ws.fs.writeFile as ReturnType<typeof vi.fn>;
+      writeFile.mockClear();
+
+      const apiKeySaver = vi.fn(async () => {});
+      provider.setApiKeySaver(apiKeySaver);
+
+      const view = createMockWebviewView(postMessage);
+      provider.resolveWebviewView(view as never, {} as never, {} as never);
+      view.fireMessage({
+        type: "completeOnboarding",
+        provider: "openai",
+        model: "gpt-4o",
+        baseUrl: "https://api.openai.com/v1",
+        apiKey: "sk-onboarding-secret-999",
+        permissionProfile: "read-only",
+        enableIndexing: false,
+      });
+      await vi.waitFor(() => {
+        expect(apiKeySaver).toHaveBeenCalledWith(
+          "openai",
+          "sk-onboarding-secret-999",
+        );
+      });
+      await vi.waitFor(() => {
+        expect(writeFile.mock.calls.length).toBeGreaterThanOrEqual(2);
+      });
+      const writtenPayloads = writeFile.mock.calls
+        .map(([, bytes]) => new TextDecoder().decode(bytes as Uint8Array))
+        .join("\n");
+      expect(writtenPayloads).toContain("read-only");
+      expect(writtenPayloads).not.toContain("sk-onboarding-secret-999");
+    });
+
+    it("loads components.js before main.js with single acquireVsCodeApi bootstrap", () => {
+      const view = createMockWebviewView(postMessage);
+      provider.resolveWebviewView(view as never, {} as never, {} as never);
+      const html = view.webview.html;
+      expect(html).toContain("window.vscode=acquireVsCodeApi()");
+      const compIdx = html.indexOf("components.js");
+      const mainIdx = html.indexOf("main.js");
+      expect(compIdx).toBeGreaterThan(-1);
+      expect(mainIdx).toBeGreaterThan(compIdx);
+    });
+  });
 });

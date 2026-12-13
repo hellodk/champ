@@ -9,6 +9,12 @@ import {
 import type { PermissionOperationalProfile } from "../../observability/operational-status";
 import { truncateWithEllipsis } from "../chrome";
 import { Box, Text } from "../ink-style";
+import {
+  availableListRows,
+  clampListCursor,
+  computeListViewport,
+  visibleSlice,
+} from "../list-viewport";
 import type { McpServerStatus } from "../mcp";
 import type { TuiConfigEntry } from "../runtime";
 import { allowTextStyle, type Palette } from "../theme";
@@ -64,6 +70,7 @@ export function SettingsScreen({
   model,
   policyProfile,
   columns,
+  rows,
   palette,
   selectedIndex,
   searchQuery,
@@ -80,6 +87,7 @@ export function SettingsScreen({
   model: string;
   policyProfile: PermissionOperationalProfile;
   columns: number;
+  rows?: number;
   palette: Palette;
   selectedIndex: number;
   searchQuery: string;
@@ -92,10 +100,18 @@ export function SettingsScreen({
   const byKey = new Map(entries.map((entry) => [entry.key, entry.value]));
   const hasSearch = searchQuery.trim().length > 0;
   const defs = getVisibleSettings(category, searchQuery, advanced);
-  const clampedIndex =
-    defs.length === 0
-      ? 0
-      : Math.min(Math.max(0, selectedIndex), defs.length - 1);
+  const clampedIndex = clampListCursor(selectedIndex, defs.length);
+  const reservedRows =
+    11 +
+    (searchActive || hasSearch ? 2 : 0) +
+    (advanced ? 1 : 0) +
+    (inlineEdit ? 3 : 0);
+  const viewport = computeListViewport({
+    totalItems: defs.length,
+    selectedIndex: clampedIndex,
+    availableRows: availableListRows(rows, reservedRows, 4),
+  });
+  const visibleDefs = visibleSlice(defs, viewport);
 
   return (
     <Box flexDirection="column">
@@ -186,7 +202,12 @@ export function SettingsScreen({
         </Box>
       ) : (
         <Box flexDirection="column" marginTop={1}>
-          {defs.map((def, idx) => {
+          {viewport.hasAbove && (
+            <Text color={palette.muted}>
+              {`↑ ${viewport.aboveCount} more above`}
+            </Text>
+          )}
+          {visibleDefs.map(({ item: def, index: idx }) => {
             const isSelected = idx === clampedIndex;
             const isEditing = inlineEdit?.key === def.key;
             const control = getSettingControl(def);
@@ -256,6 +277,11 @@ export function SettingsScreen({
               </Box>
             );
           })}
+          {viewport.hasBelow && (
+            <Text color={palette.muted}>
+              {`↓ ${viewport.belowCount} more below`}
+            </Text>
+          )}
         </Box>
       )}
     </Box>

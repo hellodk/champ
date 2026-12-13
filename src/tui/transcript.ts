@@ -23,7 +23,8 @@ import {
   type TurnItem,
 } from "./state";
 import { markdownToLines, type MarkdownSegment } from "./markdown";
-import { toolDetailLines, type ToolRecord } from "./tool-events";
+import { type ToolRecord } from "./tool-events";
+import { renderToolDetailLines } from "./tool-renderers";
 
 /** Default number of transcript lines painted in the chat viewport. */
 export const TRANSCRIPT_VIEWPORT_LINES = 16;
@@ -365,7 +366,7 @@ function renderActivityStepLines(
     const record = options.toolRecords[entry.toolId];
     if (record) {
       const detailWidth = Math.max(16, options.width - 8);
-      for (const detail of toolDetailLines(record)) {
+      for (const detail of renderToolDetailLines(record)) {
         if (!detail.value || detail.label === "tool") continue;
         const wrapped = wrapTranscriptText(
           `${detail.label}: ${detail.value}`,

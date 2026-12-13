@@ -17,38 +17,338 @@ export type SemanticRole =
   | "muted"
   | "highlight"
   | "surface"
+  | "userBlock"
   | "text"
   | "border"
   | "panelTitle";
 
 export type Palette = Record<SemanticRole, string>;
 
+/** Canonical dark-theme hex tokens (Champ aurora: teal chrome, gold prompts). */
+export const CHAMP_DARK_HEX = {
+  accent: "#2EE6C5",
+  success: "#3DDC97",
+  warning: "#FFCA28",
+  error: "#FF6B7A",
+  muted: "#7A8A9E",
+  highlight: "#FFB84D",
+  surface: "#121820",
+  userBlock: "#1A2432",
+  text: "#E8EDF4",
+  border: "#2A3544",
+  panelTitle: "#5CE1E6",
+} as const satisfies Palette;
+
+/** Canonical light-theme hex tokens. */
+export const CHAMP_LIGHT_HEX = {
+  accent: "#0D9B86",
+  success: "#137A46",
+  warning: "#8A6D00",
+  error: "#C41E3A",
+  muted: "#5C6778",
+  highlight: "#C47A00",
+  surface: "#F5F7FA",
+  userBlock: "#E4EBF4",
+  text: "#121820",
+  border: "#C5CED9",
+  panelTitle: "#0D9B86",
+} as const satisfies Palette;
+
+/** Default (aurora) palettes — kept for tests and backwards compatibility. */
 export const PALETTES: Record<ThemeName, Palette> = {
-  dark: {
-    accent: "#7FB3FF",
-    success: "#5ED49A",
-    warning: "#F4C46B",
-    error: "#FF8A8A",
-    muted: "#AAB4C4",
-    highlight: "#D7B4FF",
-    surface: "#151A23",
-    text: "#F3F6FA",
-    border: "#3B4261",
-    panelTitle: "#9AD9F5",
+  dark: { ...CHAMP_DARK_HEX },
+  light: { ...CHAMP_LIGHT_HEX },
+};
+
+export const PALETTE_PRESET_NAMES = [
+  "aurora",
+  "ember",
+  "violet",
+  "frost",
+  "slate",
+  "rose",
+  "copper",
+  "forest",
+  "indigo",
+  "lime",
+] as const;
+
+export type PalettePresetName = (typeof PALETTE_PRESET_NAMES)[number];
+
+const SHARED_DARK_STATUS = {
+  success: CHAMP_DARK_HEX.success,
+  warning: CHAMP_DARK_HEX.warning,
+  error: CHAMP_DARK_HEX.error,
+} as const;
+
+const SHARED_LIGHT_STATUS = {
+  success: CHAMP_LIGHT_HEX.success,
+  warning: CHAMP_LIGHT_HEX.warning,
+  error: CHAMP_LIGHT_HEX.error,
+} as const;
+
+/** Named accent families; set `CHAMP_PALETTE` to one of these names at launch. */
+export const PALETTE_PRESETS: Record<
+  PalettePresetName,
+  Record<ThemeName, Palette>
+> = {
+  aurora: {
+    dark: { ...CHAMP_DARK_HEX },
+    light: { ...CHAMP_LIGHT_HEX },
   },
-  light: {
-    accent: "#1558B0",
-    success: "#137A46",
-    warning: "#8A5A00",
-    error: "#B4232C",
-    muted: "#4B5563",
-    highlight: "#6D3FBF",
-    surface: "#FFFFFF",
-    text: "#16202E",
-    border: "#C4CCD8",
-    panelTitle: "#1558B0",
+  ember: {
+    dark: {
+      ...SHARED_DARK_STATUS,
+      accent: "#FF8F5C",
+      muted: "#8A7A6E",
+      highlight: "#FFD166",
+      surface: "#14110F",
+      userBlock: "#221C18",
+      text: "#F4EDE6",
+      border: "#3D342E",
+      panelTitle: "#FFB380",
+    },
+    light: {
+      ...SHARED_LIGHT_STATUS,
+      accent: "#C44E12",
+      muted: "#6B5E54",
+      highlight: "#9A6A00",
+      surface: "#FAF6F2",
+      userBlock: "#F0E6DC",
+      text: "#1A1410",
+      border: "#D4C4B5",
+      panelTitle: "#C44E12",
+    },
+  },
+  violet: {
+    dark: {
+      ...SHARED_DARK_STATUS,
+      accent: "#D946EF",
+      muted: "#9D8BB0",
+      highlight: "#F0ABFC",
+      surface: "#0F0A14",
+      userBlock: "#1A1224",
+      text: "#EDE4F7",
+      border: "#332544",
+      panelTitle: "#E879F9",
+    },
+    light: {
+      ...SHARED_LIGHT_STATUS,
+      accent: "#A21CAF",
+      muted: "#6B5C7A",
+      highlight: "#86198F",
+      surface: "#FAF5FF",
+      userBlock: "#EDE4F7",
+      text: "#1A1024",
+      border: "#D8B4FE",
+      panelTitle: "#A21CAF",
+    },
+  },
+  frost: {
+    dark: {
+      ...SHARED_DARK_STATUS,
+      accent: "#5EB3FF",
+      muted: "#7A8FA6",
+      highlight: "#FFB84D",
+      surface: "#0E1419",
+      userBlock: "#152028",
+      text: "#E8F1FA",
+      border: "#2A3A4D",
+      panelTitle: "#7CC4FF",
+    },
+    light: {
+      ...SHARED_LIGHT_STATUS,
+      accent: "#2563EB",
+      muted: "#5C6B7A",
+      highlight: "#C47A00",
+      surface: "#F3F8FF",
+      userBlock: "#E0EDFF",
+      text: "#0F172A",
+      border: "#BFDBFE",
+      panelTitle: "#2563EB",
+    },
+  },
+  slate: {
+    dark: {
+      ...SHARED_DARK_STATUS,
+      accent: "#8B9CB3",
+      muted: "#6E7A88",
+      highlight: "#E6C27A",
+      surface: "#121416",
+      userBlock: "#1C1F23",
+      text: "#E6EAEF",
+      border: "#2E3338",
+      panelTitle: "#A8B8CC",
+    },
+    light: {
+      ...SHARED_LIGHT_STATUS,
+      accent: "#4B5563",
+      muted: "#6B7280",
+      highlight: "#92400E",
+      surface: "#F4F5F6",
+      userBlock: "#E8EAED",
+      text: "#111827",
+      border: "#C4C9D0",
+      panelTitle: "#374151",
+    },
+  },
+  rose: {
+    dark: {
+      ...SHARED_DARK_STATUS,
+      accent: "#FB7185",
+      muted: "#A88A94",
+      highlight: "#FDA4AF",
+      surface: "#140C10",
+      userBlock: "#211018",
+      text: "#FCE7F3",
+      border: "#4A2834",
+      panelTitle: "#F472B6",
+    },
+    light: {
+      ...SHARED_LIGHT_STATUS,
+      accent: "#BE123C",
+      muted: "#7A5C68",
+      highlight: "#9F1239",
+      surface: "#FFF5F7",
+      userBlock: "#FFE4E9",
+      text: "#1F0A12",
+      border: "#FECDD3",
+      panelTitle: "#BE123C",
+    },
+  },
+  copper: {
+    dark: {
+      ...SHARED_DARK_STATUS,
+      accent: "#E39B5C",
+      muted: "#9A846E",
+      highlight: "#F5D0A0",
+      surface: "#12100C",
+      userBlock: "#1E1812",
+      text: "#F2E8DC",
+      border: "#3D3226",
+      panelTitle: "#D4A574",
+    },
+    light: {
+      ...SHARED_LIGHT_STATUS,
+      accent: "#B45309",
+      muted: "#6B5A48",
+      highlight: "#92400E",
+      surface: "#FAF6F0",
+      userBlock: "#F0E4D4",
+      text: "#1C1408",
+      border: "#D6C4A8",
+      panelTitle: "#B45309",
+    },
+  },
+  forest: {
+    dark: {
+      ...SHARED_DARK_STATUS,
+      accent: "#4ADE80",
+      muted: "#7A9A82",
+      highlight: "#A3E635",
+      surface: "#0A120E",
+      userBlock: "#121F18",
+      text: "#E4F5EA",
+      border: "#243D2E",
+      panelTitle: "#6EE7B7",
+    },
+    light: {
+      ...SHARED_LIGHT_STATUS,
+      accent: "#15803D",
+      muted: "#5C7264",
+      highlight: "#3F6212",
+      surface: "#F2FAF5",
+      userBlock: "#DCFCE7",
+      text: "#0A1F14",
+      border: "#BBF7D0",
+      panelTitle: "#15803D",
+    },
+  },
+  indigo: {
+    dark: {
+      ...SHARED_DARK_STATUS,
+      accent: "#818CF8",
+      muted: "#8B93B0",
+      highlight: "#A5B4FC",
+      surface: "#0C0E18",
+      userBlock: "#141826",
+      text: "#E8EAFF",
+      border: "#2E3454",
+      panelTitle: "#A5B4FC",
+    },
+    light: {
+      ...SHARED_LIGHT_STATUS,
+      accent: "#4338CA",
+      muted: "#5C6280",
+      highlight: "#3730A3",
+      surface: "#F5F6FF",
+      userBlock: "#E0E7FF",
+      text: "#0F1028",
+      border: "#C7D2FE",
+      panelTitle: "#4338CA",
+    },
+  },
+  lime: {
+    dark: {
+      ...SHARED_DARK_STATUS,
+      accent: "#BEF264",
+      muted: "#94A36E",
+      highlight: "#D9F99D",
+      surface: "#101208",
+      userBlock: "#1A2010",
+      text: "#EEF6E0",
+      border: "#344022",
+      panelTitle: "#D9F99D",
+    },
+    light: {
+      ...SHARED_LIGHT_STATUS,
+      accent: "#65A30D",
+      muted: "#6B7354",
+      highlight: "#4D7C0F",
+      surface: "#F7FAEE",
+      userBlock: "#ECFCCB",
+      text: "#141A08",
+      border: "#D9F99D",
+      panelTitle: "#65A30D",
+    },
   },
 };
+
+export function resolvePalettePreset(env: ThemeEnv): PalettePresetName {
+  const raw = env.CHAMP_PALETTE?.trim().toLowerCase();
+  const fallback: PalettePresetName = "violet";
+  if (!raw) return fallback;
+  return (PALETTE_PRESET_NAMES as readonly string[]).includes(raw)
+    ? (raw as PalettePresetName)
+    : fallback;
+}
+
+export function palettePresetLabel(name: PalettePresetName): string {
+  switch (name) {
+    case "aurora":
+      return "Aurora (teal chrome)";
+    case "ember":
+      return "Ember (warm coral)";
+    case "violet":
+      return "Violet (magenta accent)";
+    case "frost":
+      return "Frost (cool blue)";
+    case "slate":
+      return "Slate (neutral)";
+    case "rose":
+      return "Rose (pink chrome)";
+    case "copper":
+      return "Copper (bronze chrome)";
+    case "forest":
+      return "Forest (green chrome)";
+    case "indigo":
+      return "Indigo (periwinkle chrome)";
+    case "lime":
+      return "Lime (chartreuse chrome)";
+    default:
+      return name;
+  }
+}
 
 /** Palette used when NO_COLOR is set: no SGR colour codes are emitted. */
 export const NO_COLOR_PALETTE: Palette = {
@@ -59,6 +359,7 @@ export const NO_COLOR_PALETTE: Palette = {
   muted: "",
   highlight: "",
   surface: "",
+  userBlock: "",
   text: "",
   border: "",
   panelTitle: "",
@@ -80,7 +381,8 @@ export function paletteFor(
   env: ThemeEnv = process.env,
 ): Palette {
   if (env.NO_COLOR && env.NO_COLOR !== "0") return NO_COLOR_PALETTE;
-  return PALETTES[theme];
+  const preset = resolvePalettePreset(env);
+  return PALETTE_PRESETS[preset][theme];
 }
 
 /** Parse the reply to an OSC 11 terminal-background query. */

@@ -1,6 +1,10 @@
 import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
 import { readFileSync } from "node:fs";
 import path from "node:path";
+import {
+  SETTINGS_CATEGORIES,
+  serializeSettingsRegistry,
+} from "../../../src/config/settings-registry";
 
 const ROOT = path.resolve(__dirname, "../../..");
 const COMPONENTS_JS = path.join(ROOT, "webview-ui/dist/components.js");
@@ -73,6 +77,87 @@ describe("migrated Preact panels (Settings, MCP, AddModel, Approval)", () => {
     (toggles[0] as HTMLButtonElement).click();
     expect(posted).toContainEqual({ type: "setYoloMode", enabled: true });
     expect(onYoloChange).toHaveBeenCalledWith(true);
+  });
+
+  it("SettingsPanel edits registry settings, filters by search/category, toggles advanced, and redacts secrets", async () => {
+    const { mountSettingsPanel } = loadChampPanels();
+    const onSettingSave = vi.fn();
+    const onShowAdvancedChange = vi.fn();
+    const settings = [
+      ...serializeSettingsRegistry(),
+      {
+        key: "secret.testKey",
+        label: "Test API key",
+        description: "Secret token",
+        category: "General",
+        type: "string",
+        control: "secret",
+        default: "",
+        sensitive: true,
+        restartRequired: true,
+        store: "config.yaml",
+        advanced: true,
+      },
+    ];
+    mountSettingsPanel(container, {
+      settingsRegistry: {
+        categories: SETTINGS_CATEGORIES,
+        settings,
+        values: {
+          "tui.transcript.verbosity": "medium",
+          "secret.testKey": "sk-never-render-this",
+        },
+      },
+      showAdvancedSettings: true,
+      onSettingSave,
+      onShowAdvancedChange,
+    });
+    await flush();
+
+    // Secret must never appear in rendered DOM
+    expect(container.textContent).not.toContain("sk-never-render-this");
+    expect(
+      container.querySelector('[data-setting-key="secret.testKey"]')
+        ?.textContent,
+    ).toContain("Managed by secure credential storage");
+
+    // Search filter
+    const searchInput = container.querySelector(
+      'input[type="search"]',
+    ) as HTMLInputElement;
+    searchInput.value = "verbosity";
+    searchInput.dispatchEvent(new Event("input", { bubbles: true }));
+    await flush();
+
+    const row = container.querySelector(
+      '[data-setting-key="tui.transcript.verbosity"]',
+    ) as HTMLElement;
+    expect(row).not.toBeNull();
+    const select = row.querySelector("select") as HTMLSelectElement;
+    select.value = "high";
+    select.dispatchEvent(new Event("change", { bubbles: true }));
+    await flush();
+
+    const saveBtn = row.querySelector("button") as HTMLButtonElement;
+    saveBtn.click();
+    expect(onSettingSave).toHaveBeenCalledWith(
+      "tui.transcript.verbosity",
+      "high",
+    );
+
+    // Server update result with restartRequired
+    window.dispatchEvent(
+      new CustomEvent("champ:settingUpdateResult", {
+        detail: {
+          key: "tui.transcript.verbosity",
+          success: true,
+          value: "high",
+          restartRequired: true,
+        },
+      }),
+    );
+    await flush();
+    expect(row.textContent).toContain("Saved (restart required)");
   });
 
   it("McpPanel renders empty state and adds a stdio server", async () => {

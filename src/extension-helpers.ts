@@ -251,3 +251,41 @@ export function buildSkillContext(
     cursorLine,
   };
 }
+
+/**
+ * Shared provider-to-SecretStorage key mapping so extension activation,
+ * `champ.setApiKey`, and onboarding share one secret storage path.
+ */
+export const PROVIDER_SECRET_KEY_MAP: Readonly<Record<string, string>> = {
+  claude: "champ.claude.apiKey",
+  openai: "champ.openai.apiKey",
+  gemini: "champ.gemini.apiKey",
+  "openai-compatible": "champ.openaiCompatible.apiKey",
+  vllm: "champ.vllm.apiKey",
+  llamacpp: "champ.llamacpp.apiKey",
+};
+
+export function secretKeyForProvider(providerId: string): string | undefined {
+  return PROVIDER_SECRET_KEY_MAP[providerId];
+}
+
+export async function resolveProviderApiKeyFromSecrets(
+  secrets: Pick<vscode.SecretStorage, "get">,
+  providerId: string,
+): Promise<string | undefined> {
+  const keyName = secretKeyForProvider(providerId);
+  if (!keyName) return undefined;
+  return (await secrets.get(keyName)) || undefined;
+}
+
+export async function storeProviderApiKeyInSecrets(
+  secrets: Pick<vscode.SecretStorage, "store">,
+  providerId: string,
+  apiKey: string,
+): Promise<boolean> {
+  const keyName = secretKeyForProvider(providerId);
+  const trimmed = apiKey.trim();
+  if (!keyName || !trimmed) return false;
+  await secrets.store(keyName, trimmed);
+  return true;
+}

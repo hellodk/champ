@@ -12,7 +12,12 @@ import {
   layoutBreakpoint,
   layoutTabs,
 } from "@/tui/chrome";
-import { NO_COLOR_PALETTE, paletteFor, PALETTES } from "@/tui/theme";
+import {
+  NO_COLOR_PALETTE,
+  PALETTE_PRESETS,
+  paletteFor,
+  resolvePalettePreset,
+} from "@/tui/theme";
 
 const screens = [
   "Chat",
@@ -152,6 +157,8 @@ describe("TUI NO_COLOR (#258)", () => {
     expect(Object.values(NO_COLOR_PALETTE).every((color) => color === "")).toBe(
       true,
     );
-    expect(paletteFor("light", {})).toEqual(PALETTES.light);
+    expect(paletteFor("light", {})).toEqual(
+      PALETTE_PRESETS[resolvePalettePreset({})].light,
+    );
   });
 });

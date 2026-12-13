@@ -1423,6 +1423,7 @@ export interface SettingUpdateResultMessage {
   success: boolean;
   value?: string | boolean | number;
   error?: string;
+  restartRequired?: boolean;
 }
 
 export interface SaveSettingsRequest {
@@ -1432,8 +1433,14 @@ export interface SaveSettingsRequest {
   baseUrl?: string;
 }
 
-export function isUpdateSettingRequest(msg: WebviewToExtensionMessage): msg is UpdateSettingRequest {
-  return msg.type === "updateSetting" && typeof (msg as UpdateSettingRequest).key === "string" && typeof (msg as UpdateSettingRequest).value === "string";
+export function isUpdateSettingRequest(
+  msg: WebviewToExtensionMessage,
+): msg is UpdateSettingRequest {
+  return (
+    msg.type === "updateSetting" &&
+    typeof (msg as UpdateSettingRequest).key === "string" &&
+    typeof (msg as UpdateSettingRequest).value === "string"
+  );
 }
 
 export function isSaveSettingsRequest(

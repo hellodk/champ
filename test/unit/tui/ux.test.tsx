@@ -72,6 +72,24 @@ describe("TUI autocomplete and aliases (#151)", () => {
     view.unmount();
   });
 
+  it("runs the selected slash command when Enter matches the popup highlight", async () => {
+    const rt = runtime({
+      command: vi.fn(async () => "compacted"),
+    });
+    const view = render(<App runtime={rt} />);
+    await ready(view);
+    await type(view, "/compact");
+    await vi.waitFor(() => {
+      expect(view.lastFrame()).toContain("/compact");
+    });
+    view.stdin.write("\r");
+    await vi.waitFor(() => {
+      expect(rt.command).toHaveBeenCalledWith("/compact");
+    });
+    expect(rt.submit).not.toHaveBeenCalled();
+    view.unmount();
+  });
+
   it("treats /models as an alias for /model", async () => {
     const rt = runtime();
     const view = render(<App runtime={rt} />);
@@ -113,7 +131,7 @@ describe("TUI scrollback and history (#150)", () => {
     await type(view, "draft");
     view.stdin.write("\u001b[A");
     await vi.waitFor(() => {
-      expect(view.lastFrame()).toContain("› first prompt");
+      expect(view.lastFrame()).toContain("first prompt");
     });
     view.unmount();
   });

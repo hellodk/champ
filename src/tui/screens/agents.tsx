@@ -139,21 +139,33 @@ export function AgentsScreen({
           paddingX={1}
         >
           <Text bold color={palette.panelTitle}>
-            {`Task: ${selectedTask.label} (${selectedTask.id})`}
+            {truncateSingleLine(
+              `Task: ${selectedTask.label} (${selectedTask.id})`,
+              Math.max(18, rowBudget - 2),
+            )}
           </Text>
           <Text color={palette.text}>
-            {`session: ${selectedTask.sessionId} · status: ${selectedTask.status} · created: ${selectedTask.createdAt}`}
+            {truncateSingleLine(
+              `session: ${selectedTask.sessionId} · status: ${selectedTask.status} · created: ${selectedTask.createdAt}`,
+              Math.max(18, rowBudget - 2),
+            )}
           </Text>
           {selectedTask.startedAt && (
             <Text color={palette.muted}>
-              {`started: ${selectedTask.startedAt}${selectedTask.finishedAt ? ` · finished: ${selectedTask.finishedAt}` : ""}${selectedElapsed ? ` · elapsed: ${selectedElapsed}` : ""}`}
+              {truncateSingleLine(
+                `started: ${selectedTask.startedAt}${selectedTask.finishedAt ? ` · finished: ${selectedTask.finishedAt}` : ""}${selectedElapsed ? ` · elapsed: ${selectedElapsed}` : ""}`,
+                Math.max(18, rowBudget - 2),
+              )}
             </Text>
           )}
         </Box>
       )}
       {sessionActivity.length > 0 && (
         <Text color={palette.muted}>
-          {`Session activity · ${sessionActivity}`}
+          {truncateSingleLine(
+            `Session activity · ${sessionActivity}`,
+            rowBudget,
+          )}
         </Text>
       )}
       {teamRuns.length > 0 && (

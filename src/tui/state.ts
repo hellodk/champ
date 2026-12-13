@@ -276,6 +276,8 @@ export interface TuiState {
   paletteOpen: boolean;
   paletteQuery: string;
   paletteCursor: number;
+  /** User override: hide the workspace rail even when the terminal is wide. */
+  contextRailHidden: boolean;
   /** Full structured tool events keyed by tool id, never truncated here. */
   toolRecords: Record<string, ToolRecord>;
   tasks: TuiTask[];
@@ -362,6 +364,7 @@ export type TuiAction =
   | { type: "palette/close" }
   | { type: "palette/query"; value: string }
   | { type: "palette/cursor"; delta: number; max?: number }
+  | { type: "contextRail/toggle" }
   | { type: "tool/start"; event: ToolStartEvent }
   | { type: "tool/result"; event: ToolResultEvent }
   | { type: "tasks/enqueue"; task: TuiTaskInput }
@@ -483,6 +486,7 @@ export function initialTuiState(input: TuiInitialState): TuiState {
     paletteOpen: false,
     paletteQuery: "",
     paletteCursor: 0,
+    contextRailHidden: false,
     toolRecords: {},
     tasks: [],
     sessionExecutions: {},
@@ -1456,6 +1460,8 @@ export function tuiReducer(state: TuiState, action: TuiAction): TuiState {
       };
     case "palette/close":
       return { ...state, paletteOpen: false };
+    case "contextRail/toggle":
+      return { ...state, contextRailHidden: !state.contextRailHidden };
     case "palette/query":
       return { ...state, paletteQuery: action.value, paletteCursor: 0 };
     case "palette/cursor": {

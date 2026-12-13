@@ -50,20 +50,20 @@ All P0, P1, and P2 remediation items from the 2026-12-06 review have been implem
 | **P2** | Native Windows terminal shell & CI | **Done** (`d6189a7`): `powershell`/`cmd` fallback in `ExecutionBackend` + `windows-latest` CI matrices. |
 | **P2** | Token estimator accuracy & `507` compaction | **Done** (`d6189a7`): `toolCalls`/`tool_use`/`image`/`options.tools` estimation + `compactForRetry()` on `507`. |
 
-## 3. Current follow-up backlog (2026-12-07)
+## 3. Production UX milestone status (#364)
 
-The table above records completed remediation work. The following issues are
-the current follow-up scope; do not treat partial migration/extraction as fully
-complete merely because an earlier slice has merged.
-
-| Issue | Area | Current status / remaining acceptance |
+| Issue | Area | Current status / verification |
 |---|---|---|
-| [#332](https://github.com/hellodk/champ/issues/332) | Local-first onboarding | CLI Enter now selects Local; this patch adds the Ollama quick-start. Confirm against a clean install. |
-| [#336](https://github.com/hellodk/champ/issues/336) | VS Code settings parity | Open: generic registry-backed settings are displayed read-only; typed editing, validation, and save/apply behavior remain. |
-| [#337](https://github.com/hellodk/champ/issues/337) | Legacy webview migration | Open: Preact panel migrations landed, but legacy chat/composer/tool rendering remains in `webview-ui/static/main.js`. |
-| [#339](https://github.com/hellodk/champ/issues/339) | Context overflow recovery | This patch narrows 507 detection to explicit HTTP/status or memory-admission errors and adds regression tests. |
-| [#340](https://github.com/hellodk/champ/issues/340) | TUI information hierarchy | This patch removes transcript role markers and hides opaque session/run IDs in default lists. Complete 60/80/100/140-column visual QA before closing. |
-| [#341](https://github.com/hellodk/champ/issues/341) | Module decomposition | This slice extracts checksummed team-run checkpoint persistence into `src/agent/team-run-checkpoints.ts`; `src/tui/app.tsx`, `src/cli.ts`, and `src/extension.ts` remain follow-up seams. |
+| [#332](https://github.com/hellodk/champ/issues/332) | Local-first onboarding | **Closed / verified**: CLI Enter selects Local; Ollama quick-start covered. |
+| [#339](https://github.com/hellodk/champ/issues/339) | Context overflow recovery | **Closed / verified**: narrow 507 detection + compaction retry tests. |
+| [#360](https://github.com/hellodk/champ/issues/360), [#361](https://github.com/hellodk/champ/issues/361) | Docs & repo hygiene | **Closed / verified**: README clone install fallback + `/champ-*.sh` gitignore. |
+| [#357](https://github.com/hellodk/champ/issues/357) | TUI viewport + cell width | **Implemented & unit-tested**: `list-viewport.ts`, `display-width.ts`, `ChatComposer`/`SettingsScreen`/`PlanScreen`/`HelpScreen` clamping, `PageUp`/`PageDown` across all list screens, filtered session cursor clamping, 60–140 × 20/28/40 tests. |
+| [#340](https://github.com/hellodk/champ/issues/340) | TUI information hierarchy | **Implemented & unit-tested**: raw IDs hidden in default Models/Agents/header lists (detail drill-down on demand), endpoint health + routing summary, breakpoint tests across 60/80/100/140 cols. Manual terminal QA sign-off before closing. |
+| [#358](https://github.com/hellodk/champ/issues/358) | Typed expandable tool cards | **Implemented & unit-tested**: pure per-family renderers in `src/tui/tool-renderers/`, `ActivityCards.tsx`, `transcript.ts` adapter, running/success/failure/missing-result matrix + `ToolPreview` + redaction + width clamps. |
+| [#356](https://github.com/hellodk/champ/issues/356) | Responsive workspace context rail | **Implemented & unit-tested**: `ContextRail` on 120+ cols / 28+ rows, `chatTranscriptWidth(columns, rows)` wired into `app.tsx`, short-height & compact collapse tests. |
+| [#341](https://github.com/hellodk/champ/issues/341) | Incremental module decomposition | **Extracted & unit-tested**: `team-run-checkpoints.ts`, `src/tui/input-router.ts`, `src/tui/screens/chat-controller.ts`, `src/agent/team-worktree-lifecycle.ts`, `src/cli/session-commands.ts`, `src/extension-helpers.ts` secret helpers. |
+| [#336](https://github.com/hellodk/champ/issues/336) | VS Code settings & onboarding parity | **Implemented & unit-tested**: `SETTINGS_REGISTRY` bridge + `restartRequired` + `agent.yoloMode` alignment, `OnboardingPanel` URL validation & partial-readiness UI, `apiKeySaver` SecretStorage persistence on onboarding completion, `USER_GUIDE.md`/`CONFIG.md` aligned. |
+| [#337](https://github.com/hellodk/champ/issues/337) | Legacy webview DOM → Preact | **Implemented & unit-tested**: `ChatComposer`, `ToolActivityCard`, `MessageEditor`, `SkillDropdown`, and `EmptyState` migrated to Preact (`webview-ui/src/components/`) with `components.js` loaded before `main.js` and `build-sync.test.ts` parity assertions. |
 
 The issue tracker is the source of truth for acceptance and closure. Close only
-the items whose acceptance criteria and CI checks are satisfied.
+the items whose acceptance criteria, CI checks, and manual QA (§5) are satisfied.

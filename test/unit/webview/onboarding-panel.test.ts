@@ -168,6 +168,102 @@ describe("OnboardingPanel (4-step Preact wizard)", () => {
     expect(posted).toContainEqual({ type: "firstRunDismissRequest" });
     expect(onDismiss).toHaveBeenCalledTimes(1);
   });
+
+  it("validates base URL, handles localhost detection, unreachable endpoints, and partial verification", async () => {
+    const { mountOnboarding } = loadChampPanels();
+    mountOnboarding(container, {});
+    await flush();
+
+    // Localhost detection on Step 1
+    clickButton("Detect local endpoints");
+    expect(posted).toContainEqual({ type: "detectLocalEndpoints" });
+    window.dispatchEvent(
+      new CustomEvent("champ:onboardingLocalDetected", {
+        detail: {
+          endpoints: [
+            {
+              provider: "ollama",
+              label: "Ollama",
+              baseUrl: "http://localhost:11434",
+              models: [{ id: "qwen2.5-coder:7b" }],
+            },
+          ],
+        },
+      }),
+    );
+    await flush();
+    expect(container.textContent).toContain("Ollama (http://localhost:11434)");
+
+    // Advance to Step 2
+    clickButton("Next");
+    await flush();
+
+    // Invalid URL fails client validation before posting verifyOnboardingProvider
+    const inputs = container.querySelectorAll("input");
+    const baseUrlInput = inputs[0] as HTMLInputElement;
+    baseUrlInput.value = "ftp://invalid-endpoint";
+    baseUrlInput.dispatchEvent(new Event("input", { bubbles: true }));
+    await flush();
+
+    clickButton("Verify Connection");
+    await flush();
+    expect(
+      posted.some(
+        (m) => (m as { type?: string }).type === "verifyOnboardingProvider",
+      ),
+    ).toBe(false);
+    expect(container.querySelector('[role="alert"]')?.textContent).toContain(
+      "http:// or https://",
+    );
+
+    // Fix URL and simulate unreachable endpoint
+    baseUrlInput.value = "http://localhost:11434";
+    baseUrlInput.dispatchEvent(new Event("input", { bubbles: true }));
+    await flush();
+    clickButton("Verify Connection");
+    await flush();
+
+    window.dispatchEvent(
+      new CustomEvent("champ:onboardingVerification", {
+        detail: {
+          verification: {
+            connectivity: "unreachable",
+            authentication: "not_run",
+            discovery: { status: "none", count: 0 },
+            inference: "not_run",
+            toolCalling: "unknown",
+            readiness: "not_ready",
+            detail: "ECONNREFUSED",
+          },
+          models: [],
+        },
+      }),
+    );
+    await flush();
+    expect(container.textContent).toContain("Connectivity: unreachable");
+    expect(container.textContent).toContain("Readiness: not_ready");
+    expect(container.textContent).toContain("Endpoint not ready");
+
+    // Simulate partial verification (reachable + auth ok, inference failed)
+    window.dispatchEvent(
+      new CustomEvent("champ:onboardingVerification", {
+        detail: {
+          verification: {
+            connectivity: "reachable",
+            authentication: "ok",
+            discovery: { status: "ok", count: 2 },
+            inference: "failed",
+            toolCalling: "unsupported",
+            readiness: "partial",
+          },
+          models: [{ id: "qwen2.5-coder:7b" }],
+        },
+      }),
+    );
+    await flush();
+    expect(container.textContent).toContain("Readiness: partial");
+    expect(container.textContent).toContain("Partial readiness");
+  });
 });
 
 describe("SETTINGS_REGISTRY webview bridge", () => {

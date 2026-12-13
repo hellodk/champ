@@ -11,8 +11,8 @@ export function shouldShowContextRail(columns: number, rows?: number): boolean {
   return rows >= 28;
 }
 
-export function chatTranscriptWidth(columns: number): number {
-  if (shouldShowContextRail(columns)) return Math.max(40, columns - 38);
+export function chatTranscriptWidth(columns: number, rows?: number): number {
+  if (shouldShowContextRail(columns, rows)) return Math.max(40, columns - 38);
   return Math.max(20, columns - 4);
 }
 
@@ -22,7 +22,9 @@ export interface ContextRailProps {
   model: string;
   provider: string;
   route: string;
+  routingReason?: string;
   permissionProfile: string;
+  yoloMode?: boolean;
   contextPercent: number;
   runningTasks: number;
   queuedTasks: number;
@@ -40,10 +42,10 @@ function workspaceName(value: string): string {
 export function ContextRail(props: ContextRailProps) {
   const width = Math.max(24, Math.min(36, props.width ?? 32));
   const changed = Array.from(new Set(props.changedFiles)).slice(-4);
-  const line = (label: string, value: string) => (
-    <Box flexDirection="column">
+  const line = (label: string, value: string, accentValue = false) => (
+    <Box flexDirection="column" marginBottom={1}>
       <Text color={props.palette.muted}>{label}</Text>
-      <Text color={props.palette.text}>
+      <Text color={accentValue ? props.palette.accent : props.palette.text}>
         {truncateSingleLine(value || "unknown", width - 4)}
       </Text>
     </Box>
@@ -53,27 +55,38 @@ export function ContextRail(props: ContextRailProps) {
       flexDirection="column"
       width={width}
       paddingX={1}
-      borderStyle="round"
+      marginLeft={1}
+      borderStyle="single"
       borderColor={props.palette.border}
     >
       <Text bold color={props.palette.panelTitle}>
-        WORKSPACE CONTEXT
+        Workspace
       </Text>
-      {line("PROJECT", workspaceName(props.workspace))}
-      {line("MODEL", props.model)}
-      {line("PROVIDER", props.provider)}
-      {line("ROUTE", props.route)}
-      {line("PERMISSIONS", props.permissionProfile)}
+      {line("Project", workspaceName(props.workspace), true)}
+      {line("Model", props.model, true)}
+      {line("Provider", props.provider)}
       {line(
-        "CONTEXT",
+        "Route",
+        props.routingReason
+          ? `${props.route} (${props.routingReason})`
+          : props.route,
+      )}
+      {line(
+        "Permissions",
+        props.yoloMode
+          ? `${props.permissionProfile} · yolo`
+          : props.permissionProfile,
+      )}
+      {line(
+        "Context",
         `${Math.max(0, Math.min(100, Math.round(props.contextPercent)))}% used`,
       )}
       {line(
-        "TASKS",
+        "Tasks",
         `${props.runningTasks} running · ${props.queuedTasks} queued`,
       )}
       {line("MCP", `${props.healthyMcp}/${props.totalMcp} healthy`)}
-      <Text color={props.palette.muted}>CHANGED FILES</Text>
+      <Text color={props.palette.muted}>Changed files</Text>
       {changed.length ? (
         changed.map((file) => (
           <Text key={file} color={props.palette.text}>
