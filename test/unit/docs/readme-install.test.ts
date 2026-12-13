@@ -13,6 +13,7 @@ describe("clone-based CLI install documentation (#360)", () => {
   });
   it("documents pnpm as the only package manager for development installs", () => {
     expect(readme).toContain("pnpm");
-    expect(readme).not.toMatch(/npm\s+(?:install|run|pack)/i);
+    // "pnpm install" must not match: require npm to stand alone.
+    expect(readme).not.toMatch(/(?<![p])npm\s+(?:install|run|pack)/i);
   });
 });

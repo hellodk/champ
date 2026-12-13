@@ -118,6 +118,12 @@ async function main() {
 
   // Stage 2: Run Unit, Integration, and E2E suites
   await runCommand("Unit Tests", "npx", vitestArgs("vitest.config.ts", extraExcludes));
+  await runCommand("Webview Unit Tests", "npx", [
+    "vitest",
+    "run",
+    "--config",
+    "webview-ui/vitest.config.ts",
+  ]);
   await runCommand(
     "Integration Tests",
     "npx",

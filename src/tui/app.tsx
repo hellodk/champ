@@ -532,8 +532,10 @@ export function App({
   });
 
   const [detailsOpen, setDetailsOpen] = useState(false);
-  const [toolDetailsExpanded, setToolDetailsExpanded] = useState(false);
-  useEffect(() => { setToolDetailsExpanded(false); }, [state.inspectedToolId]);
+  const [toolDetailsExpanded, setToolDetailsExpanded] = useState(true);
+  useEffect(() => {
+    setToolDetailsExpanded(true);
+  }, [state.inspectedToolId]);
   const [diagLogs, setDiagLogs] = useState<readonly TuiDiagnosticLogEntry[]>(
     () => getTuiDiagnosticsLogs(),
   );
@@ -568,7 +570,8 @@ export function App({
   const transcriptWidth = Math.max(20, termSize.columns - 6);
   const viewportLines = computeTranscriptViewportLines(termSize.rows);
   const listAvailableRows = Math.max(1, Math.floor((termSize.rows ?? 40) - 12));
-  const pageRows = (reservedRows: number, maxRows = Number.POSITIVE_INFINITY) => Math.min(maxRows, Math.max(1, listAvailableRows - reservedRows));
+  const pageRows = (reservedRows: number, maxRows = Number.POSITIVE_INFINITY) =>
+    Math.min(maxRows, Math.max(1, listAvailableRows - reservedRows));
   const expandedGroupsSet = useMemo(
     () => new Set(state.expandedActivityGroups),
     [state.expandedActivityGroups],
@@ -2821,11 +2824,20 @@ export function App({
           return;
         }
         if (key.pageUp) {
-          setModelPicker((picker) => ({ ...picker, cursor: Math.max(0, picker.cursor - pageRows(4, 12)) }));
+          setModelPicker((picker) => ({
+            ...picker,
+            cursor: Math.max(0, picker.cursor - pageRows(4, 12)),
+          }));
           return;
         }
         if (key.pageDown) {
-          setModelPicker((picker) => ({ ...picker, cursor: Math.min(candidates.length - 1, picker.cursor + pageRows(4, 12)) }));
+          setModelPicker((picker) => ({
+            ...picker,
+            cursor: Math.min(
+              candidates.length - 1,
+              picker.cursor + pageRows(4, 12),
+            ),
+          }));
           return;
         }
         if (key.upArrow) {
@@ -2928,8 +2940,10 @@ export function App({
         return;
       }
 
-      if (key.pageUp) dispatch({ type: "endpoints/cursor", delta: -pageRows(4) });
-      else if (key.pageDown) dispatch({ type: "endpoints/cursor", delta: pageRows(4) });
+      if (key.pageUp)
+        dispatch({ type: "endpoints/cursor", delta: -pageRows(4) });
+      else if (key.pageDown)
+        dispatch({ type: "endpoints/cursor", delta: pageRows(4) });
       else if (key.upArrow) dispatch({ type: "endpoints/cursor", delta: -1 });
       else if (key.downArrow) dispatch({ type: "endpoints/cursor", delta: 1 });
       else if (input.toLowerCase() === "w") openOnboarding();
@@ -3222,8 +3236,10 @@ export function App({
 
     if (state.screen === "sessions") {
       const selected = state.sessions[state.sessionCursor];
-      if (key.pageUp) dispatch({ type: "sessions/cursor", delta: -pageRows(4) });
-      else if (key.pageDown) dispatch({ type: "sessions/cursor", delta: pageRows(4) });
+      if (key.pageUp)
+        dispatch({ type: "sessions/cursor", delta: -pageRows(4) });
+      else if (key.pageDown)
+        dispatch({ type: "sessions/cursor", delta: pageRows(4) });
       else if (key.upArrow) dispatch({ type: "sessions/cursor", delta: -1 });
       else if (key.downArrow) dispatch({ type: "sessions/cursor", delta: 1 });
       else if (key.return && selected) void resumeSession(selected.id);
@@ -3269,7 +3285,9 @@ export function App({
       if (key.pageUp) {
         setTaskCursor((cursor) => Math.max(0, cursor - pageRows(5)));
       } else if (key.pageDown) {
-        setTaskCursor((cursor) => Math.min(Math.max(0, state.tasks.length - 1), cursor + pageRows(5)));
+        setTaskCursor((cursor) =>
+          Math.min(Math.max(0, state.tasks.length - 1), cursor + pageRows(5)),
+        );
       } else if (key.upArrow) {
         setTaskCursor((cursor) => Math.max(0, cursor - 1));
       } else if (key.downArrow) {
@@ -3292,10 +3310,17 @@ export function App({
     }
 
     if (state.screen === "plan") {
-      if (key.pageUp) setTaskCursor((cursor) => Math.max(0, cursor - pageRows(3)));
-      else if (key.pageDown) setTaskCursor((cursor) => Math.min(Math.max(0, state.plan.length - 1), cursor + pageRows(3)));
+      if (key.pageUp)
+        setTaskCursor((cursor) => Math.max(0, cursor - pageRows(3)));
+      else if (key.pageDown)
+        setTaskCursor((cursor) =>
+          Math.min(Math.max(0, state.plan.length - 1), cursor + pageRows(3)),
+        );
       else if (key.upArrow) setTaskCursor((cursor) => Math.max(0, cursor - 1));
-      else if (key.downArrow) setTaskCursor((cursor) => Math.min(Math.max(0, state.plan.length - 1), cursor + 1));
+      else if (key.downArrow)
+        setTaskCursor((cursor) =>
+          Math.min(Math.max(0, state.plan.length - 1), cursor + 1),
+        );
       else if (key.return) dispatch({ type: "plan/advance" });
       else if (/^[1-9]$/.test(input)) {
         const step = state.plan[Number(input) - 1];
@@ -3306,8 +3331,15 @@ export function App({
     }
 
     if (state.screen === "context") {
-      if (key.pageUp) setTaskCursor((cursor) => Math.max(0, cursor - pageRows(9)));
-      else if (key.pageDown) setTaskCursor((cursor) => Math.min(Math.max(0, recoverySnapshots.length - 1), cursor + pageRows(9)));
+      if (key.pageUp)
+        setTaskCursor((cursor) => Math.max(0, cursor - pageRows(9)));
+      else if (key.pageDown)
+        setTaskCursor((cursor) =>
+          Math.min(
+            Math.max(0, recoverySnapshots.length - 1),
+            cursor + pageRows(9),
+          ),
+        );
       else if (key.upArrow) {
         setTaskCursor((cursor) => Math.max(0, cursor - 1));
       } else if (key.downArrow) {
@@ -3330,8 +3362,12 @@ export function App({
     }
 
     if (state.screen === "usage") {
-      if (key.pageUp) setTaskCursor((cursor) => Math.max(0, cursor - pageRows(3)));
-      else if (key.pageDown) setTaskCursor((cursor) => Math.min(Math.max(0, state.usage.length - 1), cursor + pageRows(3)));
+      if (key.pageUp)
+        setTaskCursor((cursor) => Math.max(0, cursor - pageRows(3)));
+      else if (key.pageDown)
+        setTaskCursor((cursor) =>
+          Math.min(Math.max(0, state.usage.length - 1), cursor + pageRows(3)),
+        );
       else if (key.upArrow) setTaskCursor((cursor) => Math.max(0, cursor - 1));
       else if (key.downArrow) {
         setTaskCursor((cursor) =>
@@ -3346,8 +3382,15 @@ export function App({
         state.mcpServers[
           Math.min(mcpCursor, Math.max(0, state.mcpServers.length - 1))
         ];
-      if (key.pageUp) setMcpCursor((cursor) => Math.max(0, cursor - pageRows(2)));
-      else if (key.pageDown) setMcpCursor((cursor) => Math.min(Math.max(0, state.mcpServers.length - 1), cursor + pageRows(2)));
+      if (key.pageUp)
+        setMcpCursor((cursor) => Math.max(0, cursor - pageRows(2)));
+      else if (key.pageDown)
+        setMcpCursor((cursor) =>
+          Math.min(
+            Math.max(0, state.mcpServers.length - 1),
+            cursor + pageRows(2),
+          ),
+        );
       else if (key.upArrow) setMcpCursor((cursor) => Math.max(0, cursor - 1));
       else if (key.downArrow) {
         setMcpCursor((cursor) =>
@@ -3365,7 +3408,8 @@ export function App({
 
     if (state.screen === "review") {
       if (key.pageUp) dispatch({ type: "reviews/cursor", delta: -pageRows(2) });
-      else if (key.pageDown) dispatch({ type: "reviews/cursor", delta: pageRows(2) });
+      else if (key.pageDown)
+        dispatch({ type: "reviews/cursor", delta: pageRows(2) });
       else if (key.upArrow) dispatch({ type: "reviews/cursor", delta: -1 });
       else if (key.downArrow) dispatch({ type: "reviews/cursor", delta: 1 });
       else if (input.toLowerCase() === "a") {
@@ -3422,10 +3466,26 @@ export function App({
     return ep?.name ?? ep?.provider ?? runtime.header.routingMode ?? "";
   })();
   const budget = contextBudget(state.context);
-  const changedFiles = Array.from(new Set(Object.values(state.toolRecords as Record<string, import("./tool-events").ToolRecord>).flatMap((record) => record.result?.fileEditDiff?.path ? [record.result.fileEditDiff.path] : []))).slice(-4);
-  const runningTasks = state.tasks.filter((task) => task.status === "running").length;
-  const queuedTasks = state.tasks.filter((task) => task.status === "queued").length;
-  const healthyMcp = state.mcpServers.filter((server) => server.health === "healthy").length;
+  const changedFiles = Array.from(
+    new Set(
+      Object.values(
+        state.toolRecords as Record<string, import("./tool-events").ToolRecord>,
+      ).flatMap((record) =>
+        record.result?.fileEditDiff?.path
+          ? [record.result.fileEditDiff.path]
+          : [],
+      ),
+    ),
+  ).slice(-4);
+  const runningTasks = state.tasks.filter(
+    (task) => task.status === "running",
+  ).length;
+  const queuedTasks = state.tasks.filter(
+    (task) => task.status === "queued",
+  ).length;
+  const healthyMcp = state.mcpServers.filter(
+    (server) => server.health === "healthy",
+  ).length;
   const composerLine = (line: string, index: number): string =>
     index === state.composer.row
       ? `${line.slice(0, state.composer.col)}▌${line.slice(state.composer.col)}`
@@ -3490,43 +3550,74 @@ export function App({
 
       {state.screen === "chat" && (
         <Box flexDirection="column" flexGrow={1} paddingX={1}>
-          <Box flexDirection={showContextRail ? "row" : "column"} flexGrow={1} minHeight={6}>
-            <Box flexDirection="column" flexGrow={1} minWidth={showContextRail ? Math.max(68, termSize.columns - 42) : 1}>
+          <Box
+            flexDirection={showContextRail ? "row" : "column"}
+            flexGrow={1}
+            minHeight={6}
+          >
+            <Box
+              flexDirection="column"
+              flexGrow={1}
+              minWidth={
+                showContextRail ? Math.max(68, termSize.columns - 42) : 1
+              }
+            >
               <Box flexDirection="column" flexGrow={1} minHeight={6}>
-            {visible.length === 0 ? (
-              <Text color={palette.muted}>
-                Ask anything. /help for commands.
-              </Text>
-            ) : (
-              visible.map((line, index) =>
-                renderTurnLine(
-                  line,
-                  palette,
-                  splitLineSelection(
-                    transcriptStart + index,
-                    lineDisplayText(line),
-                    selection,
-                  ),
-                ),
-              )
-            )}
-            {(state.scrollOffset > 0 ||
-              state.unseen > 0 ||
-              state.truncated) && (
-              <Text color={palette.muted}>
-                {`${state.scrollOffset > 0 ? "(scrolled) " : ""}${state.unseen > 0 ? `↓ ${state.unseen} new ` : ""}${state.truncated ? "(older turns trimmed)" : ""}`.trim()}
-              </Text>
-            )}
+                {visible.length === 0 ? (
+                  <Text color={palette.muted}>
+                    Ask anything. /help for commands.
+                  </Text>
+                ) : (
+                  visible.map((line, index) =>
+                    renderTurnLine(
+                      line,
+                      palette,
+                      splitLineSelection(
+                        transcriptStart + index,
+                        lineDisplayText(line),
+                        selection,
+                      ),
+                    ),
+                  )
+                )}
+                {(state.scrollOffset > 0 ||
+                  state.unseen > 0 ||
+                  state.truncated) && (
+                  <Text color={palette.muted}>
+                    {`${state.scrollOffset > 0 ? "(scrolled) " : ""}${state.unseen > 0 ? `↓ ${state.unseen} new ` : ""}${state.truncated ? "(older turns trimmed)" : ""}`.trim()}
+                  </Text>
+                )}
               </Box>
             </Box>
-            {showContextRail && <ContextRail palette={palette} workspace={runtime.header.workspace} model={displayModel} provider={footerProvider} route={state.operationalStatus.routing.mode} permissionProfile={state.operationalStatus.permissions.profile} contextPercent={budget.percent} runningTasks={runningTasks} queuedTasks={queuedTasks} healthyMcp={healthyMcp} totalMcp={state.mcpServers.length} changedFiles={changedFiles} width={32} />}
+            {showContextRail && (
+              <ContextRail
+                palette={palette}
+                workspace={runtime.header.workspace}
+                model={displayModel}
+                provider={footerProvider}
+                route={state.operationalStatus.routing.mode}
+                permissionProfile={state.operationalStatus.permissions.profile}
+                contextPercent={budget.percent}
+                runningTasks={runningTasks}
+                queuedTasks={queuedTasks}
+                healthyMcp={healthyMcp}
+                totalMcp={state.mcpServers.length}
+                changedFiles={changedFiles}
+                width={32}
+              />
+            )}
           </Box>
           {inspectedToolRecord && (
             <Panel
-              title="Tool detail (Ctrl-E / Esc to close)"
+              title="Tool detail (Ctrl-E expand/collapse · Esc to close)"
               palette={palette}
             >
-              <ToolActivityCard record={inspectedToolRecord} palette={palette} maxFieldChars={1200} expanded={toolDetailsExpanded} />
+              <ToolActivityCard
+                record={inspectedToolRecord}
+                palette={palette}
+                maxFieldChars={1200}
+                expanded={toolDetailsExpanded}
+              />
             </Panel>
           )}
           {!inspectedToolRecord && detailsOpen && (
@@ -3540,7 +3631,21 @@ export function App({
                 palette={palette}
                 columns={termSize.columns}
               />
-              <ContextRail palette={palette} workspace={runtime.header.workspace} model={displayModel} provider={footerProvider} route={state.operationalStatus.routing.mode} permissionProfile={state.operationalStatus.permissions.profile} contextPercent={budget.percent} runningTasks={runningTasks} queuedTasks={queuedTasks} healthyMcp={healthyMcp} totalMcp={state.mcpServers.length} changedFiles={changedFiles} width={32} />
+              <ContextRail
+                palette={palette}
+                workspace={runtime.header.workspace}
+                model={displayModel}
+                provider={footerProvider}
+                route={state.operationalStatus.routing.mode}
+                permissionProfile={state.operationalStatus.permissions.profile}
+                contextPercent={budget.percent}
+                runningTasks={runningTasks}
+                queuedTasks={queuedTasks}
+                healthyMcp={healthyMcp}
+                totalMcp={state.mcpServers.length}
+                changedFiles={changedFiles}
+                width={32}
+              />
             </Panel>
           )}
           {suggestions.length > 0 && (
@@ -3710,7 +3815,12 @@ export function App({
 
       {state.screen === "plan" && (
         <Panel title="Execution plan" palette={palette}>
-          <PlanScreen palette={palette} plan={state.plan} availableRows={listAvailableRows} selectedIndex={taskCursor} />
+          <PlanScreen
+            palette={palette}
+            plan={state.plan}
+            availableRows={listAvailableRows}
+            selectedIndex={taskCursor}
+          />
         </Panel>
       )}
 
