@@ -54,15 +54,27 @@ describe("webview source/build parity and ownership", () => {
   });
 
   it("delegates chat composer, tool activity cards and message editor to typed Preact components", () => {
-    const mainJs = readFileSync(path.join(ROOT, "webview-ui/static/main.js"), "utf8");
+    const mainJs = readFileSync(
+      path.join(ROOT, "webview-ui/static/main.js"),
+      "utf8",
+    );
     expect(mainJs).toContain("mountChatComposer");
     expect(mainJs).toContain("mountToolActivityCard");
     expect(mainJs).toContain("mountMessageEditor");
+    expect(mainJs).toContain("mountSkillDropdown");
+    expect(mainJs).toContain("mountEmptyState");
     expect(mainJs).not.toContain("el('div', { class: 'tool-card' })");
     expect(mainJs).not.toContain("el('textarea', { class: 'msg-edit-input' })");
-    const indexTsx = readFileSync(path.join(ROOT, "webview-ui/src/index.tsx"), "utf8");
+    expect(mainJs).not.toContain("el('div', { class: 'skill-row' })");
+    expect(mainJs).not.toContain("el('div', { class: 'empty-state' })");
+    const indexTsx = readFileSync(
+      path.join(ROOT, "webview-ui/src/index.tsx"),
+      "utf8",
+    );
     expect(indexTsx).toContain("mountChatComposer");
     expect(indexTsx).toContain("ToolActivityCard");
+    expect(indexTsx).toContain("mountSkillDropdown");
+    expect(indexTsx).toContain("mountEmptyState");
   });
 
   it("delegates settings, mcp, add-model, and approval panels from main.js to ChampPanels", () => {

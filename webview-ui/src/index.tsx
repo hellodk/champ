@@ -24,9 +24,24 @@ import {
   type ApprovalDialogProps,
 } from "./components/ApprovalDialog";
 import { handleTerminalChunk, injectRunButtons } from "./bash-run-button";
-import { ChatComposer, type ChatComposerProps, type ChatComposerParts } from "./components/ChatComposer";
-import { ToolActivityCard, type ToolActivityCardProps } from "./components/ToolActivityCard";
-import { MessageEditor, type MessageEditorProps } from "./components/MessageEditor";
+import {
+  ChatComposer,
+  type ChatComposerProps,
+  type ChatComposerParts,
+} from "./components/ChatComposer";
+import {
+  ToolActivityCard,
+  type ToolActivityCardProps,
+} from "./components/ToolActivityCard";
+import {
+  MessageEditor,
+  type MessageEditorProps,
+} from "./components/MessageEditor";
+import {
+  SkillDropdown,
+  type SkillDropdownProps,
+} from "./components/SkillDropdown";
+import { EmptyState, type EmptyStateProps } from "./components/EmptyState";
 
 function App(): JSX.Element {
   const isMemoryPanel = (
@@ -98,17 +113,48 @@ function mountAddModelDialogue(
   );
 }
 
-function mountChatComposer(container: HTMLElement, props: ChatComposerProps): ChatComposerParts {
+function mountChatComposer(
+  container: HTMLElement,
+  props: ChatComposerProps,
+): ChatComposerParts {
   render(<ChatComposer {...props} />, container);
   const textarea = container.querySelector("textarea[data-champ-composer]");
   const attachChips = container.querySelector(".attach-chips");
-  if (!textarea || !attachChips) throw new Error("ChatComposer failed to mount");
-  return { textarea: textarea as HTMLTextAreaElement, attachChips: attachChips as HTMLDivElement };
+  if (!textarea || !attachChips)
+    throw new Error("ChatComposer failed to mount");
+  return {
+    textarea: textarea as HTMLTextAreaElement,
+    attachChips: attachChips as HTMLDivElement,
+  };
 }
 
-function mountToolActivityCard(container: HTMLElement, props: ToolActivityCardProps): void { render(<ToolActivityCard {...props} />, container); }
-function updateToolActivityCard(container: HTMLElement, props: ToolActivityCardProps): void { render(<ToolActivityCard {...props} />, container); }
-function mountMessageEditor(container: HTMLElement, props: MessageEditorProps): void { render(<MessageEditor {...props} />, container); }
+function mountToolActivityCard(
+  container: HTMLElement,
+  props: ToolActivityCardProps,
+): void {
+  render(<ToolActivityCard {...props} />, container);
+}
+function updateToolActivityCard(
+  container: HTMLElement,
+  props: ToolActivityCardProps,
+): void {
+  render(<ToolActivityCard {...props} />, container);
+}
+function mountMessageEditor(
+  container: HTMLElement,
+  props: MessageEditorProps,
+): void {
+  render(<MessageEditor {...props} />, container);
+}
+function mountSkillDropdown(
+  container: HTMLElement,
+  props: SkillDropdownProps,
+): void {
+  render(<SkillDropdown {...props} />, container);
+}
+function mountEmptyState(container: HTMLElement, props: EmptyStateProps): void {
+  render(<EmptyState {...props} />, container);
+}
 
 function mountApprovalDialog(
   container: HTMLElement,
@@ -162,10 +208,27 @@ declare global {
         container: HTMLElement,
         props: ApprovalDialogProps,
       ) => void;
-      mountChatComposer: (container: HTMLElement, props: ChatComposerProps) => ChatComposerParts;
-      mountToolActivityCard: (container: HTMLElement, props: ToolActivityCardProps) => void;
-      updateToolActivityCard: (container: HTMLElement, props: ToolActivityCardProps) => void;
-      mountMessageEditor: (container: HTMLElement, props: MessageEditorProps) => void;
+      mountChatComposer: (
+        container: HTMLElement,
+        props: ChatComposerProps,
+      ) => ChatComposerParts;
+      mountToolActivityCard: (
+        container: HTMLElement,
+        props: ToolActivityCardProps,
+      ) => void;
+      updateToolActivityCard: (
+        container: HTMLElement,
+        props: ToolActivityCardProps,
+      ) => void;
+      mountMessageEditor: (
+        container: HTMLElement,
+        props: MessageEditorProps,
+      ) => void;
+      mountSkillDropdown: (
+        container: HTMLElement,
+        props: SkillDropdownProps,
+      ) => void;
+      mountEmptyState: (container: HTMLElement, props: EmptyStateProps) => void;
       injectRunButtons: typeof injectRunButtons;
       handleTerminalChunk: typeof handleTerminalChunk;
     };
@@ -186,6 +249,8 @@ window.ChampPanels = Object.assign(window.ChampPanels ?? {}, {
   mountToolActivityCard,
   updateToolActivityCard,
   mountMessageEditor,
+  mountSkillDropdown,
+  mountEmptyState,
   injectRunButtons,
   handleTerminalChunk,
 });

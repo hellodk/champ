@@ -4,6 +4,8 @@ import { h, render } from "preact";
 import { ChatComposer } from "../components/ChatComposer";
 import { ToolActivityCard } from "../components/ToolActivityCard";
 import { MessageEditor } from "../components/MessageEditor";
+import { SkillDropdown } from "../components/SkillDropdown";
+import { EmptyState } from "../components/EmptyState";
 
 describe("incrementally migrated chat components (#337)", () => {
   it("renders an accessible composer input and attachment controls", () => {
@@ -76,6 +78,59 @@ describe("incrementally migrated chat components (#337)", () => {
     render(h(MessageEditor, { value: "original", onConfirm, onCancel }), host);
     (host.querySelector(".msg-edit-cancel") as HTMLButtonElement).click();
     expect(onCancel).toHaveBeenCalledTimes(1);
+    render(null, host);
+  });
+
+  it("renders slash skill suggestions, updates highlight events, and selects prompts", () => {
+    const host = document.createElement("div");
+    const onSelect = vi.fn();
+    act(() => {
+      render(
+        h(SkillDropdown, {
+          suggestions: [
+            { name: "review", description: "Review diff", example: "git diff" },
+            { name: "test", description: "Run tests" },
+          ],
+          highlightedIndex: 0,
+          onSelect,
+        }),
+        host,
+      );
+    });
+    const rows = host.querySelectorAll(".skill-row");
+    expect(rows).toHaveLength(2);
+    expect(rows[0].classList.contains("highlighted")).toBe(true);
+    expect(rows[0].querySelector(".skill-example")?.textContent).toBe(
+      "git diff",
+    );
+    expect(rows[1].querySelector(".skill-example")).toBeNull();
+
+    act(() => {
+      window.dispatchEvent(
+        new CustomEvent("champ:skillHighlight", { detail: { index: 1 } }),
+      );
+    });
+    expect(rows[1].classList.contains("highlighted")).toBe(true);
+    act(() => {
+      rows[1].dispatchEvent(new MouseEvent("mousedown", { bubbles: true }));
+    });
+    expect(onSelect).toHaveBeenCalledWith(1);
+    render(null, host);
+  });
+
+  it("renders mode-aware EmptyState prompts and dispatches prompt selection", () => {
+    const host = document.createElement("div");
+    const onSelectPrompt = vi.fn();
+    render(h(EmptyState, { mode: "plan", onSelectPrompt }), host);
+    expect(host.querySelector(".empty-state-title")?.textContent).toBe(
+      "What should we plan?",
+    );
+    const buttons = host.querySelectorAll(".empty-state-prompt");
+    expect(buttons.length).toBeGreaterThanOrEqual(4);
+    (buttons[0] as HTMLButtonElement).click();
+    expect(onSelectPrompt).toHaveBeenCalledWith(
+      expect.stringContaining("implementation plan"),
+    );
     render(null, host);
   });
 });

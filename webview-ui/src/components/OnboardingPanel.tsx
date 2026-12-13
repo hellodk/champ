@@ -139,6 +139,20 @@ function getVsCode(): { postMessage: (msg: unknown) => void } {
   return { postMessage: () => {} };
 }
 
+export function validateBaseUrl(raw: string): string | null {
+  const trimmed = raw.trim();
+  if (!trimmed) return "Base URL cannot be empty";
+  try {
+    const parsed = new URL(trimmed);
+    if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+      return "Base URL must use http:// or https://";
+    }
+    return null;
+  } catch {
+    return "Base URL must be a valid URL";
+  }
+}
+
 export function formatModelFactSummary(
   model: OnboardingDiscoveredModel,
 ): string {
@@ -179,6 +193,7 @@ export function OnboardingPanel({
   );
 
   const [testingConnection, setTestingConnection] = useState(false);
+  const [stepError, setStepError] = useState<string | null>(null);
   const [verification, setVerification] =
     useState<OnboardingVerificationSnapshot | null>(null);
   const [discoveredModels, setDiscoveredModels] = useState<
@@ -283,11 +298,17 @@ export function OnboardingPanel({
   }
 
   function handleVerifyConnection(): void {
+    const urlError = validateBaseUrl(baseUrl);
+    if (urlError) {
+      setStepError(urlError);
+      return;
+    }
+    setStepError(null);
     setTestingConnection(true);
     getVsCode().postMessage({
       type: "verifyOnboardingProvider",
       provider,
-      baseUrl,
+      baseUrl: baseUrl.trim(),
       apiKey: apiKey.trim() || undefined,
       model: manualModel.trim() || selectedModel || undefined,
       runToolProbe: true,
@@ -474,7 +495,10 @@ export function OnboardingPanel({
             <input
               type="text"
               value={baseUrl}
-              onInput={(e) => setBaseUrl((e.target as HTMLInputElement).value)}
+              onInput={(e) => {
+                setStepError(null);
+                setBaseUrl((e.target as HTMLInputElement).value);
+              }}
               style="padding:4px 6px; background:var(--vscode-input-background); color:var(--vscode-input-foreground); border:1px solid var(--vscode-input-border);"
             />
           </label>
@@ -522,6 +546,16 @@ export function OnboardingPanel({
             </button>
           </div>
 
+          {stepError && (
+            <div
+              role="alert"
+              class="onboarding-error"
+              style="font-size:11px; color:var(--vscode-errorForeground); padding:6px; border:1px solid var(--vscode-errorForeground); border-radius:4px;"
+            >
+              {stepError}
+            </div>
+          )}
+
           {verification && (
             <div
               data-testid="onboarding-verification"
@@ -543,6 +577,17 @@ export function OnboardingPanel({
               <div style="font-weight:600;">
                 Readiness: {verification.readiness}
               </div>
+              {verification.readiness === "partial" && (
+                <div>
+                  Partial readiness: endpoint is reachable, but inference or
+                  model verification has not passed yet.
+                </div>
+              )}
+              {verification.readiness === "not_ready" && (
+                <div>
+                  Endpoint not ready: check URL, server process, or API key.
+                </div>
+              )}
               {verification.detail && <div>Detail: {verification.detail}</div>}
             </div>
           )}
@@ -551,14 +596,25 @@ export function OnboardingPanel({
             <button
               type="button"
               class="onboarding-skip secondary"
-              onClick={() => setStep(1)}
+              onClick={() => {
+                setStepError(null);
+                setStep(1);
+              }}
             >
               ← Back
             </button>
             <button
               type="button"
               class="onboarding-create"
-              onClick={() => setStep(3)}
+              onClick={() => {
+                const urlError = validateBaseUrl(baseUrl);
+                if (urlError) {
+                  setStepError(urlError);
+                  return;
+                }
+                setStepError(null);
+                setStep(3);
+              }}
             >
               Next →
             </button>
