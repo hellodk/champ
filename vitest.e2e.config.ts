@@ -5,7 +5,11 @@ export default defineConfig({
   test: {
     include: ["test/e2e/**/*.test.ts"],
     environment: "node",
-    testTimeout: 30000,
+    // cli-packaging runs multi-minute global installs; avoid worker RPC timeouts on Windows CI.
+    testTimeout: 120_000,
+    hookTimeout: 180_000,
+    // Parallel e2e files each call buildCli() → same dist/cli.js; serialize to prevent bundle races.
+    fileParallelism: false,
     reporters: ["verbose", "json", "html"],
     outputFile: {
       json: "test-reports/e2e/results.json",
