@@ -17,37 +17,46 @@ export type SemanticRole =
   | "muted"
   | "highlight"
   | "surface"
+  | "userBlock"
   | "text"
   | "border"
   | "panelTitle";
 
 export type Palette = Record<SemanticRole, string>;
 
+/** Canonical dark-theme hex tokens (Champ aurora: teal chrome, gold prompts). */
+export const CHAMP_DARK_HEX = {
+  accent: "#2EE6C5",
+  success: "#3DDC97",
+  warning: "#FFCA28",
+  error: "#FF6B7A",
+  muted: "#7A8A9E",
+  highlight: "#FFB84D",
+  surface: "#121820",
+  userBlock: "#1A2432",
+  text: "#E8EDF4",
+  border: "#2A3544",
+  panelTitle: "#5CE1E6",
+} as const satisfies Palette;
+
+/** Canonical light-theme hex tokens. */
+export const CHAMP_LIGHT_HEX = {
+  accent: "#0D9B86",
+  success: "#137A46",
+  warning: "#8A6D00",
+  error: "#C41E3A",
+  muted: "#5C6778",
+  highlight: "#C47A00",
+  surface: "#F5F7FA",
+  userBlock: "#E4EBF4",
+  text: "#121820",
+  border: "#C5CED9",
+  panelTitle: "#0D9B86",
+} as const satisfies Palette;
+
 export const PALETTES: Record<ThemeName, Palette> = {
-  dark: {
-    accent: "#7FB3FF",
-    success: "#5ED49A",
-    warning: "#F4C46B",
-    error: "#FF8A8A",
-    muted: "#AAB4C4",
-    highlight: "#D7B4FF",
-    surface: "#151A23",
-    text: "#F3F6FA",
-    border: "#3B4261",
-    panelTitle: "#9AD9F5",
-  },
-  light: {
-    accent: "#1558B0",
-    success: "#137A46",
-    warning: "#8A5A00",
-    error: "#B4232C",
-    muted: "#4B5563",
-    highlight: "#6D3FBF",
-    surface: "#FFFFFF",
-    text: "#16202E",
-    border: "#C4CCD8",
-    panelTitle: "#1558B0",
-  },
+  dark: { ...CHAMP_DARK_HEX },
+  light: { ...CHAMP_LIGHT_HEX },
 };
 
 /** Palette used when NO_COLOR is set: no SGR colour codes are emitted. */
@@ -59,6 +68,7 @@ export const NO_COLOR_PALETTE: Palette = {
   muted: "",
   highlight: "",
   surface: "",
+  userBlock: "",
   text: "",
   border: "",
   panelTitle: "",

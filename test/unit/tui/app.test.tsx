@@ -148,7 +148,7 @@ describe("Ink TUI", () => {
     await waitReady(view);
 
     // The composer keeps its own prompt rail; only transcript rows lose it.
-    expect(view.lastFrame() ?? "").toContain("┃");
+    expect(view.lastFrame() ?? "").toContain("▌");
     view.stdin.write("hello from the user");
     view.stdin.write("\r");
     await vi.waitFor(() => {
@@ -162,8 +162,8 @@ describe("Ink TUI", () => {
       rows.find((row) => row.includes("hello from the user")) ?? "";
     const assistantRow =
       rows.find((row) => row.includes("A direct answer.")) ?? "";
-    expect(userRow.trim()).toBe("hello from the user");
-    expect(assistantRow.trim()).toBe("A direct answer.");
+    expect(userRow).toContain("hello from the user");
+    expect(assistantRow).toContain("A direct answer.");
     expect(userRow).not.toContain("┃");
     expect(assistantRow).not.toContain("Agent ·");
   });
@@ -195,12 +195,12 @@ describe("Ink TUI", () => {
     const view = render(<App runtime={runtime()} />);
     const frame = view.lastFrame() ?? "";
     expect(frame.toLowerCase()).toContain("champ");
-    expect(frame).toContain("1 Chat");
+    expect(frame).toContain("[1 Chat]");
     expect(frame).toContain("2 Agents");
     expect(frame).toContain("3 Models");
     expect(frame).toContain("4 Settings");
     expect(frame).toContain("qwen3.5-4b");
-    expect(frame).toContain("›");
+    expect(frame).toContain("▌");
   });
 
   it("switches primary screens with the tab key", async () => {
@@ -414,7 +414,7 @@ describe("Ink TUI", () => {
     const view = render(<App runtime={adapter} />);
     await waitReady(view);
     const initial = view.lastFrame() ?? "";
-    expect(initial).toContain("┃");
+    expect(initial).toContain("▌");
     expect(initial).toContain("Plan");
     expect(initial).toContain("Qwen3-4B-Q4_K_M");
 

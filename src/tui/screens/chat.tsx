@@ -1,5 +1,6 @@
 import { Box, Text } from "../ink-style";
-import { layoutBreakpoint } from "../chrome";
+import { layoutBreakpoint, truncateWithEllipsis } from "../chrome";
+import { displayWidth } from "../display-width";
 import { allowTextStyle, type Palette } from "../theme";
 
 export function ChatComposer({
@@ -11,6 +12,7 @@ export function ChatComposer({
   busy,
   queuedCount,
   hint,
+  columns = 80,
 }: {
   palette: Palette;
   railColor: string;
@@ -25,28 +27,34 @@ export function ChatComposer({
   columns?: number;
 }) {
   const first = lines[0] ?? "";
+  const usable = Math.max(20, columns - 4);
+  const statusLeft = `${badge}${busy ? " · working…" : ""}${queuedCount > 0 ? ` · queued: ${queuedCount}` : ""}`;
+  const hintBudget = Math.max(12, usable - displayWidth(statusLeft) - 4);
+  const fittedHint = truncateWithEllipsis(hint, hintBudget);
+  const lineBudget = Math.max(12, usable - 4);
+  const fittedFirst =
+    first === ""
+      ? truncateWithEllipsis(placeholder, lineBudget)
+      : truncateWithEllipsis(first, lineBudget);
   return (
     <Box flexDirection="column" paddingX={1} marginTop={1}>
       <Text color={first === "" ? palette.muted : palette.text}>
         <Text bold={allowTextStyle()} color={railColor}>
-          {"┃ "}
+          {"▌ "}
         </Text>
-        <Text bold={allowTextStyle()} color={railColor}>
-          {"› "}
-        </Text>
-        {first === "" ? placeholder : first}
+        {fittedFirst}
       </Text>
       {lines.slice(1).map((line, index) => (
         <Text key={index} color={palette.text}>
-          <Text bold={allowTextStyle()} color={railColor}>
-            {"┃   "}
+          <Text bold={allowTextStyle()} color={palette.border}>
+            {"  "}
           </Text>
-          {line}
+          {truncateWithEllipsis(line, lineBudget)}
         </Text>
       ))}
       <Box justifyContent="space-between">
         <Box marginRight={1}>
-          <Text color={railColor}>{"┃ "}</Text>
+          <Text color={palette.border}>{"  "}</Text>
           <Text bold={allowTextStyle()} color={palette.accent}>
             {badge}
           </Text>
@@ -55,7 +63,7 @@ export function ChatComposer({
             <Text color={palette.warning}>{` · queued: ${queuedCount}`}</Text>
           )}
         </Box>
-        <Text color={palette.muted}>{hint}</Text>
+        <Text color={palette.muted}>{fittedHint}</Text>
       </Box>
     </Box>
   );

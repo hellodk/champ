@@ -17,16 +17,20 @@ describe("responsive workspace context rail (#356)", () => {
     expect(shouldShowContextRail(120, 28)).toBe(true);
     expect(chatTranscriptWidth(100)).toBe(96);
     expect(chatTranscriptWidth(120)).toBeGreaterThanOrEqual(80);
+    expect(chatTranscriptWidth(120, 20)).toBe(116);
+    expect(chatTranscriptWidth(120, 28)).toBe(82);
   });
   it("renders only supplied current-session context and changed-file summaries", () => {
     const view = render(
       <ContextRail
-        palette={paletteFor("dark", {})}
+        palette={paletteFor("dark", { NO_COLOR: "1" })}
         workspace="/work/champ"
         model="qwen3-coder"
         provider="ollama"
         route="local"
+        routingReason="healthy"
         permissionProfile="supervised"
+        yoloMode
         contextPercent={36}
         runningTasks={2}
         queuedTasks={1}
@@ -40,8 +44,8 @@ describe("responsive workspace context rail (#356)", () => {
       "champ",
       "qwen3-coder",
       "ollama",
-      "local",
-      "supervised",
+      "local (healthy)",
+      "supervised · yolo",
       "36%",
       "2 running",
       "3/4 healthy",
@@ -49,6 +53,7 @@ describe("responsive workspace context rail (#356)", () => {
     ])
       expect(frame).toContain(value);
     expect(frame).not.toContain("apiKey");
+    expect(frame).not.toMatch(/\u001b\[[0-9;]*m/);
     view.unmount();
   });
   it("handles empty optional values without errors", () => {

@@ -70,47 +70,118 @@ export interface HeaderLineInput {
   model: string;
 }
 
-/** Responsive header cells respecting <80 / 80-119 / 120+ breakpoints. */
-export function formatHeaderLine({
-  columns,
-  workspace,
-  mode,
-  busy,
-  model,
-}: HeaderLineInput): { left: string; right: string } {
-  const bp = layoutBreakpoint(columns);
-  const usable = Math.max(20, columns - 2);
-  const stateLabel = busy ? "working" : "connected";
+export const HEADER_SEP = " · ";
+
+export interface HeaderChrome {
+  brand: string;
+  workspace: string;
+  mode: string;
+  stateLabel: string;
+  busy: boolean;
+  model: string;
+}
+
+function workspaceBasename(workspace: string): string {
+  const parts = workspace.replace(/\\/g, "/").split("/").filter(Boolean);
+  return parts[parts.length - 1] ?? workspace;
+}
+
+/** Structured header fields for coloured chrome rendering. */
+export function formatHeaderChrome(input: HeaderLineInput): HeaderChrome {
+  const bp = layoutBreakpoint(input.columns);
+  const usable = Math.max(20, input.columns - 2);
+  const stateLabel = input.busy ? "working" : "connected";
   if (bp === "compact") {
-    const right = columns >= 56 ? "champ" : "";
-    const leftBudget = right ? Math.max(12, usable - stringCellWidth(right) - 2) : usable;
-    const left = truncateWithEllipsis(
-      `${model} · ${mode} · ● ${stateLabel}`,
-      leftBudget,
-    );
-    return { left, right };
+    const modelBudget = Math.max(8, usable - 24);
+    return {
+      brand: "champ",
+      workspace: "",
+      mode: input.mode,
+      stateLabel,
+      busy: input.busy,
+      model: truncateWithEllipsis(input.model, modelBudget),
+    };
   }
-  // Session IDs are generated identifiers, not useful orientation in the
-  // persistent chrome. The Sessions screen exposes human-readable labels.
-  const rightRaw = model;
   const rightBudget = Math.max(
     12,
     Math.floor(usable * (bp === "wide" ? 0.35 : 0.38)),
   );
-  const right = truncateWithEllipsis(rightRaw, rightBudget);
-  const leftBudget = Math.max(16, usable - stringCellWidth(right) - 2);
+  const model = truncateWithEllipsis(input.model, rightBudget);
+  const leftBudget = Math.max(16, usable - stringCellWidth(model) - 2);
   const wsBudget = Math.max(
     10,
     Math.min(
       bp === "wide" ? 48 : 30,
-      leftBudget - stringCellWidth(mode) - stringCellWidth(stateLabel) - 13,
+      leftBudget -
+        stringCellWidth(input.mode) -
+        stringCellWidth(stateLabel) -
+        stringCellWidth("champ") -
+        HEADER_SEP.length * 3 -
+        4,
     ),
   );
+  return {
+    brand: "champ",
+    workspace: truncateWithEllipsis(
+      workspaceBasename(input.workspace),
+      wsBudget,
+    ),
+    mode: input.mode,
+    stateLabel,
+    busy: input.busy,
+    model,
+  };
+}
+
+/** Responsive header cells respecting <80 / 80-119 / 120+ breakpoints. */
+export function formatHeaderLine(input: HeaderLineInput): {
+  left: string;
+  right: string;
+} {
+  const chrome = formatHeaderChrome(input);
+  const bp = layoutBreakpoint(input.columns);
+  if (bp === "compact") {
+    const right = input.columns >= 56 ? chrome.brand : "";
+    const left = truncateWithEllipsis(
+      `${chrome.model}${HEADER_SEP}${chrome.mode}${HEADER_SEP}● ${chrome.stateLabel}`,
+      right
+        ? Math.max(12, input.columns - 2 - stringCellWidth(right) - 2)
+        : Math.max(12, input.columns - 2),
+    );
+    return { left, right };
+  }
   const left = truncateWithEllipsis(
-    `champ  ${truncateWithEllipsis(workspace, wsBudget)}  ${mode}  ● ${stateLabel}`,
-    leftBudget,
+    [
+      chrome.brand,
+      chrome.workspace,
+      chrome.mode,
+      `● ${chrome.stateLabel}`,
+    ].join(HEADER_SEP),
+    Math.max(
+      16,
+      input.columns -
+        2 -
+        stringCellWidth(chrome.model) -
+        (chrome.model ? 2 : 0),
+    ),
   );
-  return { left, right };
+  return { left, right: chrome.model };
+}
+
+/** Full-width section divider between chrome regions. */
+export function sectionRule(columns: number): string {
+  const width = Math.max(0, columns - 2);
+  return "─".repeat(width);
+}
+
+/** Active tab uses brackets; inactive tabs stay plain. */
+export function formatTabLabel(
+  index: number,
+  label: string,
+  active: boolean,
+): string {
+  const body = `${index + 1} ${label}`;
+  return active ? `[${body}]` : ` ${body} `;
 }
 
 export interface ResponsiveFooterInput {
@@ -221,6 +292,6 @@ export type SetupField =
 
 /** Secret fields are masked in the wizard without mutating the draft. */
 export function formatSetupValue(field: SetupField, value: string): string {
-  if (field === "apiKey") return "•".repeat(value.length);
+  if (field === "apiKey") return "•".repeat(Array.from(value).length);
   return value;
 }

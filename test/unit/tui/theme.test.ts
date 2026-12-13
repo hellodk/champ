@@ -1,5 +1,7 @@
 import { describe, expect, it } from "vitest";
 import {
+  CHAMP_DARK_HEX,
+  CHAMP_LIGHT_HEX,
   contrastRatio,
   osc11ReplyComplete,
   osc11ReplyEnd,
@@ -10,6 +12,11 @@ import {
 } from "@/tui/theme";
 
 describe("TUI theme roles", () => {
+  it("keeps canonical hex tokens as the palette source of truth", () => {
+    expect(PALETTES.dark).toEqual(CHAMP_DARK_HEX);
+    expect(PALETTES.light).toEqual(CHAMP_LIGHT_HEX);
+  });
+
   it("parses an OSC 11 background reply", () => {
     expect(parseOsc11Response("\u001b]11;rgb:0000/0000/0000\u001b\\")).toBe(
       "dark",
@@ -69,6 +76,9 @@ describe("TUI theme roles", () => {
       expect(
         contrastRatio(palette.error, palette.surface),
       ).toBeGreaterThanOrEqual(3);
+      expect(
+        contrastRatio(palette.text, palette.userBlock),
+      ).toBeGreaterThanOrEqual(4.5);
     },
   );
 });
