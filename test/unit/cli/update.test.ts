@@ -683,6 +683,36 @@ describe("released tarball updates", () => {
     }
   });
 
+  it("builds from default branch with commit messaging when release version matches but HEAD moved", async () => {
+    const h = makeHarness({
+      publicKeyPem,
+      installedVersion: "2.2.0",
+      installedCommit: "1111111abcdef1234567890abcdef1234567890ab",
+      remoteSha: "9999999abcdef1234567890abcdef1234567890ab",
+      remoteVersion: "2.2.0",
+    });
+    const release = signedReleaseFetch("2.2.0", key);
+    try {
+      const code = await runUpdateCommand(
+        { check: false, force: false },
+        { ...h.deps, fetchFn: release.fetchFn },
+      );
+      expect(code, h.err.join("")).toBe(0);
+      expect(h.err.join("")).toContain(
+        "published release matches 2.2.0; checking default branch for newer commits",
+      );
+      expect(h.err.join("")).toContain(
+        "[champ] updating champ 2.2.0: 1111111 -> 9999999",
+      );
+      expect(h.out.join("")).toContain(
+        "Updated champ 2.2.0 (1111111 -> 9999999).",
+      );
+      expect(h.out.join("")).not.toContain("2.2.0 -> 2.2.0");
+    } finally {
+      h.cleanup();
+    }
+  });
+
   it("rolls back if installed champ binary is missing or reports non-exact version match", async () => {
     const missingBin = makeHarness({
       publicKeyPem,

@@ -921,6 +921,9 @@ export async function runUpdateCommand(
   // Stable updates install the exact artifact built and published by CI.
   // An explicit --ref is the edge channel: build the requested git ref locally.
   let matchedReleaseTag: string | null = null;
+  const installedCommitLabel =
+    currentCommit !== "unknown" ? currentCommit.slice(0, 7) : undefined;
+  let releaseSameVersion = false;
   if (options.ref === undefined) {
     const githubRepo = parseGithubRepo(repoUrl);
     if (githubRepo) {
@@ -950,9 +953,12 @@ export async function runUpdateCommand(
 
       const sameVersion =
         target !== null && compareSemver(target.version, currentVersion) === 0;
+      releaseSameVersion = sameVersion;
 
       if (target) {
-        stderr(`champ: installed ${currentVersion}\n`);
+        stderr(
+          `champ: installed ${currentVersion}${installedCommitLabel ? ` (${installedCommitLabel})` : ""}\n`,
+        );
         stderr(`champ: latest    ${target.version} (${target.tag})\n`);
       }
 
@@ -1046,9 +1052,11 @@ export async function runUpdateCommand(
       }
 
       stderr(
-        target
-          ? "[champ] no newer published CLI tarball; checking default branch...\n"
-          : "[champ] no published CLI tarball; building from default branch...\n",
+        target && releaseSameVersion
+          ? `[champ] published release matches ${target.version}; checking default branch for newer commits...\n`
+          : target
+            ? "[champ] no newer published CLI tarball; checking default branch...\n"
+            : "[champ] no published CLI tarball; building from default branch...\n",
       );
     }
   }
@@ -1067,9 +1075,11 @@ export async function runUpdateCommand(
   }
 
   const targetRef = options.ref ?? "HEAD";
-  stderr(
-    `champ: installed ${currentVersion}${currentCommit !== "unknown" ? ` (${currentCommit.slice(0, 7)})` : ""}\n`,
-  );
+  if (!matchedReleaseTag) {
+    stderr(
+      `champ: installed ${currentVersion}${installedCommitLabel ? ` (${installedCommitLabel})` : ""}\n`,
+    );
+  }
 
   let remoteFullSha = "";
   try {
@@ -1179,12 +1189,15 @@ export async function runUpdateCommand(
       return 0;
     }
 
+    const commitOnlyUpdate = versionCmp === 0 && commitKnown && !sameCommit;
     const reinstalling =
       options.force && versionCmp === 0 && (sameCommit || !commitKnown);
     stderr(
       reinstalling
         ? `[champ] reinstalling champ ${targetVersion} (${headShort})...\n`
-        : `[champ] updating champ: ${currentVersion} -> ${targetVersion} (${headShort})...\n`,
+        : commitOnlyUpdate
+          ? `[champ] updating champ ${targetVersion}: ${installedCommitLabel} -> ${headShort}...\n`
+          : `[champ] updating champ: ${currentVersion} -> ${targetVersion} (${headShort})...\n`,
     );
     try {
       const pnpm = resolvePnpmCommand(exec, cloneDir);
@@ -1241,7 +1254,9 @@ export async function runUpdateCommand(
     stdout(
       reinstalling
         ? `Reinstalled champ ${targetVersion} (${headShort}).\n`
-        : `Updated champ: ${currentVersion} -> ${targetVersion}.\n`,
+        : commitOnlyUpdate
+          ? `Updated champ ${targetVersion} (${installedCommitLabel} -> ${headShort}).\n`
+          : `Updated champ: ${currentVersion} -> ${targetVersion}.\n`,
     );
     return 0;
   } finally {
