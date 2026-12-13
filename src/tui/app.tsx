@@ -102,6 +102,7 @@ import {
   approvalHintForPolicy,
   formatHeaderChrome,
   formatHeaderLine,
+  formatVersionLabel,
   formatTabLabel,
   HEADER_SEP,
   sectionRule,
@@ -3308,7 +3309,9 @@ export function App({
     mode: formatModeBadge(activeMode).toLowerCase(),
     verbosity: state.transcriptConfig.verbosity,
     contextPercent: state.context.limit > 0 ? budget.percent : 0,
+    version: runtime.header.version,
   });
+  const versionLabel = formatVersionLabel(runtime.header.version);
   return (
     <Box flexDirection="column" height="100%" width="100%">
       <Box justifyContent="space-between" paddingX={1}>
@@ -3319,6 +3322,12 @@ export function App({
             <Text bold color={palette.accent}>
               {headerChrome.brand}
             </Text>
+            {versionLabel ? (
+              <>
+                <Text color={palette.muted}>{HEADER_SEP}</Text>
+                <Text color={palette.muted}>{versionLabel}</Text>
+              </>
+            ) : null}
             {headerChrome.workspace ? (
               <>
                 <Text color={palette.muted}>{HEADER_SEP}</Text>
@@ -3828,6 +3837,13 @@ export function App({
 }
 
 export async function runTui(runtime: TuiRuntime): Promise<void> {
+  if (!runtime.header.version || runtime.header.version === "unknown") {
+    const { readPackageVersion } = await import("../package-version");
+    runtime.header = {
+      ...runtime.header,
+      version: readPackageVersion(__dirname),
+    };
+  }
   const restoreConsole = installTuiConsoleInterceptor();
   // Alternate screen buffer (\x1b[?1049h). Terminal mouse capture is opt-in
   // via CHAMP_TUI_MOUSE=1 so that terminals preserve native text selection and

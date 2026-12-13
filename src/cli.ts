@@ -31,6 +31,7 @@
 import "./utils/ensure-cwd";
 import * as fs from "fs";
 import * as path from "path";
+import { readPackageVersion } from "./package-version";
 import { createInterface, type Interface as Readline } from "readline";
 import { format } from "util";
 import {
@@ -197,24 +198,9 @@ const REPL_EOF = Symbol("repl-eof");
 /** Marker pushed when the user interrupts (Ctrl-C) while idle. */
 const REPL_INTERRUPT = Symbol("repl-interrupt");
 
-/**
- * Version reported by --version and the REPL banner. Read from the package
- * manifest next to dist/cli.js rather than inlined at build time, so the
- * bundle does not carry the whole extension manifest with it.
- */
+/** Version for --version, REPL banner, and TUI header (from package.json). */
 function cliVersion(): string {
-  try {
-    const manifest = path.join(__dirname, "..", "package.json");
-    const raw = fs.readFileSync(manifest, "utf8");
-    const parsed: unknown = JSON.parse(raw);
-    const version =
-      parsed && typeof parsed === "object"
-        ? (parsed as { version?: unknown }).version
-        : undefined;
-    return typeof version === "string" ? version : "unknown";
-  } catch {
-    return "unknown";
-  }
+  return readPackageVersion(__dirname);
 }
 
 /**

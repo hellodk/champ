@@ -14,7 +14,7 @@ vi.mock("@/tui/clipboard", async () => {
 function runtime(overrides: Partial<TuiRuntime> = {}): TuiRuntime {
   return {
     header: {
-      version: "2.0.2",
+      version: "2.12.0",
       model: "qwen3.5-4b",
       workspace: "/repo",
       sessionId: "sess_1",

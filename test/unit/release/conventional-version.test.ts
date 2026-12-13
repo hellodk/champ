@@ -68,7 +68,11 @@ describe("conventional-commit release versioning", () => {
 
   it("keeps CLI and extension on a single manifest version", () => {
     const cli = fs.readFileSync("src/cli.ts", "utf8");
-    expect(cli).toContain('path.join(__dirname, "..", "package.json")');
+    const pkgVersion = fs.readFileSync("src/package-version.ts", "utf8");
+    expect(cli).toContain("readPackageVersion(__dirname)");
+    expect(pkgVersion).toContain(
+      'path.join(bundleDirname, "..", "package.json")',
+    );
     expect(cli).not.toMatch(/version:\s*["']\d+\.\d+\.\d+["']/);
   });
 });
