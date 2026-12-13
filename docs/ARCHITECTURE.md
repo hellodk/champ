@@ -142,7 +142,7 @@ Neither `dist/extension.js` nor `dist/cli.js` embeds a browser runtime. Playwrig
 | Repeatable org workflows | Skills + `.champ/rules/` | One-off giant prompts |
 | Block dangerous commands | Hooks + permission profiles | Trusting model refusals |
 | Live language truth in VS Code | `src/lsp/vscode-lsp-tools.ts` (`vscode.execute*`) | Spawning duplicate language servers in IDE |
-| Headless CI / TUI without VS Code | `.champ/lsp.yaml` pool (planned) or MCP-wrapped LSP | Assuming symbol index == compiler |
+| Headless CI / TUI without VS Code | `.champ/lsp.yaml` JSON-RPC pool (A2) or MCP-wrapped LSP | Assuming symbol index == compiler |
 
 LSP tool contracts: `src/lsp/tool-contracts.ts`. Roadmap: `docs/plans/CODING_INTELLIGENCE_PLATFORM_PLAN.md`.
 

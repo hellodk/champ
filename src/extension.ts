@@ -29,6 +29,7 @@ import { createFileTool } from "./tools/create-file";
 import { deleteFileTool } from "./tools/delete-file";
 import { listDirectoryTool } from "./tools/list-directory";
 import { runTerminalTool } from "./tools/run-terminal";
+import { terminalJobTools } from "./tools/terminal-jobs";
 import { grepSearchTool } from "./tools/grep-search";
 import { fileSearchTool } from "./tools/file-search";
 import { createFetchUrlTool } from "./tools/fetch-url";
@@ -347,6 +348,9 @@ export async function activate(
   toolRegistry.register(deleteFileTool);
   toolRegistry.register(listDirectoryTool);
   toolRegistry.register(runTerminalTool);
+  for (const jobTool of terminalJobTools) {
+    toolRegistry.register(jobTool);
+  }
   toolRegistry.register(grepSearchTool);
   toolRegistry.register(fileSearchTool);
   toolRegistry.register(generateDiagramTool);

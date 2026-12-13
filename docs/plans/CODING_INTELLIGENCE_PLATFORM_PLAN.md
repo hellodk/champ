@@ -8,8 +8,8 @@ Product plan for **LSP-native intelligence**, **terminal execution**, **extensib
 |-------|--------|--------|----------|
 | LSP | **A0** tool contract | **Done** | `src/lsp/tool-contracts.ts`, `test/unit/lsp/tool-contracts.test.ts` |
 | LSP | A1 VS Code adapter | **Done** | `src/lsp/vscode-lsp-tools.ts` (extension registry) |
-| LSP | A2 headless pool | Not started | `.champ/lsp.yaml` sketch below |
-| Terminal | B1 background jobs | Not started | — |
+| LSP | A2 headless pool | **Shipped (initial)** | `.champ/lsp.yaml` + default TS/py |
+| Terminal | B1 background jobs | **Shipped** | `.champ/jobs/` persistence |
 | Extensibility | C1 integration matrix | **Done** | `docs/ARCHITECTURE.md` + table in [C.1](#c1-current-assets) |
 | TUI copy | Mode/tab labels | **Done** | primary tab **Tasks** (not “Agents”); default mode badge **Auto** |
 
