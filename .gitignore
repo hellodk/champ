@@ -21,5 +21,6 @@ test-reports/
 .worktrees/
 /champ-*.sh
 external-fixes
-# Local-only scratch copies of external-implementation (tracked tree is in git)
-external-implementation/local/
+# Local-only external implementation artifacts and notes
+/external-implementation/
+/external_implementation/

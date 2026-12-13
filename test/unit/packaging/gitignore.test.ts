@@ -6,10 +6,14 @@ const ROOT = path.resolve(__dirname, "../../..");
 
 describe("repository-local helper script ignore rule (#361)", () => {
   it("ignores root champ-*.sh files without ignoring arbitrary shell scripts", () => {
-    const rules = readFileSync(path.join(ROOT, ".gitignore"), "utf8").split(/\r?\n/);
+    const rules = readFileSync(path.join(ROOT, ".gitignore"), "utf8").split(
+      /\r?\n/,
+    );
     expect(rules).toContain("/champ-*.sh");
     expect(rules).not.toContain("*.sh");
     expect(rules).toContain(".worktrees/");
     expect(rules).toContain("node_modules/");
+    expect(rules).toContain("/external-implementation/");
+    expect(rules).toContain("/external_implementation/");
   });
 });
