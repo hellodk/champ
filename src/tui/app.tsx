@@ -65,7 +65,6 @@ import {
 } from "./palette";
 import { type PlanStepInput } from "./plan";
 import { type RecoverySnapshot } from "./recovery";
-import { toolDetailLines } from "./tool-events";
 import type { ToolPreview } from "../tools/types";
 import type { TuiConfigEntry, TuiRuntime, TuiTeamRunSummary } from "./runtime";
 import { dedupeEndpointSummaries, resolveTuiSelection } from "./endpoints";
@@ -89,6 +88,7 @@ import {
   truncateSingleLine as truncate,
 } from "./chrome";
 import { AgentsScreen } from "./screens/agents";
+import { ToolActivityCard } from "./screens/tool-activity-card";
 import { ApprovalPanel } from "./screens/approval";
 import { ChatComposer, chatHint, chatPlaceholder } from "./screens/chat";
 import {
@@ -531,6 +531,8 @@ export function App({
   });
 
   const [detailsOpen, setDetailsOpen] = useState(false);
+  const [toolDetailsExpanded, setToolDetailsExpanded] = useState(false);
+  useEffect(() => { setToolDetailsExpanded(false); }, [state.inspectedToolId]);
   const [diagLogs, setDiagLogs] = useState<readonly TuiDiagnosticLogEntry[]>(
     () => getTuiDiagnosticsLogs(),
   );
@@ -2699,7 +2701,9 @@ export function App({
         return;
       }
       if (key.ctrl && input === "e") {
-        if (latestActivityGroupId(state.turns)) {
+        if (state.inspectedToolId) {
+          setToolDetailsExpanded((expanded) => !expanded);
+        } else if (latestActivityGroupId(state.turns)) {
           dispatch({ type: "activity/toggle-latest" });
         } else {
           setDetailsOpen((prev) => !prev);
@@ -3404,9 +3408,6 @@ export function App({
   const inspectedToolRecord = state.inspectedToolId
     ? state.toolRecords[state.inspectedToolId]
     : undefined;
-  const toolDetails = inspectedToolRecord
-    ? toolDetailLines(inspectedToolRecord, 1200)
-    : [];
   const activeTabId = state.sessionTabs[state.activeSessionTab];
   const activeGroup = primaryGroupFor(state.screen);
   const breakpoint = layoutBreakpoint(termSize.columns);
@@ -3514,14 +3515,7 @@ export function App({
               title="Tool detail (Ctrl-E / Esc to close)"
               palette={palette}
             >
-              {toolDetails.map((line) => (
-                <Box key={line.label} flexDirection="column">
-                  <Text bold color={palette.accent}>
-                    {line.label}
-                  </Text>
-                  <Text color={palette.text}>{line.value || "(empty)"}</Text>
-                </Box>
-              ))}
+              <ToolActivityCard record={inspectedToolRecord} palette={palette} maxFieldChars={1200} expanded={toolDetailsExpanded} />
             </Panel>
           )}
           {!inspectedToolRecord && detailsOpen && (
