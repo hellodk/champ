@@ -4,6 +4,7 @@
  * Keeping transitions here makes the user interface testable without a
  * terminal and gives every screen one shared source of truth.
  */
+import { filterSessions } from "../session/search";
 import {
   categorizeTool,
   DEFAULT_TRANSCRIPT_CONFIG,
@@ -1315,24 +1316,34 @@ export function tuiReducer(state: TuiState, action: TuiAction): TuiState {
         autoFollow: true,
         unseen: 0,
       };
-    case "sessions/set":
+    case "sessions/set": {
+      const visibleCount = filterSessions(
+        action.sessions,
+        state.sessionFilter,
+      ).length;
       return {
         ...state,
         sessions: action.sessions,
         sessionCursor: Math.min(
           state.sessionCursor,
-          Math.max(0, action.sessions.length - 1),
+          Math.max(0, visibleCount - 1),
         ),
       };
-    case "sessions/cursor":
+    }
+    case "sessions/cursor": {
+      const visibleCount = filterSessions(
+        state.sessions,
+        state.sessionFilter,
+      ).length;
       return {
         ...state,
         sessionCursor: clampIndex(
           state.sessionCursor,
           action.delta,
-          state.sessions.length,
+          visibleCount,
         ),
       };
+    }
     case "sessions/filter":
       return { ...state, sessionFilter: action.value, sessionCursor: 0 };
     case "reviews/set":

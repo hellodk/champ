@@ -1,12 +1,17 @@
 import { Box, Text } from "../ink-style";
 import type { OperationalStatusSnapshot } from "../../observability/operational-status";
 import { formatSetupValue, truncateSingleLine } from "../chrome";
+import {
+  availableListRows,
+  clampListCursor,
+  computeListViewport,
+  visibleSlice,
+} from "../list-viewport";
 import { modelLabel } from "../model-picker";
 import type { EndpointSummary, SetupDraft } from "../state";
 import { cursorSegments } from "../text-edit";
 import type { Palette } from "../theme";
 import { OnboardingScreen, type OnboardingViewState } from "./onboarding";
-import { computeListViewport } from "../list-viewport";
 
 export const SETUP_FIELDS = [
   "name",
@@ -41,7 +46,7 @@ export interface ModelsScreenProps {
   setupField: SetupField;
   setupCursor: number;
   columns: number;
-  availableRows?: number;
+  rows?: number;
 }
 
 /** Models and provider endpoints screen, including model picker and endpoint setup. */
@@ -63,12 +68,30 @@ export function ModelsScreen({
   setupField,
   setupCursor,
   columns,
-  availableRows = 12,
+  rows,
 }: ModelsScreenProps) {
-  const endpointViewport = computeListViewport(endpoints.length, cursor, Math.max(1, availableRows - 4));
-  const pageEndpoints = endpoints.slice(endpointViewport.start, endpointViewport.end);
-  const modelViewport = computeListViewport(filteredModels.length, modelPicker.cursor, Math.min(12, Math.max(1, availableRows - 4)));
-  const pageModels = filteredModels.slice(modelViewport.start, modelViewport.end);
+  const rowBudget = Math.max(20, columns - 6);
+  const clampedCursor = clampListCursor(cursor, endpoints.length);
+  const endpointViewport = computeListViewport({
+    totalItems: endpoints.length,
+    selectedIndex: clampedCursor,
+    availableRows: availableListRows(
+      rows,
+      modelPicker.open || setup.open ? 18 : 11,
+      3,
+    ),
+  });
+  const endpointSlice = visibleSlice(endpoints, endpointViewport);
+  const clampedPickerCursor = clampListCursor(
+    modelPicker.cursor,
+    filteredModels.length,
+  );
+  const pickerViewport = computeListViewport({
+    totalItems: filteredModels.length,
+    selectedIndex: clampedPickerCursor,
+    availableRows: Math.min(12, availableListRows(rows, 14, 4)),
+  });
+  const pickerSlice = visibleSlice(filteredModels, pickerViewport);
   const activeEp = endpoints.find((ep) => ep.id === selectedEndpointId);
   const activeModelText = selectedModel
     ? modelLabel(selectedModel)
@@ -105,36 +128,55 @@ export function ModelsScreen({
               No providers configured. Press W for onboarding or A to add one.
             </Text>
           ) : (
-            pageEndpoints.map((item: EndpointSummary, offset) => {
-              const index = endpointViewport.start + offset;
-              const active = index === cursor;
-              const itemModel =
-                item.id === selectedEndpointId
-                  ? (selectedModel ?? item.models[0])
-                  : item.models[0];
-              return (
-                <Box key={item.id} flexDirection="column" marginTop={1}>
-                  <Text
-                    bold={active}
-                    color={active ? palette.accent : palette.text}
-                  >
-                    {`${active ? "▸" : " "} ${item.name} (${item.provider})`}
-                  </Text>
-                  <Text color={palette.muted}>
-                    {`  ${truncateSingleLine(item.baseUrl, 54)} · ${itemModel ? modelLabel(itemModel) : "no models"}`}
-                  </Text>
-                  {item.id === selectedEndpointId &&
-                    selectedModel &&
-                    !item.models.includes(selectedModel) && (
-                      <Text
-                        color={palette.warning}
-                      >{`  ⚠ assigned model missing: ${selectedModel}`}</Text>
-                    )}
-                </Box>
-              );
-            })
+            <>
+              {endpointViewport.hasAbove && (
+                <Text color={palette.muted}>
+                  {`↑ ${endpointViewport.aboveCount} more above`}
+                </Text>
+              )}
+              {endpointSlice.map(({ item, index }) => {
+                const active = index === clampedCursor;
+                const itemModel =
+                  item.id === selectedEndpointId
+                    ? (selectedModel ?? item.models[0])
+                    : item.models[0];
+                return (
+                  <Box key={item.id} flexDirection="column" marginTop={1}>
+                    <Text
+                      bold={active}
+                      color={active ? palette.accent : palette.text}
+                    >
+                      {truncateSingleLine(
+                        `${active ? "▸" : " "} ${item.name} (${item.provider})`,
+                        rowBudget,
+                      )}
+                    </Text>
+                    <Text color={palette.muted}>
+                      {truncateSingleLine(
+                        `  ${truncateSingleLine(item.baseUrl, Math.min(54, Math.max(16, rowBudget - 20)))} · ${itemModel ? modelLabel(itemModel) : "no models"}`,
+                        rowBudget,
+                      )}
+                    </Text>
+                    {item.id === selectedEndpointId &&
+                      selectedModel &&
+                      !item.models.includes(selectedModel) && (
+                        <Text color={palette.warning}>
+                          {truncateSingleLine(
+                            `  ⚠ assigned model missing: ${selectedModel}`,
+                            rowBudget,
+                          )}
+                        </Text>
+                      )}
+                  </Box>
+                );
+              })}
+              {endpointViewport.hasBelow && (
+                <Text color={palette.muted}>
+                  {`↓ ${endpointViewport.belowCount} more below`}
+                </Text>
+              )}
+            </>
           )}
-          {endpoints.length > pageEndpoints.length && <Text color={palette.muted}>{`Endpoints ${endpointViewport.start + 1}-${endpointViewport.end} of ${endpoints.length}`}</Text>}
           {modelPicker.open && endpoint && (
             <Box
               flexDirection="column"
@@ -149,9 +191,13 @@ export function ModelsScreen({
               <Text color={palette.muted}>
                 {`filter: ${modelPicker.filter || "(type to filter)"} · 1-9 quick pick · ↑↓ · Enter select · I details · M manual · Esc clear`}
               </Text>
-              {pageModels.map((model, offset) => {
-                const index = modelViewport.start + offset;
-                const selected = index === modelPicker.cursor;
+              {pickerViewport.hasAbove && (
+                <Text color={palette.muted}>
+                  {`↑ ${pickerViewport.aboveCount} more above`}
+                </Text>
+              )}
+              {pickerSlice.map(({ item: model, index }) => {
+                const selected = index === clampedPickerCursor;
                 const active =
                   endpoint.id === selectedEndpointId && model === selectedModel;
                 const detail = endpoint.modelDetails?.[model];
@@ -161,17 +207,27 @@ export function ModelsScreen({
                       bold={selected}
                       color={selected ? palette.accent : palette.text}
                     >
-                      {`${selected ? "▸" : " "} ${index + 1}. ${modelLabel(model)}${active ? " ✓" : ""}`}
+                      {truncateSingleLine(
+                        `${selected ? "▸" : " "} ${index + 1}. ${modelLabel(model)}${active ? " ✓" : ""}`,
+                        Math.max(18, rowBudget - 2),
+                      )}
                     </Text>
                     {modelDetailsInspect && detail && (
                       <Text color={palette.muted}>
-                        {`    pinned=${detail.pinned ? "yes" : "no"} ctx=${detail.context ?? "unknown"} evidence=${detail.evidence ?? "none"} status=${detail.status ?? "unknown"}`}
+                        {truncateSingleLine(
+                          `    pinned=${detail.pinned ? "yes" : "no"} ctx=${detail.context ?? "unknown"} evidence=${detail.evidence ?? "none"} status=${detail.status ?? "unknown"}`,
+                          Math.max(18, rowBudget - 2),
+                        )}
                       </Text>
                     )}
                   </Box>
                 );
               })}
-              {filteredModels.length > pageModels.length && <Text color={palette.muted}>{`Models ${modelViewport.start + 1}-${modelViewport.end} of ${filteredModels.length}`}</Text>}
+              {pickerViewport.hasBelow && (
+                <Text color={palette.muted}>
+                  {`↓ ${pickerViewport.belowCount} more below`}
+                </Text>
+              )}
               {filteredModels.length === 0 && (
                 <Text color={palette.warning}>No matching models.</Text>
               )}

@@ -89,7 +89,7 @@ import {
 } from "./chrome";
 import { AgentsScreen } from "./screens/agents";
 import { ToolActivityCard } from "./screens/tool-activity-card";
-import { ContextRail } from "./screens/context-rail";
+import { ContextRail, shouldShowContextRail } from "./screens/context-rail";
 import { ApprovalPanel } from "./screens/approval";
 import { ChatComposer, chatHint, chatPlaceholder } from "./screens/chat";
 import {
@@ -3456,7 +3456,10 @@ export function App({
   const activeTabId = state.sessionTabs[state.activeSessionTab];
   const activeGroup = primaryGroupFor(state.screen);
   const breakpoint = layoutBreakpoint(termSize.columns);
-  const showContextRail = breakpoint === "wide" && (termSize.rows ?? 40) >= 28;
+  const showContextRail = shouldShowContextRail(
+    termSize.columns,
+    termSize.rows ?? 40,
+  );
   const tabLabels = layoutTabs(
     PRIMARY_GROUPS.map((group) => group.label),
     termSize.columns,
@@ -3617,6 +3620,7 @@ export function App({
                 palette={palette}
                 maxFieldChars={1200}
                 expanded={toolDetailsExpanded}
+                columns={termSize.columns}
               />
             </Panel>
           )}
@@ -3732,7 +3736,7 @@ export function App({
             setupField={setupField}
             setupCursor={setupCursor}
             columns={termSize.columns}
-            availableRows={listAvailableRows}
+            rows={termSize.rows}
           />
         </Panel>
       )}
@@ -3782,7 +3786,7 @@ export function App({
             sessionFilter={state.sessionFilter}
             sessionCursor={state.sessionCursor}
             columns={termSize.columns}
-            availableRows={listAvailableRows}
+            rows={termSize.rows}
           />
         </Panel>
       )}
@@ -3793,7 +3797,7 @@ export function App({
             palette={palette}
             reviews={state.reviews}
             reviewCursor={state.reviewCursor}
-            availableRows={listAvailableRows}
+            rows={termSize.rows}
           />
         </Panel>
       )}
@@ -3808,7 +3812,7 @@ export function App({
             sessionExecutions={state.sessionExecutions}
             teamRuns={teamRuns}
             columns={termSize.columns}
-            availableRows={listAvailableRows}
+            rows={termSize.rows}
           />
         </Panel>
       )}
@@ -3818,8 +3822,8 @@ export function App({
           <PlanScreen
             palette={palette}
             plan={state.plan}
-            availableRows={listAvailableRows}
-            selectedIndex={taskCursor}
+            rows={termSize.rows}
+            columns={termSize.columns}
           />
         </Panel>
       )}
@@ -3835,7 +3839,7 @@ export function App({
             operationalStatus={state.operationalStatus}
             diagLogs={diagLogs}
             columns={termSize.columns}
-            availableRows={listAvailableRows}
+            rows={termSize.rows}
           />
         </Panel>
       )}
@@ -3846,7 +3850,7 @@ export function App({
             palette={palette}
             usage={state.usage}
             taskCursor={taskCursor}
-            availableRows={listAvailableRows}
+            rows={termSize.rows}
           />
         </Panel>
       )}
@@ -3859,7 +3863,7 @@ export function App({
             mcpCursor={mcpCursor}
             mcpInspected={mcpInspected}
             columns={termSize.columns}
-            availableRows={listAvailableRows}
+            rows={termSize.rows}
           />
         </Panel>
       )}

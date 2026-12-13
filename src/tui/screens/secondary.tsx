@@ -12,6 +12,12 @@ import {
   type UsageRecord,
 } from "../insights";
 import { mcpSummary, type McpServerStatus } from "../mcp";
+import {
+  availableListRows,
+  clampListCursor,
+  computeListViewport,
+  visibleSlice,
+} from "../list-viewport";
 import { planProgress, type PlanStep } from "../plan";
 import {
   canRedo,
@@ -23,7 +29,6 @@ import { sessionLineage } from "../session-ops";
 import type { TuiReviewSummary, TuiSessionSummary } from "../state";
 import type { Palette } from "../theme";
 import { OperationalTelemetrySummary } from "./diagnostics";
-import { computeListViewport } from "../list-viewport";
 
 export interface SessionsScreenProps {
   palette: Palette;
@@ -35,7 +40,7 @@ export interface SessionsScreenProps {
   sessionFilter: string;
   sessionCursor: number;
   columns: number;
-  availableRows?: number;
+  rows?: number;
 }
 
 /** Sessions list, tabs, lineage, and filter view. */
@@ -49,15 +54,24 @@ export function SessionsScreen({
   sessionFilter,
   sessionCursor,
   columns,
-  availableRows = 12,
+  rows,
 }: SessionsScreenProps) {
-  const listViewport = computeListViewport(visibleSessions.length, sessionCursor, Math.max(1, availableRows - 4));
-  const pageSessions = visibleSessions.slice(listViewport.start, listViewport.end);
+  const rowBudget = Math.max(20, columns - 6);
+  const clampedCursor = clampListCursor(sessionCursor, visibleSessions.length);
+  const viewport = computeListViewport({
+    totalItems: visibleSessions.length,
+    selectedIndex: clampedCursor,
+    availableRows: availableListRows(rows, sessionTabs.length > 0 ? 12 : 11, 4),
+  });
+  const slice = visibleSlice(visibleSessions, viewport);
+
   return (
     <>
       <Text color={palette.muted}>
-        N rename · F fork · D delete · T tab · [/] switch tab · Enter resume ·
-        type to filter
+        {truncate(
+          "N rename · F fork · D delete · T tab · [/] switch tab · PgUp/PgDn · Enter resume · type to filter",
+          rowBudget,
+        )}
       </Text>
       {sessionTabs.length > 0 && (
         <Text color={palette.muted}>
@@ -69,19 +83,25 @@ export function SessionsScreen({
                 return `${index === activeSessionTab ? "[" : " "}${truncate(safeLabel, 22)}${index === activeSessionTab ? "]" : ""}`;
               })
               .join(" ")}`,
-            Math.max(20, columns - 6),
+            rowBudget,
           )}
         </Text>
       )}
       {activeTabId && (
         <Text color={palette.accent}>
-          {`lineage: ${sessionLineage(sessions, activeTabId)
-            .map((item) => item.label)
-            .join(" → ")}`}
+          {truncate(
+            `lineage: ${sessionLineage(sessions, activeTabId)
+              .map((item) => item.label)
+              .join(" → ")}`,
+            rowBudget,
+          )}
         </Text>
       )}
       <Text color={palette.accent}>
-        {sessionFilter ? `filter: ${sessionFilter}▌` : "filter: ▌"}
+        {truncate(
+          sessionFilter ? `filter: ${sessionFilter}▌` : "filter: ▌",
+          rowBudget,
+        )}
       </Text>
       {visibleSessions.length === 0 ? (
         <Text color={palette.warning}>
@@ -90,27 +110,37 @@ export function SessionsScreen({
             : "No stored sessions in this workspace."}
         </Text>
       ) : (
-        pageSessions.map((item: TuiSessionSummary, offset) => {
-          const index = listViewport.start + offset;
-          const label = item.label.trim() || `Session ${index + 1}`;
-          const forkMarker =
-            item.parentId || item.forkedFrom ? " · forked" : "";
-          const preview = item.preview
-            ? ` · ${truncate(item.preview, 32)}`
-            : "";
-          const row = `${index === sessionCursor ? "▸" : " "} ${truncate(label, 36)} · ${item.updatedAt}${forkMarker}${preview}`;
-          return (
-            <Text
-              key={item.id}
-              bold={index === sessionCursor}
-              color={index === sessionCursor ? palette.accent : palette.text}
-            >
-              {truncate(row, Math.max(20, columns - 6))}
+        <>
+          {viewport.hasAbove && (
+            <Text color={palette.muted}>
+              {`↑ ${viewport.aboveCount} more above`}
             </Text>
-          );
-        })
+          )}
+          {slice.map(({ item, index }) => {
+            const label = item.label.trim() || `Session ${index + 1}`;
+            const forkMarker =
+              item.parentId || item.forkedFrom ? " · forked" : "";
+            const preview = item.preview
+              ? ` · ${truncate(item.preview, 32)}`
+              : "";
+            const row = `${index === clampedCursor ? "▸" : " "} ${truncate(label, 36)} · ${item.updatedAt}${forkMarker}${preview}`;
+            return (
+              <Text
+                key={item.id}
+                bold={index === clampedCursor}
+                color={index === clampedCursor ? palette.accent : palette.text}
+              >
+                {truncate(row, rowBudget)}
+              </Text>
+            );
+          })}
+          {viewport.hasBelow && (
+            <Text color={palette.muted}>
+              {`↓ ${viewport.belowCount} more below`}
+            </Text>
+          )}
+        </>
       )}
-      {visibleSessions.length > pageSessions.length && <Text color={palette.muted}>{`Sessions ${listViewport.start + 1}-${listViewport.end} of ${visibleSessions.length} · PgUp/PgDn`}</Text>}
     </>
   );
 }
@@ -119,7 +149,8 @@ export interface ReviewScreenProps {
   palette: Palette;
   reviews: TuiReviewSummary[];
   reviewCursor: number;
-  availableRows?: number;
+  columns?: number;
+  rows?: number;
 }
 
 /** Pending edit review and diff inspection screen. */
@@ -127,39 +158,61 @@ export function ReviewScreen({
   palette,
   reviews,
   reviewCursor,
-  availableRows = 12,
+  columns = 80,
+  rows,
 }: ReviewScreenProps) {
-  const selectedReview = reviews[reviewCursor];
-  const reviewViewport = computeListViewport(reviews.length, reviewCursor, Math.max(1, availableRows - 2));
+  const rowBudget = Math.max(20, columns - 6);
+  const clampedCursor = clampListCursor(reviewCursor, reviews.length);
+  const selectedReview = reviews[clampedCursor];
+  const viewport = computeListViewport({
+    totalItems: reviews.length,
+    selectedIndex: clampedCursor,
+    availableRows: availableListRows(rows, selectedReview ? 16 : 9, 4),
+  });
+  const slice = visibleSlice(reviews, viewport);
+
   return (
     <>
       <Text color={palette.muted}>
-        ↑↓ select · A accept · R reject · F force-apply · D keep local file ·
-        Tab screen · Esc chat
+        {truncate(
+          "↑↓ select · PgUp/PgDn · A accept · R reject · F force-apply · D keep local file · Tab screen · Esc chat",
+          rowBudget,
+        )}
       </Text>
       {reviews.length === 0 ? (
         <Text color={palette.warning}>No recorded edits to review.</Text>
       ) : (
-        reviews.slice(reviewViewport.start, reviewViewport.end).map((item: TuiReviewSummary, offset) => {
-          const index = reviewViewport.start + offset;
-          return (
-          <Text
-            key={item.id}
-            bold={index === reviewCursor}
-            color={
-              item.status === "conflicting"
-                ? palette.error
-                : index === reviewCursor
-                  ? palette.accent
-                  : palette.text
-            }
-          >
-            {`${index === reviewCursor ? "▸" : " "} ${item.status} · ${item.files} file(s) — ${truncate(item.summary, 54)}`}
-          </Text>
-          );
-        })
+        <>
+          {viewport.hasAbove && (
+            <Text color={palette.muted}>
+              {`↑ ${viewport.aboveCount} more above`}
+            </Text>
+          )}
+          {slice.map(({ item, index }) => (
+            <Text
+              key={item.id}
+              bold={index === clampedCursor}
+              color={
+                item.status === "conflicting"
+                  ? palette.error
+                  : index === clampedCursor
+                    ? palette.accent
+                    : palette.text
+              }
+            >
+              {truncate(
+                `${index === clampedCursor ? "▸" : " "} ${item.status} · ${item.files} file(s) — ${truncate(item.summary, 54)}`,
+                rowBudget,
+              )}
+            </Text>
+          ))}
+          {viewport.hasBelow && (
+            <Text color={palette.muted}>
+              {`↓ ${viewport.belowCount} more below`}
+            </Text>
+          )}
+        </>
       )}
-      {reviews.length > reviewViewport.visibleCount && <Text color={palette.muted}>{`Reviews ${reviewViewport.start + 1}-${reviewViewport.end} of ${reviews.length} · PgUp/PgDn`}</Text>}
       {selectedReview?.conflictReasons && (
         <Box flexDirection="column" marginTop={1}>
           <Text bold color={palette.error}>
@@ -168,7 +221,7 @@ export function ReviewScreen({
           {Object.entries(selectedReview.conflictReasons ?? {}).map(
             ([filePath, reason]) => (
               <Text key={filePath} color={palette.warning}>
-                {`• ${filePath}: ${reason}`}
+                {truncate(`• ${filePath}: ${reason}`, rowBudget)}
               </Text>
             ),
           )}
@@ -177,7 +230,7 @@ export function ReviewScreen({
       {selectedReview?.diffs?.map((file) => (
         <Box key={file.path} flexDirection="column" marginTop={1}>
           <Text bold color={palette.accent}>
-            {file.path}
+            {truncate(file.path, rowBudget)}
           </Text>
           {file.diff
             .split("\n")
@@ -193,7 +246,7 @@ export function ReviewScreen({
                       : palette.muted
                 }
               >
-                {line.length > 0 ? line : " "}
+                {line.length > 0 ? truncate(line, rowBudget) : " "}
               </Text>
             ))}
         </Box>
@@ -205,14 +258,30 @@ export function ReviewScreen({
 export interface PlanScreenProps {
   palette: Palette;
   plan: PlanStep[];
-  availableRows?: number;
-  selectedIndex?: number;
+  columns?: number;
+  rows?: number;
 }
 
 /** Execution plan step list and progress summary. */
-export function PlanScreen({ palette, plan, availableRows = 12, selectedIndex = 0 }: PlanScreenProps) {
-  const planViewport = computeListViewport(plan.length, selectedIndex, Math.max(1, availableRows - 3));
+export function PlanScreen({
+  palette,
+  plan,
+  columns = 80,
+  rows,
+}: PlanScreenProps) {
+  const rowBudget = Math.max(20, columns - 6);
   const progress = planProgress(plan);
+  const activeIdx = Math.max(
+    0,
+    plan.findIndex((step) => step.status === "active"),
+  );
+  const viewport = computeListViewport({
+    totalItems: plan.length,
+    selectedIndex: activeIdx,
+    availableRows: availableListRows(rows, 10, 4),
+  });
+  const slice = visibleSlice(plan, viewport);
+
   return (
     <>
       <Text color={palette.muted}>
@@ -224,16 +293,27 @@ export function PlanScreen({ palette, plan, availableRows = 12, selectedIndex = 
       {plan.length === 0 ? (
         <Text color={palette.warning}>No plan yet — run a prompt.</Text>
       ) : (
-        plan.slice(planViewport.start, planViewport.end).map((step, offset) => {
-          const index = planViewport.start + offset;
-          return (
-          <Text key={step.id} bold={index === selectedIndex} color={index === selectedIndex ? palette.accent : palette.text}>
-            {`${index === selectedIndex ? "▸" : " "}${index + 1}. [${step.status}] ${step.text}`}
-          </Text>
-          );
-        })
+        <>
+          {viewport.hasAbove && (
+            <Text color={palette.muted}>
+              {`↑ ${viewport.aboveCount} more above`}
+            </Text>
+          )}
+          {slice.map(({ item: step, index }) => (
+            <Text key={step.id} color={palette.text}>
+              {truncate(
+                `${index + 1}. [${step.status}] ${step.text}`,
+                rowBudget,
+              )}
+            </Text>
+          ))}
+          {viewport.hasBelow && (
+            <Text color={palette.muted}>
+              {`↓ ${viewport.belowCount} more below`}
+            </Text>
+          )}
+        </>
       )}
-      {plan.length > planViewport.visibleCount && <Text color={palette.muted}>{`Steps ${planViewport.start + 1}-${planViewport.end} of ${plan.length}`}</Text>}
     </>
   );
 }
@@ -247,7 +327,7 @@ export interface ContextScreenProps {
   operationalStatus: OperationalStatusSnapshot;
   diagLogs: readonly TuiDiagnosticLogEntry[];
   columns: number;
-  availableRows?: number;
+  rows?: number;
 }
 
 /** Context budget, compaction history, recovery snapshots, and telemetry. */
@@ -260,22 +340,34 @@ export function ContextScreen({
   operationalStatus,
   diagLogs,
   columns,
-  availableRows = 12,
+  rows,
 }: ContextScreenProps) {
-  const snapshotViewport = computeListViewport(recoverySnapshots.length, taskCursor, Math.max(1, availableRows - 9));
-  const pageSnapshots = recoverySnapshots.slice(snapshotViewport.start, snapshotViewport.end);
-  const pageCompactions = context.compactions.slice(-Math.max(1, availableRows - 11));
+  const rowBudget = Math.max(20, columns - 6);
   const budget = contextBudget(context);
+  const clampedCursor = clampListCursor(taskCursor, recoverySnapshots.length);
+  const snapshotViewport = computeListViewport({
+    totalItems: recoverySnapshots.length,
+    selectedIndex: clampedCursor,
+    availableRows: availableListRows(rows, 18, 3),
+  });
+  const snapshotSlice = visibleSlice(recoverySnapshots, snapshotViewport);
+
   return (
     <>
       <Text color={palette.muted}>
-        C checkpoint · K compact · ↑↓ snapshot · Enter rewind · Z undo · Y redo
+        {truncate(
+          "C checkpoint · K compact · ↑↓ snapshot · PgUp/PgDn · Enter rewind · Z undo · Y redo",
+          rowBudget,
+        )}
       </Text>
       <Text bold color={palette.accent}>
         {`${budget.bar} ${budget.percent}%`}
       </Text>
       <Text color={palette.text}>
-        {`${budget.used}/${context.limit} tokens · ${budget.remaining} remaining · ${context.messages} messages · ${context.model}`}
+        {truncate(
+          `${budget.used}/${context.limit} tokens · ${budget.remaining} remaining · ${context.messages} messages · ${context.model}`,
+          rowBudget,
+        )}
       </Text>
       <Text bold color={palette.panelTitle}>
         Compaction history
@@ -283,33 +375,46 @@ export function ContextScreen({
       {context.compactions.length === 0 ? (
         <Text color={palette.muted}>No checkpoints yet.</Text>
       ) : (
-        pageCompactions.map((entry, offset) => (
-          <Text key={`${entry.at}-${offset}`} color={palette.text}>
-            {`${entry.label} · ${entry.at} · ${entry.elided} elided`}
+        context.compactions.slice(-4).map((entry, index) => (
+          <Text key={`${entry.at}-${index}`} color={palette.text}>
+            {truncate(
+              `${entry.label} · ${entry.at} · ${entry.elided} elided`,
+              rowBudget,
+            )}
           </Text>
         ))
       )}
-      {context.compactions.length > pageCompactions.length && <Text color={palette.muted}>{`Latest ${pageCompactions.length} of ${context.compactions.length} compactions`}</Text>}
       <Text bold color={palette.panelTitle}>
         Recovery snapshots
       </Text>
       {recoverySnapshots.length === 0 ? (
         <Text color={palette.muted}>No snapshots yet.</Text>
       ) : (
-        pageSnapshots.map((snapshot, offset) => {
-          const index = snapshotViewport.start + offset;
-          return (
-          <Text
-            key={snapshot.id}
-            bold={index === taskCursor}
-            color={index === taskCursor ? palette.accent : palette.text}
-          >
-            {`${index === taskCursor ? "▸" : " "} ${snapshot.label} — ${snapshot.at}${canUndo(recovery) && recovery.present.id === snapshot.id ? " (present)" : ""}`}
-          </Text>
-          );
-        })
+        <>
+          {snapshotViewport.hasAbove && (
+            <Text color={palette.muted}>
+              {`↑ ${snapshotViewport.aboveCount} more above`}
+            </Text>
+          )}
+          {snapshotSlice.map(({ item: snapshot, index }) => (
+            <Text
+              key={snapshot.id}
+              bold={index === clampedCursor}
+              color={index === clampedCursor ? palette.accent : palette.text}
+            >
+              {truncate(
+                `${index === clampedCursor ? "▸" : " "} ${snapshot.label} — ${snapshot.at}${canUndo(recovery) && recovery.present.id === snapshot.id ? " (present)" : ""}`,
+                rowBudget,
+              )}
+            </Text>
+          ))}
+          {snapshotViewport.hasBelow && (
+            <Text color={palette.muted}>
+              {`↓ ${snapshotViewport.belowCount} more below`}
+            </Text>
+          )}
+        </>
       )}
-      {recoverySnapshots.length > pageSnapshots.length && <Text color={palette.muted}>{`Snapshots ${snapshotViewport.start + 1}-${snapshotViewport.end} of ${recoverySnapshots.length}`}</Text>}
       <Text color={palette.muted}>
         {`undo=${canUndo(recovery)} redo=${canRedo(recovery)}`}
       </Text>
@@ -330,36 +435,65 @@ export interface UsageScreenProps {
   palette: Palette;
   usage: UsageRecord[];
   taskCursor: number;
-  availableRows?: number;
+  columns?: number;
+  rows?: number;
 }
 
 /** Per-turn token usage and cost breakdown screen. */
-export function UsageScreen({ palette, usage, taskCursor, availableRows = 12 }: UsageScreenProps) {
-  const usageViewport = computeListViewport(usage.length, taskCursor, Math.max(1, availableRows - 3));
+export function UsageScreen({
+  palette,
+  usage,
+  taskCursor,
+  columns = 80,
+  rows,
+}: UsageScreenProps) {
+  const rowBudget = Math.max(20, columns - 6);
   const totals = usageTotals(usage);
+  const clampedCursor = clampListCursor(taskCursor, usage.length);
+  const viewport = computeListViewport({
+    totalItems: usage.length,
+    selectedIndex: clampedCursor,
+    availableRows: availableListRows(rows, 10, 4),
+  });
+  const slice = visibleSlice(usage, viewport);
+
   return (
     <>
-      <Text color={palette.muted}>↑↓ select a turn</Text>
+      <Text color={palette.muted}>↑↓ select a turn · PgUp/PgDn scroll</Text>
       <Text color={palette.accent}>
-        {`${totals.turns} turns · in=${totals.inputTokens} out=${totals.outputTokens} cache=${totals.cacheReadTokens}/${totals.cacheWriteTokens} · ${totals.costKnown ? `$${totals.costUsd.toFixed(4)}` : `$${totals.costUsd.toFixed(4)} (+unknown)`} · ${totals.latencyMs}ms`}
+        {truncate(
+          `${totals.turns} turns · in=${totals.inputTokens} out=${totals.outputTokens} cache=${totals.cacheReadTokens}/${totals.cacheWriteTokens} · ${totals.costKnown ? `$${totals.costUsd.toFixed(4)}` : `$${totals.costUsd.toFixed(4)} (+unknown)`} · ${totals.latencyMs}ms`,
+          rowBudget,
+        )}
       </Text>
       {usage.length === 0 ? (
         <Text color={palette.warning}>No usage recorded yet.</Text>
       ) : (
-        usage.slice(usageViewport.start, usageViewport.end).map((record, offset) => {
-          const index = usageViewport.start + offset;
-          return (
-          <Text
-            key={`${record.at}-${index}`}
-            bold={index === taskCursor}
-            color={index === taskCursor ? palette.accent : palette.text}
-          >
-            {`${index === taskCursor ? "▸" : " "} ${formatIstTimestamp(record.at)} — ${usageLine(record)}`}
-          </Text>
-          );
-        })
+        <>
+          {viewport.hasAbove && (
+            <Text color={palette.muted}>
+              {`↑ ${viewport.aboveCount} more above`}
+            </Text>
+          )}
+          {slice.map(({ item: record, index }) => (
+            <Text
+              key={`${record.at}-${index}`}
+              bold={index === clampedCursor}
+              color={index === clampedCursor ? palette.accent : palette.text}
+            >
+              {truncate(
+                `${index === clampedCursor ? "▸" : " "} ${formatIstTimestamp(record.at)} — ${usageLine(record)}`,
+                rowBudget,
+              )}
+            </Text>
+          ))}
+          {viewport.hasBelow && (
+            <Text color={palette.muted}>
+              {`↓ ${viewport.belowCount} more below`}
+            </Text>
+          )}
+        </>
       )}
-      {usage.length > usageViewport.visibleCount && <Text color={palette.muted}>{`Turns ${usageViewport.start + 1}-${usageViewport.end} of ${usage.length}`}</Text>}
     </>
   );
 }
@@ -370,7 +504,7 @@ export interface McpScreenProps {
   mcpCursor: number;
   mcpInspected: { name: string; tools: string[] } | null;
   columns: number;
-  availableRows?: number;
+  rows?: number;
 }
 
 /** Configured MCP servers and inspected tool list screen. */
@@ -380,49 +514,70 @@ export function McpScreen({
   mcpCursor,
   mcpInspected,
   columns,
-  availableRows = 12,
+  rows,
 }: McpScreenProps) {
-  const mcpViewport = computeListViewport(mcpServers.length, mcpCursor, Math.max(1, availableRows - 2));
-  const pageServers = mcpServers.slice(mcpViewport.start, mcpViewport.end);
+  const rowBudget = Math.max(20, columns - 6);
+  const clampedCursor = clampListCursor(mcpCursor, mcpServers.length);
+  const viewport = computeListViewport({
+    totalItems: mcpServers.length,
+    selectedIndex: clampedCursor,
+    availableRows: availableListRows(rows, mcpInspected ? 12 : 9, 4),
+  });
+  const slice = visibleSlice(mcpServers, viewport);
+
   return (
     <>
       <Text color={palette.muted}>
-        ↑↓ select · Enter inspect tools · R restart · X disconnect
+        {truncate(
+          "↑↓ select · PgUp/PgDn · Enter inspect tools · R restart · X disconnect",
+          rowBudget,
+        )}
       </Text>
       {mcpServers.length === 0 ? (
         <Text color={palette.warning}>No MCP servers configured.</Text>
       ) : (
-        pageServers.map((server, offset) => {
-          const index = mcpViewport.start + offset;
-          return (
-          <Box key={server.name} flexDirection="column">
-            <Text
-              bold={index === mcpCursor}
-              color={
-                server.health === "healthy"
-                  ? palette.success
-                  : server.health === "down"
-                    ? palette.error
-                    : palette.warning
-              }
-            >
-              {truncate(
-                `${index === mcpCursor ? "▸" : " "} ${mcpSummary(server)}${server.authState ? ` · auth:${server.authState}` : ""}${index === mcpCursor ? "  ← R restart · X disconnect" : ""}`,
-                Math.max(32, columns - 6),
-              )}
+        <>
+          {viewport.hasAbove && (
+            <Text color={palette.muted}>
+              {`↑ ${viewport.aboveCount} more above`}
             </Text>
-            {mcpInspected?.name === server.name && (
-              <Box flexDirection="column" paddingLeft={2}>
-                <Text color={palette.muted}>
-                  {`tools (${mcpInspected.tools.length}): ${mcpInspected.tools.length > 0 ? mcpInspected.tools.join(", ") : "(none registered)"}`}
-                </Text>
-              </Box>
-            )}
-          </Box>
-          );
-        })
+          )}
+          {slice.map(({ item: server, index }) => (
+            <Box key={server.name} flexDirection="column">
+              <Text
+                bold={index === clampedCursor}
+                color={
+                  server.health === "healthy"
+                    ? palette.success
+                    : server.health === "down"
+                      ? palette.error
+                      : palette.warning
+                }
+              >
+                {truncate(
+                  `${index === clampedCursor ? "▸" : " "} ${mcpSummary(server)}${server.authState ? ` · auth:${server.authState}` : ""}${index === clampedCursor ? "  ← R restart · X disconnect" : ""}`,
+                  rowBudget,
+                )}
+              </Text>
+              {mcpInspected?.name === server.name && (
+                <Box flexDirection="column" paddingLeft={2}>
+                  <Text color={palette.muted}>
+                    {truncate(
+                      `tools (${mcpInspected.tools.length}): ${mcpInspected.tools.length > 0 ? mcpInspected.tools.join(", ") : "(none registered)"}`,
+                      Math.max(18, rowBudget - 2),
+                    )}
+                  </Text>
+                </Box>
+              )}
+            </Box>
+          ))}
+          {viewport.hasBelow && (
+            <Text color={palette.muted}>
+              {`↓ ${viewport.belowCount} more below`}
+            </Text>
+          )}
+        </>
       )}
-      {mcpServers.length > pageServers.length && <Text color={palette.muted}>{`Servers ${mcpViewport.start + 1}-${mcpViewport.end} of ${mcpServers.length}`}</Text>}
     </>
   );
 }
