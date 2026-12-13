@@ -89,6 +89,7 @@ import {
 } from "./chrome";
 import { AgentsScreen } from "./screens/agents";
 import { ToolActivityCard } from "./screens/tool-activity-card";
+import { ContextRail } from "./screens/context-rail";
 import { ApprovalPanel } from "./screens/approval";
 import { ChatComposer, chatHint, chatPlaceholder } from "./screens/chat";
 import {
@@ -3411,6 +3412,7 @@ export function App({
   const activeTabId = state.sessionTabs[state.activeSessionTab];
   const activeGroup = primaryGroupFor(state.screen);
   const breakpoint = layoutBreakpoint(termSize.columns);
+  const showContextRail = breakpoint === "wide" && (termSize.rows ?? 40) >= 28;
   const tabLabels = layoutTabs(
     PRIMARY_GROUPS.map((group) => group.label),
     termSize.columns,
@@ -3420,6 +3422,10 @@ export function App({
     return ep?.name ?? ep?.provider ?? runtime.header.routingMode ?? "";
   })();
   const budget = contextBudget(state.context);
+  const changedFiles = Array.from(new Set(Object.values(state.toolRecords as Record<string, import("./tool-events").ToolRecord>).flatMap((record) => record.result?.fileEditDiff?.path ? [record.result.fileEditDiff.path] : []))).slice(-4);
+  const runningTasks = state.tasks.filter((task) => task.status === "running").length;
+  const queuedTasks = state.tasks.filter((task) => task.status === "queued").length;
+  const healthyMcp = state.mcpServers.filter((server) => server.health === "healthy").length;
   const composerLine = (line: string, index: number): string =>
     index === state.composer.row
       ? `${line.slice(0, state.composer.col)}▌${line.slice(state.composer.col)}`
@@ -3484,7 +3490,9 @@ export function App({
 
       {state.screen === "chat" && (
         <Box flexDirection="column" flexGrow={1} paddingX={1}>
-          <Box flexDirection="column" flexGrow={1} minHeight={6}>
+          <Box flexDirection={showContextRail ? "row" : "column"} flexGrow={1} minHeight={6}>
+            <Box flexDirection="column" flexGrow={1} minWidth={showContextRail ? Math.max(68, termSize.columns - 42) : 1}>
+              <Box flexDirection="column" flexGrow={1} minHeight={6}>
             {visible.length === 0 ? (
               <Text color={palette.muted}>
                 Ask anything. /help for commands.
@@ -3509,6 +3517,9 @@ export function App({
                 {`${state.scrollOffset > 0 ? "(scrolled) " : ""}${state.unseen > 0 ? `↓ ${state.unseen} new ` : ""}${state.truncated ? "(older turns trimmed)" : ""}`.trim()}
               </Text>
             )}
+              </Box>
+            </Box>
+            {showContextRail && <ContextRail palette={palette} workspace={runtime.header.workspace} model={displayModel} provider={footerProvider} route={state.operationalStatus.routing.mode} permissionProfile={state.operationalStatus.permissions.profile} contextPercent={budget.percent} runningTasks={runningTasks} queuedTasks={queuedTasks} healthyMcp={healthyMcp} totalMcp={state.mcpServers.length} changedFiles={changedFiles} width={32} />}
           </Box>
           {inspectedToolRecord && (
             <Panel
@@ -3529,6 +3540,7 @@ export function App({
                 palette={palette}
                 columns={termSize.columns}
               />
+              <ContextRail palette={palette} workspace={runtime.header.workspace} model={displayModel} provider={footerProvider} route={state.operationalStatus.routing.mode} permissionProfile={state.operationalStatus.permissions.profile} contextPercent={budget.percent} runningTasks={runningTasks} queuedTasks={queuedTasks} healthyMcp={healthyMcp} totalMcp={state.mcpServers.length} changedFiles={changedFiles} width={32} />
             </Panel>
           )}
           {suggestions.length > 0 && (
