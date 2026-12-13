@@ -53,6 +53,18 @@ curl -fsSL https://github.com/hellodk/champ/releases/latest/download/install.sh 
 
 The installer defaults to `~/.local` (`CHAMP_PREFIX` overrides it), verifies `champ-cli-<version>.tgz.sha256.sig` against the compiled release public key, and installs with `pnpm --global-dir`. It is safe to re-run to upgrade; `champ update` also updates an existing install.
 
+**Restricted networks (git clone + build, no release download):**
+
+Some environments block `curl | bash` or GitHub release downloads but still allow `git clone`. Clone the repository and run the install script from the checkout:
+
+```bash
+git clone https://github.com/hellodk/champ.git
+cd champ
+./scripts/install-from-git.sh
+```
+
+Use `CHAMP_GIT_URL=git@github.com:hellodk/champ.git` for SSH remotes, or `CHAMP_REF=v2.0.0` for a specific tag or branch. This installs into `~/.local` like the release installer (`CHAMP_PREFIX` overrides the prefix). Built-from-source installs skip release signature verification.
+
 Add `~/.local/bin` to your shell profile if needed:
 
 ```bash
