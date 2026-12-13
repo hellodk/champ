@@ -63,7 +63,7 @@ complete merely because an earlier slice has merged.
 | [#337](https://github.com/hellodk/champ/issues/337) | Legacy webview migration | Open: Preact panel migrations landed, but legacy chat/composer/tool rendering remains in `webview-ui/static/main.js`. |
 | [#339](https://github.com/hellodk/champ/issues/339) | Context overflow recovery | This patch narrows 507 detection to explicit HTTP/status or memory-admission errors and adds regression tests. |
 | [#340](https://github.com/hellodk/champ/issues/340) | TUI information hierarchy | This patch removes transcript role markers and hides opaque session/run IDs in default lists. Complete 60/80/100/140-column visual QA before closing. |
-| [#341](https://github.com/hellodk/champ/issues/341) | Module decomposition | Incremental extraction has landed; `src/tui/app.tsx` remains large. Continue extracting bounded state/rendering seams with tests. |
+| [#341](https://github.com/hellodk/champ/issues/341) | Module decomposition | This slice extracts checksummed team-run checkpoint persistence into `src/agent/team-run-checkpoints.ts`; `src/tui/app.tsx`, `src/cli.ts`, and `src/extension.ts` remain follow-up seams. |
 
 The issue tracker is the source of truth for acceptance and closure. Close only
 the items whose acceptance criteria and CI checks are satisfied.

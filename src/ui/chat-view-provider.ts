@@ -13,7 +13,9 @@ import * as path from "path";
 import * as os from "os";
 import { randomUUID } from "crypto";
 import { execFile } from "child_process";
-import { upsertProviderInYaml } from "../config/yaml-writer";
+import { upsertConfigValueInYaml, upsertProviderInYaml, readConfigValueFromYaml } from "../config/yaml-writer";
+import { getSettingDefinition, validateSettingInput, SETTINGS_REGISTRY } from "../config/settings-registry";
+import * as nodeFs from "node:fs";
 import {
   detectKnownLocalEndpoints,
   verifyProviderConnection,
@@ -90,6 +92,7 @@ import {
   isEditUserMessage,
   isRegenerateResponseRequest,
   isSaveSettingsRequest,
+  isUpdateSettingRequest,
   isDiscoverModelsRequest,
   isCopyToClipboardRequest,
   isReloadProviderRequest,
@@ -556,11 +559,46 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
     );
   }
 
+  private async persistRegistrySetting(key: string, rawValue: string): Promise<string | boolean | number> {
+    const definition = getSettingDefinition(key);
+    if (!definition) throw new Error(`Unknown setting: ${key}`);
+    if (definition.sensitive) throw new Error("Sensitive settings must be changed through the credential flow");
+    if (definition.store !== "config.yaml") throw new Error("Provider registry values must be changed through the Provider & Model flow");
+    if (definition.scope === "session") throw new Error("Session-scoped settings use their dedicated control");
+    const validation = validateSettingInput(definition, rawValue);
+    if (validation) throw new Error(validation);
+    const value: string | boolean | number = definition.type === "boolean" ? rawValue === "true" : definition.type === "number" ? Number(rawValue) : rawValue;
+    const workspace = definition.scope === "workspace" ? vscode.workspace.workspaceFolders?.[0]?.uri.fsPath : undefined;
+    if (definition.scope === "workspace" && !workspace) throw new Error("Open a workspace to edit this setting");
+    const directory = workspace ? path.join(workspace, ".champ") : path.join(os.homedir(), ".champ");
+    const filePath = path.join(directory, "config.yaml");
+    const fileUri = vscode.Uri.file(filePath);
+    let previousText: string | null = null;
+    try { previousText = new TextDecoder().decode(await vscode.workspace.fs.readFile(fileUri)); } catch { previousText = null; }
+    const updated = upsertConfigValueInYaml(previousText, key, value);
+    await vscode.workspace.fs.createDirectory(vscode.Uri.file(directory));
+    await vscode.workspace.fs.writeFile(fileUri, new TextEncoder().encode(updated));
+    return value;
+  }
+
   private collectCurrentSettingValues(): Record<
     string,
     string | boolean | number
   > {
     const values: Record<string, string | boolean | number> = {};
+    const globalPath = path.join(os.homedir(), ".champ", "config.yaml");
+    let globalText: string | null = null;
+    try { globalText = nodeFs.readFileSync(globalPath, "utf-8"); } catch { globalText = null; }
+    let workspaceText: string | null = null;
+    const workspaceRoot = vscode.workspace.workspaceFolders?.[0]?.uri.fsPath;
+    if (workspaceRoot) { try { workspaceText = nodeFs.readFileSync(path.join(workspaceRoot, ".champ", "config.yaml"), "utf-8"); } catch { workspaceText = null; } }
+    for (const definition of SETTINGS_REGISTRY) {
+      if (definition.store !== "config.yaml" || definition.sensitive || definition.scope === "session") continue;
+      const globalValue = readConfigValueFromYaml(globalText, definition.key);
+      const workspaceValue = definition.scope === "workspace" ? readConfigValueFromYaml(workspaceText, definition.key) : undefined;
+      const candidate = workspaceValue !== undefined ? workspaceValue : globalValue;
+      if (typeof candidate === "string" || typeof candidate === "boolean" || typeof candidate === "number") values[definition.key] = candidate;
+    }
     const provider = this.operationalStatus.provider;
     if (provider?.name) values.provider = provider.name;
     const model = this.operationalStatus.model;
@@ -743,6 +781,15 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
           void vscode.window.showErrorMessage(
             `Champ: cannot save config: ${err instanceof Error ? err.message : String(err)}`,
           );
+        }
+      } else if (isUpdateSettingRequest(msg)) {
+        try {
+          const value = await this.persistRegistrySetting(msg.key, msg.value);
+          this.postMessage({ type: "settingUpdateResult", key: msg.key, success: true, value });
+          this.broadcastSettingsRegistry({ ...this.collectCurrentSettingValues(), [msg.key]: value });
+        } catch (err) {
+          const error = err instanceof Error ? err.message : String(err);
+          this.postMessage({ type: "settingUpdateResult", key: msg.key, success: false, error });
         }
       } else if (isCopyToClipboardRequest(msg)) {
         // navigator.clipboard is blocked in VS Code webviews — route through extension host

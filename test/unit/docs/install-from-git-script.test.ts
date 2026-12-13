@@ -8,8 +8,10 @@ const readme = resolve(process.cwd(), "README.md");
 
 describe("scripts/install-from-git.sh", () => {
   it("is executable and builds then delegates to install.sh", () => {
-    const mode = statSync(script).mode & 0o111;
-    expect(mode).not.toBe(0);
+    if (process.platform !== "win32") {
+      const mode = statSync(script).mode & 0o111;
+      expect(mode).not.toBe(0);
+    }
     const contents = readFileSync(script, "utf8");
     expect(contents).toMatch(/git clone/);
     expect(contents).toMatch(/CHAMP_INSTALL_TARBALL/);

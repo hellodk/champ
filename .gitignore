@@ -19,3 +19,5 @@ test-reports/
 *.map
 .claude/worktrees/
 .worktrees/
+/champ-*.sh
+external-fixes

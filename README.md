@@ -65,6 +65,16 @@ cd champ
 
 Use `CHAMP_GIT_URL=git@github.com:hellodk/champ.git` for SSH remotes, or `CHAMP_REF=v2.0.0` for a specific tag or branch. This installs into `~/.local` like the release installer (`CHAMP_PREFIX` overrides the prefix). Built-from-source installs skip release signature verification.
 
+**Update an existing clone-based install:**
+
+```bash
+cd /path/to/champ
+git pull --ff-only
+./scripts/install-from-git.sh
+```
+
+Run the update from the same checkout that was used for installation. `--ff-only` refuses a divergent local branch instead of creating an implicit merge; resolve that divergence deliberately, then rerun the installer. The script rebuilds the CLI using the repository's pinned `pnpm` toolchain and installs the resulting version into the same `CHAMP_PREFIX` (default `~/.local`).
+
 Add `~/.local/bin` to your shell profile if needed:
 
 ```bash
