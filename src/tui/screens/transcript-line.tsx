@@ -33,19 +33,17 @@ function renderMarkdownSegments(
 }
 
 function UserBlockLine({
-  line,
   palette,
   leadAccent,
   children,
 }: {
-  line: TurnTranscriptLine;
   palette: Palette;
   leadAccent: boolean;
   children: ReactNode;
 }) {
   const rail = leadAccent ? palette.accent : palette.userBlock;
   return (
-    <Box key={line.id} flexDirection="row">
+    <Box flexDirection="row">
       <Box width={1}>
         <Text backgroundColor={rail}> </Text>
       </Box>
@@ -76,7 +74,7 @@ export function renderTurnLine(
       return <Text key={line.id}> </Text>;
     case "user_prompt":
       return (
-        <UserBlockLine line={line} palette={palette} leadAccent>
+        <UserBlockLine key={line.id} palette={palette} leadAccent>
           <Text
             bold={allowTextStyle()}
             color={palette.text}
@@ -88,7 +86,7 @@ export function renderTurnLine(
       );
     case "user_continuation":
       return (
-        <UserBlockLine line={line} palette={palette} leadAccent={false}>
+        <UserBlockLine key={line.id} palette={palette} leadAccent={false}>
           <Text color={palette.text} backgroundColor={palette.userBlock}>
             {line.text}
           </Text>
@@ -120,7 +118,7 @@ export function renderTurnLine(
           dimColor
           color={errorStatus ? palette.error : palette.muted}
         >
-          {`    ${line.expanded ? "▾" : "+"} ${line.text}`}
+          {`    ${line.expanded ? "▼" : "▸"} ${line.text}`}
           {line.meta ? (
             <Text color={palette.muted}>{`  ${line.meta}`}</Text>
           ) : null}

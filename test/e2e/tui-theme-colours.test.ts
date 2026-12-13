@@ -3,16 +3,22 @@
  * to the active palette. FORCE_COLOR makes Ink emit the ANSI sequences so the
  * raw frames can be asserted, and symbols keep meaning available without colour.
  */
-// Set before importing Ink/App so chalk captures FORCE_COLOR at module load.
-// Level 3 forces truecolor, so hex role colours are emitted even on basic
-// terminals in CI (level 1 would downgrade them to 16-colour ANSI codes).
+// Set before importing Ink/App so chalk captures color level at module load.
+// Level 3 forces truecolor, so hex role colours are emitted even on CI runners
+// (supports-color@7 used by Ink downgrades GITHUB_ACTIONS to level 1 on Linux/macOS
+// even when FORCE_COLOR=3, unless `--color=truecolor` is present in argv).
 process.env.FORCE_COLOR = "3";
 delete process.env.NO_COLOR;
+if (!process.argv.includes("--color=truecolor")) {
+  const terminator = process.argv.indexOf("--");
+  const insertAt = terminator === -1 ? process.argv.length : terminator;
+  process.argv.splice(insertAt, 0, "--color=truecolor");
+}
 
 const React = (await import("react")).default;
 const { render } = await import("ink-testing-library");
 const { App } = await import("@/tui/app");
-const { CHAMP_DARK_HEX, CHAMP_LIGHT_HEX, PALETTES } =
+const { CHAMP_DARK_HEX, CHAMP_LIGHT_HEX, PALETTES, PALETTE_PRESETS } =
   await import("@/tui/theme");
 import { describe, expect, it, vi } from "vitest";
 import type { TuiRuntime } from "@/tui/runtime";
@@ -98,13 +104,17 @@ describe("TUI theme colours end to end (#164)", () => {
     const darkFrame = await frameFor("dark");
     const lightFrame = await frameFor("light");
     expect(accentSequence(darkFrame)).toBe(
-      hexToTruecolorFg(CHAMP_DARK_HEX.accent),
+      hexToTruecolorFg(PALETTE_PRESETS.violet.dark.accent),
     );
     expect(accentSequence(lightFrame)).toBe(
-      hexToTruecolorFg(CHAMP_LIGHT_HEX.accent),
+      hexToTruecolorFg(PALETTE_PRESETS.violet.light.accent),
     );
-    expect(hexToTruecolorFg(CHAMP_DARK_HEX.accent)).toBe("38;2;46;230;197");
-    expect(hexToTruecolorBg(CHAMP_DARK_HEX.surface)).toBe("48;2;18;24;32");
+    expect(hexToTruecolorFg(PALETTE_PRESETS.violet.dark.accent)).toBe(
+      "38;2;217;70;239",
+    );
+    expect(hexToTruecolorBg(PALETTE_PRESETS.violet.dark.surface)).toBe(
+      "48;2;15;10;20",
+    );
   });
 
   it("derives those colours from the semantic palettes", () => {

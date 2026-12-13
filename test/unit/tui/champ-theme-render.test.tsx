@@ -9,7 +9,7 @@ import React from "react";
 import { render } from "ink-testing-library";
 import { describe, expect, it, vi } from "vitest";
 import { App } from "@/tui/app";
-import { CHAMP_DARK_HEX } from "@/tui/theme";
+import { PALETTE_PRESETS } from "@/tui/theme";
 import type { TuiRuntime } from "@/tui/runtime";
 
 function hexToTruecolorSgr(hex: string): string {
@@ -61,6 +61,7 @@ describe("Champ TUI theme render smoke", () => {
     expect(frame).toContain("·");
     expect(frame).toContain("^P commands");
 
-    expect(hexToTruecolorSgr(CHAMP_DARK_HEX.accent)).toBe("38;2;46;230;197");
+    const accent = PALETTE_PRESETS.violet.dark.accent;
+    expect(hexToTruecolorSgr(accent)).toBe("38;2;217;70;239");
   });
 });

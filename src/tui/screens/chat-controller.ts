@@ -28,7 +28,7 @@ export function lineDisplayText(line: TurnTranscriptLine): string {
     case "activity_running":
       return `    ⠋ ${body}${line.meta ? `  ${line.meta}` : ""}`;
     case "activity_summary":
-      return `    ${line.expanded ? "▾" : "+"} ${body}${line.meta ? `  ${line.meta}` : ""}`;
+      return `    ${line.expanded ? "▼" : "▸"} ${body}${line.meta ? `  ${line.meta}` : ""}`;
     case "activity_highlight":
       return `    ${body}`;
     case "activity_item":

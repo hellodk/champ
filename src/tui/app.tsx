@@ -631,6 +631,25 @@ export function App({
         description: "Run doctor checks and view configuration diagnostics",
         keywords: ["diagnostics", "doctor", "health", "validate"],
       },
+      {
+        id: "action:context-rail-toggle",
+        label: "Toggle workspace rail",
+        description: "Show or hide the right-hand workspace panel",
+        keywords: ["sidebar", "rail", "workspace", "context"],
+      },
+      {
+        id: "action:verbosity-cycle",
+        label: "Cycle transcript verbosity",
+        description: "Low / medium / high activity detail (same as Ctrl-T)",
+        keywords: ["verbosity", "thinking", "activity", "detail"],
+      },
+      {
+        id: "action:screen-models",
+        label: "Switch model",
+        description: "Open Models to pick endpoint and model",
+        keywords: ["model", "provider", "endpoint"],
+        screen: "providers" as const,
+      },
     ],
     [runtimeCommands],
   );
@@ -1769,6 +1788,10 @@ export function App({
           openOnboarding();
         } else if (selected.id === "action:diagnostics") {
           openDiagnostics();
+        } else if (selected.id === "action:context-rail-toggle") {
+          dispatch({ type: "contextRail/toggle" });
+        } else if (selected.id === "action:verbosity-cycle") {
+          dispatch({ type: "verbosity/cycle" });
         } else if (selected.screen) {
           dispatch({ type: "screen/set", screen: selected.screen });
         } else {
@@ -3235,10 +3258,9 @@ export function App({
   const activeTabId = state.sessionTabs[state.activeSessionTab];
   const activeGroup = primaryGroupFor(state.screen);
   const breakpoint = layoutBreakpoint(termSize.columns);
-  const showContextRail = shouldShowContextRail(
-    termSize.columns,
-    termSize.rows ?? 40,
-  );
+  const showContextRail =
+    !state.contextRailHidden &&
+    shouldShowContextRail(termSize.columns, termSize.rows ?? 40);
   const tabLabels = layoutTabs(
     PRIMARY_GROUPS.map((group) => group.label),
     termSize.columns,
