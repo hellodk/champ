@@ -564,6 +564,8 @@ export function App({
 
   const transcriptWidth = Math.max(20, termSize.columns - 6);
   const viewportLines = computeTranscriptViewportLines(termSize.rows);
+  const listAvailableRows = Math.max(1, Math.floor((termSize.rows ?? 40) - 12));
+  const pageRows = (reservedRows: number, maxRows = Number.POSITIVE_INFINITY) => Math.min(maxRows, Math.max(1, listAvailableRows - reservedRows));
   const expandedGroupsSet = useMemo(
     () => new Set(state.expandedActivityGroups),
     [state.expandedActivityGroups],
@@ -2813,6 +2815,14 @@ export function App({
           openSetup(endpoint);
           return;
         }
+        if (key.pageUp) {
+          setModelPicker((picker) => ({ ...picker, cursor: Math.max(0, picker.cursor - pageRows(4, 12)) }));
+          return;
+        }
+        if (key.pageDown) {
+          setModelPicker((picker) => ({ ...picker, cursor: Math.min(candidates.length - 1, picker.cursor + pageRows(4, 12)) }));
+          return;
+        }
         if (key.upArrow) {
           setModelPicker((picker) => ({
             ...picker,
@@ -2913,7 +2923,9 @@ export function App({
         return;
       }
 
-      if (key.upArrow) dispatch({ type: "endpoints/cursor", delta: -1 });
+      if (key.pageUp) dispatch({ type: "endpoints/cursor", delta: -pageRows(4) });
+      else if (key.pageDown) dispatch({ type: "endpoints/cursor", delta: pageRows(4) });
+      else if (key.upArrow) dispatch({ type: "endpoints/cursor", delta: -1 });
       else if (key.downArrow) dispatch({ type: "endpoints/cursor", delta: 1 });
       else if (input.toLowerCase() === "w") openOnboarding();
       else if (input.toLowerCase() === "a") openSetup();
@@ -3205,7 +3217,9 @@ export function App({
 
     if (state.screen === "sessions") {
       const selected = state.sessions[state.sessionCursor];
-      if (key.upArrow) dispatch({ type: "sessions/cursor", delta: -1 });
+      if (key.pageUp) dispatch({ type: "sessions/cursor", delta: -pageRows(4) });
+      else if (key.pageDown) dispatch({ type: "sessions/cursor", delta: pageRows(4) });
+      else if (key.upArrow) dispatch({ type: "sessions/cursor", delta: -1 });
       else if (key.downArrow) dispatch({ type: "sessions/cursor", delta: 1 });
       else if (key.return && selected) void resumeSession(selected.id);
       else if (key.ctrl && input === "u") {
@@ -3247,7 +3261,11 @@ export function App({
     if (state.screen === "tasks") {
       const selected =
         state.tasks[Math.min(taskCursor, Math.max(0, state.tasks.length - 1))];
-      if (key.upArrow) {
+      if (key.pageUp) {
+        setTaskCursor((cursor) => Math.max(0, cursor - pageRows(5)));
+      } else if (key.pageDown) {
+        setTaskCursor((cursor) => Math.min(Math.max(0, state.tasks.length - 1), cursor + pageRows(5)));
+      } else if (key.upArrow) {
         setTaskCursor((cursor) => Math.max(0, cursor - 1));
       } else if (key.downArrow) {
         setTaskCursor((cursor) =>
@@ -3269,7 +3287,11 @@ export function App({
     }
 
     if (state.screen === "plan") {
-      if (key.return) dispatch({ type: "plan/advance" });
+      if (key.pageUp) setTaskCursor((cursor) => Math.max(0, cursor - pageRows(3)));
+      else if (key.pageDown) setTaskCursor((cursor) => Math.min(Math.max(0, state.plan.length - 1), cursor + pageRows(3)));
+      else if (key.upArrow) setTaskCursor((cursor) => Math.max(0, cursor - 1));
+      else if (key.downArrow) setTaskCursor((cursor) => Math.min(Math.max(0, state.plan.length - 1), cursor + 1));
+      else if (key.return) dispatch({ type: "plan/advance" });
       else if (/^[1-9]$/.test(input)) {
         const step = state.plan[Number(input) - 1];
         if (step)
@@ -3279,7 +3301,9 @@ export function App({
     }
 
     if (state.screen === "context") {
-      if (key.upArrow) {
+      if (key.pageUp) setTaskCursor((cursor) => Math.max(0, cursor - pageRows(9)));
+      else if (key.pageDown) setTaskCursor((cursor) => Math.min(Math.max(0, recoverySnapshots.length - 1), cursor + pageRows(9)));
+      else if (key.upArrow) {
         setTaskCursor((cursor) => Math.max(0, cursor - 1));
       } else if (key.downArrow) {
         setTaskCursor((cursor) =>
@@ -3301,7 +3325,9 @@ export function App({
     }
 
     if (state.screen === "usage") {
-      if (key.upArrow) setTaskCursor((cursor) => Math.max(0, cursor - 1));
+      if (key.pageUp) setTaskCursor((cursor) => Math.max(0, cursor - pageRows(3)));
+      else if (key.pageDown) setTaskCursor((cursor) => Math.min(Math.max(0, state.usage.length - 1), cursor + pageRows(3)));
+      else if (key.upArrow) setTaskCursor((cursor) => Math.max(0, cursor - 1));
       else if (key.downArrow) {
         setTaskCursor((cursor) =>
           Math.min(Math.max(0, state.usage.length - 1), cursor + 1),
@@ -3315,7 +3341,9 @@ export function App({
         state.mcpServers[
           Math.min(mcpCursor, Math.max(0, state.mcpServers.length - 1))
         ];
-      if (key.upArrow) setMcpCursor((cursor) => Math.max(0, cursor - 1));
+      if (key.pageUp) setMcpCursor((cursor) => Math.max(0, cursor - pageRows(2)));
+      else if (key.pageDown) setMcpCursor((cursor) => Math.min(Math.max(0, state.mcpServers.length - 1), cursor + pageRows(2)));
+      else if (key.upArrow) setMcpCursor((cursor) => Math.max(0, cursor - 1));
       else if (key.downArrow) {
         setMcpCursor((cursor) =>
           Math.min(Math.max(0, state.mcpServers.length - 1), cursor + 1),
@@ -3331,7 +3359,9 @@ export function App({
     }
 
     if (state.screen === "review") {
-      if (key.upArrow) dispatch({ type: "reviews/cursor", delta: -1 });
+      if (key.pageUp) dispatch({ type: "reviews/cursor", delta: -pageRows(2) });
+      else if (key.pageDown) dispatch({ type: "reviews/cursor", delta: pageRows(2) });
+      else if (key.upArrow) dispatch({ type: "reviews/cursor", delta: -1 });
       else if (key.downArrow) dispatch({ type: "reviews/cursor", delta: 1 });
       else if (input.toLowerCase() === "a") {
         const selected = state.reviews[state.reviewCursor];
@@ -3591,6 +3621,7 @@ export function App({
             setupField={setupField}
             setupCursor={setupCursor}
             columns={termSize.columns}
+            availableRows={listAvailableRows}
           />
         </Panel>
       )}
@@ -3640,6 +3671,7 @@ export function App({
             sessionFilter={state.sessionFilter}
             sessionCursor={state.sessionCursor}
             columns={termSize.columns}
+            availableRows={listAvailableRows}
           />
         </Panel>
       )}
@@ -3650,6 +3682,7 @@ export function App({
             palette={palette}
             reviews={state.reviews}
             reviewCursor={state.reviewCursor}
+            availableRows={listAvailableRows}
           />
         </Panel>
       )}
@@ -3664,13 +3697,14 @@ export function App({
             sessionExecutions={state.sessionExecutions}
             teamRuns={teamRuns}
             columns={termSize.columns}
+            availableRows={listAvailableRows}
           />
         </Panel>
       )}
 
       {state.screen === "plan" && (
         <Panel title="Execution plan" palette={palette}>
-          <PlanScreen palette={palette} plan={state.plan} />
+          <PlanScreen palette={palette} plan={state.plan} availableRows={listAvailableRows} selectedIndex={taskCursor} />
         </Panel>
       )}
 
@@ -3685,6 +3719,7 @@ export function App({
             operationalStatus={state.operationalStatus}
             diagLogs={diagLogs}
             columns={termSize.columns}
+            availableRows={listAvailableRows}
           />
         </Panel>
       )}
@@ -3695,6 +3730,7 @@ export function App({
             palette={palette}
             usage={state.usage}
             taskCursor={taskCursor}
+            availableRows={listAvailableRows}
           />
         </Panel>
       )}
@@ -3707,6 +3743,7 @@ export function App({
             mcpCursor={mcpCursor}
             mcpInspected={mcpInspected}
             columns={termSize.columns}
+            availableRows={listAvailableRows}
           />
         </Panel>
       )}

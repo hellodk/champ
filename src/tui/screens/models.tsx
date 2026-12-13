@@ -6,6 +6,7 @@ import type { EndpointSummary, SetupDraft } from "../state";
 import { cursorSegments } from "../text-edit";
 import type { Palette } from "../theme";
 import { OnboardingScreen, type OnboardingViewState } from "./onboarding";
+import { computeListViewport } from "../list-viewport";
 
 export const SETUP_FIELDS = [
   "name",
@@ -40,6 +41,7 @@ export interface ModelsScreenProps {
   setupField: SetupField;
   setupCursor: number;
   columns: number;
+  availableRows?: number;
 }
 
 /** Models and provider endpoints screen, including model picker and endpoint setup. */
@@ -61,7 +63,12 @@ export function ModelsScreen({
   setupField,
   setupCursor,
   columns,
+  availableRows = 12,
 }: ModelsScreenProps) {
+  const endpointViewport = computeListViewport(endpoints.length, cursor, Math.max(1, availableRows - 4));
+  const pageEndpoints = endpoints.slice(endpointViewport.start, endpointViewport.end);
+  const modelViewport = computeListViewport(filteredModels.length, modelPicker.cursor, Math.min(12, Math.max(1, availableRows - 4)));
+  const pageModels = filteredModels.slice(modelViewport.start, modelViewport.end);
   const activeEp = endpoints.find((ep) => ep.id === selectedEndpointId);
   const activeModelText = selectedModel
     ? modelLabel(selectedModel)
@@ -98,7 +105,8 @@ export function ModelsScreen({
               No providers configured. Press W for onboarding or A to add one.
             </Text>
           ) : (
-            endpoints.map((item: EndpointSummary, index) => {
+            pageEndpoints.map((item: EndpointSummary, offset) => {
+              const index = endpointViewport.start + offset;
               const active = index === cursor;
               const itemModel =
                 item.id === selectedEndpointId
@@ -126,6 +134,7 @@ export function ModelsScreen({
               );
             })
           )}
+          {endpoints.length > pageEndpoints.length && <Text color={palette.muted}>{`Endpoints ${endpointViewport.start + 1}-${endpointViewport.end} of ${endpoints.length}`}</Text>}
           {modelPicker.open && endpoint && (
             <Box
               flexDirection="column"
@@ -140,7 +149,8 @@ export function ModelsScreen({
               <Text color={palette.muted}>
                 {`filter: ${modelPicker.filter || "(type to filter)"} · 1-9 quick pick · ↑↓ · Enter select · I details · M manual · Esc clear`}
               </Text>
-              {filteredModels.slice(0, 12).map((model, index) => {
+              {pageModels.map((model, offset) => {
+                const index = modelViewport.start + offset;
                 const selected = index === modelPicker.cursor;
                 const active =
                   endpoint.id === selectedEndpointId && model === selectedModel;
@@ -161,6 +171,7 @@ export function ModelsScreen({
                   </Box>
                 );
               })}
+              {filteredModels.length > pageModels.length && <Text color={palette.muted}>{`Models ${modelViewport.start + 1}-${modelViewport.end} of ${filteredModels.length}`}</Text>}
               {filteredModels.length === 0 && (
                 <Text color={palette.warning}>No matching models.</Text>
               )}
