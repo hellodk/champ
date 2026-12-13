@@ -295,18 +295,25 @@ export class GeminiProvider implements LLMProvider {
       const role = msg.role === "assistant" ? "model" : "user";
 
       if (msg.role === "tool") {
-        contents.push({
-          role: "user",
-          parts: [
-            {
-              functionResponse: {
-                name:
-                  (msg.toolCallId && toolNames.get(msg.toolCallId)) || "tool",
-                response: { content: this.flattenContent(msg.content) },
-              },
-            },
-          ],
-        });
+        const part = {
+          functionResponse: {
+            name: (msg.toolCallId && toolNames.get(msg.toolCallId)) || "tool",
+            response: { content: this.flattenContent(msg.content) },
+          },
+        };
+        const prev = contents[contents.length - 1];
+        if (
+          prev &&
+          prev.role === "user" &&
+          prev.parts.some((p) => "functionResponse" in p)
+        ) {
+          prev.parts.push(part);
+        } else {
+          contents.push({
+            role: "user",
+            parts: [part],
+          });
+        }
         continue;
       }
 

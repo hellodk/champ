@@ -51,11 +51,18 @@ import { executionStatus, type ExecutionStatus } from "./execution-status";
 import { shouldRunVerification } from "./verification-pass";
 import { detectRunner } from "../tools/run-tests";
 
+import * as fs from "fs";
+import * as path from "path";
 import {
   createContextSummariser,
   EMPTY_SUMMARY,
 } from "../providers/context-summariser";
-import { truncateToolOutput } from "../utils/tool-output-budget";
+import {
+  budgetToolOutputWithSpill,
+  toolOutputBudgetForContext,
+  truncateToolOutput,
+} from "../utils/tool-output-budget";
+import { ThinkingTagRouter } from "../providers/thinking-tag-router";
 import type { MemoryBank } from "../memory/memory-bank";
 import {
   createExecutionCorrelation,
@@ -159,6 +166,18 @@ export interface ProcessMessageOptions {
   correlation?: Partial<ExecutionCorrelation>;
   /** Suppress synthetic "Using `tool`…" text deltas when the caller renders structured tool activity. */
   suppressToolNarration?: boolean;
+  /** Current nested sub-agent delegation depth (0 for top-level). */
+  delegationDepth?: number;
+  /** Optional interactive clarification callback for ask_user. */
+  askUser?: import("../tools/types").ToolExecutionContext["askUser"];
+  /** Optional RulesEngine for fetch_rules. */
+  rulesEngine?: import("../rules/rules-engine").RulesEngine;
+  /** Optional plan update emitter for todo_write. */
+  onPlanUpdate?: import("../tools/types").ToolExecutionContext["onPlanUpdate"];
+  /** Optional proactive compaction threshold ratio (e.g. 0.85). */
+  proactiveCompactionRatio?: number;
+  /** Optional per-tool-output character cap (overrides DEFAULT_TOOL_OUTPUT_BUDGET_CHARS). */
+  toolOutputBudgetChars?: number;
 }
 
 export interface ProcessMessageResult {
@@ -190,11 +209,17 @@ export interface AgentStatusEvent {
     | "compacted"
     | "tool_start"
     | "tool_end"
+    | "plan_update"
     | "usage"
     | "turn_end";
   iteration?: number;
   maxIterations?: number;
   toolName?: string;
+  planSteps?: Array<{
+    id: string;
+    text: string;
+    status: "pending" | "active" | "done" | "blocked";
+  }>;
   model?: string;
   provider?: string;
   routingMode?: "manual" | "auto";
@@ -237,6 +262,46 @@ const READ_ONLY_TOOLS = new Set([
   "file_search",
   "codebase_search",
   "web_search",
+  "fetch_rules",
+  "list_terminal_jobs",
+  "read_terminal_job",
+  "lsp_diagnostics",
+  "lsp_definition",
+  "lsp_references",
+  "lsp_document_symbols",
+  "lsp_workspace_symbols",
+]);
+
+const PLAN_EXTRA_TOOLS = new Set(["todo_write", "ask_user"]);
+
+const PARALLEL_READ_TOOLS = new Set([
+  "read_file",
+  "list_directory",
+  "grep_search",
+  "file_search",
+  "codebase_search",
+  "fetch_rules",
+  "list_terminal_jobs",
+  "read_terminal_job",
+  "lsp_diagnostics",
+  "lsp_definition",
+  "lsp_references",
+  "lsp_document_symbols",
+  "lsp_workspace_symbols",
+]);
+
+const MAX_PARALLEL_READ_TOOLS = 4;
+
+const DISK_OBSERVING_TOOLS = new Set([
+  "run_tests",
+  "run_terminal_cmd",
+  "git",
+  "lsp_diagnostics",
+  "wait_for_diagnostics",
+  "lsp_definition",
+  "lsp_references",
+  "lsp_document_symbols",
+  "lsp_workspace_symbols",
 ]);
 
 export class AgentController {
@@ -289,6 +354,8 @@ export class AgentController {
    * turns and sessions without threading options through every call site.
    */
   private budget?: import("../config/budget").BudgetEnforcer;
+  private proactiveCompactionRatio: number | undefined;
+  private dynamicToolOutputBudget = false;
   /** True while a processMessage() call is actively executing (streaming or tool calls). */
   private _isProcessing = false;
   /** FIFO queue of processMessage() calls that arrived while _isProcessing was true. */
@@ -314,6 +381,55 @@ export class AgentController {
     this.workspaceRoot = workspaceRoot;
     this.systemPromptBuilder =
       systemPromptBuilder ?? new SystemPromptBuilder("agent");
+  }
+
+  /**
+   * Spawn an isolated child controller for sub-agent delegation (`delegate_task`).
+   * Starts with an empty history so it never deadlocks on this controller's
+   * `_isProcessing` queue or mutates parent state.
+   */
+  createChildController(options?: {
+    model?: string;
+    excludeTools?: string[];
+  }): AgentController {
+    let childProvider = this.provider;
+    if (
+      options?.model &&
+      this.provider.withModel &&
+      options.model !== this.provider.config.model
+    ) {
+      childProvider = this.provider.withModel(options.model);
+    }
+    const excluded = new Set(options?.excludeTools ?? []);
+    const allTools = this.toolRegistry.getAll?.() ?? [];
+    const childRegistry =
+      typeof this.toolRegistry.scoped === "function"
+        ? this.toolRegistry.scoped(
+            allTools.map((t) => t.name).filter((name) => !excluded.has(name)),
+          )
+        : this.toolRegistry;
+    const child = new AgentController(
+      childProvider,
+      childRegistry,
+      this.workspaceRoot,
+    );
+    child.setMode("agent");
+    if (this.repoMapProvider) child.setRepoMapProvider(this.repoMapProvider);
+    if (this._auditLog) child.setAuditLog(this._auditLog);
+    if (this.budget) child.setBudget(this.budget);
+    if (this.metrics) child.setMetrics(this.metrics);
+    if (this.editReviewTracker) {
+      child.setEditReviewTracker(this.editReviewTracker);
+    }
+    const rules = this.systemPromptBuilder.getProjectRules?.();
+    if (rules) child.setProjectRules(rules);
+    if (this.proactiveCompactionRatio !== undefined) {
+      child.setProactiveCompactionRatio(this.proactiveCompactionRatio);
+    }
+    if (this.dynamicToolOutputBudget) {
+      child.setDynamicToolOutputBudget(true);
+    }
+    return child;
   }
 
   setEditReviewTracker(
@@ -428,6 +544,16 @@ export class AgentController {
     this.promptGuard = new PromptGuard(enabled);
   }
 
+  /** Enable proactive compaction at a fraction of inputBudget (e.g. 0.85). */
+  setProactiveCompactionRatio(ratio: number | undefined): void {
+    this.proactiveCompactionRatio = ratio;
+  }
+
+  /** Scale tool output character budget dynamically with the active model's context window. */
+  setDynamicToolOutputBudget(enabled: boolean): void {
+    this.dynamicToolOutputBudget = enabled;
+  }
+
   /**
    * Inject project/user rules content into every system prompt built by
    * this controller. Called from loadProvider() after RulesEngine has
@@ -468,8 +594,13 @@ export class AgentController {
    * tools.
    */
   private filterToolsByMode(allTools: ToolDefinition[]): ToolDefinition[] {
-    if (this.mode === "ask" || this.mode === "plan") {
+    if (this.mode === "ask") {
       return allTools.filter((t) => READ_ONLY_TOOLS.has(t.name));
+    }
+    if (this.mode === "plan") {
+      return allTools.filter(
+        (t) => READ_ONLY_TOOLS.has(t.name) || PLAN_EXTRA_TOOLS.has(t.name),
+      );
     }
     return allTools;
   }
@@ -919,13 +1050,17 @@ export class AgentController {
 
       this.history.push({ role: "user", content: userText });
 
-      // Reset the system prompt cache at the start of each message so it's rebuilt fresh
-      this.systemPromptBuilder.invalidateCache();
+      // Keep the system prompt prefix cache-stable across turns once built for
+      // the session; only rebuild on a fresh history (or explicit mode/rule/reset).
+      if (this.history.length <= 1) {
+        this.systemPromptBuilder.invalidateCache();
+      }
 
       const collectedText: string[] = [];
       const collectedToolCalls: Array<{ call: ToolCall; result: ToolResult }> =
         [];
       let verificationAttempts = 0;
+      const consecutiveFailures = new Map<string, number>();
 
       const usePromptBased = !activeProvider.supportsToolUse();
       // Filter tools by the active mode (Ask/Plan = read-only).
@@ -1077,6 +1212,15 @@ export class AgentController {
 
         // Fit into context window — summarises dropped turns via LLM instead of
         // silently discarding them. Falls back to plain drop if summarize throws.
+        const effectiveRatio =
+          options.proactiveCompactionRatio ?? this.proactiveCompactionRatio;
+        const proactiveOptions =
+          effectiveRatio !== undefined && this.history.length > 2
+            ? {
+                ...estimateToolsOption,
+                proactiveThresholdRatio: effectiveRatio,
+              }
+            : estimateToolsOption;
         if (estimated > budget) {
           this.emitStatus({
             phase: "compacting",
@@ -1086,7 +1230,7 @@ export class AgentController {
         let messagesToSend = await contextManager.fitWithSummary(
           rawMessages,
           createContextSummariser(activeProvider, options.abortSignal),
-          estimateToolsOption,
+          proactiveOptions,
         );
         if (messagesToSend.length < rawMessages.length) {
           compactionsCount += 1;
@@ -1273,6 +1417,7 @@ export class AgentController {
           let emittedInAttempt = false;
           let retryFailure: FailureClass | null = null;
           let retryAfterOverflowCompaction = false;
+          const thinkingTagRouter = new ThinkingTagRouter();
           const releaseRuntime = runtimeTarget
             ? this.routingRuntime?.beginRequest(runtimeTarget)
             : undefined;
@@ -1290,10 +1435,16 @@ export class AgentController {
               if (delta.type === "text" && delta.text) {
                 assistantText += delta.text;
                 if (!usePromptBased) {
-                  // Native mode: stream text directly to the UI for live render.
-                  this.emit(delta);
-                  emittedInAttempt = true;
-                  collectedText.push(delta.text);
+                  const routed = thinkingTagRouter.push(delta.text);
+                  if (routed.reasoning) {
+                    this.emit({ type: "reasoning", text: routed.reasoning });
+                    emittedInAttempt = true;
+                  }
+                  if (routed.answer) {
+                    this.emit({ type: "text", text: routed.answer });
+                    emittedInAttempt = true;
+                    collectedText.push(routed.answer);
+                  }
                 }
                 // In prompt-based mode we buffer the text so we can strip out
                 // the <tool_call> XML before showing it to the user.
@@ -1360,6 +1511,19 @@ export class AgentController {
                 this.emit(delta);
                 emittedInAttempt = true;
               } else if (delta.type === "done") {
+                if (!usePromptBased) {
+                  const flushedTail = thinkingTagRouter.end();
+                  if (flushedTail.reasoning) {
+                    this.emit({
+                      type: "reasoning",
+                      text: flushedTail.reasoning,
+                    });
+                  }
+                  if (flushedTail.answer) {
+                    this.emit({ type: "text", text: flushedTail.answer });
+                    collectedText.push(flushedTail.answer);
+                  }
+                }
                 totalInputTokens += delta.usage.inputTokens;
                 totalOutputTokens += delta.usage.outputTokens;
                 activeBudget?.record({
@@ -1817,11 +1981,48 @@ export class AgentController {
           }
         }
 
-        // Execute each tool call and append results to history. Native and
-        // prompt-based modes use slightly different result formats so the
-        // model parses them correctly on the next turn.
-        for (const call of pendingToolCalls) {
-          if (options.abortSignal?.aborted) break;
+        const flushStagedToDisk = async (): Promise<void> => {
+          if (stagedEdits.size() === 0 || options.abortSignal?.aborted) return;
+          const flushed = await stagedEdits.flush(options.abortSignal);
+          for (const change of flushed) {
+            if (this.editReviewTracker) {
+              this.editReviewTracker.record({
+                path: change.relativePath,
+                oldContent: change.oldContent,
+                newContent: change.newContent,
+              });
+            }
+          }
+        };
+
+        const toolBudgetChars =
+          options.toolOutputBudgetChars ??
+          (this.dynamicToolOutputBudget
+            ? toolOutputBudgetForContext(
+                activeProvider.modelInfo().contextWindow,
+              )
+            : undefined);
+        const spillWorkspace = fs.existsSync(
+          path.join(this.workspaceRoot, ".champ"),
+        )
+          ? this.workspaceRoot
+          : undefined;
+
+        const executeSingleToolCall = async (
+          call: ToolCall,
+        ): Promise<{
+          call: ToolCall;
+          result: ToolResult;
+          redactedOutput: string;
+          redactedResult: ToolResult;
+        } | null> => {
+          if (options.abortSignal?.aborted) return null;
+
+          // Flush staged edits before running disk-observing tools (run_tests,
+          // run_terminal_cmd, git, lsp_*) so verification sees real edited files.
+          if (DISK_OBSERVING_TOOLS.has(call.name)) {
+            await flushStagedToDisk();
+          }
 
           const toolContext: ToolExecutionContext = {
             workspaceRoot: this.workspaceRoot,
@@ -1846,7 +2047,39 @@ export class AgentController {
             sessionPolicy: options.sessionPolicy,
             permissionProfile: options.permissionProfile,
             executionBackend: options.executionBackend,
+            delegationDepth: options.delegationDepth ?? 0,
+            askUser: options.askUser,
+            rulesEngine: options.rulesEngine,
+            onPlanUpdate: (steps) => {
+              options.onPlanUpdate?.(steps);
+              this.emitStatus({
+                phase: "plan_update",
+                planSteps: steps,
+              });
+            },
           };
+
+          // Enforce read-before-edit tracking when read_file is available.
+          if (
+            call.name === "edit_file" &&
+            typeof call.arguments?.path === "string" &&
+            !this.filesReadThisSession.has(call.arguments.path) &&
+            typeof this.toolRegistry.get === "function" &&
+            this.toolRegistry.get("read_file")
+          ) {
+            try {
+              const preRead = await this.toolRegistry.execute(
+                "read_file",
+                { path: call.arguments.path },
+                toolContext,
+              );
+              if (preRead.success) {
+                this.filesReadThisSession.add(call.arguments.path);
+              }
+            } catch {
+              // Best-effort pre-read; edit_file will still surface exact errors.
+            }
+          }
 
           this.emitStatus({
             phase: "tool_start",
@@ -1862,6 +2095,30 @@ export class AgentController {
             toolName: call.name,
           });
 
+          if (
+            result.success &&
+            (call.name === "read_file" ||
+              call.name === "create_file" ||
+              call.name === "edit_file") &&
+            typeof call.arguments?.path === "string"
+          ) {
+            this.filesReadThisSession.add(call.arguments.path);
+          } else if (
+            result.success &&
+            call.name === "apply_hunks" &&
+            Array.isArray(call.arguments?.hunks)
+          ) {
+            for (const h of call.arguments.hunks) {
+              if (
+                h &&
+                typeof h === "object" &&
+                typeof (h as { path?: unknown }).path === "string"
+              ) {
+                this.filesReadThisSession.add((h as { path: string }).path);
+              }
+            }
+          }
+
           // Emit terminal done sentinel so the webview closes the streaming block.
           this.emit({
             type: "terminal_chunk",
@@ -1872,19 +2129,27 @@ export class AgentController {
 
           // Re-check after tool execution — user may have cancelled during a
           // long-running tool. Don't commit the result to history if aborted.
-          if (options.abortSignal?.aborted) break;
+          if (options.abortSignal?.aborted) return null;
 
           collectedToolCalls.push({ call, result });
 
-          // Redact secrets from the tool output before adding it to
-          // history. This prevents API keys / passwords / PEM blocks in
-          // file contents and command output from leaking to the LLM
-          // on the next turn. The user-visible result (collected above)
-          // intentionally retains the unredacted output for display.
+          // Doom-loop guard: track repeated identical failing calls and inject
+          // a clear corrective hint on the 3rd consecutive failure.
+          const failKey = `${call.name}:${JSON.stringify(call.arguments ?? {})}`;
+          let effectiveOutput = result.output;
+          if (!result.success) {
+            const count = (consecutiveFailures.get(failKey) ?? 0) + 1;
+            consecutiveFailures.set(failKey, count);
+            if (count >= 3) {
+              effectiveOutput = `${result.output}\n\n[Loop guard: "${call.name}" has failed ${count} consecutive times with identical arguments. Change your arguments, re-read the target file, or try a different approach.]`;
+            }
+          } else {
+            consecutiveFailures.delete(failKey);
+          }
+
           // 1. Redact secrets from tool output before sending to LLM.
-          const secretScan = this.secretScanner.scan(result.output);
-          // 2. Check tool output for indirect prompt injection (e.g. malicious
-          //    instructions embedded in workspace files or command output).
+          const secretScan = this.secretScanner.scan(effectiveOutput);
+          // 2. Check tool output for indirect prompt injection.
           const injectionCheck = this.promptGuard.check(secretScan.redacted);
           const redactedOutput = injectionCheck.safe
             ? secretScan.redacted
@@ -1966,22 +2231,77 @@ export class AgentController {
             );
           if (!result.success && !denial) toolFailures++;
 
+          return { call, result, redactedOutput, redactedResult };
+        };
+
+        const executedEntries: Array<{
+          call: ToolCall;
+          result: ToolResult;
+          redactedOutput: string;
+          redactedResult: ToolResult;
+        }> = [];
+
+        const allParallelReadOnly =
+          pendingToolCalls.length > 1 &&
+          pendingToolCalls.every((c) => PARALLEL_READ_TOOLS.has(c.name));
+
+        if (allParallelReadOnly) {
+          const batchResults: Array<{
+            call: ToolCall;
+            result: ToolResult;
+            redactedOutput: string;
+            redactedResult: ToolResult;
+          } | null> = new Array(pendingToolCalls.length).fill(null);
+          let nextIdx = 0;
+          const worker = async (): Promise<void> => {
+            while (nextIdx < pendingToolCalls.length) {
+              const i = nextIdx++;
+              batchResults[i] = await executeSingleToolCall(
+                pendingToolCalls[i],
+              );
+            }
+          };
+          const workers = Math.min(
+            MAX_PARALLEL_READ_TOOLS,
+            pendingToolCalls.length,
+          );
+          await Promise.all(Array.from({ length: workers }, () => worker()));
+          for (const entry of batchResults) {
+            if (entry) executedEntries.push(entry);
+          }
+        } else {
+          for (const call of pendingToolCalls) {
+            if (options.abortSignal?.aborted) break;
+            const entry = await executeSingleToolCall(call);
+            if (entry) executedEntries.push(entry);
+          }
+        }
+
+        for (const {
+          call,
+          result,
+          redactedOutput,
+          redactedResult,
+        } of executedEntries) {
+          const budgetedOutput = budgetToolOutputWithSpill(redactedOutput, {
+            budget: toolBudgetChars,
+            workspaceRoot: spillWorkspace,
+            toolName: call.name,
+            callId: call.id,
+          });
           if (usePromptBased) {
-            // For prompt-based providers, the next user message contains
-            // the tool result wrapped in <tool_result> so the model can
-            // see it as part of the conversation.
             this.history.push({
               role: "user",
               content: this.formatToolResultForPromptBased(call, {
                 ...redactedResult,
-                output: truncateToolOutput(redactedResult.output),
+                output: budgetedOutput,
               }),
             });
           } else {
             const toolResultBlock: ContentBlock = {
               type: "tool_result",
               toolUseId: call.id,
-              content: truncateToolOutput(redactedOutput),
+              content: budgetedOutput,
               isError: !result.success,
             };
             this.history.push({

@@ -55,6 +55,7 @@ import { formatDoctorLines, runFullDoctor } from "./cli/doctor";
 import { runPolicyCommand } from "./cli/policy-commands";
 import { createCliContext } from "./cli/context";
 import { CliCheckpointManager } from "./cli/checkpoint-manager";
+import { getTerminalJobManager } from "./safety/terminal-job-manager";
 import { runIndexCommand } from "./cli/index-commands";
 import { runTeamCommand } from "./cli/team-commands";
 import { runBoardCommand } from "./cli/board-commands";
@@ -1517,8 +1518,13 @@ async function main(): Promise<number> {
     workspace,
     path.join(champConfigDir(), "checkpoints"),
   );
+  let latestFileCheckpointId: string | undefined;
   const onBeforeMutation = async (paths: string[]): Promise<void> => {
-    await checkpoints.create(`before mutation (${paths.length} files)`, paths);
+    const cp = await checkpoints.create(
+      `before mutation (${paths.length} files)`,
+      paths,
+    );
+    latestFileCheckpointId = cp.id;
   };
 
   let policy: PolicyEngine;
@@ -1558,6 +1564,8 @@ async function main(): Promise<number> {
   }
 
   const controller = new AgentController(provider, toolRegistry, workspace);
+  controller.setProactiveCompactionRatio(0.85);
+  controller.setDynamicToolOutputBudget(true);
   const metrics = new MetricsCollector();
   controller.setMetrics(metrics);
   controller.setRoutingRuntime(endpointRegistry);
@@ -1696,6 +1704,11 @@ async function main(): Promise<number> {
   const baseOnTurnEnd = onTurnEnd;
   onTurnEnd = async () => {
     await baseOnTurnEnd();
+    if (latestFileCheckpointId) {
+      await checkpoints
+        .recordPostCheckpointHashes(latestFileCheckpointId)
+        .catch(() => undefined);
+    }
     const entry = await reviewStore.recordFromTracker(reviewTracker);
     if (entry) {
       process.stderr.write(
@@ -1812,6 +1825,22 @@ async function main(): Promise<number> {
     }
 
     if (mode === "tui") {
+      const tuiSessionPolicy: import("./policy/engine").PolicyRule[] = [];
+      let latestPlanSteps: import("./tui/plan").PlanStepInput[] = [];
+      const estimateHistoryTokens = (
+        history: import("./providers/types").LLMMessage[],
+      ): number =>
+        Math.ceil(
+          history.reduce(
+            (total, message) =>
+              total +
+              (typeof message.content === "string"
+                ? message.content.length
+                : JSON.stringify(message.content).length),
+            0,
+          ) / 4,
+        );
+
       const initialEndpoints = await endpointSummaries(
         endpointRegistry,
         endpointCredentials,
@@ -1868,6 +1897,7 @@ async function main(): Promise<number> {
             }
             const checkpoint = await sessionLog.markCheckpoint({
               label: rest.join(" ") || undefined,
+              fileCheckpointId: latestFileCheckpointId,
             });
             events.onText?.(
               `[champ] checkpoint "${checkpoint.label}" at ${checkpoint.upTo} messages\n`,
@@ -1922,10 +1952,16 @@ async function main(): Promise<number> {
           maxIterations: flags.maxIterations,
           budget,
           policy,
+          sessionPolicy: tuiSessionPolicy,
           permissionProfile,
           onBeforeMutation,
           onTurnEnd,
           suppressToolNarration: true,
+          rulesEngine,
+          onPlanUpdate: (steps: import("./tui/plan").PlanStepInput[]) => {
+            latestPlanSteps = [...steps];
+            events.onPlan?.(latestPlanSteps);
+          },
         };
         const runEvents = {
           onText: events.onText,
@@ -2031,16 +2067,7 @@ async function main(): Promise<number> {
               compactions: summary.compactions,
             });
             const history = activeCtrl.getHistory();
-            const estimatedTokens = Math.ceil(
-              history.reduce(
-                (total, message) =>
-                  total +
-                  (typeof message.content === "string"
-                    ? message.content.length
-                    : message.content.length * 16),
-                0,
-              ) / 4,
-            );
+            const estimatedTokens = estimateHistoryTokens(history);
             events.onContext?.({
               usedTokens: summary.context?.used ?? estimatedTokens,
               limit:
@@ -2185,6 +2212,12 @@ async function main(): Promise<number> {
               events.onOperationalStatus?.({
                 task: { currentTool: undefined, elapsedMs },
               });
+              break;
+            case "plan_update":
+              if (evt.planSteps) {
+                latestPlanSteps = [...evt.planSteps];
+                events.onPlan?.(latestPlanSteps);
+              }
               break;
             case "usage":
               events.onOperationalStatus?.({
@@ -2483,6 +2516,7 @@ async function main(): Promise<number> {
               if (!sessionLog) return "no session for this run";
               const cp = await sessionLog.markCheckpoint({
                 label: args.join(" ") || undefined,
+                fileCheckpointId: latestFileCheckpointId,
               });
               return `checkpoint "${cp.label}" at ${cp.upTo} messages`;
             }
@@ -2590,19 +2624,30 @@ async function main(): Promise<number> {
           const seq = Number(match[1]);
           const raw = await fs.promises.readFile(sessionLog.path, "utf8");
           const lines = raw.split("\n");
+          let fileCheckpointId: string | undefined;
           const target = lines.findIndex((line) => {
             try {
               const record = JSON.parse(line) as {
                 kind?: string;
                 seq?: number;
+                fileCheckpointId?: string;
               };
-              return record.kind === "checkpoint" && record.seq === seq;
+              if (record.kind === "checkpoint" && record.seq === seq) {
+                fileCheckpointId = record.fileCheckpointId;
+                return true;
+              }
+              return false;
             } catch {
               return false;
             }
           });
           if (target === -1)
             throw new Error(`unknown checkpoint "${checkpointId}"`);
+          let fileRestored = false;
+          if (fileCheckpointId) {
+            await checkpoints.restore(fileCheckpointId);
+            fileRestored = true;
+          }
           const kept = lines.slice(0, target + 1).filter(Boolean);
           const tmp = `${sessionLog.path}.rewind`;
           await fs.promises.writeFile(tmp, `${kept.join("\n")}\n`, "utf8");
@@ -2611,22 +2656,15 @@ async function main(): Promise<number> {
           if (!reopened) throw new Error("session log could not be reopened");
           sessionLog = reopened;
           controller.setHistory(resumedHistory(reopened.replay()));
-          return `rewound to ${checkpointId}`;
+          return fileRestored
+            ? `rewound to ${checkpointId} (conversation + files restored)`
+            : `rewound to ${checkpointId}`;
         },
         getContext: async () => {
           const activeCtrl = liveController ?? controller;
           const liveInfo = activeCtrl.getProvider().modelInfo();
           const history = activeCtrl.getHistory();
-          const usedTokens = Math.ceil(
-            history.reduce(
-              (total, message) =>
-                total +
-                (typeof message.content === "string"
-                  ? message.content.length
-                  : message.content.length * 16),
-              0,
-            ) / 4,
-          );
+          const usedTokens = estimateHistoryTokens(history);
           const checkpoint = sessionLog?.checkpoint;
           return {
             usedTokens,
@@ -2650,8 +2688,9 @@ async function main(): Promise<number> {
         },
         listUsage: async () => [...usageHistory],
         listPlan: async () => {
+          if (latestPlanSteps.length > 0) return [...latestPlanSteps];
           if (!sessionLog) return [];
-          const checkpoints = sessionLog.replay().checkpoint
+          const checkpointsList = sessionLog.replay().checkpoint
             ? [
                 {
                   id: `cp-${sessionLog.checkpoint?.seq ?? 0}`,
@@ -2660,19 +2699,84 @@ async function main(): Promise<number> {
                 },
               ]
             : [];
-          return [
-            ...checkpoints,
-            { id: "next", text: "Continue the current task", status: "active" },
-          ];
+          return checkpointsList;
+        },
+        allowToolForSession: (preview, description) => {
+          const toolMatch = /^Tool "([^"]+)"/.exec(description ?? "");
+          const toolName = toolMatch?.[1];
+          if (preview?.category === "shell" && preview.content) {
+            const exe = preview.content.trim().split(/\s+/)[0];
+            if (exe) {
+              tuiSessionPolicy.push({
+                scope: "session",
+                kind: "shell",
+                target: `${exe} *`,
+                decision: "ALLOW",
+                reason: "Allowed for session by TUI user",
+              });
+              return;
+            }
+          }
+          if (toolName) {
+            tuiSessionPolicy.push({
+              scope: "session",
+              kind: "tool",
+              target: toolName,
+              decision: "ALLOW",
+              reason: "Allowed for session by TUI user",
+            });
+          }
+        },
+        listWorkspaceFiles: async () => {
+          const results: string[] = [];
+          const skip = new Set([
+            "node_modules",
+            ".git",
+            "dist",
+            "out",
+            "build",
+            ".worktrees",
+            ".champ",
+          ]);
+          const walk = async (dir: string): Promise<void> => {
+            if (results.length >= 250) return;
+            let entries: fs.Dirent[];
+            try {
+              entries = await fs.promises.readdir(dir, { withFileTypes: true });
+            } catch {
+              return;
+            }
+            for (const entry of entries) {
+              if (results.length >= 250) return;
+              if (entry.isSymbolicLink()) continue;
+              const full = path.join(dir, entry.name);
+              if (entry.isDirectory()) {
+                if (!skip.has(entry.name)) await walk(full);
+              } else if (entry.isFile()) {
+                results.push(
+                  path.relative(workspace, full).split(path.sep).join("/"),
+                );
+              }
+            }
+          };
+          await walk(workspace);
+          return results.sort();
         },
         getMetrics: () => (liveController ?? controller).getMetrics(),
         getAnalytics: () =>
           (liveController ?? controller).getAnalytics() ?? undefined,
-        listCommands: async () =>
-          Object.entries(CHAT_COMMAND_HELP).map(([name, description]) => ({
-            name,
-            description,
-          })),
+        listCommands: async () => {
+          const builtIns = Object.entries(CHAT_COMMAND_HELP).map(
+            ([name, description]) => ({ name, description }),
+          );
+          const skillEntries = skills.registry.list().map((skill) => ({
+            name: skill.metadata.name.startsWith("/")
+              ? skill.metadata.name
+              : `/${skill.metadata.name}`,
+            description: skill.metadata.description || "skill",
+          }));
+          return [...builtIns, ...skillEntries];
+        },
         openExternalEditor: editPromptExternally,
         listReviews: async () => {
           const entries = await reviewStore.list();
@@ -2835,6 +2939,7 @@ async function main(): Promise<number> {
           };
         },
         exit: () => {
+          getTerminalJobManager().killAllRunning(workspace);
           process.exitCode = EXIT_OK;
         },
       };

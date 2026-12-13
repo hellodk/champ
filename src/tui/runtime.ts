@@ -222,6 +222,10 @@ export interface TuiRuntime {
   getContext?(): Promise<ContextSnapshot>;
   listUsage?(): Promise<UsageRecord[]>;
   listPlan?(): Promise<PlanStepInput[]>;
+  /** Allow the current tool (or command) for the remainder of the session. */
+  allowToolForSession?(preview?: ToolPreview, description?: string): void;
+  /** List workspace-relative files for `@` fuzzy autocomplete. */
+  listWorkspaceFiles?(): Promise<string[]>;
   getMetrics?(): MetricsCollector | undefined;
   getAnalytics?(): AgentAnalytics | null | undefined;
   /** Optional 4-step onboarding helpers shared with CLI setup. */

@@ -105,6 +105,7 @@ import {
   formatVersionLabel,
   formatTabLabel,
   HEADER_SEP,
+  isAlwaysAllowApprovalInput,
   sectionRule,
   formatResponsiveFooter,
   layoutBreakpoint,
@@ -450,6 +451,7 @@ export function App({
   const [runtimeCommands, setRuntimeCommands] = useState<
     Array<{ name: string; description: string }>
   >([]);
+  const [workspaceFiles, setWorkspaceFiles] = useState<string[]>([]);
   const [mcpCursor, setMcpCursor] = useState(0);
   const [taskCursor, setTaskCursor] = useState(0);
   const [shellJobs, setShellJobs] = useState<TerminalJobRecord[]>([]);
@@ -470,6 +472,7 @@ export function App({
   const legacyToolSeq = useRef(0);
   const legacyToolQueues = useRef(new Map<string, string[]>());
   const planSteps = useRef<PlanStepInput[]>([]);
+  const hasExplicitPlan = useRef(false);
   const runTurnRef = useRef<
     | ((
         text: string,
@@ -627,6 +630,11 @@ export function App({
         if (alive) setRuntimeCommands(commands);
       });
     }
+    if (runtime.listWorkspaceFiles) {
+      void runtime.listWorkspaceFiles().then((files) => {
+        if (alive) setWorkspaceFiles(files);
+      });
+    }
     return () => {
       alive = false;
     };
@@ -697,11 +705,33 @@ export function App({
     dispatch({ type: "sessions/set", sessions: await runtime.listSessions() });
   }, [runtime]);
 
-  const suggestions = useMemo(
-    () =>
-      /^\/[^\s]*$/.test(state.input) ? commandSuggestions(state.input) : [],
-    [state.input],
-  );
+  const suggestions = useMemo(() => {
+    if (/^\/[^\s]*$/.test(state.input)) {
+      return commandSuggestions(state.input, runtimeCommands);
+    }
+    const atMatch = /(?:^|\s)@([^\s]*)$/.exec(state.input);
+    if (!atMatch) return [];
+    const needle = atMatch[1].toLowerCase();
+    const builtins = [
+      { name: "@Codebase", description: "Semantic search across workspace" },
+      { name: "@Git", description: "Git status, diff, and commits" },
+      { name: "@Web", description: "Search the web" },
+      { name: "@Terminal", description: "Recent terminal output" },
+      { name: "@Files(", description: "Reference file(s) by path" },
+      { name: "@Folders(", description: "Reference directory contents" },
+    ];
+    const builtinHits = builtins.filter(
+      (b) => !needle || b.name.toLowerCase().includes(`@${needle}`),
+    );
+    const fileHits = workspaceFiles
+      .filter((file) => !needle || file.toLowerCase().includes(needle))
+      .slice(0, 6)
+      .map((file) => ({
+        name: `@Files(${file})`,
+        description: "workspace file",
+      }));
+    return [...fileHits, ...builtinHits].slice(0, 8);
+  }, [state.input, runtimeCommands, workspaceFiles]);
   suggestionsRef.current = suggestions;
 
   const runTurn = useCallback(
@@ -765,39 +795,46 @@ export function App({
             },
             onToolEvent: (event) => {
               dispatch({ type: "tool/start", event });
-              planSteps.current = [
-                ...planSteps.current
-                  .filter((step) => step.id !== event.id)
-                  .map((step) =>
-                    step.status === "active"
-                      ? { ...step, status: "done" as const }
-                      : step,
-                  ),
-                { id: event.id, text: event.name, status: "active" },
-              ];
-              dispatch({ type: "plan/set", steps: planSteps.current });
+              if (!hasExplicitPlan.current) {
+                planSteps.current = [
+                  ...planSteps.current
+                    .filter((step) => step.id !== event.id)
+                    .map((step) =>
+                      step.status === "active"
+                        ? { ...step, status: "done" as const }
+                        : step,
+                    ),
+                  { id: event.id, text: event.name, status: "active" },
+                ];
+                dispatch({ type: "plan/set", steps: planSteps.current });
+              }
             },
             onToolResultEvent: (event) => {
               dispatch({ type: "tool/result", event });
-              planSteps.current = planSteps.current.map((step) =>
-                step.id === event.id
-                  ? {
-                      ...step,
-                      status: event.success
-                        ? ("done" as const)
-                        : ("blocked" as const),
-                    }
-                  : step,
-              );
-              if (!planSteps.current.some((step) => step.status === "active")) {
-                const next = planSteps.current.find(
-                  (step) => step.status === "pending",
+              if (!hasExplicitPlan.current) {
+                planSteps.current = planSteps.current.map((step) =>
+                  step.id === event.id
+                    ? {
+                        ...step,
+                        status: event.success
+                          ? ("done" as const)
+                          : ("blocked" as const),
+                      }
+                    : step,
                 );
-                if (next) next.status = "active";
+                if (
+                  !planSteps.current.some((step) => step.status === "active")
+                ) {
+                  const next = planSteps.current.find(
+                    (step) => step.status === "pending",
+                  );
+                  if (next) next.status = "active";
+                }
+                dispatch({ type: "plan/set", steps: planSteps.current });
               }
-              dispatch({ type: "plan/set", steps: planSteps.current });
             },
             onPlan: (steps) => {
+              hasExplicitPlan.current = true;
               planSteps.current = [...steps];
               dispatch({ type: "plan/set", steps });
             },
@@ -1696,6 +1733,12 @@ export function App({
   useInput((input, key) => {
     if (approval) {
       const policyProfile = state.operationalStatus.permissions.profile;
+      if (isAlwaysAllowApprovalInput(input, policyProfile)) {
+        runtime.allowToolForSession?.(approval.preview, approval.description);
+        approval.resolve(true);
+        setApproval(null);
+        return;
+      }
       const decision = approvalDecision(input, key, policyProfile);
       if (decision !== null) {
         approval.resolve(decision);
@@ -1966,17 +2009,25 @@ export function App({
         setCompletionIndex((index) => (index + 1) % suggestions.length);
         return;
       }
+      const applyCompletion = (suggestionName: string) => {
+        if (suggestionName.startsWith("@")) {
+          const updated = state.input.replace(/@[^\s]*$/, `${suggestionName} `);
+          dispatch({ type: "input/set", value: updated });
+        } else {
+          dispatch({ type: "input/set", value: `${suggestionName} ` });
+        }
+      };
       if (key.tab) {
-        dispatch({ type: "input/set", value: `${selected.name} ` });
+        applyCompletion(selected.name);
         setCompletionIndex(0);
         return;
       }
       if (key.return) {
         const trimmed = state.input.trim();
-        if (trimmed === selected.name) {
+        if (!selected.name.startsWith("@") && trimmed === selected.name) {
           void submit();
         } else {
-          dispatch({ type: "input/set", value: `${selected.name} ` });
+          applyCompletion(selected.name);
         }
         setCompletionIndex(0);
         return;

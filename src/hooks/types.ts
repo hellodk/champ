@@ -1,4 +1,9 @@
-export type HookEvent = "PreToolUse" | "PostToolUse";
+export type HookEvent =
+  | "PreToolUse"
+  | "PostToolUse"
+  | "SessionStart"
+  | "UserPromptSubmit"
+  | "Stop";
 
 export interface HookDefinition {
   event: HookEvent;
@@ -15,8 +20,16 @@ export interface HookPayload {
   tool: string;
   args: Record<string, unknown>;
   workspaceRoot: string;
+  /** Present on PostToolUse hooks. */
+  output?: string;
+  /** Present on PostToolUse hooks. */
+  success?: boolean;
 }
 
 export interface HookRunResult {
   blocked?: string;
+  /** Optional context appended to tool output or prompt. */
+  additionalContext?: string;
+  /** Optional argument patches returned by PreToolUse hook JSON stdout. */
+  updatedArgs?: Record<string, unknown>;
 }

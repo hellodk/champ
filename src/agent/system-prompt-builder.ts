@@ -153,12 +153,18 @@ export class SystemPromptBuilder {
     this._cachedSystemContent = null;
   }
 
+  getProjectRules(): string {
+    return this._projectRules;
+  }
+
   setMemoryBank(bank: MemoryBank): void {
     this._memoryBank = bank;
+    this._cachedSystemContent = null;
   }
 
   setGlobalMemoryBank(bank: MemoryBank): void {
     this._globalMemoryBank = bank;
+    this._cachedSystemContent = null;
   }
 
   invalidateCache(): void {

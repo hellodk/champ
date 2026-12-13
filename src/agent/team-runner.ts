@@ -136,8 +136,12 @@ export interface TeamRunOptions {
   maxIterations?: number;
   /** Shared execution-control context forwarded to every team agent's tools. */
   executionContext?: TeamExecutionContext;
-  /** Opt-in isolated git worktree execution for agents (review-only diff, never auto-merged). */
+  /** Opt-in isolated git worktree execution for agents (review-only diff unless applyWorktreeDiff is true). */
   isolatedWorktree?: boolean;
+  /** Apply successful isolated worktree diffs back to workspaceRoot before cleanup. */
+  applyWorktreeDiff?: boolean;
+  /** Keep isolated worktrees on disk after teardown instead of cleaning up. */
+  preserveWorktree?: boolean;
   /** Optional injected WorktreeManager (defaults to `new WorktreeManager()`). */
   worktreeManager?: Pick<WorktreeManager, "create">;
 }
@@ -1046,6 +1050,10 @@ export class TeamRunner {
                     agentState,
                     worktreeDiffs,
                     onWarn: emit,
+                    workspaceRoot: options.workspaceRoot,
+                    applyDiff:
+                      options.applyWorktreeDiff && agentState.status === "done",
+                    preserveWorktree: options.preserveWorktree,
                   });
                 }
               }

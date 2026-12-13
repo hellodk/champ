@@ -44,6 +44,9 @@ const HEADLESS_BUILTINS = [
   "lsp_references",
   "lsp_document_symbols",
   "lsp_workspace_symbols",
+  "todo_write",
+  "ask_user",
+  "fetch_rules",
 ];
 
 function context(): ToolExecutionContext {

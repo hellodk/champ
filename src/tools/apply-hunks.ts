@@ -54,10 +54,17 @@ export const applyHunksTool: Tool = {
       },
     );
     if (!result.ok) return { success: false, output: result.output };
+    context.auditLog?.record(
+      "file_edit",
+      `apply_hunks:${result.paths.join(",")}`,
+    );
     return {
       success: true,
       output: `Applied ${hunks?.length ?? 0} hunk(s) across ${result.paths.length} file(s): ${result.paths.join(", ")}`,
-      metadata: { filesModified: result.paths },
+      metadata: {
+        filesModified: result.paths,
+        ...(result.diffs.length === 1 ? { fileEditDiff: result.diffs[0] } : {}),
+      },
     };
   },
 };

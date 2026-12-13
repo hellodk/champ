@@ -300,10 +300,15 @@ function evaluatePolicy(
   actionRequiresApproval: boolean,
 ): PolicyEvaluation | null {
   const engine: PolicyEngine | undefined =
-    context.policy ??
-    (context.sessionPolicy
-      ? new PolicyEngine({ session: context.sessionPolicy })
-      : undefined);
+    context.policy &&
+    context.sessionPolicy &&
+    context.sessionPolicy.length > 0 &&
+    typeof context.policy.withSessionRules === "function"
+      ? context.policy.withSessionRules(context.sessionPolicy)
+      : (context.policy ??
+        (context.sessionPolicy
+          ? new PolicyEngine({ session: context.sessionPolicy })
+          : undefined));
   if (!engine) return null;
   const options = { headless: context.headless === true };
   const evaluations: PolicyEvaluation[] = [
@@ -680,6 +685,30 @@ export class ToolRegistry {
         output: `Action denied by hook: ${preHook.blocked}`,
       };
     }
+    let effectiveArgs = args;
+    if (preHook.updatedArgs) {
+      effectiveArgs = { ...args, ...preHook.updatedArgs };
+      const revalidated = validateToolArgs(resolvedTool, effectiveArgs);
+      if (revalidated) {
+        return {
+          success: false,
+          output: `Hook updatedArgs produced invalid arguments for "${name}": ${revalidated}`,
+        };
+      }
+      const reEvaluated = evaluatePolicy(
+        name,
+        toolWithCallApproval,
+        effectiveArgs,
+        context,
+        requiresApprovalForCall,
+      );
+      if (reEvaluated?.decision === "DENY") {
+        return {
+          success: false,
+          output: `Action denied by policy (${reEvaluated.source}): ${reEvaluated.reason}`,
+        };
+      }
+    }
 
     if (
       context.headless &&
@@ -704,7 +733,7 @@ export class ToolRegistry {
     if (needsApproval) {
       let preview: import("./types").ToolPreview | undefined;
       try {
-        preview = resolvedTool.getPreview?.(args, context);
+        preview = resolvedTool.getPreview?.(effectiveArgs, context);
       } catch (err) {
         const message = err instanceof Error ? err.message : String(err);
         return {
@@ -713,7 +742,7 @@ export class ToolRegistry {
         };
       }
       const approved = await context.requestApproval(
-        `Tool "${name}" wants to execute with args: ${JSON.stringify(args, null, 2)}`,
+        `Tool "${name}" wants to execute with args: ${JSON.stringify(effectiveArgs, null, 2)}`,
         preview,
       );
       if (!approved) {
@@ -732,7 +761,7 @@ export class ToolRegistry {
       let paths: string[];
       try {
         paths = resolvedTool
-          .mutationPaths(args)
+          .mutationPaths(effectiveArgs)
           .filter((p) => typeof p === "string" && p.length > 0);
       } catch (err) {
         const message = err instanceof Error ? err.message : String(err);
@@ -759,10 +788,16 @@ export class ToolRegistry {
       : context;
 
     try {
-      const result = await resolvedTool.execute(args, execContext);
+      const result = await resolvedTool.execute(effectiveArgs, execContext);
       const postHook = await runHooks(
         "PostToolUse",
-        { tool: name, args, workspaceRoot: context.workspaceRoot },
+        {
+          tool: name,
+          args: effectiveArgs,
+          workspaceRoot: context.workspaceRoot,
+          output: result.output,
+          success: result.success,
+        },
         context.workspaceRoot,
       );
       if (postHook.blocked) {
@@ -771,7 +806,16 @@ export class ToolRegistry {
           output: `Action blocked after tool run by hook: ${postHook.blocked}`,
         };
       }
-      return result;
+      const combinedOutput = [
+        result.output,
+        preHook.additionalContext,
+        postHook.additionalContext,
+      ]
+        .filter((s): s is string => Boolean(s && s.trim()))
+        .join("\n\n");
+      return combinedOutput === result.output
+        ? result
+        : { ...result, output: combinedOutput };
     } catch (err) {
       const message = err instanceof Error ? err.message : String(err);
       return {

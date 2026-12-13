@@ -756,7 +756,12 @@ export const headlessGrepSearchTool: Tool = {
       },
       caseSensitive: {
         type: "boolean",
-        description: "Whether the search is case-sensitive (default: false)",
+        description: "Whether the search is case-sensitive (default: true)",
+      },
+      contextLines: {
+        type: "number",
+        description:
+          "Optional number of surrounding context lines to include before and after each match (0..5).",
       },
     },
     required: ["query"],
@@ -807,9 +812,22 @@ export const headlessGrepSearchTool: Tool = {
       if (text.includes("\0")) return true; // binary
 
       const lines = text.split("\n");
+      const ctxLines =
+        typeof args.contextLines === "number" && args.contextLines > 0
+          ? Math.min(5, Math.floor(args.contextLines))
+          : 0;
       for (let i = 0; i < lines.length; i++) {
         if (regex.test(lines[i])) {
-          matches.push(`${rel}:${i + 1}:${lines[i]}`);
+          if (ctxLines > 0) {
+            const start = Math.max(0, i - ctxLines);
+            const end = Math.min(lines.length - 1, i + ctxLines);
+            for (let j = start; j <= end; j++) {
+              const sep = j === i ? ":" : "-";
+              matches.push(`${rel}${sep}${j + 1}${sep}${lines[j]}`);
+            }
+          } else {
+            matches.push(`${rel}:${i + 1}:${lines[i]}`);
+          }
           if (matches.length >= MAX_GREP_RESULTS) {
             truncated = true;
             return false;
@@ -841,13 +859,18 @@ export const headlessGrepSearchTool: Tool = {
 export const headlessFileSearchTool: Tool = {
   name: "file_search",
   description:
-    "Search for files by name (fuzzy match). Returns up to 10 matching file paths.",
+    "Search for files by name or glob pattern (fuzzy/substring or glob match). Returns matching file paths.",
   parameters: {
     type: "object",
     properties: {
       query: {
         type: "string",
-        description: "Partial file name to search for",
+        description: "Partial file name or glob pattern to search for",
+      },
+      limit: {
+        type: "number",
+        description:
+          "Optional maximum number of results to return (default 10, max 50)",
       },
     },
     required: ["query"],
@@ -863,6 +886,12 @@ export const headlessFileSearchTool: Tool = {
       return { success: true, output: "No files found for empty query" };
     }
 
+    const maxResults =
+      typeof args.limit === "number" && args.limit > 0
+        ? Math.min(50, Math.floor(args.limit))
+        : MAX_FILE_SEARCH_RESULTS;
+    const isGlob = /[*?]/.test(query);
+    const globRe = isGlob ? globToRegExp(query) : null;
     const needle = query.toLowerCase();
     const root = context.workspaceRoot;
     const found: string[] = [];
@@ -870,9 +899,12 @@ export const headlessFileSearchTool: Tool = {
 
     await walkWorkspaceFiles(root, context.abortSignal, (_full, rel) => {
       if (++scanned > MAX_FILES_SCANNED) return false;
-      if (rel.toLowerCase().includes(needle)) {
+      const matched = globRe
+        ? globRe.test(rel)
+        : rel.toLowerCase().includes(needle);
+      if (matched) {
         found.push(rel);
-        if (found.length >= MAX_FILE_SEARCH_RESULTS) return false;
+        if (found.length >= maxResults) return false;
       }
       return true;
     });
@@ -919,10 +951,17 @@ export const headlessApplyHunksTool: Tool = {
       fsp.readFile(absolute, "utf-8"),
     );
     if (!result.ok) return { success: false, output: result.output };
+    context.auditLog?.record(
+      "file_edit",
+      `apply_hunks:${result.paths.join(",")}`,
+    );
     return {
       success: true,
       output: `Applied ${hunks.length} hunk(s) across ${result.paths.length} file(s): ${result.paths.join(", ")}`,
-      metadata: { filesModified: result.paths },
+      metadata: {
+        filesModified: result.paths,
+        ...(result.diffs.length === 1 ? { fileEditDiff: result.diffs[0] } : {}),
+      },
     };
   },
 };
