@@ -19,6 +19,52 @@ export interface ProviderYamlPatch {
   options?: Record<string, unknown>;
 }
 
+/** Merge one dotted configuration key without discarding sibling YAML values. */
+export function upsertConfigValueInYaml(text: string | null | undefined, key: string, value: string | number | boolean): string {
+  const segments = key.split(".");
+  if (!segments.length || segments.some((part) => !part || ["__proto__", "prototype", "constructor"].includes(part))) {
+    throw new Error(`Unsafe configuration key: ${key}`);
+  }
+  let root: Record<string, unknown> = {};
+  if (text?.trim()) {
+    try {
+      const parsed = yaml.load(text);
+      if (parsed !== null && parsed !== undefined && (typeof parsed !== "object" || Array.isArray(parsed))) {
+        throw new Error("Configuration YAML root must be an object");
+      }
+      root = (parsed ?? {}) as Record<string, unknown>;
+    } catch (err) {
+      const message = err instanceof Error ? err.message : String(err);
+      throw new Error(`Cannot parse config YAML: ${message}`);
+    }
+  }
+  let cursor = root;
+  for (const segment of segments.slice(0, -1)) {
+    const next = cursor[segment];
+    if (next === undefined) cursor[segment] = {};
+    else if (!next || typeof next !== "object" || Array.isArray(next)) {
+      throw new Error(`Cannot update ${key}: ${segment} is not an object`);
+    }
+    cursor = cursor[segment] as Record<string, unknown>;
+  }
+  cursor[segments[segments.length - 1]!] = value;
+  return yaml.dump(root);
+}
+
+/** Read a primitive dotted configuration value; never returns arbitrary objects. */
+export function readConfigValueFromYaml(text: string | null | undefined, key: string): unknown {
+  if (!text?.trim()) return undefined;
+  const segments = key.split(".");
+  if (!segments.length || segments.some((part) => !part || ["__proto__", "prototype", "constructor"].includes(part))) return undefined;
+  let cursor: unknown;
+  try { cursor = yaml.load(text); } catch { return undefined; }
+  for (const segment of segments) {
+    if (!cursor || typeof cursor !== "object" || Array.isArray(cursor)) return undefined;
+    cursor = (cursor as Record<string, unknown>)[segment];
+  }
+  return typeof cursor === "string" || typeof cursor === "boolean" || typeof cursor === "number" ? cursor : undefined;
+}
+
 export interface UpsertOptions {
   /** Also set the top-level `provider:` to the patched provider. */
   setActive?: boolean;

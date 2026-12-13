@@ -148,6 +148,7 @@
       autocompleteEnabled: state.autocompleteEnabled,
       settingsRegistry: state.settingsRegistry,
       showAdvancedSettings: state.showAdvancedSettings,
+      onSettingSave: (key, value) => vscode.postMessage({ type: 'updateSetting', key, value }),
       onSaved: () => {
         settingsPanel.setAttribute('hidden', 'true');
         headerSubtitle.textContent = 'reloading…';
@@ -2505,6 +2506,13 @@
         break;
       case 'firstRunWelcome':
         mountOnboardingPanel(msg.templates || []);
+        break;
+      case 'settingUpdateResult':
+        if (msg.success && state.settingsRegistry) {
+          state.settingsRegistry.values = { ...(state.settingsRegistry.values || {}), [msg.key]: msg.value };
+          renderSettingsPanel();
+        }
+        window.dispatchEvent(new CustomEvent('champ:settingUpdateResult', { detail: msg }));
         break;
       case 'settingsRegistry':
         state.settingsRegistry = {

@@ -598,6 +598,7 @@ export type ExtensionToWebviewMessage =
   | DiffConflictMessage
   | HunkResolutionResultMessage
   | SettingsRegistryMessage
+  | SettingUpdateResultMessage
   | OnboardingLocalDetectedMessage
   | OnboardingVerificationMessage;
 
@@ -935,6 +936,7 @@ export type WebviewToExtensionMessage =
   | RunInTerminalRequest
   | RegenerateResponseRequest
   | SaveSettingsRequest
+  | UpdateSettingRequest
   | DiscoverModelsRequest
   | CopyToClipboardRequest
   | ForceApplyDiffRequest
@@ -1409,11 +1411,29 @@ export function isRegenerateResponseRequest(
  * The host updates champ.provider and champ.<provider>.model in global
  * VS Code settings then reloads the active provider.
  */
+export interface UpdateSettingRequest {
+  type: "updateSetting";
+  key: string;
+  value: string;
+}
+
+export interface SettingUpdateResultMessage {
+  type: "settingUpdateResult";
+  key: string;
+  success: boolean;
+  value?: string | boolean | number;
+  error?: string;
+}
+
 export interface SaveSettingsRequest {
   type: "saveSettings";
   provider: string;
   model: string;
   baseUrl?: string;
+}
+
+export function isUpdateSettingRequest(msg: WebviewToExtensionMessage): msg is UpdateSettingRequest {
+  return msg.type === "updateSetting" && typeof (msg as UpdateSettingRequest).key === "string" && typeof (msg as UpdateSettingRequest).value === "string";
 }
 
 export function isSaveSettingsRequest(
