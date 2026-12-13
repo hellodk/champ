@@ -24,6 +24,9 @@ import {
   type ApprovalDialogProps,
 } from "./components/ApprovalDialog";
 import { handleTerminalChunk, injectRunButtons } from "./bash-run-button";
+import { ChatComposer, type ChatComposerProps, type ChatComposerParts } from "./components/ChatComposer";
+import { ToolActivityCard, type ToolActivityCardProps } from "./components/ToolActivityCard";
+import { MessageEditor, type MessageEditorProps } from "./components/MessageEditor";
 
 function App(): JSX.Element {
   const isMemoryPanel = (
@@ -95,6 +98,18 @@ function mountAddModelDialogue(
   );
 }
 
+function mountChatComposer(container: HTMLElement, props: ChatComposerProps): ChatComposerParts {
+  render(<ChatComposer {...props} />, container);
+  const textarea = container.querySelector("textarea[data-champ-composer]");
+  const attachChips = container.querySelector(".attach-chips");
+  if (!textarea || !attachChips) throw new Error("ChatComposer failed to mount");
+  return { textarea: textarea as HTMLTextAreaElement, attachChips: attachChips as HTMLDivElement };
+}
+
+function mountToolActivityCard(container: HTMLElement, props: ToolActivityCardProps): void { render(<ToolActivityCard {...props} />, container); }
+function updateToolActivityCard(container: HTMLElement, props: ToolActivityCardProps): void { render(<ToolActivityCard {...props} />, container); }
+function mountMessageEditor(container: HTMLElement, props: MessageEditorProps): void { render(<MessageEditor {...props} />, container); }
+
 function mountApprovalDialog(
   container: HTMLElement,
   props: ApprovalDialogProps,
@@ -147,6 +162,10 @@ declare global {
         container: HTMLElement,
         props: ApprovalDialogProps,
       ) => void;
+      mountChatComposer: (container: HTMLElement, props: ChatComposerProps) => ChatComposerParts;
+      mountToolActivityCard: (container: HTMLElement, props: ToolActivityCardProps) => void;
+      updateToolActivityCard: (container: HTMLElement, props: ToolActivityCardProps) => void;
+      mountMessageEditor: (container: HTMLElement, props: MessageEditorProps) => void;
       injectRunButtons: typeof injectRunButtons;
       handleTerminalChunk: typeof handleTerminalChunk;
     };
@@ -163,6 +182,10 @@ window.ChampPanels = Object.assign(window.ChampPanels ?? {}, {
   mountMcpPanel,
   mountAddModelDialogue,
   mountApprovalDialog,
+  mountChatComposer,
+  mountToolActivityCard,
+  updateToolActivityCard,
+  mountMessageEditor,
   injectRunButtons,
   handleTerminalChunk,
 });

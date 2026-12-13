@@ -530,48 +530,21 @@
 
   const inputArea = el('div', { class: 'input-area' });
 
-  // Attachment chips displayed above the textarea when files are pending.
-  const attachChips = el('div', { class: 'attach-chips' });
-  /** @type {Array<{filename: string, contentBase64: string, mimeType: string}>} */
+  /** @type {Array<{filename: string, contentBase64: string, mimeType: string, previewUrl?: string}>} */
   const pendingFiles = [];
-
-  // Attach button — sends a message to the host which opens VS Code's
-  // native file picker (webview CSP blocks <input type="file">).
+  const composerHost = el('div', { class: 'preact-chat-composer' });
+  const composerParts = window.ChampPanels?.mountChatComposer?.(composerHost, { onRemoveAttachment: (index) => { pendingFiles.splice(index, 1); renderAttachChips(); } });
+  if (!composerParts) throw new Error('Champ Preact ChatComposer failed to mount');
+  const textarea = composerParts.textarea;
+  const attachChips = composerParts.attachChips;
+  // Keep the imperative autocomplete dropdown outside the Preact-owned composer root.
+  const skillDropdown = el('div', { class: 'skill-dropdown', hidden: 'true' });
   const attachBtn = el('button', { class: 'attach-btn', title: 'Attach file (or paste/drop image)', 'aria-label': 'Attach file or paste image' });
   attachBtn.append(codicon('attach'));
-  attachBtn.addEventListener('click', () => {
-    vscode.postMessage({ type: 'openFilePickerRequest' });
-  });
-
+  attachBtn.addEventListener('click', () => vscode.postMessage({ type: 'openFilePickerRequest' }));
   function renderAttachChips() {
-    attachChips.innerHTML = '';
-    for (let i = 0; i < pendingFiles.length; i++) {
-      const chip = el('span', { class: 'attach-chip' });
-      if (pendingFiles[i].previewUrl) {
-        const thumb = el('img', { src: pendingFiles[i].previewUrl, alt: pendingFiles[i].filename });
-        chip.append(thumb);
-      }
-      chip.append(
-        el('span', {}, [pendingFiles[i].filename]),
-        (() => {
-          const x = el('button', { class: 'attach-chip-remove', title: 'Remove' }, ['×']);
-          x.addEventListener('click', () => {
-            pendingFiles.splice(i, 1);
-            renderAttachChips();
-          });
-          return x;
-        })(),
-      );
-      attachChips.append(chip);
-    }
+    window.dispatchEvent(new CustomEvent('champ:attachmentsUpdated', { detail: pendingFiles.map(file => ({ filename: file.filename, previewUrl: file.previewUrl })) }));
   }
-
-  const textarea = el('textarea', {
-    placeholder: 'Ask Champ anything... (@ for context, / for commands, paste image)',
-  });
-  // Slash-command autocomplete dropdown — hidden until the user types
-  // a / at the start of the input.
-  const skillDropdown = el('div', { class: 'skill-dropdown', hidden: 'true' });
 
   // Bottom bar: Mode picker, Model picker, Cancel/Send buttons.
   const bottomBar = el('div', { class: 'bottom-bar' });
@@ -1014,7 +987,7 @@
 
   // Unified chat input box — textarea on top, bottom strip inside the same border.
   const chatBox = el('div', { class: 'chat-box' });
-  chatBox.append(attachChips, textarea, bottomBar);
+  chatBox.append(composerHost, bottomBar);
 
   // Drag-and-drop image support — highlight chatBox on dragover,
   // read dropped image files and send as attachments.
@@ -2061,129 +2034,47 @@
    * Calls onConfirm(newText) or onCancel() when the user finishes.
    */
   function activateMessageEdit(messageEl, bodyEl, originalText, onConfirm, onCancel) {
-    const input = el('textarea', { class: 'msg-edit-input' });
-    input.value = originalText;
+    const mount = el('div', { class: 'preact-message-editor' });
     bodyEl.innerHTML = '';
-    bodyEl.append(input);
-
-    const confirmBtn = el('button', { class: 'msg-edit-confirm' }, ['Update']);
-    const cancelBtn = el('button', { class: 'msg-edit-cancel' }, ['Cancel']);
-    const btnRow = el('div', { class: 'msg-edit-btns' });
-    btnRow.append(confirmBtn, cancelBtn);
-    bodyEl.append(btnRow);
-
-    confirmBtn.addEventListener('click', () => {
-      const newText = input.value.trim();
-      if (!newText) return;
-      onConfirm(newText);
-    });
-
-    cancelBtn.addEventListener('click', () => {
-      onCancel();
-    });
-
-    // Ctrl+Enter confirms, Escape cancels.
-    input.addEventListener('keydown', (ev) => {
-      if ((ev.ctrlKey || ev.metaKey) && ev.key === 'Enter') {
-        ev.preventDefault();
-        const newText = input.value.trim();
-        if (newText) onConfirm(newText);
-      }
-      if (ev.key === 'Escape') {
-        ev.preventDefault();
-        onCancel();
-      }
-    });
-
-    input.focus();
-    input.selectionStart = input.selectionEnd = input.value.length;
-  }
-
-  /**
-   * Build a one-line summary for a collapsed tool card header.
-   * Shows "toolName(key=val, key=val +N)" truncated to readable length.
-   */
-  function buildSummaryLine(toolName, args) {
-    const keys = Object.keys(args || {});
-    if (keys.length === 0) return toolName;
-    const parts = keys.slice(0, 2).map((k) => {
-      const v = String(args[k] != null ? args[k] : '');
-      return `${k}=${v.length > 40 ? v.slice(0, 37) + '…' : v}`;
-    });
-    const more = keys.length > 2 ? ` +${keys.length - 2}` : '';
-    return `${toolName}(${parts.join(', ')}${more})`;
+    bodyEl.append(mount);
+    window.ChampPanels?.mountMessageEditor?.(mount, { value: originalText, onConfirm, onCancel });
+    mount.querySelector('textarea')?.focus();
+    const input = mount.querySelector('textarea');
+    if (input) input.selectionStart = input.selectionEnd = input.value.length;
   }
 
   function appendToolCallCard(toolName, args) {
     if (!state.currentAssistantMessage) {
       state.currentAssistantMessage = appendMessage('assistant', '');
-      const b = state.currentAssistantMessage.querySelector('.body');
-      if (b) b.classList.add('streaming-cursor');
+      const body = state.currentAssistantMessage.querySelector('.body');
+      if (body) body.classList.add('streaming-cursor');
     }
-    const card = el('div', { class: 'tool-card' });
+    const card = el('div', { class: 'tool-card-host' });
     card.dataset.collapsed = 'true';
     card.dataset.toolName = toolName;
-
-    // ── Header row (always visible) ──────────────────────────────────
-    const header = el('div', { class: 'tool-card-header' });
-    const chevron = el('span', { class: 'tool-card-chevron' }, ['▶']);
-    const toolIcon = codicon('tools');
-    toolIcon.style.marginRight = '5px';
-    const summary = el('span', { class: 'tool-card-summary' }, [buildSummaryLine(toolName, args)]);
-    const copyToolBtn = el('button', { class: 'tool-copy-btn', title: 'Copy args' });
-    copyToolBtn.append(codicon('copy'));
-    copyToolBtn.addEventListener('click', (ev) => {
-      ev.stopPropagation();
-      vscode.postMessage({ type: 'copyToClipboard', text: JSON.stringify(args, null, 2) });
+    card.dataset.toolArgs = JSON.stringify(args || {});
+    window.ChampPanels?.mountToolActivityCard?.(card, {
+      toolName, args: args || {}, onCopy: text => vscode.postMessage({ type: 'copyToClipboard', text }),
+      onOpenFile: filePath => vscode.postMessage({ type: 'openGeneratedFileRequest', filePath }),
     });
-    header.append(chevron, toolIcon, summary, copyToolBtn);
-
-    // ── Body (collapsed by default) ───────────────────────────────────
-    const body = el('div', { class: 'tool-card-body' });
-    const argsEl = el('div', { class: 'tool-args' }, [JSON.stringify(args, null, 2)]);
-    const resultEl = el('div', { class: 'tool-result' }, ['Running…']);
-    body.append(argsEl, resultEl);
-
-    // Toggle on header click.
-    header.addEventListener('click', () => {
-      const collapsed = card.dataset.collapsed === 'true';
-      card.dataset.collapsed = collapsed ? 'false' : 'true';
-      chevron.textContent = collapsed ? '▼' : '▶';
-    });
-
-    card.append(header, body);
     state.currentAssistantMessage.append(card);
     messagesContainer.scrollTop = messagesContainer.scrollHeight;
     return card;
   }
 
   function updateToolCallResult(toolName, result, success) {
-    const cards = messagesContainer.querySelectorAll('.tool-card');
+    const cards = messagesContainer.querySelectorAll('.tool-card-host');
     for (let i = cards.length - 1; i >= 0; i--) {
       const card = cards[i];
       if (card.dataset.toolName === toolName && !card.dataset.completed) {
         card.dataset.completed = 'true';
         if (!success) card.classList.add('error');
-        const resultEl = card.querySelector('.tool-result');
-        if (!resultEl) return;
-
-        // For generated files, render a clickable link that opens the file
-        // in the editor with a side-by-side Markdown preview.
-        const fileMatch = success && result && result.match(
-          /(?:written|created)\s+to\s+(.+\.(?:md|txt|json|yaml|yml))$/i
-        );
-        if (fileMatch) {
-          const relPath = fileMatch[1].trim();
-          resultEl.innerHTML = '';
-          resultEl.append(document.createTextNode('✓ '));
-          const link = el('button', { class: 'tool-file-link' }, [relPath]);
-          link.addEventListener('click', () => {
-            vscode.postMessage({ type: 'openGeneratedFileRequest', filePath: relPath });
-          });
-          resultEl.append(link);
-        } else {
-          resultEl.textContent = result;
-        }
+        const args = (() => { try { return JSON.parse(card.dataset.toolArgs || "{}"); } catch { return {}; } })();
+        window.ChampPanels?.updateToolActivityCard?.(card, {
+          toolName, args, result: result || (success ? 'Done' : 'Failed'), success,
+          onCopy: text => vscode.postMessage({ type: 'copyToClipboard', text }),
+          onOpenFile: filePath => vscode.postMessage({ type: 'openGeneratedFileRequest', filePath }),
+        });
         return;
       }
     }
