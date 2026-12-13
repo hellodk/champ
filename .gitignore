@@ -20,3 +20,4 @@ test-reports/
 .claude/worktrees/
 .worktrees/
 /champ-*.sh
+external-fixes
