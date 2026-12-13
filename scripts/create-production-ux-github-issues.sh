@@ -215,7 +215,7 @@ BODY
 BODY_358="$(cat <<'BODY'
 ## Problem
 
-Champ already records structured tool start/result events, categorizes activity, summarizes tool groups, and offers a generic detail view. The default transcript therefore stays compact, but expanded output is still largely generic rather than purpose-built for the kind of operation performed. Crush uses dedicated renderers for tool families, which makes file, shell, search, test, git, delegation, and MCP work easier to scan.
+Champ already records structured tool start/result events, categorizes activity, summarizes tool groups, and offers a generic detail view. The default transcript therefore stays compact, but expanded output is still largely generic rather than purpose-built for the kind of operation performed. Dedicated renderers per tool family make file, shell, search, test, git, delegation, and MCP work easier to scan.
 
 ## Scope
 
@@ -234,10 +234,6 @@ Champ already records structured tool start/result events, categorizes activity,
 - `Ctrl-E` behavior remains discoverable and deterministic; expanded state is associated with the correct activity group.
 - Transcript performance tests remain green for long sessions and streaming updates.
 
-## Reference
-
-Crush UI development notes: https://github.com/charmbracelet/crush/blob/main/internal/ui/AGENTS.md
-
 ## Implementation plan
 See `docs/PRODUCTION_UX_IMPLEMENTATION_PLAN.md` → P3.
 
@@ -248,7 +244,7 @@ BODY
 BODY_356="$(cat <<'BODY'
 ## Problem
 
-Champ's full-screen Ink TUI has a conversation-first chat view and operational details on separate screens or behind `Ctrl-E`. It does not currently provide a persistent workspace context rail alongside chat. Crush demonstrates a useful interaction pattern here: keep the conversation dominant while making project/runtime context glanceable.
+Champ's full-screen Ink TUI has a conversation-first chat view and operational details on separate screens or behind `Ctrl-E`. It does not currently provide a persistent workspace context rail alongside chat. The goal is to keep the conversation dominant while making project/runtime context glanceable.
 
 This is a UI/layout feature only. Do not add providers or change provider configuration.
 
@@ -268,10 +264,6 @@ This is a UI/layout feature only. Do not add providers or change provider config
 - Rail collapses cleanly at standard/compact widths and does not reduce chat below a documented minimum width.
 - Tests cover 60, 80, 100, 120, and 140 columns, plus short terminal heights.
 - Manual screenshots/QA notes are attached to the PR.
-
-## Reference
-
-Crush UI architecture notes: https://github.com/charmbracelet/crush/blob/main/internal/ui/AGENTS.md
 
 ## Implementation plan
 Depends on #357 and #340. See `docs/PRODUCTION_UX_IMPLEMENTATION_PLAN.md` → P4.

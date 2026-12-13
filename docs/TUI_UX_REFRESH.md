@@ -2,16 +2,14 @@
 
 **Audit date:** 2026-12-07  
 **Reference:** `hellodk/champ` `master` at `201bc92d16f24d60f93f7b0279fb21468a80f226`  
-**Scope:** full-screen Ink TUI (`src/tui/`), compared against the interaction patterns documented by Charmbracelet Crush.  
+**Scope:** full-screen Ink TUI (`src/tui/`), aligned with modern terminal-agent interaction patterns (conversation-first layout, glanceable context, typed tool activity).  
 **Non-goal:** adding providers, changing provider configuration, or expanding model support.
 
 ## Executive direction
 
 Champ should become a conversation-first developer workspace: the transcript and composer remain the primary surface; project/runtime context is glanceable when terminal width permits; tool work is legible without flooding the conversation; and every secondary screen remains navigable at small terminal sizes.
 
-This is an interaction-pattern comparison, not a request to copy Crush's implementation or visual identity. Crush's current UI development notes describe a rectangle-based layout, a chat list with follow/scroll behavior, a contextual sidebar, layered dialogs, and dedicated renderers for different tool families. Champ already has several of the underlying capabilities, so the work should reuse them rather than introduce parallel state or new provider abstractions.
-
-Reference: https://github.com/charmbracelet/crush/blob/main/internal/ui/AGENTS.md
+Champ should reuse existing state and runtime data rather than introduce parallel abstractions. Target patterns include rectangle-based layout, chat follow/scroll behavior, a contextual sidebar on wide terminals, layered dialogs, and dedicated renderers for different tool families.
 
 ## What Champ already has — preserve it
 
