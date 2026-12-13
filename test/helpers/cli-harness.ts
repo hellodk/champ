@@ -80,6 +80,25 @@ export async function buildCli(): Promise<string> {
   return CLI_PATH;
 }
 
+/** Large enough for the full headless tool catalogue (incl. LSP stubs). */
+export const HARNESS_CONTEXT_WINDOW = 128_000;
+
+export function isModelsProbe(url: string): boolean {
+  return url.includes("/models");
+}
+
+export function writeMockModelsResponse(
+  res: http.ServerResponse,
+  modelId = "mock-model",
+): void {
+  res.writeHead(200, { "content-type": "application/json" });
+  res.end(
+    JSON.stringify({
+      data: [{ id: modelId, max_context_length: HARNESS_CONTEXT_WINDOW }],
+    }),
+  );
+}
+
 export interface MockOpenAI {
   /** Base URL to put in config.yaml — includes the `/v1` suffix. */
   baseUrl: string;
@@ -111,6 +130,10 @@ export async function startMockOpenAI(
     });
     req.on("end", () => {
       const url = req.url ?? "";
+      if (isModelsProbe(url)) {
+        writeMockModelsResponse(res);
+        return;
+      }
       if (!url.includes("/chat/completions")) {
         res.writeHead(404, { "content-type": "application/json" });
         res.end(JSON.stringify({ error: "not found" }));
@@ -232,7 +255,8 @@ export function writeChampConfig(
         enabled: true,
         isDefault: true,
         supportsTools: opts.supportsTools ?? true,
-        models: [{ id: model }],
+        contextWindow: HARNESS_CONTEXT_WINDOW,
+        models: [{ id: model, contextWindow: HARNESS_CONTEXT_WINDOW }],
       },
     ],
     assignments: Object.fromEntries(
