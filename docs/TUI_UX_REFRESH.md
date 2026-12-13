@@ -13,7 +13,7 @@ Champ should reuse existing state and runtime data rather than introduce paralle
 
 ## What Champ already has — preserve it
 
-- Four primary navigation groups (Chat, Agents, Models, Settings) with secondary screens.
+- Four primary navigation groups (Chat, Tasks, Models, Settings) with secondary screens.
 - A fuzzy command palette (`Ctrl-P`) that combines screens and runtime commands.
 - A multiline composer, prompt history, command suggestions, and optional external-editor handoff.
 - Transcript virtualization by visible line window, scroll controls, unseen-message indication, selection, and copy.
@@ -43,7 +43,7 @@ Wide terminal (120+ columns): keep the transcript dominant and let context sit b
 
 ```text
  champ  ·  repo-name  ·  Build  ·  Supervised  ·  Ready
- [Chat]  Agents  Models  Settings
+ [Chat]  Tasks  Models  Settings
 ┌─ Conversation (about 70%) ───────────────────┬─ Workspace (about 30%) ─┐
 │ User task                                    │ PROJECT                 │
 │                                              │ repo-name               │

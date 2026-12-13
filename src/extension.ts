@@ -99,6 +99,7 @@ import { generateDiagramTool } from "./tools/generate-diagram";
 import { generateDocTool } from "./tools/generate-doc";
 import { remoteRunTerminalTool } from "./tools/remote-run-terminal";
 import { createCodebaseSearchTool } from "./tools/codebase-search";
+import { createVscodeLspTools } from "./lsp/vscode-lsp-tools";
 import { gitTool } from "./tools/git-tool";
 import { createDelegateTaskTool } from "./tools/delegate-task";
 // Lazy-loaded: IndexingService, MultiAgentRunner (dynamic import() in handlers)
@@ -363,6 +364,9 @@ export async function activate(
   toolRegistry.register(
     createCodebaseSearchTool(() => indexingService ?? null),
   );
+  for (const lspTool of createVscodeLspTools()) {
+    toolRegistry.register(lspTool);
+  }
   toolRegistry.register(gitTool);
   // delegate_task: spawn a scoped sub-agent via the live agent controller.
   const delegateMemoryStore = new Map<string, unknown>();

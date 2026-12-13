@@ -73,14 +73,14 @@ describe("TUI responsive breakpoints & information hierarchy (#340, #357)", () =
           railColor="cyan"
           placeholder="type a message"
           lines={[]}
-          badge="Agent"
+          badge="Auto"
           busy={false}
           queuedCount={0}
           hint={chatHint(false, columns)}
           columns={columns}
         />,
       );
-      expect(composer.lastFrame() ?? "").toContain("Agent");
+      expect(composer.lastFrame() ?? "").toContain("Auto");
       composer.unmount();
     }
   });
@@ -214,7 +214,7 @@ describe("TUI responsive breakpoints & information hierarchy (#340, #357)", () =
               "first line 日本語 🚀 " + "x".repeat(120),
               "second line " + "y".repeat(120),
             ]}
-            badge="Agent"
+            badge="Auto"
             busy
             queuedCount={2}
             hint={chatHint(true, columns)}

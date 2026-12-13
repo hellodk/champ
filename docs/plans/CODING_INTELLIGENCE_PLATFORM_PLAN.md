@@ -2,6 +2,21 @@
 
 Product plan for **LSP-native intelligence**, **terminal execution**, **extensibility**, and **distribution**. Grounded in the current Champ codebase (Dec 2026).
 
+## Status (living)
+
+| Track | Phase | Status | Artifact |
+|-------|--------|--------|----------|
+| LSP | **A0** tool contract | **Done** | `src/lsp/tool-contracts.ts`, `test/unit/lsp/tool-contracts.test.ts` |
+| LSP | A1 VS Code adapter | **Done** | `src/lsp/vscode-lsp-tools.ts` (extension registry) |
+| LSP | A2 headless pool | Not started | `.champ/lsp.yaml` sketch below |
+| Terminal | B1 background jobs | Not started | — |
+| Extensibility | C1 integration matrix | **Done** | `docs/ARCHITECTURE.md` + table in [C.1](#c1-current-assets) |
+| TUI copy | Mode/tab labels | **Done** | primary tab **Tasks** (not “Agents”); default mode badge **Auto** |
+
+**A0 output:** five read-only `lsp_*` tool metadata entries plus `LSP_VS_RETRIEVAL_GUIDANCE` for system-prompt injection in A1.
+
+---
+
 ## Gap matrix (today)
 
 | Capability | Champ today | Gap vs “LSP-native agent” |
@@ -11,7 +26,7 @@ Product plan for **LSP-native intelligence**, **terminal execution**, **extensib
 | **Workspace symbols** | `@Symbols` via `executeWorkspaceSymbolProvider` in extension; indexed **symbol names** in hybrid retrieval, not LSP symbol graph. | **Medium** |
 | **Semantic codebase search** | `codebase_search` + `grep_search` + AST chunking (`src/indexing/`, `hybrid-retrieval`). | **Strength** — different axis than LSP |
 | **Long-running shell jobs** | `run_terminal_cmd` with timeout (default 30s), `ExecutionBackend`, sandboxes. No first-class job registry (list/kill/logs). | **Medium** |
-| **Background agent work** | TUI task queue + `background` turns (`src/tui/tasks.ts`, Agents screen). Not OS process job control. | **Small** for agents, **Medium** for shells |
+| **Background work** | TUI task queue + `background` turns (`src/tui/tasks.ts`, **Tasks** screen). Not OS process job control. | **Small** for queued turns, **Medium** for shells |
 | **Fine-grained edits** | `edit_file` / create / delete; checkpoints; no `multiedit`-style batched diff tool in registry. | **Small–Medium** |
 | **MCP** | stdio + SSE + HTTP (`src/mcp/mcp-client.ts`); TUI MCP screen; merged into tool surface in CLI. | **Comparable** (transport breadth varies by product) |
 | **LSP servers** | None managed by Champ CLI; relies on VS Code language extensions when in IDE. | **Large** headless |
@@ -61,8 +76,8 @@ Product plan for **LSP-native intelligence**, **terminal execution**, **extensib
 
 | Phase | Scope | Host | Effort |
 |-------|--------|------|--------|
-| **A0 — Tool contract** | Define `lsp_diagnostics`, `lsp_definition`, `lsp_references`, `lsp_document_symbols`, `lsp_workspace_symbols` schemas; document vs `codebase_search`. | Design + tests | 1 week |
-| **A1 — VS Code adapter** | Implement tools by delegating to `vscode.executeDefinitionProvider`, `executeReferenceProvider`, `executeDocumentSymbolProvider`, `getDiagnostics` when `ToolExecutionContext.host === 'vscode'`. Wire into extension tool registry only. | Extension | 2–3 weeks |
+| **A0 — Tool contract** | Define `lsp_diagnostics`, `lsp_definition`, `lsp_references`, `lsp_document_symbols`, `lsp_workspace_symbols` schemas; document vs `codebase_search`. | **Shipped** (`src/lsp/tool-contracts.ts`) | — |
+| **A1 — VS Code adapter** | Implement tools by delegating to `vscode.executeDefinitionProvider`, `executeReferenceProvider`, `executeDocumentSymbolProvider`, `getDiagnostics`. Wired in `extension.ts`; CLI registers read-only stubs until A2. | **Shipped** | — |
 | **A2 — Headless LSP pool** | `src/lsp/`: spawn configured servers from `.champ/lsp.json` (or reuse MCP-style config); JSON-RPC client; workspace folders; shutdown on idle. Start with **TypeScript** (`typescript-language-server` or `vtsls`) + **Python** (`pyright-langserver`). | CLI + TUI | 4–6 weeks |
 | **A3 — Diagnostics-driven loop** | After `edit_file`, optional tool `wait_for_diagnostics` + surface in activity tree; integrate with existing checkpoint/review flow (not only `AutoFixService`). | Extension + CLI | 2 weeks |
 | **A4 — Quality** | Cancellation, progress, pull vs push diagnostics; capability negotiation; per-language feature flags; fuzz tests with fixture workspaces. | Both | ongoing |
@@ -115,7 +130,7 @@ servers:
 | Phase | Deliverable |
 |-------|-------------|
 | **B1 — Long-running mode** | `run_terminal_cmd` fields: `background: true`, `jobId`, `detach`; persist job metadata under `.champ/jobs/`; tools `list_terminal_jobs`, `read_terminal_job`, `kill_terminal_job`. |
-| **B2 — TUI integration** | Agents screen shows shell jobs vs agent tasks; cancel sends SIGTERM → SIGKILL via `ExecutionBackend`. |
+| **B2 — TUI integration** | **Tasks** screen shows shell jobs vs queued turns; cancel sends SIGTERM → SIGKILL via `ExecutionBackend`. |
 | **B3 — Containment presets** | Profiles: `ci` (short timeout), `dev` (long/background allowed), `readonly` (no shell). Align with permission profiles. |
 | **B4 — Diagnostics coupling** | Optional: after background test job completes, run `lsp_diagnostics` or parse structured test output into activity summary (extends existing test highlight in transcript). |
 
@@ -139,6 +154,19 @@ servers:
 | Tools | `src/tools/registry.ts` | Approval gates, headless subset |
 | Rules | `.champ/rules/` | Injected into system prompt |
 
+#### Integration matrix (C1 — when to use which)
+
+| Need | Prefer | Avoid |
+|------|--------|--------|
+| Natural-language “where is X implemented?” | `codebase_search`, `grep_search` | LSP alone on unopened files in headless |
+| Go to definition / find references | `lsp_definition`, `lsp_references` (A1+) | Regex-only jump-to-guess |
+| Post-edit type errors | `lsp_diagnostics` | Re-index-only semantic search |
+| External APIs, DBs, issue trackers | MCP servers | Custom shell curls without policy |
+| Repeatable org workflows | Skills + rules | One-off giant prompts |
+| Block dangerous commands | Hooks + permission profiles | Trusting model refusals |
+| Live language truth in VS Code | LSP tools via `vscode.execute*` (A1) | Spawning duplicate language servers in IDE |
+| Headless CI / TUI without VS Code | A2 LSP pool or MCP-wrapped LSP (C5) | Assuming workspace symbols index == compiler |
+
 ### C.2 Gaps
 
 - **LSP** not in the integration catalog (see A).
@@ -150,7 +178,7 @@ servers:
 
 | Phase | Deliverable |
 |-------|-------------|
-| **C1 — Integration matrix doc** | One table in `docs/ARCHITECTURE.md`: MCP vs hooks vs skills vs LSP vs rules — when to use which. |
+| **C1 — Integration matrix doc** | Promote matrix above into `docs/ARCHITECTURE.md`; link from `USER_GUIDE.md`. |
 | **C2 — Hook contracts v2** | Optional `PostToolUse` stdout JSON to append context; version field in `hooks.json`; examples. |
 | **C3 — `apply_patch` tool** | Unified diff or structured edits array; one approval surface; ties to Review screen. |
 | **C4 — Event export** | `champ --json` parity for tool/LSP/job events; optional Unix socket or SSE for local dashboards. |
@@ -199,7 +227,7 @@ Q4  A4 (hardening)              D3/D4                           C5 (MCP-LSP eval
 
 1. **A1** — LSP tools in VS Code only (highest value, lowest spawn complexity).
 2. **B1** — Background terminal jobs in CLI.
-3. **C1 + A0** — Agent-facing docs: retrieval vs LSP.
+3. **C1** — Promote integration matrix; inject `LSP_VS_RETRIEVAL_GUIDANCE` into tool/registry docs.
 4. **D1** — Portability matrix in README.
 
 ---
@@ -215,11 +243,19 @@ Q4  A4 (hardening)              D3/D4                           C5 (MCP-LSP eval
 
 ---
 
+## A1 implementation checklist (next)
+
+1. Add `LspVscodeAdapter` under `src/lsp/vscode-adapter.ts` implementing execute for the five contracts (no spawn).
+2. Register stub executors in extension `ToolRegistry` when `host === 'vscode'`; CLI returns “not available headless” until A2.
+3. Extend system prompt / tools reference with `LSP_VS_RETRIEVAL_GUIDANCE`.
+4. Integration tests in extension host fixture: definition + diagnostics on a tiny TS sample.
+
 ## Related docs
 
 - `docs/ARCHITECTURE.md` — indexing, safety, CLI packaging.
 - `docs/USER_GUIDE.md` — install paths, permissions, index watch.
 - TUI UX refresh: `docs/TUI_UX_REFRESH.md` (presentation; orthogonal to LSP).
+- LSP contracts: `src/lsp/tool-contracts.ts`.
 
 ## Open product decisions
 

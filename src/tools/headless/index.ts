@@ -29,6 +29,7 @@ import { runTerminalTool } from "../run-terminal";
 import { runTestsTool } from "../run-tests";
 import { createWebSearchTool } from "../web-search";
 import { WebSourceRegistry } from "../web-sources";
+import { createHeadlessLspStubTools } from "../../lsp/stub-lsp-tools";
 import { headlessFsTools } from "./fs-tools";
 
 export * from "./fs-tools";
@@ -125,6 +126,10 @@ export function createHeadlessToolRegistry(
       },
     ),
   );
+
+  for (const lspTool of createHeadlessLspStubTools()) {
+    registry.register(lspTool);
+  }
 
   return registry;
 }

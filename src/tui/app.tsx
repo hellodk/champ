@@ -174,7 +174,7 @@ const SCREENS: Array<{ id: TuiScreen; label: string }> = [
   { id: "chat", label: "Chat" },
   { id: "sessions", label: "Sessions" },
   { id: "review", label: "Review" },
-  { id: "tasks", label: "Agents" },
+  { id: "tasks", label: "Tasks" },
   { id: "plan", label: "Plan" },
   { id: "context", label: "Context" },
   { id: "usage", label: "Usage" },
@@ -191,7 +191,7 @@ const SCREEN_LABELS: Record<TuiScreen, string> = {
   help: "Help",
   sessions: "Sessions",
   review: "Review",
-  tasks: "Agents",
+  tasks: "Tasks",
   plan: "Plan",
   context: "Context",
   usage: "Usage",
@@ -3651,7 +3651,7 @@ export function App({
       )}
 
       {state.screen === "tasks" && (
-        <Panel title="Agents & tasks" palette={palette}>
+        <Panel title="Tasks" palette={palette}>
           <AgentsScreen
             palette={palette}
             tasks={state.tasks}

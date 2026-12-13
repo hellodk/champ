@@ -109,7 +109,7 @@ export const PRIMARY_GROUPS: ReadonlyArray<{
   },
   {
     id: "agents",
-    label: "Agents",
+    label: "Tasks",
     defaultScreen: "tasks",
     screens: ["tasks", "plan", "context", "usage"],
   },
