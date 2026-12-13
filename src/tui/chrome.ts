@@ -192,6 +192,14 @@ export interface ResponsiveFooterInput {
   mode: string;
   verbosity: string;
   contextPercent: number;
+  /** From package.json via TUI runtime header. */
+  version?: string;
+}
+
+/** Display label for a package version string (`v2.12.0`), or empty when unknown. */
+export function formatVersionLabel(version: string | undefined): string {
+  if (!version || version === "unknown") return "";
+  return version.startsWith("v") ? version : `v${version}`;
 }
 
 /** Responsive footer cells: hides secondary metadata below 80 columns. */
@@ -203,6 +211,7 @@ export function formatResponsiveFooter({
   mode: _mode,
   verbosity,
   contextPercent,
+  version,
 }: ResponsiveFooterInput): { left: string; right: string } {
   const bp = layoutBreakpoint(columns);
   const usable = Math.max(20, columns - 2);
@@ -220,6 +229,8 @@ export function formatResponsiveFooter({
     const parts = (screen === "chat" ? [provider] : [model, provider]).filter(
       Boolean,
     );
+    const versionLabel = formatVersionLabel(version);
+    if (versionLabel) parts.push(versionLabel);
     return {
       left: truncateWithEllipsis(parts.join(" · "), leftBudget),
       right,
@@ -234,6 +245,10 @@ export function formatResponsiveFooter({
   }
   if (contextPercent > 0) {
     parts.push(`ctx ${contextPercent}%`);
+  }
+  const versionLabel = formatVersionLabel(version);
+  if (versionLabel) {
+    parts.push(versionLabel);
   }
   return {
     left: truncateWithEllipsis(parts.join(" · "), leftBudget),
