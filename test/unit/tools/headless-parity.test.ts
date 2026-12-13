@@ -35,6 +35,11 @@ const HEADLESS_BUILTINS = [
   "codebase_search",
   "git",
   "delegate_task",
+  "lsp_diagnostics",
+  "lsp_definition",
+  "lsp_references",
+  "lsp_document_symbols",
+  "lsp_workspace_symbols",
 ];
 
 function context(): ToolExecutionContext {
