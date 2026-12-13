@@ -62,13 +62,27 @@ if (fastMode) {
   );
 }
 
+// Pushing from a linked worktree makes the pre-push hook export GIT_DIR.
+// Passing it to the test runners makes temp-repo suites operate on the
+// developer's checkout, so spawn every check without those variables (#367).
+const childEnv = { ...process.env };
+for (const key of [
+  "GIT_DIR",
+  "GIT_WORK_TREE",
+  "GIT_INDEX_FILE",
+  "GIT_OBJECT_DIRECTORY",
+  "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+]) {
+  delete childEnv[key];
+}
+
 function runCommand(label, command, args) {
   const started = Date.now();
   return new Promise((resolve, reject) => {
     const child = spawn(command, args, {
       stdio: "inherit",
       shell: isWin,
-      env: process.env,
+      env: childEnv,
     });
     child.on("error", reject);
     child.on("close", (code) => {
