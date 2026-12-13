@@ -252,6 +252,48 @@ async function runDocumentSymbols(
   return { success: true, output: formatSymbols(symbols) };
 }
 
+async function runWaitForDiagnostics(
+  args: Record<string, unknown>,
+  context: ToolExecutionContext,
+): Promise<ToolResult> {
+  const relPath = String(args.path ?? "").trim();
+  if (!relPath) {
+    return { success: false, output: "path is required" };
+  }
+  const timeoutMs =
+    typeof args.timeoutMs === "number" && args.timeoutMs > 0
+      ? args.timeoutMs
+      : 5_000;
+  const stableMs =
+    typeof args.stableMs === "number" && args.stableMs > 0
+      ? args.stableMs
+      : 400;
+  const uri = uriForWorkspacePath(context.workspaceRoot, relPath);
+  if ("error" in uri) {
+    return { success: false, output: uri.error };
+  }
+  const deadline = Date.now() + timeoutMs;
+  let lastKey = "";
+  let stableSince = Date.now();
+  while (Date.now() < deadline) {
+    const diags = vscode.languages.getDiagnostics(uri);
+    const key = diags
+      .map(
+        (d) =>
+          `${d.severity}:${d.range.start.line}:${d.range.start.character}:${d.message}`,
+      )
+      .join("|");
+    if (key !== lastKey) {
+      lastKey = key;
+      stableSince = Date.now();
+    } else if (Date.now() - stableSince >= stableMs) {
+      break;
+    }
+    await new Promise((r) => setTimeout(r, 100));
+  }
+  return runDiagnostics({ path: relPath }, context);
+}
+
 async function runWorkspaceSymbols(
   args: Record<string, unknown>,
   _context: ToolExecutionContext,
@@ -280,6 +322,7 @@ async function runWorkspaceSymbols(
 
 const EXECUTORS: Record<string, Tool["execute"]> = {
   lsp_diagnostics: runDiagnostics,
+  wait_for_diagnostics: runWaitForDiagnostics,
   lsp_definition: runDefinition,
   lsp_references: runReferences,
   lsp_document_symbols: runDocumentSymbols,

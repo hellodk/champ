@@ -6,9 +6,10 @@ import {
 } from "@/lsp/tool-contracts";
 
 describe("LSP tool contracts (A0)", () => {
-  it("defines the five planned tools with unique snake_case names", () => {
+  it("defines the LSP tools with unique snake_case names", () => {
     expect(LSP_TOOL_NAMES).toEqual([
       "lsp_diagnostics",
+      "wait_for_diagnostics",
       "lsp_definition",
       "lsp_references",
       "lsp_document_symbols",

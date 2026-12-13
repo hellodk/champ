@@ -62,6 +62,31 @@ export const LSP_TOOL_CONTRACTS: readonly LspToolContract[] = [
     requiresApproval: false,
   },
   {
+    name: "wait_for_diagnostics",
+    description:
+      "Wait until language-server diagnostics for a file stop changing (or timeout), then return current diagnostics. Use after edits before claiming the file is clean.",
+    parameters: {
+      type: "object",
+      properties: {
+        path: {
+          type: "string",
+          description: "Workspace-relative file path.",
+        },
+        timeoutMs: {
+          type: "number",
+          description: "Maximum wait in milliseconds (default 5000).",
+        },
+        stableMs: {
+          type: "number",
+          description:
+            "Treat diagnostics as settled after unchanged for this many ms (default 400).",
+        },
+      },
+      required: ["path"],
+    },
+    requiresApproval: false,
+  },
+  {
     name: "lsp_definition",
     description:
       "Go to definition for a symbol at a position. Prefer over grep when jumping to the real declaration.",

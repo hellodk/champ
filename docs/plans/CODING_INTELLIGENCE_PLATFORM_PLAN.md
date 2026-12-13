@@ -10,6 +10,7 @@ Product plan for **LSP-native intelligence**, **terminal execution**, **extensib
 | LSP | A1 VS Code adapter | **Done** | `src/lsp/vscode-lsp-tools.ts` (extension registry) |
 | LSP | A2 headless pool | **Shipped (initial)** | `.champ/lsp.yaml` + default TS/py |
 | Terminal | B1 background jobs | **Shipped** | `.champ/jobs/` persistence |
+| LSP | A3 `wait_for_diagnostics` | **Shipped (initial)** | VS Code + headless pool |
 | Extensibility | C1 integration matrix | **Done** | `docs/ARCHITECTURE.md` + table in [C.1](#c1-current-assets) |
 | TUI copy | Mode/tab labels | **Done** | primary tab **Tasks** (not “Agents”); default mode badge **Auto** |
 
@@ -77,9 +78,9 @@ Product plan for **LSP-native intelligence**, **terminal execution**, **extensib
 | Phase | Scope | Host | Effort |
 |-------|--------|------|--------|
 | **A0 — Tool contract** | Define `lsp_diagnostics`, `lsp_definition`, `lsp_references`, `lsp_document_symbols`, `lsp_workspace_symbols` schemas; document vs `codebase_search`. | **Shipped** (`src/lsp/tool-contracts.ts`) | — |
-| **A1 — VS Code adapter** | Implement tools by delegating to `vscode.executeDefinitionProvider`, `executeReferenceProvider`, `executeDocumentSymbolProvider`, `getDiagnostics`. Wired in `extension.ts`; CLI registers read-only stubs until A2. | **Shipped** | — |
-| **A2 — Headless LSP pool** | `src/lsp/`: spawn configured servers from `.champ/lsp.json` (or reuse MCP-style config); JSON-RPC client; workspace folders; shutdown on idle. Start with **TypeScript** (`typescript-language-server` or `vtsls`) + **Python** (`pyright-langserver`). | CLI + TUI | 4–6 weeks |
-| **A3 — Diagnostics-driven loop** | After `edit_file`, optional tool `wait_for_diagnostics` + surface in activity tree; integrate with existing checkpoint/review flow (not only `AutoFixService`). | Extension + CLI | 2 weeks |
+| **A1 — VS Code adapter** | Implement tools by delegating to `vscode.executeDefinitionProvider`, `executeReferenceProvider`, `executeDocumentSymbolProvider`, `getDiagnostics`. Wired in `extension.ts`. | **Shipped** | — |
+| **A2 — Headless LSP pool** | `src/lsp/`: spawn configured servers from `.champ/lsp.json` (or reuse MCP-style config); JSON-RPC client; workspace folders; shutdown on idle. Start with **TypeScript** (`typescript-language-server` or `vtsls`) + **Python** (`pyright-langserver`). | **Shipped (initial)** | CLI + TUI |
+| **A3 — Diagnostics-driven loop** | After `edit_file`, optional tool `wait_for_diagnostics` + surface in activity tree; integrate with existing checkpoint/review flow (not only `AutoFixService`). | **In progress** — `wait_for_diagnostics` shipped; activity-tree wiring next | Extension + CLI |
 | **A4 — Quality** | Cancellation, progress, pull vs push diagnostics; capability negotiation; per-language feature flags; fuzz tests with fixture workspaces. | Both | ongoing |
 
 ### A.4 Config sketch (headless)
@@ -129,7 +130,7 @@ servers:
 
 | Phase | Deliverable |
 |-------|-------------|
-| **B1 — Long-running mode** | `run_terminal_cmd` fields: `background: true`, `jobId`, `detach`; persist job metadata under `.champ/jobs/`; tools `list_terminal_jobs`, `read_terminal_job`, `kill_terminal_job`. |
+| **B1 — Long-running mode** | **Shipped.** `run_terminal_cmd` fields: `background: true`, `jobId`, `detach`; persist job metadata under `.champ/jobs/`; tools `list_terminal_jobs`, `read_terminal_job`, `kill_terminal_job`. |
 | **B2 — TUI integration** | **Tasks** screen shows shell jobs vs queued turns; cancel sends SIGTERM → SIGKILL via `ExecutionBackend`. |
 | **B3 — Containment presets** | Profiles: `ci` (short timeout), `dev` (long/background allowed), `readonly` (no shell). Align with permission profiles. |
 | **B4 — Diagnostics coupling** | Optional: after background test job completes, run `lsp_diagnostics` or parse structured test output into activity summary (extends existing test highlight in transcript). |
@@ -178,7 +179,7 @@ servers:
 
 | Phase | Deliverable |
 |-------|-------------|
-| **C1 — Integration matrix doc** | Promote matrix above into `docs/ARCHITECTURE.md`; link from `USER_GUIDE.md`. |
+| **C1 — Integration matrix doc** | **Done.** Matrix in `docs/ARCHITECTURE.md`; link from `USER_GUIDE.md`; `LSP_VS_RETRIEVAL_GUIDANCE` in system prompt. |
 | **C2 — Hook contracts v2** | Optional `PostToolUse` stdout JSON to append context; version field in `hooks.json`; examples. |
 | **C3 — `apply_patch` tool** | Unified diff or structured edits array; one approval surface; ties to Review screen. |
 | **C4 — Event export** | `champ --json` parity for tool/LSP/job events; optional Unix socket or SSE for local dashboards. |
@@ -243,12 +244,12 @@ Q4  A4 (hardening)              D3/D4                           C5 (MCP-LSP eval
 
 ---
 
-## A1 implementation checklist (next)
+## Shipped in PR #374 (checkpoint)
 
-1. Add `LspVscodeAdapter` under `src/lsp/vscode-adapter.ts` implementing execute for the five contracts (no spawn).
-2. Register stub executors in extension `ToolRegistry` when `host === 'vscode'`; CLI returns “not available headless” until A2.
-3. Extend system prompt / tools reference with `LSP_VS_RETRIEVAL_GUIDANCE`.
-4. Integration tests in extension host fixture: definition + diagnostics on a tiny TS sample.
+1. TUI **Tasks** chrome, **Auto** mode badge, **Behavior** settings label.
+2. LSP A0–A2 + `wait_for_diagnostics` (initial A3).
+3. B1 background terminal jobs + job tools.
+4. C1 integration matrix in `docs/ARCHITECTURE.md` + `USER_GUIDE.md` link; `LSP_VS_RETRIEVAL_GUIDANCE` in `SystemPromptBuilder`.
 
 ## Related docs
 

@@ -39,6 +39,7 @@ const HEADLESS_BUILTINS = [
   "git",
   "delegate_task",
   "lsp_diagnostics",
+  "wait_for_diagnostics",
   "lsp_definition",
   "lsp_references",
   "lsp_document_symbols",
