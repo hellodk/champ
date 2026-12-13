@@ -41,7 +41,6 @@ import {
 import {
   buildTurnTranscriptLines,
   computeTranscriptViewportLines,
-  type TurnTranscriptLine,
 } from "./transcript";
 import {
   isLeftButton,
@@ -49,6 +48,26 @@ import {
   parseTuiMouseEvents,
   wheelDelta,
 } from "./mouse-selection";
+import {
+  isEndKey,
+  isHomeKey,
+  routeMcpKey,
+  routePaletteKey,
+  routePlanKey,
+  routeReviewKey,
+  sanitizePaste,
+} from "./input-router";
+import {
+  ANSI_STYLE,
+  computeChangedFilesFromToolRecords,
+  formatModeBadge,
+  lineDisplayText,
+  parseMouseScrollDelta,
+  transcriptGeometry,
+} from "./screens/chat-controller";
+import { renderTurnLine } from "./screens/transcript-line";
+
+export { parseMouseScrollDelta };
 import {
   extractSelection,
   positionFromScreen,
@@ -81,7 +100,11 @@ import {
 import {
   approvalDecision,
   approvalHintForPolicy,
+  formatHeaderChrome,
   formatHeaderLine,
+  formatTabLabel,
+  HEADER_SEP,
+  sectionRule,
   formatResponsiveFooter,
   layoutBreakpoint,
   layoutTabs,
@@ -89,7 +112,12 @@ import {
 } from "./chrome";
 import { AgentsScreen } from "./screens/agents";
 import { ToolActivityCard } from "./screens/tool-activity-card";
-import { ContextRail, shouldShowContextRail } from "./screens/context-rail";
+import {
+  ContextRail,
+  shouldShowContextRail,
+  chatTranscriptWidth,
+} from "./screens/context-rail";
+import { clampListCursor } from "./list-viewport";
 import { ApprovalPanel } from "./screens/approval";
 import { ChatComposer, chatHint, chatPlaceholder } from "./screens/chat";
 import {
@@ -141,15 +169,6 @@ import {
   type CursorField,
 } from "./text-edit";
 
-// Ink 3 strips the ESC from cursor keys, so Home/End arrive as "[H"/"[F"
-// (or their application-mode forms) with key.meta set.
-function isHomeKey(input: string): boolean {
-  return input === "[H" || input === "OH";
-}
-function isEndKey(input: string): boolean {
-  return input === "[F" || input === "OF";
-}
-
 const SCREENS: Array<{ id: TuiScreen; label: string }> = [
   { id: "chat", label: "Chat" },
   { id: "sessions", label: "Sessions" },
@@ -178,216 +197,6 @@ const SCREEN_LABELS: Record<TuiScreen, string> = {
   mcp: "MCP",
 };
 
-function renderMarkdownSegments(
-  line: TurnTranscriptLine,
-  palette: Palette,
-): ReactNode {
-  const segments = line.segments ?? [{ text: line.text }];
-  return segments.map((segment, index) => (
-    <Text
-      key={index}
-      bold={segment.bold}
-      italic={segment.italic}
-      underline={segment.link}
-      inverse={segment.code || segment.highlight !== undefined}
-      color={
-        segment.code
-          ? palette.highlight
-          : highlightColor(segment.highlight, palette)
-      }
-    >
-      {segment.text}
-    </Text>
-  ));
-}
-
-/** Plain text as painted for a transcript line, used for selection offsets. */
-function lineDisplayText(line: TurnTranscriptLine): string {
-  const body =
-    line.segments?.map((segment) => segment.text).join("") ?? line.text;
-  switch (line.kind) {
-    case "spacer":
-      return " ";
-    case "user_prompt":
-      return `  ${body}`;
-    case "user_continuation":
-      return `  ${body}`;
-    case "assistant_first":
-      return `  ${body}`;
-    case "activity_running":
-      return `  ⠋ ${body}${line.meta ? `  ${line.meta}` : ""}`;
-    case "activity_summary":
-      return `  ${line.expanded ? "▾" : "+"} ${body}${line.meta ? `  ${line.meta}` : ""}`;
-    case "activity_highlight":
-      return `    ${body}`;
-    case "activity_item":
-      return `    ${body}${line.meta ? ` (${line.meta})` : ""}`;
-    case "activity_detail":
-    case "reasoning":
-      return `      ${body}`;
-    case "turn_footer":
-      return `  ${body}`;
-    case "error":
-    case "notice":
-    default:
-      return line.kind === "error" ? `  ! ${body}` : `  ${body}`;
-  }
-}
-
-function renderTurnLine(
-  line: TurnTranscriptLine,
-  palette: Palette,
-  span?: ReturnType<typeof splitLineSelection>,
-): ReactNode {
-  if (span) {
-    return (
-      <Text key={line.id}>
-        {span.before}
-        <Text inverse>{span.selected}</Text>
-        {span.after}
-      </Text>
-    );
-  }
-  const errorStatus = line.status === "failed" || line.status === "interrupted";
-  switch (line.kind) {
-    case "spacer":
-      return <Text key={line.id}> </Text>;
-    case "user_prompt":
-      return (
-        <Text key={line.id}>
-          {"  "}
-          <Text bold color={palette.text}>
-            {line.text}
-          </Text>
-        </Text>
-      );
-    case "user_continuation":
-      return (
-        <Text key={line.id} color={palette.text}>
-          {"  "}
-          {line.text}
-        </Text>
-      );
-    case "assistant_first":
-      return (
-        <Text key={line.id} color={palette.text}>
-          {"  "}
-          {renderMarkdownSegments(line, palette)}
-        </Text>
-      );
-    case "activity_running":
-      return (
-        <Text key={line.id} color={palette.warning}>
-          {`  ⠋ ${line.text}`}
-          {line.meta ? (
-            <Text color={palette.muted}>{`  ${line.meta}`}</Text>
-          ) : null}
-        </Text>
-      );
-    case "activity_summary":
-      return (
-        <Text key={line.id} color={errorStatus ? palette.error : palette.muted}>
-          {`  ${line.expanded ? "▾" : "+"} ${line.text}`}
-          {line.meta ? (
-            <Text color={palette.muted}>{`  ${line.meta}`}</Text>
-          ) : null}
-        </Text>
-      );
-    case "activity_highlight":
-      return (
-        <Text
-          key={line.id}
-          bold
-          color={errorStatus ? palette.error : palette.success}
-        >
-          {`    ${line.text}`}
-        </Text>
-      );
-    case "activity_item":
-      return (
-        <Text
-          key={line.id}
-          color={
-            errorStatus
-              ? palette.error
-              : line.status === "running" || line.status === "interrupted"
-                ? palette.warning
-                : palette.text
-          }
-        >
-          {`    ${line.text}`}
-          {line.meta ? (
-            <Text color={palette.muted}>{` (${line.meta})`}</Text>
-          ) : null}
-        </Text>
-      );
-    case "activity_detail":
-      return (
-        <Text key={line.id} color={errorStatus ? palette.error : palette.muted}>
-          {`      ${line.text}`}
-        </Text>
-      );
-    case "reasoning":
-      return (
-        <Text key={line.id} italic color={palette.muted}>
-          {`      ${line.text}`}
-        </Text>
-      );
-    case "turn_footer":
-      return (
-        <Text key={line.id} color={palette.muted}>
-          {"  "}
-          {line.text}
-        </Text>
-      );
-    case "error":
-      return (
-        <Text key={line.id} bold color={palette.error}>
-          {`  ! ${line.text}`}
-        </Text>
-      );
-    case "notice":
-      return (
-        <Text key={line.id} color={palette.muted}>
-          {`  ${line.text}`}
-        </Text>
-      );
-    default:
-      return (
-        <Text
-          key={line.id}
-          bold={line.kind === "heading"}
-          color={line.kind === "code" ? palette.muted : palette.text}
-        >
-          {"  "}
-          {renderMarkdownSegments(line, palette)}
-        </Text>
-      );
-  }
-}
-
-function highlightColor(name: string | undefined, palette: Palette): string {
-  switch (name) {
-    case "keyword":
-    case "selector-tag":
-    case "built_in":
-      return palette.highlight;
-    case "string":
-    case "attr":
-      return palette.success;
-    case "number":
-    case "literal":
-      return palette.warning;
-    case "comment":
-      return palette.muted;
-    case "title":
-    case "function":
-      return palette.accent;
-    default:
-      return palette.text;
-  }
-}
-
 /** Async state resolved by runTui before the first paint. */
 interface TuiBootState {
   theme: ThemeName;
@@ -405,54 +214,6 @@ interface ApprovalRequest {
   resolve: (approved: boolean) => void;
 }
 
-function sanitizePaste(text: string): string {
-  return text.replace(/[\x00-\x08\x0B-\x1F\x7F]/g, "").replace(/\r?\n/g, " ");
-}
-
-const ANSI_STYLE = /\x1b\[[0-9;?]*[ -/]*[@-~]/g;
-
-/**
- * Locate the transcript content origin in the last painted frame.
- */
-function transcriptGeometry(rows: string[]): {
-  startRow: number;
-  startColumn: number;
-} | null {
-  const plainRows = rows.map((row) => row.replace(ANSI_STYLE, ""));
-  const title = plainRows.findIndex((row) => row.includes("│ Session"));
-  if (title >= 0) {
-    const border = plainRows[title]?.indexOf("│") ?? -1;
-    return { startRow: title + 2, startColumn: border >= 0 ? border + 3 : 3 };
-  }
-  const tabIdx = plainRows.findIndex((row) => row.includes("1 Chat"));
-  if (tabIdx < 0) {
-    // test/minimal fallback: header + tabs = 2 rows, content starts at row 3, col 3 (paddingX+1)
-    return { startRow: 3, startColumn: 3 };
-  }
-  // transcript box starts right after tab row; paddingX=1 => content at column 3
-  return { startRow: tabIdx + 2, startColumn: 3 };
-}
-
-/**
- * Parse SGR (`\x1b[<btn;col;rowM`) or X10 (`\x1b[M<btn><col><row>`) mouse
- * wheel escape sequences after Ink strips the leading ESC and sets `meta`.
- * Returns a line scroll delta (negative = scroll up, positive = scroll down),
- * `0` for non-wheel mouse events that should be ignored, or `null` if not a
- * mouse sequence.
- */
-export function parseMouseScrollDelta(
-  input: string,
-  meta: boolean,
-): number | null {
-  const events = parseTuiMouseEvents(input, meta);
-  if (!events) return null;
-  let delta = 0;
-  for (const event of events) {
-    if (isWheelButton(event.button)) delta += wheelDelta(event.button);
-  }
-  return delta;
-}
-
 function Panel({
   title,
   children,
@@ -467,7 +228,7 @@ function Panel({
   return (
     <Box
       flexDirection="column"
-      borderStyle="round"
+      borderStyle="single"
       borderColor={palette.border}
       paddingX={1}
       flexGrow={flexGrow}
@@ -479,12 +240,6 @@ function Panel({
       {children}
     </Box>
   );
-}
-
-function formatModeBadge(mode: string): string {
-  const trimmed = mode.trim();
-  if (!trimmed) return "Agent";
-  return trimmed.charAt(0).toUpperCase() + trimmed.slice(1).toLowerCase();
 }
 
 export function App({
@@ -567,7 +322,10 @@ export function App({
   const frameRowsRef = useRef<string[]>(frameCapture?.rows ?? []);
   frameRowsRef.current = frameCapture?.rows ?? frameRowsRef.current;
 
-  const transcriptWidth = Math.max(20, termSize.columns - 6);
+  const transcriptWidth =
+    state.screen === "chat"
+      ? chatTranscriptWidth(termSize.columns, termSize.rows ?? 40)
+      : Math.max(20, termSize.columns - 6);
   const viewportLines = computeTranscriptViewportLines(termSize.rows);
   const listAvailableRows = Math.max(1, Math.floor((termSize.rows ?? 40) - 12));
   const pageRows = (reservedRows: number, maxRows = Number.POSITIVE_INFINITY) =>
@@ -624,6 +382,9 @@ export function App({
   const [setupField, setSetupField] = useState<SetupField>("name");
   const [doctorLines, setDoctorLines] = useState<string[]>([]);
   const [completionIndex, setCompletionIndex] = useState(0);
+  const completionIndexRef = useRef(0);
+  completionIndexRef.current = completionIndex;
+  const suggestionsRef = useRef<ReturnType<typeof commandSuggestions>>([]);
   const [advancedHelp, setAdvancedHelp] = useState(false);
   const [selection, setSelectionState] = useState<TextSelection | null>(null);
   const selectionRef = useRef<TextSelection | null>(null);
@@ -888,6 +649,7 @@ export function App({
       /^\/[^\s]*$/.test(state.input) ? commandSuggestions(state.input) : [],
     [state.input],
   );
+  suggestionsRef.current = suggestions;
 
   const runTurn = useCallback(
     async (
@@ -1164,8 +926,9 @@ export function App({
           return;
         }
         if (text.startsWith("/") && runtime.command) {
-          const commandText = canonical
-            ? [canonical, ...text.trim().split(/\s+/).slice(1)].join(" ")
+          const slashCanonical = canonical ?? canonicalChatCommand(text);
+          const commandText = slashCanonical
+            ? [slashCanonical, ...text.trim().split(/\s+/).slice(1)].join(" ")
             : text;
           const output = await runtime.command(commandText);
           if (output !== null) {
@@ -1542,9 +1305,9 @@ export function App({
 
   const sessionOperation = useCallback(
     async (kind: "rename" | "fork" | "delete", value = "") => {
-      const selected = filterSessions(state.sessions, state.sessionFilter)[
-        state.sessionCursor
-      ];
+      const filtered = filterSessions(state.sessions, state.sessionFilter);
+      const selected =
+        filtered[clampListCursor(state.sessionCursor, filtered.length)];
       if (!selected) return;
       try {
         if (kind === "rename") {
@@ -1922,6 +1685,28 @@ export function App({
           }
           continue;
         }
+        if (
+          state.screen === "chat" &&
+          isLeftButton(event.button) &&
+          event.pressed &&
+          suggestionsRef.current.length > 0
+        ) {
+          const rows = frameRowsRef.current.length || (termSize.rows ?? 24);
+          if (event.row >= Math.max(0, rows - 14)) {
+            const selected =
+              suggestionsRef.current[
+                Math.min(
+                  completionIndexRef.current,
+                  suggestionsRef.current.length - 1,
+                )
+              ];
+            if (selected) {
+              dispatch({ type: "input/set", value: selected.name });
+              void submit();
+            }
+            continue;
+          }
+        }
         if (state.screen !== "chat" || !isLeftButton(event.button)) continue;
         const geometry = transcriptGeometry(frameRowsRef.current) ?? undefined;
         const position = positionFromScreen(
@@ -1959,33 +1744,27 @@ export function App({
     }
 
     if (state.paletteOpen) {
-      const maxPaletteIndex = Math.max(0, visiblePaletteActions.length - 1);
-      const clampedPaletteCursor = Math.min(
+      const intent = routePaletteKey(
+        input,
+        key,
+        state.paletteQuery,
         state.paletteCursor,
-        maxPaletteIndex,
+        visiblePaletteActions,
+        pageRows(2, 10),
       );
-      const selected = visiblePaletteActions[clampedPaletteCursor];
-      if (key.escape) {
+      if (!intent) return;
+      if (intent.type === "close") {
         dispatch({ type: "palette/close" });
-        return;
-      }
-      if (key.upArrow) {
+      } else if (intent.type === "cursor") {
         dispatch({
           type: "palette/cursor",
-          delta: -1,
-          max: maxPaletteIndex,
+          delta: intent.delta,
+          max: intent.max,
         });
-        return;
-      }
-      if (key.downArrow) {
-        dispatch({
-          type: "palette/cursor",
-          delta: 1,
-          max: maxPaletteIndex,
-        });
-        return;
-      }
-      if (key.return && selected) {
+      } else if (intent.type === "query") {
+        dispatch({ type: "palette/query", value: intent.value });
+      } else {
+        const selected = intent.action;
         if (selected.id === "action:onboarding") {
           openOnboarding();
         } else if (selected.id === "action:diagnostics") {
@@ -2000,17 +1779,6 @@ export function App({
           dispatch({ type: "screen/set", screen: "chat" });
         }
         dispatch({ type: "palette/close" });
-        return;
-      }
-      if (key.backspace || key.delete) {
-        dispatch({
-          type: "palette/query",
-          value: state.paletteQuery.slice(0, -1),
-        });
-        return;
-      }
-      if (input.length > 0 && !key.ctrl && !key.meta) {
-        dispatch({ type: "palette/query", value: state.paletteQuery + input });
       }
       return;
     }
@@ -2141,8 +1909,18 @@ export function App({
         setCompletionIndex((index) => (index + 1) % suggestions.length);
         return;
       }
-      if (key.tab || (key.return && state.input.trim() !== selected.name)) {
+      if (key.tab) {
         dispatch({ type: "input/set", value: `${selected.name} ` });
+        setCompletionIndex(0);
+        return;
+      }
+      if (key.return) {
+        const trimmed = state.input.trim();
+        if (trimmed === selected.name) {
+          void submit();
+        } else {
+          dispatch({ type: "input/set", value: `${selected.name} ` });
+        }
         setCompletionIndex(0);
         return;
       }
@@ -3112,6 +2890,16 @@ export function App({
         return;
       }
 
+      if (key.pageUp) {
+        setSettingsCursor((c) => Math.max(0, c - pageRows(4)));
+        return;
+      }
+      if (key.pageDown) {
+        setSettingsCursor((c) =>
+          Math.min(Math.max(0, visibleDefs.length - 1), c + pageRows(4)),
+        );
+        return;
+      }
       if (key.upArrow) {
         setSettingsCursor((c) => Math.max(0, c - 1));
         return;
@@ -3235,7 +3023,11 @@ export function App({
     }
 
     if (state.screen === "sessions") {
-      const selected = state.sessions[state.sessionCursor];
+      const clampedSessionCursor = clampListCursor(
+        state.sessionCursor,
+        visibleSessions.length,
+      );
+      const selected = visibleSessions[clampedSessionCursor];
       if (key.pageUp)
         dispatch({ type: "sessions/cursor", delta: -pageRows(4) });
       else if (key.pageDown)
@@ -3310,22 +3102,19 @@ export function App({
     }
 
     if (state.screen === "plan") {
-      if (key.pageUp)
-        setTaskCursor((cursor) => Math.max(0, cursor - pageRows(3)));
-      else if (key.pageDown)
+      const intent = routePlanKey(input, key, state.plan, pageRows(3));
+      if (!intent) return;
+      if (intent.type === "cursor") {
         setTaskCursor((cursor) =>
-          Math.min(Math.max(0, state.plan.length - 1), cursor + pageRows(3)),
+          Math.max(
+            0,
+            Math.min(Math.max(0, state.plan.length - 1), cursor + intent.delta),
+          ),
         );
-      else if (key.upArrow) setTaskCursor((cursor) => Math.max(0, cursor - 1));
-      else if (key.downArrow)
-        setTaskCursor((cursor) =>
-          Math.min(Math.max(0, state.plan.length - 1), cursor + 1),
-        );
-      else if (key.return) dispatch({ type: "plan/advance" });
-      else if (/^[1-9]$/.test(input)) {
-        const step = state.plan[Number(input) - 1];
-        if (step)
-          dispatch({ type: "plan/step", id: step.id, status: "blocked" });
+      } else if (intent.type === "advance") {
+        dispatch({ type: "plan/advance" });
+      } else {
+        dispatch({ type: "plan/step", id: intent.id, status: "blocked" });
       }
       return;
     }
@@ -3378,52 +3167,42 @@ export function App({
     }
 
     if (state.screen === "mcp") {
-      const server =
-        state.mcpServers[
-          Math.min(mcpCursor, Math.max(0, state.mcpServers.length - 1))
-        ];
-      if (key.pageUp)
-        setMcpCursor((cursor) => Math.max(0, cursor - pageRows(2)));
-      else if (key.pageDown)
+      const intent = routeMcpKey(
+        input,
+        key,
+        state.mcpServers,
+        mcpCursor,
+        pageRows(2),
+      );
+      if (!intent) return;
+      if (intent.type === "cursor") {
         setMcpCursor((cursor) =>
-          Math.min(
-            Math.max(0, state.mcpServers.length - 1),
-            cursor + pageRows(2),
+          Math.max(
+            0,
+            Math.min(
+              Math.max(0, state.mcpServers.length - 1),
+              cursor + intent.delta,
+            ),
           ),
         );
-      else if (key.upArrow) setMcpCursor((cursor) => Math.max(0, cursor - 1));
-      else if (key.downArrow) {
-        setMcpCursor((cursor) =>
-          Math.min(Math.max(0, state.mcpServers.length - 1), cursor + 1),
-        );
-      } else if (key.return && server) {
-        void inspectMcp(server.name);
-      } else if (input.toLowerCase() === "r" && server) {
-        void restartMcp(server.name);
-      } else if (input.toLowerCase() === "x" && server) {
-        void disconnectMcp(server.name);
+      } else if (intent.action === "inspect") {
+        void inspectMcp(intent.name);
+      } else if (intent.action === "restart") {
+        void restartMcp(intent.name);
+      } else {
+        void disconnectMcp(intent.name);
       }
       return;
     }
 
     if (state.screen === "review") {
-      if (key.pageUp) dispatch({ type: "reviews/cursor", delta: -pageRows(2) });
-      else if (key.pageDown)
-        dispatch({ type: "reviews/cursor", delta: pageRows(2) });
-      else if (key.upArrow) dispatch({ type: "reviews/cursor", delta: -1 });
-      else if (key.downArrow) dispatch({ type: "reviews/cursor", delta: 1 });
-      else if (input.toLowerCase() === "a") {
-        const selected = state.reviews[state.reviewCursor];
-        if (selected) void reviewAction("accept", selected.id);
-      } else if (input.toLowerCase() === "r") {
-        const selected = state.reviews[state.reviewCursor];
-        if (selected) void reviewAction("reject", selected.id);
-      } else if (input.toLowerCase() === "f") {
-        const selected = state.reviews[state.reviewCursor];
-        if (selected) void reviewAction("force-accept", selected.id);
-      } else if (input.toLowerCase() === "d") {
-        const selected = state.reviews[state.reviewCursor];
-        if (selected) void reviewAction("dismiss", selected.id);
+      const selected = state.reviews[state.reviewCursor];
+      const intent = routeReviewKey(input, key, selected?.id, pageRows(2));
+      if (!intent) return;
+      if (intent.type === "cursor") {
+        dispatch({ type: "reviews/cursor", delta: intent.delta });
+      } else {
+        void reviewAction(intent.action, intent.id);
       }
     }
   });
@@ -3469,17 +3248,7 @@ export function App({
     return ep?.name ?? ep?.provider ?? runtime.header.routingMode ?? "";
   })();
   const budget = contextBudget(state.context);
-  const changedFiles = Array.from(
-    new Set(
-      Object.values(
-        state.toolRecords as Record<string, import("./tool-events").ToolRecord>,
-      ).flatMap((record) =>
-        record.result?.fileEditDiff?.path
-          ? [record.result.fileEditDiff.path]
-          : [],
-      ),
-    ),
-  ).slice(-4);
+  const changedFiles = computeChangedFilesFromToolRecords(state.toolRecords, 4);
   const runningTasks = state.tasks.filter(
     (task) => task.status === "running",
   ).length;
@@ -3494,6 +3263,13 @@ export function App({
       ? `${line.slice(0, state.composer.col)}▌${line.slice(state.composer.col)}`
       : line;
 
+  const headerChrome = formatHeaderChrome({
+    columns: termSize.columns,
+    workspace: runtime.header.workspace,
+    mode: formatModeBadge(activeMode).toLowerCase(),
+    busy: state.busy,
+    model: displayModel,
+  });
   const { left: headerLeft, right: headerRight } = formatHeaderLine({
     columns: termSize.columns,
     workspace: runtime.header.workspace,
@@ -3501,6 +3277,7 @@ export function App({
     busy: state.busy,
     model: displayModel,
   });
+  const chromeRule = sectionRule(termSize.columns);
   const footerLine = formatResponsiveFooter({
     columns: termSize.columns,
     screen: state.screen,
@@ -3513,8 +3290,34 @@ export function App({
   return (
     <Box flexDirection="column" height="100%" width="100%">
       <Box justifyContent="space-between" paddingX={1}>
-        <Text color={palette.muted}>{headerLeft}</Text>
-        {headerRight ? <Text color={palette.muted}>{headerRight}</Text> : null}
+        {breakpoint === "compact" ? (
+          <Text color={palette.text}>{headerLeft}</Text>
+        ) : (
+          <Text>
+            <Text bold color={palette.accent}>
+              {headerChrome.brand}
+            </Text>
+            {headerChrome.workspace ? (
+              <>
+                <Text color={palette.muted}>{HEADER_SEP}</Text>
+                <Text color={palette.text}>{headerChrome.workspace}</Text>
+              </>
+            ) : null}
+            <Text color={palette.muted}>{HEADER_SEP}</Text>
+            <Text color={palette.highlight}>{headerChrome.mode}</Text>
+            <Text color={palette.muted}>{HEADER_SEP}</Text>
+            <Text color={headerChrome.busy ? palette.warning : palette.success}>
+              {`● ${headerChrome.stateLabel}`}
+            </Text>
+          </Text>
+        )}
+        {headerRight ? (
+          <Text color={palette.panelTitle}>{headerRight}</Text>
+        ) : breakpoint === "compact" && termSize.columns >= 56 ? (
+          <Text bold color={palette.accent}>
+            champ
+          </Text>
+        ) : null}
       </Box>
 
       <Box
@@ -3524,14 +3327,18 @@ export function App({
       >
         <Box>
           {PRIMARY_GROUPS.map((group, index) => (
-            <Box key={group.id} marginRight={2}>
+            <Box key={group.id} marginRight={1}>
               <Text
                 bold={activeGroup.id === group.id}
                 color={
                   activeGroup.id === group.id ? palette.accent : palette.muted
                 }
               >
-                {`${index + 1} ${tabLabels[index]}`}
+                {formatTabLabel(
+                  index,
+                  tabLabels[index] ?? group.id,
+                  activeGroup.id === group.id,
+                )}
               </Text>
             </Box>
           ))}
@@ -3542,13 +3349,16 @@ export function App({
               <Text
                 key={sub}
                 bold={state.screen === sub}
-                color={state.screen === sub ? palette.accent : palette.muted}
+                color={state.screen === sub ? palette.highlight : palette.muted}
               >
                 {`${idx > 0 ? " · " : ""}${SCREEN_LABELS[sub]}`}
               </Text>
             ))}
           </Box>
         )}
+      </Box>
+      <Box paddingX={1}>
+        <Text color={palette.border}>{chromeRule}</Text>
       </Box>
 
       {state.screen === "chat" && (
@@ -3599,7 +3409,9 @@ export function App({
                 model={displayModel}
                 provider={footerProvider}
                 route={state.operationalStatus.routing.mode}
+                routingReason={state.operationalStatus.routing.reason}
                 permissionProfile={state.operationalStatus.permissions.profile}
+                yoloMode={state.operationalStatus.permissions.yoloMode}
                 contextPercent={budget.percent}
                 runningTasks={runningTasks}
                 queuedTasks={queuedTasks}
@@ -3641,7 +3453,9 @@ export function App({
                 model={displayModel}
                 provider={footerProvider}
                 route={state.operationalStatus.routing.mode}
+                routingReason={state.operationalStatus.routing.reason}
                 permissionProfile={state.operationalStatus.permissions.profile}
+                yoloMode={state.operationalStatus.permissions.yoloMode}
                 contextPercent={budget.percent}
                 runningTasks={runningTasks}
                 queuedTasks={queuedTasks}
@@ -3655,7 +3469,7 @@ export function App({
           {suggestions.length > 0 && (
             <Box
               flexDirection="column"
-              borderStyle="round"
+              borderStyle="single"
               borderColor={palette.accent}
               paddingX={1}
             >
@@ -3726,6 +3540,7 @@ export function App({
             selectedModel={state.selectedModel}
             headerModel={runtime.header.model}
             routing={state.operationalStatus.routing}
+            providerStatus={state.operationalStatus.provider}
             cursor={state.cursor}
             endpoint={endpoint}
             modelPicker={modelPicker}
@@ -3752,6 +3567,7 @@ export function App({
             model={state.selectedModel ?? runtime.header.model}
             policyProfile={state.operationalStatus.permissions.profile}
             columns={termSize.columns}
+            rows={termSize.rows}
             palette={palette}
             selectedIndex={settingsCursor}
             searchQuery={settingsSearch.query}
@@ -3797,6 +3613,7 @@ export function App({
             palette={palette}
             reviews={state.reviews}
             reviewCursor={state.reviewCursor}
+            columns={termSize.columns}
             rows={termSize.rows}
           />
         </Panel>
@@ -3822,6 +3639,7 @@ export function App({
           <PlanScreen
             palette={palette}
             plan={state.plan}
+            taskCursor={taskCursor}
             rows={termSize.rows}
             columns={termSize.columns}
           />
@@ -3850,6 +3668,7 @@ export function App({
             palette={palette}
             usage={state.usage}
             taskCursor={taskCursor}
+            columns={termSize.columns}
             rows={termSize.rows}
           />
         </Panel>
@@ -3870,7 +3689,11 @@ export function App({
 
       {state.screen === "help" && (
         <Panel title="Help" palette={palette}>
-          <HelpScreen palette={palette} advancedHelp={advancedHelp} />
+          <HelpScreen
+            palette={palette}
+            advancedHelp={advancedHelp}
+            columns={termSize.columns}
+          />
         </Panel>
       )}
 
@@ -3894,7 +3717,7 @@ export function App({
           return (
             <Box
               flexDirection="column"
-              borderStyle="round"
+              borderStyle="single"
               borderColor={palette.accent}
               paddingX={1}
             >
@@ -3926,7 +3749,7 @@ export function App({
       {poolPrompt && (
         <Box
           flexDirection="column"
-          borderStyle="round"
+          borderStyle="single"
           borderColor={palette.accent}
           paddingX={1}
         >
@@ -3947,7 +3770,7 @@ export function App({
       {sessionPrompt && (
         <Box
           flexDirection="column"
-          borderStyle="round"
+          borderStyle="single"
           borderColor={palette.accent}
           paddingX={1}
         >
@@ -3961,9 +3784,12 @@ export function App({
         </Box>
       )}
 
+      <Box paddingX={1}>
+        <Text color={palette.border}>{chromeRule}</Text>
+      </Box>
       <Box justifyContent="space-between" paddingX={1}>
         <Text color={palette.muted}>{footerLine.left}</Text>
-        <Text color={palette.muted}>{footerLine.right}</Text>
+        <Text color={palette.accent}>{footerLine.right}</Text>
       </Box>
       {(state.status && state.status !== "Ready") || selectedChars > 0 ? (
         <Box paddingX={1}>
@@ -3985,7 +3811,7 @@ export async function runTui(runtime: TuiRuntime): Promise<void> {
   // via CHAMP_TUI_MOUSE=1 so that terminals preserve native text selection and
   // copy behaviour (click-drag highlight, Ctrl+Shift+C, Cmd+C, right-click copy)
   // out of the box without hijacking mouse events.
-  const mouse = process.env.CHAMP_TUI_MOUSE === "1";
+  const mouse = process.env.CHAMP_TUI_MOUSE !== "0";
   const mouseOn = mouse ? "\x1b[?1002h\x1b[?1006h" : "";
   const mouseOff = mouse ? "\x1b[?1006l\x1b[?1002l\x1b[?1000l" : "";
   // Restore the terminal even on an abrupt exit, otherwise the shell keeps

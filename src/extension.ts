@@ -160,6 +160,8 @@ import {
   buildAvailableModels,
   readSkillsFromDirectory,
   buildSkillContext,
+  resolveProviderApiKeyFromSecrets,
+  storeProviderApiKeyInSecrets,
 } from "./extension-helpers";
 
 export { createTeamRunOptionsBuilder, estimateTeamCost };
@@ -1248,18 +1250,10 @@ export async function activate(
       cfg?.providers as Record<string, { apiKey?: string }> | undefined
     )?.[providerId];
     if (entry?.apiKey) return entry.apiKey;
-    const secretKeys: Record<string, string> = {
-      claude: "champ.claude.apiKey",
-      openai: "champ.openai.apiKey",
-      gemini: "champ.gemini.apiKey",
-      "openai-compatible": "champ.openaiCompatible.apiKey",
-      vllm: "champ.vllm.apiKey",
-    };
-    const secretKey = secretKeys[providerId];
-    if (secretKey) {
-      return (await context.secrets.get(secretKey)) || undefined;
-    }
-    return undefined;
+    return resolveProviderApiKeyFromSecrets(context.secrets, providerId);
+  });
+  chatViewProvider.setApiKeySaver(async (providerId, apiKey) => {
+    await storeProviderApiKeyInSecrets(context.secrets, providerId, apiKey);
   });
   // Auto-label sessions + Smart Router model selection.
   chatViewProvider.onUserMessage((text) => {
@@ -1900,14 +1894,7 @@ export async function activate(
         ignoreFocusOut: true,
       });
       if (!key) return;
-      const settingMap: Record<string, string> = {
-        claude: "champ.claude.apiKey",
-        openai: "champ.openai.apiKey",
-        gemini: "champ.gemini.apiKey",
-        "openai-compatible": "champ.openaiCompatible.apiKey",
-        vllm: "champ.vllm.apiKey",
-      };
-      await context.secrets.store(settingMap[provider], key);
+      await storeProviderApiKeyInSecrets(context.secrets, provider, key);
       void vscode.window.showInformationMessage(
         `Champ: ${provider} API key saved. Reloading provider...`,
       );

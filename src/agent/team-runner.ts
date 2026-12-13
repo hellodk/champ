@@ -12,7 +12,11 @@
 import * as fs from "fs/promises";
 import * as path from "path";
 import { ConditionEvaluator } from "./condition-evaluator";
-import { snapshotChecksum, writeTeamCheckpoint, type CheckpointEnvelope } from "./team-run-checkpoints";
+import {
+  snapshotChecksum,
+  writeTeamCheckpoint,
+  type CheckpointEnvelope,
+} from "./team-run-checkpoints";
 import { SharedMemory } from "./shared-memory";
 import {
   TeamAgent,
@@ -45,12 +49,13 @@ import {
   flushAgentStagedEdits,
   OwnershipRegistry,
   resolveMutatingToolTargets,
-  setupAgentWorktree,
   StagedEdits,
-  teardownAgentWorktree,
-  type WorktreeHandle,
-  type WorktreeManager,
 } from "./team-runtime-safety";
+import {
+  setupAgentWorktree,
+  teardownAgentWorktree,
+} from "./team-worktree-lifecycle";
+import type { WorktreeHandle, WorktreeManager } from "./delegation/safety";
 
 export type TeamRunEvent =
   | { type: "state_update"; state: TeamRunState }
