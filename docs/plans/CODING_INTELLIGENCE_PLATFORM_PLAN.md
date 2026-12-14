@@ -10,7 +10,9 @@ Product plan for **LSP-native intelligence**, **terminal execution**, **extensib
 | LSP | A1 VS Code adapter | **Done** | `src/lsp/vscode-lsp-tools.ts` (extension registry) |
 | LSP | A2 headless pool | **Shipped (initial)** | `.champ/lsp.yaml` + default TS/py |
 | Terminal | B1 background jobs | **Shipped** | `.champ/jobs/` persistence |
-| LSP | A3 `wait_for_diagnostics` | **Shipped (initial)** | VS Code + headless pool |
+| LSP | A3 `wait_for_diagnostics` | **Shipped** | VS Code + headless; TUI post-edit notice |
+| Terminal | B2 TUI shell jobs | **Shipped** | Tasks panel lists `.champ/jobs/` |
+| Docs | D1 packaging matrix | **Shipped** | `README.md` platform table |
 | Extensibility | C1 integration matrix | **Done** | `docs/ARCHITECTURE.md` + table in [C.1](#c1-current-assets) |
 | TUI copy | Mode/tab labels | **Done** | primary tab **Tasks** (not “Agents”); default mode badge **Auto** |
 
@@ -80,7 +82,7 @@ Product plan for **LSP-native intelligence**, **terminal execution**, **extensib
 | **A0 — Tool contract** | Define `lsp_diagnostics`, `lsp_definition`, `lsp_references`, `lsp_document_symbols`, `lsp_workspace_symbols` schemas; document vs `codebase_search`. | **Shipped** (`src/lsp/tool-contracts.ts`) | — |
 | **A1 — VS Code adapter** | Implement tools by delegating to `vscode.executeDefinitionProvider`, `executeReferenceProvider`, `executeDocumentSymbolProvider`, `getDiagnostics`. Wired in `extension.ts`. | **Shipped** | — |
 | **A2 — Headless LSP pool** | `src/lsp/`: spawn configured servers from `.champ/lsp.json` (or reuse MCP-style config); JSON-RPC client; workspace folders; shutdown on idle. Start with **TypeScript** (`typescript-language-server` or `vtsls`) + **Python** (`pyright-langserver`). | **Shipped (initial)** | CLI + TUI |
-| **A3 — Diagnostics-driven loop** | After `edit_file`, optional tool `wait_for_diagnostics` + surface in activity tree; integrate with existing checkpoint/review flow (not only `AutoFixService`). | **In progress** — `wait_for_diagnostics` shipped; activity-tree wiring next | Extension + CLI |
+| **A3 — Diagnostics-driven loop** | After `edit_file`, optional tool `wait_for_diagnostics` + surface in activity tree; integrate with existing checkpoint/review flow (not only `AutoFixService`). | **Shipped (core)** — tool + TUI notice after edits; deeper checkpoint coupling later | Extension + CLI |
 | **A4 — Quality** | Cancellation, progress, pull vs push diagnostics; capability negotiation; per-language feature flags; fuzz tests with fixture workspaces. | Both | ongoing |
 
 ### A.4 Config sketch (headless)
@@ -131,9 +133,9 @@ servers:
 | Phase | Deliverable |
 |-------|-------------|
 | **B1 — Long-running mode** | **Shipped.** `run_terminal_cmd` fields: `background: true`, `jobId`, `detach`; persist job metadata under `.champ/jobs/`; tools `list_terminal_jobs`, `read_terminal_job`, `kill_terminal_job`. |
-| **B2 — TUI integration** | **Tasks** screen shows shell jobs vs queued turns; cancel sends SIGTERM → SIGKILL via `ExecutionBackend`. |
+| **B2 — TUI integration** | **Shipped.** **Tasks** screen lists `.champ/jobs/` shell jobs (kill with `X`) alongside queued turns. |
 | **B3 — Containment presets** | Profiles: `ci` (short timeout), `dev` (long/background allowed), `readonly` (no shell). Align with permission profiles. |
-| **B4 — Diagnostics coupling** | Optional: after background test job completes, run `lsp_diagnostics` or parse structured test output into activity summary (extends existing test highlight in transcript). |
+| **B4 — Diagnostics coupling** | **Shipped (hint).** Background test jobs set `followUpHint` → `read_terminal_job` suggests `wait_for_diagnostics` / `lsp_diagnostics`. |
 
 ### B.4 Success metrics
 
@@ -207,7 +209,7 @@ servers:
 
 | Phase | Deliverable |
 |-------|-------------|
-| **D1 — Packaging matrix** | README table: Linux (glibc/musl), macOS (arm64/x64), Windows, WSL; Node version; optional Docker image for CI. |
+| **D1 — Packaging matrix** | **Shipped.** README table: Linux (glibc/musl), macOS (arm64/x64), Windows, WSL; Node version. |
 | **D2 — Homebrew formula** | Third-party or official tap building from release tarball + SHA verification (mirror install.sh logic). |
 | **D3 — npm optional** | `npx champ` thin wrapper documenting Node requirement; or optional SEA artifact per platform on Releases. |
 | **D4 — Windows installer** | Document VSIX + `champ` on PATH via `install.ps1`; smoke test in CI. |

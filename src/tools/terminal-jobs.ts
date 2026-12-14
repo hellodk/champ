@@ -80,11 +80,12 @@ export const readTerminalJobTool: Tool = {
     }
     const { job, output } = result;
     const header = `Job ${job.id} [${job.status}] exit=${job.exitCode ?? "—"} truncated=${job.truncated}`;
+    const hint = job.followUpHint ? `\n\n${job.followUpHint}` : "";
     return {
       success: true,
       output: output.trim()
-        ? `${header}\n\n${output}`
-        : `${header}\n\n(no output yet)`,
+        ? `${header}\n\n${output}${hint}`
+        : `${header}\n\n(no output yet)${hint}`,
     };
   },
 };

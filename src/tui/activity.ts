@@ -198,8 +198,7 @@ export function extractToolTarget(
   argsJson: string,
   maxLength = MAX_TARGET_LENGTH,
 ): string {
-  const finish = (value: string) =>
-    clampText(redactToolText(value), maxLength);
+  const finish = (value: string) => clampText(redactToolText(value), maxLength);
   const obj = parseArgsObject(argsJson);
   if (!obj) {
     const raw = argsJson.trim();
@@ -244,7 +243,10 @@ export function extractToolTarget(
   } else if (name === "run_tests") {
     target = stringProp(obj, ["pattern"]) ?? "";
   } else if (name === "git") {
-    target = [stringProp(obj, ["action"]), stringProp(obj, ["message", "title", "type"])]
+    target = [
+      stringProp(obj, ["action"]),
+      stringProp(obj, ["message", "title", "type"]),
+    ]
       .filter(Boolean)
       .join(" ");
   } else if (name === "fetch_url") {
@@ -313,6 +315,14 @@ function verbForTool(name: string, running: boolean): string {
       return running ? "Running" : "Run";
     case "run_tests":
       return running ? "Running tests" : "Tests";
+    case "wait_for_diagnostics":
+      return running ? "Waiting for diagnostics" : "Diagnostics settled";
+    case "lsp_diagnostics":
+      return running ? "Reading diagnostics" : "Diagnostics";
+    case "lsp_definition":
+      return running ? "Go to definition" : "Definition";
+    case "lsp_references":
+      return running ? "Finding references" : "References";
     case "git":
       return running ? "Running git" : "Git";
     case "web_search":

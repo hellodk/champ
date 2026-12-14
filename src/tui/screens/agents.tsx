@@ -7,7 +7,7 @@ import {
   visibleSlice,
 } from "../list-viewport";
 import type { TuiTeamRunSummary } from "../runtime";
-import type { TuiTask } from "../tasks";
+import type { TasksPanelRow } from "../task-list";
 import type { Palette } from "../theme";
 
 function formatTaskElapsed(
@@ -28,42 +28,46 @@ function formatTaskElapsed(
 
 export interface AgentsScreenProps {
   palette: Palette;
-  tasks: TuiTask[];
+  panelRows: TasksPanelRow[];
   taskCursor: number;
   taskDetailOpen: boolean;
   sessionExecutions: Record<string, string>;
   teamRuns: TuiTeamRunSummary[];
   columns: number;
   rows?: number;
+  /** Last log lines for the selected shell job (detail drawer). */
+  shellLogPreview?: string;
 }
 
-/** Agents, background tasks, and team runs screen. */
+/** Tasks screen: shell jobs + queued turns + team runs. */
 export function AgentsScreen({
   palette,
-  tasks,
+  panelRows = [],
   taskCursor,
   taskDetailOpen,
   sessionExecutions,
   teamRuns,
   columns,
   rows,
+  shellLogPreview,
 }: AgentsScreenProps) {
   const rowBudget = Math.max(20, columns - 6);
-  const clampedCursor = clampListCursor(taskCursor, tasks.length);
-  const selectedTask = tasks[clampedCursor];
-  const selectedElapsed = selectedTask
-    ? formatTaskElapsed(selectedTask.startedAt, selectedTask.finishedAt)
-    : null;
+  const clampedCursor = clampListCursor(taskCursor, panelRows.length);
+  const selected = panelRows[clampedCursor];
+  const selectedElapsed =
+    selected?.kind === "turn"
+      ? formatTaskElapsed(selected.task.startedAt, selected.task.finishedAt)
+      : selected?.kind === "shell"
+        ? formatTaskElapsed(selected.job.startedAt, selected.job.endedAt)
+        : null;
   const reservedRows =
-    (taskDetailOpen && selectedTask ? 6 : 0) +
-    (teamRuns.length > 0 ? 5 : 0) +
-    8;
+    (taskDetailOpen && selected ? 8 : 0) + (teamRuns.length > 0 ? 5 : 0) + 8;
   const viewport = computeListViewport({
-    totalItems: tasks.length,
+    totalItems: panelRows.length,
     selectedIndex: clampedCursor,
     availableRows: availableListRows(rows, reservedRows, 4),
   });
-  const slice = visibleSlice(tasks, viewport);
+  const slice = visibleSlice(panelRows, viewport);
   const runningSessions = Object.values(sessionExecutions).filter(
     (status) => status === "running",
   ).length;
@@ -81,12 +85,12 @@ export function AgentsScreen({
     <>
       <Text color={palette.muted}>
         {truncateSingleLine(
-          "↑↓ select · PgUp/PgDn · Enter details · A start · X cancel · background tasks stay queued per session",
+          "↑↓ select · Enter details · X cancel turn or kill shell job · A start queued turn · shell jobs listed first",
           rowBudget,
         )}
       </Text>
-      {tasks.length === 0 ? (
-        <Text color={palette.warning}>No tasks yet.</Text>
+      {panelRows.length === 0 ? (
+        <Text color={palette.warning}>No tasks or shell jobs yet.</Text>
       ) : (
         <>
           {viewport.hasAbove && (
@@ -94,7 +98,37 @@ export function AgentsScreen({
               {`↑ ${viewport.aboveCount} more above`}
             </Text>
           )}
-          {slice.map(({ item: task, index }) => {
+          {slice.map(({ item: row, index }) => {
+            if (row.kind === "shell") {
+              const job = row.job;
+              const icon =
+                job.status === "running"
+                  ? "▶"
+                  : job.status === "exited"
+                    ? "■"
+                    : "⊘";
+              const elapsed = formatTaskElapsed(job.startedAt, job.endedAt);
+              const cmd = job.command.replace(/\s+/g, " ").trim();
+              return (
+                <Text
+                  key={`shell-${job.id}`}
+                  bold={index === clampedCursor}
+                  color={
+                    job.status === "running"
+                      ? palette.accent
+                      : index === clampedCursor
+                        ? palette.accent
+                        : palette.text
+                  }
+                >
+                  {truncateSingleLine(
+                    `${index === clampedCursor ? "▸" : " "} ${icon} [shell] ${cmd} [${job.status}]${job.pid ? ` pid=${job.pid}` : ""}${elapsed ? ` · ${elapsed}` : ""}`,
+                    rowBudget,
+                  )}
+                </Text>
+              );
+            }
+            const task = row.task;
             const icon =
               task.status === "running"
                 ? "⠋"
@@ -106,7 +140,7 @@ export function AgentsScreen({
             const elapsed = formatTaskElapsed(task.startedAt, task.finishedAt);
             return (
               <Text
-                key={task.id}
+                key={`turn-${task.id}`}
                 bold={index === clampedCursor}
                 color={
                   task.status === "failed"
@@ -117,7 +151,7 @@ export function AgentsScreen({
                 }
               >
                 {truncateSingleLine(
-                  `${index === clampedCursor ? "▸" : " "} ${icon} ${task.label} [${task.status}]${task.background ? " · background" : ""}${elapsed ? ` · ${elapsed}` : ""}`,
+                  `${index === clampedCursor ? "▸" : " "} ${icon} [turn] ${task.label} [${task.status}]${task.background ? " · background" : ""}${elapsed ? ` · ${elapsed}` : ""}`,
                   rowBudget,
                 )}
               </Text>
@@ -130,7 +164,7 @@ export function AgentsScreen({
           )}
         </>
       )}
-      {taskDetailOpen && selectedTask && (
+      {taskDetailOpen && selected?.kind === "turn" && (
         <Box
           flexDirection="column"
           marginTop={1}
@@ -140,22 +174,54 @@ export function AgentsScreen({
         >
           <Text bold color={palette.panelTitle}>
             {truncateSingleLine(
-              `Task: ${selectedTask.label} (${selectedTask.id})`,
+              `Turn task: ${selected.task.label}`,
               Math.max(18, rowBudget - 2),
             )}
           </Text>
           <Text color={palette.text}>
             {truncateSingleLine(
-              `session: ${selectedTask.sessionId} · status: ${selectedTask.status} · created: ${selectedTask.createdAt}`,
+              `session: ${selected.task.sessionId} · id: ${selected.task.id} · status: ${selected.task.status} · created: ${selected.task.createdAt}`,
               Math.max(18, rowBudget - 2),
             )}
           </Text>
-          {selectedTask.startedAt && (
+          {selected.task.startedAt && (
             <Text color={palette.muted}>
               {truncateSingleLine(
-                `started: ${selectedTask.startedAt}${selectedTask.finishedAt ? ` · finished: ${selectedTask.finishedAt}` : ""}${selectedElapsed ? ` · elapsed: ${selectedElapsed}` : ""}`,
+                `started: ${selected.task.startedAt}${selected.task.finishedAt ? ` · finished: ${selected.task.finishedAt}` : ""}${selectedElapsed ? ` · elapsed: ${selectedElapsed}` : ""}`,
                 Math.max(18, rowBudget - 2),
               )}
+            </Text>
+          )}
+        </Box>
+      )}
+      {taskDetailOpen && selected?.kind === "shell" && (
+        <Box
+          flexDirection="column"
+          marginTop={1}
+          borderStyle="round"
+          borderColor={palette.border}
+          paddingX={1}
+        >
+          <Text bold color={palette.panelTitle}>
+            Shell job {selected.job.id}
+          </Text>
+          <Text color={palette.text}>
+            {truncateSingleLine(selected.job.command, rowBudget - 2)}
+          </Text>
+          <Text color={palette.muted}>
+            {truncateSingleLine(
+              `status: ${selected.job.status} · pid: ${selected.job.pid ?? "—"} · log: ${selected.job.logPath}`,
+              rowBudget - 2,
+            )}
+          </Text>
+          {selected.job.followUpHint && (
+            <Text color={palette.warning}>
+              {truncateSingleLine(selected.job.followUpHint, rowBudget - 2)}
+            </Text>
+          )}
+          {shellLogPreview && (
+            <Text color={palette.muted}>
+              {truncateSingleLine(shellLogPreview, rowBudget - 2)}
             </Text>
           )}
         </Box>

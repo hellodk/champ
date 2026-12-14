@@ -37,4 +37,21 @@ describe("TerminalJobManager", () => {
     const listed = manager.list(workspace);
     expect(listed.some((j) => j.id === job.id)).toBe(true);
   }, 10_000);
+
+  it("killAllRunning stops in-process children", async () => {
+    workspace = fs.mkdtempSync(path.join(os.tmpdir(), "term-kill-all-"));
+    const manager = new TerminalJobManager();
+    manager.start({
+      workspaceRoot: workspace,
+      command: "sleep 30",
+      cwd: workspace,
+      jobId: "long",
+      envAllowlist: ["PATH", "LANG", "LC_ALL"],
+    });
+    const killed = manager.killAllRunning(workspace);
+    expect(killed).toBe(1);
+    await new Promise((r) => setTimeout(r, 400));
+    const job = manager.list(workspace).find((j) => j.id === "long");
+    expect(job?.status).toBe("killed");
+  }, 10_000);
 });

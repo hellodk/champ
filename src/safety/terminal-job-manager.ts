@@ -21,6 +21,19 @@ export interface TerminalJobRecord {
   endedAt?: string;
   logPath: string;
   truncated: boolean;
+  /** Optional agent hint after the job finishes (B4). */
+  followUpHint?: string;
+}
+
+const TEST_COMMAND =
+  /\b(npm test|pnpm test|yarn test|vitest|pytest|cargo test|go test)\b/i;
+
+export function followUpHintForCommand(command: string): string | undefined {
+  if (!TEST_COMMAND.test(command)) return undefined;
+  return (
+    "Background test job finished. Consider `wait_for_diagnostics` on files you edited " +
+    "or `lsp_diagnostics` for a quick type-error check."
+  );
 }
 
 const MAX_MEMORY_BYTES = 512 * 1024;
@@ -86,6 +99,8 @@ function loadMeta(
 export class TerminalJobManager {
   private readonly platform: NodeJS.Platform;
   private readonly children = new Map<string, ChildProcess>();
+  /** Live metadata objects tied to spawned children (updated on close). */
+  private readonly liveJobs = new Map<string, TerminalJobRecord>();
   private readonly memoryLog = new Map<
     string,
     { stdout: string; stderr: string; bytes: number }
@@ -182,6 +197,7 @@ export class TerminalJobManager {
     };
     persistMeta(options.workspaceRoot, job);
     this.children.set(id, child);
+    this.liveJobs.set(id, job);
     this.memoryLog.set(id, { stdout: "", stderr: "", bytes: 0 });
 
     const append = (stream: "stdout" | "stderr", text: string): void => {
@@ -207,10 +223,16 @@ export class TerminalJobManager {
     child.on("close", (code, signal) => {
       logStream.end();
       this.children.delete(id);
-      job.status = "exited";
+      this.liveJobs.delete(id);
+      if (job.status !== "killed") {
+        job.status = "exited";
+      }
       job.exitCode = code;
       job.signal = signal;
-      job.endedAt = new Date().toISOString();
+      job.endedAt = job.endedAt ?? new Date().toISOString();
+      if (job.status === "exited") {
+        job.followUpHint = followUpHintForCommand(options.command);
+      }
       persistMeta(options.workspaceRoot, job);
     });
 
@@ -253,7 +275,27 @@ export class TerminalJobManager {
     job.endedAt = new Date().toISOString();
     persistMeta(workspaceRoot, job);
     this.children.delete(jobId);
+    this.liveJobs.delete(jobId);
     return job;
+  }
+
+  /** Stop every in-process background job (A4 / TUI exit). */
+  killAllRunning(workspaceRoot: string): number {
+    let count = 0;
+    for (const [jobId, child] of this.children) {
+      if (!child.pid) continue;
+      killTree(child, this.platform, "SIGTERM");
+      const job = this.liveJobs.get(jobId) ?? loadMeta(workspaceRoot, jobId);
+      if (job && job.status === "running") {
+        job.status = "killed";
+        job.endedAt = new Date().toISOString();
+        persistMeta(workspaceRoot, job);
+      }
+      this.children.delete(jobId);
+      this.liveJobs.delete(jobId);
+      count += 1;
+    }
+    return count;
   }
 }
 
