@@ -33,7 +33,7 @@ describe("NO_COLOR screen rendering (#283)", () => {
         railColor: "",
         placeholder: "type a message",
         lines: [],
-        badge: "Agent",
+        badge: "Auto",
         model: "active-model",
         verbosity: "low",
         busy: false,

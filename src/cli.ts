@@ -1718,6 +1718,13 @@ async function main(): Promise<number> {
   controller.setGlobalMemoryBank(cliContext.globalMemoryBank);
 
   const onSigint = () => {
+    try {
+      const { getTerminalJobManager } =
+        require("./safety/terminal-job-manager") as typeof import("./safety/terminal-job-manager");
+      getTerminalJobManager().killAllRunning(workspace);
+    } catch {
+      // ignore
+    }
     if (!abortActiveTurn()) process.exit(EXIT_ABORTED);
   };
   process.on("SIGINT", onSigint);

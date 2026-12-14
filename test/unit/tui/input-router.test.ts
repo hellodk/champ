@@ -99,8 +99,8 @@ describe("TUI input-router & chat-controller (#341)", () => {
   });
 
   it("formats chat controller helpers and changed files", () => {
-    expect(formatModeBadge("agent")).toBe("Agent");
-    expect(formatModeBadge("")).toBe("Agent");
+    expect(formatModeBadge("agent")).toBe("Auto");
+    expect(formatModeBadge("")).toBe("Auto");
     expect(
       lineDisplayText({
         id: "1",

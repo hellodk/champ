@@ -18,7 +18,7 @@
 
 ## Design direction (mandatory)
 
-OpenCode-like minimal conversational TUI: clean transcript, minimal chrome, unobtrusive status, persistent input.
+Minimal conversational TUI: clean transcript, minimal chrome, unobtrusive status, persistent input.
 
 - No role headings (`YOU` / `CHAMP`), no boxed conversation messages, no decorative separators.
 - User prompt and assistant response render as one continuous transcript with natural spacing and subtle distinction.

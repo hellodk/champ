@@ -46,7 +46,14 @@ async function startMockWithDiscovery(
       if (reqPath.endsWith("/models")) {
         requests.push({ path: reqPath, auth });
         res.writeHead(200, { "content-type": "application/json" });
-        res.end(JSON.stringify({ data: models.map((id) => ({ id })) }));
+        res.end(
+          JSON.stringify({
+            data: models.map((id) => ({
+              id,
+              max_context_length: 128_000,
+            })),
+          }),
+        );
         return;
       }
       if (reqPath.includes("/chat/completions")) {
@@ -354,10 +361,13 @@ describe("champ CLI provider registry integration", () => {
               enabled: true,
               isDefault: true,
               supportsTools: true,
-              models: [{ id: "m1" }],
+              contextWindow: 128_000,
+              models: [{ id: "mock-model", contextWindow: 128_000 }],
             },
           ],
-          assignments: { default: { endpointId: "ep_reg", model: "m1" } },
+          assignments: {
+            default: { endpointId: "ep_reg", model: "mock-model" },
+          },
           routingMode: "auto",
         }),
         "utf8",

@@ -25,6 +25,14 @@ export const SETTINGS_FILTER_TABS: readonly SettingsCategoryFilter[] = [
   ...SETTINGS_CATEGORIES,
 ] as const;
 
+/** TUI category labels (internal category ids stay stable for config keys). */
+export function formatSettingsCategoryLabel(
+  category: SettingsCategory,
+): string {
+  if (category === "Agent behavior") return "Behavior";
+  return category;
+}
+
 export interface InlineSettingEdit {
   key: string;
   value: string;
@@ -131,7 +139,7 @@ export function SettingsScreen({
                 tab === category && !hasSearch ? palette.accent : palette.muted
               }
             >
-              {`${idx > 0 ? " · " : ""}${tab}`}
+              {`${idx > 0 ? " · " : ""}${formatSettingsCategoryLabel(tab)}`}
             </Text>
           ))}
         </Text>
@@ -214,7 +222,9 @@ export function SettingsScreen({
             const raw = byKey.get(def.key) ?? "";
             const shown = formatInlineDisplay(def, raw);
             const restart = def.restartRequired ? " [restart]" : "";
-            const categoryBadge = hasSearch ? ` · ${def.category}` : "";
+            const categoryBadge = hasSearch
+              ? ` · ${formatSettingsCategoryLabel(def.category)}`
+              : "";
             const keySuffix = advanced ? ` (${def.key})` : "";
             const scopeSuffix = def.scope ? ` · scope: ${def.scope}` : "";
             const consequence = def.help ?? def.description;

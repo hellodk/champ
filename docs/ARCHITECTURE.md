@@ -131,6 +131,23 @@ Neither `dist/extension.js` nor `dist/cli.js` embeds a browser runtime. Playwrig
 
 ---
 
+## Extensibility integration matrix (C1)
+
+| Need | Prefer | Avoid |
+|------|--------|--------|
+| Natural-language “where is X implemented?” | `codebase_search`, `grep_search` | LSP alone on unopened files in headless CLI |
+| Go to definition / find references | `lsp_definition`, `lsp_references` (VS Code extension) | Regex-only jump-to-guess |
+| Post-edit type errors | `lsp_diagnostics` | Re-index-only semantic search |
+| External APIs, DBs, issue trackers | MCP servers | Ad-hoc shell curls without policy |
+| Repeatable org workflows | Skills + `.champ/rules/` | One-off giant prompts |
+| Block dangerous commands | Hooks + permission profiles | Trusting model refusals |
+| Live language truth in VS Code | `src/lsp/vscode-lsp-tools.ts` (`vscode.execute*`) | Spawning duplicate language servers in IDE |
+| Headless CI / TUI without VS Code | `.champ/lsp.yaml` JSON-RPC pool (A2) or MCP-wrapped LSP | Assuming symbol index == compiler |
+
+LSP tool contracts: `src/lsp/tool-contracts.ts`. Roadmap: `docs/plans/CODING_INTELLIGENCE_PLATFORM_PLAN.md`.
+
+---
+
 ## Codebase Indexing, Checkpoints & Safety
 
 - **Indexing (`src/indexing/`)**: TS/JS AST chunking + sliding windows (regex AST fallback; tree-sitter upgrade noted as future work), SHA256 embedding disk cache (`~/.champ/embed-cache/<model>.json`), HNSW (`hnswlib-node` >10K chunks) with brute-force cosine fallback, persisted index reuse, file-watcher incremental updates, and ripgrep lexical fallback.

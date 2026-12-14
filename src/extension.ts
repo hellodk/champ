@@ -29,6 +29,7 @@ import { createFileTool } from "./tools/create-file";
 import { deleteFileTool } from "./tools/delete-file";
 import { listDirectoryTool } from "./tools/list-directory";
 import { runTerminalTool } from "./tools/run-terminal";
+import { terminalJobTools } from "./tools/terminal-jobs";
 import { grepSearchTool } from "./tools/grep-search";
 import { fileSearchTool } from "./tools/file-search";
 import { createFetchUrlTool } from "./tools/fetch-url";
@@ -99,6 +100,7 @@ import { generateDiagramTool } from "./tools/generate-diagram";
 import { generateDocTool } from "./tools/generate-doc";
 import { remoteRunTerminalTool } from "./tools/remote-run-terminal";
 import { createCodebaseSearchTool } from "./tools/codebase-search";
+import { createVscodeLspTools } from "./lsp/vscode-lsp-tools";
 import { gitTool } from "./tools/git-tool";
 import { createDelegateTaskTool } from "./tools/delegate-task";
 // Lazy-loaded: IndexingService, MultiAgentRunner (dynamic import() in handlers)
@@ -346,6 +348,9 @@ export async function activate(
   toolRegistry.register(deleteFileTool);
   toolRegistry.register(listDirectoryTool);
   toolRegistry.register(runTerminalTool);
+  for (const jobTool of terminalJobTools) {
+    toolRegistry.register(jobTool);
+  }
   toolRegistry.register(grepSearchTool);
   toolRegistry.register(fileSearchTool);
   toolRegistry.register(generateDiagramTool);
@@ -363,6 +368,9 @@ export async function activate(
   toolRegistry.register(
     createCodebaseSearchTool(() => indexingService ?? null),
   );
+  for (const lspTool of createVscodeLspTools()) {
+    toolRegistry.register(lspTool);
+  }
   toolRegistry.register(gitTool);
   // delegate_task: spawn a scoped sub-agent via the live agent controller.
   const delegateMemoryStore = new Map<string, unknown>();

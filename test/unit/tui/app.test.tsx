@@ -196,7 +196,7 @@ describe("Ink TUI", () => {
     const frame = view.lastFrame() ?? "";
     expect(frame.toLowerCase()).toContain("champ");
     expect(frame).toContain("[1 Chat]");
-    expect(frame).toContain("2 Agents");
+    expect(frame).toContain("2 Tasks");
     expect(frame).toContain("3 Models");
     expect(frame).toContain("4 Settings");
     expect(frame).toContain("qwen3.5-4b");
@@ -209,7 +209,7 @@ describe("Ink TUI", () => {
     view.stdin.write("\t");
     await vi.waitFor(() => {
       const f = view.lastFrame() ?? "";
-      expect(f).toContain("Agents");
+      expect(f).toContain("Tasks");
     });
     view.stdin.write("\t");
     await vi.waitFor(() => {

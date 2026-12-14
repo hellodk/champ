@@ -38,15 +38,15 @@ function makeProvider(contextWindow = 100, maxTokens = 32) {
 
 describe("AgentController — context window compression", () => {
   it("drops oldest messages when history exceeds context window", async () => {
-    // The real system prompt is ~1000 tokens, so the window must leave room
-    // for it plus a compacted history (issue #176 local rejection).
-    const provider = makeProvider(1300, 200);
+    // The real system prompt is ~1000+ tokens (incl. LSP guidance), so the
+    // window must leave room for it plus a compacted history (#176).
+    const provider = makeProvider(1400, 200);
     const registry = new ToolRegistry();
     const ctrl = new AgentController(provider as never, registry, "/tmp");
 
-    // Pre-fill with 10 long messages (~25 tokens each = ~250 tokens total, way over 80)
+    // Pre-fill with history large enough to force compaction within the window.
     ctrl.setHistory(
-      Array.from({ length: 10 }, (_, i) => ({
+      Array.from({ length: 20 }, (_, i) => ({
         role: (i % 2 === 0 ? "user" : "assistant") as "user" | "assistant",
         content: "a".repeat(80), // ~20 tokens each
       })),
@@ -64,12 +64,12 @@ describe("AgentController — context window compression", () => {
   });
 
   it("always preserves the most recent user message", async () => {
-    const provider = makeProvider(1300, 200);
+    const provider = makeProvider(1800, 200);
     const registry = new ToolRegistry();
     const ctrl = new AgentController(provider as never, registry, "/tmp");
 
     ctrl.setHistory(
-      Array.from({ length: 8 }, (_, i) => ({
+      Array.from({ length: 14 }, (_, i) => ({
         role: (i % 2 === 0 ? "user" : "assistant") as "user" | "assistant",
         content: "a".repeat(80),
       })),
