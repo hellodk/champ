@@ -109,15 +109,19 @@ export class OpenAIProvider implements LLMProvider {
         },
       }));
 
-      const stream = await this.client.chat.completions.create({
-        model: this.config.model,
-        messages: openaiMessages as never,
-        stream: true,
-        temperature: options?.temperature ?? this.config.temperature,
-        max_tokens: options?.maxTokens ?? this.config.maxTokens,
-        top_p: options?.topP ?? this.config.topP,
-        tools: tools as never,
-      });
+      const stream = await this.client.chat.completions.create(
+        {
+          model: this.config.model,
+          messages: openaiMessages as never,
+          stream: true,
+          stream_options: { include_usage: true },
+          temperature: options?.temperature ?? this.config.temperature,
+          max_tokens: options?.maxTokens ?? this.config.maxTokens,
+          top_p: options?.topP ?? this.config.topP,
+          tools: tools as never,
+        },
+        { signal: options?.abortSignal },
+      );
 
       if (
         !stream ||
