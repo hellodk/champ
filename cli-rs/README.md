@@ -42,7 +42,7 @@ alias champ-rs="$PWD/cli-rs/target/release/champ"
 
 Implemented:
 - `--help`, `--version`
-- core flag parsing: `--cwd`, `--session`, `--provider`, `--model`, `--base-url`, `--api-key`, `--max-iterations`, `--json`, `--yes`, `--list-sessions`/`--sessions`, `--list-skills`, `--repl`, `--tui`
-- `--sessions` / `--list-sessions` reads the same `.champ/sessions/*.jsonl` store as the TS CLI (read-only)
+- core flag parsing: all TS CLI flags/options recognized (including `--cwd`, `--session`, `--provider`, `--model`, `--base-url`, `--api-key`, `--max-iter`, `--json`, `--yes`, `--sessions`, `--list-skills`, `--repl`, `--tui`, `--rpc`, index flags, `--` end-of-flags)
+- `--sessions` reads the same `.champ/sessions/*.jsonl` store as the TS CLI (read-only)
 
 Not yet ported (returns a clear error, non-zero exit): task execution, REPL/TUI, RPC, provider/team/board/review/config commands. Use the TS CLI (`dist/cli.js`) for those.

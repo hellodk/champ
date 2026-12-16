@@ -12,6 +12,7 @@ pub struct Flags {
     pub help: bool,
     pub version: bool,
     pub yes: bool,
+    pub commit: bool,
     pub json: bool,
     pub tui: bool,
     pub repl: bool,
@@ -19,14 +20,40 @@ pub struct Flags {
     pub list_sessions: bool,
     pub list_skills: bool,
     pub no_skills: bool,
+    pub details: bool,
+    pub allow_cloud: bool,
+    pub workspace: bool,
+    pub dry_run: bool,
+    pub redact: bool,
+    pub inference: bool,
+    pub check: bool,
+    pub force: bool,
+    pub index_status: bool,
+    pub index_rebuild: bool,
+    pub index_clear: bool,
+    pub index_watch: bool,
     pub cwd: String,
     pub session: Option<String>,
+    pub import_session: Option<String>,
     pub provider: Option<String>,
     pub model: Option<String>,
     pub base_url: Option<String>,
     pub api_key: Option<String>,
     pub max_iterations: Option<u32>,
+    pub permission_profile: Option<String>,
+    pub theme: Option<String>,
+    pub skill: Option<String>,
+    pub file: Option<String>,
+    pub endpoint: Option<String>,
+    pub preference: Option<String>,
+    pub max_attempts: Option<u32>,
+    pub git_ref: Option<String>,
+    pub repo: Option<String>,
+    pub prefix: Option<String>,
+    pub embedding_model: Option<String>,
+    pub embedding_provider: Option<String>,
     pub task: Option<String>,
+    pub mode: Option<Mode>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -34,8 +61,9 @@ pub enum ParseResult {
     Help,
     Version,
     Sessions { cwd: String },
-    ListSkills { cwd: String },
-    Run(Flags),
+    ListSkills { cwd: String, no_skills: bool },
+    Run(Box<Flags>),
+    NotImplemented { feature: String },
     Error(String),
 }
 
@@ -45,6 +73,11 @@ fn flag_default(cwd: &str) -> Flags {
         ..Flags::default()
     }
 }
+
+const TOP_LEVEL_COMMANDS: &[&str] = &[
+    "index", "doctor", "team", "board", "update", "browser", "provider", "models", "model",
+    "config", "policy", "review", "setup",
+];
 
 fn take_value(
     argv: &[String],
@@ -68,13 +101,28 @@ fn take_value(
     }
 }
 
-pub fn parse_args(argv: &[String], _stdin_is_tty: bool, cwd: &str) -> ParseResult {
+fn is_known_command(s: &str) -> bool {
+    TOP_LEVEL_COMMANDS.contains(&s)
+}
+
+pub fn parse_args(argv: &[String], stdin_is_tty: bool, cwd: &str) -> ParseResult {
     let mut flags = flag_default(cwd);
     let mut positionals: Vec<String> = Vec::new();
     let mut explicit_stdin = false;
+    let mut end_of_flags = false;
     let mut i = 0usize;
     while i < argv.len() {
         let arg = argv[i].clone();
+        if end_of_flags {
+            positionals.push(arg);
+            i += 1;
+            continue;
+        }
+        if arg == "--" {
+            end_of_flags = true;
+            i += 1;
+            continue;
+        }
         if arg == "-h" || arg == "--help" {
             flags.help = true;
             i += 1;
@@ -87,6 +135,11 @@ pub fn parse_args(argv: &[String], _stdin_is_tty: bool, cwd: &str) -> ParseResul
         }
         if arg == "-y" || arg == "--yes" {
             flags.yes = true;
+            i += 1;
+            continue;
+        }
+        if arg == "--commit" {
+            flags.commit = true;
             i += 1;
             continue;
         }
@@ -110,7 +163,7 @@ pub fn parse_args(argv: &[String], _stdin_is_tty: bool, cwd: &str) -> ParseResul
             i += 1;
             continue;
         }
-        if arg == "--sessions" || arg == "--list-sessions" {
+        if arg == "--sessions" {
             flags.list_sessions = true;
             i += 1;
             continue;
@@ -122,6 +175,66 @@ pub fn parse_args(argv: &[String], _stdin_is_tty: bool, cwd: &str) -> ParseResul
         }
         if arg == "--no-skills" {
             flags.no_skills = true;
+            i += 1;
+            continue;
+        }
+        if arg == "--details" {
+            flags.details = true;
+            i += 1;
+            continue;
+        }
+        if arg == "--allow-cloud" {
+            flags.allow_cloud = true;
+            i += 1;
+            continue;
+        }
+        if arg == "--workspace" {
+            flags.workspace = true;
+            i += 1;
+            continue;
+        }
+        if arg == "--dry-run" {
+            flags.dry_run = true;
+            i += 1;
+            continue;
+        }
+        if arg == "--redact" {
+            flags.redact = true;
+            i += 1;
+            continue;
+        }
+        if arg == "--inference" {
+            flags.inference = true;
+            i += 1;
+            continue;
+        }
+        if arg == "--check" {
+            flags.check = true;
+            i += 1;
+            continue;
+        }
+        if arg == "--force" {
+            flags.force = true;
+            i += 1;
+            continue;
+        }
+        if arg == "--index-status" {
+            flags.index_status = true;
+            i += 1;
+            continue;
+        }
+        if arg == "--index-rebuild" {
+            flags.index_rebuild = true;
+            i += 1;
+            continue;
+        }
+        if arg == "--index-clear" {
+            flags.index_clear = true;
+            i += 1;
+            continue;
+        }
+        if arg == "--index-watch" {
+            flags.index_watch = true;
             i += 1;
             continue;
         }
@@ -142,46 +255,147 @@ pub fn parse_args(argv: &[String], _stdin_is_tty: bool, cwd: &str) -> ParseResul
 
         match name.as_str() {
             "--cwd" => {
-                let v = match take_value(argv, &mut i, &name, inline) {
+                flags.cwd = match take_value(argv, &mut i, &name, inline) {
                     Ok(v) => v,
                     Err(e) => return ParseResult::Error(e),
                 };
-                flags.cwd = v;
             }
             "--session" => {
                 let v = match take_value(argv, &mut i, &name, inline) {
                     Ok(v) => v,
                     Err(e) => return ParseResult::Error(e),
                 };
+                if !crate::session::is_valid_session_id(&v) {
+                    return ParseResult::Error(format!(
+                        "invalid session id \"{v}\" (must match [A-Za-z0-9][A-Za-z0-9._-]*)"
+                    ));
+                }
                 flags.session = Some(v);
             }
-            "--provider" => {
-                let v = match take_value(argv, &mut i, &name, inline) {
+            "--import-session" => {
+                flags.import_session = Some(match take_value(argv, &mut i, &name, inline) {
                     Ok(v) => v,
                     Err(e) => return ParseResult::Error(e),
-                };
-                flags.provider = Some(v);
+                });
+            }
+            "--provider" => {
+                flags.provider = Some(match take_value(argv, &mut i, &name, inline) {
+                    Ok(v) => v,
+                    Err(e) => return ParseResult::Error(e),
+                });
             }
             "--model" => {
-                let v = match take_value(argv, &mut i, &name, inline) {
+                flags.model = Some(match take_value(argv, &mut i, &name, inline) {
                     Ok(v) => v,
                     Err(e) => return ParseResult::Error(e),
-                };
-                flags.model = Some(v);
+                });
             }
             "--base-url" => {
-                let v = match take_value(argv, &mut i, &name, inline) {
+                flags.base_url = Some(match take_value(argv, &mut i, &name, inline) {
                     Ok(v) => v,
                     Err(e) => return ParseResult::Error(e),
-                };
-                flags.base_url = Some(v);
+                });
             }
             "--api-key" => {
+                flags.api_key = Some(match take_value(argv, &mut i, &name, inline) {
+                    Ok(v) => v,
+                    Err(e) => return ParseResult::Error(e),
+                });
+            }
+            "--permission-profile" => {
                 let v = match take_value(argv, &mut i, &name, inline) {
                     Ok(v) => v,
                     Err(e) => return ParseResult::Error(e),
                 };
-                flags.api_key = Some(v);
+                if !matches!(v.as_str(), "read-only" | "supervised" | "autonomous") {
+                    return ParseResult::Error(format!("--permission-profile must be one of read-only, supervised, autonomous, got \"{v}\""));
+                }
+                flags.permission_profile = Some(v);
+            }
+            "--theme" => {
+                let v = match take_value(argv, &mut i, &name, inline) {
+                    Ok(v) => v,
+                    Err(e) => return ParseResult::Error(e),
+                };
+                if v != "dark" && v != "light" {
+                    return ParseResult::Error(format!(
+                        "--theme must be dark or light, got \"{v}\""
+                    ));
+                }
+                flags.theme = Some(v);
+            }
+            "--skill" => {
+                let v = match take_value(argv, &mut i, &name, inline) {
+                    Ok(v) => v,
+                    Err(e) => return ParseResult::Error(e),
+                };
+                let valid = !v.is_empty()
+                    && v.chars()
+                        .next()
+                        .map(|c| c.is_ascii_alphabetic())
+                        .unwrap_or(false)
+                    && v.chars()
+                        .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-');
+                if !valid {
+                    return ParseResult::Error(format!(
+                        "--skill must be a skill name like \"review\", got \"{v}\""
+                    ));
+                }
+                flags.skill = Some(v);
+            }
+            "--file" => {
+                flags.file = Some(match take_value(argv, &mut i, &name, inline) {
+                    Ok(v) => v,
+                    Err(e) => return ParseResult::Error(e),
+                });
+            }
+            "--endpoint" => {
+                flags.endpoint = Some(match take_value(argv, &mut i, &name, inline) {
+                    Ok(v) => v,
+                    Err(e) => return ParseResult::Error(e),
+                });
+            }
+            "--preference" => {
+                let v = match take_value(argv, &mut i, &name, inline) {
+                    Ok(v) => v,
+                    Err(e) => return ParseResult::Error(e),
+                };
+                if !matches!(v.as_str(), "quality" | "balanced" | "fast") {
+                    return ParseResult::Error(format!(
+                        "--preference must be quality, balanced or fast, got \"{v}\""
+                    ));
+                }
+                flags.preference = Some(v);
+            }
+            "--ref" => {
+                flags.git_ref = Some(match take_value(argv, &mut i, &name, inline) {
+                    Ok(v) => v,
+                    Err(e) => return ParseResult::Error(e),
+                });
+            }
+            "--repo" => {
+                flags.repo = Some(match take_value(argv, &mut i, &name, inline) {
+                    Ok(v) => v,
+                    Err(e) => return ParseResult::Error(e),
+                });
+            }
+            "--prefix" => {
+                flags.prefix = Some(match take_value(argv, &mut i, &name, inline) {
+                    Ok(v) => v,
+                    Err(e) => return ParseResult::Error(e),
+                });
+            }
+            "--embedding-model" => {
+                flags.embedding_model = Some(match take_value(argv, &mut i, &name, inline) {
+                    Ok(v) => v,
+                    Err(e) => return ParseResult::Error(e),
+                });
+            }
+            "--embedding-provider" => {
+                flags.embedding_provider = Some(match take_value(argv, &mut i, &name, inline) {
+                    Ok(v) => v,
+                    Err(e) => return ParseResult::Error(e),
+                });
             }
             "--max-iter" | "--max-iterations" => {
                 let v = match take_value(argv, &mut i, &name, inline) {
@@ -193,6 +407,20 @@ pub fn parse_args(argv: &[String], _stdin_is_tty: bool, cwd: &str) -> ParseResul
                     _ => {
                         return ParseResult::Error(format!(
                             "--max-iter must be a positive integer, got \"{v}\""
+                        ))
+                    }
+                }
+            }
+            "--max-attempts" => {
+                let v = match take_value(argv, &mut i, &name, inline) {
+                    Ok(v) => v,
+                    Err(e) => return ParseResult::Error(e),
+                };
+                match v.parse::<u32>() {
+                    Ok(n) if (1..=3).contains(&n) => flags.max_attempts = Some(n),
+                    _ => {
+                        return ParseResult::Error(format!(
+                            "--max-attempts must be 1-3, got \"{v}\""
                         ))
                     }
                 }
@@ -213,6 +441,7 @@ pub fn parse_args(argv: &[String], _stdin_is_tty: bool, cwd: &str) -> ParseResul
     if flags.version {
         return ParseResult::Version;
     }
+
     if flags.list_sessions {
         if !positionals.is_empty() || explicit_stdin {
             return ParseResult::Error("cannot combine --sessions with a task".to_string());
@@ -223,21 +452,106 @@ pub fn parse_args(argv: &[String], _stdin_is_tty: bool, cwd: &str) -> ParseResul
         if flags.tui {
             return ParseResult::Error("cannot combine --sessions with --tui".to_string());
         }
+        if flags.rpc {
+            return ParseResult::Error("cannot combine --rpc with --sessions".to_string());
+        }
         return ParseResult::Sessions { cwd: flags.cwd };
     }
     if flags.list_skills {
         if !positionals.is_empty() || explicit_stdin {
             return ParseResult::Error("cannot combine --list-skills with a task".to_string());
         }
-        return ParseResult::ListSkills { cwd: flags.cwd };
+        if flags.repl {
+            return ParseResult::Error("cannot combine --list-skills with --repl".to_string());
+        }
+        if flags.tui {
+            return ParseResult::Error("cannot combine --list-skills with --tui".to_string());
+        }
+        if flags.rpc {
+            return ParseResult::Error("cannot combine --rpc with --list-skills".to_string());
+        }
+        return ParseResult::ListSkills {
+            cwd: flags.cwd,
+            no_skills: flags.no_skills,
+        };
     }
 
-    if explicit_stdin {
-        flags.task = Some("-".to_string()); // sentinel; main reads stdin
-    } else if !positionals.is_empty() {
+    // Mode/combination validation before unknown-command-as-task rejection.
+    if flags.tui && flags.repl {
+        return ParseResult::Error("cannot combine --tui and --repl".to_string());
+    }
+    if flags.rpc && (flags.tui || flags.repl) {
+        return ParseResult::Error("cannot combine --rpc with --tui or --repl".to_string());
+    }
+    if flags.rpc
+        && (flags.json
+            || !positionals.is_empty()
+            || explicit_stdin
+            || flags.list_sessions
+            || flags.list_skills
+            || flags.skill.is_some())
+    {
+        return ParseResult::Error(
+            "--rpc cannot be combined with --json, a task, or commands".to_string(),
+        );
+    }
+
+    // Known top-level commands: recognized but not yet ported.
+    if let Some(head) = positionals.first() {
+        if is_known_command(head) {
+            return ParseResult::NotImplemented {
+                feature: format!("command: {head}"),
+            };
+        }
+        // Reject single command-shaped token so typos never become tasks.
+        if !end_of_flags && positionals.len() == 1 {
+            let is_cmd_shape = !head.is_empty()
+                && head
+                    .chars()
+                    .next()
+                    .map(|c| c.is_ascii_lowercase())
+                    .unwrap_or(false)
+                && head
+                    .chars()
+                    .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-');
+            if is_cmd_shape {
+                return ParseResult::Error(format!(
+                    "unknown command \"{head}\". Run \"champ --help\" for commands, or pass a multi-word quoted argument or \"-- <prompt>\"."
+                ));
+            }
+        }
+    }
+
+    if !explicit_stdin && !positionals.is_empty() {
         flags.task = Some(positionals.join(" "));
     }
-    ParseResult::Run(flags)
+    if flags.repl && (flags.task.is_some() || explicit_stdin) {
+        return ParseResult::Error("cannot combine --repl with a task".to_string());
+    }
+    if flags.tui && (flags.task.is_some() || explicit_stdin) {
+        return ParseResult::Error("cannot combine --tui with a task".to_string());
+    }
+
+    let mode = if flags.rpc {
+        Mode::Rpc
+    } else if flags.tui {
+        Mode::Tui
+    } else if flags.repl {
+        Mode::Repl
+    } else if explicit_stdin || (!stdin_is_tty && flags.task.is_none() && flags.skill.is_none()) {
+        Mode::Stdin
+    } else if flags.task.is_some() || flags.skill.is_some() {
+        Mode::Oneshot
+    } else {
+        Mode::Tui
+    };
+    flags.mode = Some(mode.clone());
+
+    if flags.json && matches!(mode, Mode::Tui | Mode::Repl) {
+        return ParseResult::Error("--json only supports one-shot agent runs".to_string());
+    }
+
+    ParseResult::Run(Box::new(flags))
 }
 
 #[cfg(test)]
@@ -311,13 +625,14 @@ mod tests {
                 "3",
                 "--json",
                 "--yes",
-                "hello",
+                "say hello",
             ]),
             true,
             "/ws",
         );
         match r {
             ParseResult::Run(f) => {
+                let f = *f;
                 assert_eq!(f.cwd, "/x");
                 assert_eq!(f.session.as_deref(), Some("s1"));
                 assert_eq!(f.provider.as_deref(), Some("p"));
@@ -327,7 +642,8 @@ mod tests {
                 assert_eq!(f.max_iterations, Some(3));
                 assert!(f.json);
                 assert!(f.yes);
-                assert_eq!(f.task.as_deref(), Some("hello"));
+                assert_eq!(f.task.as_deref(), Some("say hello"));
+                assert_eq!(f.mode, Some(crate::args::Mode::Oneshot));
             }
             _ => panic!("expected run"),
         }
@@ -371,8 +687,202 @@ mod tests {
         assert_eq!(
             r,
             ParseResult::ListSkills {
-                cwd: "/ws".to_string()
+                cwd: "/ws".to_string(),
+                no_skills: false,
             }
         );
+    }
+
+    #[test]
+    fn piped_stdin_becomes_stdin_mode() {
+        let r = parse_args(&args(&[]), false, "/ws");
+        match r {
+            ParseResult::Run(f) => {
+                assert_eq!(f.mode, Some(crate::args::Mode::Stdin));
+                assert_eq!(f.task, None);
+            }
+            _ => panic!("expected run"),
+        }
+    }
+
+    #[test]
+    fn explicit_dash_becomes_stdin_mode() {
+        let r = parse_args(&args(&["-"]), true, "/ws");
+        match r {
+            ParseResult::Run(f) => {
+                assert_eq!(f.mode, Some(crate::args::Mode::Stdin));
+                assert_eq!(f.task, None);
+            }
+            _ => panic!("expected run"),
+        }
+    }
+
+    #[test]
+    fn json_repl_is_rejected() {
+        let r = parse_args(&args(&["--json", "--repl"]), true, "/ws");
+        match r {
+            ParseResult::Error(m) => assert!(m.contains("--json only supports one-shot")),
+            _ => panic!("expected error"),
+        }
+    }
+
+    #[test]
+    fn json_tui_is_rejected() {
+        let r = parse_args(&args(&["--json", "--tui"]), true, "/ws");
+        match r {
+            ParseResult::Error(m) => assert!(m.contains("--json only supports one-shot")),
+            _ => panic!("expected error"),
+        }
+    }
+
+    #[test]
+    fn rpc_with_task_is_rejected() {
+        let r = parse_args(&args(&["--rpc", "hello"]), true, "/ws");
+        match r {
+            ParseResult::Error(m) => assert!(m.contains("--rpc")),
+            _ => panic!("expected error"),
+        }
+    }
+
+    #[test]
+    fn known_command_returns_not_implemented() {
+        for cmd in [
+            "setup", "doctor", "provider", "models", "model", "config", "policy", "review",
+            "index", "team", "board", "update", "browser",
+        ] {
+            let r = parse_args(&args(&[cmd]), true, "/ws");
+            match r {
+                ParseResult::NotImplemented { feature } => assert!(feature.contains(cmd)),
+                other => panic!("expected not implemented for {cmd}, got {other:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn unknown_single_token_command_is_rejected() {
+        let r = parse_args(&args(&["docter"]), true, "/ws");
+        match r {
+            ParseResult::Error(m) => assert!(m.contains("unknown command")),
+            _ => panic!("expected error"),
+        }
+    }
+
+    #[test]
+    fn end_of_flags_allows_command_shaped_prompt() {
+        // -- ends flags; "doctor" is still a known command in TS and is parsed as command.
+        let r = parse_args(&args(&["--", "doctor"]), true, "/ws");
+        match r {
+            ParseResult::NotImplemented { feature } => assert!(feature.contains("doctor")),
+            other => panic!("expected not implemented, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn end_of_flags_allows_unknown_command_shaped_prompt() {
+        let r = parse_args(&args(&["--", "docter"]), true, "/ws");
+        match r {
+            ParseResult::Run(f) => assert_eq!(f.task.as_deref(), Some("docter")),
+            other => panic!("expected run, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn rejects_bad_theme_and_preference_and_profile() {
+        for (flag, bad) in [
+            ("--theme", "blue"),
+            ("--preference", "slow"),
+            ("--permission-profile", "nope"),
+        ] {
+            let r = parse_args(&args(&[flag, bad]), true, "/ws");
+            match r {
+                ParseResult::Error(_) => {}
+                _ => panic!("expected error for {flag}"),
+            }
+        }
+    }
+
+    #[test]
+    fn rejects_bad_max_attempts() {
+        let r = parse_args(&args(&["--max-attempts", "4"]), true, "/ws");
+        match r {
+            ParseResult::Error(m) => assert!(m.contains("1-3")),
+            _ => panic!("expected error"),
+        }
+    }
+
+    #[test]
+    fn accepts_known_ts_flags() {
+        let r = parse_args(
+            &args(&[
+                "--commit",
+                "--permission-profile",
+                "autonomous",
+                "--theme",
+                "dark",
+                "--import-session",
+                "/tmp/s.json",
+                "--skill",
+                "review",
+                "--file",
+                "README.md",
+                "--endpoint",
+                "ep1",
+                "--details",
+                "--preference",
+                "balanced",
+                "--max-attempts",
+                "2",
+                "--allow-cloud",
+                "--workspace",
+                "--dry-run",
+                "--redact",
+                "--inference",
+                "--check",
+                "--force",
+                "--ref",
+                "main",
+                "--repo",
+                "https://github.com/x/y.git",
+                "--prefix",
+                "/tmp/p",
+                "--embedding-model",
+                "m",
+                "--embedding-provider",
+                "p",
+                "do it",
+            ]),
+            true,
+            "/ws",
+        );
+        match r {
+            ParseResult::Run(f) => {
+                assert!(f.commit);
+                assert_eq!(f.permission_profile.as_deref(), Some("autonomous"));
+                assert_eq!(f.theme.as_deref(), Some("dark"));
+                assert_eq!(f.import_session.as_deref(), Some("/tmp/s.json"));
+                assert_eq!(f.skill.as_deref(), Some("review"));
+                assert_eq!(f.file.as_deref(), Some("README.md"));
+                assert_eq!(f.endpoint.as_deref(), Some("ep1"));
+                assert!(
+                    f.details
+                        && f.allow_cloud
+                        && f.workspace
+                        && f.dry_run
+                        && f.redact
+                        && f.inference
+                        && f.check
+                        && f.force
+                );
+                assert_eq!(f.preference.as_deref(), Some("balanced"));
+                assert_eq!(f.max_attempts, Some(2));
+                assert_eq!(f.git_ref.as_deref(), Some("main"));
+                assert_eq!(f.repo.as_deref(), Some("https://github.com/x/y.git"));
+                assert_eq!(f.prefix.as_deref(), Some("/tmp/p"));
+                assert_eq!(f.embedding_model.as_deref(), Some("m"));
+                assert_eq!(f.embedding_provider.as_deref(), Some("p"));
+                assert_eq!(f.task.as_deref(), Some("do it"));
+            }
+            other => panic!("expected run, got {other:?}"),
+        }
     }
 }

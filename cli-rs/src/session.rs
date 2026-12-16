@@ -247,18 +247,15 @@ fn civil_from_days(z: i64) -> (i64, i64, i64) {
     (year, m, d)
 }
 
-pub fn sessions_report(workspace: &Path) -> String {
+pub fn sessions_report(workspace: &Path) -> Result<String, String> {
     let dir = sessions_dir(workspace);
-    let sessions = match list_sessions(workspace) {
-        Ok(s) => s,
-        Err(e) => return format!("error listing sessions: {e}\n"),
-    };
+    let sessions = list_sessions(workspace)?;
     let sessions: Vec<SessionSummary> = sessions
         .into_iter()
         .filter(|s| s.messages > 0 || s.checkpoints > 0)
         .collect();
     if sessions.is_empty() {
-        return format!("no sessions in {}\n", dir.display());
+        return Ok(format!("no sessions in {}\n", dir.display()));
     }
     let mut rows: Vec<String> = Vec::new();
     for s in sessions {
@@ -272,7 +269,11 @@ pub fn sessions_report(workspace: &Path) -> String {
             s.id, s.messages, s.checkpoints, last, model
         ));
     }
-    format!("sessions in {}\n{}\n", dir.display(), rows.join("\n"))
+    Ok(format!(
+        "sessions in {}\n{}\n",
+        dir.display(),
+        rows.join("\n")
+    ))
 }
 
 #[cfg(test)]
@@ -318,7 +319,7 @@ mod tests {
         assert_eq!(sessions[0].checkpoints, 1);
         assert_eq!(sessions[0].last_activity_at, 3000);
 
-        let report = sessions_report(&ws);
+        let report = sessions_report(&ws).unwrap();
         assert!(report.contains("sessions in "));
         assert!(report.contains("sess-1  messages=2  checkpoints=1"));
         assert!(report.contains("model=m1"));
@@ -330,7 +331,7 @@ mod tests {
     #[test]
     fn empty_workspace_reports_no_sessions() {
         let ws = tmp_ws("empty");
-        let report = sessions_report(&ws);
+        let report = sessions_report(&ws).unwrap();
         assert!(report.starts_with("no sessions in "));
         let _ = fs::remove_dir_all(&ws);
     }
@@ -343,6 +344,19 @@ mod tests {
         fs::write(dir.join("bad.jsonl"), "{not json\n").unwrap();
         let sessions = list_sessions(&ws).unwrap();
         assert!(sessions.is_empty());
+        let _ = fs::remove_dir_all(&ws);
+    }
+
+    #[test]
+    fn sessions_report_errors_when_sessions_path_is_not_directory() {
+        let ws = tmp_ws("not-dir");
+        let champ = ws.join(".champ");
+        // tmp_ws already created .champ/sessions dir; replace it with a file.
+        let sessions_path = champ.join("sessions");
+        fs::remove_dir_all(&sessions_path).unwrap();
+        fs::write(&sessions_path, "not a dir").unwrap();
+        let err = sessions_report(&ws).unwrap_err();
+        assert!(!err.is_empty());
         let _ = fs::remove_dir_all(&ws);
     }
 }

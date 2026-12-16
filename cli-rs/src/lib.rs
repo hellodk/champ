@@ -22,13 +22,12 @@ Options:
       --tui               Force the full-screen TUI
   -r, --repl              Force the line REPL instead of the TUI
       --cwd <dir>         Workspace root (default: current directory)
-  -s, --session <id>      Resume (or create) a named session in the workspace
+      --session <id>      Resume (or create) a named session in the workspace
       --provider <name>   Override the active endpoint (from config.yaml)
       --model <id>        Override the model id
       --base-url <url>    Override the provider base URL
       --api-key <key>     Override the API key (prefer the config/credential store)
       --max-iter <n>      Maximum tool-calling iterations (default: 40)
-      --list-sessions     List stored sessions for the workspace
       --list-skills       List available skills
 
 Note: this is the Rust MVP CLI (side-by-side with the TS CLI). Commands not yet

@@ -26,13 +26,22 @@ fn main() {
             print!("{}", format_version());
             std::process::exit(EXIT_OK);
         }
-        ParseResult::Sessions { cwd } => {
-            let report = sessions_report(&PathBuf::from(cwd));
-            print!("{report}");
-            std::process::exit(EXIT_OK);
-        }
+        ParseResult::Sessions { cwd } => match sessions_report(&PathBuf::from(cwd)) {
+            Ok(report) => {
+                print!("{report}");
+                std::process::exit(EXIT_OK);
+            }
+            Err(e) => {
+                eprintln!("error: {e}");
+                std::process::exit(EXIT_FAILURE);
+            }
+        },
         ParseResult::ListSkills { .. } => {
             eprintln!("not yet implemented in rust CLI: --list-skills");
+            std::process::exit(EXIT_FAILURE);
+        }
+        ParseResult::NotImplemented { feature } => {
+            eprintln!("not yet implemented in rust CLI: {feature}");
             std::process::exit(EXIT_FAILURE);
         }
         ParseResult::Error(msg) => {
@@ -42,35 +51,35 @@ fn main() {
             std::process::exit(EXIT_USAGE);
         }
         ParseResult::Run(flags) => {
-            // Modes / features not yet ported: fail clearly (no panic).
-            if flags.rpc {
-                eprintln!("not yet implemented in rust CLI: --rpc");
-                std::process::exit(EXIT_FAILURE);
-            }
-            if flags.repl {
-                eprintln!("not yet implemented in rust CLI: --repl");
-                std::process::exit(EXIT_FAILURE);
-            }
-            if flags.tui || (flags.task.is_none() && !flags.list_sessions && !flags.list_skills) {
-                // TTY no-task would start TUI in TS CLI.
-                if flags.tui || flags.task.is_none() {
-                    eprintln!("not yet implemented in rust CLI: interactive TUI/REPL mode");
+            use champ_cli_rs::args::Mode;
+            match flags.mode.as_ref() {
+                Some(Mode::Rpc) => {
+                    eprintln!("not yet implemented in rust CLI: --rpc");
+                    std::process::exit(EXIT_FAILURE);
+                }
+                Some(Mode::Repl) => {
+                    eprintln!("not yet implemented in rust CLI: --repl");
+                    std::process::exit(EXIT_FAILURE);
+                }
+                Some(Mode::Tui) => {
+                    eprintln!("not yet implemented in rust CLI: interactive TUI mode");
+                    std::process::exit(EXIT_FAILURE);
+                }
+                Some(Mode::Stdin) => {
+                    let mut _buf = String::new();
+                    let _ = io::stdin().read_to_string(&mut _buf);
+                    eprintln!("not yet implemented in rust CLI: task execution (stdin mode)");
+                    std::process::exit(EXIT_FAILURE);
+                }
+                Some(Mode::Oneshot) => {
+                    eprintln!("not yet implemented in rust CLI: task execution");
+                    std::process::exit(EXIT_FAILURE);
+                }
+                None => {
+                    eprintln!("not yet implemented in rust CLI");
                     std::process::exit(EXIT_FAILURE);
                 }
             }
-            if flags.task.as_deref() == Some("-") {
-                // Read stdin to acknowledge the mode, but agent execution isn't ported.
-                let mut _buf = String::new();
-                let _ = io::stdin().read_to_string(&mut _buf);
-                eprintln!("not yet implemented in rust CLI: task execution (stdin mode)");
-                std::process::exit(EXIT_FAILURE);
-            }
-            if flags.task.is_some() {
-                eprintln!("not yet implemented in rust CLI: task execution");
-                std::process::exit(EXIT_FAILURE);
-            }
-            eprintln!("not yet implemented in rust CLI");
-            std::process::exit(EXIT_FAILURE);
         }
     }
 }
