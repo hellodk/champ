@@ -1,0 +1,17 @@
+[package]
+name = "champ-cli-rs"
+version = "0.1.0"
+edition = "2021"
+description = "Rust MVP replacement for the Champ CLI (side-by-side with TS)"
+license = "MIT"
+
+[[bin]]
+name = "champ"
+path = "src/main.rs"
+
+[dependencies]
+
+[profile.release]
+strip = true
+lto = true
+codegen-units = 1

@@ -133,6 +133,8 @@ code --install-extension champ-<version>.vsix
    champ doctor               # check runtime, providers, embeddings, git, browser & isolation
    ```
 
+**Rust CLI (MVP, side-by-side):** an opt-in Rust replacement binary lives in [`cli-rs/`](cli-rs/) (does not replace the TS `dist/cli.js`). Build with `cd cli-rs && cargo build --release` and run `cli-rs/target/release/champ --help`. See `cli-rs/README.md` for status and install.
+
 Approvals prompt when a human is attached to the terminal. Non-interactive runs without `--permission-profile autonomous` (or `--yes`) deny approval-requiring actions; `-y` opts in to auto-approval. Model replies go to `stdout` and diagnostics go to `stderr`, so `champ "..." > plan.md` captures only the answer.
 
 The CLI exposes the same 18 non-SSH built-in tools as the extension (`read_file`, `edit_file`, `apply_hunks`, `create_file`, `delete_file`, `list_directory`, `grep_search`, `file_search`, `run_terminal_cmd`, `run_tests`, `generate_diagram`, `generate_doc`, `browser`, `fetch_url`, `git`, `codebase_search`, `web_search`, `delegate_task`) plus MCP tools from `mcp.servers`. `web_search` reads its Brave key from `BRAVE_API_KEY` or the OS keyring entry `brave-search-api-key`.
