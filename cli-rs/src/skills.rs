@@ -1,0 +1,526 @@
+use std::fs;
+use std::path::{Path, PathBuf};
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Skill {
+    pub name: String,
+    pub description: String,
+    pub mode: Option<String>,
+    pub source: &'static str,
+}
+
+const RESERVED: &[&str] = &[
+    "help",
+    "exit",
+    "quit",
+    "q",
+    "session",
+    "sessions",
+    "checkpoint",
+    "compact",
+    "skills",
+];
+
+fn builtin_texts() -> Vec<(&'static str, &'static str)> {
+    // Keep in sync with TS built-ins (name -> markdown). Inlined to avoid FS dependency.
+    vec![
+        (
+            "explain",
+            r#"---
+name: explain
+description: Explain the current code selection in plain English
+mode: ask
+allowedTools: [read_file, grep_search, file_search]
+---
+
+You are explaining code.
+"#,
+        ),
+        (
+            "test",
+            r#"---
+name: test
+description: Generate unit tests for the current file
+allowedTools: [read_file, grep_search, file_search, edit_file, create_file]
+---
+
+Generate tests.
+"#,
+        ),
+        (
+            "refactor",
+            r#"---
+name: refactor
+description: Refactor the selected code (user provides the goal)
+allowedTools: [read_file, grep_search, edit_file]
+---
+
+Refactor.
+"#,
+        ),
+        (
+            "review",
+            r#"---
+name: review
+description: Code review the current selection
+mode: ask
+allowedTools: [read_file, grep_search, file_search]
+---
+
+Review.
+"#,
+        ),
+        (
+            "commit",
+            r#"---
+name: commit
+description: Generate a conventional commit message for staged changes
+mode: ask
+allowedTools: [run_command, grep_search, read_file]
+---
+
+Commit.
+"#,
+        ),
+        (
+            "doc",
+            r#"---
+name: doc
+description: Generate documentation for the selected code
+allowedTools: [read_file, edit_file]
+---
+
+Doc.
+"#,
+        ),
+        (
+            "fix",
+            r#"---
+name: fix
+description: Fix the bug described by the user in the selected code
+allowedTools: [read_file, grep_search, file_search, edit_file, run_command, get_diagnostics]
+---
+
+Fix.
+"#,
+        ),
+        (
+            "optimize",
+            r#"---
+name: optimize
+description: Optimize the selected code for performance
+allowedTools: [read_file, grep_search, edit_file]
+---
+
+Optimize.
+"#,
+        ),
+    ]
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct LoadedSkills {
+    pub skills: Vec<Skill>,
+    pub problems: Vec<String>,
+}
+
+fn parse_frontmatter(
+    text: &str,
+) -> Result<(std::collections::BTreeMap<String, String>, String), String> {
+    let text = text.strip_prefix('\u{feff}').unwrap_or(text);
+    if !text.starts_with("---") {
+        return Err("Skill file must begin with YAML frontmatter (`---` line)".to_string());
+    }
+    let mut lines = text.lines();
+    let first = lines.next().unwrap_or("");
+    if first.trim() != "---" {
+        return Err("Skill file must begin with YAML frontmatter (`---` line)".to_string());
+    }
+    let mut yaml_lines: Vec<String> = Vec::new();
+    let mut found_close = false;
+    let mut body_lines: Vec<String> = Vec::new();
+    let mut in_body = false;
+    for line in lines {
+        if !in_body {
+            if line.trim() == "---" {
+                found_close = true;
+                in_body = true;
+                continue;
+            }
+            yaml_lines.push(line.to_string());
+        } else {
+            body_lines.push(line.to_string());
+        }
+    }
+    if !found_close {
+        return Err("Unterminated YAML frontmatter (missing closing `---`)".to_string());
+    }
+    let mut map = std::collections::BTreeMap::new();
+    for raw in &yaml_lines {
+        let line = raw.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        if let Some((k, v)) = line.split_once(':') {
+            let key = k.trim().to_string();
+            let mut val = v.trim().to_string();
+            // strip quotes
+            if ((val.starts_with('"') && val.ends_with('"'))
+                || (val.starts_with('\'') && val.ends_with('\'')))
+                && val.len() >= 2
+            {
+                val = val[1..val.len() - 1].to_string();
+            }
+            map.insert(key, val);
+        }
+    }
+    let mut body = body_lines.join("\n");
+    if body.starts_with('\n') {
+        body = body[1..].to_string();
+    }
+    Ok((map, body))
+}
+
+fn parse_skill(
+    text: &str,
+    source: &'static str,
+    file_path: Option<&Path>,
+) -> Result<Skill, String> {
+    let (meta, _body) = parse_frontmatter(text)?;
+    let name = meta.get("name").map(|s| s.trim()).unwrap_or("");
+    if name.is_empty() {
+        return Err("Skill frontmatter missing required field: `name`".to_string());
+    }
+    let description = meta.get("description").map(|s| s.trim()).unwrap_or("");
+    if description.is_empty() {
+        return Err("Skill frontmatter missing required field: `description`".to_string());
+    }
+    let mode = meta.get("mode").and_then(|m| {
+        let m = m.trim();
+        if ["agent", "ask", "manual", "plan", "composer"].contains(&m) {
+            Some(m.to_string())
+        } else {
+            None
+        }
+    });
+    // validate mode if present but invalid
+    if let Some(m) = meta.get("mode") {
+        let m = m.trim();
+        if !["agent", "ask", "manual", "plan", "composer"].contains(&m) {
+            return Err(
+                "Skill frontmatter `mode` must be one of: agent, ask, manual, plan, composer"
+                    .to_string(),
+            );
+        }
+    }
+    // allowedTools: accept bracket form or empty (multiline YAML lists are ignored by this minimal parser).
+    // TS uses js-yaml for full validation; for --list-skills we only need name/description/mode.
+    let _ = meta.get("allowedTools");
+    // enforce non-empty body? TS says "empty skill body" as problem only in some cases; keep parse permissive.
+    let _ = file_path;
+    Ok(Skill {
+        name: name.to_string(),
+        description: description.to_string(),
+        mode,
+        source,
+    })
+}
+
+fn source_rank(source: &str) -> u8 {
+    match source {
+        "built-in" => 0,
+        "user" => 1,
+        "workspace" => 2,
+        _ => 0,
+    }
+}
+
+fn register_skill(out: &mut LoadedSkills, skill: Skill, warn_reserved: bool) {
+    let bare = skill
+        .name
+        .strip_prefix('/')
+        .unwrap_or(&skill.name)
+        .to_string();
+    if let Some(pos) = out.skills.iter().position(|s| s.name == skill.name) {
+        let existing_rank = source_rank(out.skills[pos].source);
+        let new_rank = source_rank(skill.source);
+        if new_rank >= existing_rank {
+            out.skills[pos] = skill;
+        }
+    } else {
+        out.skills.push(skill);
+    }
+    if warn_reserved && RESERVED.contains(&bare.as_str()) {
+        out.problems.push(format!(
+            "skill '{}' is shadowed by the built-in /{} command",
+            bare, bare
+        ));
+    }
+}
+
+fn load_dir(dir: &Path, source: &'static str, out: &mut LoadedSkills) {
+    let entries = match fs::read_dir(dir) {
+        Ok(e) => e,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return,
+        Err(err) => {
+            out.problems.push(format!("{}: {}", dir.display(), err));
+            return;
+        }
+    };
+    let mut entries: Vec<_> = entries.filter_map(|e| e.ok()).collect();
+    entries.sort_by_key(|e| e.file_name());
+    for entry in entries {
+        let path = entry.path();
+        let is_file = entry.file_type().map(|t| t.is_file()).unwrap_or(false);
+        if !is_file {
+            continue;
+        }
+        if path.extension().and_then(|s| s.to_str()) != Some("md") {
+            continue;
+        }
+        let raw = match fs::read_to_string(&path) {
+            Ok(s) => s,
+            Err(err) => {
+                out.problems.push(format!("{}: {}", path.display(), err));
+                continue;
+            }
+        };
+        let text = raw.strip_prefix('\u{feff}').unwrap_or(&raw).to_string();
+        match parse_skill(&text, source, Some(&path)) {
+            Ok(skill) => {
+                if let Ok((_m, body)) = parse_frontmatter(&text) {
+                    if body.trim().is_empty() {
+                        out.problems
+                            .push(format!("{}: empty skill body", path.display()));
+                        continue;
+                    }
+                }
+                register_skill(out, skill, true);
+            }
+            Err(err) => out.problems.push(format!("{}: {}", path.display(), err)),
+        }
+    }
+}
+
+pub fn load_cli_skills(
+    workspace_root: &Path,
+    skip_disk: bool,
+    home_override: Option<&Path>,
+) -> LoadedSkills {
+    let mut out = LoadedSkills::default();
+
+    for (name, text) in builtin_texts() {
+        match parse_skill(text, "built-in", None) {
+            Ok(s) => register_skill(&mut out, s, false),
+            Err(err) => out.problems.push(format!("built-in/{name}: {err}")),
+        }
+    }
+
+    if !skip_disk {
+        let ws_dir = workspace_root.join(".champ").join("skills");
+        let home = home_override.map(|p| p.to_path_buf()).unwrap_or_else(|| {
+            std::env::var_os("CHAMP_HOME")
+                .filter(|v| !v.to_string_lossy().trim().is_empty())
+                .map(PathBuf::from)
+                .or_else(dirs_next_home)
+                .unwrap_or_else(|| PathBuf::from("."))
+        });
+        let user_dir = home.join(".champ").join("skills");
+        load_dir(&ws_dir, "workspace", &mut out);
+        load_dir(&user_dir, "user", &mut out);
+    }
+
+    out
+}
+
+fn dirs_next_home() -> Option<PathBuf> {
+    std::env::var_os("HOME").map(PathBuf::from)
+}
+
+pub fn format_skill_list(skills: &[Skill]) -> String {
+    if skills.is_empty() {
+        return "[champ] no skills registered".to_string();
+    }
+    let mut sorted = skills.to_vec();
+    sorted.sort_by(|a, b| {
+        let by_name = a.name.cmp(&b.name);
+        if by_name != std::cmp::Ordering::Equal {
+            return by_name;
+        }
+        a.source.cmp(b.source)
+    });
+
+    let name_width = sorted.iter().map(|s| s.name.len()).max().unwrap_or(0);
+    let mode_width = sorted
+        .iter()
+        .map(|s| s.mode.as_deref().unwrap_or("agent").len())
+        .max()
+        .unwrap_or(5);
+    let source_width = sorted.iter().map(|s| s.source.len()).max().unwrap_or(0);
+
+    let mut lines = vec!["[champ] skills (workspace > user > built-in)".to_string()];
+    for s in &sorted {
+        let name = format!("/{}", s.name);
+        let name = format!("{name:<width$}", width = name_width + 1);
+        let mode = format!(
+            "{:<width$}",
+            s.mode.as_deref().unwrap_or("agent"),
+            width = mode_width
+        );
+        let source = format!("{:<width$}", s.source, width = source_width);
+        lines.push(format!(
+            "  {}  {}  {}  {}",
+            name, mode, source, s.description
+        ));
+    }
+    lines.join("\n")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+
+    fn tmp(name: &str) -> PathBuf {
+        let p = std::env::temp_dir().join(format!(
+            "champ-rs-skills-{}-{}",
+            name,
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = fs::remove_dir_all(&p);
+        fs::create_dir_all(p.join(".champ/skills")).unwrap();
+        p
+    }
+
+    fn write_skill(dir: &Path, filename: &str, content: &str) {
+        fs::create_dir_all(dir).unwrap();
+        fs::write(dir.join(filename), content).unwrap();
+    }
+
+    #[test]
+    fn lists_builtins_only_when_no_skills() {
+        let ws = tmp("noskills");
+        let loaded = load_cli_skills(&ws, true, Some(ws.as_path()));
+        assert!(loaded.problems.is_empty());
+        let names: Vec<String> = loaded.skills.iter().map(|s| s.name.clone()).collect();
+        assert!(names.contains(&"explain".to_string()));
+        assert!(names.contains(&"review".to_string()));
+        assert!(names.contains(&"test".to_string()));
+        assert_eq!(loaded.skills.len(), 8);
+        let _ = fs::remove_dir_all(&ws);
+    }
+
+    #[test]
+    fn loads_workspace_skill_and_overrides_builtin() {
+        let ws = tmp("ws");
+        let dir = ws.join(".champ/skills");
+        write_skill(
+            &dir,
+            "explain.md",
+            "---\nname: explain\ndescription: custom explain\nmode: ask\n---\n\nBody\n",
+        );
+        let loaded = load_cli_skills(&ws, false, Some(ws.join("home").as_path()));
+        let explain = loaded.skills.iter().find(|s| s.name == "explain").unwrap();
+        assert_eq!(explain.description, "custom explain");
+        assert_eq!(explain.source, "workspace");
+        let _ = fs::remove_dir_all(&ws);
+    }
+
+    #[test]
+    fn loads_user_skill_from_champ_home() {
+        let ws = tmp("user");
+        let home = ws.join("home");
+        let user_dir = home.join(".champ/skills");
+        write_skill(
+            &user_dir,
+            "myskill.md",
+            "---\nname: myskill\ndescription: mine\nmode: agent\n---\n\nBody\n",
+        );
+        let loaded = load_cli_skills(&ws, false, Some(home.as_path()));
+        let s = loaded.skills.iter().find(|s| s.name == "myskill").unwrap();
+        assert_eq!(s.source, "user");
+        assert_eq!(s.description, "mine");
+        let _ = fs::remove_dir_all(&ws);
+    }
+
+    #[test]
+    fn invalid_skill_reports_problem_but_keeps_others() {
+        let ws = tmp("invalid");
+        let dir = ws.join(".champ/skills");
+        write_skill(&dir, "bad.md", "---\nname: bad\n---\n\nBody\n"); // missing description
+        write_skill(
+            &dir,
+            "good.md",
+            "---\nname: good\ndescription: ok\n---\n\nBody\n",
+        );
+        let loaded = load_cli_skills(&ws, false, Some(ws.join("home").as_path()));
+        assert!(loaded
+            .problems
+            .iter()
+            .any(|p| p.contains("missing required field: `description`")));
+        assert!(loaded.skills.iter().any(|s| s.name == "good"));
+        let _ = fs::remove_dir_all(&ws);
+    }
+
+    #[test]
+    fn reserved_name_shadowing_warning() {
+        let ws = tmp("reserved");
+        let dir = ws.join(".champ/skills");
+        write_skill(
+            &dir,
+            "help.md",
+            "---\nname: help\ndescription: custom help\n---\n\nBody\n",
+        );
+        let loaded = load_cli_skills(&ws, false, Some(ws.join("home").as_path()));
+        assert!(loaded
+            .problems
+            .iter()
+            .any(|p| p.contains("shadowed by the built-in /help command")));
+        let _ = fs::remove_dir_all(&ws);
+    }
+
+    #[test]
+    fn format_skill_list_matches_ts_shape() {
+        let ws = tmp("format");
+        let loaded = load_cli_skills(&ws, true, Some(ws.as_path()));
+        let out = format_skill_list(&loaded.skills);
+        assert!(out.starts_with("[champ] skills (workspace > user > built-in)"));
+        assert!(out.contains("/explain"));
+        assert!(out.contains("built-in"));
+        assert!(out.contains("Explain the current code selection in plain English"));
+        let _ = fs::remove_dir_all(&ws);
+    }
+
+    #[test]
+    fn no_skills_excludes_disk_skills() {
+        let ws = tmp("noskillsdisk");
+        let dir = ws.join(".champ/skills");
+        write_skill(
+            &dir,
+            "myskill.md",
+            "---\nname: myskill\ndescription: mine\n---\n\nBody\n",
+        );
+        let loaded = load_cli_skills(&ws, true, Some(ws.join("home").as_path()));
+        assert!(!loaded.skills.iter().any(|s| s.name == "myskill"));
+        assert_eq!(loaded.skills.len(), 8);
+        let _ = fs::remove_dir_all(&ws);
+    }
+
+    #[test]
+    fn multiline_allowed_tools_frontmatter_is_accepted() {
+        let ws = tmp("multiline");
+        let dir = ws.join(".champ/skills");
+        write_skill(
+            &dir,
+            "multi.md",
+            "---\nname: multi\ndescription: multiline tools\nallowedTools:\n  - read_file\n  - grep_search\nmode: ask\n---\n\nBody\n",
+        );
+        let loaded = load_cli_skills(&ws, false, Some(ws.join("home").as_path()));
+        assert!(loaded.skills.iter().any(|s| s.name == "multi"));
+        assert!(!loaded.problems.iter().any(|p| p.contains("multi.md")));
+        let _ = fs::remove_dir_all(&ws);
+    }
+}

@@ -9,8 +9,6 @@ license = "MIT"
 name = "champ"
 path = "src/main.rs"
 
-[dependencies]
-
 [profile.release]
 strip = true
 lto = true

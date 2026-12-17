@@ -1,5 +1,6 @@
 pub mod args;
 pub mod session;
+pub mod skills;
 
 pub const USAGE: &str = r#"champ — headless Champ agent CLI
 

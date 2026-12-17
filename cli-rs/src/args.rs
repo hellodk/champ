@@ -694,6 +694,18 @@ mod tests {
     }
 
     #[test]
+    fn parses_list_skills_no_skills() {
+        let r = parse_args(&args(&["--list-skills", "--no-skills"]), true, "/ws");
+        assert_eq!(
+            r,
+            ParseResult::ListSkills {
+                cwd: "/ws".to_string(),
+                no_skills: true,
+            }
+        );
+    }
+
+    #[test]
     fn piped_stdin_becomes_stdin_mode() {
         let r = parse_args(&args(&[]), false, "/ws");
         match r {

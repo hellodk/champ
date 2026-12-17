@@ -36,9 +36,17 @@ fn main() {
                 std::process::exit(EXIT_FAILURE);
             }
         },
-        ParseResult::ListSkills { .. } => {
-            eprintln!("not yet implemented in rust CLI: --list-skills");
-            std::process::exit(EXIT_FAILURE);
+        ParseResult::ListSkills { cwd, no_skills } => {
+            let loaded =
+                champ_cli_rs::skills::load_cli_skills(&PathBuf::from(&cwd), no_skills, None);
+            for problem in &loaded.problems {
+                eprintln!("[champ] skill ignored: {problem}");
+            }
+            println!(
+                "{}",
+                champ_cli_rs::skills::format_skill_list(&loaded.skills)
+            );
+            std::process::exit(EXIT_OK);
         }
         ParseResult::NotImplemented { feature } => {
             eprintln!("not yet implemented in rust CLI: {feature}");
