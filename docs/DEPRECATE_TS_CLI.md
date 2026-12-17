@@ -98,3 +98,7 @@
 | Ink TUI + LSP (extension) | `src/` via `champ-ts` |
 | Rust TUI preview | `cli-rs/src/tui_app.rs` |
 | Packaging | `install.sh`, GitHub release workflow (update to Rust artifacts) |
+
+## After Phase 4
+
+Phases 0–4 above are complete on `feat/rust-phase2`. Remaining north-star work (native index rebuild/watch, headless LSP, release matrix, TUI parity, PR merge/CI) is tracked in **[plans/RUST_CLI_POST_DEPRECATION_PLAN.md](plans/RUST_CLI_POST_DEPRECATION_PLAN.md)**.
