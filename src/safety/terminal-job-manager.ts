@@ -138,13 +138,14 @@ export class TerminalJobManager {
     const job = loadMeta(workspaceRoot, jobId);
     if (!job) return { error: `Job not found: ${jobId}` };
     const mem = this.memoryLog.get(jobId);
-    let output = "";
+    let fileOutput = "";
     if (fs.existsSync(job.logPath)) {
-      const raw = fs.readFileSync(job.logPath, "utf8");
-      output = raw;
-    } else if (mem) {
-      output = mem.stdout + mem.stderr;
+      fileOutput = fs.readFileSync(job.logPath, "utf8");
     }
+    const memOutput = mem ? mem.stdout + mem.stderr : "";
+    // Prefer whichever source has content — the log file is created empty and
+    // WriteStream buffering can lag behind memory on Windows.
+    let output = fileOutput.length >= memOutput.length ? fileOutput : memOutput;
     if (options?.offsetBytes !== undefined && options.offsetBytes >= 0) {
       output = output.slice(options.offsetBytes);
     }

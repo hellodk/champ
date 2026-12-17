@@ -6,14 +6,15 @@ import {
   TerminalJobManager,
   resetTerminalJobManager,
 } from "@/safety/terminal-job-manager";
+import { removeDirWithRetry } from "../../helpers/remove-dir-retry";
 
 describe("TerminalJobManager", () => {
   let workspace: string;
 
-  afterEach(() => {
+  afterEach(async () => {
     resetTerminalJobManager();
     if (workspace && fs.existsSync(workspace)) {
-      fs.rmSync(workspace, { recursive: true, force: true });
+      await removeDirWithRetry(workspace);
     }
   });
 

@@ -191,8 +191,14 @@ describe("OnboardingPanel (4-step Preact wizard)", () => {
         },
       }),
     );
-    await flush();
-    expect(container.textContent).toContain("Ollama (http://localhost:11434)");
+    await vi.waitFor(
+      () => {
+        expect(container.textContent).toContain(
+          "Ollama (http://localhost:11434)",
+        );
+      },
+      { timeout: 3000, interval: 25 },
+    );
 
     // Advance to Step 2
     clickButton("Next");

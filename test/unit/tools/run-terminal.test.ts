@@ -10,15 +10,16 @@ import { createExecutionBackend } from "@/safety/execution-backend";
 import { resetTerminalJobManager } from "@/safety/terminal-job-manager";
 import { runTerminalTool } from "@/tools/run-terminal";
 import type { ToolExecutionContext } from "@/tools/types";
+import { removeDirWithRetry } from "../../helpers/remove-dir-retry";
 
 describe("run_terminal_cmd tool", () => {
   let context: ToolExecutionContext;
   let tempWorkspace: string | undefined;
 
-  afterEach(() => {
+  afterEach(async () => {
     resetTerminalJobManager();
     if (tempWorkspace && fs.existsSync(tempWorkspace)) {
-      fs.rmSync(tempWorkspace, { recursive: true, force: true });
+      await removeDirWithRetry(tempWorkspace);
     }
     tempWorkspace = undefined;
   });
