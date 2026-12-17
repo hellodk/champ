@@ -1,5 +1,7 @@
 pub mod args;
+pub mod config_cmd;
 pub mod policy_cmd;
+pub mod ts_delegate;
 pub mod review_cmd;
 pub mod session;
 pub mod skills;
@@ -17,6 +19,7 @@ Usage:
   champ --sessions        List stored sessions for the workspace
 
 Commands (partial parity; unported commands return a clear error):
+  config show|get|set|validate|doctor|export --redact|migrate|scrub-secrets|routing
   policy show|validate
   review list|show|diff|accept|reject|dismiss [id] [--force]
 
@@ -38,8 +41,9 @@ Options:
       --list-skills       List available skills
       --no-skills         Skip workspace/user skill directories
 
-Note: this is the Rust MVP CLI (side-by-side with the TS CLI). Commands not yet
-ported return a clear "not yet implemented in rust CLI" error.
+Note: this is the Rust CLI (side-by-side with the TS CLI). File-backed commands
+run natively; agent/TUI/REPL/RPC and remaining subcommands delegate to
+dist/cli.js when present (set CHAMP_TS_CLI if needed).
 "#;
 
 pub fn version_string() -> String {
@@ -66,6 +70,6 @@ mod tests {
         assert!(USAGE.contains("--help"));
         assert!(USAGE.contains("--version"));
         assert!(USAGE.contains("--sessions"));
-        assert!(USAGE.contains("not yet implemented in rust CLI"));
+        assert!(USAGE.contains("dist/cli.js"));
     }
 }

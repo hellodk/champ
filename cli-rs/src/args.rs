@@ -63,6 +63,20 @@ pub enum PolicyCommand {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ConfigCommand {
+    Show,
+    Get { key: String },
+    Set { key: String, value: String },
+    Validate,
+    Doctor,
+    Export,
+    Migrate { dry_run: bool },
+    ScrubSecrets { dry_run: bool },
+    Routing { mode: String },
+    Edit,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ReviewCommand {
     List { id: Option<String> },
     Show { id: String },
@@ -79,9 +93,11 @@ pub enum ParseResult {
     Sessions { cwd: String },
     ListSkills { cwd: String, no_skills: bool },
     Policy { cwd: String, command: PolicyCommand },
+    Config { cwd: String, command: ConfigCommand },
     Review { cwd: String, command: ReviewCommand },
     Run(Box<Flags>),
-    NotImplemented { feature: String },
+    /// Native parser handled flags; execute via the TypeScript CLI.
+    DelegateTs { cwd: String },
     Error(String),
 }
 
@@ -123,8 +139,112 @@ fn is_known_command(s: &str) -> bool {
     TOP_LEVEL_COMMANDS.contains(&s)
 }
 
+fn parse_config_command(positionals: &[String], flags: &Flags) -> ParseResult {
+    let sub = positionals.get(1).map(|s| s.as_str());
+    match sub {
+        Some("show") if positionals.len() <= 2 => ParseResult::Config {
+            cwd: flags.cwd.clone(),
+            command: ConfigCommand::Show,
+        },
+        Some("get") => {
+            let Some(key) = positionals.get(2) else {
+                return ParseResult::Error("expected \"config get <key>\"".to_string());
+            };
+            if positionals.len() != 3 {
+                return ParseResult::Error("expected \"config get <key>\"".to_string());
+            }
+            ParseResult::Config {
+                cwd: flags.cwd.clone(),
+                command: ConfigCommand::Get {
+                    key: key.clone(),
+                },
+            }
+        }
+        Some("set") => {
+            let key = positionals.get(2);
+            let value = positionals.get(3);
+            if key.is_none() || value.is_none() {
+                return ParseResult::Error("expected \"config set <key> <value>\"".to_string());
+            }
+            if positionals.len() != 4 {
+                return ParseResult::Error("expected \"config set <key> <value>\"".to_string());
+            }
+            ParseResult::Config {
+                cwd: flags.cwd.clone(),
+                command: ConfigCommand::Set {
+                    key: key.unwrap().clone(),
+                    value: value.unwrap().clone(),
+                },
+            }
+        }
+        Some("edit") => {
+            if positionals.len() != 2 {
+                return ParseResult::Error("unexpected arguments for \"config edit\"".to_string());
+            }
+            ParseResult::Config {
+                cwd: flags.cwd.clone(),
+                command: ConfigCommand::Edit,
+            }
+        }
+        Some("validate") if positionals.len() <= 2 => ParseResult::Config {
+            cwd: flags.cwd.clone(),
+            command: ConfigCommand::Validate,
+        },
+        Some("doctor") if positionals.len() <= 2 => ParseResult::Config {
+            cwd: flags.cwd.clone(),
+            command: ConfigCommand::Doctor,
+        },
+        Some("export") => {
+            if !flags.redact {
+                return ParseResult::Error("config export requires --redact".to_string());
+            }
+            if positionals.len() != 2 {
+                return ParseResult::Error("unexpected arguments for \"config export\"".to_string());
+            }
+            ParseResult::Config {
+                cwd: flags.cwd.clone(),
+                command: ConfigCommand::Export,
+            }
+        }
+        Some("migrate") if positionals.len() <= 2 => ParseResult::Config {
+            cwd: flags.cwd.clone(),
+            command: ConfigCommand::Migrate {
+                dry_run: flags.dry_run,
+            },
+        },
+        Some("scrub-secrets") if positionals.len() <= 2 => ParseResult::Config {
+            cwd: flags.cwd.clone(),
+            command: ConfigCommand::ScrubSecrets {
+                dry_run: flags.dry_run,
+            },
+        },
+        Some("routing") => {
+            let mode = positionals.get(2).map(|s| s.as_str());
+            if mode != Some("auto") && mode != Some("manual") {
+                return ParseResult::Error(
+                    "expected \"auto\" or \"manual\" for \"config routing\"".to_string(),
+                );
+            }
+            if positionals.len() != 3 {
+                return ParseResult::Error(
+                    "expected \"auto\" or \"manual\" for \"config routing\"".to_string(),
+                );
+            }
+            ParseResult::Config {
+                cwd: flags.cwd.clone(),
+                command: ConfigCommand::Routing {
+                    mode: mode.unwrap().to_string(),
+                },
+            }
+        }
+        Some(other) => ParseResult::Error(format!("unknown config subcommand \"{other}\"")),
+        None => ParseResult::Error("unknown config subcommand \"\"".to_string()),
+    }
+}
+
 fn parse_command(head: &str, positionals: &[String], flags: &Flags) -> ParseResult {
     match head {
+        "config" => parse_config_command(positionals, flags),
         "policy" => {
             let sub = positionals.get(1).map(|s| s.as_str());
             if positionals.len() > 2 {
@@ -232,8 +352,8 @@ fn parse_command(head: &str, positionals: &[String], flags: &Flags) -> ParseResu
                 ),
             }
         }
-        _ => ParseResult::NotImplemented {
-            feature: format!("command: {head}"),
+        _ => ParseResult::DelegateTs {
+            cwd: flags.cwd.clone(),
         },
     }
 }
@@ -888,16 +1008,53 @@ mod tests {
     }
 
     #[test]
-    fn known_command_returns_not_implemented() {
+    fn known_command_delegates_to_ts_cli() {
         for cmd in [
-            "setup", "doctor", "provider", "models", "model", "config", "index", "team", "board",
-            "update", "browser",
+            "setup", "doctor", "provider", "models", "model", "index", "team", "board", "update",
+            "browser",
         ] {
             let r = parse_args(&args(&[cmd]), true, "/ws");
-            match r {
-                ParseResult::NotImplemented { feature } => assert!(feature.contains(cmd)),
-                other => panic!("expected not implemented for {cmd}, got {other:?}"),
+            assert!(
+                matches!(r, ParseResult::DelegateTs { .. }),
+                "expected TS delegate for {cmd}, got {r:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn parses_config_commands() {
+        let r = parse_args(&args(&["config", "show"]), true, "/ws");
+        assert!(matches!(
+            r,
+            ParseResult::Config {
+                command: ConfigCommand::Show,
+                ..
             }
+        ));
+        let r = parse_args(&args(&["config", "get", "provider"]), true, "/ws");
+        assert!(matches!(
+            r,
+            ParseResult::Config {
+                command: ConfigCommand::Get { .. },
+                ..
+            }
+        ));
+        let r = parse_args(
+            &args(&["config", "export", "--redact"]),
+            true,
+            "/ws",
+        );
+        assert!(matches!(
+            r,
+            ParseResult::Config {
+                command: ConfigCommand::Export,
+                ..
+            }
+        ));
+        let r = parse_args(&args(&["config", "export"]), true, "/ws");
+        match r {
+            ParseResult::Error(m) => assert!(m.contains("requires --redact")),
+            other => panic!("expected error, got {other:?}"),
         }
     }
 
@@ -955,8 +1112,8 @@ mod tests {
         // -- ends flags; "doctor" is still a known command in TS and is parsed as command.
         let r = parse_args(&args(&["--", "doctor"]), true, "/ws");
         match r {
-            ParseResult::NotImplemented { feature } => assert!(feature.contains("doctor")),
-            other => panic!("expected not implemented, got {other:?}"),
+            ParseResult::DelegateTs { .. } => {}
+            other => panic!("expected TS delegate, got {other:?}"),
         }
     }
 

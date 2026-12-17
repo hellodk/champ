@@ -44,5 +44,6 @@ Implemented:
 - `--help`, `--version`
 - core flag parsing: all TS CLI flags/options recognized (including `--cwd`, `--session`, `--provider`, `--model`, `--base-url`, `--api-key`, `--max-iter`, `--json`, `--yes`, `--sessions`, `--list-skills`, `--repl`, `--tui`, `--rpc`, index flags, `--` end-of-flags)
 - `--sessions` reads the same `.champ/sessions/*.jsonl` store as the TS CLI (read-only)
+- `policy`, `review`, and `config` subcommands (see `champ --help`)
 
-Not yet ported (returns a clear error, non-zero exit): task execution, REPL/TUI, RPC, provider/team/board/review/config commands. Use the TS CLI (`dist/cli.js`) for those.
+Agent runs, REPL/TUI/RPC, and other subcommands not implemented in Rust automatically re-exec the TypeScript CLI (`dist/cli.js`) when it exists. Set `CHAMP_TS_CLI` to point at `cli.js` if auto-discovery fails.

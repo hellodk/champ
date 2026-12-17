@@ -1,4 +1,3 @@
-use std::io::{self, Read};
 use std::path::PathBuf;
 
 use champ_cli_rs::args::{parse_args, ParseResult};
@@ -48,6 +47,34 @@ fn main() {
             );
             std::process::exit(EXIT_OK);
         }
+        ParseResult::Config { cwd, command } => {
+            use champ_cli_rs::args::ConfigCommand as A;
+            use champ_cli_rs::config_cmd::ConfigCommand as C;
+            if matches!(command, A::Edit) {
+                forward_ts(&argv, &cwd);
+            }
+            let mapped = match command {
+                A::Show => C::Show,
+                A::Get { key } => C::Get { key },
+                A::Set { key, value } => C::Set { key, value },
+                A::Validate => C::Validate,
+                A::Doctor => C::Doctor,
+                A::Export => C::Export { redact: true },
+                A::Migrate { dry_run } => C::Migrate { dry_run },
+                A::ScrubSecrets { dry_run } => C::ScrubSecrets { dry_run },
+                A::Routing { mode } => C::Routing { mode },
+                A::Edit => unreachable!(),
+            };
+            let (code, out, err) =
+                champ_cli_rs::config_cmd::run_config(&PathBuf::from(&cwd), mapped);
+            if !out.is_empty() {
+                print!("{out}");
+            }
+            if !err.is_empty() {
+                eprint!("{err}");
+            }
+            std::process::exit(code);
+        }
         ParseResult::Policy { cwd, command } => {
             let (code, out, err) = match command {
                 champ_cli_rs::args::PolicyCommand::Show => {
@@ -76,52 +103,26 @@ fn main() {
             }
             std::process::exit(code);
         }
-        ParseResult::NotImplemented { feature } => {
-            eprintln!("not yet implemented in rust CLI: {feature}");
-            std::process::exit(EXIT_FAILURE);
-        }
         ParseResult::Error(msg) => {
             eprintln!("error: {msg}");
             eprintln!();
             eprint!("{USAGE}");
             std::process::exit(EXIT_USAGE);
         }
-        ParseResult::Run(flags) => {
-            use champ_cli_rs::args::Mode;
-            match flags.mode.as_ref() {
-                Some(Mode::Rpc) => {
-                    eprintln!("not yet implemented in rust CLI: --rpc");
-                    std::process::exit(EXIT_FAILURE);
-                }
-                Some(Mode::Repl) => {
-                    eprintln!("not yet implemented in rust CLI: --repl");
-                    std::process::exit(EXIT_FAILURE);
-                }
-                Some(Mode::Tui) => {
-                    eprintln!("not yet implemented in rust CLI: interactive TUI mode");
-                    std::process::exit(EXIT_FAILURE);
-                }
-                Some(Mode::Stdin) => {
-                    let mut _buf = String::new();
-                    let _ = io::stdin().read_to_string(&mut _buf);
-                    eprintln!("not yet implemented in rust CLI: task execution (stdin mode)");
-                    std::process::exit(EXIT_FAILURE);
-                }
-                Some(Mode::Oneshot) => {
-                    eprintln!("not yet implemented in rust CLI: task execution");
-                    std::process::exit(EXIT_FAILURE);
-                }
-                None => {
-                    eprintln!("not yet implemented in rust CLI");
-                    std::process::exit(EXIT_FAILURE);
-                }
-            }
-        }
+        ParseResult::DelegateTs { cwd } => forward_ts(&argv, &cwd),
+        ParseResult::Run(f) => forward_ts(&argv, &f.cwd),
     }
 }
 
+fn forward_ts(argv: &[String], cwd: &str) {
+    let (code, err) = champ_cli_rs::ts_delegate::forward(argv, cwd);
+    if !err.is_empty() {
+        eprint!("{err}");
+    }
+    std::process::exit(code);
+}
+
 fn atty_is_tty() -> bool {
-    // Avoid adding deps: use std::io::IsTerminal (Rust >=1.70).
     use std::io::IsTerminal;
     std::io::stdin().is_terminal()
 }
