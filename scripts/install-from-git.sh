@@ -14,6 +14,7 @@
 #   CHAMP_INSTALL_REPO  Used with CHAMP_GIT_URL default when unset (hellodk/champ)
 #   CHAMP_REF         Branch or tag to clone or checkout
 #   CHAMP_KEEP_CLONE  When set, keep a temporary clone directory instead of deleting it
+#   CHAMP_RUST_ONLY   When set to 1, install only the Rust CLI (cargo required; skips pnpm build)
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -95,13 +96,31 @@ fi
 
 cd "$SRC"
 
+VER="$(node -p "require('./package.json').version")"
+CHAMP_INSTALL_RUST_BIN=""
+if [ -f "$SRC/cli-rs/Cargo.toml" ]; then
+  need_cmd cargo
+  echo "champ install-from-git: building Rust CLI (cli-rs)" >&2
+  (cd "$SRC/cli-rs" && cargo build --release)
+  CHAMP_INSTALL_RUST_BIN="$SRC/cli-rs/target/release/champ"
+  export CHAMP_INSTALL_RUST_BIN
+fi
+
+if [ "${CHAMP_RUST_ONLY:-}" = "1" ]; then
+  if [ -z "$CHAMP_INSTALL_RUST_BIN" ]; then
+    echo "champ install-from-git: CHAMP_RUST_ONLY requires cli-rs/Cargo.toml in the checkout" >&2
+    exit 1
+  fi
+  export CHAMP_VERSION="$VER"
+  exec bash "$SRC/scripts/install.sh"
+fi
+
 echo "champ install-from-git: installing dependencies" >&2
 "${PNPM_CMD[@]}" install --frozen-lockfile --ignore-scripts
 
 echo "champ install-from-git: building CLI" >&2
 node esbuild.mjs --production
 
-VER="$(node -p "require('./package.json').version")"
 TARBALL="$SRC/champ-$VER.tgz"
 rm -f "$TARBALL"
 "${PNPM_CMD[@]}" pack --pack-destination "$SRC" >/dev/null

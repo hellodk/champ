@@ -65,6 +65,8 @@ cd champ
 
 Use `CHAMP_GIT_URL=git@github.com:hellodk/champ.git` for SSH remotes, or `CHAMP_REF=v2.0.0` for a specific tag or branch. This installs into `~/.local` like the release installer (`CHAMP_PREFIX` overrides the prefix). Built-from-source installs skip release signature verification.
 
+When `cli-rs/` is present (development and `rust-rewrite` branches), the script builds the **Rust** CLI and installs it as `champ`. The TypeScript CLI (Ink TUI, MCP, LSP agent paths) is installed as `champ-ts`. Set `CHAMP_RUST_ONLY=1` to install only the Rust binary (requires `cargo`, no `pnpm` build).
+
 **Update an existing clone-based install:**
 
 ```bash
@@ -127,11 +129,13 @@ code --install-extension champ-<version>.vsix
 
 ### Terminal CLI
 
-1. Run the interactive provider wizard (no YAML hand-editing required):
+1. **Recommended (Rust, no Node):** build and install the native CLI — see [docs/RUST_CLI_USAGE.md](docs/RUST_CLI_USAGE.md).
    ```bash
-   champ setup
+   cd cli-rs && cargo build --release && install -m 0755 target/release/champ ~/.local/bin/champ
+   champ setup && champ doctor
    ```
-2. Run a one-shot task, pipe stdin, or start the full-screen TUI:
+2. **Legacy (Node):** `pnpm run compile` then `node dist/cli.js setup` — see [docs/DEPRECATE_TS_CLI.md](docs/DEPRECATE_TS_CLI.md).
+3. Run a one-shot task, pipe stdin, or start the full-screen TUI (TUI requires TS/Ink today):
    ```bash
    champ "find all TODOs under src/ and summarize"
    echo "explain src/cli.ts" | champ
@@ -143,6 +147,8 @@ code --install-extension champ-<version>.vsix
    champ --list-skills        # list built-in, user, and workspace skills
    champ doctor               # check runtime, providers, embeddings, git, browser & isolation
    ```
+
+**Rust CLI (native, no Node at runtime):** standalone binary in [`cli-rs/`](cli-rs/) — `cargo build --release`. Local Ollama defaults, native agent, policy/config/Jira/Confluence tools. See [docs/LOCAL_CHAMP.md](docs/LOCAL_CHAMP.md). VS Code extension still uses the TS build; set `CHAMP_USE_TS_CLI=1` only to delegate to `dist/cli.js`.
 
 Approvals prompt when a human is attached to the terminal. Non-interactive runs without `--permission-profile autonomous` (or `--yes`) deny approval-requiring actions; `-y` opts in to auto-approval. Model replies go to `stdout` and diagnostics go to `stderr`, so `champ "..." > plan.md` captures only the answer.
 

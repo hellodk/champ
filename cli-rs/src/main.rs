@@ -1,0 +1,223 @@
+use std::io::Read;
+use std::path::PathBuf;
+
+use champ_cli_rs::args::{parse_args, Mode, ParseResult};
+use champ_cli_rs::session::sessions_report;
+use champ_cli_rs::{format_version, USAGE};
+
+const EXIT_OK: i32 = 0;
+const EXIT_FAILURE: i32 = 1;
+const EXIT_USAGE: i32 = 2;
+
+fn main() {
+    let argv: Vec<String> = std::env::args().skip(1).collect();
+    let cwd = std::env::current_dir()
+        .unwrap_or_else(|_| PathBuf::from("."))
+        .to_string_lossy()
+        .to_string();
+    let stdin_is_tty = atty_is_tty();
+
+    match parse_args(&argv, stdin_is_tty, &cwd) {
+        ParseResult::Help => {
+            print!("{USAGE}");
+            std::process::exit(EXIT_OK);
+        }
+        ParseResult::Version => {
+            print!("{}", format_version());
+            std::process::exit(EXIT_OK);
+        }
+        ParseResult::Sessions { cwd } => match sessions_report(&PathBuf::from(cwd)) {
+            Ok(report) => {
+                print!("{report}");
+                std::process::exit(EXIT_OK);
+            }
+            Err(e) => {
+                eprintln!("error: {e}");
+                std::process::exit(EXIT_FAILURE);
+            }
+        },
+        ParseResult::ListSkills { cwd, no_skills } => {
+            let loaded =
+                champ_cli_rs::skills::load_cli_skills(&PathBuf::from(&cwd), no_skills, None);
+            for problem in &loaded.problems {
+                eprintln!("[champ] skill ignored: {problem}");
+            }
+            println!(
+                "{}",
+                champ_cli_rs::skills::format_skill_list(&loaded.skills)
+            );
+            std::process::exit(EXIT_OK);
+        }
+        ParseResult::Config { cwd, command } => handle_config(&argv, &cwd, command),
+        ParseResult::Policy { cwd, command } => {
+            let (code, out, err) = match command {
+                champ_cli_rs::args::PolicyCommand::Show => {
+                    champ_cli_rs::policy_cmd::run_policy(&PathBuf::from(&cwd), false)
+                }
+                champ_cli_rs::args::PolicyCommand::Validate => {
+                    champ_cli_rs::policy_cmd::run_policy(&PathBuf::from(&cwd), true)
+                }
+            };
+            emit_and_exit(code, out, err);
+        }
+        ParseResult::Review { cwd, command } => {
+            let (code, out, err) =
+                champ_cli_rs::review_cmd::run_review(&PathBuf::from(&cwd), command);
+            emit_and_exit(code, out, err);
+        }
+        ParseResult::Error(msg) => {
+            eprintln!("error: {msg}");
+            eprintln!();
+            eprint!("{USAGE}");
+            std::process::exit(EXIT_USAGE);
+        }
+        ParseResult::DelegateTs { cwd } => handle_delegate(&argv, &cwd),
+        ParseResult::Run(f) => {
+            if use_ts_cli() {
+                forward_ts(&argv, &f.cwd);
+            }
+            let ws = PathBuf::from(&f.cwd);
+            let _ = champ_cli_rs::local_profile::ensure_local_defaults();
+            let task = match resolve_task(&f, stdin_is_tty) {
+                Ok(t) => t,
+                Err(msg) => {
+                    eprintln!("{msg}");
+                    std::process::exit(EXIT_USAGE);
+                }
+            };
+            let rt = tokio::runtime::Runtime::new().expect("tokio runtime");
+            let code = rt.block_on(champ_cli_rs::agent::run_from_flags(&ws, &f, &task));
+            std::process::exit(code);
+        }
+    }
+}
+
+fn handle_config(
+    argv: &[String],
+    cwd: &str,
+    command: champ_cli_rs::args::ConfigCommand,
+) {
+    use champ_cli_rs::args::ConfigCommand as A;
+    use champ_cli_rs::config_cmd::ConfigCommand as C;
+    if matches!(command, A::Edit) {
+        if use_ts_cli() {
+            forward_ts(argv, cwd);
+        }
+        eprintln!("champ: config edit: set keys via `champ config set` (no $EDITOR in native binary)");
+        std::process::exit(1);
+    }
+    let mapped = match command {
+        A::Show => C::Show,
+        A::Get { key } => C::Get { key },
+        A::Set { key, value } => C::Set { key, value },
+        A::Validate => C::Validate,
+        A::Doctor => C::Doctor,
+        A::Export => C::Export { redact: true },
+        A::Migrate { dry_run } => C::Migrate { dry_run },
+        A::ScrubSecrets { dry_run } => C::ScrubSecrets { dry_run },
+        A::Routing { mode } => C::Routing { mode },
+        A::Edit => unreachable!(),
+    };
+    let (code, out, err) = champ_cli_rs::config_cmd::run_config(&PathBuf::from(cwd), mapped);
+    emit_and_exit(code, out, err);
+}
+
+fn handle_delegate(argv: &[String], cwd: &str) {
+    if use_ts_cli() {
+        forward_ts(argv, cwd);
+    }
+    match argv.first().map(|s| s.as_str()) {
+        Some("setup") => {
+            let (code, out, err) = champ_cli_rs::setup_cmd::run_setup();
+            emit_and_exit(code, out, err);
+        }
+        Some("doctor") => {
+            let (code, out, err) =
+                champ_cli_rs::doctor_cmd::run_doctor(&PathBuf::from(cwd));
+            emit_and_exit(code, out, err);
+        }
+        Some("provider") if argv.get(1).map(|s| s.as_str()) == Some("list") => {
+            let (code, out, err) = champ_cli_rs::provider_cmd::run_provider_list();
+            emit_and_exit(code, out, err);
+        }
+        Some("board") => {
+            let (code, out, err) =
+                champ_cli_rs::board_cmd::run_board(&PathBuf::from(cwd), argv);
+            emit_and_exit(code, out, err);
+        }
+        Some("team") if argv.get(1).map(|s| s.as_str()) == Some("list") => {
+            let (code, out, err) =
+                champ_cli_rs::team_cmd::run_team_list(&PathBuf::from(cwd));
+            emit_and_exit(code, out, err);
+        }
+        _ => {
+            eprintln!(
+                "champ: command not available in the native Rust binary yet.\n\
+                 Build/install the TypeScript CLI or set CHAMP_USE_TS_CLI=1 with dist/cli.js.\n\
+                 Native: setup, doctor, provider list, config, policy, review, sessions, agent one-shot.\n"
+            );
+            std::process::exit(1);
+        }
+    }
+}
+
+fn resolve_task(
+    flags: &champ_cli_rs::args::Flags,
+    stdin_is_tty: bool,
+) -> Result<String, String> {
+    if let Some(skill) = &flags.skill {
+        return Ok(format!("Use skill: {skill}"));
+    }
+    if let Some(t) = &flags.task {
+        if !t.is_empty() {
+            return Ok(t.clone());
+        }
+    }
+    match flags.mode.as_ref() {
+        Some(Mode::Stdin) | None if !stdin_is_tty => {
+            let mut buf = String::new();
+            std::io::stdin()
+                .read_to_string(&mut buf)
+                .map_err(|e| e.to_string())?;
+            let t = buf.trim().to_string();
+            if t.is_empty() {
+                return Err("empty stdin task".into());
+            }
+            Ok(t)
+        }
+        Some(Mode::Tui) | Some(Mode::Repl) | Some(Mode::Rpc) => Err(
+            "native binary: TUI/REPL/RPC not built yet — pass a quoted task or pipe stdin"
+                .into(),
+        ),
+        _ => Err("missing task — pass a prompt or use `champ -` with piped stdin".into()),
+    }
+}
+
+fn use_ts_cli() -> bool {
+    std::env::var("CHAMP_USE_TS_CLI")
+        .ok()
+        .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+}
+
+fn forward_ts(argv: &[String], cwd: &str) {
+    let (code, err) = champ_cli_rs::ts_delegate::forward(argv, cwd);
+    if !err.is_empty() {
+        eprint!("{err}");
+    }
+    std::process::exit(code);
+}
+
+fn emit_and_exit(code: i32, out: String, err: String) {
+    if !out.is_empty() {
+        print!("{out}");
+    }
+    if !err.is_empty() {
+        eprint!("{err}");
+    }
+    std::process::exit(code);
+}
+
+fn atty_is_tty() -> bool {
+    use std::io::IsTerminal;
+    std::io::stdin().is_terminal()
+}

@@ -1,0 +1,48 @@
+# champ Rust CLI
+
+Standalone `champ` binary — **no Node/npm/pnpm at runtime**.
+
+## Build
+
+```bash
+cd cli-rs
+cargo build --release
+# cli-rs/target/release/champ
+```
+
+## Quick start (local, security-first)
+
+```bash
+./target/release/champ setup
+./target/release/champ doctor
+./target/release/champ "search docs for routing and summarize"
+```
+
+Requires a running **OpenAI-compatible** local server (default Ollama `http://127.0.0.1:11434`).
+
+## Native commands
+
+| Area | Commands |
+|------|----------|
+| Agent | one-shot task, piped stdin (`champ -`) |
+| Config / policy | `config *`, `policy show\|validate` |
+| Workspace | `sessions`, `--list-skills`, `review *` |
+| Providers | `setup`, `doctor`, `provider list` |
+
+## Integrations (optional env)
+
+- **Jira** — `JIRA_BASE_URL`, `JIRA_EMAIL`, `JIRA_API_TOKEN`
+- **Confluence** — `CONFLUENCE_BASE_URL`, `CONFLUENCE_EMAIL`, `CONFLUENCE_API_TOKEN`
+
+## Migration from TypeScript CLI
+
+Only if you still need TUI/REPL/MCP from the TS stack:
+
+```bash
+export CHAMP_USE_TS_CLI=1
+export CHAMP_TS_CLI=/path/to/dist/cli.js
+```
+
+## Docs
+
+[docs/LOCAL_CHAMP.md](../docs/LOCAL_CHAMP.md) — positioning, policy, Atlassian, single-binary install.

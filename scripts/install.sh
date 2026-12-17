@@ -6,6 +6,8 @@
 #   curl -fsSL https://github.com/hellodk/champ/releases/latest/download/install.sh | bash
 # Install from a local tarball built via scripts/install-from-git.sh:
 #   CHAMP_INSTALL_TARBALL=./champ-<version>.tgz ./scripts/install.sh
+# Rust-only install (no Node tarball):
+#   CHAMP_INSTALL_RUST_BIN=/path/to/champ CHAMP_VERSION=2.13.0 ./scripts/install.sh
 set -euo pipefail
 
 PREFIX="${CHAMP_PREFIX:-$HOME/.local}"
@@ -14,6 +16,7 @@ VERSION="${CHAMP_VERSION:-}"
 LOCAL_TARBALL="${CHAMP_INSTALL_TARBALL:-}"
 API_BASE="${CHAMP_GITHUB_API:-https://api.github.com}"
 RELEASE_BASE="${CHAMP_GITHUB_RELEASES:-https://github.com}"
+RUST_BIN="${CHAMP_INSTALL_RUST_BIN:-}"
 
 need_cmd() {
   if ! command -v "$1" >/dev/null 2>&1; then
@@ -21,6 +24,54 @@ need_cmd() {
     exit 1
   fi
 }
+
+parse_champ_version() {
+  local raw="$1"
+  if [[ "$raw" =~ v?([0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?) ]]; then
+    printf '%s' "${BASH_REMATCH[1]}"
+  fi
+}
+
+install_rust_cli() {
+  local src="$1"
+  if [ ! -f "$src" ]; then
+    echo "champ install: rust CLI not found at $src" >&2
+    return 1
+  fi
+  install -m 0755 "$src" "$CHAMP_BIN"
+}
+
+resolve_version() {
+  case "$VERSION" in
+    v*) TAG="$VERSION" ;;
+    *) TAG="v$VERSION" ;;
+  esac
+  VER="${TAG#v}"
+}
+
+# Rust-only install (e.g. CHAMP_RUST_ONLY=1 from install-from-git.sh): no Node/tarball.
+if [ -n "$RUST_BIN" ] && [ -z "$LOCAL_TARBALL" ]; then
+  BIN_DIR="${CHAMP_PREFIX:-$HOME/.local}/bin"
+  CHAMP_BIN="$BIN_DIR/champ"
+  mkdir -p "$BIN_DIR"
+  if ! install_rust_cli "$RUST_BIN"; then
+    exit 1
+  fi
+  REPORTED_RAW="$("$CHAMP_BIN" --version 2>/dev/null || true)"
+  if [ -n "$VERSION" ]; then
+    resolve_version
+    REPORTED_VER="$(parse_champ_version "$REPORTED_RAW")"
+    if [ -n "$REPORTED_VER" ] && [ "$REPORTED_VER" != "$VER" ]; then
+      echo "champ install: installed version mismatch (expected $VER, got ${REPORTED_RAW:-<empty>})" >&2
+      exit 1
+    fi
+  fi
+  export PATH="$BIN_DIR:$PATH"
+  hash -r 2>/dev/null || true
+  echo "champ install: installed Rust CLI to $CHAMP_BIN" >&2
+  printf '%s\n' "$REPORTED_RAW"
+  exit 0
+fi
 
 need_cmd node
 if [ -z "$LOCAL_TARBALL" ]; then
@@ -36,14 +87,6 @@ fi
 http_get() {
   local url="$1" out="$2"
   curl -fsSL --proto '=https' --tlsv1.2 "$url" -o "$out"
-}
-
-resolve_version() {
-  case "$VERSION" in
-    v*) TAG="$VERSION" ;;
-    *) TAG="v$VERSION" ;;
-  esac
-  VER="${TAG#v}"
 }
 
 if [ -n "$LOCAL_TARBALL" ]; then
@@ -194,6 +237,26 @@ if [ "$REPORTED_VER" != "$VER" ]; then
   echo "champ install: installed version mismatch (expected $VER, got ${REPORTED_RAW:-<empty>})" >&2
   rollback_install
   exit 1
+fi
+
+TS_BIN="$BIN_DIR/champ-ts"
+if [ -n "$RUST_BIN" ] && [ -f "$RUST_BIN" ]; then
+  if [ -e "$CHAMP_BIN" ]; then
+    mv -f "$CHAMP_BIN" "$TS_BIN"
+    echo "champ install: TypeScript CLI (TUI, MCP, LSP) available as $TS_BIN" >&2
+  fi
+  if ! install_rust_cli "$RUST_BIN"; then
+    rollback_install
+    exit 1
+  fi
+  REPORTED_RAW="$("$CHAMP_BIN" --version 2>/dev/null || true)"
+  REPORTED_VER="$(parse_champ_version "$REPORTED_RAW")"
+  if [ -n "$REPORTED_VER" ] && [ "$REPORTED_VER" != "$VER" ]; then
+    echo "champ install: rust CLI version mismatch (expected $VER, got ${REPORTED_RAW:-<empty>})" >&2
+    rollback_install
+    exit 1
+  fi
+  echo "champ install: default champ command uses the Rust CLI" >&2
 fi
 
 rm -rf "$BACKUP_DIR"

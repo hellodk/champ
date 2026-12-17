@@ -1,0 +1,24 @@
+[package]
+name = "champ-cli-rs"
+version = "0.1.0"
+edition = "2021"
+description = "Rust MVP replacement for the Champ CLI (side-by-side with TS)"
+license = "MIT"
+
+[[bin]]
+name = "champ"
+path = "src/main.rs"
+
+[profile.release]
+strip = true
+lto = true
+codegen-units = 1
+
+[dependencies]
+serde = { version = "1.0.230", features = ["derive"] }
+serde_json = "1.0.157"
+serde_yaml = "0.9.34"
+regex = "1.11.1"
+walkdir = "2.5.0"
+reqwest = { version = "0.12.15", default-features = false, features = ["json", "rustls-tls"] }
+tokio = { version = "1.44.1", features = ["rt-multi-thread", "macros", "process", "io-util"] }
