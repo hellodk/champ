@@ -40,7 +40,17 @@ pub async fn run_from_flags(workspace: &Path, flags: &Flags, task: &str) -> i32 
         None
     };
     let headless = flags.json || flags.rpc || !stdin_is_tty();
-    match run_turn(workspace, flags, task, headless, &mut hooks, &mut jsonl_sink).await {
+    match run_turn(
+        workspace,
+        flags,
+        task,
+        headless,
+        &mut hooks,
+        &mut jsonl_sink,
+        None,
+        None,
+    )
+    .await {
         Ok((reply, _status)) => {
             let model = llm::resolve_endpoint()
                 .map(|e| e.model)
@@ -72,13 +82,19 @@ pub async fn run_turn(
     headless: bool,
     hooks: &mut TurnHooks,
     jsonl: &mut Option<jsonl::JsonlEventSink>,
+    endpoint: Option<&llm::LlmEndpoint>,
+    mcp: Option<&crate::mcp_client::McpHub>,
 ) -> Result<(String, &'static str), String> {
     let read_only = permission_read_only(flags);
     let auto_approve = flags.yes || flags.permission_profile.as_deref() == Some("autonomous");
     let max_iter = flags.max_iterations.unwrap_or(40);
-    let ep = match llm::resolve_endpoint() {
-        Ok(e) => e,
-        Err(e) => return Err(e),
+    let ep = if let Some(e) = endpoint {
+        e.clone()
+    } else {
+        match llm::resolve_endpoint() {
+            Ok(e) => e,
+            Err(e) => return Err(e),
+        }
     };
     if let Some(sink) = jsonl.as_mut() {
         let _ = sink.start_session(
@@ -104,6 +120,7 @@ pub async fn run_turn(
         headless,
         hooks,
         jsonl,
+        mcp,
     )
     .await;
     if let Some(sink) = jsonl.as_mut() {
@@ -146,8 +163,9 @@ async fn run_agent_loop(
     headless: bool,
     hooks: &mut TurnHooks,
     jsonl: &mut Option<jsonl::JsonlEventSink>,
+    mcp: Option<&crate::mcp_client::McpHub>,
 ) -> Result<(String, &'static str), String> {
-    let tools = tools::tool_specs(read_only);
+    let tools = tools::tool_specs(read_only, mcp);
     let mut pending_edits: Vec<crate::review_cmd::PendingEdit> = Vec::new();
     let mut messages: Vec<Value> = vec![json!({
         "role": "system",
@@ -176,9 +194,20 @@ async fn run_agent_loop(
             .as_ref()
             .is_some_and(|f| f.load(Ordering::SeqCst))
         {
-            return Err("aborted".into());
+            return Ok(("".into(), "cancelled"));
         }
-        let resp = llm::chat(ep, &messages, &tools).await?;
+        let resp = match llm::chat(ep, &messages, &tools).await {
+            Ok(r) => r,
+            Err(e) => {
+                if let Some(sink) = jsonl.as_mut() {
+                    let _ = sink.error(&e);
+                }
+                if let Some(cb) = hooks.on_text.as_mut() {
+                    cb("");
+                }
+                return Err(e);
+            }
+        };
         let choice = resp
             .get("choices")
             .and_then(|c| c.as_array())
@@ -214,7 +243,7 @@ async fn run_agent_loop(
                     "champ: recorded review {rev_id} — \"champ review list\" to inspect"
                 );
             }
-            return Ok((content.to_string(), "completed"));
+            return Ok((content.to_string(), "success"));
         }
         for call in tool_calls {
             if hooks
@@ -222,7 +251,7 @@ async fn run_agent_loop(
                 .as_ref()
                 .is_some_and(|f| f.load(Ordering::SeqCst))
             {
-                return Err("aborted".into());
+                return Ok(("".into(), "cancelled"));
             }
             let id = call.get("id").and_then(|v| v.as_str()).unwrap_or("call");
             let func = call.get("function").cloned().unwrap_or(json!({}));
@@ -248,6 +277,7 @@ async fn run_agent_loop(
                     headless,
                     approve_cb,
                     &mut pending_edits,
+                    mcp,
                 )
                 .await
             };

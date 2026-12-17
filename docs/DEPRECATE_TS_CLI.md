@@ -14,8 +14,8 @@
 | board list/add, team list | Yes | Yes |
 | write_file, edit_file, grep, docs, Jira/Confluence | Yes | Yes |
 | TUI / REPL | No | Yes (Ink) |
-| `champ --rpc` (core methods) | Yes (prompt, abort, state, list_tools, approve_tool) | Yes (full) |
-| MCP servers | No | Yes |
+| `champ --rpc` | Yes (prompt, abort, state, session, model/mode, tools, approve) | Yes |
+| MCP servers | Yes (stdio + SSE gateway) | Yes |
 | LSP tools in agent loop | No | Yes (headless pool + VS Code) |
 | Full provider wizard, teams run, indexing build | No | Yes |
 | VS Code extension | N/A | TS |
@@ -50,7 +50,7 @@ The **terminal UI is not Rust**. It is:
 | Board move/assign/remove | Kanban parity | done |
 | Agent → review queue | `write_file`/`edit_file` → `reviews.json` | done |
 | Checkpoints / review queue coupling | Session JSONL + review store formats | done (auto review on agent edits) |
-| `team run` | Multi-agent orchestration | deferred → `champ-ts` / Phase 2 |
+| `team run` | Multi-agent orchestration | done (`team list/run/history/resume`) |
 
 **Gate:** `cargo test -- --test-threads=1` in CI + local-ci (`cli-rs/`); TS fixture parity via `session.rs` + index manifest tests.
 
@@ -58,10 +58,10 @@ The **terminal UI is not Rust**. It is:
 
 | Item | Rust work | Status |
 |------|-----------|--------|
-| MCP client (stdio + SSE) | Single corp gateway URL | pending |
+| MCP client (stdio + SSE) | Single corp gateway URL | done (`mcp_client.rs`) |
 | Policy + audit on every tool | `policy_cmd::evaluate` + `.champ/audit.jsonl` | done (tool/path/shell rules) |
 | JSONL `--json` agent events | `agent/jsonl.rs` protocol v1 | done |
-| `champ --rpc` | `rpc.rs` NDJSON port | done (subset; no set_model/set_mode yet) |
+| `champ --rpc` | `rpc.rs` NDJSON port | done |
 
 **Gate:** security review; no regression on `policy validate` (`cargo test -- --test-threads=1`).
 

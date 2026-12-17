@@ -66,6 +66,17 @@ fn main() {
             emit_and_exit(code, out, err);
         }
         ParseResult::Index { cwd } => handle_index(&argv, &cwd),
+        ParseResult::Team { cwd, argv, yes } => {
+            if use_ts_cli() {
+                forward_ts(&argv, &cwd);
+            }
+            let ws = PathBuf::from(&cwd);
+            let _ = champ_cli_rs::local_profile::ensure_local_defaults();
+            let rt = tokio::runtime::Runtime::new().expect("tokio runtime");
+            let (code, out, err) =
+                rt.block_on(champ_cli_rs::team_cmd::run_team_command(&ws, &argv, yes));
+            emit_and_exit(code, out, err);
+        }
         ParseResult::Error(msg) => {
             eprintln!("error: {msg}");
             eprintln!();
@@ -189,11 +200,6 @@ fn handle_delegate(argv: &[String], cwd: &str) {
         Some("board") => {
             let (code, out, err) =
                 champ_cli_rs::board_cmd::run_board(&PathBuf::from(cwd), argv);
-            emit_and_exit(code, out, err);
-        }
-        Some("team") if argv.get(1).map(|s| s.as_str()) == Some("list") => {
-            let (code, out, err) =
-                champ_cli_rs::team_cmd::run_team_list(&PathBuf::from(cwd));
             emit_and_exit(code, out, err);
         }
         _ => {

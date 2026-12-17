@@ -14,7 +14,9 @@ pub mod setup_cmd;
 pub mod board_cmd;
 pub mod index_cmd;
 pub mod index_search;
+pub mod mcp_client;
 pub mod team_cmd;
+pub mod team_runner;
 pub mod skills;
 pub mod ts_delegate;
 
