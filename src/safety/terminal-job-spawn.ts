@@ -20,7 +20,8 @@ export function shellArgvForJob(
   platform: NodeJS.Platform,
 ): string[] {
   if (platform === "win32") {
-    return ["powershell", "-NoProfile", "-NonInteractive", "-Command", command];
+    const comspec = process.env.ComSpec ?? "cmd.exe";
+    return [comspec, "/d", "/s", "/c", command];
   }
   return ["bash", "-c", command];
 }
