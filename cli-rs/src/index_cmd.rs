@@ -391,6 +391,42 @@ pub fn run_index_status(workspace: &Path) -> Result<String, String> {
     Ok(format!("{}\n", format_index_status(&report)))
 }
 
+/// Delete persisted index cache + manifest (does not rebuild).
+pub fn run_index_clear(workspace: &Path) -> Result<String, String> {
+    let index_path = index_cache_path(workspace);
+    let mut removed: Vec<PathBuf> = Vec::new();
+    for p in [
+        index_path.clone(),
+        manifest_sidecar_path(&index_path),
+        generation_pointer_path(&index_path),
+    ] {
+        if p.exists() {
+            if p.is_dir() {
+                fs::remove_dir_all(&p).map_err(|e| e.to_string())?;
+            } else {
+                fs::remove_file(&p).map_err(|e| e.to_string())?;
+            }
+            removed.push(p);
+        }
+    }
+    let gens = generations_dir(&index_path);
+    if gens.exists() {
+        fs::remove_dir_all(&gens).map_err(|e| e.to_string())?;
+        removed.push(gens);
+    }
+    if removed.is_empty() {
+        return Ok(format!(
+            "no index cache at {} (nothing to clear)\n",
+            index_path.display()
+        ));
+    }
+    Ok(format!(
+        "cleared index cache at {} ({} item(s))\n",
+        index_path.display(),
+        removed.len()
+    ))
+}
+
 fn index_status(workspace: &Path) -> Result<IndexStatusReport, String> {
     let index_path = index_cache_path(workspace);
     let manifest = read_index_manifest(&index_path);
@@ -864,6 +900,30 @@ mod tests {
         }
         assert!(out.contains("Reason: no persisted index"));
         assert!(out.contains("Files: 0"));
+    }
+
+    #[test]
+    fn run_index_clear_removes_sidecar() {
+        let home = tempfile_unique("champ-index-home3");
+        let ws = tempfile_unique("champ-index-ws3");
+        fs::create_dir_all(&home).unwrap();
+        fs::create_dir_all(&ws).unwrap();
+        let hash = workspace_index_hash(&ws);
+        let index_dir = home.join(".champ").join("index");
+        fs::create_dir_all(&index_dir).unwrap();
+        let index_path = index_dir.join(format!("{hash}.idx"));
+        fs::write(&index_path, b"x").unwrap();
+        fs::write(manifest_sidecar_path(&index_path), b"{}").unwrap();
+        let prev = std::env::var("CHAMP_HOME").ok();
+        std::env::set_var("CHAMP_HOME", &home);
+        let out = run_index_clear(&ws).unwrap();
+        if let Some(p) = prev {
+            std::env::set_var("CHAMP_HOME", p);
+        } else {
+            std::env::remove_var("CHAMP_HOME");
+        }
+        assert!(out.contains("cleared"));
+        assert!(!index_path.exists());
     }
 
     #[test]

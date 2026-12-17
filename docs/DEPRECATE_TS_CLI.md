@@ -42,12 +42,16 @@ The **terminal UI is not Rust**. It is:
 | Item | Rust work | Status |
 |------|-----------|--------|
 | Session replay / `--session` resume | JSONL + checkpoint summary system text | done |
-| Index status + lexical/RAG read | Read `.champ/index` manifest + freshness scan | status done; vector RAG search pending |
+| Index status + lexical/RAG read | manifest + `codebase_search` (vector cache + keyword) | done |
+| Index `--clear` | Remove cache/manifest | done (`--rebuild`/`--watch` → `champ-ts`) |
 | `provider` add/test/discover | HTTP only, Ollama + openai-compatible | done |
 | `git` tool (diff, log) | `git` subprocess in agent | done |
-| Checkpoints / review queue coupling | Share formats with existing stores | pending |
+| Board move/assign/remove | Kanban parity | done |
+| Agent → review queue | `write_file`/`edit_file` → `reviews.json` | done |
+| Checkpoints / review queue coupling | Session JSONL + review store formats | done (auto review on agent edits) |
+| `team run` | Multi-agent orchestration | deferred → `champ-ts` / Phase 2 |
 
-**Gate:** `cargo test` in CI + local-ci (`cli-rs/`); TS fixture parity via shared JSONL semantics in `session.rs` tests.
+**Gate:** `cargo test -- --test-threads=1` in CI + local-ci (`cli-rs/`); TS fixture parity via `session.rs` + index manifest tests.
 
 ### Phase 2 — Enterprise headless (4–6 weeks)
 

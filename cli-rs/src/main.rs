@@ -124,17 +124,25 @@ fn handle_config(
 }
 
 fn handle_index(argv: &[String], cwd: &str) {
-    let wants_mutating = argv.iter().any(|a| {
-        matches!(
-            a.as_str(),
-            "--rebuild" | "--clear" | "--watch"
-        )
-    });
+    if argv.iter().any(|a| a == "--clear") {
+        let ws = PathBuf::from(cwd);
+        match champ_cli_rs::index_cmd::run_index_clear(&ws) {
+            Ok(out) => {
+                print!("{out}");
+                std::process::exit(EXIT_OK);
+            }
+            Err(e) => {
+                eprintln!("error: {e}");
+                std::process::exit(EXIT_FAILURE);
+            }
+        }
+    }
+    let wants_mutating = argv.iter().any(|a| matches!(a.as_str(), "--rebuild" | "--watch"));
     if wants_mutating {
         if use_ts_cli() {
             forward_ts(argv, cwd);
         }
-        eprintln!("champ: index rebuild/clear/watch requires the TypeScript CLI (champ-ts).\n");
+        eprintln!("champ: index rebuild/watch requires the TypeScript CLI (champ-ts).\n");
         std::process::exit(1);
     }
     let ws = PathBuf::from(cwd);

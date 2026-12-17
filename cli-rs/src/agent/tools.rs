@@ -38,6 +38,18 @@ pub fn tool_specs(read_only: bool) -> Vec<Value> {
             "properties": { "query": { "type": "string" } },
             "required": ["query"]
         })),
+        tool(
+            "codebase_search",
+            "Hybrid semantic (persisted index) + keyword search over the workspace",
+            json!({
+                "type": "object",
+                "properties": {
+                    "query": { "type": "string" },
+                    "topK": { "type": "integer" }
+                },
+                "required": ["query"]
+            }),
+        ),
         tool("architecture_overview", "Load docs/ARCHITECTURE.md summary from the workspace", json!({
             "type": "object",
             "properties": {},
@@ -164,6 +176,7 @@ pub async fn execute(
     name: &str,
     args: &Value,
     auto_approve: bool,
+    pending_edits: &mut Vec<crate::review_cmd::PendingEdit>,
 ) -> Result<String, String> {
     match name {
         "read_file" => {
@@ -229,6 +242,11 @@ pub async fn execute(
                 out.join("\n") + "\n"
             })
         }
+        "codebase_search" => {
+            let query = arg_str(args, "query")?;
+            let top_k = args.get("topK").and_then(|v| v.as_u64()).unwrap_or(8) as usize;
+            crate::index_search::codebase_search(workspace, &query, top_k).await
+        }
         "search_docs" => {
             let query = arg_str(args, "query")?.to_lowercase();
             let mut hits = Vec::new();
@@ -281,11 +299,18 @@ pub async fn execute(
             let rel = arg_str(args, "path")?;
             let content = arg_str(args, "content")?;
             let path = resolve_in_workspace(workspace, &rel)?;
+            let old_content = fs::read_to_string(&path).unwrap_or_default();
             if let Some(parent) = path.parent() {
                 fs::create_dir_all(parent).map_err(|e| e.to_string())?;
             }
             fs::write(&path, content.as_bytes()).map_err(|e| e.to_string())?;
-            Ok(format!("wrote {}\n", strip_prefix(workspace, &path)))
+            let rel_stored = strip_prefix(workspace, &path);
+            pending_edits.push(crate::review_cmd::PendingEdit {
+                path: rel_stored.clone(),
+                old_content,
+                new_content: content.clone(),
+            });
+            Ok(format!("wrote {}\n", rel_stored))
         }
         "edit_file" => {
             let rel = arg_str(args, "path")?;
@@ -297,8 +322,14 @@ pub async fn execute(
                 return Err("old_string not found".into());
             }
             let updated = text.replacen(&old, &new, 1);
-            fs::write(&path, updated).map_err(|e| e.to_string())?;
-            Ok(format!("edited {}\n", strip_prefix(workspace, &path)))
+            fs::write(&path, &updated).map_err(|e| e.to_string())?;
+            let rel_stored = strip_prefix(workspace, &path);
+            pending_edits.push(crate::review_cmd::PendingEdit {
+                path: rel_stored.clone(),
+                old_content: text,
+                new_content: updated,
+            });
+            Ok(format!("edited {}\n", rel_stored))
         }
         "git_status" => {
             run_shell(workspace, "git status --short").await

@@ -65,6 +65,7 @@ async fn run_agent(
 ) -> Result<String, String> {
     let ep = llm::resolve_endpoint()?;
     let tools = tools::tool_specs(read_only);
+    let mut pending_edits: Vec<crate::review_cmd::PendingEdit> = Vec::new();
     let mut messages: Vec<Value> = vec![json!({
         "role": "system",
         "content": "You are Champ, a security-conscious coding agent. Use tools to read the repo, search docs/architecture, query Jira/Confluence when configured, and propose changes. Prefer search_docs and architecture_overview before guessing. Do not exfiltrate secrets."
@@ -112,6 +113,12 @@ async fn run_agent(
                     println!();
                 }
             }
+            if let Ok(Some(rev_id)) = crate::review_cmd::record_agent_edits(workspace, &pending_edits)
+            {
+                eprintln!(
+                    "champ: recorded review {rev_id} — \"champ review list\" to inspect"
+                );
+            }
             return Ok(content.to_string());
         }
         for call in tool_calls {
@@ -120,7 +127,8 @@ async fn run_agent(
             let name = func.get("name").and_then(|v| v.as_str()).unwrap_or("");
             let args_raw = func.get("arguments").and_then(|v| v.as_str()).unwrap_or("{}");
             let args: Value = serde_json::from_str(args_raw).unwrap_or(json!({}));
-            let result = tools::execute(workspace, name, &args, auto_approve).await;
+            let result =
+                tools::execute(workspace, name, &args, auto_approve, &mut pending_edits).await;
             let content = match result {
                 Ok(s) => s,
                 Err(e) => format!("error: {e}"),
@@ -139,6 +147,11 @@ async fn run_agent(
                 "content": content
             }));
         }
+    }
+    if let Ok(Some(rev_id)) = crate::review_cmd::record_agent_edits(workspace, &pending_edits) {
+        eprintln!(
+            "champ: recorded review {rev_id} — \"champ review list\" to inspect"
+        );
     }
     Err("max iterations reached".into())
 }
