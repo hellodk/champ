@@ -896,6 +896,10 @@ fn set_config_value(_workspace: &Path, key: &str, value: &str) -> Result<String,
     Ok(format!("{key} = {}", value.trim()))
 }
 
+pub fn write_providers_document(doc: &Value) -> Result<(), String> {
+    write_providers_json(doc)
+}
+
 fn write_providers_json(doc: &Value) -> Result<(), String> {
     let path = providers_path();
     if let Some(parent) = path.parent() {

@@ -276,6 +276,104 @@ fn apply(
     Ok(Some(entry.clone()))
 }
 
+#[derive(Debug, Clone)]
+pub struct PendingEdit {
+    pub path: String,
+    pub old_content: String,
+    pub new_content: String,
+}
+
+/// Persist agent tool edits as one pending review entry (TS `recordFromTracker`).
+pub fn record_agent_edits(cwd: &Path, edits: &[PendingEdit]) -> Result<Option<String>, String> {
+    if edits.is_empty() {
+        return Ok(None);
+    }
+    let mut doc = read_doc(cwd);
+    let id = format!(
+        "rev_{:x}_{}",
+        now_ms(),
+        std::process::id()
+    );
+    let created = iso_now();
+    let mut base_hashes = std::collections::BTreeMap::new();
+    let mut file_statuses = std::collections::BTreeMap::new();
+    let records: Vec<EditRecord> = edits
+        .iter()
+        .map(|e| {
+            base_hashes.insert(e.path.clone(), hash(&e.new_content));
+            file_statuses.insert(e.path.clone(), "pending".into());
+            EditRecord {
+                path: e.path.clone(),
+                old_content: e.old_content.clone(),
+                new_content: e.new_content.clone(),
+                timestamp: now_ms(),
+            }
+        })
+        .collect();
+    doc.entries.push(ReviewEntry {
+        id: id.clone(),
+        created_at: created,
+        status: "pending".into(),
+        edits: records,
+        base_hashes,
+        file_statuses,
+        hunk_decisions: Default::default(),
+        conflict_reasons: Default::default(),
+        forced: false,
+    });
+    if doc.entries.len() > 200 {
+        let start = doc.entries.len() - 200;
+        doc.entries = doc.entries.split_off(start);
+    }
+    write_doc(cwd, &doc)?;
+    Ok(Some(id))
+}
+
+fn now_ms() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(0)
+}
+
+fn iso_now() -> String {
+    // UTC ISO-8601 second precision (TS-compatible enough for review store).
+    let secs = now_ms() / 1000;
+    let dt = unix_to_utc(secs);
+    format!(
+        "{:04}-{:02}-{:02}T{:02}:{:02}:{:02}.000Z",
+        dt.0, dt.1, dt.2, dt.3, dt.4, dt.5
+    )
+}
+
+fn unix_to_utc(secs: i64) -> (i32, u32, u32, u32, u32, u32) {
+    let days = secs.div_euclid(86_400);
+    let time = secs.rem_euclid(86_400);
+    let (y, m, d) = civil_from_days(days);
+    (
+        y,
+        m as u32,
+        d as u32,
+        (time / 3600) as u32,
+        ((time % 3600) / 60) as u32,
+        (time % 60) as u32,
+    )
+}
+
+fn civil_from_days(z: i64) -> (i32, i32, i32) {
+    let z = z + 719468;
+    let era = z.div_euclid(146097);
+    let doe = z.rem_euclid(146097);
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
+    let y = (yoe + era * 400) as i32;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = (doy - (153 * mp + 2) / 5 + 1) as i32;
+    let m = (mp + if mp < 10 { 3 } else { -9 }) as i32;
+    let year = y + if m <= 2 { 1 } else { 0 };
+    (year, m, d)
+}
+
 pub fn run_review(cwd: &Path, cmd: ReviewCommand) -> (i32, String, String) {
     let mut doc = read_doc(cwd);
     match cmd {

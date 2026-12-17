@@ -11,6 +11,7 @@ use crate::agent::sandbox::SandboxCheck;
 
 const MAX_READ: usize = 64 * 1024;
 const MAX_GREP_MATCHES: usize = 80;
+const MAX_GIT_DIFF: usize = 32 * 1024;
 
 pub fn tool_specs(read_only: bool) -> Vec<Value> {
     let mut tools = vec![
@@ -37,6 +38,18 @@ pub fn tool_specs(read_only: bool) -> Vec<Value> {
             "properties": { "query": { "type": "string" } },
             "required": ["query"]
         })),
+        tool(
+            "codebase_search",
+            "Hybrid semantic (persisted index) + keyword search over the workspace",
+            json!({
+                "type": "object",
+                "properties": {
+                    "query": { "type": "string" },
+                    "topK": { "type": "integer" }
+                },
+                "required": ["query"]
+            }),
+        ),
         tool("architecture_overview", "Load docs/ARCHITECTURE.md summary from the workspace", json!({
             "type": "object",
             "properties": {},
@@ -102,6 +115,26 @@ pub fn tool_specs(read_only: bool) -> Vec<Value> {
             "properties": {},
         }),
     ));
+    tools.push(tool(
+        "git_diff",
+        "Show git diff --stat and path diff in the workspace (read-only)",
+        json!({
+            "type": "object",
+            "properties": {
+                "path": { "type": "string" }
+            },
+        }),
+    ));
+    tools.push(tool(
+        "git_log",
+        "Show recent git commits oneline in the workspace (read-only)",
+        json!({
+            "type": "object",
+            "properties": {
+                "n": { "type": "integer" }
+            },
+        }),
+    ));
     tools
 }
 
@@ -117,6 +150,9 @@ fn tool(name: &str, description: &str, parameters: Value) -> Value {
 }
 
 pub fn resolve_in_workspace(workspace: &Path, rel: &str) -> Result<PathBuf, String> {
+    if !rel.is_empty() && rel != "." && !Path::new(rel).is_absolute() && !is_safe_rel(rel) {
+        return Err("path escapes workspace".into());
+    }
     let path = PathBuf::from(rel);
     let joined = if path.is_absolute() {
         path
@@ -140,6 +176,7 @@ pub async fn execute(
     name: &str,
     args: &Value,
     auto_approve: bool,
+    pending_edits: &mut Vec<crate::review_cmd::PendingEdit>,
 ) -> Result<String, String> {
     match name {
         "read_file" => {
@@ -205,6 +242,11 @@ pub async fn execute(
                 out.join("\n") + "\n"
             })
         }
+        "codebase_search" => {
+            let query = arg_str(args, "query")?;
+            let top_k = args.get("topK").and_then(|v| v.as_u64()).unwrap_or(8) as usize;
+            crate::index_search::codebase_search(workspace, &query, top_k).await
+        }
         "search_docs" => {
             let query = arg_str(args, "query")?.to_lowercase();
             let mut hits = Vec::new();
@@ -233,7 +275,11 @@ pub async fn execute(
                 return Ok("docs/ARCHITECTURE.md not found in workspace\n".into());
             }
             let text = fs::read_to_string(&path).map_err(|e| e.to_string())?;
-            let preview: String = text.chars().take(12_000).collect();
+            let mut preview: String = text.chars().take(12_000).collect();
+            if let Some(blurb) = crate::index_cmd::index_metadata_blurb(workspace) {
+                preview.push_str("\n\n");
+                preview.push_str(&blurb);
+            }
             Ok(preview + "\n")
         }
         "jira_search" => {
@@ -253,11 +299,18 @@ pub async fn execute(
             let rel = arg_str(args, "path")?;
             let content = arg_str(args, "content")?;
             let path = resolve_in_workspace(workspace, &rel)?;
+            let old_content = fs::read_to_string(&path).unwrap_or_default();
             if let Some(parent) = path.parent() {
                 fs::create_dir_all(parent).map_err(|e| e.to_string())?;
             }
             fs::write(&path, content.as_bytes()).map_err(|e| e.to_string())?;
-            Ok(format!("wrote {}\n", strip_prefix(workspace, &path)))
+            let rel_stored = strip_prefix(workspace, &path);
+            pending_edits.push(crate::review_cmd::PendingEdit {
+                path: rel_stored.clone(),
+                old_content,
+                new_content: content.clone(),
+            });
+            Ok(format!("wrote {}\n", rel_stored))
         }
         "edit_file" => {
             let rel = arg_str(args, "path")?;
@@ -269,11 +322,35 @@ pub async fn execute(
                 return Err("old_string not found".into());
             }
             let updated = text.replacen(&old, &new, 1);
-            fs::write(&path, updated).map_err(|e| e.to_string())?;
-            Ok(format!("edited {}\n", strip_prefix(workspace, &path)))
+            fs::write(&path, &updated).map_err(|e| e.to_string())?;
+            let rel_stored = strip_prefix(workspace, &path);
+            pending_edits.push(crate::review_cmd::PendingEdit {
+                path: rel_stored.clone(),
+                old_content: text,
+                new_content: updated,
+            });
+            Ok(format!("edited {}\n", rel_stored))
         }
         "git_status" => {
             run_shell(workspace, "git status --short").await
+        }
+        "git_diff" => {
+            let rel = arg_str(args, "path").unwrap_or_else(|_| ".".into());
+            let path = resolve_in_workspace(workspace, &rel)?;
+            let rel_path = strip_prefix(workspace, &path);
+            let quoted = shell_quote(&rel_path);
+            let stat = run_shell(workspace, "git diff --stat").await?;
+            let diff = run_shell(workspace, &format!("git diff -- {quoted}")).await?;
+            let mut combined = format!("=== diff --stat ===\n{stat}=== diff {rel_path} ===\n{diff}");
+            if combined.len() > MAX_GIT_DIFF {
+                combined = truncate_utf8(&combined, MAX_GIT_DIFF);
+            }
+            Ok(combined)
+        }
+        "git_log" => {
+            let n = args.get("n").and_then(|v| v.as_u64()).unwrap_or(20).min(500);
+            let cmd = format!("git log --oneline -n {n}");
+            run_shell(workspace, &cmd).await
         }
         "run_terminal_cmd" => {
             if !auto_approve {
@@ -387,4 +464,46 @@ async fn run_shell(workspace: &Path, command: &str) -> Result<String, String> {
 pub fn is_safe_rel(rel: &str) -> bool {
     let p = Path::new(rel);
     !p.components().any(|c| matches!(c, Component::ParentDir))
+}
+
+fn shell_quote(s: &str) -> String {
+    format!("'{}'", s.replace('\'', "'\"'\"'"))
+}
+
+fn truncate_utf8(s: &str, max: usize) -> String {
+    if s.len() <= max {
+        return s.to_string();
+    }
+    let mut end = max;
+    while end > 0 && !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    format!("{}\n… (truncated, {} bytes total)\n", &s[..end], s.len())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn shell_quote_escapes_single_quotes() {
+        assert_eq!(shell_quote("foo"), "'foo'");
+        assert_eq!(shell_quote("it's"), "'it'\"'\"'s'");
+    }
+
+    #[test]
+    fn tool_specs_include_git_read_only_tools() {
+        let names: Vec<String> = tool_specs(true)
+            .iter()
+            .filter_map(|t| {
+                t.get("function")?
+                    .get("name")?
+                    .as_str()
+                    .map(|s| s.to_string())
+            })
+            .collect();
+        assert!(names.contains(&"git_status".into()));
+        assert!(names.contains(&"git_diff".into()));
+        assert!(names.contains(&"git_log".into()));
+    }
 }

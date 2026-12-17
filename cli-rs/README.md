@@ -27,7 +27,15 @@ Requires a running **OpenAI-compatible** local server (default Ollama `http://12
 | Agent | one-shot task, piped stdin (`champ -`) |
 | Config / policy | `config *`, `policy show\|validate` |
 | Workspace | `sessions`, `--list-skills`, `review *` |
-| Providers | `setup`, `doctor`, `provider list` |
+| Providers | `setup`, `doctor`, `provider list\|add\|test\|discover` |
+| Index | `index` / `index --status` (read-only; rebuild via `champ-ts`) |
+| Agent tools | read/search/docs, Jira/Confluence, `git_status` / `git_diff` / `git_log` |
+
+## Tests
+
+```bash
+cargo test -- --test-threads=1   # env-isolated tests share CHAMP_HOME
+```
 
 ## Integrations (optional env)
 

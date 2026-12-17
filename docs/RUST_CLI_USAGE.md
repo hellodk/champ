@@ -77,6 +77,22 @@ Permission profiles (config or flags):
 | `supervised` (default) | Shell needs `--yes` in native CLI |
 | `autonomous` | `--permission-profile autonomous` or `--yes` |
 
+## Index status (read-only)
+
+```bash
+champ index              # same as --status: manifest + freshness under ~/.champ/index/
+champ index --status
+```
+
+**`champ index --clear`** removes the persisted cache (native). **Rebuild** and **watch** still require **`champ-ts`** (embedding build pipeline on Node).
+
+The Rust agent exposes **`codebase_search`** (loads TS-built `.idx` vectors when present + keyword fallback). Build indexes with `champ-ts index --rebuild` first.
+
+```bash
+champ board move t_1 in_progress
+champ board assign t_1 alice
+```
+
 ## Workspace data (compatible with TS)
 
 | Path | Purpose |

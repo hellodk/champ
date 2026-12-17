@@ -125,10 +125,104 @@ pub fn run_board(workspace: &Path, argv: &[String]) -> (i32, String, String) {
                 Err(e) => (1, String::new(), format!("champ: {e}\n")),
             }
         }
+        "move" => {
+            let id = argv.get(2).cloned().unwrap_or_default();
+            let status = argv.get(3).cloned().unwrap_or_default();
+            if id.is_empty() || status.is_empty() {
+                return (
+                    2,
+                    String::new(),
+                    "champ: board move <id> <status>\n".into(),
+                );
+            }
+            if !is_task_status(&status) {
+                return (
+                    2,
+                    String::new(),
+                    format!("champ: invalid status \"{status}\" (todo|in_progress|blocked|done)\n"),
+                );
+            }
+            let mut board = match load(&path) {
+                Ok(b) => b,
+                Err(e) => return (1, String::new(), format!("champ: {e}\n")),
+            };
+            let Some(task) = board.tasks.iter_mut().find(|t| t.id == id) else {
+                return (
+                    1,
+                    String::new(),
+                    format!("champ: unknown task id {id}\n"),
+                );
+            };
+            task.status = status;
+            task.updated_at = iso_now();
+            match save(&path, &board) {
+                Ok(()) => (0, format!("moved {id}\n"), String::new()),
+                Err(e) => (1, String::new(), format!("champ: {e}\n")),
+            }
+        }
+        "assign" => {
+            let id = argv.get(2).cloned().unwrap_or_default();
+            let assignee = argv.get(3).cloned().unwrap_or_default();
+            if id.is_empty() || assignee.is_empty() {
+                return (
+                    2,
+                    String::new(),
+                    "champ: board assign <id> <assignee>\n".into(),
+                );
+            }
+            let mut board = match load(&path) {
+                Ok(b) => b,
+                Err(e) => return (1, String::new(), format!("champ: {e}\n")),
+            };
+            let Some(task) = board.tasks.iter_mut().find(|t| t.id == id) else {
+                return (
+                    1,
+                    String::new(),
+                    format!("champ: unknown task id {id}\n"),
+                );
+            };
+            task.assignee = Some(assignee);
+            task.updated_at = iso_now();
+            match save(&path, &board) {
+                Ok(()) => (0, format!("assigned {id}\n"), String::new()),
+                Err(e) => (1, String::new(), format!("champ: {e}\n")),
+            }
+        }
+        "remove" => {
+            let id = argv.get(2).cloned().unwrap_or_default();
+            if id.is_empty() {
+                return (
+                    2,
+                    String::new(),
+                    "champ: board remove <id>\n".into(),
+                );
+            }
+            let mut board = match load(&path) {
+                Ok(b) => b,
+                Err(e) => return (1, String::new(), format!("champ: {e}\n")),
+            };
+            let before = board.tasks.len();
+            board.tasks.retain(|t| t.id != id);
+            if board.tasks.len() == before {
+                return (
+                    1,
+                    String::new(),
+                    format!("champ: unknown task id {id}\n"),
+                );
+            }
+            match save(&path, &board) {
+                Ok(()) => (0, format!("removed {id}\n"), String::new()),
+                Err(e) => (1, String::new(), format!("champ: {e}\n")),
+            }
+        }
         _ => (
             2,
             String::new(),
-            "champ: board commands: list [status], add <title> [description]\n".into(),
+            "champ: board commands: list [status], add <title> [description], move <id> <status>, assign <id> <assignee>, remove <id>\n".into(),
         ),
     }
+}
+
+fn is_task_status(s: &str) -> bool {
+    matches!(s, "todo" | "in_progress" | "blocked" | "done")
 }

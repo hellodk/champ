@@ -6,8 +6,10 @@
 
 | Capability | Rust native | TS CLI / extension |
 |------------|-------------|---------------------|
-| Agent one-shot / stdin | Yes | Yes |
-| setup, doctor, provider list | Yes | Yes |
+| Agent one-shot / stdin (+ `--session` replay) | Yes | Yes |
+| setup, doctor, provider list/add/test/discover | Yes | Yes |
+| index `--status` (read-only) | Yes | Yes |
+| git_status / git_diff / git_log (agent tools) | Yes | Yes |
 | config, policy, review, sessions, skills | Yes | Yes |
 | board list/add, team list | Yes | Yes |
 | write_file, edit_file, grep, docs, Jira/Confluence | Yes | Yes |
@@ -37,15 +39,19 @@ The **terminal UI is not Rust**. It is:
 
 ### Phase 1 — Parity for daily dev (8–12 weeks)
 
-| Item | Rust work |
-|------|-----------|
-| Session replay / `--session` resume | Read JSONL, seed agent messages |
-| Index status + lexical/RAG read | Read `.champ/index` metadata; optional lightweight embed client |
-| `provider` add/test/discover | HTTP only, Ollama + openai-compatible |
-| `git` tool (diff, log) | libgit2 or `git` subprocess |
-| Checkpoints / review queue coupling | Share formats with existing stores |
+| Item | Rust work | Status |
+|------|-----------|--------|
+| Session replay / `--session` resume | JSONL + checkpoint summary system text | done |
+| Index status + lexical/RAG read | manifest + `codebase_search` (vector cache + keyword) | done |
+| Index `--clear` | Remove cache/manifest | done (`--rebuild`/`--watch` → `champ-ts`) |
+| `provider` add/test/discover | HTTP only, Ollama + openai-compatible | done |
+| `git` tool (diff, log) | `git` subprocess in agent | done |
+| Board move/assign/remove | Kanban parity | done |
+| Agent → review queue | `write_file`/`edit_file` → `reviews.json` | done |
+| Checkpoints / review queue coupling | Session JSONL + review store formats | done (auto review on agent edits) |
+| `team run` | Multi-agent orchestration | deferred → `champ-ts` / Phase 2 |
 
-**Gate:** integration tests vs TS fixtures; `CHAMP_USE_TS_CLI` off in CI smoke.
+**Gate:** `cargo test -- --test-threads=1` in CI + local-ci (`cli-rs/`); TS fixture parity via `session.rs` + index manifest tests.
 
 ### Phase 2 — Enterprise headless (4–6 weeks)
 
