@@ -7,6 +7,7 @@ describe("SystemPromptBuilder", () => {
     const content = builder.buildSystemContent("");
     expect(content).toContain("Champ");
     expect(content.length).toBeGreaterThan(100);
+    expect(content).toContain("lsp_diagnostics");
   });
 
   it("injects repo map into system content", () => {

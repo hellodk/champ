@@ -109,7 +109,7 @@ export const PRIMARY_GROUPS: ReadonlyArray<{
   },
   {
     id: "agents",
-    label: "Agents",
+    label: "Tasks",
     defaultScreen: "tasks",
     screens: ["tasks", "plan", "context", "usage"],
   },
@@ -1503,9 +1503,21 @@ export function tuiReducer(state: TuiState, action: TuiAction): TuiState {
       const text = `${action.event.success ? "✓" : "✗"} ${action.event.name}${
         firstLine ? ` → ${firstLine.slice(0, 80)}` : ""
       }`;
+      let turns = completeToolInTurns(state.turns, action.event);
+      if (
+        action.event.success &&
+        (action.event.name === "edit_file" ||
+          action.event.name === "apply_hunks" ||
+          action.event.name === "create_file")
+      ) {
+        turns = appendItemToActiveOrStandaloneTurn(turns, {
+          kind: "notice",
+          text: "After edits, call `wait_for_diagnostics` or `lsp_diagnostics` before claiming the file is clean.",
+        });
+      }
       return {
         ...state,
-        turns: completeToolInTurns(state.turns, action.event),
+        turns,
         messages: appendMessage(
           state,
           action.event.success ? "system" : "error",

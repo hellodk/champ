@@ -81,6 +81,17 @@ Add `~/.local/bin` to your shell profile if needed:
 export PATH="$HOME/.local/bin:$PATH"
 ```
 
+### Platform matrix (D1)
+
+| Environment | Champ CLI | VS Code extension | Notes |
+|-------------|-----------|-------------------|--------|
+| Linux (glibc) | Supported | Supported | Primary CI target (`ubuntu-latest`) |
+| Linux (WSL2) | Supported | Supported | Use the Windows VS Code + WSL extension workflow |
+| macOS (arm64 / x64) | Supported | Supported | CI on `macos-latest` |
+| Windows | Supported | Supported | PowerShell/cmd fallbacks in `ExecutionBackend`; CI on `windows-latest` |
+| Alpine / musl | Best-effort | N/A | Use Docker or build from source; not in release matrix yet |
+| Node.js | **20+** required | Bundled with VS Code 1.95+ | `engines.node` in `package.json` |
+
 **From an existing local checkout (development):**
 
 ```bash

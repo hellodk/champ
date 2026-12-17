@@ -282,6 +282,7 @@ describe("turn-based transcript reducer (#212)", () => {
     expect(turn.items.map((item) => item.kind)).toEqual([
       "assistant_text",
       "activity_group",
+      "notice",
       "assistant_text",
     ]);
     const groupItem = turn.items[1];

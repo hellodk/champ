@@ -16,6 +16,7 @@ import type { LLMMessage, ToolDefinition } from "../providers/types";
 import { injectToolsIntoPrompt } from "../providers/prompt-based-tools";
 import type { MemoryBank } from "../memory/memory-bank";
 import type { AgentMode } from "./agent-controller";
+import { LSP_VS_RETRIEVAL_GUIDANCE } from "../lsp/tool-contracts";
 
 /**
  * Base instructions injected at the top of every prompt-based system
@@ -193,9 +194,9 @@ export class SystemPromptBuilder {
     ]
       .filter(Boolean)
       .join("\n\n");
-    const content = memCtx ? `${withRules}\n\n${memCtx}` : withRules;
-    this._cachedSystemContent = content;
-    return content;
+    const withLspGuide = `${memCtx ? `${withRules}\n\n${memCtx}` : withRules}\n\n## LSP vs retrieval\n${LSP_VS_RETRIEVAL_GUIDANCE}`;
+    this._cachedSystemContent = withLspGuide;
+    return withLspGuide;
   }
 
   /**

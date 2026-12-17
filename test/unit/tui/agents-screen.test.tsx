@@ -27,7 +27,7 @@ describe("AgentsScreen information hierarchy", () => {
     const view = render(
       <AgentsScreen
         palette={paletteFor("dark", {})}
-        tasks={[]}
+        panelRows={[]}
         taskCursor={0}
         taskDetailOpen={false}
         sessionExecutions={{

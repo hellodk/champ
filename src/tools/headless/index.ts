@@ -29,6 +29,8 @@ import { runTerminalTool } from "../run-terminal";
 import { runTestsTool } from "../run-tests";
 import { createWebSearchTool } from "../web-search";
 import { WebSourceRegistry } from "../web-sources";
+import { createHeadlessLspTools } from "../../lsp/headless-lsp-tools";
+import { terminalJobTools } from "../terminal-jobs";
 import { headlessFsTools } from "./fs-tools";
 
 export * from "./fs-tools";
@@ -70,6 +72,9 @@ export function createHeadlessToolRegistry(
   }
 
   registry.register(runTerminalTool);
+  for (const tool of terminalJobTools) {
+    registry.register(tool);
+  }
   registry.register(runTestsTool);
   registry.register(generateDiagramTool);
   registry.register(generateDocTool);
@@ -125,6 +130,10 @@ export function createHeadlessToolRegistry(
       },
     ),
   );
+
+  for (const lspTool of createHeadlessLspTools()) {
+    registry.register(lspTool);
+  }
 
   return registry;
 }

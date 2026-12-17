@@ -48,7 +48,7 @@ describe("TUI session and review screens (#148)", () => {
     const view = render(<App runtime={runtime()} />);
     await ready(view);
     await tabTo(view, 1);
-    expect(view.lastFrame()).toMatch(/Agents|Sessions/);
+    expect(view.lastFrame()).toMatch(/Tasks|Sessions/);
     await tabTo(view, 1);
     expect(view.lastFrame()).toMatch(/Models|Review/);
     view.unmount();
@@ -251,7 +251,7 @@ describe("TUI session and review screens (#148)", () => {
     const view = render(<App runtime={rt} />);
     await vi.waitFor(() => {
       const frame = view.lastFrame() ?? "";
-      expect(frame).toContain("General · Agent behavior · Permissions");
+      expect(frame).toContain("General · Behavior · Permissions");
       expect(frame).not.toContain("All · General");
       expect(frame).toContain("Default provider = ollama [restart]");
       expect(frame).toContain("policy:    supervised");
@@ -359,11 +359,11 @@ describe("TUI session and review screens (#148)", () => {
     const view = render(<App runtime={rt} />);
     await vi.waitFor(() => {
       const frame = view.lastFrame() ?? "";
-      expect(frame).toContain("General · Agent behavior · Permissions");
+      expect(frame).toContain("General · Behavior · Permissions");
       expect(frame).toContain("effective: managed > user > project > session");
     });
 
-    // Press 3 to jump to Permissions category (1=General, 2=Agent behavior, 3=Permissions)
+    // Press 3 to jump to Permissions category (1=General, 2=Behavior, 3=Permissions)
     await new Promise((resolve) => setTimeout(resolve, 40));
     view.stdin.write("3");
     await vi.waitFor(() => {
@@ -491,7 +491,7 @@ describe("TUI session and review screens (#148)", () => {
     // Actually we can check empty state or enqueue via submit/background; let's just verify
     // the screen renders cleanly and if tasks exist, IDs are hidden in summary.
     await vi.waitFor(() => {
-      expect(tasksView.lastFrame()).toContain("Agents & tasks");
+      expect(tasksView.lastFrame()).toContain("Tasks");
     });
     tasksView.unmount();
   });
