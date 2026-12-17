@@ -23,7 +23,19 @@ pub async fn run_from_flags(workspace: &Path, flags: &Flags, task: &str) -> i32 
     )
     .await
     {
-        Ok(()) => 0,
+        Ok(reply) => {
+            let model = llm::resolve_endpoint()
+                .map(|e| e.model)
+                .unwrap_or_else(|_| "unknown".into());
+            let _ = crate::session_log::append_agent_turn(
+                workspace,
+                flags.session.as_deref(),
+                &model,
+                task,
+                &reply,
+            );
+            0
+        }
         Err(e) => {
             eprintln!("champ: {e}");
             1
@@ -48,7 +60,7 @@ async fn run_agent(
     read_only: bool,
     auto_approve: bool,
     json: bool,
-) -> Result<(), String> {
+) -> Result<String, String> {
     let ep = llm::resolve_endpoint()?;
     let tools = tools::tool_specs(read_only);
     let mut messages: Vec<Value> = vec![
@@ -85,7 +97,7 @@ async fn run_agent(
                     println!();
                 }
             }
-            return Ok(());
+            return Ok(content.to_string());
         }
         for call in tool_calls {
             let id = call.get("id").and_then(|v| v.as_str()).unwrap_or("call");

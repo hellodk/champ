@@ -60,6 +60,31 @@ pub fn tool_specs(read_only: bool) -> Vec<Value> {
     ];
     if !read_only {
         tools.push(tool(
+            "write_file",
+            "Create or overwrite a text file in the workspace",
+            json!({
+                "type": "object",
+                "properties": {
+                    "path": { "type": "string" },
+                    "content": { "type": "string" }
+                },
+                "required": ["path", "content"]
+            }),
+        ));
+        tools.push(tool(
+            "edit_file",
+            "Replace the first occurrence of old_string with new_string in a file",
+            json!({
+                "type": "object",
+                "properties": {
+                    "path": { "type": "string" },
+                    "old_string": { "type": "string" },
+                    "new_string": { "type": "string" }
+                },
+                "required": ["path", "old_string", "new_string"]
+            }),
+        ));
+        tools.push(tool(
             "run_terminal_cmd",
             "Run a shell command in the workspace (supervised; dangerous patterns blocked)",
             json!({
@@ -69,6 +94,14 @@ pub fn tool_specs(read_only: bool) -> Vec<Value> {
             }),
         ));
     }
+    tools.push(tool(
+        "git_status",
+        "Show git status --short in the workspace",
+        json!({
+            "type": "object",
+            "properties": {},
+        }),
+    ));
     tools
 }
 
@@ -215,6 +248,32 @@ pub async fn execute(
             let cql = arg_str(args, "cql")?;
             let limit = args.get("limit").and_then(|v| v.as_u64()).unwrap_or(10) as u32;
             confluence_search(&cql, limit).await
+        }
+        "write_file" => {
+            let rel = arg_str(args, "path")?;
+            let content = arg_str(args, "content")?;
+            let path = resolve_in_workspace(workspace, &rel)?;
+            if let Some(parent) = path.parent() {
+                fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+            }
+            fs::write(&path, content.as_bytes()).map_err(|e| e.to_string())?;
+            Ok(format!("wrote {}\n", strip_prefix(workspace, &path)))
+        }
+        "edit_file" => {
+            let rel = arg_str(args, "path")?;
+            let old = arg_str(args, "old_string")?;
+            let new = arg_str(args, "new_string")?;
+            let path = resolve_in_workspace(workspace, &rel)?;
+            let text = fs::read_to_string(&path).map_err(|e| e.to_string())?;
+            if !text.contains(&old) {
+                return Err("old_string not found".into());
+            }
+            let updated = text.replacen(&old, &new, 1);
+            fs::write(&path, updated).map_err(|e| e.to_string())?;
+            Ok(format!("edited {}\n", strip_prefix(workspace, &path)))
+        }
+        "git_status" => {
+            run_shell(workspace, "git status --short").await
         }
         "run_terminal_cmd" => {
             if !auto_approve {

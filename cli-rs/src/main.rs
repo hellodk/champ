@@ -140,6 +140,16 @@ fn handle_delegate(argv: &[String], cwd: &str) {
             let (code, out, err) = champ_cli_rs::provider_cmd::run_provider_list();
             emit_and_exit(code, out, err);
         }
+        Some("board") => {
+            let (code, out, err) =
+                champ_cli_rs::board_cmd::run_board(&PathBuf::from(cwd), argv);
+            emit_and_exit(code, out, err);
+        }
+        Some("team") if argv.get(1).map(|s| s.as_str()) == Some("list") => {
+            let (code, out, err) =
+                champ_cli_rs::team_cmd::run_team_list(&PathBuf::from(cwd));
+            emit_and_exit(code, out, err);
+        }
         _ => {
             eprintln!(
                 "champ: command not available in the native Rust binary yet.\n\

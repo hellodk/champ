@@ -1,0 +1,87 @@
+# Plan: deprecate the TypeScript CLI (`dist/cli.js`)
+
+**Goal:** One shipped **`champ`** binary (Rust), no Node/npm/pnpm required at install or runtime for headless users. The VS Code extension may keep a bundled TS runtime internally until a separate milestone.
+
+## Current state (after `rust-rewrite` + merge)
+
+| Capability | Rust native | TS CLI / extension |
+|------------|-------------|---------------------|
+| Agent one-shot / stdin | Yes | Yes |
+| setup, doctor, provider list | Yes | Yes |
+| config, policy, review, sessions, skills | Yes | Yes |
+| board list/add, team list | Yes | Yes |
+| write_file, edit_file, grep, docs, Jira/Confluence | Yes | Yes |
+| TUI / REPL / RPC | No | Yes (Ink) |
+| MCP servers | No | Yes |
+| LSP tools in agent loop | No | Yes (headless pool + VS Code) |
+| Full provider wizard, teams run, indexing build | No | Yes |
+| VS Code extension | N/A | TS |
+
+Escape hatch until cutover: `CHAMP_USE_TS_CLI=1` + `CHAMP_TS_CLI=dist/cli.js`.
+
+## TUI technology (today)
+
+The **terminal UI is not Rust**. It is:
+
+- **[Ink](https://github.com/vadimdemedes/ink) 3.2** (React 18 components in `src/tui/`)
+- Rendered by **Node** when you run `champ` / `champ --tui` from `dist/cli.js`
+- Future Rust TUI candidate: **[ratatui](https://ratatui.rs/)** + tokio (not started; would be phase 4)
+
+## Phases
+
+### Phase 0 — Now (merged branches)
+
+- [x] Rust binary default for headless installs ([RUST_CLI_USAGE.md](RUST_CLI_USAGE.md))
+- [x] Document deprecation path (this file)
+- [x] Merge `feat/lsp-tui-platform` into `rust-rewrite` (LSP + Tasks stay on TS path)
+
+### Phase 1 — Parity for daily dev (8–12 weeks)
+
+| Item | Rust work |
+|------|-----------|
+| Session replay / `--session` resume | Read JSONL, seed agent messages |
+| Index status + lexical/RAG read | Read `.champ/index` metadata; optional lightweight embed client |
+| `provider` add/test/discover | HTTP only, Ollama + openai-compatible |
+| `git` tool (diff, log) | libgit2 or `git` subprocess |
+| Checkpoints / review queue coupling | Share formats with existing stores |
+
+**Gate:** integration tests vs TS fixtures; `CHAMP_USE_TS_CLI` off in CI smoke.
+
+### Phase 2 — Enterprise headless (4–6 weeks)
+
+| Item | Rust work |
+|------|-----------|
+| MCP client (stdio + SSE) | Single corp gateway URL |
+| Policy + audit on every tool | Already partial; extend to edits |
+| JSONL `--json` agent events | Match TS schema |
+| `champ --rpc` | NDJSON protocol port |
+
+**Gate:** security review; no regression on `policy validate`.
+
+### Phase 3 — Deprecate TS CLI binary (2 weeks)
+
+1. Release notes: TS `champ` npm global deprecated; Rust binary primary.
+2. `install.sh` installs Rust `champ` only; optional `champ-ts` package for stragglers.
+3. Remove `ts_delegate` default path; delete or archive `src/cli.ts` entry **only** after phase 2 gates pass.
+
+**Extension exception:** `dist/extension.js` remains TS until a VS Code–specific plan exists (out of scope for CLI deprecation).
+
+### Phase 4 — Optional Rust TUI
+
+- ratatui shell reusing Rust agent loop
+- Feature flag; Ink TUI maintained until parity UX review
+
+## Metrics for “done”
+
+- [ ] `pnpm run compile` not required for `champ` on PATH
+- [ ] CI publishes one static binary per OS/arch
+- [ ] Documented matrix: 0 TS CLI installs in quickstart
+- [ ] Extension still works (bundled runtime or IPC to Rust daemon — TBD)
+
+## Ownership
+
+| Area | Lead component |
+|------|----------------|
+| Rust agent + tools | `cli-rs/` |
+| LSP + MCP + Ink TUI | `src/` (TS until phase 3+) |
+| Packaging | `install.sh`, GitHub release workflow (update to Rust artifacts) |

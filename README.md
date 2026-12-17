@@ -127,11 +127,13 @@ code --install-extension champ-<version>.vsix
 
 ### Terminal CLI
 
-1. Run the interactive provider wizard (no YAML hand-editing required):
+1. **Recommended (Rust, no Node):** build and install the native CLI — see [docs/RUST_CLI_USAGE.md](docs/RUST_CLI_USAGE.md).
    ```bash
-   champ setup
+   cd cli-rs && cargo build --release && install -m 0755 target/release/champ ~/.local/bin/champ
+   champ setup && champ doctor
    ```
-2. Run a one-shot task, pipe stdin, or start the full-screen TUI:
+2. **Legacy (Node):** `pnpm run compile` then `node dist/cli.js setup` — see [docs/DEPRECATE_TS_CLI.md](docs/DEPRECATE_TS_CLI.md).
+3. Run a one-shot task, pipe stdin, or start the full-screen TUI (TUI requires TS/Ink today):
    ```bash
    champ "find all TODOs under src/ and summarize"
    echo "explain src/cli.ts" | champ
