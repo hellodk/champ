@@ -720,6 +720,26 @@ mod tests {
         );
     }
 
+    struct EnvVarsRestore {
+        champ_home: Option<String>,
+        champ_config: Option<String>,
+    }
+
+    impl Drop for EnvVarsRestore {
+        fn drop(&mut self) {
+            if let Some(v) = &self.champ_home {
+                std::env::set_var("CHAMP_HOME", v);
+            } else {
+                std::env::remove_var("CHAMP_HOME");
+            }
+            if let Some(v) = &self.champ_config {
+                std::env::set_var("CHAMP_CONFIG", v);
+            } else {
+                std::env::remove_var("CHAMP_CONFIG");
+            }
+        }
+    }
+
     #[test]
     fn provider_add_writes_registry() {
         let _guard = ENV_LOCK.lock().unwrap();
@@ -729,8 +749,19 @@ mod tests {
             std::process::id()
         ));
         let _ = fs::remove_dir_all(&home);
-        fs::create_dir_all(home.join(".champ")).unwrap();
+        let champ_dir = home.join(".champ");
+        fs::create_dir_all(&champ_dir).unwrap();
+        fs::write(
+            champ_dir.join("providers.json"),
+            r#"{"version":1,"endpoints":[],"assignments":{},"routingMode":"auto"}"#,
+        )
+        .unwrap();
+        let _restore = EnvVarsRestore {
+            champ_home: std::env::var("CHAMP_HOME").ok(),
+            champ_config: std::env::var("CHAMP_CONFIG").ok(),
+        };
         std::env::set_var("CHAMP_HOME", &home);
+        std::env::remove_var("CHAMP_CONFIG");
 
         let argv = vec![
             "provider".into(),
@@ -765,7 +796,6 @@ mod tests {
         assert_eq!(code, 0);
         assert!(list_out.contains("ep_test\tTest Ollama\tollama"));
 
-        std::env::remove_var("CHAMP_HOME");
         let _ = fs::remove_dir_all(home);
     }
 

@@ -130,6 +130,14 @@ async function main() {
   }
   await Promise.all(stage1);
 
+  await runCommand("Rust CLI Tests", "cargo", [
+    "test",
+    "--manifest-path",
+    "cli-rs/Cargo.toml",
+    "--",
+    "--test-threads=1",
+  ]);
+
   // Stage 2: Run Unit, Integration, and E2E suites
   await runCommand("Unit Tests", "npx", vitestArgs("vitest.config.ts", extraExcludes));
   await runCommand("Webview Unit Tests", "npx", [

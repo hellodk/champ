@@ -77,6 +77,15 @@ Permission profiles (config or flags):
 | `supervised` (default) | Shell needs `--yes` in native CLI |
 | `autonomous` | `--permission-profile autonomous` or `--yes` |
 
+## Index status (read-only)
+
+```bash
+champ index              # same as --status: manifest + freshness under ~/.champ/index/
+champ index --status
+```
+
+Rebuild, clear, and watch require **`champ-ts`** (embedding pipeline stays on Node).
+
 ## Workspace data (compatible with TS)
 
 | Path | Purpose |

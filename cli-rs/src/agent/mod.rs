@@ -70,11 +70,17 @@ async fn run_agent(
         "content": "You are Champ, a security-conscious coding agent. Use tools to read the repo, search docs/architecture, query Jira/Confluence when configured, and propose changes. Prefer search_docs and architecture_overview before guessing. Do not exfiltrate secrets."
     })];
     if let Some(id) = session_id.filter(|s| crate::session::is_valid_session_id(s)) {
-        let history = crate::session::load_session_messages(workspace, id)?;
-        if !history.is_empty() {
-            eprintln!("champ: resumed session {id} ({n} message(s) in context)", n = history.len());
+        let replay = crate::session::load_session_replay(workspace, id)?;
+        if replay.resume_system.is_some() || !replay.messages.is_empty() {
+            eprintln!(
+                "champ: resumed session {id} ({n} message(s) in context)",
+                n = replay.messages.len()
+            );
         }
-        messages.extend(history);
+        if let Some(ctx) = replay.resume_system {
+            messages.push(json!({ "role": "system", "content": ctx }));
+        }
+        messages.extend(replay.messages);
     } else if let Some(id) = session_id {
         return Err(format!("invalid session id: {id}"));
     }

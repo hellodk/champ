@@ -95,6 +95,8 @@ pub enum ParseResult {
     Policy { cwd: String, command: PolicyCommand },
     Config { cwd: String, command: ConfigCommand },
     Review { cwd: String, command: ReviewCommand },
+    /// `champ index` / `champ index --status` (read-only; mutating flags stay on TS).
+    Index { cwd: String },
     Run(Box<Flags>),
     /// Native parser handled flags; execute via the TypeScript CLI.
     DelegateTs { cwd: String },
@@ -268,6 +270,22 @@ fn parse_command(head: &str, positionals: &[String], flags: &Flags) -> ParseResu
                 None => ParseResult::Error(
                     "unknown policy subcommand \"\" (expected: show, validate)".to_string(),
                 ),
+            }
+        }
+        "index" => {
+            for extra in positionals.iter().skip(1) {
+                match extra.as_str() {
+                    "--status" => {}
+                    "--rebuild" | "--clear" | "--watch" => {}
+                    other => {
+                        return ParseResult::Error(format!(
+                            "unknown index flag \"{other}\" (native: --status only; use champ-ts for --rebuild/--clear/--watch)"
+                        ));
+                    }
+                }
+            }
+            ParseResult::Index {
+                cwd: flags.cwd.clone(),
             }
         }
         "review" => {
@@ -678,6 +696,10 @@ pub fn parse_args(argv: &[String], stdin_is_tty: bool, cwd: &str) -> ParseResult
                     }
                 }
             }
+            "--status" | "--rebuild" | "--clear" | "--watch" => {
+                // `champ index` sub-flags (not global options); kept as positionals.
+                positionals.push(arg);
+            }
             _ if name.starts_with('-') && name.len() > 1 => {
                 return ParseResult::Error(format!("Unknown option: {name}"));
             }
@@ -1010,7 +1032,7 @@ mod tests {
     #[test]
     fn known_command_delegates_to_ts_cli() {
         for cmd in [
-            "setup", "doctor", "provider", "models", "model", "index", "team", "board", "update",
+            "setup", "doctor", "provider", "models", "model", "team", "board", "update",
             "browser",
         ] {
             let r = parse_args(&args(&[cmd]), true, "/ws");
@@ -1019,6 +1041,14 @@ mod tests {
                 "expected TS delegate for {cmd}, got {r:?}"
             );
         }
+    }
+
+    #[test]
+    fn parses_index_as_native_command() {
+        let r = parse_args(&args(&["index"]), true, "/ws");
+        assert!(matches!(r, ParseResult::Index { .. }));
+        let r = parse_args(&args(&["index", "--status"]), true, "/ws");
+        assert!(matches!(r, ParseResult::Index { .. }));
     }
 
     #[test]

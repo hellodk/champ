@@ -138,6 +138,9 @@ fn tool(name: &str, description: &str, parameters: Value) -> Value {
 }
 
 pub fn resolve_in_workspace(workspace: &Path, rel: &str) -> Result<PathBuf, String> {
+    if !rel.is_empty() && rel != "." && !Path::new(rel).is_absolute() && !is_safe_rel(rel) {
+        return Err("path escapes workspace".into());
+    }
     let path = PathBuf::from(rel);
     let joined = if path.is_absolute() {
         path

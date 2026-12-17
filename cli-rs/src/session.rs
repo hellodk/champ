@@ -249,6 +249,98 @@ fn civil_from_days(z: i64) -> (i64, i64, i64) {
     (year, m, d)
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SessionReplay {
+    pub messages: Vec<Value>,
+    /// Injected as a system message on resume (TS `resumedHistory()`).
+    pub resume_system: Option<String>,
+}
+
+/// Load session history for agent resume, matching TS `SessionLog.replay()` +
+/// `resumedHistory()` (checkpoint bounding + optional summary/elided context).
+pub fn load_session_replay(
+    workspace: &Path,
+    session_id: &str,
+) -> Result<SessionReplay, String> {
+    let messages = load_session_messages(workspace, session_id)?;
+    let resume_system = load_checkpoint_resume_system(workspace, session_id)?;
+    Ok(SessionReplay {
+        messages,
+        resume_system,
+    })
+}
+
+fn load_checkpoint_resume_system(
+    workspace: &Path,
+    session_id: &str,
+) -> Result<Option<String>, String> {
+    if !is_valid_session_id(session_id) {
+        return Err(format!("invalid session id: {session_id}"));
+    }
+    let path = sessions_dir(workspace).join(format!("{session_id}.jsonl"));
+    let raw = match fs::read_to_string(&path) {
+        Ok(s) => s,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(format!("failed to read {}: {e}", path.display())),
+    };
+    let mut message_count = 0usize;
+    let mut checkpoint: Option<(usize, String, Option<String>)> = None;
+    for line in raw.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let record: Value = match serde_json::from_str(trimmed) {
+            Ok(v) => v,
+            Err(_) => continue,
+        };
+        match record.get("kind").and_then(|k| k.as_str()) {
+            Some("messages") => {
+                let n = record
+                    .get("messages")
+                    .and_then(|m| m.as_array())
+                    .map(|a| a.len())
+                    .unwrap_or(0);
+                message_count += n;
+            }
+            Some("checkpoint") => {
+                let up_to = record
+                    .get("upTo")
+                    .and_then(|v| v.as_u64())
+                    .map(|n| n as usize)
+                    .unwrap_or(0);
+                let label = record
+                    .get("label")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("checkpoint")
+                    .to_string();
+                let summary = record
+                    .get("summary")
+                    .and_then(|v| v.as_str())
+                    .map(str::to_string);
+                checkpoint = Some((up_to, label, summary));
+            }
+            _ => {}
+        }
+    }
+    let Some((up_to, label, summary)) = checkpoint else {
+        return Ok(None);
+    };
+    let elided = up_to.min(message_count);
+    let detail = match summary.filter(|s| !s.is_empty()) {
+        Some(s) => format!("Summary of earlier context: {s}"),
+        None if elided > 0 => format!(
+            "Earlier messages are not in context ({elided} elided); ask the user if you need that context."
+        ),
+        None => {
+            "Earlier messages are not in context; ask the user if you need that context.".to_string()
+        }
+    };
+    Ok(Some(format!(
+        "This session resumes at checkpoint \"{label}\". {detail}"
+    )))
+}
+
 /// Load prior chat turns from a session JSONL log, in OpenAI chat API shape.
 ///
 /// All `messages` records are concatenated in order. If a checkpoint exists, only
@@ -517,6 +609,25 @@ mod tests {
             msgs[2].get("content").and_then(|c| c.as_str()),
             Some("c")
         );
+        let _ = fs::remove_dir_all(&ws);
+    }
+
+    #[test]
+    fn load_session_replay_injects_checkpoint_summary() {
+        let ws = tmp_ws("replay-sum");
+        let dir = sessions_dir(&ws);
+        let log = concat!(
+            "{\"v\":1,\"kind\":\"header\",\"id\":\"sess-sum\",\"createdAt\":1,\"workspace\":\"/ws\"}\n",
+            "{\"v\":1,\"kind\":\"messages\",\"seq\":1,\"at\":2,\"messages\":[{\"role\":\"user\",\"content\":\"old\"}]}\n",
+            "{\"v\":1,\"kind\":\"checkpoint\",\"seq\":2,\"at\":3,\"upTo\":1,\"label\":\"m1\",\"summary\":\"prior work done\"}\n",
+            "{\"v\":1,\"kind\":\"messages\",\"seq\":3,\"at\":4,\"messages\":[{\"role\":\"user\",\"content\":\"new\"}]}\n",
+        );
+        fs::write(dir.join("sess-sum.jsonl"), log).unwrap();
+        let replay = load_session_replay(&ws, "sess-sum").unwrap();
+        assert_eq!(replay.messages.len(), 1);
+        let sys = replay.resume_system.expect("resume context");
+        assert!(sys.contains("m1"));
+        assert!(sys.contains("prior work done"));
         let _ = fs::remove_dir_all(&ws);
     }
 

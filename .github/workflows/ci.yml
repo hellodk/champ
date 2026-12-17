@@ -139,3 +139,12 @@ jobs:
       - run: pnpm install --frozen-lockfile
       - name: Audit dependencies for critical advisories
         run: pnpm audit --audit-level=critical
+
+  rust-cli-tests:
+    name: Rust CLI
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Run cli-rs unit tests
+        run: cargo test --manifest-path cli-rs/Cargo.toml -- --test-threads=1

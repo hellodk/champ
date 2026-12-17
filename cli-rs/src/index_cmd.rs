@@ -815,6 +815,10 @@ fn sha256_hex(data: &[u8]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::Mutex;
+
+    static ENV_LOCK: Mutex<()> = Mutex::new(());
+
     #[test]
     fn workspace_hash_matches_ts_fixture() {
         let ws = std::env::temp_dir().join("champ-hash-ws-parity");
@@ -845,6 +849,7 @@ mod tests {
 
     #[test]
     fn run_index_status_no_index_message() {
+        let _guard = ENV_LOCK.lock().unwrap();
         let home = tempfile_unique("champ-index-home");
         let ws = tempfile_unique("champ-index-ws");
         fs::create_dir_all(&home).unwrap();
@@ -863,6 +868,7 @@ mod tests {
 
     #[test]
     fn run_index_status_reads_manifest_fixture() {
+        let _guard = ENV_LOCK.lock().unwrap();
         let home = tempfile_unique("champ-index-home2");
         let ws = tempfile_unique("champ-index-ws2");
         fs::create_dir_all(&home).unwrap();

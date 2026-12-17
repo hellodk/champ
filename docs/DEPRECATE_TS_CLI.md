@@ -41,13 +41,13 @@ The **terminal UI is not Rust**. It is:
 
 | Item | Rust work | Status |
 |------|-----------|--------|
-| Session replay / `--session` resume | Read JSONL, seed agent messages | done |
+| Session replay / `--session` resume | JSONL + checkpoint summary system text | done |
 | Index status + lexical/RAG read | Read `.champ/index` manifest + freshness scan | status done; vector RAG search pending |
 | `provider` add/test/discover | HTTP only, Ollama + openai-compatible | done |
 | `git` tool (diff, log) | `git` subprocess in agent | done |
 | Checkpoints / review queue coupling | Share formats with existing stores | pending |
 
-**Gate:** integration tests vs TS fixtures; `CHAMP_USE_TS_CLI` off in CI smoke.
+**Gate:** `cargo test` in CI + local-ci (`cli-rs/`); TS fixture parity via shared JSONL semantics in `session.rs` tests.
 
 ### Phase 2 — Enterprise headless (4–6 weeks)
 

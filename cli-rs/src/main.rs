@@ -65,6 +65,7 @@ fn main() {
                 champ_cli_rs::review_cmd::run_review(&PathBuf::from(&cwd), command);
             emit_and_exit(code, out, err);
         }
+        ParseResult::Index { cwd } => handle_index(&argv, &cwd),
         ParseResult::Error(msg) => {
             eprintln!("error: {msg}");
             eprintln!();
@@ -122,6 +123,33 @@ fn handle_config(
     emit_and_exit(code, out, err);
 }
 
+fn handle_index(argv: &[String], cwd: &str) {
+    let wants_mutating = argv.iter().any(|a| {
+        matches!(
+            a.as_str(),
+            "--rebuild" | "--clear" | "--watch"
+        )
+    });
+    if wants_mutating {
+        if use_ts_cli() {
+            forward_ts(argv, cwd);
+        }
+        eprintln!("champ: index rebuild/clear/watch requires the TypeScript CLI (champ-ts).\n");
+        std::process::exit(1);
+    }
+    let ws = PathBuf::from(cwd);
+    match champ_cli_rs::index_cmd::run_index_status(&ws) {
+        Ok(out) => {
+            print!("{out}");
+            std::process::exit(EXIT_OK);
+        }
+        Err(e) => {
+            eprintln!("error: {e}");
+            std::process::exit(EXIT_FAILURE);
+        }
+    }
+}
+
 fn handle_delegate(argv: &[String], cwd: &str) {
     if use_ts_cli() {
         forward_ts(argv, cwd);
@@ -139,31 +167,6 @@ fn handle_delegate(argv: &[String], cwd: &str) {
         Some("provider") => {
             let (code, out, err) = champ_cli_rs::provider_cmd::run_provider(argv);
             emit_and_exit(code, out, err);
-        }
-        Some("index") => {
-            let ws = PathBuf::from(cwd);
-            let wants_mutating = argv.iter().any(|a| {
-                matches!(
-                    a.as_str(),
-                    "--rebuild" | "--clear" | "--watch"
-                )
-            });
-            if wants_mutating {
-                eprintln!(
-                    "champ: index rebuild/clear/watch requires the TypeScript CLI (champ-ts).\n"
-                );
-                std::process::exit(1);
-            }
-            match champ_cli_rs::index_cmd::run_index_status(&ws) {
-                Ok(out) => {
-                    print!("{out}");
-                    std::process::exit(EXIT_OK);
-                }
-                Err(e) => {
-                    eprintln!("error: {e}");
-                    std::process::exit(EXIT_FAILURE);
-                }
-            }
         }
         Some("board") => {
             let (code, out, err) =
