@@ -57,11 +57,29 @@ pub struct Flags {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PolicyCommand {
+    Show,
+    Validate,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ReviewCommand {
+    List { id: Option<String> },
+    Show { id: String },
+    Diff { id: String },
+    Accept { id: String, force: bool },
+    Reject { id: String, force: bool },
+    Dismiss { id: String },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ParseResult {
     Help,
     Version,
     Sessions { cwd: String },
     ListSkills { cwd: String, no_skills: bool },
+    Policy { cwd: String, command: PolicyCommand },
+    Review { cwd: String, command: ReviewCommand },
     Run(Box<Flags>),
     NotImplemented { feature: String },
     Error(String),
@@ -103,6 +121,121 @@ fn take_value(
 
 fn is_known_command(s: &str) -> bool {
     TOP_LEVEL_COMMANDS.contains(&s)
+}
+
+fn parse_command(head: &str, positionals: &[String], flags: &Flags) -> ParseResult {
+    match head {
+        "policy" => {
+            let sub = positionals.get(1).map(|s| s.as_str());
+            if positionals.len() > 2 {
+                return ParseResult::Error(format!(
+                    "unexpected arguments for \"policy\": {}",
+                    positionals[2..].join(" ")
+                ));
+            }
+            match sub {
+                Some("show") => ParseResult::Policy {
+                    cwd: flags.cwd.clone(),
+                    command: PolicyCommand::Show,
+                },
+                Some("validate") => ParseResult::Policy {
+                    cwd: flags.cwd.clone(),
+                    command: PolicyCommand::Validate,
+                },
+                Some(other) => ParseResult::Error(format!(
+                    "unknown policy subcommand \"{other}\" (expected: show, validate)"
+                )),
+                None => ParseResult::Error(
+                    "unknown policy subcommand \"\" (expected: show, validate)".to_string(),
+                ),
+            }
+        }
+        "review" => {
+            let sub = positionals.get(1).map(|s| s.as_str());
+            let id = positionals.get(2).cloned();
+            match sub {
+                Some("list") if positionals.len() <= 3 => ParseResult::Review {
+                    cwd: flags.cwd.clone(),
+                    command: ReviewCommand::List { id },
+                },
+                Some("show") => {
+                    let Some(id) = id else {
+                        return ParseResult::Error("expected \"review show <id>\"".to_string());
+                    };
+                    if positionals.len() != 3 {
+                        return ParseResult::Error("expected \"review show <id>\"".to_string());
+                    }
+                    ParseResult::Review {
+                        cwd: flags.cwd.clone(),
+                        command: ReviewCommand::Show { id },
+                    }
+                }
+                Some("diff") => {
+                    let Some(id) = id else {
+                        return ParseResult::Error("expected \"review diff <id>\"".to_string());
+                    };
+                    if positionals.len() != 3 {
+                        return ParseResult::Error("expected \"review diff <id>\"".to_string());
+                    }
+                    ParseResult::Review {
+                        cwd: flags.cwd.clone(),
+                        command: ReviewCommand::Diff { id },
+                    }
+                }
+                Some("accept") => {
+                    let Some(id) = id else {
+                        return ParseResult::Error("expected \"review accept <id>\"".to_string());
+                    };
+                    if positionals.len() != 3 {
+                        return ParseResult::Error("expected \"review accept <id>\"".to_string());
+                    }
+                    ParseResult::Review {
+                        cwd: flags.cwd.clone(),
+                        command: ReviewCommand::Accept {
+                            id,
+                            force: flags.force,
+                        },
+                    }
+                }
+                Some("reject") => {
+                    let Some(id) = id else {
+                        return ParseResult::Error("expected \"review reject <id>\"".to_string());
+                    };
+                    if positionals.len() != 3 {
+                        return ParseResult::Error("expected \"review reject <id>\"".to_string());
+                    }
+                    ParseResult::Review {
+                        cwd: flags.cwd.clone(),
+                        command: ReviewCommand::Reject {
+                            id,
+                            force: flags.force,
+                        },
+                    }
+                }
+                Some("dismiss") => {
+                    let Some(id) = id else {
+                        return ParseResult::Error("expected \"review dismiss <id>\"".to_string());
+                    };
+                    if positionals.len() != 3 {
+                        return ParseResult::Error("expected \"review dismiss <id>\"".to_string());
+                    }
+                    ParseResult::Review {
+                        cwd: flags.cwd.clone(),
+                        command: ReviewCommand::Dismiss { id },
+                    }
+                }
+                Some(other) => ParseResult::Error(format!(
+                    "unknown review subcommand \"{other}\" (expected: list, show, diff, accept, reject, dismiss)"
+                )),
+                None => ParseResult::Error(
+                    "unknown review subcommand \"\" (expected: list, show, diff, accept, reject, dismiss)".to_string(),
+                ),
+            }
+        }
+        _ => ParseResult::NotImplemented {
+            feature: format!("command: {head}"),
+        },
+    }
 }
 
 pub fn parse_args(argv: &[String], stdin_is_tty: bool, cwd: &str) -> ParseResult {
@@ -496,12 +629,10 @@ pub fn parse_args(argv: &[String], stdin_is_tty: bool, cwd: &str) -> ParseResult
         );
     }
 
-    // Known top-level commands: recognized but not yet ported.
-    if let Some(head) = positionals.first() {
-        if is_known_command(head) {
-            return ParseResult::NotImplemented {
-                feature: format!("command: {head}"),
-            };
+    // Known top-level commands.
+    if let Some(head) = positionals.first().cloned() {
+        if is_known_command(&head) {
+            return parse_command(&head, &positionals, &flags);
         }
         // Reject single command-shaped token so typos never become tasks.
         if !end_of_flags && positionals.len() == 1 {
@@ -759,8 +890,8 @@ mod tests {
     #[test]
     fn known_command_returns_not_implemented() {
         for cmd in [
-            "setup", "doctor", "provider", "models", "model", "config", "policy", "review",
-            "index", "team", "board", "update", "browser",
+            "setup", "doctor", "provider", "models", "model", "config", "index", "team", "board",
+            "update", "browser",
         ] {
             let r = parse_args(&args(&[cmd]), true, "/ws");
             match r {
@@ -768,6 +899,46 @@ mod tests {
                 other => panic!("expected not implemented for {cmd}, got {other:?}"),
             }
         }
+    }
+
+    #[test]
+    fn parses_policy_and_review_commands() {
+        let r = parse_args(&args(&["policy", "show"]), true, "/ws");
+        assert!(matches!(
+            r,
+            ParseResult::Policy {
+                command: PolicyCommand::Show,
+                ..
+            }
+        ));
+        let r = parse_args(&args(&["policy", "validate"]), true, "/ws");
+        assert!(matches!(
+            r,
+            ParseResult::Policy {
+                command: PolicyCommand::Validate,
+                ..
+            }
+        ));
+        let r = parse_args(&args(&["review", "list"]), true, "/ws");
+        assert!(matches!(
+            r,
+            ParseResult::Review {
+                command: ReviewCommand::List { id: None },
+                ..
+            }
+        ));
+        let r = parse_args(
+            &args(&["review", "accept", "rev_1", "--force"]),
+            true,
+            "/ws",
+        );
+        assert!(matches!(
+            r,
+            ParseResult::Review {
+                command: ReviewCommand::Accept { force: true, .. },
+                ..
+            }
+        ));
     }
 
     #[test]

@@ -48,6 +48,34 @@ fn main() {
             );
             std::process::exit(EXIT_OK);
         }
+        ParseResult::Policy { cwd, command } => {
+            let (code, out, err) = match command {
+                champ_cli_rs::args::PolicyCommand::Show => {
+                    champ_cli_rs::policy_cmd::run_policy(&PathBuf::from(&cwd), false)
+                }
+                champ_cli_rs::args::PolicyCommand::Validate => {
+                    champ_cli_rs::policy_cmd::run_policy(&PathBuf::from(&cwd), true)
+                }
+            };
+            if !out.is_empty() {
+                print!("{out}");
+            }
+            if !err.is_empty() {
+                eprint!("{err}");
+            }
+            std::process::exit(code);
+        }
+        ParseResult::Review { cwd, command } => {
+            let (code, out, err) =
+                champ_cli_rs::review_cmd::run_review(&PathBuf::from(&cwd), command);
+            if !out.is_empty() {
+                print!("{out}");
+            }
+            if !err.is_empty() {
+                eprint!("{err}");
+            }
+            std::process::exit(code);
+        }
         ParseResult::NotImplemented { feature } => {
             eprintln!("not yet implemented in rust CLI: {feature}");
             std::process::exit(EXIT_FAILURE);

@@ -1,4 +1,6 @@
 pub mod args;
+pub mod policy_cmd;
+pub mod review_cmd;
 pub mod session;
 pub mod skills;
 
@@ -13,6 +15,10 @@ Usage:
   champ -                 Read the task from stdin
   echo "<t>" | champ      Same as above (piped stdin)
   champ --sessions        List stored sessions for the workspace
+
+Commands (partial parity; unported commands return a clear error):
+  policy show|validate
+  review list|show|diff|accept|reject|dismiss [id] [--force]
 
 Options:
   -h, --help              Show this help
@@ -30,6 +36,7 @@ Options:
       --api-key <key>     Override the API key (prefer the config/credential store)
       --max-iter <n>      Maximum tool-calling iterations (default: 40)
       --list-skills       List available skills
+      --no-skills         Skip workspace/user skill directories
 
 Note: this is the Rust MVP CLI (side-by-side with the TS CLI). Commands not yet
 ported return a clear "not yet implemented in rust CLI" error.
