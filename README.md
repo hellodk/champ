@@ -65,6 +65,8 @@ cd champ
 
 Use `CHAMP_GIT_URL=git@github.com:hellodk/champ.git` for SSH remotes, or `CHAMP_REF=v2.0.0` for a specific tag or branch. This installs into `~/.local` like the release installer (`CHAMP_PREFIX` overrides the prefix). Built-from-source installs skip release signature verification.
 
+When `cli-rs/` is present (development and `rust-rewrite` branches), the script builds the **Rust** CLI and installs it as `champ`. The TypeScript CLI (Ink TUI, MCP, LSP agent paths) is installed as `champ-ts`. Set `CHAMP_RUST_ONLY=1` to install only the Rust binary (requires `cargo`, no `pnpm` build).
+
 **Update an existing clone-based install:**
 
 ```bash

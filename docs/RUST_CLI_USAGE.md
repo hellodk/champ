@@ -5,6 +5,10 @@
 ```bash
 cd cli-rs
 cargo build --release
+# From a git checkout (also installs champ-ts for the TypeScript TUI):
+./scripts/install-from-git.sh
+
+# Or manually:
 install -m 0755 target/release/champ ~/.local/bin/champ
 ```
 
@@ -16,6 +20,33 @@ which champ   # should point at the Rust binary, not node
 ```
 
 Do **not** put `dist/cli.js` on your PATH as `champ` unless you intentionally use the legacy stack (`CHAMP_USE_TS_CLI=1`).
+
+## Rust vs TypeScript on the same machine
+
+After `./scripts/install-from-git.sh` with `cli-rs/` present:
+
+| Command | Runtime | Use for |
+|--------|---------|---------|
+| `champ` | Rust binary (`ELF`) | Headless agent, `config`, `doctor`, policy, native tools |
+| `champ-ts` | Node → `dist/cli.js` | Ink TUI, MCP, full LSP agent stack, REPL |
+
+Quick checks:
+
+```bash
+file "$(command -v champ)"      # ELF … executable
+file "$(command -v champ-ts)"   # script / Node wrapper
+champ --help | head -5          # mentions "native Rust binary"
+champ-ts --help | head -5       # full TS command surface
+```
+
+Dev checkout without install scripts:
+
+```bash
+cli-rs/target/release/champ …     # Rust
+node dist/cli.js …              # TypeScript (after pnpm run compile)
+```
+
+Rust can delegate unsupported work to TS when you set `CHAMP_USE_TS_CLI=1` and `CHAMP_TS_CLI` points at `dist/cli.js`.
 
 ## First run (local, supervised)
 
