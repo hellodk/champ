@@ -90,13 +90,21 @@ fn main() {
             }
             let ws = PathBuf::from(&f.cwd);
             let _ = champ_cli_rs::local_profile::ensure_local_defaults();
+            let rt = tokio::runtime::Runtime::new().expect("tokio runtime");
             if matches!(f.mode, Some(Mode::Rpc)) {
                 let code = champ_cli_rs::rpc::run_rpc_sync(&ws, &f);
                 std::process::exit(code);
             }
             if matches!(f.mode, Some(Mode::Tui | Mode::Repl)) {
+                #[cfg(feature = "tui")]
+                if champ_cli_rs::tui_app::rust_tui_enabled() {
+                    let code =
+                        rt.block_on(champ_cli_rs::tui_app::run_interactive(&ws, &f));
+                    std::process::exit(code);
+                }
                 eprintln!(
-                    "champ: TUI/REPL requires the TypeScript CLI (champ-ts). Set CHAMP_USE_TS_CLI=1 or run champ-ts."
+                    "champ: Ink TUI on champ-ts; Rust preview TUI: build with --features tui or set CHAMP_DISABLE_RUST_TUI=0.\n\
+                     champ-ts for full parity."
                 );
                 std::process::exit(EXIT_FAILURE);
             }
@@ -107,7 +115,6 @@ fn main() {
                     std::process::exit(EXIT_USAGE);
                 }
             };
-            let rt = tokio::runtime::Runtime::new().expect("tokio runtime");
             let code = rt.block_on(champ_cli_rs::agent::run_from_flags(&ws, &f, &task));
             std::process::exit(code);
         }
@@ -204,9 +211,9 @@ fn handle_delegate(argv: &[String], cwd: &str) {
         }
         _ => {
             eprintln!(
-                "champ: command not available in the native Rust binary yet.\n\
-                 Build/install the TypeScript CLI or set CHAMP_USE_TS_CLI=1 with dist/cli.js.\n\
-                 Native: setup, doctor, provider, index --status, config, policy, review, sessions, agent one-shot.\n"
+                "champ: unknown command (native Rust CLI).\n\
+                 Legacy Ink/LSP stack: install champ-ts (`CHAMP_INSTALL_TS=1` with install.sh) or set CHAMP_USE_TS_CLI=1.\n\
+                 Native: setup, doctor, provider, team, board, index, config, policy, review, sessions, RPC, agent.\n"
             );
             std::process::exit(1);
         }

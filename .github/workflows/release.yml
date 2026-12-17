@@ -160,13 +160,64 @@ jobs:
           echo "sha=$merged_sha" >> "$GITHUB_OUTPUT"
           echo "version=$NEXT" >> "$GITHUB_OUTPUT"
 
+  rust-binaries:
+    name: Build Rust CLI (${{ matrix.target }})
+    needs: version
+    if: >-
+      ${{
+        always() && (
+        needs.version.outputs.sha != '' ||
+        (github.event_name == 'push' && startsWith(github.event.head_commit.message, 'chore(release):')) ||
+        (github.event_name == 'pull_request' && github.event.pull_request.merged && startsWith(github.event.pull_request.title, 'chore(release):')) ||
+        github.event_name == 'workflow_dispatch'
+        )
+      }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: ubuntu-latest
+            target: x86_64-unknown-linux-gnu
+          - runner: macos-latest
+            target: aarch64-apple-darwin
+    runs-on: ${{ matrix.runner }}
+    env:
+      HUSKY: "0"
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.inputs.ref || needs.version.outputs.sha || github.event.pull_request.merge_commit_sha || github.sha }}
+
+      - name: Setup Node.js (read package version)
+        uses: actions/setup-node@v4
+        with:
+          node-version-file: .nvmrc
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - name: Package Rust CLI
+        run: |
+          set -euo pipefail
+          chmod +x scripts/package-rust-release.sh
+          version="$(node -p "require('./package.json').version")"
+          bash scripts/package-rust-release.sh "$version" "${{ matrix.target }}"
+
+      - name: Upload Rust CLI artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: rust-${{ matrix.target }}
+          path: |
+            champ-*-${{ matrix.target }}.tar.gz
+            champ-*-${{ matrix.target }}.tar.gz.sha256
+
   # Publishing runs from the version commit that auto-merged into master. A
   # merge performed with GITHUB_TOKEN does not emit a push event, so the closing
   # pull_request event is the primary trigger; push and manual dispatch are
   # fallbacks. Required checks have already passed on the release PR.
   publish:
     name: Build and publish release
-    needs: version
+    needs: [version, rust-binaries]
     if: >-
       ${{
         always() && (
@@ -234,6 +285,13 @@ jobs:
             fi
           fi
           echo "skip=false" >> "$GITHUB_OUTPUT"
+
+      - name: Download Rust CLI artifacts
+        if: steps.publish_skip.outputs.skip != 'true'
+        uses: actions/download-artifact@v4
+        with:
+          pattern: rust-*
+          merge-multiple: true
 
       - name: Build VSIX and CLI tarball
         if: steps.publish_skip.outputs.skip != 'true'
@@ -317,9 +375,11 @@ jobs:
           fi
           if gh release view "${TAG}" >/dev/null 2>&1; then
             gh release edit "${TAG}" --draft=true
-            gh release upload "${TAG}" "$VSIX" "$TGZ" "${TGZ}.sha256" "${TGZ}.sha256.sig" install.sh --clobber
+            rust_assets=(champ-*-*.tar.gz champ-*-*.tar.gz.sha256)
+            gh release upload "${TAG}" "$VSIX" "$TGZ" "${TGZ}.sha256" "${TGZ}.sha256.sig" install.sh "${rust_assets[@]}" --clobber
           else
-            gh release create "${TAG}" "$VSIX" "$TGZ" "${TGZ}.sha256" "${TGZ}.sha256.sig" install.sh \
+            rust_assets=(champ-*-*.tar.gz champ-*-*.tar.gz.sha256)
+            gh release create "${TAG}" "$VSIX" "$TGZ" "${TGZ}.sha256" "${TGZ}.sha256.sig" install.sh "${rust_assets[@]}" \
               --draft --title "Champ v${TAG#v}" --target "$SHA" --generate-notes
           fi
           gh release edit "${TAG}" --draft=false --latest

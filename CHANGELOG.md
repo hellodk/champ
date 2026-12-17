@@ -5,6 +5,24 @@ All notable changes to Champ will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.14.0] — 2026-12-18
+
+### Added
+
+- **Rust CLI Phase 3 cutover** — GitHub `install.sh` installs the native Rust `champ`
+  binary by default (no Node on PATH). Optional `CHAMP_INSTALL_TS=1` installs the
+  legacy TypeScript CLI as `champ-ts`. Release CI publishes static Rust archives
+  per target (`champ-<version>-<triple>.tar.gz`).
+- **Rust CLI Phase 4 preview TUI** — ratatui-based interactive shell in `cli-rs`
+  (`--tui` / bare `champ` on a TTY) using the Rust agent loop; full Ink UI remains
+  on `champ-ts`.
+
+### Changed
+
+- **npm global bin deprecated** — `package.json` exposes `champ-ts` instead of
+  `champ`. Headless users should use the Rust binary; TypeScript is for Ink TUI,
+  LSP-heavy paths, and the VS Code extension bundle.
+
 ## [2.10.5] — 2026-12-05
 
 ### Fixed

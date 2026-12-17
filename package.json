@@ -39,7 +39,7 @@
   ],
   "main": "./dist/extension.js",
   "bin": {
-    "champ": "dist/cli.js"
+    "champ-ts": "dist/cli.js"
   },
   "contributes": {
     "chatParticipants": [

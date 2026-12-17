@@ -115,6 +115,6 @@ Confluence: `CONFLUENCE_BASE_URL`, `CONFLUENCE_EMAIL`, `CONFLUENCE_API_TOKEN`.
 
 ## VS Code + full TUI
 
-The **extension and Ink TUI** still run on the TypeScript build (`pnpm run compile`). Use Rust for headless/CI/local agent; use VS Code or `CHAMP_USE_TS_CLI=1` when you need the full 18-tool + MCP + LSP TUI.
+The **extension and Ink TUI** run on the TypeScript build (`champ-ts`). Native `champ` includes a **ratatui preview TUI** on a TTY (`champ` / `champ --tui`); set `CHAMP_DISABLE_RUST_TUI=1` to force Ink via `champ-ts`.
 
 See also [LOCAL_CHAMP.md](LOCAL_CHAMP.md).

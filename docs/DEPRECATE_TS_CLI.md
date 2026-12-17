@@ -13,22 +13,20 @@
 | config, policy, review, sessions, skills | Yes | Yes |
 | board list/add, team list | Yes | Yes |
 | write_file, edit_file, grep, docs, Jira/Confluence | Yes | Yes |
-| TUI / REPL | No | Yes (Ink) |
+| TUI / REPL | Yes (ratatui preview; `CHAMP_DISABLE_RUST_TUI=1` for Ink via `champ-ts`) | Yes (Ink) |
 | `champ --rpc` | Yes (prompt, abort, state, session, model/mode, tools, approve) | Yes |
 | MCP servers | Yes (stdio + SSE gateway) | Yes |
 | LSP tools in agent loop | No | Yes (headless pool + VS Code) |
-| Full provider wizard, teams run, indexing build | No | Yes |
+| Full provider wizard, indexing rebuild/watch | No (`champ-ts`) | Yes |
+| `team run` | Yes (native) | Yes |
 | VS Code extension | N/A | TS |
 
-Escape hatch until cutover: `CHAMP_USE_TS_CLI=1` + `CHAMP_TS_CLI=dist/cli.js`.
+**Install:** `curl …/install.sh` → Rust `champ` on PATH (no Node). Optional TypeScript: `CHAMP_INSTALL_TS=1` → `champ-ts` (npm tarball). Dev escape hatch: `CHAMP_USE_TS_CLI=1` + `CHAMP_TS_CLI=dist/cli.js`.
 
 ## TUI technology (today)
 
-The **terminal UI is not Rust**. It is:
-
-- **[Ink](https://github.com/vadimdemedes/ink) 3.2** (React 18 components in `src/tui/`)
-- Rendered by **Node** when you run `champ` / `champ --tui` from `dist/cli.js`
-- Future Rust TUI candidate: **[ratatui](https://ratatui.rs/)** + tokio (not started; would be phase 4)
+- **[Ink](https://github.com/vadimdemedes/ink) 3.2** (React 18) in `src/tui/` — `champ-ts` / `--tui` on Node
+- **Rust preview TUI:** **[ratatui](https://ratatui.rs/)** in `cli-rs/src/tui_app.rs` — native `champ` on a TTY (disable with `CHAMP_DISABLE_RUST_TUI=1` to use Ink)
 
 ## Phases
 
@@ -67,28 +65,36 @@ The **terminal UI is not Rust**. It is:
 
 ### Phase 3 — Deprecate TS CLI binary (2 weeks)
 
-1. Release notes: TS `champ` npm global deprecated; Rust binary primary.
-2. `install.sh` installs Rust `champ` only; optional `champ-ts` package for stragglers.
-3. Remove `ts_delegate` default path; delete or archive `src/cli.ts` entry **only** after phase 2 gates pass.
+| Item | Status |
+|------|--------|
+| Release notes: npm global → `champ-ts`; Rust `champ` primary | done (`CHANGELOG`, `package.json` `bin`) |
+| `install.sh` Rust release first; optional `CHAMP_INSTALL_TS=1` | done (`install_rust_from_github_release`) |
+| No default `ts_delegate` (opt-in `CHAMP_USE_TS_CLI=1` only) | done |
+| CI release uploads static Rust archives per target | done (`.github/workflows/release.yml` `rust-binaries`) |
+| Keep `src/cli.ts` / extension bundle | done (extension + `champ-ts` only) |
 
 **Extension exception:** `dist/extension.js` remains TS until a VS Code–specific plan exists (out of scope for CLI deprecation).
 
 ### Phase 4 — Optional Rust TUI
 
-- ratatui shell reusing Rust agent loop
-- Feature flag; Ink TUI maintained until parity UX review
+| Item | Status |
+|------|--------|
+| ratatui shell on Rust agent loop (`tui_app.rs`) | done |
+| Cargo `tui` feature (default on); disable UI with `CHAMP_DISABLE_RUST_TUI=1` | done |
+| Ink TUI on `champ-ts` until UX parity review | done (documented) |
 
 ## Metrics for “done”
 
-- [ ] `pnpm run compile` not required for `champ` on PATH
-- [ ] CI publishes one static binary per OS/arch
-- [ ] Documented matrix: 0 TS CLI installs in quickstart
-- [ ] Extension still works (bundled runtime or IPC to Rust daemon — TBD)
+- [x] `pnpm run compile` not required for `champ` on PATH (release `install.sh`)
+- [x] CI publishes static Rust binary per OS/arch (linux gnu + macOS arm64 in release matrix)
+- [x] Quickstart / README: Rust install default; TS via `champ-ts` only
+- [x] Extension still works (bundled TS runtime in VSIX; unchanged)
 
 ## Ownership
 
 | Area | Lead component |
 |------|----------------|
 | Rust agent + tools | `cli-rs/` |
-| LSP + MCP + Ink TUI | `src/` (TS until phase 3+) |
+| Ink TUI + LSP (extension) | `src/` via `champ-ts` |
+| Rust TUI preview | `cli-rs/src/tui_app.rs` |
 | Packaging | `install.sh`, GitHub release workflow (update to Rust artifacts) |

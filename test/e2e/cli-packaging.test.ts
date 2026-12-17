@@ -174,7 +174,7 @@ describe("champ CLI packaging (#139)", () => {
     expect(setupHelp).toContain("--permission-profile");
   });
 
-  it("installs globally and exposes a working champ bin", () => {
+  it("installs globally and exposes a working champ-ts bin", () => {
     const prefix = path.join(tmp, "prefix");
     execFileSync(
       "npm",
@@ -193,8 +193,8 @@ describe("champ CLI packaging (#139)", () => {
 
     const bin =
       process.platform === "win32"
-        ? path.join(prefix, "champ.cmd")
-        : path.join(prefix, "bin", "champ");
+        ? path.join(prefix, "champ-ts.cmd")
+        : path.join(prefix, "bin", "champ-ts");
     expect(fs.existsSync(bin)).toBe(true);
 
     const version = execFileSync(bin, ["--version"], {

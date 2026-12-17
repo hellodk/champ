@@ -19,6 +19,8 @@ pub mod team_cmd;
 pub mod team_runner;
 pub mod skills;
 pub mod ts_delegate;
+#[cfg(feature = "tui")]
+pub mod tui_app;
 
 pub const USAGE: &str = r#"champ — headless Champ agent CLI
 
