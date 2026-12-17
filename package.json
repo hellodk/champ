@@ -39,7 +39,7 @@
   ],
   "main": "./dist/extension.js",
   "bin": {
-    "champ": "dist/cli.js"
+    "champ-ts": "dist/cli.js"
   },
   "contributes": {
     "chatParticipants": [
@@ -445,7 +445,8 @@
       "cross-spawn@6": "6.0.7",
       "cross-spawn@7": "7.1.2",
       "shell-quote": "1.11.0",
-      "tinypool": "2.1.2"
+      "tinypool": "2.1.2",
+      "vite": "6.4.6"
     }
   },
   "dependencies": {

@@ -3,7 +3,9 @@ pub mod args;
 pub mod config_cmd;
 pub mod doctor_cmd;
 pub mod local_profile;
+pub mod audit_log;
 pub mod policy_cmd;
+pub mod rpc;
 pub mod provider_cmd;
 pub mod review_cmd;
 pub mod session;
@@ -12,9 +14,13 @@ pub mod setup_cmd;
 pub mod board_cmd;
 pub mod index_cmd;
 pub mod index_search;
+pub mod mcp_client;
 pub mod team_cmd;
+pub mod team_runner;
 pub mod skills;
 pub mod ts_delegate;
+#[cfg(feature = "tui")]
+pub mod tui_app;
 
 pub const USAGE: &str = r#"champ — headless Champ agent CLI
 

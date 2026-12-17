@@ -13,7 +13,7 @@ const MAX_READ: usize = 64 * 1024;
 const MAX_GREP_MATCHES: usize = 80;
 const MAX_GIT_DIFF: usize = 32 * 1024;
 
-pub fn tool_specs(read_only: bool) -> Vec<Value> {
+pub fn tool_specs(read_only: bool, mcp: Option<&crate::mcp_client::McpHub>) -> Vec<Value> {
     let mut tools = vec![
         tool("read_file", "Read a UTF-8 text file under the workspace", json!({
             "type": "object",
@@ -135,6 +135,9 @@ pub fn tool_specs(read_only: bool) -> Vec<Value> {
             },
         }),
     ));
+    if let Some(hub) = mcp {
+        tools.extend(hub.tool_specs());
+    }
     tools
 }
 
@@ -176,8 +179,47 @@ pub async fn execute(
     name: &str,
     args: &Value,
     auto_approve: bool,
+    headless: bool,
+    approve: Option<&mut dyn FnMut(&str) -> bool>,
     pending_edits: &mut Vec<crate::review_cmd::PendingEdit>,
+    mcp: Option<&crate::mcp_client::McpHub>,
 ) -> Result<String, String> {
+    let policy = crate::policy_cmd::enforce_tool_policy(
+        workspace, name, args, headless, auto_approve, approve,
+    );
+    let policy_label = policy
+        .as_ref()
+        .map(|p| p.decision.as_str())
+        .unwrap_or("DENY");
+    if let Err(e) = &policy {
+        crate::audit_log::record_tool(workspace, name, policy_label, "denied", Some(&e));
+        return Err(e.clone());
+    }
+    let policy_eval = policy.unwrap();
+    let run_result = execute_inner(workspace, name, args, auto_approve, pending_edits, mcp).await;
+    let outcome = if run_result.is_ok() { "ok" } else { "error" };
+    crate::audit_log::record_tool(
+        workspace,
+        name,
+        policy_eval.decision.as_str(),
+        outcome,
+        run_result.as_ref().err().map(|s| s.as_str()),
+    );
+    run_result
+}
+
+async fn execute_inner(
+    workspace: &Path,
+    name: &str,
+    args: &Value,
+    auto_approve: bool,
+    pending_edits: &mut Vec<crate::review_cmd::PendingEdit>,
+    mcp: Option<&crate::mcp_client::McpHub>,
+) -> Result<String, String> {
+    if name.starts_with("mcp_") {
+        let hub = mcp.ok_or_else(|| "MCP tools are not configured".to_string())?;
+        return hub.invoke(name, args);
+    }
     match name {
         "read_file" => {
             let rel = arg_str(args, "path")?;
@@ -493,7 +535,7 @@ mod tests {
 
     #[test]
     fn tool_specs_include_git_read_only_tools() {
-        let names: Vec<String> = tool_specs(true)
+        let names: Vec<String> = tool_specs(true, None)
             .iter()
             .filter_map(|t| {
                 t.get("function")?

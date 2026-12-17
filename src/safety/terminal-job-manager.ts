@@ -105,6 +105,7 @@ export class TerminalJobManager {
     string,
     { stdout: string; stderr: string; bytes: number }
   >();
+  private readonly logStreams = new Map<string, fs.WriteStream>();
 
   constructor(platform: NodeJS.Platform = process.platform) {
     this.platform = platform;
@@ -137,13 +138,14 @@ export class TerminalJobManager {
     const job = loadMeta(workspaceRoot, jobId);
     if (!job) return { error: `Job not found: ${jobId}` };
     const mem = this.memoryLog.get(jobId);
-    let output = "";
+    let fileOutput = "";
     if (fs.existsSync(job.logPath)) {
-      const raw = fs.readFileSync(job.logPath, "utf8");
-      output = raw;
-    } else if (mem) {
-      output = mem.stdout + mem.stderr;
+      fileOutput = fs.readFileSync(job.logPath, "utf8");
     }
+    const memOutput = mem ? mem.stdout + mem.stderr : "";
+    // Prefer whichever source has content — the log file is created empty and
+    // WriteStream buffering can lag behind memory on Windows.
+    let output = fileOutput.length >= memOutput.length ? fileOutput : memOutput;
     if (options?.offsetBytes !== undefined && options.offsetBytes >= 0) {
       output = output.slice(options.offsetBytes);
     }
@@ -174,11 +176,16 @@ export class TerminalJobManager {
     logStream.on("error", () => {
       /* ignore late writes after workspace teardown */
     });
+    this.logStreams.set(id, logStream);
 
     const argv = shellArgvForJob(options.command, this.platform);
     const child = spawn(argv[0], argv.slice(1), {
       cwd: options.cwd,
-      env: buildEnvForJobs(options.envAllowlist, options.extraEnv),
+      env: buildEnvForJobs(
+        options.envAllowlist,
+        options.extraEnv,
+        this.platform,
+      ),
       detached: this.platform !== "win32",
       stdio: ["ignore", "pipe", "pipe"],
     });
@@ -222,6 +229,7 @@ export class TerminalJobManager {
     );
     child.on("close", (code, signal) => {
       logStream.end();
+      this.logStreams.delete(id);
       this.children.delete(id);
       this.liveJobs.delete(id);
       if (job.status !== "killed") {
@@ -297,6 +305,23 @@ export class TerminalJobManager {
     }
     return count;
   }
+
+  /** Stop in-process jobs and close log handles (tests / process shutdown). */
+  dispose(): void {
+    for (const child of this.children.values()) {
+      killTree(child, this.platform, "SIGKILL");
+    }
+    this.children.clear();
+    this.liveJobs.clear();
+    for (const stream of this.logStreams.values()) {
+      try {
+        stream.end();
+      } catch {
+        // ignore
+      }
+    }
+    this.logStreams.clear();
+  }
 }
 
 let defaultManager: TerminalJobManager | undefined;
@@ -307,5 +332,6 @@ export function getTerminalJobManager(): TerminalJobManager {
 }
 
 export function resetTerminalJobManager(): void {
+  defaultManager?.dispose();
   defaultManager = undefined;
 }

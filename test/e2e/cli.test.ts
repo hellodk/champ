@@ -252,7 +252,7 @@ describe("champ CLI — end to end", () => {
     const manifest = JSON.parse(
       fs.readFileSync(path.join(ROOT, "package.json"), "utf8"),
     ) as { bin?: Record<string, string>; version?: string };
-    expect(manifest.bin?.champ).toBe("dist/cli.js");
+    expect(manifest.bin?.["champ-ts"]).toBe("dist/cli.js");
   });
 });
 

@@ -41,6 +41,76 @@ install_rust_cli() {
   install -m 0755 "$src" "$CHAMP_BIN"
 }
 
+champ_detect_target() {
+  local os arch
+  os="$(uname -s 2>/dev/null || true)"
+  arch="$(uname -m 2>/dev/null || true)"
+  case "$os-$arch" in
+    Linux-x86_64) printf '%s' "x86_64-unknown-linux-gnu" ;;
+    Linux-aarch64 | Linux-arm64) printf '%s' "aarch64-unknown-linux-gnu" ;;
+    Darwin-x86_64) printf '%s' "x86_64-apple-darwin" ;;
+    Darwin-arm64) printf '%s' "aarch64-apple-darwin" ;;
+    *) return 1 ;;
+  esac
+}
+
+install_rust_from_github_release() {
+  local triple asset tmpdir unpack ver_raw
+  triple="$(champ_detect_target)" || {
+    echo "champ install: unsupported platform for Rust release binary ($(uname -s)-$(uname -m))" >&2
+    return 1
+  }
+  need_cmd curl
+  if [ -z "$VERSION" ]; then
+    if command -v gh >/dev/null 2>&1; then
+      VERSION="$(gh release view --repo "$REPO" --json tagName -q .tagName 2>/dev/null || true)"
+    fi
+  fi
+  if [ -z "$VERSION" ]; then
+    local latest_json
+    latest_json="$(mktemp)"
+    trap 'rm -f "$latest_json"' RETURN
+    curl -fsSL --proto '=https' --tlsv1.2 "$API_BASE/repos/$REPO/releases/latest" -o "$latest_json"
+    VERSION="$(sed -n 's/.*"tag_name"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' "$latest_json" | head -n1)"
+    rm -f "$latest_json"
+    trap - RETURN
+  fi
+  if [ -z "$VERSION" ]; then
+    echo "champ install: could not resolve release version" >&2
+    return 1
+  fi
+  resolve_version
+  asset="champ-${VER}-${triple}.tar.gz"
+  BASE_URL="$RELEASE_BASE/$REPO/releases/download/$TAG"
+  tmpdir="$(mktemp -d)"
+  trap 'rm -rf "$tmpdir"' RETURN
+  echo "champ install: downloading Rust CLI $TAG ($triple) from $REPO" >&2
+  if ! curl -fsSL --proto '=https' --tlsv1.2 "$BASE_URL/$asset" -o "$tmpdir/$asset"; then
+    return 1
+  fi
+  if curl -fsSL --proto '=https' --tlsv1.2 "$BASE_URL/${asset}.sha256" -o "$tmpdir/${asset}.sha256" 2>/dev/null; then
+    (cd "$tmpdir" && sha256sum -c "${asset}.sha256") || return 1
+  fi
+  tar -xzf "$tmpdir/$asset" -C "$tmpdir"
+  if [ ! -f "$tmpdir/champ" ]; then
+    echo "champ install: archive missing champ binary" >&2
+    return 1
+  fi
+  install_rust_cli "$tmpdir/champ"
+  ver_raw="$("$CHAMP_BIN" --version 2>/dev/null || true)"
+  if [ -n "$VER" ]; then
+    local reported
+    reported="$(parse_champ_version "$ver_raw")"
+    if [ -n "$reported" ] && [ "$reported" != "$VER" ]; then
+      echo "champ install: rust CLI version mismatch (expected $VER, got ${ver_raw:-<empty>})" >&2
+      return 1
+    fi
+  fi
+  rm -rf "$tmpdir"
+  trap - RETURN
+  return 0
+}
+
 resolve_version() {
   case "$VERSION" in
     v*) TAG="$VERSION" ;;
@@ -71,6 +141,30 @@ if [ -n "$RUST_BIN" ] && [ -z "$LOCAL_TARBALL" ]; then
   echo "champ install: installed Rust CLI to $CHAMP_BIN" >&2
   printf '%s\n' "$REPORTED_RAW"
   exit 0
+fi
+
+CHAMP_INSTALL_TS="${CHAMP_INSTALL_TS:-0}"
+
+# GitHub release: Rust `champ` by default (no Node). Optional TS via CHAMP_INSTALL_TS=1.
+if [ -z "$LOCAL_TARBALL" ] && [ -z "$RUST_BIN" ]; then
+  BIN_DIR="${CHAMP_PREFIX:-$HOME/.local}/bin"
+  CHAMP_BIN="$BIN_DIR/champ"
+  mkdir -p "$BIN_DIR"
+  if install_rust_from_github_release; then
+    export PATH="$BIN_DIR:$PATH"
+    hash -r 2>/dev/null || true
+    REPORTED_RAW="$("$CHAMP_BIN" --version 2>/dev/null || true)"
+    if [ "$CHAMP_INSTALL_TS" != "1" ]; then
+      echo "champ install: installed native Rust CLI to $CHAMP_BIN (no Node required)" >&2
+      echo "champ install: Ink/LSP stack: re-run with CHAMP_INSTALL_TS=1 for champ-ts" >&2
+      printf '%s\n' "$REPORTED_RAW"
+      exit 0
+    fi
+    RUST_BIN="$CHAMP_BIN"
+    echo "champ install: Rust CLI at $CHAMP_BIN; installing champ-ts from signed tarball…" >&2
+  else
+    echo "champ install: Rust release asset unavailable — using signed npm tarball (champ-ts)" >&2
+  fi
 fi
 
 need_cmd node
@@ -224,27 +318,29 @@ if ! PATH="$BIN_DIR:$PATH" "${PNPM_CMD[@]}" add -g \
   exit 1
 fi
 
-CHAMP_BIN="$BIN_DIR/champ"
-if [ ! -e "$CHAMP_BIN" ]; then
-  echo "champ install: expected binary missing at $CHAMP_BIN" >&2
+TS_BIN="$BIN_DIR/champ-ts"
+NPM_BIN="$BIN_DIR/champ"
+if [ -e "$TS_BIN" ]; then
+  :
+elif [ -e "$NPM_BIN" ]; then
+  mv -f "$NPM_BIN" "$TS_BIN"
+  echo "champ install: npm global CLI installed as $TS_BIN (TypeScript; Rust `champ` is primary)" >&2
+else
+  echo "champ install: expected champ-ts binary missing after install" >&2
   rollback_install
   exit 1
 fi
 
-REPORTED_RAW="$("$CHAMP_BIN" --version 2>/dev/null || true)"
+REPORTED_RAW="$("$TS_BIN" --version 2>/dev/null || true)"
 REPORTED_VER="$(node -e 'const m=/\bv?(\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?)\b/.exec((process.argv[1]||"").trim()); process.stdout.write(m?m[1]:"")' "$REPORTED_RAW")"
 if [ "$REPORTED_VER" != "$VER" ]; then
-  echo "champ install: installed version mismatch (expected $VER, got ${REPORTED_RAW:-<empty>})" >&2
+  echo "champ install: champ-ts version mismatch (expected $VER, got ${REPORTED_RAW:-<empty>})" >&2
   rollback_install
   exit 1
 fi
 
-TS_BIN="$BIN_DIR/champ-ts"
+CHAMP_BIN="$BIN_DIR/champ"
 if [ -n "$RUST_BIN" ] && [ -f "$RUST_BIN" ]; then
-  if [ -e "$CHAMP_BIN" ]; then
-    mv -f "$CHAMP_BIN" "$TS_BIN"
-    echo "champ install: TypeScript CLI (TUI, MCP, LSP) available as $TS_BIN" >&2
-  fi
   if ! install_rust_cli "$RUST_BIN"; then
     rollback_install
     exit 1
@@ -256,7 +352,11 @@ if [ -n "$RUST_BIN" ] && [ -f "$RUST_BIN" ]; then
     rollback_install
     exit 1
   fi
-  echo "champ install: default champ command uses the Rust CLI" >&2
+  echo "champ install: native Rust command at $CHAMP_BIN; Ink/LSP at $TS_BIN" >&2
+else
+  echo "champ install: champ-ts installed (deprecated npm global). Prefer curl install.sh for Rust \`champ\`." >&2
+  CHAMP_BIN="$TS_BIN"
+  REPORTED_RAW="$("$TS_BIN" --version 2>/dev/null || true)"
 fi
 
 rm -rf "$BACKUP_DIR"

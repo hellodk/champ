@@ -51,7 +51,7 @@ curl -fsSL https://raw.githubusercontent.com/hellodk/champ/master/install.sh | b
 curl -fsSL https://github.com/hellodk/champ/releases/latest/download/install.sh | bash
 ```
 
-The installer defaults to `~/.local` (`CHAMP_PREFIX` overrides it), verifies `champ-cli-<version>.tgz.sha256.sig` against the compiled release public key, and installs with `pnpm --global-dir`. It is safe to re-run to upgrade; `champ update` also updates an existing install.
+The installer defaults to `~/.local` (`CHAMP_PREFIX` overrides it), downloads the **native Rust** `champ` binary for your OS/arch (no Node required), and is safe to re-run to upgrade. Optional legacy TypeScript (Ink TUI): `CHAMP_INSTALL_TS=1` with the same script installs `champ-ts` from the signed `champ-cli-<version>.tgz`.
 
 **Restricted networks (git clone + build, no release download):**
 
@@ -135,7 +135,7 @@ code --install-extension champ-<version>.vsix
    champ setup && champ doctor
    ```
 2. **Legacy (Node):** `pnpm run compile` then `node dist/cli.js setup` — see [docs/DEPRECATE_TS_CLI.md](docs/DEPRECATE_TS_CLI.md).
-3. Run a one-shot task, pipe stdin, or start the full-screen TUI (TUI requires TS/Ink today):
+3. Run a one-shot task, pipe stdin, or start the TUI (Rust ratatui preview, or `champ-ts` for Ink):
    ```bash
    champ "find all TODOs under src/ and summarize"
    echo "explain src/cli.ts" | champ

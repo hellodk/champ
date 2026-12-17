@@ -38,6 +38,22 @@ pub async fn chat(
     resp.json().await.map_err(|e| e.to_string())
 }
 
+pub fn update_default_model(model: &str) -> Result<LlmEndpoint, String> {
+    let mut reg = crate::config_cmd::read_providers_document()?;
+    let assignments = reg
+        .as_object_mut()
+        .and_then(|o| o.get_mut("assignments"))
+        .and_then(|a| a.as_object_mut())
+        .ok_or_else(|| "providers.json missing assignments".to_string())?;
+    let default = assignments
+        .get_mut("default")
+        .and_then(|d| d.as_object_mut())
+        .ok_or_else(|| "no default assignment in providers.json".to_string())?;
+    default.insert("model".into(), json!(model));
+    crate::config_cmd::write_providers_document(&reg)?;
+    resolve_endpoint()
+}
+
 pub fn resolve_endpoint() -> Result<LlmEndpoint, String> {
     if let (Ok(url), Ok(model)) = (
         std::env::var("CHAMP_BASE_URL"),

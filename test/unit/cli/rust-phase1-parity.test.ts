@@ -18,6 +18,6 @@ describe("Rust CLI Phase 1 parity (docs)", () => {
     );
     expect(plan).toMatch(/codebase_search/);
     expect(plan).toMatch(/review queue/);
-    expect(plan).toMatch(/team run.*deferred/i);
+    expect(plan).toMatch(/team run.*done/i);
   });
 });

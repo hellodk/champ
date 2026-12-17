@@ -97,6 +97,11 @@ pub enum ParseResult {
     Review { cwd: String, command: ReviewCommand },
     /// `champ index` / `champ index --status` (read-only; mutating flags stay on TS).
     Index { cwd: String },
+    Team {
+        cwd: String,
+        argv: Vec<String>,
+        yes: bool,
+    },
     Run(Box<Flags>),
     /// Native parser handled flags; execute via the TypeScript CLI.
     DelegateTs { cwd: String },
@@ -286,6 +291,52 @@ fn parse_command(head: &str, positionals: &[String], flags: &Flags) -> ParseResu
             }
             ParseResult::Index {
                 cwd: flags.cwd.clone(),
+            }
+        }
+        "team" => {
+            if flags.repl || flags.tui {
+                return ParseResult::Error("cannot combine team with --tui or --repl".to_string());
+            }
+            let sub = positionals.get(1).map(|s| s.as_str());
+            match sub {
+                Some("list") | Some("history") => {
+                    if positionals.len() > 2 {
+                        return ParseResult::Error(format!(
+                            "unexpected arguments for \"team {}\"",
+                            sub.unwrap()
+                        ));
+                    }
+                }
+                Some("run") => {
+                    if positionals.len() < 4 {
+                        return ParseResult::Error(
+                            "\"team run\" requires a team name and a task description".to_string(),
+                        );
+                    }
+                }
+                Some("resume") => {
+                    if positionals.len() != 3 {
+                        return ParseResult::Error(
+                            "\"team resume\" requires a run id".to_string(),
+                        );
+                    }
+                }
+                Some(other) => {
+                    return ParseResult::Error(format!(
+                        "unknown team subcommand \"{other}\" (expected: list, run, history, resume)"
+                    ));
+                }
+                None => {
+                    return ParseResult::Error(
+                        "unknown team subcommand \"\" (expected: list, run, history, resume)"
+                            .to_string(),
+                    );
+                }
+            }
+            ParseResult::Team {
+                cwd: flags.cwd.clone(),
+                argv: positionals.to_vec(),
+                yes: flags.yes,
             }
         }
         "review" => {
@@ -1031,10 +1082,8 @@ mod tests {
 
     #[test]
     fn known_command_delegates_to_ts_cli() {
-        for cmd in [
-            "setup", "doctor", "provider", "models", "model", "team", "board", "update",
-            "browser",
-        ] {
+        for cmd in ["setup", "doctor", "provider", "models", "model", "board", "update", "browser"]
+        {
             let r = parse_args(&args(&[cmd]), true, "/ws");
             assert!(
                 matches!(r, ParseResult::DelegateTs { .. }),

@@ -175,6 +175,241 @@ pub fn load_policy_layers(cwd: &Path) -> Result<(Vec<PolicyRule>, usize), String
     load_policy_layers_with_home(cwd, None)
 }
 
+#[derive(Debug, Clone, Default)]
+pub struct PolicyLayers {
+    pub managed: Vec<PolicyRule>,
+    pub user: Vec<PolicyRule>,
+    pub project: Vec<PolicyRule>,
+    pub session: Vec<PolicyRule>,
+    pub invalid: usize,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PolicyEvaluation {
+    pub decision: String,
+    pub source: String,
+    pub reason: String,
+}
+
+pub fn load_policy_layers_struct(
+    cwd: &Path,
+    home_override: Option<&Path>,
+) -> Result<PolicyLayers, String> {
+    let managed_path = std::env::var_os("CHAMP_MANAGED_POLICY")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from);
+    let home = home_override
+        .map(|p| p.to_path_buf())
+        .unwrap_or_else(home_dir);
+    let user_path = home.join(".champ").join("policy.json");
+    let project_path = cwd.join(".champ").join("policy.json");
+
+    let mut layers = PolicyLayers::default();
+    if let Some(p) = managed_path {
+        let loaded = load_file(&p, "managed", true)?;
+        layers.invalid += loaded.invalid;
+        layers.managed = loaded.rules;
+    }
+    let user = load_file(&user_path, "user", true)?;
+    layers.invalid += user.invalid;
+    layers.user = user.rules;
+
+    let project = load_file(&project_path, "project", false)?;
+    layers.invalid += project.invalid;
+    let trusted = std::env::var_os("CHAMP_TRUST_WORKSPACE")
+        .map(|v| v == "1" || v == "true")
+        .unwrap_or(false);
+    for r in project.rules {
+        if trusted || r.decision != "ALLOW" {
+            layers.project.push(r);
+        }
+    }
+    Ok(layers)
+}
+
+pub fn pattern_matches(pattern: &str, value: &str) -> bool {
+    if pattern == value {
+        return true;
+    }
+    if !pattern.contains('*') && !pattern.contains('?') {
+        return false;
+    }
+    let re = glob_to_regex(pattern);
+    regex::Regex::new(&re)
+        .map(|r| r.is_match(value))
+        .unwrap_or(false)
+}
+
+fn glob_to_regex(pattern: &str) -> String {
+    let mut source = String::from("^");
+    for ch in pattern.chars() {
+        match ch {
+            '*' => source.push_str("[\\s\\S]*"),
+            '?' => source.push_str("[\\s\\S]"),
+            c => source.push_str(&regex::escape(&c.to_string())),
+        }
+    }
+    source.push('$');
+    source
+}
+
+fn evaluate_one(
+    layers: &PolicyLayers,
+    kind: &str,
+    id: &str,
+    requires_approval: bool,
+    headless: bool,
+) -> PolicyEvaluation {
+    let scoped: [(&str, &[PolicyRule]); 4] = [
+        ("managed", &layers.managed),
+        ("user", &layers.user),
+        ("project", &layers.project),
+        ("session", &layers.session),
+    ];
+    for (scope, rules) in scoped {
+        for rule in rules {
+            if rule.kind != kind || !pattern_matches(&rule.target, id) {
+                continue;
+            }
+            if headless && rule.decision == "ASK" {
+                return PolicyEvaluation {
+                    decision: "DENY".into(),
+                    source: scope.to_string(),
+                    reason: rule
+                        .reason
+                        .clone()
+                        .map(|r| format!("headless mode cannot ask: {r}"))
+                        .unwrap_or_else(|| "headless mode cannot request approval".into()),
+                };
+            }
+            return PolicyEvaluation {
+                decision: rule.decision.clone(),
+                source: scope.to_string(),
+                reason: rule
+                    .reason
+                    .clone()
+                    .unwrap_or_else(|| format!("{scope} policy: {kind} {id}")),
+            };
+        }
+    }
+    if kind == "tool" && requires_approval {
+        if headless {
+            return PolicyEvaluation {
+                decision: "DENY".into(),
+                source: "default".into(),
+                reason: "headless mode cannot request approval for this tool".into(),
+            };
+        }
+        return PolicyEvaluation {
+            decision: "ASK".into(),
+            source: "default".into(),
+            reason: "tool requires approval".into(),
+        };
+    }
+    PolicyEvaluation {
+        decision: "ALLOW".into(),
+        source: "default".into(),
+        reason: "no matching policy rule".into(),
+    }
+}
+
+fn worst_evaluation(evaluations: &[PolicyEvaluation]) -> PolicyEvaluation {
+    if let Some(deny) = evaluations.iter().find(|e| e.decision == "DENY") {
+        return deny.clone();
+    }
+    if let Some(ask) = evaluations.iter().find(|e| e.decision == "ASK") {
+        return ask.clone();
+    }
+    evaluations
+        .first()
+        .cloned()
+        .unwrap_or(PolicyEvaluation {
+            decision: "ALLOW".into(),
+            source: "default".into(),
+            reason: "no matching policy rule".into(),
+        })
+}
+
+pub fn evaluate_tool_call(
+    layers: &PolicyLayers,
+    tool_name: &str,
+    args: &serde_json::Value,
+    requires_approval: bool,
+    headless: bool,
+) -> PolicyEvaluation {
+    let mut evals = vec![evaluate_one(
+        layers,
+        "tool",
+        tool_name,
+        requires_approval,
+        headless,
+    )];
+    if tool_name == "run_terminal_cmd" {
+        if let Some(cmd) = args.get("command").and_then(|v| v.as_str()) {
+            evals.push(evaluate_one(layers, "shell", cmd, false, headless));
+        }
+    }
+    for key in ["path"] {
+        if let Some(path) = args.get(key).and_then(|v| v.as_str()) {
+            if !path.is_empty() {
+                evals.push(evaluate_one(layers, "path", path, false, headless));
+            }
+        }
+    }
+    worst_evaluation(&evals)
+}
+
+fn tool_requires_approval(name: &str) -> bool {
+    matches!(name, "write_file" | "edit_file" | "run_terminal_cmd")
+}
+
+pub fn enforce_tool_policy(
+    cwd: &Path,
+    tool_name: &str,
+    args: &serde_json::Value,
+    headless: bool,
+    auto_approve: bool,
+    mut approve: Option<&mut dyn FnMut(&str) -> bool>,
+) -> Result<PolicyEvaluation, String> {
+    let layers = load_policy_layers_struct(cwd, None)?;
+    let requires = tool_requires_approval(tool_name);
+    let evaluation = evaluate_tool_call(&layers, tool_name, args, requires, headless);
+    match evaluation.decision.as_str() {
+        "ALLOW" => Ok(evaluation),
+        "DENY" => Err(format!(
+            "policy {}: {}",
+            evaluation.source, evaluation.reason
+        )),
+        "ASK" if auto_approve => Ok(PolicyEvaluation {
+            decision: "ALLOW".into(),
+            source: evaluation.source,
+            reason: "auto-approved (--yes)".into(),
+        }),
+        "ASK" => {
+            let approved = if let Some(cb) = approve.as_mut() {
+                cb(&format!("tool `{tool_name}` ({})", evaluation.reason))
+            } else {
+                eprint!("champ policy: approve tool `{tool_name}`? [y/N] ");
+                let mut line = String::new();
+                std::io::stdin()
+                    .read_line(&mut line)
+                    .map_err(|e| e.to_string())?;
+                line.trim().eq_ignore_ascii_case("y")
+            };
+            if approved {
+                Ok(PolicyEvaluation {
+                    decision: "ALLOW".into(),
+                    source: evaluation.source,
+                    reason: "approved interactively".into(),
+                })
+            } else {
+                Err("policy: approval denied".into())
+            }
+        }
+        other => Err(format!("unknown policy decision: {other}")),
+    }
+}
+
 pub fn run_policy_with_home(
     cwd: &Path,
     validate_only: bool,
@@ -271,6 +506,34 @@ mod tests {
         assert!(out.contains("policy valid: 0 rules"));
         assert!(err.is_empty());
         let _ = fs::remove_dir_all(&ws);
+    }
+
+    #[test]
+    fn evaluate_denies_tool_rule() {
+        let layers = PolicyLayers {
+            managed: vec![PolicyRule {
+                scope: "managed".into(),
+                kind: "tool".into(),
+                target: "run_terminal_cmd".into(),
+                decision: "DENY".into(),
+                reason: Some("blocked".into()),
+            }],
+            ..Default::default()
+        };
+        let ev = evaluate_tool_call(
+            &layers,
+            "run_terminal_cmd",
+            &serde_json::json!({ "command": "ls" }),
+            true,
+            true,
+        );
+        assert_eq!(ev.decision, "DENY");
+    }
+
+    #[test]
+    fn pattern_glob_matches() {
+        assert!(pattern_matches("read_*", "read_file"));
+        assert!(!pattern_matches("read_*", "write_file"));
     }
 
     #[test]
