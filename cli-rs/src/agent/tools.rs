@@ -176,6 +176,39 @@ pub async fn execute(
     name: &str,
     args: &Value,
     auto_approve: bool,
+    headless: bool,
+    approve: Option<&mut dyn FnMut(&str) -> bool>,
+    pending_edits: &mut Vec<crate::review_cmd::PendingEdit>,
+) -> Result<String, String> {
+    let policy = crate::policy_cmd::enforce_tool_policy(
+        workspace, name, args, headless, auto_approve, approve,
+    );
+    let policy_label = policy
+        .as_ref()
+        .map(|p| p.decision.as_str())
+        .unwrap_or("DENY");
+    if let Err(e) = &policy {
+        crate::audit_log::record_tool(workspace, name, policy_label, "denied", Some(&e));
+        return Err(e.clone());
+    }
+    let policy_eval = policy.unwrap();
+    let run_result = execute_inner(workspace, name, args, auto_approve, pending_edits).await;
+    let outcome = if run_result.is_ok() { "ok" } else { "error" };
+    crate::audit_log::record_tool(
+        workspace,
+        name,
+        policy_eval.decision.as_str(),
+        outcome,
+        run_result.as_ref().err().map(|s| s.as_str()),
+    );
+    run_result
+}
+
+async fn execute_inner(
+    workspace: &Path,
+    name: &str,
+    args: &Value,
+    auto_approve: bool,
     pending_edits: &mut Vec<crate::review_cmd::PendingEdit>,
 ) -> Result<String, String> {
     match name {

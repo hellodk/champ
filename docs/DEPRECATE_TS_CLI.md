@@ -13,7 +13,8 @@
 | config, policy, review, sessions, skills | Yes | Yes |
 | board list/add, team list | Yes | Yes |
 | write_file, edit_file, grep, docs, Jira/Confluence | Yes | Yes |
-| TUI / REPL / RPC | No | Yes (Ink) |
+| TUI / REPL | No | Yes (Ink) |
+| `champ --rpc` (core methods) | Yes (prompt, abort, state, list_tools, approve_tool) | Yes (full) |
 | MCP servers | No | Yes |
 | LSP tools in agent loop | No | Yes (headless pool + VS Code) |
 | Full provider wizard, teams run, indexing build | No | Yes |
@@ -55,14 +56,14 @@ The **terminal UI is not Rust**. It is:
 
 ### Phase 2 — Enterprise headless (4–6 weeks)
 
-| Item | Rust work |
-|------|-----------|
-| MCP client (stdio + SSE) | Single corp gateway URL |
-| Policy + audit on every tool | Already partial; extend to edits |
-| JSONL `--json` agent events | Match TS schema |
-| `champ --rpc` | NDJSON protocol port |
+| Item | Rust work | Status |
+|------|-----------|--------|
+| MCP client (stdio + SSE) | Single corp gateway URL | pending |
+| Policy + audit on every tool | `policy_cmd::evaluate` + `.champ/audit.jsonl` | done (tool/path/shell rules) |
+| JSONL `--json` agent events | `agent/jsonl.rs` protocol v1 | done |
+| `champ --rpc` | `rpc.rs` NDJSON port | done (subset; no set_model/set_mode yet) |
 
-**Gate:** security review; no regression on `policy validate`.
+**Gate:** security review; no regression on `policy validate` (`cargo test -- --test-threads=1`).
 
 ### Phase 3 — Deprecate TS CLI binary (2 weeks)
 

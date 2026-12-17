@@ -79,6 +79,16 @@ fn main() {
             }
             let ws = PathBuf::from(&f.cwd);
             let _ = champ_cli_rs::local_profile::ensure_local_defaults();
+            if matches!(f.mode, Some(Mode::Rpc)) {
+                let code = champ_cli_rs::rpc::run_rpc_sync(&ws, &f);
+                std::process::exit(code);
+            }
+            if matches!(f.mode, Some(Mode::Tui | Mode::Repl)) {
+                eprintln!(
+                    "champ: TUI/REPL requires the TypeScript CLI (champ-ts). Set CHAMP_USE_TS_CLI=1 or run champ-ts."
+                );
+                std::process::exit(EXIT_FAILURE);
+            }
             let task = match resolve_task(&f, stdin_is_tty) {
                 Ok(t) => t,
                 Err(msg) => {
