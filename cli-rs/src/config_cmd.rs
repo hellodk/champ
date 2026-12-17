@@ -209,8 +209,25 @@ pub fn config_path() -> PathBuf {
     champ_home().join(".champ").join("config.yaml")
 }
 
-fn providers_path() -> PathBuf {
+pub fn providers_path() -> PathBuf {
     champ_home().join(".champ").join("providers.json")
+}
+
+pub fn read_providers_document() -> Result<serde_json::Value, String> {
+    let path = providers_path();
+    let text = match fs::read_to_string(&path) {
+        Ok(t) => t,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(serde_json::json!({
+                "version": 1,
+                "endpoints": [],
+                "assignments": {},
+                "routingMode": "auto"
+            }));
+        }
+        Err(e) => return Err(format!("cannot read {}: {e}", path.display())),
+    };
+    serde_json::from_str(&text).map_err(|e| e.to_string())
 }
 
 fn config_key_help() -> String {

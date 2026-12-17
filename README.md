@@ -133,7 +133,7 @@ code --install-extension champ-<version>.vsix
    champ doctor               # check runtime, providers, embeddings, git, browser & isolation
    ```
 
-**Rust CLI (MVP, side-by-side):** an opt-in Rust replacement binary lives in [`cli-rs/`](cli-rs/) (does not replace the TS `dist/cli.js`). Build with `cd cli-rs && cargo build --release` and run `cli-rs/target/release/champ --help`. See `cli-rs/README.md` for status and install.
+**Rust CLI (native, no Node at runtime):** standalone binary in [`cli-rs/`](cli-rs/) — `cargo build --release`. Local Ollama defaults, native agent, policy/config/Jira/Confluence tools. See [docs/LOCAL_CHAMP.md](docs/LOCAL_CHAMP.md). VS Code extension still uses the TS build; set `CHAMP_USE_TS_CLI=1` only to delegate to `dist/cli.js`.
 
 Approvals prompt when a human is attached to the terminal. Non-interactive runs without `--permission-profile autonomous` (or `--yes`) deny approval-requiring actions; `-y` opts in to auto-approval. Model replies go to `stdout` and diagnostics go to `stderr`, so `champ "..." > plan.md` captures only the answer.
 

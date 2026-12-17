@@ -1,10 +1,15 @@
+pub mod agent;
 pub mod args;
 pub mod config_cmd;
+pub mod doctor_cmd;
+pub mod local_profile;
 pub mod policy_cmd;
-pub mod ts_delegate;
+pub mod provider_cmd;
 pub mod review_cmd;
 pub mod session;
+pub mod setup_cmd;
 pub mod skills;
+pub mod ts_delegate;
 
 pub const USAGE: &str = r#"champ — headless Champ agent CLI
 
@@ -41,9 +46,9 @@ Options:
       --list-skills       List available skills
       --no-skills         Skip workspace/user skill directories
 
-Note: this is the Rust CLI (side-by-side with the TS CLI). File-backed commands
-run natively; agent/TUI/REPL/RPC and remaining subcommands delegate to
-dist/cli.js when present (set CHAMP_TS_CLI if needed).
+Note: native Rust binary (no Node at runtime). Agent one-shot, local setup,
+policy, config, Jira/Confluence search tools. Set CHAMP_USE_TS_CLI=1 only to
+fall back to dist/cli.js during migration.
 "#;
 
 pub fn version_string() -> String {
@@ -70,6 +75,6 @@ mod tests {
         assert!(USAGE.contains("--help"));
         assert!(USAGE.contains("--version"));
         assert!(USAGE.contains("--sessions"));
-        assert!(USAGE.contains("dist/cli.js"));
+        assert!(USAGE.contains("CHAMP_USE_TS_CLI"));
     }
 }

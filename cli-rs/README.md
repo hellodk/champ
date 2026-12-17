@@ -1,49 +1,48 @@
-# champ Rust CLI (MVP)
+# champ Rust CLI
 
-Side-by-side Rust replacement for the Champ CLI (`dist/cli.js`). The TypeScript CLI remains the default and is unchanged.
+Standalone `champ` binary — **no Node/npm/pnpm at runtime**.
 
 ## Build
 
 ```bash
 cd cli-rs
 cargo build --release
-# binary: cli-rs/target/release/champ
+# cli-rs/target/release/champ
 ```
 
-The build reads the version from the repo `package.json` when present (`CHAMP_VERSION` build env).
-
-## Smoke test
+## Quick start (local, security-first)
 
 ```bash
-./cli-rs/target/release/champ --version
-./cli-rs/target/release/champ --help
-./cli-rs/target/release/champ --sessions --cwd /path/to/workspace
+./target/release/champ setup
+./target/release/champ doctor
+./target/release/champ "search docs for routing and summarize"
 ```
 
-## Install (opt-in, no silent replacement)
+Requires a running **OpenAI-compatible** local server (default Ollama `http://127.0.0.1:11434`).
 
-Do **not** replace `dist/cli.js` or the `champ` bin installed by the TS package. Install the Rust binary under a separate name or an explicit path:
+## Native commands
+
+| Area | Commands |
+|------|----------|
+| Agent | one-shot task, piped stdin (`champ -`) |
+| Config / policy | `config *`, `policy show\|validate` |
+| Workspace | `sessions`, `--list-skills`, `review *` |
+| Providers | `setup`, `doctor`, `provider list` |
+
+## Integrations (optional env)
+
+- **Jira** — `JIRA_BASE_URL`, `JIRA_EMAIL`, `JIRA_API_TOKEN`
+- **Confluence** — `CONFLUENCE_BASE_URL`, `CONFLUENCE_EMAIL`, `CONFLUENCE_API_TOKEN`
+
+## Migration from TypeScript CLI
+
+Only if you still need TUI/REPL/MCP from the TS stack:
 
 ```bash
-# Option A: copy with an explicit name
-install -m 0755 cli-rs/target/release/champ ~/.local/bin/champ-rs
-
-# Option B: run directly
-/path/to/repo/cli-rs/target/release/champ --help
+export CHAMP_USE_TS_CLI=1
+export CHAMP_TS_CLI=/path/to/dist/cli.js
 ```
 
-To use it as `champ`, only do so explicitly (e.g. a shell alias or a PATH entry you control):
+## Docs
 
-```bash
-alias champ-rs="$PWD/cli-rs/target/release/champ"
-```
-
-## Status (MVP)
-
-Implemented:
-- `--help`, `--version`
-- core flag parsing: all TS CLI flags/options recognized (including `--cwd`, `--session`, `--provider`, `--model`, `--base-url`, `--api-key`, `--max-iter`, `--json`, `--yes`, `--sessions`, `--list-skills`, `--repl`, `--tui`, `--rpc`, index flags, `--` end-of-flags)
-- `--sessions` reads the same `.champ/sessions/*.jsonl` store as the TS CLI (read-only)
-- `policy`, `review`, and `config` subcommands (see `champ --help`)
-
-Agent runs, REPL/TUI/RPC, and other subcommands not implemented in Rust automatically re-exec the TypeScript CLI (`dist/cli.js`) when it exists. Set `CHAMP_TS_CLI` to point at `cli.js` if auto-discovery fails.
+[docs/LOCAL_CHAMP.md](../docs/LOCAL_CHAMP.md) — positioning, policy, Atlassian, single-binary install.
