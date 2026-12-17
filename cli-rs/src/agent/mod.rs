@@ -16,6 +16,7 @@ pub async fn run_from_flags(workspace: &Path, flags: &Flags, task: &str) -> i32 
     match run_agent(
         workspace,
         task,
+        flags.session.as_deref(),
         max_iter,
         read_only,
         auto_approve,
@@ -56,6 +57,7 @@ fn permission_read_only(flags: &Flags) -> bool {
 async fn run_agent(
     workspace: &Path,
     task: &str,
+    session_id: Option<&str>,
     max_iter: u32,
     read_only: bool,
     auto_approve: bool,
@@ -63,13 +65,20 @@ async fn run_agent(
 ) -> Result<String, String> {
     let ep = llm::resolve_endpoint()?;
     let tools = tools::tool_specs(read_only);
-    let mut messages: Vec<Value> = vec![
-        json!({
-            "role": "system",
-            "content": "You are Champ, a security-conscious coding agent. Use tools to read the repo, search docs/architecture, query Jira/Confluence when configured, and propose changes. Prefer search_docs and architecture_overview before guessing. Do not exfiltrate secrets."
-        }),
-        json!({ "role": "user", "content": task }),
-    ];
+    let mut messages: Vec<Value> = vec![json!({
+        "role": "system",
+        "content": "You are Champ, a security-conscious coding agent. Use tools to read the repo, search docs/architecture, query Jira/Confluence when configured, and propose changes. Prefer search_docs and architecture_overview before guessing. Do not exfiltrate secrets."
+    })];
+    if let Some(id) = session_id.filter(|s| crate::session::is_valid_session_id(s)) {
+        let history = crate::session::load_session_messages(workspace, id)?;
+        if !history.is_empty() {
+            eprintln!("champ: resumed session {id} ({n} message(s) in context)", n = history.len());
+        }
+        messages.extend(history);
+    } else if let Some(id) = session_id {
+        return Err(format!("invalid session id: {id}"));
+    }
+    messages.push(json!({ "role": "user", "content": task }));
     for _ in 0..max_iter {
         let resp = llm::chat(&ep, &messages, &tools).await?;
         let choice = resp

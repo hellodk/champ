@@ -136,9 +136,34 @@ fn handle_delegate(argv: &[String], cwd: &str) {
                 champ_cli_rs::doctor_cmd::run_doctor(&PathBuf::from(cwd));
             emit_and_exit(code, out, err);
         }
-        Some("provider") if argv.get(1).map(|s| s.as_str()) == Some("list") => {
-            let (code, out, err) = champ_cli_rs::provider_cmd::run_provider_list();
+        Some("provider") => {
+            let (code, out, err) = champ_cli_rs::provider_cmd::run_provider(argv);
             emit_and_exit(code, out, err);
+        }
+        Some("index") => {
+            let ws = PathBuf::from(cwd);
+            let wants_mutating = argv.iter().any(|a| {
+                matches!(
+                    a.as_str(),
+                    "--rebuild" | "--clear" | "--watch"
+                )
+            });
+            if wants_mutating {
+                eprintln!(
+                    "champ: index rebuild/clear/watch requires the TypeScript CLI (champ-ts).\n"
+                );
+                std::process::exit(1);
+            }
+            match champ_cli_rs::index_cmd::run_index_status(&ws) {
+                Ok(out) => {
+                    print!("{out}");
+                    std::process::exit(EXIT_OK);
+                }
+                Err(e) => {
+                    eprintln!("error: {e}");
+                    std::process::exit(EXIT_FAILURE);
+                }
+            }
         }
         Some("board") => {
             let (code, out, err) =
@@ -154,7 +179,7 @@ fn handle_delegate(argv: &[String], cwd: &str) {
             eprintln!(
                 "champ: command not available in the native Rust binary yet.\n\
                  Build/install the TypeScript CLI or set CHAMP_USE_TS_CLI=1 with dist/cli.js.\n\
-                 Native: setup, doctor, provider list, config, policy, review, sessions, agent one-shot.\n"
+                 Native: setup, doctor, provider, index --status, config, policy, review, sessions, agent one-shot.\n"
             );
             std::process::exit(1);
         }

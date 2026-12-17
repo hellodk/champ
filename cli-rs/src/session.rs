@@ -1,6 +1,8 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 
+use serde_json::{json, Value};
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SessionSummary {
     pub id: String,
@@ -247,6 +249,153 @@ fn civil_from_days(z: i64) -> (i64, i64, i64) {
     (year, m, d)
 }
 
+/// Load prior chat turns from a session JSONL log, in OpenAI chat API shape.
+///
+/// All `messages` records are concatenated in order. If a checkpoint exists, only
+/// messages after the newest checkpoint's `upTo` index are returned (matches TS
+/// `SessionLog.replay()` bounding).
+pub fn load_session_messages(
+    workspace: &Path,
+    session_id: &str,
+) -> Result<Vec<Value>, String> {
+    if !is_valid_session_id(session_id) {
+        return Err(format!("invalid session id: {session_id}"));
+    }
+    let path = sessions_dir(workspace).join(format!("{session_id}.jsonl"));
+    let raw = match fs::read_to_string(&path) {
+        Ok(s) => s,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) => return Err(format!("failed to read {}: {e}", path.display())),
+    };
+    let mut all_messages: Vec<Value> = Vec::new();
+    let mut checkpoint_up_to: Option<usize> = None;
+    for line in raw.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let record: Value = match serde_json::from_str(trimmed) {
+            Ok(v) => v,
+            Err(_) => continue,
+        };
+        let kind = record.get("kind").and_then(|k| k.as_str());
+        match kind {
+            Some("messages") => {
+                let Some(arr) = record.get("messages").and_then(|m| m.as_array()) else {
+                    continue;
+                };
+                for msg in arr {
+                    if let Some(openai) = message_to_openai(msg) {
+                        all_messages.push(openai);
+                    }
+                }
+            }
+            Some("checkpoint") => {
+                let up_to = record
+                    .get("upTo")
+                    .and_then(|v| v.as_u64())
+                    .map(|n| n as usize)
+                    .unwrap_or(0);
+                checkpoint_up_to = Some(up_to);
+            }
+            _ => {}
+        }
+    }
+    let start = checkpoint_up_to
+        .map(|up| up.min(all_messages.len()))
+        .unwrap_or(0);
+    Ok(all_messages[start..].to_vec())
+}
+
+fn flatten_message_content(content: &Value) -> String {
+    match content {
+        Value::String(s) => s.clone(),
+        Value::Array(blocks) => blocks
+            .iter()
+            .filter_map(|block| {
+                let ty = block.get("type").and_then(|t| t.as_str())?;
+                match ty {
+                    "text" => block.get("text").and_then(|t| t.as_str()).map(str::to_string),
+                    "tool_result" => block
+                        .get("content")
+                        .and_then(|c| c.as_str())
+                        .map(str::to_string),
+                    _ => None,
+                }
+            })
+            .collect::<Vec<_>>()
+            .join(""),
+        other => other.as_str().unwrap_or("").to_string(),
+    }
+}
+
+fn message_to_openai(msg: &Value) -> Option<Value> {
+    let role = msg.get("role")?.as_str()?;
+    let content_val = msg.get("content").cloned().unwrap_or(json!(""));
+    let content = flatten_message_content(&content_val);
+
+    if let Some(tool_calls) = msg.get("tool_calls").and_then(|t| t.as_array()) {
+        if !tool_calls.is_empty() {
+            return Some(json!({
+                "role": "assistant",
+                "content": content,
+                "tool_calls": tool_calls,
+            }));
+        }
+    }
+    if let Some(tool_calls) = msg.get("toolCalls").and_then(|t| t.as_array()) {
+        if !tool_calls.is_empty() {
+            let mapped: Vec<Value> = tool_calls
+                .iter()
+                .filter_map(|tc| {
+                    let id = tc.get("id")?.as_str()?;
+                    let name = tc.get("name")?.as_str()?;
+                    let args = tc.get("arguments").cloned().unwrap_or(json!({}));
+                    let args_str = if args.is_string() {
+                        args.as_str().unwrap_or("{}").to_string()
+                    } else {
+                        args.to_string()
+                    };
+                    Some(json!({
+                        "id": id,
+                        "type": "function",
+                        "function": {
+                            "name": name,
+                            "arguments": args_str,
+                        }
+                    }))
+                })
+                .collect();
+            if !mapped.is_empty() {
+                return Some(json!({
+                    "role": "assistant",
+                    "content": content,
+                    "tool_calls": mapped,
+                }));
+            }
+        }
+    }
+    if role == "tool" {
+        let tool_call_id = msg
+            .get("tool_call_id")
+            .or_else(|| msg.get("toolCallId"))
+            .and_then(|v| v.as_str())
+            .unwrap_or("");
+        return Some(json!({
+            "role": "tool",
+            "tool_call_id": tool_call_id,
+            "content": content,
+        }));
+    }
+    if content.trim().is_empty() && role != "system" {
+        return None;
+    }
+    Some(json!({
+        "role": role,
+        "content": content,
+    }))
+}
+
 pub fn sessions_report(workspace: &Path) -> Result<String, String> {
     let dir = sessions_dir(workspace);
     let sessions = list_sessions(workspace)?;
@@ -344,6 +493,89 @@ mod tests {
         fs::write(dir.join("bad.jsonl"), "{not json\n").unwrap();
         let sessions = list_sessions(&ws).unwrap();
         assert!(sessions.is_empty());
+        let _ = fs::remove_dir_all(&ws);
+    }
+
+    #[test]
+    fn load_session_messages_concatenates_records() {
+        let ws = tmp_ws("replay");
+        let dir = sessions_dir(&ws);
+        let log = concat!(
+            "{\"v\":1,\"kind\":\"header\",\"id\":\"sess-r\",\"createdAt\":1,\"workspace\":\"/ws\"}\n",
+            "{\"v\":1,\"kind\":\"messages\",\"seq\":1,\"at\":2,\"messages\":[{\"role\":\"user\",\"content\":\"a\"},{\"role\":\"assistant\",\"content\":\"b\"}]}\n",
+            "{\"v\":1,\"kind\":\"messages\",\"seq\":2,\"at\":3,\"messages\":[{\"role\":\"user\",\"content\":\"c\"}]}\n",
+        );
+        fs::write(dir.join("sess-r.jsonl"), log).unwrap();
+        let msgs = load_session_messages(&ws, "sess-r").unwrap();
+        assert_eq!(msgs.len(), 3);
+        assert_eq!(msgs[0].get("role").and_then(|r| r.as_str()), Some("user"));
+        assert_eq!(
+            msgs[0].get("content").and_then(|c| c.as_str()),
+            Some("a")
+        );
+        assert_eq!(
+            msgs[2].get("content").and_then(|c| c.as_str()),
+            Some("c")
+        );
+        let _ = fs::remove_dir_all(&ws);
+    }
+
+    #[test]
+    fn load_session_messages_bounds_at_checkpoint() {
+        let ws = tmp_ws("replay-cp");
+        let dir = sessions_dir(&ws);
+        let log = concat!(
+            "{\"v\":1,\"kind\":\"header\",\"id\":\"sess-cp\",\"createdAt\":1,\"workspace\":\"/ws\"}\n",
+            "{\"v\":1,\"kind\":\"messages\",\"seq\":1,\"at\":2,\"messages\":[{\"role\":\"user\",\"content\":\"old\"},{\"role\":\"assistant\",\"content\":\"old-r\"}]}\n",
+            "{\"v\":1,\"kind\":\"checkpoint\",\"seq\":2,\"at\":3,\"upTo\":2,\"label\":\"milestone\"}\n",
+            "{\"v\":1,\"kind\":\"messages\",\"seq\":3,\"at\":4,\"messages\":[{\"role\":\"user\",\"content\":\"new\"}]}\n",
+        );
+        fs::write(dir.join("sess-cp.jsonl"), log).unwrap();
+        let msgs = load_session_messages(&ws, "sess-cp").unwrap();
+        assert_eq!(msgs.len(), 1);
+        assert_eq!(
+            msgs[0].get("content").and_then(|c| c.as_str()),
+            Some("new")
+        );
+        let _ = fs::remove_dir_all(&ws);
+    }
+
+    #[test]
+    fn load_session_messages_converts_tool_calls() {
+        let ws = tmp_ws("replay-tools");
+        let dir = sessions_dir(&ws);
+        let log = concat!(
+            "{\"v\":1,\"kind\":\"header\",\"id\":\"sess-t\",\"createdAt\":1,\"workspace\":\"/ws\"}\n",
+            "{\"v\":1,\"kind\":\"messages\",\"seq\":1,\"at\":2,\"messages\":[",
+            "{\"role\":\"assistant\",\"content\":\"\",\"toolCalls\":[{\"id\":\"c1\",\"name\":\"read_file\",\"arguments\":{\"path\":\"x\"}}]},",
+            "{\"role\":\"tool\",\"toolCallId\":\"c1\",\"content\":\"file body\"}",
+            "]}\n",
+        );
+        fs::write(dir.join("sess-t.jsonl"), log).unwrap();
+        let msgs = load_session_messages(&ws, "sess-t").unwrap();
+        assert_eq!(msgs.len(), 2);
+        let tc = msgs[0].get("tool_calls").and_then(|t| t.as_array()).unwrap();
+        assert_eq!(tc[0].get("function").and_then(|f| f.get("name")).and_then(|n| n.as_str()), Some("read_file"));
+        assert_eq!(
+            msgs[1].get("tool_call_id").and_then(|id| id.as_str()),
+            Some("c1")
+        );
+        let _ = fs::remove_dir_all(&ws);
+    }
+
+    #[test]
+    fn load_session_messages_missing_file_is_empty() {
+        let ws = tmp_ws("replay-miss");
+        let msgs = load_session_messages(&ws, "no-such").unwrap();
+        assert!(msgs.is_empty());
+        let _ = fs::remove_dir_all(&ws);
+    }
+
+    #[test]
+    fn load_session_messages_rejects_invalid_id() {
+        let ws = tmp_ws("replay-bad");
+        let err = load_session_messages(&ws, "../evil").unwrap_err();
+        assert!(err.contains("invalid session id"));
         let _ = fs::remove_dir_all(&ws);
     }
 

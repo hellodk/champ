@@ -10,6 +10,7 @@ pub mod session;
 pub mod session_log;
 pub mod setup_cmd;
 pub mod board_cmd;
+pub mod index_cmd;
 pub mod team_cmd;
 pub mod skills;
 pub mod ts_delegate;
