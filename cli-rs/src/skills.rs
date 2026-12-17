@@ -74,9 +74,9 @@ Review.
             "commit",
             r#"---
 name: commit
-description: Generate a conventional commit message for staged changes
+description: Generate a Conventional Commits message from staged changes
 mode: ask
-allowedTools: [run_command, grep_search, read_file]
+allowedTools: [run_terminal_cmd]
 ---
 
 Commit.
@@ -86,7 +86,7 @@ Commit.
             "doc",
             r#"---
 name: doc
-description: Generate documentation for the selected code
+description: Generate JSDoc / docstrings for the current symbol
 allowedTools: [read_file, edit_file]
 ---
 
@@ -97,8 +97,8 @@ Doc.
             "fix",
             r#"---
 name: fix
-description: Fix the bug described by the user in the selected code
-allowedTools: [read_file, grep_search, file_search, edit_file, run_command, get_diagnostics]
+description: Fix the LSP diagnostic at the current cursor position
+allowedTools: [read_file, grep_search, edit_file, run_terminal_cmd]
 ---
 
 Fix.
@@ -108,8 +108,9 @@ Fix.
             "optimize",
             r#"---
 name: optimize
-description: Optimize the selected code for performance
-allowedTools: [read_file, grep_search, edit_file]
+description: Suggest performance optimizations for the selection
+mode: ask
+allowedTools: [read_file, grep_search]
 ---
 
 Optimize.
