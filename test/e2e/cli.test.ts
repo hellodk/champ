@@ -229,8 +229,10 @@ describe("champ CLI — end to end", () => {
         // one read.
         const second = JSON.stringify(mock.requests[1].messages);
         expect(second).toContain("chars elided");
-        expect(second).not.toContain(huge.slice(0, 5_000));
-        expect(second.length).toBeLessThan(30_000);
+        // Harness mocks a 128k context window (24k char tool budget = 12k head/tail),
+        // so 15k contiguous chars proves the 200k file was elided.
+        expect(second).not.toContain(huge.slice(0, 15_000));
+        expect(second.length).toBeLessThan(35_000);
       } finally {
         await mock.close();
       }
