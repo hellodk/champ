@@ -7,6 +7,8 @@ pub struct Skill {
     pub description: String,
     pub mode: Option<String>,
     pub source: &'static str,
+    pub allowed_tools: Vec<String>,
+    pub body: String,
 }
 
 const RESERVED: &[&str] = &[
@@ -156,23 +158,43 @@ fn parse_frontmatter(
     if !found_close {
         return Err("Unterminated YAML frontmatter (missing closing `---`)".to_string());
     }
+    let yaml_text = yaml_lines.join("\n");
     let mut map = std::collections::BTreeMap::new();
-    for raw in &yaml_lines {
-        let line = raw.trim();
-        if line.is_empty() || line.starts_with('#') {
-            continue;
+    if let Ok(serde_yaml::Value::Mapping(ym)) = serde_yaml::from_str::<serde_yaml::Value>(&yaml_text) {
+        for (k, v) in ym {
+            let Some(ks) = k.as_str() else {
+                continue;
+            };
+            let val_str = match v {
+                serde_yaml::Value::String(s) => s,
+                serde_yaml::Value::Sequence(seq) => seq
+                    .into_iter()
+                    .filter_map(|x| x.as_str().map(str::to_string))
+                    .collect::<Vec<_>>()
+                    .join(","),
+                serde_yaml::Value::Bool(b) => b.to_string(),
+                serde_yaml::Value::Number(n) => n.to_string(),
+                _ => continue,
+            };
+            map.insert(ks.to_string(), val_str);
         }
-        if let Some((k, v)) = line.split_once(':') {
-            let key = k.trim().to_string();
-            let mut val = v.trim().to_string();
-            // strip quotes
-            if ((val.starts_with('"') && val.ends_with('"'))
-                || (val.starts_with('\'') && val.ends_with('\'')))
-                && val.len() >= 2
-            {
-                val = val[1..val.len() - 1].to_string();
+    } else {
+        for raw in &yaml_lines {
+            let line = raw.trim();
+            if line.is_empty() || line.starts_with('#') {
+                continue;
             }
-            map.insert(key, val);
+            if let Some((k, v)) = line.split_once(':') {
+                let key = k.trim().to_string();
+                let mut val = v.trim().to_string();
+                if ((val.starts_with('"') && val.ends_with('"'))
+                    || (val.starts_with('\'') && val.ends_with('\'')))
+                    && val.len() >= 2
+                {
+                    val = val[1..val.len() - 1].to_string();
+                }
+                map.insert(key, val);
+            }
         }
     }
     let mut body = body_lines.join("\n");
@@ -187,7 +209,7 @@ fn parse_skill(
     source: &'static str,
     file_path: Option<&Path>,
 ) -> Result<Skill, String> {
-    let (meta, _body) = parse_frontmatter(text)?;
+    let (meta, body) = parse_frontmatter(text)?;
     let name = meta.get("name").map(|s| s.trim()).unwrap_or("");
     if name.is_empty() {
         return Err("Skill frontmatter missing required field: `name`".to_string());
@@ -214,16 +236,27 @@ fn parse_skill(
             );
         }
     }
-    // allowedTools: accept bracket form or empty (multiline YAML lists are ignored by this minimal parser).
-    // TS uses js-yaml for full validation; for --list-skills we only need name/description/mode.
-    let _ = meta.get("allowedTools");
-    // enforce non-empty body? TS says "empty skill body" as problem only in some cases; keep parse permissive.
+    let allowed_tools = meta
+        .get("allowedTools")
+        .or_else(|| meta.get("allowed-tools"))
+        .map(|raw| {
+            raw.trim()
+                .trim_start_matches('[')
+                .trim_end_matches(']')
+                .split(',')
+                .map(|s| s.trim().trim_matches('"').trim_matches('\'').to_string())
+                .filter(|s| !s.is_empty())
+                .collect()
+        })
+        .unwrap_or_default();
     let _ = file_path;
     Ok(Skill {
         name: name.to_string(),
         description: description.to_string(),
         mode,
         source,
+        allowed_tools,
+        body: body.trim().to_string(),
     })
 }
 
@@ -329,13 +362,26 @@ pub fn load_cli_skills(
         let user_dir = home.join(".champ").join("skills");
         load_dir(&ws_dir, "workspace", &mut out);
         load_dir(&user_dir, "user", &mut out);
+        for pdir in crate::plugins::load_plugin_skill_dirs(workspace_root) {
+            load_dir(&pdir, "plugin", &mut out);
+        }
     }
 
     out
 }
 
+pub fn resolve_skill(workspace_root: &Path, name: &str, skip_disk: bool) -> Option<Skill> {
+    let clean = name.trim().trim_start_matches('/');
+    load_cli_skills(workspace_root, skip_disk, None)
+        .skills
+        .into_iter()
+        .find(|s| s.name.eq_ignore_ascii_case(clean))
+}
+
 fn dirs_next_home() -> Option<PathBuf> {
-    std::env::var_os("HOME").map(PathBuf::from)
+    std::env::var_os("HOME")
+        .or_else(|| std::env::var_os("USERPROFILE"))
+        .map(PathBuf::from)
 }
 
 pub fn format_skill_list(skills: &[Skill]) -> String {
@@ -520,7 +566,8 @@ mod tests {
             "---\nname: multi\ndescription: multiline tools\nallowedTools:\n  - read_file\n  - grep_search\nmode: ask\n---\n\nBody\n",
         );
         let loaded = load_cli_skills(&ws, false, Some(ws.join("home").as_path()));
-        assert!(loaded.skills.iter().any(|s| s.name == "multi"));
+        let found = loaded.skills.iter().find(|s| s.name == "multi").unwrap();
+        assert_eq!(found.allowed_tools, vec!["read_file", "grep_search"]);
         assert!(!loaded.problems.iter().any(|p| p.contains("multi.md")));
         let _ = fs::remove_dir_all(&ws);
     }

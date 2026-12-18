@@ -195,6 +195,7 @@ pub fn champ_home() -> PathBuf {
         }
     }
     std::env::var_os("HOME")
+        .or_else(|| std::env::var_os("USERPROFILE"))
         .map(PathBuf::from)
         .unwrap_or_else(|| PathBuf::from("."))
 }
@@ -342,13 +343,8 @@ fn read_yaml_lenient(path: &Path, diagnostics: &mut Vec<Diagnostic>) -> YamlValu
 }
 
 fn write_yaml_atomic(path: &Path, doc: &YamlValue) -> Result<(), String> {
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent).map_err(|e| e.to_string())?;
-    }
-    let tmp = path.with_extension(format!("yaml.{}.tmp", std::process::id()));
     let body = serde_yaml::to_string(doc).map_err(|e| e.to_string())?;
-    fs::write(&tmp, &body).map_err(|e| e.to_string())?;
-    fs::rename(&tmp, path).map_err(|e| e.to_string())
+    crate::security::write_atomic_secure(path, body.as_bytes(), true)
 }
 
 fn read_registry(diagnostics: &mut Vec<Diagnostic>) -> Value {
@@ -494,11 +490,30 @@ fn yaml_to_json(v: &YamlValue) -> Value {
     }
 }
 
+fn is_secret_key(k: &str) -> bool {
+    let lower = k.to_ascii_lowercase();
+    lower.contains("apikey")
+        || lower.contains("api_key")
+        || lower.contains("apitoken")
+        || lower.contains("token")
+        || lower.contains("password")
+        || lower.contains("secret")
+        || lower == "authorization"
+}
+
 fn redact_value(value: &Value, key: Option<&str>, hide_refs: bool) -> Value {
-    const SECRET_KEYS: &[&str] = &["apikey", "token", "password", "secret", "authorization"];
     if let Some(k) = key {
-        if SECRET_KEYS.contains(&k.to_lowercase().as_str()) {
+        if is_secret_key(k) {
             return json!("<redacted>");
+        }
+        if matches!(k.to_ascii_lowercase().as_str(), "headers" | "env") {
+            if let Value::Object(map) = value {
+                let redacted = map
+                    .keys()
+                    .map(|hk| (hk.clone(), json!("<redacted>")))
+                    .collect();
+                return Value::Object(redacted);
+            }
         }
         if k == "credential" && hide_refs {
             return json!("<redacted>");
@@ -902,13 +917,8 @@ pub fn write_providers_document(doc: &Value) -> Result<(), String> {
 
 fn write_providers_json(doc: &Value) -> Result<(), String> {
     let path = providers_path();
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent).map_err(|e| e.to_string())?;
-    }
-    let tmp = path.with_extension(format!("json.{}.tmp", std::process::id()));
     let text = serde_json::to_string_pretty(doc).map_err(|e| e.to_string())? + "\n";
-    fs::write(&tmp, text).map_err(|e| e.to_string())?;
-    fs::rename(&tmp, &path).map_err(|e| e.to_string())
+    crate::security::write_atomic_secure(&path, text.as_bytes(), true)
 }
 
 fn doctor_report(workspace: &Path) -> (i32, String, String) {
@@ -1391,14 +1401,9 @@ fn scrub_yaml_secrets(dry_run: bool) -> (i32, String, String) {
             continue;
         };
         match ep.get("credential").and_then(|c| c.get("kind")).and_then(|v| v.as_str()) {
-            Some("env") => {
+            Some("env") | Some("keyring") => {
                 scrubbed.push(format!("providers.{kind}.apiKey"));
                 kinds.insert(kind.to_string());
-            }
-            Some("keyring") => {
-                skipped.push_str(&format!(
-                    "Skipped: providers.{kind}.apiKey (secret not available via rust CLI keyring)\n"
-                ));
             }
             _ => {
                 skipped.push_str(&format!(
@@ -1408,9 +1413,36 @@ fn scrub_yaml_secrets(dry_run: bool) -> (i32, String, String) {
         }
     }
 
-    if scrubbed.is_empty() {
+    // Also scrub inline integrations apiToken or mcp bearer tokens in config.yaml.
+    let mut parsed_yaml = serde_yaml::from_str::<YamlValue>(&text).ok();
+    let mut extra_scrubbed = Vec::new();
+    if let Some(YamlValue::Mapping(ref mut root)) = parsed_yaml {
+        if let Some(YamlValue::Mapping(integrations)) = root.get_mut(&YamlValue::String("integrations".into())) {
+            for svc in ["jira", "confluence"] {
+                if let Some(YamlValue::Mapping(sec)) = integrations.get_mut(&YamlValue::String(svc.into())) {
+                    if sec.remove(&YamlValue::String("apiToken".into())).is_some() {
+                        extra_scrubbed.push(format!("integrations.{svc}.apiToken"));
+                    }
+                }
+            }
+        }
+        if let Some(YamlValue::Mapping(mcp)) = root.get_mut(&YamlValue::String("mcp".into())) {
+            if let Some(YamlValue::Sequence(servers)) = mcp.get_mut(&YamlValue::String("servers".into())) {
+                for s in servers.iter_mut() {
+                    if let YamlValue::Mapping(sm) = s {
+                        if sm.remove(&YamlValue::String("bearerToken".into())).is_some() {
+                            extra_scrubbed.push("mcp.servers[].bearerToken".into());
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if scrubbed.is_empty() && extra_scrubbed.is_empty() {
         return (0, "No migrated inline YAML secrets to scrub.\n".into(), skipped);
     }
+    scrubbed.extend(extra_scrubbed.clone());
     if dry_run {
         return (
             0,
@@ -1418,8 +1450,23 @@ fn scrub_yaml_secrets(dry_run: bool) -> (i32, String, String) {
             skipped,
         );
     }
-    let updated = strip_provider_api_keys(&text, &kinds);
-    if let Err(e) = fs::write(&path, updated) {
+    let updated = if extra_scrubbed.is_empty() {
+        strip_provider_api_keys(&text, &kinds)
+    } else if let Some(mut doc) = parsed_yaml {
+        if let YamlValue::Mapping(ref mut root) = doc {
+            if let Some(YamlValue::Mapping(provs)) = root.get_mut(&YamlValue::String("providers".into())) {
+                for k in &kinds {
+                    if let Some(YamlValue::Mapping(pm)) = provs.get_mut(&YamlValue::String(k.clone())) {
+                        pm.remove(&YamlValue::String("apiKey".into()));
+                    }
+                }
+            }
+        }
+        serde_yaml::to_string(&doc).unwrap_or_else(|_| strip_provider_api_keys(&text, &kinds))
+    } else {
+        strip_provider_api_keys(&text, &kinds)
+    };
+    if let Err(e) = crate::security::write_atomic_secure(&path, updated.as_bytes(), true) {
         return (1, String::new(), format!("champ: {e}\n"));
     }
     (
@@ -1450,10 +1497,6 @@ fn set_routing_mode(mode: &str) -> (i32, String, String) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::Mutex;
-
-    static ENV_LOCK: Mutex<()> = Mutex::new(());
-
     fn tmp_ws(name: &str) -> (PathBuf, PathBuf) {
         let home = std::env::temp_dir().join(format!(
             "champ-rs-config-{}-{}",
@@ -1469,6 +1512,9 @@ mod tests {
 
     #[test]
     fn config_show_lists_keys() {
+        let _guard = crate::security::TEST_ENV_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         let (_, ws) = tmp_ws("show");
         let (code, out, _) = run_config(&ws, ConfigCommand::Show);
         assert_eq!(code, 0);
@@ -1478,7 +1524,9 @@ mod tests {
 
     #[test]
     fn set_get_round_trip() {
-        let _guard = ENV_LOCK.lock().unwrap();
+        let _guard = crate::security::TEST_ENV_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         let (home, ws) = tmp_ws("setget");
         let path = home.join(".champ").join("config.yaml");
         std::env::set_var("CHAMP_CONFIG", &path);
@@ -1505,7 +1553,9 @@ mod tests {
 
     #[test]
     fn validate_invalid_yaml_errors() {
-        let _guard = ENV_LOCK.lock().unwrap();
+        let _guard = crate::security::TEST_ENV_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         let (home, ws) = tmp_ws("validate");
         let path = home.join(".champ").join("config.yaml");
         std::env::set_var("CHAMP_CONFIG", &path);
@@ -1519,7 +1569,9 @@ mod tests {
 
     #[test]
     fn migrate_dry_run_counts_planned() {
-        let _guard = ENV_LOCK.lock().unwrap();
+        let _guard = crate::security::TEST_ENV_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         let (home, ws) = tmp_ws("migrate");
         let path = home.join(".champ").join("config.yaml");
         std::env::set_var("CHAMP_HOME", &home);

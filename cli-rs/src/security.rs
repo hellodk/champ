@@ -1,0 +1,316 @@
+//! Shared security primitives: workspace trust, safe subprocess env, atomic writes, secret scrubbing, and CSPRNG tokens.
+
+use std::collections::HashSet;
+use std::fs::{self, OpenOptions};
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::sync::Mutex;
+
+use serde_json::Value;
+
+use crate::config_cmd::champ_home;
+
+#[doc(hidden)]
+pub static TEST_ENV_LOCK: Mutex<()> = Mutex::new(());
+
+pub const SENSITIVE_ENV_VARS: &[&str] = &[
+    "ANTHROPIC_API_KEY",
+    "OPENAI_API_KEY",
+    "GEMINI_API_KEY",
+    "GOOGLE_API_KEY",
+    "CHAMP_API_KEY",
+    "CHAMP_SERVER_TOKEN",
+    "JIRA_API_TOKEN",
+    "CONFLUENCE_API_TOKEN",
+    "ATLASSIAN_API_TOKEN",
+    "AWS_ACCESS_KEY_ID",
+    "AWS_SECRET_ACCESS_KEY",
+    "AWS_SESSION_TOKEN",
+    "GITHUB_TOKEN",
+    "GH_TOKEN",
+    "NPM_TOKEN",
+];
+
+fn trust_store_path() -> PathBuf {
+    champ_home().join(".champ").join("trusted-workspaces.json")
+}
+
+fn canonical_ws_key(workspace: &Path) -> String {
+    workspace
+        .canonicalize()
+        .unwrap_or_else(|_| workspace.to_path_buf())
+        .to_string_lossy()
+        .into_owned()
+}
+
+pub fn is_workspace_trusted(workspace: &Path) -> bool {
+    if std::env::var("CHAMP_TRUST_WORKSPACE")
+        .ok()
+        .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+    {
+        return true;
+    }
+    let key = canonical_ws_key(workspace);
+    let path = trust_store_path();
+    let Ok(raw) = fs::read_to_string(&path) else {
+        return false;
+    };
+    let Ok(Value::Array(items)) = serde_json::from_str::<Value>(&raw) else {
+        return false;
+    };
+    items
+        .iter()
+        .filter_map(|v| v.as_str())
+        .any(|entry| entry == key)
+}
+
+pub fn trust_workspace(workspace: &Path) -> Result<(), String> {
+    let key = canonical_ws_key(workspace);
+    let path = trust_store_path();
+    let mut set: HashSet<String> = fs::read_to_string(&path)
+        .ok()
+        .and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
+        .and_then(|v| v.as_array().cloned())
+        .unwrap_or_default()
+        .into_iter()
+        .filter_map(|v| v.as_str().map(str::to_string))
+        .collect();
+    set.insert(key);
+    let mut sorted: Vec<String> = set.into_iter().collect();
+    sorted.sort();
+    let json = serde_json::to_string_pretty(&sorted).map_err(|e| e.to_string())? + "\n";
+    write_atomic_secure(&path, json.as_bytes(), true)
+}
+
+pub fn strip_sensitive_env_std(cmd: &mut std::process::Command) {
+    for var in SENSITIVE_ENV_VARS {
+        cmd.env_remove(var);
+    }
+}
+
+pub fn strip_sensitive_env_tokio(cmd: &mut tokio::process::Command) {
+    for var in SENSITIVE_ENV_VARS {
+        cmd.env_remove(var);
+    }
+}
+
+pub fn random_hex(num_bytes: usize) -> String {
+    let mut buf = vec![0u8; num_bytes];
+    if getrandom::getrandom(&mut buf).is_ok() {
+        return buf.iter().map(|b| format!("{b:02x}")).collect();
+    }
+    // Unreachable on modern Linux/macOS/Windows; avoid panicking.
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    format!("{nanos:032x}")
+}
+
+pub fn write_atomic_secure(dest: &Path, data: &[u8], secret: bool) -> Result<(), String> {
+    if let Ok(meta) = fs::symlink_metadata(dest) {
+        if meta.file_type().is_symlink() {
+            return Err(format!("refusing to write through symlink: {}", dest.display()));
+        }
+    }
+    if let Some(parent) = dest.parent() {
+        fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+    }
+    let fname = dest
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("file");
+    let tmp = dest.with_file_name(format!(".{fname}.tmp-{}-{}", std::process::id(), random_hex(8)));
+
+    let mut opts = OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    if secret {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let mut f = opts.open(&tmp).map_err(|e| e.to_string())?;
+    if let Err(e) = f.write_all(data) {
+        drop(f);
+        let _ = fs::remove_file(&tmp);
+        return Err(e.to_string());
+    }
+    drop(f);
+    #[cfg(unix)]
+    if secret {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = fs::set_permissions(&tmp, fs::Permissions::from_mode(0o600));
+    }
+    if let Err(e) = fs::rename(&tmp, dest) {
+        let _ = fs::remove_file(&tmp);
+        return Err(e.to_string());
+    }
+    Ok(())
+}
+
+pub fn append_line_no_symlink(path: &Path, line: &str) -> Result<(), String> {
+    if let Some(parent) = path.parent() {
+        if let Ok(meta) = fs::symlink_metadata(parent) {
+            if meta.file_type().is_symlink() {
+                return Err("refusing to write into symlinked directory".into());
+            }
+        }
+        fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+    }
+    if let Ok(meta) = fs::symlink_metadata(path) {
+        if meta.file_type().is_symlink() {
+            return Err("refusing to append to symlink".into());
+        }
+    }
+    let mut opts = OpenOptions::new();
+    opts.create(true).append(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(libc_o_nofollow());
+    }
+    let mut f = opts.open(path).map_err(|e| e.to_string())?;
+    writeln!(f, "{line}").map_err(|e| e.to_string())
+}
+
+#[cfg(unix)]
+fn libc_o_nofollow() -> i32 {
+    #[cfg(target_os = "linux")]
+    {
+        0o400000 // O_NOFOLLOW on Linux
+    }
+    #[cfg(any(target_os = "macos", target_os = "freebsd"))]
+    {
+        0x0100 // O_NOFOLLOW on BSD/macOS
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "freebsd")))]
+    {
+        0
+    }
+}
+
+pub fn scrub_secrets_in_text(input: &str) -> String {
+    use regex::Regex;
+    let mut out = input.to_string();
+    let patterns = [
+        r"(?i)(bearer\s+)[A-Za-z0-9._\-=/+]{8,}",
+        r"(?i)(basic\s+)[A-Za-z0-9._\-=/+]{8,}",
+        r"\b(sk-(?:ant-|proj-)?[A-Za-z0-9_\-]{12,})",
+        r"\b(AIza[0-9A-Za-z_\-]{16,})",
+        r"\b(gh[psou]_[A-Za-z0-9]{16,})",
+        r"\b(xox[baprs]-[A-Za-z0-9\-]{10,})",
+        r"\b(ATATT[A-Za-z0-9_\-=]{16,})",
+    ];
+    for (idx, pat) in patterns.iter().enumerate() {
+        if let Ok(re) = Regex::new(pat) {
+            out = if idx <= 1 {
+                re.replace_all(&out, "${1}[REDACTED]").into_owned()
+            } else {
+                re.replace_all(&out, "[REDACTED]").into_owned()
+            };
+        }
+    }
+    if out.len() > 600 {
+        let mut end = 600;
+        while end > 0 && !out.is_char_boundary(end) {
+            end -= 1;
+        }
+        out.truncate(end);
+        out.push_str("…");
+    }
+    out
+}
+
+pub fn sha256_bytes(data: &[u8]) -> [u8; 32] {
+    fn rotr(x: u32, n: u32) -> u32 {
+        x.rotate_right(n)
+    }
+    let mut h: [u32; 8] = [
+        0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab,
+        0x5be0cd19,
+    ];
+    let k: [u32; 64] = [
+        0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4,
+        0xab1c5ed5, 0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe,
+        0x9bdc06a7, 0xc19bf174, 0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f,
+        0x4a7484aa, 0x5cb0a9dc, 0x76f988da, 0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7,
+        0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967, 0x27b70a85, 0x2e1b2138, 0x4d2c6dfc,
+        0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85, 0xa2bfe8a1, 0xa81a664b,
+        0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070, 0x19a4c116,
+        0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+        0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7,
+        0xc67178f2,
+    ];
+    let mut msg = data.to_vec();
+    let bit_len = (msg.len() as u64) * 8;
+    msg.push(0x80);
+    while (msg.len() % 64) != 56 {
+        msg.push(0);
+    }
+    msg.extend_from_slice(&bit_len.to_be_bytes());
+    for chunk in msg.chunks(64) {
+        let mut w = [0u32; 64];
+        for i in 0..16 {
+            w[i] = u32::from_be_bytes([
+                chunk[i * 4],
+                chunk[i * 4 + 1],
+                chunk[i * 4 + 2],
+                chunk[i * 4 + 3],
+            ]);
+        }
+        for i in 16..64 {
+            let s0 = rotr(w[i - 15], 7) ^ rotr(w[i - 15], 18) ^ (w[i - 15] >> 3);
+            let s1 = rotr(w[i - 2], 17) ^ rotr(w[i - 2], 19) ^ (w[i - 2] >> 10);
+            w[i] = w[i - 16]
+                .wrapping_add(s0)
+                .wrapping_add(w[i - 7])
+                .wrapping_add(s1);
+        }
+        let (mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut hh) =
+            (h[0], h[1], h[2], h[3], h[4], h[5], h[6], h[7]);
+        for i in 0..64 {
+            let s1 = rotr(e, 6) ^ rotr(e, 11) ^ rotr(e, 25);
+            let ch = (e & f) ^ ((!e) & g);
+            let t1 = hh
+                .wrapping_add(s1)
+                .wrapping_add(ch)
+                .wrapping_add(k[i])
+                .wrapping_add(w[i]);
+            let s0 = rotr(a, 2) ^ rotr(a, 13) ^ rotr(a, 22);
+            let maj = (a & b) ^ (a & c) ^ (b & c);
+            let t2 = s0.wrapping_add(maj);
+            hh = g;
+            g = f;
+            f = e;
+            e = d.wrapping_add(t1);
+            d = c;
+            c = b;
+            b = a;
+            a = t1.wrapping_add(t2);
+        }
+        h[0] = h[0].wrapping_add(a);
+        h[1] = h[1].wrapping_add(b);
+        h[2] = h[2].wrapping_add(c);
+        h[3] = h[3].wrapping_add(d);
+        h[4] = h[4].wrapping_add(e);
+        h[5] = h[5].wrapping_add(f);
+        h[6] = h[6].wrapping_add(g);
+        h[7] = h[7].wrapping_add(hh);
+    }
+    let mut out = [0u8; 32];
+    for (i, word) in h.iter().enumerate() {
+        out[i * 4..i * 4 + 4].copy_from_slice(&word.to_be_bytes());
+    }
+    out
+}
+
+pub fn constant_time_eq_secret(a: &str, b: &str) -> bool {
+    // Compare SHA-256 digests so comparison timing is independent of secret length.
+    let da = sha256_bytes(a.as_bytes());
+    let db = sha256_bytes(b.as_bytes());
+    let mut diff = (a.len() ^ b.len()) as u8;
+    for i in 0..32 {
+        diff |= da[i] ^ db[i];
+    }
+    diff == 0
+}

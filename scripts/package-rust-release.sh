@@ -9,6 +9,7 @@ ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$ROOT/cli-rs"
 
 HOST="$(rustc -vV | sed -n 's/^host: //p')"
+export CHAMP_VERSION="$VER"
 if [ "$TARGET" = "$HOST" ]; then
   cargo build --release --features tui
   BIN="target/release/champ"
@@ -36,5 +37,9 @@ fi
 
 OUT="$ROOT/champ-${VER}-${TARGET}.tar.gz"
 tar -czf "$OUT" -C "$TMP" "$OUT_NAME"
-sha256sum "$OUT" | awk '{print $1}' > "${OUT}.sha256"
+if command -v sha256sum >/dev/null 2>&1; then
+  (cd "$ROOT" && sha256sum "$(basename "$OUT")") > "${OUT}.sha256"
+else
+  (cd "$ROOT" && shasum -a 256 "$(basename "$OUT")") > "${OUT}.sha256"
+fi
 echo "package-rust-release: wrote $OUT" >&2

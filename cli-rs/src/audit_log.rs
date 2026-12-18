@@ -1,7 +1,5 @@
 //! Append-only audit trail for native CLI tool use (`.champ/audit.jsonl`).
 
-use std::fs::OpenOptions;
-use std::io::Write;
 use std::path::Path;
 
 use serde_json::json;
@@ -17,17 +15,16 @@ pub fn record_tool(
     let _ = std::fs::create_dir_all(&dir);
     let path = dir.join("audit.jsonl");
     let at = chrono_lite_iso();
+    let scrubbed = detail.map(crate::security::scrub_secrets_in_text);
     let line = json!({
         "at": at,
         "kind": "tool",
         "tool": tool,
         "policy": decision,
         "outcome": outcome,
-        "detail": detail,
+        "detail": scrubbed,
     });
-    if let Ok(mut f) = OpenOptions::new().create(true).append(true).open(path) {
-        let _ = writeln!(f, "{}", line);
-    }
+    let _ = crate::security::append_line_no_symlink(&path, &line.to_string());
 }
 
 fn chrono_lite_iso() -> String {

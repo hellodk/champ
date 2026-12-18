@@ -47,13 +47,8 @@ fn load(path: &Path) -> Result<Board, String> {
 }
 
 fn save(path: &Path, board: &Board) -> Result<(), String> {
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent).map_err(|e| e.to_string())?;
-    }
-    let tmp = path.with_extension(format!("json.{}.tmp", std::process::id()));
     let body = serde_json::to_string_pretty(board).map_err(|e| e.to_string())? + "\n";
-    fs::write(&tmp, body).map_err(|e| e.to_string())?;
-    fs::rename(&tmp, path).map_err(|e| e.to_string())
+    crate::security::write_atomic_secure(path, body.as_bytes(), false)
 }
 
 fn iso_now() -> String {

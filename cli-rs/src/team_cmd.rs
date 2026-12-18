@@ -69,11 +69,11 @@ pub async fn run_team_command(
         }
         Some("resume") => {
             let run_id = argv.get(2).map(|s| s.as_str()).unwrap_or("");
-            if run_id.is_empty() {
+            if !crate::session::is_valid_session_id(run_id) {
                 return (
                     EXIT_USAGE,
                     String::new(),
-                    "champ: \"team resume\" requires a run id\n".into(),
+                    "champ: \"team resume\" requires a valid run id\n".into(),
                 );
             }
             let path = workspace

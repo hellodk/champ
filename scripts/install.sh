@@ -89,7 +89,11 @@ install_rust_from_github_release() {
     return 1
   fi
   if curl -fsSL --proto '=https' --tlsv1.2 "$BASE_URL/${asset}.sha256" -o "$tmpdir/${asset}.sha256" 2>/dev/null; then
-    (cd "$tmpdir" && sha256sum -c "${asset}.sha256") || return 1
+    if command -v sha256sum >/dev/null 2>&1; then
+      (cd "$tmpdir" && sha256sum -c "${asset}.sha256") || return 1
+    else
+      (cd "$tmpdir" && shasum -a 256 -c "${asset}.sha256") || return 1
+    fi
   fi
   tar -xzf "$tmpdir/$asset" -C "$tmpdir"
   if [ ! -f "$tmpdir/champ" ]; then

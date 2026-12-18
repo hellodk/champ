@@ -1,5 +1,3 @@
-use std::fs::OpenOptions;
-use std::io::Write;
 use std::path::Path;
 
 use crate::session::{is_valid_session_id, sessions_dir};
@@ -26,11 +24,6 @@ pub fn append_agent_turn(
     std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
     let path = dir.join(format!("{id}.jsonl"));
     let new_file = !path.exists();
-    let mut file = OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(&path)
-        .map_err(|e| e.to_string())?;
     if new_file {
         let header = serde_json::json!({
             "v": 1,
@@ -41,7 +34,7 @@ pub fn append_agent_turn(
             "model": model,
             "mode": "agent"
         });
-        writeln!(file, "{header}").map_err(|e| e.to_string())?;
+        crate::security::append_line_no_symlink(&path, &header.to_string())?;
     }
     let seq = count_records(&path).unwrap_or(0) + 1;
     let record = serde_json::json!({
@@ -54,8 +47,68 @@ pub fn append_agent_turn(
             {"role": "assistant", "content": assistant}
         ]
     });
-    writeln!(file, "{record}").map_err(|e| e.to_string())?;
+    crate::security::append_line_no_symlink(&path, &record.to_string())?;
     Ok(())
+}
+
+pub fn append_checkpoint(
+    workspace: &Path,
+    session_id: &str,
+    label: &str,
+    summary: &str,
+) -> Result<(), String> {
+    if !is_valid_session_id(session_id) {
+        return Err(format!("invalid session id: {session_id}"));
+    }
+    let dir = sessions_dir(workspace);
+    std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+    let path = dir.join(format!("{session_id}.jsonl"));
+    let total_messages = count_total_messages(&path);
+    let seq = count_records(&path).unwrap_or(0) + 1;
+    let new_file = !path.exists();
+    if new_file {
+        let header = serde_json::json!({
+            "v": 1,
+            "kind": "header",
+            "id": session_id,
+            "createdAt": now_ms(),
+            "workspace": workspace.to_string_lossy(),
+            "model": "unknown",
+            "mode": "agent"
+        });
+        crate::security::append_line_no_symlink(&path, &header.to_string())?;
+    }
+    let record = serde_json::json!({
+        "v": 1,
+        "kind": "checkpoint",
+        "seq": seq,
+        "at": now_ms(),
+        "upTo": total_messages,
+        "label": label,
+        "summary": summary
+    });
+    crate::security::append_line_no_symlink(&path, &record.to_string())?;
+    Ok(())
+}
+
+fn count_total_messages(path: &Path) -> usize {
+    let Ok(text) = std::fs::read_to_string(path) else {
+        return 0;
+    };
+    let mut total = 0usize;
+    for line in text.lines() {
+        let Ok(v) = serde_json::from_str::<serde_json::Value>(line.trim()) else {
+            continue;
+        };
+        if v.get("kind").and_then(|k| k.as_str()) == Some("messages") {
+            total += v
+                .get("messages")
+                .and_then(|m| m.as_array())
+                .map(|a| a.len())
+                .unwrap_or(0);
+        }
+    }
+    total
 }
 
 fn count_records(path: &Path) -> Result<usize, String> {

@@ -117,7 +117,7 @@ fn flag_default(cwd: &str) -> Flags {
 
 const TOP_LEVEL_COMMANDS: &[&str] = &[
     "index", "doctor", "team", "board", "update", "browser", "provider", "models", "model",
-    "config", "policy", "review", "setup",
+    "config", "policy", "review", "setup", "mcp", "lsp", "plugin", "server", "connect",
 ];
 
 fn take_value(
@@ -278,14 +278,25 @@ fn parse_command(head: &str, positionals: &[String], flags: &Flags) -> ParseResu
             }
         }
         "index" => {
-            for extra in positionals.iter().skip(1) {
-                match extra.as_str() {
-                    "--status" => {}
-                    "--rebuild" | "--clear" | "--watch" => {}
-                    other => {
-                        return ParseResult::Error(format!(
-                            "unknown index flag \"{other}\" (native: --status only; use champ-ts for --rebuild/--clear/--watch)"
-                        ));
+            if positionals.get(1).is_some_and(|s| s == "search") {
+                let has_query = positionals
+                    .iter()
+                    .skip(2)
+                    .any(|a| a != "--explain");
+                if !has_query {
+                    return ParseResult::Error(
+                        "\"index search\" requires a query string".to_string(),
+                    );
+                }
+            } else {
+                for extra in positionals.iter().skip(1) {
+                    match extra.as_str() {
+                        "--status" | "--rebuild" | "--clear" | "--watch" => {}
+                        other => {
+                            return ParseResult::Error(format!(
+                                "unknown index flag \"{other}\" (expected: --status, --rebuild, --clear, --watch, or search)"
+                            ));
+                        }
                     }
                 }
             }
@@ -747,9 +758,18 @@ pub fn parse_args(argv: &[String], stdin_is_tty: bool, cwd: &str) -> ParseResult
                     }
                 }
             }
-            "--status" | "--rebuild" | "--clear" | "--watch" => {
-                // `champ index` sub-flags (not global options); kept as positionals.
+            "--status" | "--rebuild" | "--clear" | "--watch" | "--read-only" | "--explain"
+            | "--non-interactive" | "--interactive" => {
+                // Subcommand-specific flags kept as positionals.
                 positionals.push(arg);
+            }
+            "--port" | "--host" | "--token" => {
+                let v = match take_value(argv, &mut i, &name, inline) {
+                    Ok(v) => v,
+                    Err(e) => return ParseResult::Error(e),
+                };
+                positionals.push(name);
+                positionals.push(v);
             }
             _ if name.starts_with('-') && name.len() > 1 => {
                 return ParseResult::Error(format!("Unknown option: {name}"));

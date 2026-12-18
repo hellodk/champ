@@ -152,8 +152,8 @@ fn handle_config(
 }
 
 fn handle_index(argv: &[String], cwd: &str) {
+    let ws = PathBuf::from(cwd);
     if argv.iter().any(|a| a == "--clear") {
-        let ws = PathBuf::from(cwd);
         match champ_cli_rs::index_cmd::run_index_clear(&ws) {
             Ok(out) => {
                 print!("{out}");
@@ -165,15 +165,55 @@ fn handle_index(argv: &[String], cwd: &str) {
             }
         }
     }
-    let wants_mutating = argv.iter().any(|a| matches!(a.as_str(), "--rebuild" | "--watch"));
-    if wants_mutating {
-        if use_ts_cli() {
-            forward_ts(argv, cwd);
+    if argv.iter().any(|a| a == "--rebuild") {
+        let rt = tokio::runtime::Runtime::new().expect("tokio runtime");
+        match rt.block_on(champ_cli_rs::index_cmd::run_index_rebuild(&ws)) {
+            Ok(out) => {
+                print!("{out}");
+                std::process::exit(EXIT_OK);
+            }
+            Err(e) => {
+                eprintln!("error: {e}");
+                std::process::exit(EXIT_FAILURE);
+            }
         }
-        eprintln!("champ: index rebuild/watch requires the TypeScript CLI (champ-ts).\n");
-        std::process::exit(1);
     }
-    let ws = PathBuf::from(cwd);
+    if argv.iter().any(|a| a == "--watch") {
+        let rt = tokio::runtime::Runtime::new().expect("tokio runtime");
+        match rt.block_on(champ_cli_rs::index_cmd::run_index_watch(&ws, None)) {
+            Ok(out) => {
+                print!("{out}");
+                std::process::exit(EXIT_OK);
+            }
+            Err(e) => {
+                eprintln!("error: {e}");
+                std::process::exit(EXIT_FAILURE);
+            }
+        }
+    }
+    if argv.get(1).is_some_and(|s| s == "search") {
+        let explain = argv.iter().any(|a| a == "--explain");
+        let query: Vec<&str> = argv
+            .iter()
+            .skip(2)
+            .filter(|a| !a.starts_with('-'))
+            .map(|s| s.as_str())
+            .collect();
+        let q = query.join(" ");
+        let rt = tokio::runtime::Runtime::new().expect("tokio runtime");
+        match rt.block_on(champ_cli_rs::index_search::codebase_search_with_explain(
+            &ws, &q, 8, explain,
+        )) {
+            Ok(out) => {
+                print!("{out}");
+                std::process::exit(EXIT_OK);
+            }
+            Err(e) => {
+                eprintln!("error: {e}");
+                std::process::exit(EXIT_FAILURE);
+            }
+        }
+    }
     match champ_cli_rs::index_cmd::run_index_status(&ws) {
         Ok(out) => {
             print!("{out}");
@@ -190,14 +230,14 @@ fn handle_delegate(argv: &[String], cwd: &str) {
     if use_ts_cli() {
         forward_ts(argv, cwd);
     }
+    let ws = PathBuf::from(cwd);
     match argv.first().map(|s| s.as_str()) {
         Some("setup") => {
-            let (code, out, err) = champ_cli_rs::setup_cmd::run_setup();
+            let (code, out, err) = champ_cli_rs::setup_cmd::run_setup_with_args(argv);
             emit_and_exit(code, out, err);
         }
         Some("doctor") => {
-            let (code, out, err) =
-                champ_cli_rs::doctor_cmd::run_doctor(&PathBuf::from(cwd));
+            let (code, out, err) = champ_cli_rs::doctor_cmd::run_doctor(&ws);
             emit_and_exit(code, out, err);
         }
         Some("provider") => {
@@ -205,15 +245,38 @@ fn handle_delegate(argv: &[String], cwd: &str) {
             emit_and_exit(code, out, err);
         }
         Some("board") => {
-            let (code, out, err) =
-                champ_cli_rs::board_cmd::run_board(&PathBuf::from(cwd), argv);
+            let (code, out, err) = champ_cli_rs::board_cmd::run_board(&ws, argv);
             emit_and_exit(code, out, err);
+        }
+        Some("mcp") => {
+            let (code, out, err) = champ_cli_rs::mcp_client::run_mcp_cli(&ws, argv);
+            emit_and_exit(code, out, err);
+        }
+        Some("lsp") => {
+            let (code, out, err) = champ_cli_rs::lsp_manager::run_lsp_cli(&ws, argv);
+            emit_and_exit(code, out, err);
+        }
+        Some("plugin") => {
+            let (code, out, err) = champ_cli_rs::plugins::run_plugin_cli(&ws, argv);
+            emit_and_exit(code, out, err);
+        }
+        Some("server") => {
+            let defaults = champ_cli_rs::args::Flags {
+                cwd: cwd.to_string(),
+                ..Default::default()
+            };
+            let code = champ_cli_rs::server::run_server_cli(&ws, &defaults, argv);
+            std::process::exit(code);
+        }
+        Some("connect") => {
+            let code = champ_cli_rs::server::run_connect_cli(argv);
+            std::process::exit(code);
         }
         _ => {
             eprintln!(
                 "champ: unknown command (native Rust CLI).\n\
-                 Legacy Ink/LSP stack: install champ-ts (`CHAMP_INSTALL_TS=1` with install.sh) or set CHAMP_USE_TS_CLI=1.\n\
-                 Native: setup, doctor, provider, team, board, index, config, policy, review, sessions, RPC, agent.\n"
+                 Legacy Ink stack: install champ-ts (`CHAMP_INSTALL_TS=1` with install.sh) or set CHAMP_USE_TS_CLI=1.\n\
+                 Native: setup, doctor, provider, team, board, index, config, policy, review, mcp, lsp, plugin, server, connect, sessions, RPC, TUI, agent.\n"
             );
             std::process::exit(1);
         }
