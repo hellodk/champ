@@ -1,5 +1,6 @@
 //! Native Ratatui interactive TUI and line REPL replacing the Node/Ink UI.
 
+use std::collections::HashSet;
 use std::io::{self, BufRead, Write};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -139,13 +140,26 @@ pub enum OverlayModal {
     Settings { cursor: usize },
     Integrations,
     Sessions { cursor: usize },
+    Plan,
+    Details,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ModelChoiceInfo {
+    pub display: String,
+    pub provider: String,
+    pub model: String,
+    pub detail_id: String,
 }
 
 pub enum WorkerEvent {
     Delta(String),
-    ToolStart { name: String, summary: String },
+    Reasoning(String),
+    ToolStart { name: String, summary: String, path: Option<String> },
     ToolResult { name: String, ok: bool, summary: String },
-    ApprovalRequest { description: String, reply: mpsc::Sender<bool> },
+    PlanUpdate(Vec<crate::agent::tools::TodoItem>),
+    ApprovalRequest { tool_name: String, description: String, reply: mpsc::Sender<bool> },
+    AskUserRequest { question: String, options: Vec<String>, reply: mpsc::Sender<Option<String>> },
     TurnFinished {
         ok: bool,
         message: String,
@@ -164,11 +178,40 @@ pub enum WorkerCmd {
     Quit,
 }
 
+pub fn is_always_allow_approval_input(key: KeyEvent) -> bool {
+    matches!(key.code, KeyCode::Char('a') | KeyCode::Char('A'))
+}
+
+fn scan_workspace_pick_files(workspace: &Path) -> Vec<String> {
+    let mut out = Vec::new();
+    for entry in walkdir::WalkDir::new(workspace)
+        .max_depth(4)
+        .into_iter()
+        .filter_entry(|e| {
+            let name = e.file_name().to_str().unwrap_or("");
+            e.depth() == 0 || !matches!(name, ".git" | "node_modules" | "target" | "dist")
+        })
+        .filter_map(|e| e.ok())
+    {
+        if entry.file_type().is_file() {
+            if let Ok(rel) = entry.path().strip_prefix(workspace) {
+                out.push(rel.to_string_lossy().replace('\\', "/"));
+                if out.len() >= 300 {
+                    break;
+                }
+            }
+        }
+    }
+    out.sort();
+    out
+}
+
 pub struct TuiState {
     pub workspace_label: String,
     pub model_label: String,
     pub provider_label: String,
     pub mode_label: String,
+    pub route_label: String,
     pub context_window: usize,
     pub tokens_est: usize,
     pub mcp_summary: String,
@@ -179,31 +222,67 @@ pub struct TuiState {
     pub scroll_from_bottom: u16,
     pub transcript: Vec<TranscriptItem>,
     pub streaming_buf: String,
+    pub reasoning_buf: String,
     pub busy: bool,
     pub tick: usize,
     pub modal: OverlayModal,
-    pub pending_approval: Option<(String, mpsc::Sender<bool>)>,
+    pub show_technical_details: bool,
+    pub pending_approval: Option<(String, String, mpsc::Sender<bool>)>,
+    pub pending_question: Option<(String, Vec<String>, mpsc::Sender<Option<String>>)>,
     pub session_always_approve: bool,
+    pub session_allowed_tools: HashSet<String>,
     pub should_quit: bool,
     pub available_models: Vec<String>,
+    pub model_infos: Vec<ModelChoiceInfo>,
     pub available_sessions: Vec<String>,
+    pub available_skills: Vec<(String, String)>,
+    pub available_files: Vec<String>,
+    pub autocomplete_cursor: usize,
+    pub plan_items: Vec<crate::agent::tools::TodoItem>,
+    pub changed_files: Vec<String>,
 }
 
 impl TuiState {
     pub fn new(workspace: &Path, ctx: &AgentRuntimeContext, theme: TuiTheme) -> Self {
-        let mut models: Vec<String> = list_configured_models()
-            .into_iter()
+        let configured = list_configured_models();
+        let mut models: Vec<String> = configured
+            .iter()
             .map(|m| format!("{}/{}", m.provider, m.model))
+            .collect();
+        let mut model_infos: Vec<ModelChoiceInfo> = configured
+            .iter()
+            .map(|m| ModelChoiceInfo {
+                display: format!("{} · {}", m.provider, m.model),
+                provider: m.provider.clone(),
+                model: m.model.clone(),
+                detail_id: m.endpoint_id.clone(),
+            })
             .collect();
         let current_full = format!("{}/{}", ctx.endpoint.kind.as_str(), ctx.endpoint.model);
         if !models.contains(&current_full) {
             models.insert(0, current_full);
+            model_infos.insert(
+                0,
+                ModelChoiceInfo {
+                    display: format!("{} · {}", ctx.endpoint.kind.as_str(), ctx.endpoint.model),
+                    provider: ctx.endpoint.kind.as_str().to_string(),
+                    model: ctx.endpoint.model.clone(),
+                    detail_id: ctx.endpoint.id.clone(),
+                },
+            );
         }
         let sessions = crate::session::list_sessions(workspace)
             .unwrap_or_default()
             .into_iter()
             .map(|s| s.id)
             .collect();
+        let loaded_skills = crate::skills::load_cli_skills(workspace, false, None);
+        let available_skills = loaded_skills
+            .skills
+            .into_iter()
+            .map(|s| (s.name, s.description))
+            .collect();
+        let available_files = scan_workspace_pick_files(workspace);
 
         let mcp_statuses = ctx.mcp.statuses();
         let mcp_ok = mcp_statuses.iter().filter(|s| s.connected).count();
@@ -229,6 +308,7 @@ impl TuiState {
             model_label: ctx.endpoint.model.clone(),
             provider_label: ctx.endpoint.kind.as_str().to_string(),
             mode_label,
+            route_label: ctx.endpoint.name.clone(),
             context_window: ctx.endpoint.capabilities.context_window,
             tokens_est,
             mcp_summary,
@@ -239,18 +319,134 @@ impl TuiState {
             scroll_from_bottom: 0,
             transcript: vec![TranscriptItem {
                 kind: TranscriptKind::System,
-                text: "Champ native Rust TUI ready. Type a task, or /help, /model, /settings, /mcp, /sessions, /compact, /quit.".into(),
+                text: "Champ native Rust TUI ready. Type a task, or /help, /model, /settings, /mcp, /plan, /details, /rewind, /quit.".into(),
             }],
             streaming_buf: String::new(),
+            reasoning_buf: String::new(),
             busy: false,
             tick: 0,
             modal: OverlayModal::None,
+            show_technical_details: false,
             pending_approval: None,
+            pending_question: None,
             session_always_approve: false,
+            session_allowed_tools: HashSet::new(),
             should_quit: false,
             available_models: models,
+            model_infos,
             available_sessions: sessions,
+            available_skills,
+            available_files,
+            autocomplete_cursor: 0,
+            plan_items: Vec::new(),
+            changed_files: Vec::new(),
         }
+    }
+
+    pub fn list_slash_commands(&self, query: &str) -> Vec<(String, String)> {
+        let mut cmds: Vec<(String, String)> = vec![
+            ("/help".into(), "Show commands & keybindings".into()),
+            ("/model".into(), "Switch model mid-session".into()),
+            ("/mode".into(), "Set permission profile".into()),
+            ("/compact".into(), "Compact context window".into()),
+            ("/session".into(), "Load or list sessions".into()),
+            ("/rewind".into(), "Restore last file + message checkpoint".into()),
+            ("/plan".into(), "Inspect current task plan".into()),
+            ("/details".into(), "Show workspace runtime context".into()),
+            ("/skill".into(), "Activate a skill".into()),
+            ("/skills".into(), "List available skills".into()),
+            ("/mcp".into(), "Inspect MCP servers".into()),
+            ("/lsp".into(), "Inspect LSP status".into()),
+            ("/plugins".into(), "List loaded plugins".into()),
+            ("/jobs".into(), "List background jobs".into()),
+            ("/clear".into(), "Clear conversation".into()),
+            ("/quit".into(), "Exit Champ".into()),
+        ];
+        for (name, desc) in &self.available_skills {
+            let cmd_name = format!("/{}", name.trim_start_matches('/'));
+            cmds.push((cmd_name, format!("Skill: {desc}")));
+        }
+        let q = query.trim().to_ascii_lowercase();
+        if q.is_empty() {
+            return cmds;
+        }
+        cmds.into_iter()
+            .filter(|(c, d)| c.to_ascii_lowercase().contains(&q) || d.to_ascii_lowercase().contains(&q))
+            .collect()
+    }
+
+    pub fn list_at_suggestions(&self, query: &str) -> Vec<String> {
+        let mut items = vec![
+            "@Codebase".to_string(),
+            "@Git".to_string(),
+            "@Web".to_string(),
+            "@Docs".to_string(),
+        ];
+        for f in &self.available_files {
+            items.push(format!("@{f}"));
+        }
+        let q = query.trim_start_matches('@').to_ascii_lowercase();
+        if q.is_empty() {
+            return items.into_iter().take(10).collect();
+        }
+        items
+            .into_iter()
+            .filter(|s| s.to_ascii_lowercase().contains(&q))
+            .take(10)
+            .collect()
+    }
+
+    pub fn active_autocomplete(&self) -> Vec<String> {
+        if self.input.starts_with('/') && !self.input.contains(' ') {
+            return self
+                .list_slash_commands(&self.input)
+                .into_iter()
+                .take(8)
+                .map(|(c, d)| format!("{c}  — {d}"))
+                .collect();
+        }
+        if let Some(last_tok) = self.input[..self.cursor_pos].split_whitespace().last() {
+            if last_tok.starts_with('@') {
+                return self.list_at_suggestions(last_tok);
+            }
+        }
+        Vec::new()
+    }
+
+    pub fn apply_selected_autocomplete(&mut self) -> bool {
+        if self.input.starts_with('/') && !self.input.contains(' ') {
+            let matches = self.list_slash_commands(&self.input);
+            let Some((cmd, _)) = matches.get(self.autocomplete_cursor.min(matches.len().saturating_sub(1))) else {
+                return false;
+            };
+            self.input = format!("{cmd} ");
+            self.cursor_pos = self.input.len();
+            self.autocomplete_cursor = 0;
+            return true;
+        }
+        let prefix_slice = &self.input[..self.cursor_pos];
+        if let Some(at_pos) = prefix_slice.rfind('@') {
+            let valid_boundary = at_pos == 0
+                || prefix_slice[..at_pos]
+                    .chars()
+                    .last()
+                    .is_some_and(char::is_whitespace);
+            if valid_boundary {
+                let token = &prefix_slice[at_pos..];
+                if !token.contains(char::is_whitespace) {
+                    let matches = self.list_at_suggestions(token);
+                    let Some(chosen) = matches.get(self.autocomplete_cursor.min(matches.len().saturating_sub(1))) else {
+                        return false;
+                    };
+                    let replacement = format!("{chosen} ");
+                    self.input.replace_range(at_pos..self.cursor_pos, &replacement);
+                    self.cursor_pos = at_pos + replacement.len();
+                    self.autocomplete_cursor = 0;
+                    return true;
+                }
+            }
+        }
+        false
     }
 
     pub fn push_item(&mut self, kind: TranscriptKind, text: impl Into<String>) {
@@ -267,10 +463,23 @@ impl TuiState {
                 self.streaming_buf.push_str(&chunk);
                 self.scroll_from_bottom = 0;
             }
-            WorkerEvent::ToolStart { name, summary } => {
+            WorkerEvent::Reasoning(chunk) => {
+                self.reasoning_buf.push_str(&chunk);
+            }
+            WorkerEvent::ToolStart { name, summary, path } => {
                 if !self.streaming_buf.is_empty() {
                     let buf = std::mem::take(&mut self.streaming_buf);
                     self.push_item(TranscriptKind::Assistant, buf);
+                }
+                if matches!(
+                    name.as_str(),
+                    "write_file" | "create_file" | "edit_file" | "apply_hunks" | "delete_file"
+                ) {
+                    if let Some(p) = path {
+                        if !self.changed_files.contains(&p) {
+                            self.changed_files.push(p);
+                        }
+                    }
                 }
                 self.push_item(TranscriptKind::Tool, format!("▶ {name} {summary}"));
             }
@@ -286,12 +495,26 @@ impl TuiState {
                     format!("{mark} {name}: {snippet}"),
                 );
             }
-            WorkerEvent::ApprovalRequest { description, reply } => {
-                if self.session_always_approve {
+            WorkerEvent::PlanUpdate(items) => {
+                self.plan_items = items;
+            }
+            WorkerEvent::ApprovalRequest {
+                tool_name,
+                description,
+                reply,
+            } => {
+                if self.session_always_approve || self.session_allowed_tools.contains(&tool_name) {
                     let _ = reply.send(true);
                 } else {
-                    self.pending_approval = Some((description, reply));
+                    self.pending_approval = Some((tool_name, description, reply));
                 }
+            }
+            WorkerEvent::AskUserRequest {
+                question,
+                options,
+                reply,
+            } => {
+                self.pending_question = Some((question, options, reply));
             }
             WorkerEvent::TurnFinished {
                 ok,
@@ -315,6 +538,7 @@ impl TuiState {
                         message,
                     );
                 }
+                self.reasoning_buf.clear();
                 self.busy = false;
                 self.provider_label = provider;
                 self.model_label = model;
@@ -334,23 +558,100 @@ impl TuiState {
         cmd_tx: &mpsc::Sender<WorkerCmd>,
         abort_flag: &Arc<AtomicBool>,
     ) {
-        if let Some((_, reply)) = self.pending_approval.take() {
+        if key.modifiers.contains(KeyModifiers::CONTROL) && matches!(key.code, KeyCode::Char('c') | KeyCode::Char('d')) {
+            if let Some((_, _, reply)) = self.pending_approval.take() {
+                let _ = reply.send(false);
+            }
+            if let Some((_, _, reply)) = self.pending_question.take() {
+                let _ = reply.send(None);
+            }
+            if key.code == KeyCode::Char('d') {
+                abort_flag.store(true, Ordering::SeqCst);
+                self.should_quit = true;
+                let _ = cmd_tx.send(WorkerCmd::Quit);
+                return;
+            }
+            if self.busy {
+                abort_flag.store(true, Ordering::SeqCst);
+                self.push_item(TranscriptKind::System, "Aborting active turn…");
+            } else if self.input.is_empty() {
+                self.should_quit = true;
+                let _ = cmd_tx.send(WorkerCmd::Quit);
+            } else {
+                self.input.clear();
+                self.cursor_pos = 0;
+            }
+            return;
+        }
+
+        if let Some((tool_name, _, reply)) = self.pending_approval.take() {
+            if is_always_allow_approval_input(key) {
+                if !tool_name.is_empty() {
+                    self.session_allowed_tools.insert(tool_name.clone());
+                    let _ = cmd_tx.send(WorkerCmd::Slash(format!("/allow-session {tool_name}")));
+                    self.push_item(
+                        TranscriptKind::System,
+                        format!("Always allowing '{tool_name}' for this session."),
+                    );
+                } else {
+                    self.session_always_approve = true;
+                    self.push_item(
+                        TranscriptKind::System,
+                        "Approved tool call (session allow).",
+                    );
+                }
+                let _ = reply.send(true);
+                return;
+            }
             match key.code {
                 KeyCode::Char('y') | KeyCode::Char('Y') | KeyCode::Enter => {
                     let _ = reply.send(true);
                     self.push_item(TranscriptKind::System, "Approved tool call.");
                 }
-                KeyCode::Char('a') | KeyCode::Char('A') => {
-                    self.session_always_approve = true;
-                    let _ = reply.send(true);
-                    self.push_item(
-                        TranscriptKind::System,
-                        "Approved tool call (auto-approving rest of session).",
-                    );
-                }
                 _ => {
                     let _ = reply.send(false);
                     self.push_item(TranscriptKind::System, "Denied tool call.");
+                }
+            }
+            return;
+        }
+
+        if let Some((q, opts, reply)) = self.pending_question.take() {
+            match key.code {
+                KeyCode::Esc => {
+                    let _ = reply.send(None);
+                    self.push_item(TranscriptKind::System, format!("Dismissed prompt: {q}"));
+                }
+                KeyCode::Enter => {
+                    let ans = self.input.trim().to_string();
+                    self.input.clear();
+                    self.cursor_pos = 0;
+                    let chosen = if ans.is_empty() {
+                        opts.first().cloned()
+                    } else {
+                        Some(ans)
+                    };
+                    self.push_item(
+                        TranscriptKind::System,
+                        format!("Answered '{}': {}", q, chosen.as_deref().unwrap_or("(skipped)")),
+                    );
+                    let _ = reply.send(chosen);
+                }
+                KeyCode::Backspace => {
+                    if self.cursor_pos > 0 && self.cursor_pos <= self.input.len() {
+                        let prev = prev_char_boundary(&self.input, self.cursor_pos);
+                        self.input.drain(prev..self.cursor_pos);
+                        self.cursor_pos = prev;
+                    }
+                    self.pending_question = Some((q, opts, reply));
+                }
+                KeyCode::Char(c) => {
+                    self.input.insert(self.cursor_pos, c);
+                    self.cursor_pos += c.len_utf8();
+                    self.pending_question = Some((q, opts, reply));
+                }
+                _ => {
+                    self.pending_question = Some((q, opts, reply));
                 }
             }
             return;
@@ -386,6 +687,10 @@ impl TuiState {
                     self.modal = OverlayModal::ModelPicker { cursor: 0 };
                     return;
                 }
+                KeyCode::Char('e') => {
+                    self.modal = OverlayModal::Details;
+                    return;
+                }
                 KeyCode::Char('l') => {
                     self.transcript.clear();
                     return;
@@ -394,10 +699,15 @@ impl TuiState {
             }
         }
 
+        let ac_len = self.active_autocomplete().len();
         match key.code {
             KeyCode::F(2) => self.modal = OverlayModal::ModelPicker { cursor: 0 },
             KeyCode::F(3) => self.modal = OverlayModal::Settings { cursor: 0 },
             KeyCode::F(4) => self.modal = OverlayModal::Integrations,
+            KeyCode::F(5) => self.modal = OverlayModal::Plan,
+            KeyCode::Tab if ac_len > 0 => {
+                self.apply_selected_autocomplete();
+            }
             KeyCode::PageUp => {
                 self.scroll_from_bottom = self.scroll_from_bottom.saturating_add(6);
             }
@@ -405,10 +715,20 @@ impl TuiState {
                 self.scroll_from_bottom = self.scroll_from_bottom.saturating_sub(6);
             }
             KeyCode::Up => {
-                self.scroll_from_bottom = self.scroll_from_bottom.saturating_add(1);
+                if ac_len > 0 {
+                    self.autocomplete_cursor = self.autocomplete_cursor.saturating_sub(1);
+                } else {
+                    self.scroll_from_bottom = self.scroll_from_bottom.saturating_add(1);
+                }
             }
             KeyCode::Down => {
-                self.scroll_from_bottom = self.scroll_from_bottom.saturating_sub(1);
+                if ac_len > 0 {
+                    if self.autocomplete_cursor + 1 < ac_len {
+                        self.autocomplete_cursor += 1;
+                    }
+                } else {
+                    self.scroll_from_bottom = self.scroll_from_bottom.saturating_sub(1);
+                }
             }
             KeyCode::Enter => {
                 let text = self.input.trim().to_string();
@@ -447,13 +767,19 @@ impl TuiState {
             KeyCode::Esc => {
                 self.modal = OverlayModal::None;
             }
+            KeyCode::Char('d') | KeyCode::Char('D') => {
+                self.show_technical_details = !self.show_technical_details;
+            }
             KeyCode::Up => match &mut self.modal {
                 OverlayModal::ModelPicker { cursor }
                 | OverlayModal::Settings { cursor }
                 | OverlayModal::Sessions { cursor } => {
                     *cursor = cursor.saturating_sub(1);
                 }
-                OverlayModal::Integrations | OverlayModal::None => {}
+                OverlayModal::Integrations
+                | OverlayModal::Plan
+                | OverlayModal::Details
+                | OverlayModal::None => {}
             },
             KeyCode::Down => match &mut self.modal {
                 OverlayModal::ModelPicker { cursor } => {
@@ -471,7 +797,10 @@ impl TuiState {
                         *cursor += 1;
                     }
                 }
-                OverlayModal::Integrations | OverlayModal::None => {}
+                OverlayModal::Integrations
+                | OverlayModal::Plan
+                | OverlayModal::Details
+                | OverlayModal::None => {}
             },
             KeyCode::Enter => {
                 let current = self.modal.clone();
@@ -541,6 +870,14 @@ impl TuiState {
             self.modal = OverlayModal::Integrations;
             return;
         }
+        if text == "/plan" {
+            self.modal = OverlayModal::Plan;
+            return;
+        }
+        if text == "/details" {
+            self.modal = OverlayModal::Details;
+            return;
+        }
         if text == "/theme" {
             self.theme = self.theme.toggle();
             self.push_item(TranscriptKind::System, format!("Theme: {:?}", self.theme));
@@ -601,17 +938,107 @@ fn next_char_boundary(s: &str, idx: usize) -> usize {
     i
 }
 
+fn truncate_chars(s: &str, max_chars: usize) -> String {
+    if s.chars().count() <= max_chars {
+        return s.to_string();
+    }
+    let keep = max_chars.saturating_sub(1);
+    let mut out: String = s.chars().take(keep).collect();
+    out.push('…');
+    out
+}
+
+fn context_rail_lines<'a>(state: &TuiState) -> Vec<Line<'a>> {
+    let t = state.theme;
+    let pct = if state.context_window > 0 {
+        ((state.tokens_est * 100) / state.context_window).min(100)
+    } else {
+        0
+    };
+    let mut lines = vec![
+        Line::from(vec![
+            Span::styled("Workspace: ", Style::default().fg(t.muted())),
+            Span::styled(state.workspace_label.clone(), Style::default().fg(t.fg()).add_modifier(Modifier::BOLD)),
+        ]),
+        Line::from(vec![
+            Span::styled("Model: ", Style::default().fg(t.muted())),
+            Span::styled(
+                truncate_chars(&format!("{} · {}", state.provider_label, state.model_label), 24),
+                Style::default().fg(t.accent()),
+            ),
+        ]),
+        Line::from(vec![
+            Span::styled("Mode: ", Style::default().fg(t.muted())),
+            Span::styled(state.mode_label.clone(), Style::default().fg(t.warn())),
+        ]),
+        Line::from(vec![
+            Span::styled("Context: ", Style::default().fg(t.muted())),
+            Span::styled(format!("{pct}% ({}t)", state.tokens_est), Style::default().fg(t.fg())),
+        ]),
+        Line::from(vec![
+            Span::styled("MCP: ", Style::default().fg(t.muted())),
+            Span::styled(state.mcp_summary.clone(), Style::default().fg(t.fg())),
+        ]),
+        Line::from(vec![
+            Span::styled("LSP: ", Style::default().fg(t.muted())),
+            Span::styled(state.lsp_summary.clone(), Style::default().fg(t.fg())),
+        ]),
+        Line::from(""),
+        Line::from(Span::styled("Plan", Style::default().fg(t.accent()).add_modifier(Modifier::BOLD))),
+    ];
+    if state.plan_items.is_empty() {
+        lines.push(Line::from(Span::styled(
+            "  (no active plan)",
+            Style::default().fg(t.muted()),
+        )));
+    } else {
+        for item in state.plan_items.iter().take(6) {
+            let icon = match item.status.as_str() {
+                "completed" => "✓",
+                "in_progress" => "▶",
+                _ => "○",
+            };
+            lines.push(Line::from(Span::styled(
+                format!(" {icon} {}", truncate_chars(&item.content, 28)),
+                Style::default().fg(t.fg()),
+            )));
+        }
+    }
+    lines.push(Line::from(""));
+    lines.push(Line::from(Span::styled(
+        "Changed Files",
+        Style::default().fg(t.accent()).add_modifier(Modifier::BOLD),
+    )));
+    if state.changed_files.is_empty() {
+        lines.push(Line::from(Span::styled(
+            "  (none recorded)",
+            Style::default().fg(t.muted()),
+        )));
+    } else {
+        for f in state.changed_files.iter().take(6) {
+            lines.push(Line::from(Span::styled(
+                format!(" • {}", truncate_chars(f, 28)),
+                Style::default().fg(t.fg()),
+            )));
+        }
+    }
+    lines
+}
+
 fn draw_ui(f: &mut Frame, state: &TuiState) {
     let t = state.theme;
     let area = f.area();
     let root_bg = Block::default().style(Style::default().bg(t.bg()).fg(t.fg()));
     f.render_widget(root_bg, area);
 
+    let compact = area.width < 80;
+    let wide = area.width >= 120;
+
     let chunks = Layout::default()
         .direction(Direction::Vertical)
         .constraints([
             Constraint::Length(3),
-            Constraint::Min(6),
+            Constraint::Min(4),
             Constraint::Length(1),
             Constraint::Length(3),
         ])
@@ -622,42 +1049,78 @@ fn draw_ui(f: &mut Frame, state: &TuiState) {
     } else {
         0
     };
-    let header_line = Line::from(vec![
-        Span::styled(
-            " CHAMP ",
-            Style::default()
-                .fg(Color::Black)
-                .bg(t.accent())
-                .add_modifier(Modifier::BOLD),
-        ),
-        Span::raw(" "),
-        Span::styled(
-            format!("{} ", state.workspace_label),
-            Style::default().fg(t.fg()).add_modifier(Modifier::BOLD),
-        ),
-        Span::styled(
-            format!("| {}/{} ", state.provider_label, state.model_label),
-            Style::default().fg(t.accent()),
-        ),
-        Span::styled(
-            format!("| mode:{} ", state.mode_label),
-            Style::default().fg(t.warn()),
-        ),
-        Span::styled(
-            format!("| ctx:{}% ({}/{}) ", ctx_pct, state.tokens_est, state.context_window),
-            Style::default().fg(t.muted()),
-        ),
-        Span::styled(
-            format!("| mcp:{}", state.mcp_summary),
-            Style::default().fg(t.muted()),
-        ),
-    ]);
+    let max_model_chars = if compact { 16 } else { 32 };
+    let header_line = if compact {
+        Line::from(vec![
+            Span::styled(
+                " CHAMP ",
+                Style::default()
+                    .fg(Color::Black)
+                    .bg(t.accent())
+                    .add_modifier(Modifier::BOLD),
+            ),
+            Span::raw(" "),
+            Span::styled(
+                truncate_chars(&state.model_label, max_model_chars),
+                Style::default().fg(t.accent()),
+            ),
+            Span::styled(
+                format!(" | {} | {}%", state.mode_label, ctx_pct),
+                Style::default().fg(t.muted()),
+            ),
+        ])
+    } else {
+        Line::from(vec![
+            Span::styled(
+                " CHAMP ",
+                Style::default()
+                    .fg(Color::Black)
+                    .bg(t.accent())
+                    .add_modifier(Modifier::BOLD),
+            ),
+            Span::raw(" "),
+            Span::styled(
+                format!("{} ", truncate_chars(&state.workspace_label, 20)),
+                Style::default().fg(t.fg()).add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(
+                format!(
+                    "| {}/{} ",
+                    state.provider_label,
+                    truncate_chars(&state.model_label, max_model_chars)
+                ),
+                Style::default().fg(t.accent()),
+            ),
+            Span::styled(
+                format!("| mode:{} ", state.mode_label),
+                Style::default().fg(t.warn()),
+            ),
+            Span::styled(
+                format!("| ctx:{}% ", ctx_pct),
+                Style::default().fg(t.muted()),
+            ),
+            Span::styled(
+                format!("| mcp:{}", state.mcp_summary),
+                Style::default().fg(t.muted()),
+            ),
+        ])
+    };
     let header = Paragraph::new(header_line).block(
         Block::default()
             .borders(Borders::ALL)
             .border_style(Style::default().fg(t.muted())),
     );
     f.render_widget(header, chunks[0]);
+
+    let (chat_area, rail_area) = if wide {
+        let cols = Layout::default()
+            .direction(Direction::Horizontal)
+            .constraints([Constraint::Min(72), Constraint::Length(36)])
+            .split(chunks[1]);
+        (cols[0], Some(cols[1]))
+    } else {
+        (chunks[1], None)
+    };
 
     // Transcript lines
     let mut lines: Vec<Line> = Vec::new();
@@ -684,6 +1147,15 @@ fn draw_ui(f: &mut Frame, state: &TuiState) {
         }
         lines.push(Line::from(""));
     }
+    if !state.reasoning_buf.is_empty() && state.busy {
+        lines.push(Line::from(vec![
+            Span::styled("[thinking] ", Style::default().fg(t.muted())),
+            Span::styled(
+                truncate_chars(&state.reasoning_buf, 120),
+                Style::default().fg(t.muted()),
+            ),
+        ]));
+    }
     if !state.streaming_buf.is_empty() {
         for (i, l) in state.streaming_buf.lines().enumerate() {
             if i == 0 {
@@ -703,7 +1175,7 @@ fn draw_ui(f: &mut Frame, state: &TuiState) {
         }
     }
 
-    let inner_h = chunks[1].height.saturating_sub(2) as usize;
+    let inner_h = chat_area.height.saturating_sub(2) as usize;
     let total_lines = lines.len();
     let max_scroll = total_lines.saturating_sub(inner_h) as u16;
     let scroll_top = max_scroll.saturating_sub(state.scroll_from_bottom.min(max_scroll));
@@ -712,21 +1184,39 @@ fn draw_ui(f: &mut Frame, state: &TuiState) {
         .scroll((scroll_top, 0))
         .block(
             Block::default()
-                .title(" Transcript (PgUp/PgDn scroll) ")
+                .title(if compact { " Chat " } else { " Transcript (PgUp/PgDn scroll) " })
                 .borders(Borders::ALL)
                 .border_style(Style::default().fg(t.muted())),
         );
-    f.render_widget(transcript, chunks[1]);
+    f.render_widget(transcript, chat_area);
+
+    if let Some(ra) = rail_area {
+        let rail = Paragraph::new(context_rail_lines(state))
+            .wrap(Wrap { trim: false })
+            .block(
+                Block::default()
+                    .title(" Workspace Context ")
+                    .borders(Borders::ALL)
+                    .border_style(Style::default().fg(t.accent())),
+            );
+        f.render_widget(rail, ra);
+    }
 
     // Status bar
     let spinner = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧"];
     let status_text = if state.busy {
-        format!(
-            " {} Running… (Ctrl+C to abort) | F2 Models  F3 Settings  F4 MCP/LSP",
-            spinner[state.tick % spinner.len()]
-        )
+        if compact {
+            format!(" {} Running… (Ctrl+C abort)", spinner[state.tick % spinner.len()])
+        } else {
+            format!(
+                " {} Running… (Ctrl+C abort) | F2 Models  F3 Settings  F5 Plan  Ctrl+E Details",
+                spinner[state.tick % spinner.len()]
+            )
+        }
+    } else if compact {
+        " Ready | /help  F2 Models  F5 Plan".into()
     } else {
-        " Ready | F2 Models  F3 Settings  F4 MCP/LSP  /help  /compact  /sessions  /quit".into()
+        " Ready | F2 Models  F3 Settings  F4 MCP  F5 Plan  Ctrl+E Details  /rewind  /quit".into()
     };
     f.render_widget(
         Paragraph::new(status_text).style(Style::default().fg(t.muted())),
@@ -736,22 +1226,51 @@ fn draw_ui(f: &mut Frame, state: &TuiState) {
     // Input box
     let input = Paragraph::new(state.input.as_str()).block(
         Block::default()
-            .title(" Prompt ")
+            .title(" Prompt (/ commands, @ files) ")
             .borders(Borders::ALL)
             .border_style(Style::default().fg(t.accent())),
     );
     f.render_widget(input, chunks[3]);
-    f.set_cursor_position((
-        chunks[3].x + 1 + state.input[..state.cursor_pos].chars().count() as u16,
-        chunks[3].y + 1,
-    ));
+    let cursor_col = chunks[3]
+        .x
+        .saturating_add(1 + state.input[..state.cursor_pos].chars().count() as u16)
+        .min(chunks[3].x.saturating_add(chunks[3].width.saturating_sub(2)));
+    f.set_cursor_position((cursor_col, chunks[3].y + 1));
+
+    // Inline slash / @ autocomplete overlay anchored above prompt
+    let ac_items = state.active_autocomplete();
+    if !ac_items.is_empty() && area.height >= 12 {
+        let h = (ac_items.len() as u16 + 2).min(chunks[1].height.max(4));
+        let popup = Rect::new(
+            chunks[3].x,
+            chunks[3].y.saturating_sub(h),
+            chunks[3].width.min(72),
+            h,
+        );
+        f.render_widget(Clear, popup);
+        let list_items: Vec<ListItem> = ac_items
+            .iter()
+            .enumerate()
+            .map(|(i, s)| {
+                let prefix = if i == state.autocomplete_cursor { "▶ " } else { "  " };
+                ListItem::new(format!("{prefix}{s}"))
+            })
+            .collect();
+        let ac_list = List::new(list_items).block(
+            Block::default()
+                .title(" Suggestions (Tab=Complete) ")
+                .borders(Borders::ALL)
+                .border_style(Style::default().fg(t.accent())),
+        );
+        f.render_widget(ac_list, popup);
+    }
 
     // Modals
-    if let Some((desc, _)) = &state.pending_approval {
-        let popup = centered_rect(70, 35, area);
+    if let Some((tool_name, desc, _)) = &state.pending_approval {
+        let popup = centered_rect(if compact { 92 } else { 70 }, 40, area);
         f.render_widget(Clear, popup);
         let modal = Paragraph::new(format!(
-            "Tool requires approval:\n\n{desc}\n\n[y] Allow once   [a] Always allow this session   [n/Esc] Deny"
+            "Tool '{tool_name}' requires approval:\n\n{desc}\n\n[y] Allow once   [a] Always (session)   [n/Esc] Deny"
         ))
         .wrap(Wrap { trim: false })
         .block(
@@ -764,30 +1283,65 @@ fn draw_ui(f: &mut Frame, state: &TuiState) {
         return;
     }
 
+    if let Some((question, options, _)) = &state.pending_question {
+        let popup = centered_rect(if compact { 92 } else { 70 }, 40, area);
+        f.render_widget(Clear, popup);
+        let opts_line = if options.is_empty() {
+            String::new()
+        } else {
+            format!("\nOptions: {}", options.join(", "))
+        };
+        let modal = Paragraph::new(format!(
+            "{question}{opts_line}\n\nAnswer: {}\n\n[Enter] Submit   [Esc] Dismiss",
+            state.input
+        ))
+        .wrap(Wrap { trim: false })
+        .block(
+            Block::default()
+                .title(" Question from Agent ")
+                .borders(Borders::ALL)
+                .border_style(Style::default().fg(t.accent())),
+        );
+        f.render_widget(modal, popup);
+        return;
+    }
+
     match &state.modal {
         OverlayModal::None => {}
         OverlayModal::ModelPicker { cursor } => {
-            let popup = centered_rect(65, 55, area);
+            let popup = centered_rect(if compact { 90 } else { 65 }, 55, area);
             f.render_widget(Clear, popup);
             let items: Vec<ListItem> = state
-                .available_models
+                .model_infos
                 .iter()
                 .enumerate()
-                .map(|(i, m)| {
+                .map(|(i, info)| {
                     let prefix = if i == *cursor { "▶ " } else { "  " };
-                    ListItem::new(format!("{prefix}{m}"))
+                    let text = if state.show_technical_details {
+                        format!(
+                            "{prefix}[{}] {}",
+                            truncate_chars(&info.detail_id, 20),
+                            truncate_chars(&info.display, (popup.width as usize).saturating_sub(28))
+                        )
+                    } else {
+                        format!(
+                            "{prefix}{}",
+                            truncate_chars(&info.display, (popup.width as usize).saturating_sub(6))
+                        )
+                    };
+                    ListItem::new(text)
                 })
                 .collect();
             let list = List::new(items).block(
                 Block::default()
-                    .title(" Select Model (Enter=Switch, Esc=Close) ")
+                    .title(" Select Model (Enter=Switch, d=Details, Esc=Close) ")
                     .borders(Borders::ALL)
                     .border_style(Style::default().fg(t.accent())),
             );
             f.render_widget(list, popup);
         }
         OverlayModal::Settings { cursor } => {
-            let popup = centered_rect(60, 45, area);
+            let popup = centered_rect(if compact { 90 } else { 60 }, 45, area);
             f.render_widget(Clear, popup);
             let opts = [
                 "Permission Mode: read-only",
@@ -812,7 +1366,7 @@ fn draw_ui(f: &mut Frame, state: &TuiState) {
             f.render_widget(list, popup);
         }
         OverlayModal::Sessions { cursor } => {
-            let popup = centered_rect(65, 55, area);
+            let popup = centered_rect(if compact { 90 } else { 65 }, 55, area);
             f.render_widget(Clear, popup);
             let items: Vec<ListItem> = if state.available_sessions.is_empty() {
                 vec![ListItem::new("  (no saved sessions in .champ/sessions)")]
@@ -823,31 +1377,83 @@ fn draw_ui(f: &mut Frame, state: &TuiState) {
                     .enumerate()
                     .map(|(i, s)| {
                         let prefix = if i == *cursor { "▶ " } else { "  " };
-                        ListItem::new(format!("{prefix}{s}"))
+                        let label = if state.show_technical_details {
+                            format!("{prefix}{s}")
+                        } else {
+                            format!("{prefix}Session #{}", i + 1)
+                        };
+                        ListItem::new(label)
                     })
                     .collect()
             };
             let list = List::new(items).block(
                 Block::default()
-                    .title(" Sessions (Enter=Resume, Esc=Close) ")
+                    .title(" Sessions (Enter=Resume, d=IDs, Esc=Close) ")
                     .borders(Borders::ALL)
                     .border_style(Style::default().fg(t.accent())),
             );
             f.render_widget(list, popup);
         }
         OverlayModal::Integrations => {
-            let popup = centered_rect(70, 50, area);
+            let popup = centered_rect(if compact { 90 } else { 70 }, 50, area);
             f.render_widget(Clear, popup);
-            let info = format!(
-                "MCP Servers: {}\nLSP Servers: {}\nWorkspace: {}\n\nPress Esc to close.",
-                state.mcp_summary, state.lsp_summary, state.workspace_label
-            );
+            let info = if state.show_technical_details {
+                format!(
+                    "MCP Servers: {}\nLSP Servers: {}\nRoute: {}\nWorkspace: {}\n\nPress d for summary, Esc to close.",
+                    state.mcp_summary, state.lsp_summary, state.route_label, state.workspace_label
+                )
+            } else {
+                format!(
+                    "MCP Servers: {}\nLSP Servers: {}\nWorkspace: {}\n\nPress d for details, Esc to close.",
+                    state.mcp_summary, state.lsp_summary, state.workspace_label
+                )
+            };
             let p = Paragraph::new(info).wrap(Wrap { trim: false }).block(
                 Block::default()
                     .title(" Integrations (MCP / LSP) ")
                     .borders(Borders::ALL)
                     .border_style(Style::default().fg(t.accent())),
             );
+            f.render_widget(p, popup);
+        }
+        OverlayModal::Plan => {
+            let popup = centered_rect(if compact { 92 } else { 70 }, 55, area);
+            f.render_widget(Clear, popup);
+            let items: Vec<ListItem> = if state.plan_items.is_empty() {
+                vec![ListItem::new("  No plan items recorded yet (todo_write updates appear here).")]
+            } else {
+                state
+                    .plan_items
+                    .iter()
+                    .map(|item| {
+                        let mark = match item.status.as_str() {
+                            "completed" => "[✓]",
+                            "in_progress" => "[▶]",
+                            _ => "[ ]",
+                        };
+                        ListItem::new(format!("  {mark} {}", item.content))
+                    })
+                    .collect()
+            };
+            let list = List::new(items).block(
+                Block::default()
+                    .title(" Active Plan (Esc=Close) ")
+                    .borders(Borders::ALL)
+                    .border_style(Style::default().fg(t.accent())),
+            );
+            f.render_widget(list, popup);
+        }
+        OverlayModal::Details => {
+            let popup = centered_rect(if compact { 92 } else { 70 }, 65, area);
+            f.render_widget(Clear, popup);
+            let p = Paragraph::new(context_rail_lines(state))
+                .wrap(Wrap { trim: false })
+                .block(
+                    Block::default()
+                        .title(" Workspace Context Details (Esc=Close) ")
+                        .borders(Borders::ALL)
+                        .border_style(Style::default().fg(t.accent())),
+                );
             f.render_widget(p, popup);
         }
     }
@@ -887,6 +1493,9 @@ async fn handle_slash_command(
             "  /mode <read-only|supervised|autonomous>  Switch permission mode",
             "  /compact                        Compact context window now",
             "  /session <id>                   Load/resume saved session",
+            "  /rewind [checkpoint-id]         Restore file checkpoint + conversation turn",
+            "  /plan                           Open task plan modal",
+            "  /details                        Open workspace context drawer",
             "  /skill <name>                   Inject skill instructions",
             "  /skills                         List available skills",
             "  /mcp                            Show MCP servers & tool counts",
@@ -897,6 +1506,27 @@ async fn handle_slash_command(
             "  /quit                           Exit",
         ]
         .join("\n"),
+        "/rewind" => {
+            let cp = if arg.is_empty() { None } else { Some(arg) };
+            match ctx.rewind_last_turn(cp) {
+                Ok(files) => {
+                    if files.is_empty() {
+                        "Rewound conversation turn cleanly.".into()
+                    } else {
+                        format!("Rewound turn and restored: {}", files.join(", "))
+                    }
+                }
+                Err(e) => format!("rewind failed: {e}"),
+            }
+        }
+        "/allow-session" => {
+            if arg.is_empty() {
+                "usage: /allow-session <tool>".into()
+            } else {
+                ctx.allow_tool_for_session(arg);
+                format!("Session allow rule added for {arg}")
+            }
+        }
         "/model" => {
             if arg.is_empty() {
                 let models = list_configured_models();
@@ -1011,7 +1641,21 @@ async fn handle_slash_command(
             ctx.reset_conversation();
             "Cleared conversation history.".into()
         }
-        other => format!("Unknown command: {other} (try /help)"),
+        other => {
+            let skill_name = other.trim_start_matches('/');
+            if let Some(sk) = crate::skills::resolve_skill(&ctx.workspace, skill_name, false) {
+                if !sk.allowed_tools.is_empty() {
+                    ctx.allowed_tools = Some(sk.allowed_tools);
+                }
+                ctx.messages.push(serde_json::json!({
+                    "role": "system",
+                    "content": format!("Active skill /{}:\n{}", sk.name, sk.body)
+                }));
+                format!("Activated skill /{}", sk.name)
+            } else {
+                format!("Unknown command: {other} (try /help)")
+            }
+        }
     }
 }
 
@@ -1101,12 +1745,23 @@ pub fn run_tui_sync(workspace: &Path, flags: &Flags) -> i32 {
                                 let _ = tx.send(WorkerEvent::Delta(chunk.to_string()));
                             }
                         })),
+                        on_reasoning: Some(Box::new({
+                            let tx = ev_tx.clone();
+                            move |chunk| {
+                                let _ = tx.send(WorkerEvent::Reasoning(chunk.to_string()));
+                            }
+                        })),
                         on_tool_start: Some(Box::new({
                             let tx = ev_tx.clone();
                             move |_, name, args| {
+                                let path = args
+                                    .get("path")
+                                    .and_then(|v| v.as_str())
+                                    .map(str::to_string);
                                 let _ = tx.send(WorkerEvent::ToolStart {
                                     name: name.to_string(),
                                     summary: args.to_string(),
+                                    path,
                                 });
                             }
                         })),
@@ -1120,11 +1775,35 @@ pub fn run_tui_sync(workspace: &Path, flags: &Flags) -> i32 {
                                 });
                             }
                         })),
+                        on_plan: Some(Box::new({
+                            let tx = ev_tx.clone();
+                            move |items| {
+                                let _ = tx.send(WorkerEvent::PlanUpdate(items.to_vec()));
+                            }
+                        })),
+                        on_ask_user: Some(Box::new({
+                            let tx = ev_tx.clone();
+                            move |question, options| {
+                                let (rtx, rrx) = mpsc::channel();
+                                let _ = tx.send(WorkerEvent::AskUserRequest {
+                                    question: question.to_string(),
+                                    options: options.to_vec(),
+                                    reply: rtx,
+                                });
+                                rrx.recv().unwrap_or(None)
+                            }
+                        })),
                         approve: Some(Box::new({
                             let tx = ev_tx.clone();
                             move |desc| {
+                                let tool_name = desc
+                                    .strip_prefix("Allow ")
+                                    .and_then(|s| s.split_whitespace().next())
+                                    .unwrap_or("")
+                                    .to_string();
                                 let (rtx, rrx) = mpsc::channel();
                                 let _ = tx.send(WorkerEvent::ApprovalRequest {
+                                    tool_name,
                                     description: desc.to_string(),
                                     reply: rtx,
                                 });
@@ -1366,6 +2045,179 @@ mod tests {
         });
         assert!(!st.busy);
         assert_eq!(st.model_label, "qwen2.5");
+        let _ = std::fs::remove_dir_all(&ws);
+    }
+
+    #[tokio::test]
+    async fn tui_supports_session_allow_skills_files_plan_and_responsive_breakpoints() {
+        use ratatui::backend::TestBackend;
+
+        let ws = std::env::temp_dir().join(format!("champ-tui-ux-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&ws);
+        std::fs::create_dir_all(ws.join(".champ/skills")).unwrap();
+        std::fs::write(
+            ws.join(".champ/skills/deploy.md"),
+            "---\nname: deploy\ndescription: Deploy workflow\n---\nRun checks.",
+        )
+        .unwrap();
+        std::fs::create_dir_all(ws.join("src")).unwrap();
+        std::fs::write(ws.join("src/auth_token.rs"), "pub fn ok() {}\n").unwrap();
+
+        let ep = crate::agent::llm::LlmEndpoint {
+            id: "internal-ep-999".into(),
+            name: "Ollama".into(),
+            kind: ProviderKind::Ollama,
+            base_url: "http://127.0.0.1:11434".into(),
+            model: "very-long-qwen2.5-coder-32b-instruct-model-name".into(),
+            api_key: None,
+            capabilities: detect_capabilities(
+                ProviderKind::Ollama,
+                "very-long-qwen2.5-coder-32b-instruct-model-name",
+                None,
+            ),
+        };
+        let ctx = AgentRuntimeContext::new(&ws, ep, false, false).await;
+        let mut st = TuiState::new(&ws, &ctx, TuiTheme::Dark);
+        let (tx, rx) = mpsc::channel();
+        let abort = Arc::new(AtomicBool::new(false));
+
+        // 1. Dynamic /skill autocomplete & Tab completion
+        assert!(st.list_slash_commands("/depl").iter().any(|(c, _)| c == "/deploy"));
+        st.input = "/depl".into();
+        st.cursor_pos = st.input.len();
+        assert!(st.apply_selected_autocomplete());
+        assert_eq!(st.input, "/deploy ");
+
+        // 2. @ workspace file picker
+        let at_hits = st.list_at_suggestions("@auth_tok");
+        assert!(at_hits.iter().any(|s| s == "@src/auth_token.rs"));
+
+        // 3. [a] Always (session) per-tool approval rule
+        let (rtx, rrx) = mpsc::channel();
+        st.apply_worker_event(WorkerEvent::ApprovalRequest {
+            tool_name: "write_file".into(),
+            description: "Allow write_file".into(),
+            reply: rtx,
+        });
+        assert!(is_always_allow_approval_input(KeyEvent::from(KeyCode::Char('a'))));
+        st.handle_key(KeyEvent::from(KeyCode::Char('a')), &tx, &abort);
+        assert_eq!(rrx.recv().unwrap(), true);
+        assert!(st.session_allowed_tools.contains("write_file"));
+        assert!(matches!(rx.try_recv().unwrap(), WorkerCmd::Slash(s) if s == "/allow-session write_file"));
+
+        // 4. PlanUpdate preserved even when ToolStart/ToolResult events arrive afterward
+        st.apply_worker_event(WorkerEvent::PlanUpdate(vec![crate::agent::tools::TodoItem {
+            id: "1".into(),
+            content: "Migrate workspace rail".into(),
+            status: "completed".into(),
+        }]));
+        st.apply_worker_event(WorkerEvent::ToolStart {
+            name: "edit_file".into(),
+            summary: "{}".into(),
+            path: Some("src/auth_token.rs".into()),
+        });
+        assert_eq!(st.plan_items.len(), 1);
+        assert_eq!(st.plan_items[0].content, "Migrate workspace rail");
+        assert_eq!(st.changed_files, vec!["src/auth_token.rs".to_string()]);
+
+        // 5. Render across breakpoints (60, 80, 100, 120, 140) and short height (80x16)
+        let buffer_text = |term: &Terminal<TestBackend>| -> String {
+            let buf = term.backend().buffer();
+            let mut s = String::new();
+            for y in 0..buf.area.height {
+                for x in 0..buf.area.width {
+                    s.push_str(buf[(x, y)].symbol());
+                }
+                s.push('\n');
+            }
+            s
+        };
+
+        for (w, h, expect_rail) in [
+            (60u16, 20u16, false),
+            (80, 24, false),
+            (80, 16, false),
+            (100, 30, false),
+            (120, 35, true),
+            (140, 35, true),
+        ] {
+            let mut term = Terminal::new(TestBackend::new(w, h)).unwrap();
+            term.draw(|f| draw_ui(f, &st)).unwrap();
+            let text = buffer_text(&term);
+            assert_eq!(
+                text.contains("Workspace Context"),
+                expect_rail,
+                "width={w} height={h} rail mismatch"
+            );
+            assert!(!text.contains("internal-ep-999"));
+        }
+
+        // Default ModelPicker hides internal endpoint IDs until 'd' toggles details
+        st.modal = OverlayModal::ModelPicker { cursor: 0 };
+        let mut term_mp = Terminal::new(TestBackend::new(100, 30)).unwrap();
+        term_mp.draw(|f| draw_ui(f, &st)).unwrap();
+        let hidden = buffer_text(&term_mp);
+        assert!(!hidden.contains("internal-ep-999"));
+        st.handle_key(KeyEvent::from(KeyCode::Char('d')), &tx, &abort);
+        term_mp.draw(|f| draw_ui(f, &st)).unwrap();
+        let shown = buffer_text(&term_mp);
+        assert!(shown.contains("internal-ep-999"));
+
+        let _ = std::fs::remove_dir_all(&ws);
+    }
+
+    #[tokio::test]
+    async fn tui_worker_cancellation_stress_handles_ctrl_c_during_streaming_and_approval() {
+        let ws = std::env::temp_dir().join(format!("champ-tui-cancel-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&ws);
+        std::fs::create_dir_all(&ws).unwrap();
+        let ep = crate::agent::llm::LlmEndpoint {
+            id: "ep".into(),
+            name: "Ollama".into(),
+            kind: ProviderKind::Ollama,
+            base_url: "http://127.0.0.1:11434".into(),
+            model: "llama3.2".into(),
+            api_key: None,
+            capabilities: detect_capabilities(ProviderKind::Ollama, "llama3.2", None),
+        };
+        let ctx = AgentRuntimeContext::new(&ws, ep, false, false).await;
+        let mut st = TuiState::new(&ws, &ctx, TuiTheme::Dark);
+        let (tx, _rx) = mpsc::channel();
+        let abort = Arc::new(AtomicBool::new(false));
+        let ctrl_c = KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL);
+
+        // 1. Ctrl+C during active streaming deltas sets abort_flag immediately
+        for cycle in 0..10 {
+            abort.store(false, Ordering::SeqCst);
+            st.submit_text(&format!("prompt {cycle}"), &tx, &abort);
+            st.apply_worker_event(WorkerEvent::Delta("streaming token ".into()));
+            assert!(st.busy);
+            st.handle_key(ctrl_c, &tx, &abort);
+            assert!(abort.load(Ordering::SeqCst));
+            st.apply_worker_event(WorkerEvent::TurnFinished {
+                ok: false,
+                message: "Turn cancelled.".into(),
+                provider: "ollama".into(),
+                model: "llama3.2".into(),
+                context_window: 128_000,
+                tokens_est: 100,
+                mode_label: "supervised".into(),
+            });
+            assert!(!st.busy);
+        }
+
+        // 2. Ctrl+C while pending_approval modal is active BOTH denies reply AND sets abort_flag
+        abort.store(false, Ordering::SeqCst);
+        st.submit_text("needs tool", &tx, &abort);
+        let (rtx, rrx) = mpsc::channel();
+        st.apply_worker_event(WorkerEvent::ApprovalRequest {
+            tool_name: "run_terminal_cmd".into(),
+            description: "Allow shell?".into(),
+            reply: rtx,
+        });
+        st.handle_key(ctrl_c, &tx, &abort);
+        assert_eq!(rrx.recv().unwrap(), false);
+        assert!(abort.load(Ordering::SeqCst));
         let _ = std::fs::remove_dir_all(&ws);
     }
 }

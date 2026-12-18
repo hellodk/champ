@@ -1586,4 +1586,42 @@ mod tests {
         std::env::remove_var("CHAMP_HOME");
         let _ = fs::remove_dir_all(home);
     }
+
+    #[test]
+    fn doctor_export_redact_and_scrub_dry_run() {
+        let _guard = crate::security::TEST_ENV_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let (home, ws) = tmp_ws("doctor-export-scrub");
+        let path = home.join(".champ").join("config.yaml");
+        std::env::set_var("CHAMP_HOME", &home);
+        std::env::set_var("CHAMP_CONFIG", &path);
+        fs::write(
+            &path,
+            "provider: ollama\nproviders:\n  ollama:\n    apiKey: super-secret-key-123\n    baseUrl: http://localhost:11434\n    model: llama3\n",
+        )
+        .unwrap();
+
+        let (code_doc, out_doc, _) = run_config(&ws, ConfigCommand::Doctor);
+        assert_eq!(code_doc, 0, "{out_doc}");
+        assert!(out_doc.contains("config.yaml"));
+
+        let (code_no_redact, _, err_no_redact) =
+            run_config(&ws, ConfigCommand::Export { redact: false });
+        assert_eq!(code_no_redact, 2);
+        assert!(err_no_redact.contains("--redact"));
+
+        let (code_exp, out_exp, _) = run_config(&ws, ConfigCommand::Export { redact: true });
+        assert_eq!(code_exp, 0);
+        assert!(!out_exp.contains("super-secret-key-123"));
+
+        let (code_scrub, out_scrub, _) =
+            run_config(&ws, ConfigCommand::ScrubSecrets { dry_run: true });
+        assert_eq!(code_scrub, 0);
+        assert!(out_scrub.contains("scrub") || out_scrub.contains("secret"));
+
+        std::env::remove_var("CHAMP_CONFIG");
+        std::env::remove_var("CHAMP_HOME");
+        let _ = fs::remove_dir_all(home);
+    }
 }

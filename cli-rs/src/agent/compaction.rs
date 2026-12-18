@@ -34,15 +34,24 @@ pub fn compaction_ratio() -> f64 {
         .ok()
         .and_then(|s| s.parse::<f64>().ok())
         .filter(|&r| r > 0.2 && r <= 0.98)
-        .unwrap_or(0.80)
+        .unwrap_or(0.85)
 }
 
-pub fn needs_compaction(messages: &[Value], context_window: usize) -> bool {
+pub fn needs_compaction_with_ratio(
+    messages: &[Value],
+    context_window: usize,
+    ratio: f64,
+) -> bool {
     if messages.len() <= MIN_KEEP_TAIL + 2 {
         return false;
     }
-    let budget = ((context_window as f64) * compaction_ratio()) as usize;
+    let effective_ratio = ratio.clamp(0.25, 0.98);
+    let budget = ((context_window as f64) * effective_ratio) as usize;
     estimate_messages_tokens(messages) > budget
+}
+
+pub fn needs_compaction(messages: &[Value], context_window: usize) -> bool {
+    needs_compaction_with_ratio(messages, context_window, compaction_ratio())
 }
 
 fn slice_preserving_tail(text: &str, limit: usize) -> String {
@@ -165,8 +174,29 @@ pub async fn compact_messages(
     session_id: Option<&str>,
     force: bool,
 ) -> CompactionReport {
+    compact_messages_with_options(
+        ep,
+        messages,
+        workspace,
+        session_id,
+        force,
+        compaction_ratio(),
+        None,
+    )
+    .await
+}
+
+pub async fn compact_messages_with_options(
+    ep: &LlmEndpoint,
+    messages: &mut Vec<Value>,
+    workspace: Option<&Path>,
+    session_id: Option<&str>,
+    force: bool,
+    ratio: f64,
+    abort: Option<&std::sync::atomic::AtomicBool>,
+) -> CompactionReport {
     let tokens_before = estimate_messages_tokens(messages);
-    if !force && !needs_compaction(messages, ep.capabilities.context_window) {
+    if !force && !needs_compaction_with_ratio(messages, ep.capabilities.context_window, ratio) {
         return CompactionReport {
             compacted: false,
             dropped_count: 0,
@@ -203,8 +233,8 @@ pub async fn compact_messages(
     let mut dropped = prior_summaries;
     dropped.extend(messages[first_non_system..split].iter().cloned());
     let dropped_count = dropped.len();
-    let prompt_budget = ((ep.capabilities.context_window as f64 * 0.2) as usize * 4)
-        .clamp(256, MAX_PROMPT_CHARS);
+    let prompt_budget =
+        ((ep.capabilities.context_window as f64 * 0.2) as usize * 4).clamp(256, MAX_PROMPT_CHARS);
     let prompt = build_summariser_prompt(&dropped, prompt_budget);
 
     let summary = match llm::chat_stream(
@@ -212,7 +242,7 @@ pub async fn compact_messages(
         &[json!({ "role": "user", "content": prompt })],
         &[],
         None,
-        None,
+        abort,
     )
     .await
     {
@@ -288,5 +318,30 @@ mod tests {
         assert_eq!(msgs[1]["role"], "system");
         assert!(msgs[1]["content"].as_str().unwrap().contains("Compacted conversation summary"));
         assert_eq!(msgs.last().unwrap()["role"], "tool");
+    }
+
+    #[tokio::test]
+    async fn compaction_falls_back_cleanly_when_summary_is_aborted() {
+        let ep = LlmEndpoint {
+            id: "test".into(),
+            name: "test".into(),
+            kind: ProviderKind::Ollama,
+            base_url: "http://127.0.0.1:9".into(),
+            model: "llama3.2".into(),
+            api_key: None,
+            capabilities: detect_capabilities(ProviderKind::Ollama, "llama3.2", None),
+        };
+        let mut msgs = vec![json!({"role": "system", "content": "sys"})];
+        for i in 0..8 {
+            msgs.push(json!({"role": "user", "content": format!("turn {i} {}", "z".repeat(300))}));
+            msgs.push(json!({"role": "assistant", "content": format!("reply {i}")}));
+        }
+        let abort = std::sync::atomic::AtomicBool::new(true);
+        let report =
+            compact_messages_with_options(&ep, &mut msgs, None, None, true, 0.85, Some(&abort))
+                .await;
+        assert!(report.compacted);
+        assert!(report.summary.contains("Compacted"));
+        assert_eq!(msgs[0]["content"], "sys");
     }
 }

@@ -180,6 +180,26 @@ enum SendErr {
     Fatal(String),
 }
 
+pub fn build_openai_request(
+    ep: &LlmEndpoint,
+    messages: &[Value],
+    tools: &[Value],
+    stream: bool,
+) -> Value {
+    let mut payload = json!({
+        "model": ep.model,
+        "messages": messages,
+        "stream": stream
+    });
+    if stream {
+        payload["stream_options"] = json!({ "include_usage": true });
+    }
+    if ep.capabilities.supports_tools && !tools.is_empty() {
+        payload["tools"] = Value::Array(tools.to_vec());
+    }
+    payload
+}
+
 async fn send_openai(
     client: &Client,
     ep: &LlmEndpoint,
@@ -195,14 +215,7 @@ async fn send_openai(
         format!("{trimmed_base}/v1/chat/completions")
     };
     let stream = ep.capabilities.supports_streaming;
-    let mut payload = json!({
-        "model": ep.model,
-        "messages": messages,
-        "stream": stream
-    });
-    if ep.capabilities.supports_tools && !tools.is_empty() {
-        payload["tools"] = Value::Array(tools.to_vec());
-    }
+    let payload = build_openai_request(ep, messages, tools, stream);
     let mut req = client.post(&url).json(&payload);
     if let Some(key) = &ep.api_key {
         if !key.is_empty() {
@@ -526,7 +539,7 @@ pub fn build_anthropic_request(
         }
     }
 
-    let anth_tools: Vec<Value> = tools
+    let mut anth_tools: Vec<Value> = tools
         .iter()
         .filter_map(|t| {
             let f = t.get("function")?;
@@ -537,6 +550,9 @@ pub fn build_anthropic_request(
             }))
         })
         .collect();
+    if let Some(last) = anth_tools.last_mut().and_then(|v| v.as_object_mut()) {
+        last.insert("cache_control".into(), json!({ "type": "ephemeral" }));
+    }
 
     let mut body = json!({
         "model": ep.model,
@@ -545,7 +561,11 @@ pub fn build_anthropic_request(
         "stream": stream
     });
     if !system_parts.is_empty() {
-        body["system"] = Value::String(system_parts.join("\n\n"));
+        body["system"] = json!([{
+            "type": "text",
+            "text": system_parts.join("\n\n"),
+            "cache_control": { "type": "ephemeral" }
+        }]);
     }
     if ep.capabilities.supports_tools && !anth_tools.is_empty() {
         body["tools"] = Value::Array(anth_tools);
@@ -1171,9 +1191,37 @@ mod tests {
             }),
             json!({"role": "tool", "tool_call_id": "c1", "content": "ok"}),
         ];
-        let req = build_anthropic_request(&ep, &msgs, &[], false);
-        assert_eq!(req["system"], "sys");
+        let tools = vec![json!({
+            "type": "function",
+            "function": {
+                "name": "read_file",
+                "description": "Read a file",
+                "parameters": { "type": "object", "properties": { "path": { "type": "string" } } }
+            }
+        })];
+        let oai_req = build_openai_request(&ep, &msgs, &tools, true);
+        assert_eq!(oai_req["stream_options"]["include_usage"], true);
+
+        let msgs_multi = vec![
+            json!({"role": "system", "content": "sys"}),
+            json!({"role": "user", "content": "hi"}),
+            json!({
+                "role": "assistant",
+                "content": null,
+                "tool_calls": [
+                    {"id": "c1", "type": "function", "function": {"name": "read_file", "arguments": "{\"path\":\"x\"}"}},
+                    {"id": "c2", "type": "function", "function": {"name": "read_file", "arguments": "{\"path\":\"y\"}"}}
+                ]
+            }),
+            json!({"role": "tool", "tool_call_id": "c1", "content": "ok1"}),
+            json!({"role": "tool", "tool_call_id": "c2", "content": "ok2"}),
+        ];
+        let req = build_anthropic_request(&ep, &msgs_multi, &tools, false);
+        assert_eq!(req["system"][0]["text"], "sys");
+        assert_eq!(req["system"][0]["cache_control"]["type"], "ephemeral");
+        assert_eq!(req["tools"][0]["cache_control"]["type"], "ephemeral");
         assert_eq!(req["messages"][2]["content"][0]["type"], "tool_result");
+        assert_eq!(req["messages"][2]["content"].as_array().unwrap().len(), 2);
 
         let resp = parse_anthropic_json(
             &json!({
@@ -1189,8 +1237,9 @@ mod tests {
         assert_eq!(resp.content, "Sure");
         assert_eq!(resp.tool_calls[0].name, "git_status");
 
-        let gem_req = build_gemini_request(&ep, &msgs, &[]);
+        let gem_req = build_gemini_request(&ep, &msgs_multi, &tools);
         assert_eq!(gem_req["systemInstruction"]["parts"][0]["text"], "sys");
+        assert_eq!(gem_req["contents"][2]["parts"].as_array().unwrap().len(), 2);
         let gem_resp = parse_gemini_chunk(
             &json!({
                 "candidates": [{

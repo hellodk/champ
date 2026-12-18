@@ -31,8 +31,12 @@ pub const SENSITIVE_ENV_VARS: &[&str] = &[
     "NPM_TOKEN",
 ];
 
-fn trust_store_path() -> PathBuf {
-    champ_home().join(".champ").join("trusted-workspaces.json")
+fn trust_store_path_with_home(home_override: Option<&Path>) -> PathBuf {
+    home_override
+        .map(|p| p.to_path_buf())
+        .unwrap_or_else(champ_home)
+        .join(".champ")
+        .join("trusted-workspaces.json")
 }
 
 fn canonical_ws_key(workspace: &Path) -> String {
@@ -43,7 +47,7 @@ fn canonical_ws_key(workspace: &Path) -> String {
         .into_owned()
 }
 
-pub fn is_workspace_trusted(workspace: &Path) -> bool {
+pub fn is_workspace_trusted_with_home(workspace: &Path, home_override: Option<&Path>) -> bool {
     if std::env::var("CHAMP_TRUST_WORKSPACE")
         .ok()
         .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"))
@@ -51,7 +55,7 @@ pub fn is_workspace_trusted(workspace: &Path) -> bool {
         return true;
     }
     let key = canonical_ws_key(workspace);
-    let path = trust_store_path();
+    let path = trust_store_path_with_home(home_override);
     let Ok(raw) = fs::read_to_string(&path) else {
         return false;
     };
@@ -64,9 +68,13 @@ pub fn is_workspace_trusted(workspace: &Path) -> bool {
         .any(|entry| entry == key)
 }
 
+pub fn is_workspace_trusted(workspace: &Path) -> bool {
+    is_workspace_trusted_with_home(workspace, None)
+}
+
 pub fn trust_workspace(workspace: &Path) -> Result<(), String> {
     let key = canonical_ws_key(workspace);
-    let path = trust_store_path();
+    let path = trust_store_path_with_home(None);
     let mut set: HashSet<String> = fs::read_to_string(&path)
         .ok()
         .and_then(|raw| serde_json::from_str::<Value>(&raw).ok())

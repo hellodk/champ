@@ -56,6 +56,148 @@ pub struct TeamRunState {
     pub files_changed: Vec<String>,
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct TeamRunOptions {
+    pub apply_worktree_diff: bool,
+    pub preserve_worktree: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WorktreeTeardownResult {
+    pub applied_diff: bool,
+    pub preserved_path: Option<std::path::PathBuf>,
+    pub message: String,
+}
+
+fn run_git_sync(cwd: &Path, args: &[&str]) -> Result<std::process::Output, String> {
+    let mut cmd = std::process::Command::new("git");
+    cmd.args(args).current_dir(cwd);
+    crate::security::strip_sensitive_env_std(&mut cmd);
+    cmd.output().map_err(|e| format!("git {}: {e}", args.join(" ")))
+}
+
+pub fn create_agent_worktree(
+    parent_ws: &Path,
+    agent_id: &str,
+) -> Result<(std::path::PathBuf, String), String> {
+    if !crate::session::is_valid_session_id(agent_id) {
+        return Err(format!("invalid agent id for worktree: {agent_id}"));
+    }
+    let worktree_root = parent_ws.join(".champ").join("worktrees");
+    fs::create_dir_all(&worktree_root).map_err(|e| e.to_string())?;
+    let suffix = crate::security::random_hex(4);
+    let wt_path = worktree_root.join(format!("{agent_id}-{suffix}"));
+    let branch = format!("champ/team-{agent_id}-{suffix}");
+    let out = run_git_sync(
+        parent_ws,
+        &[
+            "worktree",
+            "add",
+            "-b",
+            &branch,
+            &wt_path.to_string_lossy(),
+            "HEAD",
+        ],
+    )?;
+    if !out.status.success() {
+        return Err(format!(
+            "git worktree add failed: {}",
+            String::from_utf8_lossy(&out.stderr).trim()
+        ));
+    }
+    Ok((wt_path, branch))
+}
+
+pub fn teardown_agent_worktree(
+    parent_ws: &Path,
+    worktree_dir: &Path,
+    branch: Option<&str>,
+    options: TeamRunOptions,
+) -> Result<WorktreeTeardownResult, String> {
+    let mut applied_diff = false;
+    if options.apply_worktree_diff {
+        let add_out = run_git_sync(worktree_dir, &["add", "-A"])?;
+        if !add_out.status.success() {
+            return Err(format!(
+                "git add -A failed in worktree {}: {}",
+                worktree_dir.display(),
+                String::from_utf8_lossy(&add_out.stderr).trim()
+            ));
+        }
+        let diff_out = run_git_sync(worktree_dir, &["diff", "--cached", "--binary", "HEAD"])?;
+        if !diff_out.status.success() {
+            return Err(format!(
+                "git diff failed in worktree {}: {}",
+                worktree_dir.display(),
+                String::from_utf8_lossy(&diff_out.stderr).trim()
+            ));
+        }
+        if !diff_out.stdout.is_empty() {
+            let patch_path = parent_ws
+                .join(".champ")
+                .join("worktrees")
+                .join(format!("patch-{}.diff", crate::security::random_hex(6)));
+            crate::security::write_atomic_secure(&patch_path, &diff_out.stdout, true)?;
+            let check = run_git_sync(
+                parent_ws,
+                &["apply", "--check", &patch_path.to_string_lossy()],
+            )?;
+            if !check.status.success() {
+                let stderr = String::from_utf8_lossy(&check.stderr).trim().to_string();
+                let _ = fs::remove_file(&patch_path);
+                return Err(format!(
+                    "conflict applying worktree diff (worktree preserved at {}): {stderr}",
+                    worktree_dir.display()
+                ));
+            }
+            let apply = run_git_sync(parent_ws, &["apply", &patch_path.to_string_lossy()])?;
+            let _ = fs::remove_file(&patch_path);
+            if !apply.status.success() {
+                return Err(format!(
+                    "git apply failed (worktree preserved at {}): {}",
+                    worktree_dir.display(),
+                    String::from_utf8_lossy(&apply.stderr).trim()
+                ));
+            }
+            applied_diff = true;
+        }
+    }
+
+    if options.preserve_worktree {
+        return Ok(WorktreeTeardownResult {
+            applied_diff,
+            preserved_path: Some(worktree_dir.to_path_buf()),
+            message: format!(
+                "preserved worktree at {}{}",
+                worktree_dir.display(),
+                if applied_diff { " (diff applied)" } else { "" }
+            ),
+        });
+    }
+
+    let _ = run_git_sync(
+        parent_ws,
+        &[
+            "worktree",
+            "remove",
+            "--force",
+            &worktree_dir.to_string_lossy(),
+        ],
+    );
+    if let Some(br) = branch {
+        let _ = run_git_sync(parent_ws, &["branch", "-D", br]);
+    }
+    Ok(WorktreeTeardownResult {
+        applied_diff,
+        preserved_path: None,
+        message: if applied_diff {
+            "applied worktree diff and removed worktree".into()
+        } else {
+            "removed temporary worktree".into()
+        },
+    })
+}
+
 #[derive(Debug, Clone)]
 pub struct TeamSummary {
     pub name: String,
@@ -166,6 +308,17 @@ pub async fn run_team(
     task: &str,
     yes: bool,
 ) -> Result<(i32, String, String), String> {
+    run_team_with_options(workspace, team_name, task, yes, TeamRunOptions::default(), None).await
+}
+
+pub async fn run_team_with_options(
+    workspace: &Path,
+    team_name: &str,
+    task: &str,
+    yes: bool,
+    options: TeamRunOptions,
+    abort: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
+) -> Result<(i32, String, String), String> {
     let team = load_team(workspace, team_name)?;
     let file_ownership = build_file_ownership(&team);
     let groups = compute_execution_groups(&team.agents);
@@ -202,60 +355,133 @@ pub async fn run_team(
 
     let mut stdout = String::new();
     let mut total_tokens = 0u64;
+    let mut files_changed = Vec::new();
     let mut failed = false;
+    let mut cancelled = false;
+    let isolate_worktrees = (options.apply_worktree_diff || options.preserve_worktree)
+        && workspace.join(".git").exists();
 
     for group in &groups {
+        if abort
+            .as_ref()
+            .is_some_and(|f| f.load(std::sync::atomic::Ordering::SeqCst))
+        {
+            cancelled = true;
+            for agent in group {
+                if let Some(st) = agent_states.get_mut(&agent.id) {
+                    st.status = "cancelled".into();
+                }
+            }
+            continue;
+        }
         for agent in group {
             if let Some(st) = agent_states.get_mut(&agent.id) {
                 st.status = "running".into();
             }
             stdout.push_str(&format!("[{}] running\n", agent.id));
+        }
 
-            let user_prompt = build_agent_prompt(agent, task, &memory);
-            let messages = vec![
-                json!({ "role": "system", "content": agent.system_prompt }),
-                json!({ "role": "user", "content": user_prompt }),
-            ];
-            let resp = match llm::chat(&ep, &messages, &[]).await {
-                Ok(r) => r,
+        let memory_snap = memory.clone();
+        let futs = group.iter().map(|agent| {
+            let ep_c = ep.clone();
+            let ws_c = workspace.to_path_buf();
+            let abort_c = abort.clone();
+            let user_prompt = build_agent_prompt(agent, task, &memory_snap);
+            let sys_prompt = agent.system_prompt.clone();
+            let aid = agent.id.clone();
+            let can_mutate_agent = can_mutate(agent);
+            async move {
+                if abort_c
+                    .as_ref()
+                    .is_some_and(|f| f.load(std::sync::atomic::Ordering::SeqCst))
+                {
+                    return (aid, Err("cancelled".to_string()), 0u64, None::<(std::path::PathBuf, String)>);
+                }
+                let wt = if isolate_worktrees && can_mutate_agent {
+                    create_agent_worktree(&ws_c, &aid).ok()
+                } else {
+                    None
+                };
+                let messages = vec![
+                    json!({ "role": "system", "content": sys_prompt }),
+                    json!({ "role": "user", "content": user_prompt }),
+                ];
+                match llm::chat(&ep_c, &messages, &[]).await {
+                    Ok(resp) => {
+                        let content = resp
+                            .get("choices")
+                            .and_then(|c| c.as_array())
+                            .and_then(|a| a.first())
+                            .and_then(|c| c.get("message"))
+                            .and_then(|m| m.get("content"))
+                            .and_then(|c| c.as_str())
+                            .unwrap_or("")
+                            .to_string();
+                        let usage = resp
+                            .get("usage")
+                            .and_then(|u| u.get("total_tokens"))
+                            .and_then(|t| t.as_u64())
+                            .unwrap_or(0);
+                        (aid, Ok(content), usage, wt)
+                    }
+                    Err(e) => (aid, Err(e), 0u64, wt),
+                }
+            }
+        });
+
+        for (aid, outcome, usage, wt) in futures_util::future::join_all(futs).await {
+            if let Some((wt_dir, br)) = wt {
+                match teardown_agent_worktree(workspace, &wt_dir, Some(&br), options) {
+                    Ok(td) => {
+                        if let Some(p) = td.preserved_path {
+                            files_changed.push(p.display().to_string());
+                        }
+                    }
+                    Err(e) => {
+                        failed = true;
+                        stdout.push_str(&format!("[{aid}] worktree teardown error: {e}\n"));
+                    }
+                }
+            }
+            match outcome {
+                Ok(content) => {
+                    total_tokens += usage;
+                    memory.insert(aid.clone(), content.clone());
+                    if let Some(st) = agent_states.get_mut(&aid) {
+                        st.status = "done".into();
+                        st.output = content;
+                        st.token_count = usage;
+                    }
+                    stdout.push_str(&format!("[{aid}] done\n"));
+                }
+                Err(e) if e == "cancelled" => {
+                    cancelled = true;
+                    if let Some(st) = agent_states.get_mut(&aid) {
+                        st.status = "cancelled".into();
+                    }
+                    stdout.push_str(&format!("[{aid}] cancelled\n"));
+                }
                 Err(e) => {
                     failed = true;
-                    if let Some(st) = agent_states.get_mut(&agent.id) {
+                    if let Some(st) = agent_states.get_mut(&aid) {
                         st.status = "failed".into();
-                        st.output = e.clone();
+                        st.output = e;
                     }
-                    stdout.push_str(&format!("[{}] failed\n", agent.id));
-                    continue;
+                    stdout.push_str(&format!("[{aid}] failed\n"));
                 }
-            };
-            let content = resp
-                .get("choices")
-                .and_then(|c| c.as_array())
-                .and_then(|a| a.first())
-                .and_then(|c| c.get("message"))
-                .and_then(|m| m.get("content"))
-                .and_then(|c| c.as_str())
-                .unwrap_or("")
-                .to_string();
-            let usage = resp
-                .get("usage")
-                .and_then(|u| u.get("total_tokens"))
-                .and_then(|t| t.as_u64())
-                .unwrap_or(0);
-            total_tokens += usage;
-            memory.insert(agent.id.clone(), content.clone());
-            if let Some(st) = agent_states.get_mut(&agent.id) {
-                st.status = "done".into();
-                st.output = content;
-                st.token_count = usage;
             }
-            stdout.push_str(&format!("[{}] done\n", agent.id));
-            let _ = yes;
         }
+        let _ = yes;
     }
 
     let end = now_ms();
-    let status = if failed { "failed" } else { "completed" };
+    let status = if cancelled {
+        "cancelled"
+    } else if failed {
+        "failed"
+    } else {
+        "completed"
+    };
     let agents: Vec<TeamAgentState> = team
         .agents
         .iter()
@@ -269,7 +495,7 @@ pub async fn run_team(
         end_time: Some(end),
         agents,
         total_tokens,
-        files_changed: Vec::new(),
+        files_changed,
     };
     save_run(workspace, &state)?;
 
@@ -468,8 +694,8 @@ fn save_run(workspace: &Path, state: &TeamRunState) -> Result<(), String> {
         "savedAt": now_ms(),
     });
     let path = dir.join(format!("{}.json", state.run_id));
-    fs::write(path, serde_json::to_string_pretty(&record).unwrap_or_default())
-        .map_err(|e| e.to_string())
+    let text = serde_json::to_string_pretty(&record).unwrap_or_default();
+    crate::security::write_atomic_secure(&path, text.as_bytes(), true)
 }
 
 fn make_run_id() -> String {
@@ -518,5 +744,161 @@ mod tests {
         let groups = vec![agents.iter().collect()];
         let issues = find_ownership_conflicts(&agents, &ownership, &groups);
         assert!(issues.is_empty());
+    }
+
+    #[test]
+    fn isolated_worktree_preserve_apply_and_conflict_safety() {
+        let repo = std::env::temp_dir().join(format!("champ-wt-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&repo);
+        fs::create_dir_all(&repo).unwrap();
+        assert!(run_git_sync(&repo, &["init"]).unwrap().status.success());
+        let _ = run_git_sync(&repo, &["config", "user.email", "t@example.com"]);
+        let _ = run_git_sync(&repo, &["config", "user.name", "Test"]);
+        fs::write(repo.join("f.txt"), "base\n").unwrap();
+        assert!(run_git_sync(&repo, &["add", "."]).unwrap().status.success());
+        assert!(run_git_sync(&repo, &["commit", "-m", "init"]).unwrap().status.success());
+
+        // 1. preserveWorktree keeps directory intact
+        let (wt1, br1) = create_agent_worktree(&repo, "agent-a").unwrap();
+        fs::write(wt1.join("f.txt"), "from-agent-a\n").unwrap();
+        let res1 = teardown_agent_worktree(
+            &repo,
+            &wt1,
+            Some(&br1),
+            TeamRunOptions {
+                apply_worktree_diff: false,
+                preserve_worktree: true,
+            },
+        )
+        .unwrap();
+        assert_eq!(res1.preserved_path, Some(wt1.clone()));
+        assert!(wt1.exists());
+
+        // 2. Conflict preserves worktree instead of losing edits even with preserve_worktree: false
+        fs::write(repo.join("f.txt"), "parent-conflict\n").unwrap();
+        let err = teardown_agent_worktree(
+            &repo,
+            &wt1,
+            Some(&br1),
+            TeamRunOptions {
+                apply_worktree_diff: true,
+                preserve_worktree: false,
+            },
+        )
+        .unwrap_err();
+        assert!(err.contains("conflict"));
+        assert!(wt1.exists());
+
+        // 3. Clean apply applies diff to parent and removes worktree
+        fs::write(repo.join("f.txt"), "base\n").unwrap();
+        let res2 = teardown_agent_worktree(
+            &repo,
+            &wt1,
+            Some(&br1),
+            TeamRunOptions {
+                apply_worktree_diff: true,
+                preserve_worktree: false,
+            },
+        )
+        .unwrap();
+        assert!(res2.applied_diff);
+        assert!(res2.preserved_path.is_none());
+        assert_eq!(fs::read_to_string(repo.join("f.txt")).unwrap(), "from-agent-a\n");
+        let _ = fs::remove_dir_all(&repo);
+    }
+
+    #[tokio::test]
+    async fn run_team_handles_partial_failure_and_cancellation() {
+        use bytes::Bytes;
+        use http_body_util::{BodyExt, Full};
+        use hyper::server::conn::http1;
+        use hyper::service::service_fn;
+        use hyper::{Request, Response, StatusCode};
+        use hyper_util::rt::TokioIo;
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            loop {
+                let Ok((stream, _)) = listener.accept().await else { break };
+                let io = TokioIo::new(stream);
+                tokio::spawn(async move {
+                    let svc = service_fn(|req: Request<hyper::body::Incoming>| async move {
+                        let bytes = req.collect().await.unwrap().to_bytes();
+                        let s = String::from_utf8_lossy(&bytes);
+                        if s.contains("fail-sys") {
+                            Ok::<_, std::convert::Infallible>(
+                                Response::builder()
+                                    .status(StatusCode::BAD_REQUEST)
+                                    .body(Full::new(Bytes::from("boom")))
+                                    .unwrap(),
+                            )
+                        } else {
+                            let body = json!({
+                                "choices": [{ "message": { "role": "assistant", "content": "ok-agent" } }],
+                                "usage": { "total_tokens": 12 }
+                            })
+                            .to_string();
+                            Ok::<_, std::convert::Infallible>(
+                                Response::builder()
+                                    .status(StatusCode::OK)
+                                    .header("Content-Type", "application/json")
+                                    .body(Full::new(Bytes::from(body)))
+                                    .unwrap(),
+                            )
+                        }
+                    });
+                    let _ = http1::Builder::new().serve_connection(io, svc).await;
+                });
+            }
+        });
+
+        let ws = std::env::temp_dir().join(format!("champ-team-fail-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&ws);
+        fs::create_dir_all(ws.join(".champ/teams")).unwrap();
+        fs::write(
+            ws.join(".champ/teams/pair.yaml"),
+            "name: pair\ndescription: test\nagents:\n  - id: a1\n    name: OK\n    role: dev\n    systemPrompt: ok-sys\n  - id: a2\n    name: FAIL\n    role: rev\n    systemPrompt: fail-sys\n",
+        )
+        .unwrap();
+
+        let _guard = crate::security::TEST_ENV_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let prev_base = std::env::var("CHAMP_BASE_URL").ok();
+        let prev_model = std::env::var("CHAMP_EMBEDDING_MODEL").ok();
+        std::env::set_var("CHAMP_BASE_URL", format!("http://{addr}"));
+
+        // 1. Partial failure: a1 done, a2 failed -> EXIT_FAILURE with run persisted
+        let (code, out, _) = run_team(&ws, "pair", "do work", true).await.unwrap();
+        assert_eq!(code, EXIT_FAILURE);
+        assert!(out.contains("[a1] done"));
+        assert!(out.contains("[a2] failed"));
+
+        // 2. Cancellation via abort flag
+        let abort = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let (code2, out2, _) = run_team_with_options(
+            &ws,
+            "pair",
+            "do work",
+            true,
+            TeamRunOptions::default(),
+            Some(abort),
+        )
+        .await
+        .unwrap();
+        assert_eq!(code2, EXIT_FAILURE);
+        assert!(out2.contains("cancelled"));
+
+        if let Some(v) = prev_base {
+            std::env::set_var("CHAMP_BASE_URL", v);
+        } else {
+            std::env::remove_var("CHAMP_BASE_URL");
+        }
+        if let Some(v) = prev_model {
+            std::env::set_var("CHAMP_EMBEDDING_MODEL", v);
+        }
+        srv.abort();
+        let _ = fs::remove_dir_all(&ws);
     }
 }
