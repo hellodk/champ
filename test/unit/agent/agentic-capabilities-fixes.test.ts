@@ -197,9 +197,33 @@ describe("agentic capability fixes", () => {
     const registry = createHeadlessToolRegistry();
     const controller = new AgentController(provider, registry, tempDir);
 
+    const isolation = {
+      level: "none" as const,
+      verified: false,
+      resourceLimits: "none" as const,
+      networkRestricted: false,
+    };
+
     const result = await controller.processMessage("Edit and verify", {
       permissionProfile: "autonomous",
       requestApproval: async () => true,
+      executionBackend: {
+        name: "disk-probe-backend",
+        isolation,
+        execute: async ({ cwd }) => {
+          const content = fs.readFileSync(path.join(cwd, "hello.txt"), "utf8");
+          return {
+            stdout: content,
+            stderr: "",
+            output: content,
+            exitCode: 0,
+            signal: null,
+            timedOut: false,
+            truncated: false,
+            isolation,
+          };
+        },
+      },
     });
 
     expect(result.toolCalls).toHaveLength(2);
@@ -519,7 +543,11 @@ describe("agentic capability fixes", () => {
 
     const startRes = await registry.execute(
       "run_terminal_cmd",
-      { command: "echo bg-ok && sleep 1", background: true, jobId: "job-test-1" },
+      {
+        command: "echo bg-ok && sleep 1",
+        background: true,
+        jobId: "job-test-1",
+      },
       ctx,
     );
     expect(startRes.success).toBe(true);

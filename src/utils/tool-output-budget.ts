@@ -67,12 +67,9 @@ export function budgetToolOutputWithSpill(
       /[^A-Za-z0-9_-]/g,
       "_",
     );
-    const relPath = path.join(
-      ".champ",
-      "tool-outputs",
-      `${safeTool}-${safeId}.log`,
-    );
-    fs.writeFileSync(path.join(options.workspaceRoot, relPath), output, "utf8");
+    const filename = `${safeTool}-${safeId}.log`;
+    const relPath = path.posix.join(".champ", "tool-outputs", filename);
+    fs.writeFileSync(path.join(dir, filename), output, "utf8");
     return `${truncated}\n[Full output (${output.length} chars) saved to ${relPath} — use read_file with startLine/endLine to inspect elided sections]`;
   } catch {
     return truncated;
