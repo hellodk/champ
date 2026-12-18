@@ -1,6 +1,8 @@
 # Champ User Guide
 
-Complete guide for the **Champ VS Code extension** and the **headless `champ` CLI**. The extension needs VS Code 1.95+ (its embedded Node is used); running `champ` directly needs Node.js 20+ (`engines.node` in `package.json`). No root access is needed.
+Complete guide for the **Champ VS Code extension** and the **headless `champ` CLI**. The **native Rust `champ` binary does not require Node.js** at runtime. Node.js 20+ is needed only for **`champ-ts`**, extension development, or the interim TypeScript index rebuild (`champ-ts index --rebuild`). The VS Code extension needs VS Code 1.95+ (embedded Node). No root access is needed.
+
+**Installation (all paths):** [INSTALL.md](INSTALL.md).
 
 ## Index
 
@@ -19,33 +21,36 @@ Complete guide for the **Champ VS Code extension** and the **headless `champ` CL
 
 ## Installation
 
-### Champ CLI (Linux / macOS rootless one-liner)
+See **[INSTALL.md](INSTALL.md)** for the full matrix. Short paths:
 
-Requires `node >= 20`, `corepack`, and `git` (installs into `~/.local`, safe to re-run to upgrade):
-
-```bash
-tmp=$(mktemp -d) && prefix="${CHAMP_PREFIX:-$HOME/.local}" && git clone --depth 1 https://github.com/hellodk/champ.git "$tmp/champ" && (cd "$tmp/champ" && corepack pnpm install --frozen-lockfile --ignore-scripts && node esbuild.mjs --production && corepack pnpm pack --pack-destination .) && PATH="$prefix/bin:$PATH" corepack pnpm add -g --global-dir "$prefix/pnpm-global" --global-bin-dir "$prefix/bin" "$tmp/champ"/champ-*.tgz && rm -rf "$tmp" && export PATH="$prefix/bin:$PATH" && hash -r && champ --version
-```
-
-Add `~/.local/bin` to `~/.bashrc` or `~/.zshrc` if not already on your `PATH`:
+### Headless CLI — Rust (recommended)
 
 ```bash
+curl -fsSL https://raw.githubusercontent.com/hellodk/champ/master/scripts/install.sh | bash
 export PATH="$HOME/.local/bin:$PATH"
+champ setup && champ doctor
 ```
 
-Updating an existing global install:
+### From git — Rust only (no Node)
 
 ```bash
-champ update                             # update global CLI installation from upstream git
-champ update --check                     # check for a newer version/commit without installing
-champ update --force --ref <branch/tag>  # force reinstall from a specific branch or tag
+git clone https://github.com/hellodk/champ.git && cd champ
+CHAMP_RUST_ONLY=1 ./scripts/install-from-git.sh
 ```
 
-From an existing checkout:
+### Optional TypeScript (`champ-ts`)
 
-- **Store link**: `pnpm link --global` (after `node esbuild.mjs`) for local development.
-- **Tarball**: `node esbuild.mjs --production && pnpm pack --pack-destination . && pnpm add -g --global-dir "$prefix/pnpm-global" --global-bin-dir "$prefix/bin" ./champ-<version>.tgz`.
-- **No install**: `node dist/cli.js --cwd /path/to/project -y "List the files"`.
+Ink TUI and `index --rebuild` / `--watch` today:
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/hellodk/champ/master/scripts/install.sh | CHAMP_INSTALL_TS=1 bash
+```
+
+Add `~/.local/bin` to your shell profile if needed: `export PATH="$HOME/.local/bin:$PATH"`.
+
+**Legacy `champ update` (Node global tarball):** still available when `champ-ts` is installed — `champ update`, `champ update --check`, `champ update --force --ref <branch/tag>`.
+
+From a developer checkout: `pnpm link --global` after `node esbuild.mjs`, or `./scripts/install-from-git.sh` for both `champ` and `champ-ts`.
 
 ### VS Code Extension
 

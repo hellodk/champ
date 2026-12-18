@@ -2,7 +2,10 @@
 
 | Guide | Covers |
 |---|---|
-| [User Guide](USER_GUIDE.md) | Installation (CLI & VS Code `.vsix`), provider setup, VS Code modes/tools/@-context, headless CLI, skills, rules, agent teams, custom agents, MCP, shortcuts, and troubleshooting |
+| [Installation](INSTALL.md) | **Rust-first** release install, `CHAMP_RUST_ONLY` git build, optional `champ-ts`, VS Code `.vsix`, first-run local setup |
+| [Local Champ](LOCAL_CHAMP.md) | Default security-first SKU: native binary, Ollama defaults, policy, native tools |
+| [Security positioning](SECURITY_POSITIONING.md) | How Champ’s policy, audit, and sandbox layers compare to other coding agents |
+| [User Guide](USER_GUIDE.md) | Provider setup, VS Code modes/tools/@-context, headless CLI, skills, rules, agent teams, custom agents, MCP, shortcuts, and troubleshooting |
 | [Configuration & Models](CONFIG.md) | Config precedence (`providers.json`, `.champ/provider.json`, `~/.champ/config.yaml`), full YAML schema (incl. SSH, triggers, routing, telemetry), migration, and model/hardware sizing |
 | [Tools Reference](TOOLS_REFERENCE.md) | Agent-facing tool contracts (`git`, `web_search`, SSH tools, and protocol-neutral `browser` adapters) |
 | [Enterprise Policy](POLICY.md) | Policy layer precedence, rule format, permission profiles, workspace trust, managed-file fail-closed behavior, and `champ policy show/validate` |
@@ -17,6 +20,8 @@
 
 | Document | Covers |
 |---|---|
+| [Local-first gaps](plans/LOCAL_FIRST_GAPS_IMPLEMENTATION.md) | Competitive gaps (index rebuild, doc alignment, narrow provider SKU) and workstreams E/A/F/G |
+| [Rust CLI post-deprecation](plans/RUST_CLI_POST_DEPRECATION_PLAN.md) | Native index, LSP, provider wizard, Rust TUI parity |
 | [Engineering Roadmap](IMPLEMENTATION_PLAN.md) | Current CI baseline, completed/active/outstanding workstreams, and acceptance criteria policy |
 | [Production UX & Parity Plan](PRODUCTION_UX_IMPLEMENTATION_PLAN.md) | Ordered work to close open TUI/webview/docs issues (#336–#341, #356–#361); sync issues via `scripts/create-production-ux-github-issues.sh` |
 | [Reliability & Security Plan (2026-11-30)](implementation-plan-2026-11-30.md) | P0/P1 defect inventory, fixes, and test gates |

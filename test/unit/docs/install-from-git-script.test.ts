@@ -20,6 +20,7 @@ describe("scripts/install-from-git.sh", () => {
     expect(contents).toMatch(/cli-rs/);
     expect(contents).toMatch(/CHAMP_INSTALL_RUST_BIN/);
     expect(contents).toMatch(/CHAMP_RUST_ONLY/);
+    expect(contents).toMatch(/read_package_version/);
   });
 
   it("install.sh accepts a local tarball for git-based installs", () => {

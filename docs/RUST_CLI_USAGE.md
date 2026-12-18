@@ -2,13 +2,13 @@
 
 ## Install
 
+See **[INSTALL.md](INSTALL.md)** for release (`curl | bash`), git (`CHAMP_RUST_ONLY=1`), and optional `champ-ts`.
+
+Quick manual build:
+
 ```bash
 cd cli-rs
 cargo build --release
-# From a git checkout (also installs champ-ts for the TypeScript TUI):
-./scripts/install-from-git.sh
-
-# Or manually:
 install -m 0755 target/release/champ ~/.local/bin/champ
 ```
 
@@ -84,9 +84,9 @@ champ index              # same as --status: manifest + freshness under ~/.champ
 champ index --status
 ```
 
-**`champ index --clear`** removes the persisted cache (native). **Rebuild** and **watch** still require **`champ-ts`** (embedding build pipeline on Node).
+**`champ index --clear`** removes the persisted cache (native). **Rebuild** and **watch** still require **`champ-ts`** until [workstream A](plans/RUST_CLI_POST_DEPRECATION_PLAN.md#3-workstream-a--native-index-rebuild--watch) ships ([gap G2](plans/LOCAL_FIRST_GAPS_IMPLEMENTATION.md#3-workstream-a--native-index-rebuild--watch-p0)).
 
-The Rust agent exposes **`codebase_search`** (loads TS-built `.idx` vectors when present + keyword fallback). Build indexes with `champ-ts index --rebuild` first.
+The Rust agent exposes **`codebase_search`** (loads TS-built `.idx` vectors when present + keyword fallback). Interim: `champ-ts index --rebuild` after install with `CHAMP_INSTALL_TS=1` or a full git build.
 
 ```bash
 champ board move t_1 in_progress
@@ -117,4 +117,4 @@ Confluence: `CONFLUENCE_BASE_URL`, `CONFLUENCE_EMAIL`, `CONFLUENCE_API_TOKEN`.
 
 The **extension and Ink TUI** run on the TypeScript build (`champ-ts`). Native `champ` includes a **ratatui preview TUI** on a TTY (`champ` / `champ --tui`); set `CHAMP_DISABLE_RUST_TUI=1` to force Ink via `champ-ts`.
 
-See also [LOCAL_CHAMP.md](LOCAL_CHAMP.md).
+See also [LOCAL_CHAMP.md](LOCAL_CHAMP.md), [INSTALL.md](INSTALL.md).

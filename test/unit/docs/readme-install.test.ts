@@ -8,8 +8,10 @@ describe("clone-based CLI install documentation (#360)", () => {
   const readme = readFileSync(path.join(ROOT, "README.md"), "utf8");
   it("documents clone installation and an explicit fast-forward update", () => {
     expect(readme).toContain("./scripts/install-from-git.sh");
+    expect(readme).toContain("CHAMP_RUST_ONLY=1");
     expect(readme).toContain("git pull --ff-only");
     expect(readme).toContain("CHAMP_PREFIX");
+    expect(readme).toContain("docs/INSTALL.md");
   });
   it("documents pnpm as the only package manager for development installs", () => {
     expect(readme).toContain("pnpm");
