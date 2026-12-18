@@ -3,6 +3,10 @@
 Champ’s **native Rust CLI** (`cli-rs/target/release/champ`) is the standalone path:
 no Node, npm, or pnpm at runtime.
 
+**Install:** [INSTALL.md](INSTALL.md) (release curl, or `CHAMP_RUST_ONLY=1 ./scripts/install-from-git.sh`).
+
+**Roadmap gaps** (narrow provider UI in product, Rust TUI polish): [plans/LOCAL_FIRST_GAPS_IMPLEMENTATION.md](plans/LOCAL_FIRST_GAPS_IMPLEMENTATION.md).
+
 ## Defaults
 
 First run of `champ setup` writes:
@@ -63,4 +67,4 @@ Optional: `CHAMP_USE_TS_CLI=1` and `CHAMP_TS_CLI=/path/to/dist/cli.js` only for 
 
 The extension still uses the TypeScript runtime for full TUI, MCP lifecycle, and LSP-rich IDE integration. The Rust binary targets **headless, local, policy-governed** development and CI.
 
-Full usage guide: [RUST_CLI_USAGE.md](RUST_CLI_USAGE.md). TS sunset: [DEPRECATE_TS_CLI.md](DEPRECATE_TS_CLI.md).
+Full usage guide: [RUST_CLI_USAGE.md](RUST_CLI_USAGE.md). Security comparison: [SECURITY_POSITIONING.md](SECURITY_POSITIONING.md). TS sunset: [DEPRECATE_TS_CLI.md](DEPRECATE_TS_CLI.md).

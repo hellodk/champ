@@ -14,7 +14,7 @@
 #   CHAMP_INSTALL_REPO  Used with CHAMP_GIT_URL default when unset (hellodk/champ)
 #   CHAMP_REF         Branch or tag to clone or checkout
 #   CHAMP_KEEP_CLONE  When set, keep a temporary clone directory instead of deleting it
-#   CHAMP_RUST_ONLY   When set to 1, install only the Rust CLI (cargo required; skips pnpm build)
+#   CHAMP_RUST_ONLY   When set to 1, install only the Rust CLI (cargo + git; no Node/pnpm)
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -41,23 +41,11 @@ try {
 ' "$1"
 }
 
-need_cmd node
 need_cmd git
 
-node_major="$(node -p 'process.versions.node.split(".")[0]')"
-if [ "$node_major" -lt 20 ]; then
-  echo "champ install-from-git: node >= 20 is required (found $(node -v))" >&2
-  exit 1
-fi
-
-if command -v pnpm >/dev/null 2>&1; then
-  PNPM_CMD=(pnpm)
-elif command -v corepack >/dev/null 2>&1; then
-  PNPM_CMD=(corepack pnpm)
-else
-  echo "champ install-from-git: pnpm or corepack is required" >&2
-  exit 1
-fi
+read_package_version() {
+  sed -n 's/^[[:space:]]*"version"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' "$1/package.json" | head -n1
+}
 
 CLONE_DIR=""
 cleanup_clone() {
@@ -96,7 +84,11 @@ fi
 
 cd "$SRC"
 
-VER="$(node -p "require('./package.json').version")"
+VER="$(read_package_version "$SRC")"
+if [ -z "$VER" ]; then
+  echo "champ install-from-git: could not read version from package.json" >&2
+  exit 1
+fi
 CHAMP_INSTALL_RUST_BIN=""
 if [ -f "$SRC/cli-rs/Cargo.toml" ]; then
   need_cmd cargo
@@ -112,7 +104,24 @@ if [ "${CHAMP_RUST_ONLY:-}" = "1" ]; then
     exit 1
   fi
   export CHAMP_VERSION="$VER"
+  echo "champ install-from-git: installed Rust-only CLI (no Node) — see docs/INSTALL.md" >&2
   exec bash "$SRC/scripts/install.sh"
+fi
+
+need_cmd node
+node_major="$(node -p 'process.versions.node.split(".")[0]')"
+if [ "$node_major" -lt 20 ]; then
+  echo "champ install-from-git: node >= 20 is required for champ-ts (found $(node -v))" >&2
+  exit 1
+fi
+
+if command -v pnpm >/dev/null 2>&1; then
+  PNPM_CMD=(pnpm)
+elif command -v corepack >/dev/null 2>&1; then
+  PNPM_CMD=(corepack pnpm)
+else
+  echo "champ install-from-git: pnpm or corepack is required" >&2
+  exit 1
 fi
 
 echo "champ install-from-git: installing dependencies" >&2
