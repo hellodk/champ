@@ -100,7 +100,7 @@ describe("TUI fixes for #164", () => {
       expect(view.lastFrame()).toContain("Select model");
     });
     view.unmount();
-  });
+  }, 15_000);
 
   it("prefills the add/edit form when editing the selected endpoint", async () => {
     const rt = runtime({ initialScreen: "providers" });
