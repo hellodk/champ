@@ -866,8 +866,14 @@ mod tests {
             .lock()
             .unwrap_or_else(|e| e.into_inner());
         let prev_base = std::env::var("CHAMP_BASE_URL").ok();
-        let prev_model = std::env::var("CHAMP_EMBEDDING_MODEL").ok();
+        let prev_model = std::env::var("CHAMP_MODEL").ok();
+        let prev_home = std::env::var("CHAMP_HOME").ok();
+        let home = ws.join(".champ-home");
+        let _ = fs::remove_dir_all(&home);
+        fs::create_dir_all(&home).unwrap();
+        std::env::set_var("CHAMP_HOME", &home);
         std::env::set_var("CHAMP_BASE_URL", format!("http://{addr}"));
+        std::env::set_var("CHAMP_MODEL", "team-test-model");
 
         // 1. Partial failure: a1 done, a2 failed -> EXIT_FAILURE with run persisted
         let (code, out, _) = run_team(&ws, "pair", "do work", true).await.unwrap();
@@ -896,7 +902,14 @@ mod tests {
             std::env::remove_var("CHAMP_BASE_URL");
         }
         if let Some(v) = prev_model {
-            std::env::set_var("CHAMP_EMBEDDING_MODEL", v);
+            std::env::set_var("CHAMP_MODEL", v);
+        } else {
+            std::env::remove_var("CHAMP_MODEL");
+        }
+        if let Some(v) = prev_home {
+            std::env::set_var("CHAMP_HOME", v);
+        } else {
+            std::env::remove_var("CHAMP_HOME");
         }
         srv.abort();
         let _ = fs::remove_dir_all(&ws);

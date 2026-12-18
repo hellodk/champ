@@ -1,6 +1,6 @@
 # Champ User Guide
 
-Complete guide for the **Champ VS Code extension** and the **headless `champ` CLI**. The **native Rust `champ` binary does not require Node.js** at runtime. Node.js 20+ is needed only for **`champ-ts`**, extension development, or the interim TypeScript index rebuild (`champ-ts index --rebuild`). The VS Code extension needs VS Code 1.95+ (embedded Node). No root access is needed.
+Complete guide for the **Champ VS Code extension** and the **headless `champ` CLI**. The **native Rust `champ` binary does not require Node.js** at runtime (including `champ index --rebuild` / `--watch`). Node.js 20+ is needed only for **`champ-ts`**, extension development, or building the VS Code extension from source. The VS Code extension needs VS Code 1.95+ (embedded Node). No root access is needed.
 
 **Installation (all paths):** [INSTALL.md](INSTALL.md).
 
@@ -40,7 +40,7 @@ CHAMP_RUST_ONLY=1 ./scripts/install-from-git.sh
 
 ### Optional TypeScript (`champ-ts`)
 
-Ink TUI and `index --rebuild` / `--watch` today:
+Legacy Ink TUI only (`champ-ts`; native Rust TUI is `champ tui`):
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/hellodk/champ/master/scripts/install.sh | CHAMP_INSTALL_TS=1 bash

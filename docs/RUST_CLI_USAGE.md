@@ -77,16 +77,18 @@ Permission profiles (config or flags):
 | `supervised` (default) | Shell needs `--yes` in native CLI |
 | `autonomous` | `--permission-profile autonomous` or `--yes` |
 
-## Index status (read-only)
+## Index & semantic search
 
 ```bash
 champ index              # same as --status: manifest + freshness under ~/.champ/index/
 champ index --status
+champ index --rebuild    # embed workspace (Ollama / OpenAI-compatible embeddings route)
+champ index --watch      # rebuild when content hashes change
 ```
 
-**`champ index --clear`** removes the persisted cache (native). **Rebuild** and **watch** still require **`champ-ts`** until [workstream A](plans/RUST_CLI_POST_DEPRECATION_PLAN.md#3-workstream-a--native-index-rebuild--watch) ships ([gap G2](plans/LOCAL_FIRST_GAPS_IMPLEMENTATION.md#3-workstream-a--native-index-rebuild--watch-p0)).
+**`champ index --clear`**, **`--rebuild`**, and **`--watch`** are native (no Node). Use them after `champ setup` points the **embedding** task at a model such as `nomic-embed-text` on Ollama.
 
-The Rust agent exposes **`codebase_search`** (loads TS-built `.idx` vectors when present + keyword fallback). Interim: `champ-ts index --rebuild` after install with `CHAMP_INSTALL_TS=1` or a full git build.
+The Rust agent exposes **`codebase_search`** (persisted `.idx` vectors + keyword fallback). Optional: legacy `champ-ts index` when you also install the TypeScript stack (`CHAMP_INSTALL_TS=1`).
 
 ```bash
 champ board move t_1 in_progress

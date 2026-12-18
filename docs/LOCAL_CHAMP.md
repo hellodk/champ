@@ -5,7 +5,7 @@ no Node, npm, or pnpm at runtime.
 
 **Install:** [INSTALL.md](INSTALL.md) (release curl, or `CHAMP_RUST_ONLY=1 ./scripts/install-from-git.sh`).
 
-**Roadmap gaps** (native `index --rebuild`, narrow provider UI): [plans/LOCAL_FIRST_GAPS_IMPLEMENTATION.md](plans/LOCAL_FIRST_GAPS_IMPLEMENTATION.md).
+**Roadmap gaps** (narrow provider UI in product, Rust TUI polish): [plans/LOCAL_FIRST_GAPS_IMPLEMENTATION.md](plans/LOCAL_FIRST_GAPS_IMPLEMENTATION.md).
 
 ## Defaults
 

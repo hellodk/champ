@@ -58,7 +58,7 @@ champ policy validate
 Documented gaps (see [LOCAL_FIRST_GAPS_IMPLEMENTATION.md](plans/LOCAL_FIRST_GAPS_IMPLEMENTATION.md)):
 
 1. **Windows OS-level isolation** — Linux Bubblewrap path is documented; Windows relies on sandbox + policy without full OS sandbox parity.
-2. **Rust-only index lifecycle** — until native `champ index --rebuild` ships, some users still run `champ-ts` for embedding rebuild (expands attack surface only if you install Node stack unnecessarily).
+2. **Optional Node stack** — install `champ-ts` only when you need the legacy Ink TUI; indexing does not require it on current releases.
 3. **Terminal UX for permissions** — Crush ships a polished permission flow in TUI; Champ’s Rust TUI is still catching up to Ink.
 
 ---

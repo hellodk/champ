@@ -2,7 +2,7 @@
 
 **Product intent:** security-first coding agent with **local LLM by default**, **narrow provider surface**, **task-aware routing**, and **workspace RAG** — not a 500-model marketplace.
 
-**Status:** workstream **E** shipped (docs + INSTALL); **A**, **F**, **G.2+** remain (post–PR #397–#399).
+**Status:** workstreams **E** and **A** (index) shipped; **F** (narrow provider SKU in UI) and **G.4** spikes remain.
 
 **Related:**
 
@@ -18,7 +18,7 @@
 | # | Gap | User impact | Priority | Owner workstream |
 |---|-----|-------------|----------|------------------|
 | G1 | **Docs/marketing still describe “7 providers”** as the hero story | Buyers think Champ = another multi-cloud IDE; conflicts with local SKU | P0 | Docs (this plan §2) |
-| G2 | **Rust-only install cannot rebuild/watch the RAG index** | Air-gapped users need Node (`champ-ts`) to refresh embeddings | P0 | [A in post-deprecation plan](RUST_CLI_POST_DEPRECATION_PLAN.md#3-workstream-a--native-index-rebuild--watch) |
+| G2 | ~~Rust-only install cannot rebuild/watch the RAG index~~ **Closed (PR #398)** | Native `champ index --rebuild` / `--watch` | — | `cli-rs/src/index_cmd.rs` |
 | G3 | **Install docs mixed Node-first vs Rust-first** | Wrong prerequisites (`node` for headless users) | P0 | [INSTALL.md](../INSTALL.md), README, USER_GUIDE |
 | G4 | **Security story not collected in one place** | Hard to compare vs Crush permissions / Kilo sandbox | P1 | [SECURITY_POSITIONING.md](../SECURITY_POSITIONING.md) |
 | G5 | **Provider wizard parity on Rust** | Full multi-step onboarding still Ink/TS-heavy | P2 | Post-deprecation workstream C |
@@ -54,11 +54,11 @@
 
 ---
 
-## 3. Workstream A — Native index rebuild & watch (P0)
+## 3. Workstream A — Native index rebuild & watch (**shipped**)
 
-**Problem:** `champ index --rebuild` / `--watch` delegate to `champ-ts` (`cli-rs/src/main.rs`). Rust-only users cannot refresh embeddings.
+**Status:** Landed on `master` via PR **#398** (`feat/rust-native-parity`). Rust-only installs use `champ index --rebuild` and `champ index --watch` without Node.
 
-**Implementation detail:** See [RUST_CLI_POST_DEPRECATION_PLAN.md §3](RUST_CLI_POST_DEPRECATION_PLAN.md#3-workstream-a--native-index-rebuild--watch) (tasks A.1.1–A.1.7).
+Historical detail: [RUST_CLI_POST_DEPRECATION_PLAN.md §3](RUST_CLI_POST_DEPRECATION_PLAN.md#3-workstream-a--native-index-rebuild--watch).
 
 ### Milestones
 
@@ -71,9 +71,9 @@
 
 ### Acceptance criteria (G2 closed)
 
-- [ ] `PATH` contains only `~/.local/bin/champ` (no Node): `champ index --rebuild` → `codebase_search` returns hits.
-- [ ] `champ index --watch` updates manifest after save (integration test, temp workspace).
-- [ ] User-facing docs updated: [INSTALL.md](../INSTALL.md), [RUST_CLI_USAGE.md](../RUST_CLI_USAGE.md), [LOCAL_CHAMP.md](../LOCAL_CHAMP.md) — no primary dependency on `champ-ts` for indexing.
+- [x] `PATH` contains only `~/.local/bin/champ` (no Node): `champ index --rebuild` → `codebase_search` returns hits (`parity_integration.rs`).
+- [x] `champ index --watch` updates manifest after save (native watcher in `index_cmd`).
+- [x] User-facing docs updated: [INSTALL.md](../INSTALL.md), [RUST_CLI_USAGE.md](../RUST_CLI_USAGE.md), [LOCAL_CHAMP.md](../LOCAL_CHAMP.md) — no primary dependency on `champ-ts` for indexing.
 
 ### Estimate
 
@@ -144,14 +144,11 @@ export PATH="$HOME/.local/bin:$PATH"
 champ setup
 champ doctor
 champ index --status
-# Until A ships:
-command -v champ-ts >/dev/null && champ-ts index --rebuild || echo "index rebuild: pending workstream A"
+champ index --rebuild
 
 # Policy / audit
 champ policy validate
 ```
-
-After workstream **A** ships, replace the interim `champ-ts index` line with `champ index --rebuild`.
 
 ---
 
@@ -161,3 +158,4 @@ After workstream **A** ships, replace the interim `champ-ts index` line with `ch
 |------|--------|
 | 2026-12-18 | Initial plan: gaps G1–G8, workstreams E/F/G, links to INSTALL + SECURITY_POSITIONING |
 | 2026-12-18 | Workstream **E** complete; G.2 platform matrix in OPERATIONS; G1/G3/G4 (doc) closed — G2 (native index) still open |
+| 2026-12-18 | Docs aligned with native index (PR #398); **G2** closed; CI fix for isolated `team_runner` test env |

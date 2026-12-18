@@ -2,7 +2,7 @@
 
 Champ ships as a **native Rust CLI** (`champ`) for headless and terminal use, and a **VS Code extension** for full IDE integration. The default product path is **local-first**: install the Rust binary, run `champ setup` against Ollama (or another OpenAI-compatible server on your machine), and add the extension only if you want the sidebar, diff overlay, and LSP-rich agent.
 
-For strategy and remaining gaps (native index rebuild, narrow provider SKU in UI), see [plans/LOCAL_FIRST_GAPS_IMPLEMENTATION.md](plans/LOCAL_FIRST_GAPS_IMPLEMENTATION.md).
+For strategy and remaining gaps (narrow provider SKU in UI, Rust TUI polish), see [plans/LOCAL_FIRST_GAPS_IMPLEMENTATION.md](plans/LOCAL_FIRST_GAPS_IMPLEMENTATION.md).
 
 ---
 
@@ -12,7 +12,7 @@ For strategy and remaining gaps (native index rebuild, narrow provider SKU in UI
 |------|----------------|----------------|
 | Terminal / CI / air-gapped agent | **Rust release** (recommended) | **No** |
 | Build from git, Rust only | `CHAMP_RUST_ONLY=1 ./scripts/install-from-git.sh` | **No** (cargo only) |
-| Ink TUI, full TS index rebuild/watch today | `CHAMP_INSTALL_TS=1` curl install or full git build | Yes (20+) |
+| Legacy Ink TUI (`champ-ts`) | `CHAMP_INSTALL_TS=1` curl install or full git build | Yes (20+) |
 | VS Code sidebar + inline completion | `.vsix` or `scripts/champ install` | No for runtime (extension bundles Node) |
 
 ---
@@ -50,7 +50,7 @@ champ --version
 curl -fsSL https://raw.githubusercontent.com/hellodk/champ/master/scripts/install.sh | CHAMP_INSTALL_TS=1 bash
 ```
 
-Use `champ-ts` for the Ink TUI and for **`index --rebuild` / `--watch`** until native index parity ships ([workstream A](plans/RUST_CLI_POST_DEPRECATION_PLAN.md#3-workstream-a--native-index-rebuild--watch)).
+Use `champ-ts` only when you want the legacy Ink TUI. Indexing is native: `champ index --rebuild` and `champ index --watch`.
 
 ---
 
@@ -125,7 +125,7 @@ Details: [RUST_CLI_USAGE.md](RUST_CLI_USAGE.md), [LOCAL_CHAMP.md](LOCAL_CHAMP.md
    ```bash
    ollama serve
    ollama pull qwen3-coder:30b    # or your preferred coding model
-   ollama pull nomic-embed-text   # embeddings for RAG (extension / champ-ts index today)
+   ollama pull nomic-embed-text   # embeddings for RAG (`champ index --rebuild`)
    ```
 
 2. Configure Champ:
@@ -139,9 +139,7 @@ Details: [RUST_CLI_USAGE.md](RUST_CLI_USAGE.md), [LOCAL_CHAMP.md](LOCAL_CHAMP.md
 3. Optional — build a codebase index for `codebase_search`:
 
    ```bash
-   # Today: TypeScript indexer (until native rebuild lands)
-   champ-ts index --rebuild
-   # Read-only status from Rust either way:
+   champ index --rebuild
    champ index --status
    ```
 
@@ -198,7 +196,7 @@ Node **20+** is required only when building or running **`champ-ts`** / extensio
 |---------|-----|
 | `champ` runs via Node | Wrong binary on PATH; reinstall Rust CLI per §1 or §2 |
 | `champ doctor` cannot reach LLM | Start Ollama/vLLM; check `providers.json` base URL |
-| `codebase_search` empty | Run `champ-ts index --rebuild` (interim) or see [LOCAL_FIRST_GAPS_IMPLEMENTATION.md](plans/LOCAL_FIRST_GAPS_IMPLEMENTATION.md) |
+| `codebase_search` empty | Run `champ index --rebuild`; confirm embedding model with `champ doctor` |
 | Need Ink TUI | `champ-ts` or `CHAMP_DISABLE_RUST_TUI=1` + `champ-ts` |
 
 More: [USER_GUIDE.md — Troubleshooting](USER_GUIDE.md#troubleshooting).
