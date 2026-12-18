@@ -102,6 +102,9 @@ pub fn list_teams(workspace: &Path) -> Result<Vec<TeamSummary>, String> {
 }
 
 fn load_team(workspace: &Path, name: &str) -> Result<TeamYaml, String> {
+    if !crate::session::is_valid_session_id(name) {
+        return Err(format!("invalid team name \"{name}\""));
+    }
     let dir = workspace.join(".champ").join("teams");
     for ext in ["yaml", "yml"] {
         let path = dir.join(format!("{name}.{ext}"));

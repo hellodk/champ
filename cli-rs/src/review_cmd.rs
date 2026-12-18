@@ -66,13 +66,8 @@ fn read_doc(cwd: &Path) -> ReviewDocument {
 
 fn write_doc(cwd: &Path, doc: &ReviewDocument) -> Result<(), String> {
     let path = store_path(cwd);
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent).map_err(|e| e.to_string())?;
-    }
-    let tmp = path.with_extension(format!("json.{}.tmp", std::process::id()));
     let text = serde_json::to_string_pretty(doc).map_err(|e| e.to_string())? + "\n";
-    fs::write(&tmp, text).map_err(|e| e.to_string())?;
-    fs::rename(&tmp, &path).map_err(|e| e.to_string())
+    crate::security::write_atomic_secure(&path, text.as_bytes(), false)
 }
 
 fn hash(content: &str) -> String {
@@ -163,18 +158,10 @@ fn sha256_hex(data: &[u8]) -> String {
 }
 
 fn is_safe_path(workspace: &Path, rel: &str) -> Option<PathBuf> {
-    let target = workspace.join(rel);
-    // normalize-ish: disallow absolute and ..
-    let relp = Path::new(rel);
-    if relp.is_absolute() {
+    if Path::new(rel).is_absolute() {
         return None;
     }
-    for comp in relp.components() {
-        if matches!(comp, std::path::Component::ParentDir) {
-            return None;
-        }
-    }
-    Some(target)
+    crate::agent::tools::resolve_in_workspace_for_write(workspace, rel).ok()
 }
 
 fn detect_conflicts_in_entry(cwd: &Path, entry: &mut ReviewEntry) -> bool {
@@ -264,7 +251,7 @@ fn apply(
         if let Some(parent) = target.parent() {
             fs::create_dir_all(parent).map_err(|e| e.to_string())?;
         }
-        fs::write(&target, content).map_err(|e| e.to_string())?;
+        crate::security::write_atomic_secure(&target, content.as_bytes(), false)?;
         entry.base_hashes.insert(edit.path.clone(), hash(content));
         entry
             .file_statuses

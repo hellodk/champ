@@ -682,10 +682,6 @@ async fn probe_discover_targets(targets: Vec<DiscoveredTarget>) -> Vec<String> {
 mod tests {
     use super::*;
     use std::fs;
-    use std::sync::Mutex;
-
-    static ENV_LOCK: Mutex<()> = Mutex::new(());
-
     #[test]
     fn build_probe_url_matches_ts() {
         assert_eq!(
@@ -742,7 +738,9 @@ mod tests {
 
     #[test]
     fn provider_add_writes_registry() {
-        let _guard = ENV_LOCK.lock().unwrap();
+        let _guard = crate::security::TEST_ENV_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         let home = std::env::temp_dir().join(format!(
             "champ-rs-provider-{}-{}",
             "add",

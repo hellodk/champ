@@ -102,6 +102,7 @@ fn load_file(path: &Path, scope: &str, strict: bool) -> Result<PolicyLoad, Strin
 
 fn home_dir() -> PathBuf {
     std::env::var_os("HOME")
+        .or_else(|| std::env::var_os("USERPROFILE"))
         .map(PathBuf::from)
         .unwrap_or_else(|| PathBuf::from("."))
 }
@@ -253,7 +254,7 @@ fn glob_to_regex(pattern: &str) -> String {
     source
 }
 
-fn evaluate_one(
+pub fn evaluate_one(
     layers: &PolicyLayers,
     kind: &str,
     id: &str,
@@ -330,8 +331,61 @@ fn worst_evaluation(evaluations: &[PolicyEvaluation]) -> PolicyEvaluation {
         })
 }
 
+fn lexical_normalize_path(raw: &str) -> String {
+    let mut stack: Vec<String> = Vec::new();
+    let is_abs = Path::new(raw).is_absolute();
+    for comp in Path::new(raw).components() {
+        match comp {
+            std::path::Component::CurDir => {}
+            std::path::Component::ParentDir => {
+                if !stack.is_empty() && stack.last().map(|s| s.as_str()) != Some("..") {
+                    stack.pop();
+                } else if !is_abs {
+                    stack.push("..".into());
+                }
+            }
+            std::path::Component::Normal(s) => stack.push(s.to_string_lossy().into_owned()),
+            _ => {}
+        }
+    }
+    if stack.is_empty() {
+        ".".into()
+    } else if is_abs {
+        format!("/{}", stack.join("/"))
+    } else {
+        stack.join("/")
+    }
+}
+
+fn normalize_policy_path(cwd: Option<&Path>, raw: &str) -> String {
+    let trimmed = raw.trim();
+    if let Some(ws) = cwd {
+        if let Ok(resolved) = crate::agent::tools::resolve_in_workspace_for_write(ws, trimmed) {
+            let ws_canon = ws.canonicalize().unwrap_or_else(|_| ws.to_path_buf());
+            if let Ok(rel) = resolved.strip_prefix(&ws_canon) {
+                let s = rel.to_string_lossy().replace('\\', "/");
+                if !s.is_empty() {
+                    return s;
+                }
+            }
+        }
+    }
+    lexical_normalize_path(trimmed)
+}
+
 pub fn evaluate_tool_call(
     layers: &PolicyLayers,
+    tool_name: &str,
+    args: &serde_json::Value,
+    requires_approval: bool,
+    headless: bool,
+) -> PolicyEvaluation {
+    evaluate_tool_call_in_workspace(layers, None, tool_name, args, requires_approval, headless)
+}
+
+pub fn evaluate_tool_call_in_workspace(
+    layers: &PolicyLayers,
+    cwd: Option<&Path>,
     tool_name: &str,
     args: &serde_json::Value,
     requires_approval: bool,
@@ -344,6 +398,9 @@ pub fn evaluate_tool_call(
         requires_approval,
         headless,
     )];
+    if tool_name.starts_with("mcp_") {
+        evals.push(evaluate_one(layers, "mcp", tool_name, false, headless));
+    }
     if tool_name == "run_terminal_cmd" {
         if let Some(cmd) = args.get("command").and_then(|v| v.as_str()) {
             evals.push(evaluate_one(layers, "shell", cmd, false, headless));
@@ -352,15 +409,27 @@ pub fn evaluate_tool_call(
     for key in ["path"] {
         if let Some(path) = args.get(key).and_then(|v| v.as_str()) {
             if !path.is_empty() {
-                evals.push(evaluate_one(layers, "path", path, false, headless));
+                let norm = normalize_policy_path(cwd, path);
+                evals.push(evaluate_one(layers, "path", &norm, false, headless));
+                if norm != path {
+                    evals.push(evaluate_one(layers, "path", path, false, headless));
+                }
             }
         }
     }
     worst_evaluation(&evals)
 }
 
-fn tool_requires_approval(name: &str) -> bool {
-    matches!(name, "write_file" | "edit_file" | "run_terminal_cmd")
+pub fn tool_requires_approval(name: &str) -> bool {
+    if name.starts_with("mcp_") || name == "delegate_task" {
+        return true;
+    }
+    if crate::lsp_manager::LspManager::is_lsp_tool(name)
+        || crate::agent::tools::is_read_only_tool(name)
+    {
+        return false;
+    }
+    true
 }
 
 pub fn enforce_tool_policy(
@@ -369,11 +438,12 @@ pub fn enforce_tool_policy(
     args: &serde_json::Value,
     headless: bool,
     auto_approve: bool,
-    mut approve: Option<&mut dyn FnMut(&str) -> bool>,
+    mut approve: Option<&mut (dyn FnMut(&str) -> bool + Send)>,
 ) -> Result<PolicyEvaluation, String> {
     let layers = load_policy_layers_struct(cwd, None)?;
     let requires = tool_requires_approval(tool_name);
-    let evaluation = evaluate_tool_call(&layers, tool_name, args, requires, headless);
+    let evaluation =
+        evaluate_tool_call_in_workspace(&layers, Some(cwd), tool_name, args, requires, headless);
     match evaluation.decision.as_str() {
         "ALLOW" => Ok(evaluation),
         "DENY" => Err(format!(

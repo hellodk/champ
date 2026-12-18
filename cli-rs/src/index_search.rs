@@ -9,14 +9,14 @@ use serde_json::Value;
 use crate::index_cmd::{index_cache_path, read_index_manifest};
 
 #[derive(Debug, Clone)]
-struct VectorChunk {
-    file_path: String,
-    chunk_text: String,
-    start_line: u32,
-    end_line: u32,
-    symbol_name: Option<String>,
-    chunk_type: String,
-    embedding: Vec<f32>,
+pub(crate) struct VectorChunk {
+    pub(crate) file_path: String,
+    pub(crate) chunk_text: String,
+    pub(crate) start_line: u32,
+    pub(crate) end_line: u32,
+    pub(crate) symbol_name: Option<String>,
+    pub(crate) chunk_type: String,
+    pub(crate) embedding: Vec<f32>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -24,7 +24,7 @@ struct VectorHeader {
     version: u32,
     count: u32,
     dim: u32,
-    #[serde(default)]
+    #[serde(rename = "embeddingModelId", default)]
     embedding_model_id: Option<String>,
     chunks: Vec<VectorChunkMeta>,
 }
@@ -47,7 +47,17 @@ struct VectorChunkMeta {
   chunk_type: String,
 }
 
-fn load_vector_index(path: &Path) -> Result<Vec<VectorChunk>, String> {
+#[derive(Debug, Clone)]
+pub(crate) struct LoadedVectorIndex {
+    pub(crate) embedding_model_id: Option<String>,
+    pub(crate) chunks: Vec<VectorChunk>,
+}
+
+pub(crate) fn load_vector_index(path: &Path) -> Result<Vec<VectorChunk>, String> {
+    Ok(load_vector_index_with_meta(path)?.chunks)
+}
+
+pub(crate) fn load_vector_index_with_meta(path: &Path) -> Result<LoadedVectorIndex, String> {
     let raw = fs::read(path).map_err(|e| format!("read index: {e}"))?;
     let nl = raw.iter().position(|&b| b == b'\n').ok_or("invalid index: no header")?;
     let meta: VectorHeader =
@@ -85,7 +95,10 @@ fn load_vector_index(path: &Path) -> Result<Vec<VectorChunk>, String> {
             embedding,
         });
     }
-    Ok(out)
+    Ok(LoadedVectorIndex {
+        embedding_model_id: meta.embedding_model_id,
+        chunks: out,
+    })
 }
 
 fn cosine_similarity(a: &[f32], b: &[f32]) -> f32 {
@@ -161,33 +174,97 @@ fn keyword_hits(workspace: &Path, query: &str, top_k: usize) -> Vec<(String, u32
 }
 
 pub async fn codebase_search(workspace: &Path, query: &str, top_k: usize) -> Result<String, String> {
+    codebase_search_with_explain(workspace, query, top_k, false).await
+}
+
+pub async fn codebase_search_with_explain(
+    workspace: &Path,
+    query: &str,
+    top_k: usize,
+    explain: bool,
+) -> Result<String, String> {
     let query = query.trim();
     if query.is_empty() {
         return Err("query is required".into());
     }
     let top_k = top_k.clamp(1, 20);
+    let q_terms: Vec<String> = query
+        .to_lowercase()
+        .split(|c: char| !c.is_alphanumeric() && c != '_')
+        .filter(|t| t.len() >= 2)
+        .map(str::to_string)
+        .collect();
     let index_path = index_cache_path(workspace);
     let mut semantic_used = false;
-    let mut semantic_hits: Vec<(f32, String, u32, u32, String)> = Vec::new();
+    struct RankedSem {
+        total: f32,
+        sim: f32,
+        sym_boost: f32,
+        path_boost: f32,
+        path: String,
+        start: u32,
+        end: u32,
+        symbol: Option<String>,
+        text: String,
+    }
+    let mut semantic_hits: Vec<RankedSem> = Vec::new();
 
     if index_path.is_file() {
-        if let Ok(chunks) = load_vector_index(&index_path) {
-            if let Ok(query_emb) = embed_query(query).await {
-                if query_emb.len() == chunks.first().map(|c| c.embedding.len()).unwrap_or(0) {
-                    semantic_used = true;
-                    for c in chunks {
-                        let sim = cosine_similarity(&query_emb, &c.embedding);
-                        semantic_hits.push((
-                            sim,
-                            c.file_path,
-                            c.start_line,
-                            c.end_line,
-                            c.chunk_text,
-                        ));
+        if let Ok(loaded) = load_vector_index_with_meta(&index_path) {
+            if let Ok(ep) = resolve_embedding_endpoint() {
+                let model_ok = loaded
+                    .embedding_model_id
+                    .as_deref()
+                    .is_none_or(|m| m == ep.model);
+                if model_ok {
+                    if let Ok(query_emb) = embed_query(query).await {
+                        let expected_dim = loaded
+                            .chunks
+                            .first()
+                            .map(|c| c.embedding.len())
+                            .unwrap_or(0);
+                        if expected_dim > 0 && query_emb.len() == expected_dim {
+                            semantic_used = true;
+                            for c in loaded.chunks {
+                                let sim = cosine_similarity(&query_emb, &c.embedding);
+                                let sym_lower = c
+                                    .symbol_name
+                                    .as_deref()
+                                    .unwrap_or("")
+                                    .to_ascii_lowercase();
+                                let path_lower = c.file_path.to_ascii_lowercase();
+                                let sym_boost = if !sym_lower.is_empty()
+                                    && q_terms.iter().any(|t| sym_lower.contains(t))
+                                {
+                                    0.15
+                                } else {
+                                    0.0
+                                };
+                                let path_boost = if q_terms.iter().any(|t| path_lower.contains(t)) {
+                                    0.08
+                                } else {
+                                    0.0
+                                };
+                                semantic_hits.push(RankedSem {
+                                    total: sim + sym_boost + path_boost,
+                                    sim,
+                                    sym_boost,
+                                    path_boost,
+                                    path: c.file_path,
+                                    start: c.start_line,
+                                    end: c.end_line,
+                                    symbol: c.symbol_name,
+                                    text: c.chunk_text,
+                                });
+                            }
+                            semantic_hits.sort_by(|a, b| {
+                                b.total
+                                    .partial_cmp(&a.total)
+                                    .unwrap_or(std::cmp::Ordering::Equal)
+                            });
+                            semantic_hits.truncate(top_k);
+                        }
                     }
-                    semantic_hits
-                        .sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap_or(std::cmp::Ordering::Equal));
-                    semantic_hits.truncate(top_k);
                 }
             }
         }
@@ -199,33 +276,62 @@ pub async fn codebase_search(workspace: &Path, query: &str, top_k: usize) -> Res
     let mut lines = vec![format!(
         "Semantic search results for: \"{query}\" (hybrid: {}{})\n",
         if semantic_used { "vector + " } else { "" },
-        if keyword_used { "keyword" } else if semantic_used { "" } else { "keyword only" }
+        if keyword_used {
+            "keyword"
+        } else if semantic_used {
+            ""
+        } else {
+            "keyword only"
+        }
     )];
 
     if !semantic_used && !keyword_used {
-        lines.push("No matches found. Build an index with `champ-ts index --rebuild` or try a different query.\n".into());
+        lines.push(
+            "No matches found. Build an index with `champ index --rebuild` or try a different query.\n"
+                .into(),
+        );
         return Ok(lines.join("\n"));
     }
 
     let mut n = 0usize;
-    for (sim, path, start, end, text) in semantic_hits {
+    for h in semantic_hits {
         n += 1;
-        lines.push(format!(
-            "### [{n}] {path}:{start}-{end} — sources: semantic; score: {sim:.2}"
-        ));
+        let sym_note = h
+            .symbol
+            .as_deref()
+            .filter(|s| !s.is_empty())
+            .map(|s| format!(" ({s})"))
+            .unwrap_or_default();
+        if explain {
+            lines.push(format!(
+                "### [{n}] {}:{}-{}{} — sources: semantic; score: {:.2} (sim={:.2} sym={:+.2} path={:+.2})",
+                h.path, h.start, h.end, sym_note, h.total, h.sim, h.sym_boost, h.path_boost
+            ));
+        } else {
+            lines.push(format!(
+                "### [{n}] {}:{}-{}{} — sources: semantic; score: {:.2}",
+                h.path, h.start, h.end, sym_note, h.total
+            ));
+        }
         lines.push("```".into());
-        let snip: String = text.chars().take(400).collect();
+        let snip: String = h.text.chars().take(400).collect();
         lines.push(snip);
-        if text.chars().count() > 400 {
+        if h.text.chars().count() > 400 {
             lines.push("… (truncated)".into());
         }
         lines.push("```\n".into());
     }
     for (path, line, text, score) in kw {
         n += 1;
-        lines.push(format!(
-            "### [{n}] {path}:{line} — sources: keyword; score: {score:.2}"
-        ));
+        if explain {
+            lines.push(format!(
+                "### [{n}] {path}:{line} — sources: keyword; score: {score:.2} (term_overlap={score:.2})"
+            ));
+        } else {
+            lines.push(format!(
+                "### [{n}] {path}:{line} — sources: keyword; score: {score:.2}"
+            ));
+        }
         lines.push("```".into());
         lines.push(text);
         lines.push("```\n".into());
@@ -233,40 +339,67 @@ pub async fn codebase_search(workspace: &Path, query: &str, top_k: usize) -> Res
     Ok(lines.join("\n"))
 }
 
-async fn embed_query(text: &str) -> Result<Vec<f32>, String> {
-    let ep = resolve_embedding_endpoint()?;
+pub async fn embed_texts(ep: &EmbeddingEndpoint, inputs: &[String]) -> Result<Vec<Vec<f32>>, String> {
+    if inputs.is_empty() {
+        return Ok(Vec::new());
+    }
     let url = embeddings_url(&ep.base_url);
-    let client = reqwest::Client::new();
+    let client = reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(60))
+        .build()
+        .map_err(|e| e.to_string())?;
     let body = serde_json::json!({
         "model": ep.model,
-        "input": text,
+        "input": inputs,
     });
     let mut req = client.post(&url).json(&body);
     if let Some(key) = ep.api_key.as_ref() {
-        req = req.bearer_auth(key);
+        if !key.is_empty() {
+            req = req.bearer_auth(key);
+        }
     }
     let resp = req
         .send()
         .await
         .map_err(|e| format!("embedding request failed: {e}"))?;
     if !resp.status().is_success() {
-        return Err(format!("embedding HTTP {}", resp.status()));
+        let status = resp.status();
+        let err_body = resp.text().await.unwrap_or_default();
+        return Err(format!("embedding HTTP {status}: {err_body}"));
     }
     let val: Value = resp.json().await.map_err(|e| e.to_string())?;
-    let emb = val
+    let data = val
         .get("data")
         .and_then(|d| d.as_array())
-        .and_then(|a| a.first())
-        .and_then(|o| o.get("embedding"))
-        .and_then(|e| e.as_array())
         .ok_or_else(|| "embedding response missing data".to_string())?;
-    Ok(emb
-        .iter()
-        .filter_map(|v| v.as_f64().map(|f| f as f32))
-        .collect())
+    let mut ordered: Vec<(usize, Vec<f32>)> = Vec::with_capacity(data.len());
+    for (fallback_idx, item) in data.iter().enumerate() {
+        let idx = item
+            .get("index")
+            .and_then(|v| v.as_u64())
+            .map(|n| n as usize)
+            .unwrap_or(fallback_idx);
+        let emb = item
+            .get("embedding")
+            .and_then(|e| e.as_array())
+            .ok_or_else(|| "embedding item missing vector".to_string())?
+            .iter()
+            .filter_map(|v| v.as_f64().map(|f| f as f32))
+            .collect::<Vec<f32>>();
+        ordered.push((idx, emb));
+    }
+    ordered.sort_by_key(|(idx, _)| *idx);
+    Ok(ordered.into_iter().map(|(_, v)| v).collect())
 }
 
-fn embeddings_url(base: &str) -> String {
+async fn embed_query(text: &str) -> Result<Vec<f32>, String> {
+    let ep = resolve_embedding_endpoint()?;
+    let mut vecs = embed_texts(&ep, &[text.to_string()]).await?;
+    vecs.pop()
+        .ok_or_else(|| "embedding response contained zero vectors".to_string())
+}
+
+pub fn embeddings_url(base: &str) -> String {
     let b = base.trim_end_matches('/');
     if b.ends_with("/v1") {
         format!("{b}/embeddings")
@@ -275,13 +408,25 @@ fn embeddings_url(base: &str) -> String {
     }
 }
 
-struct EmbeddingEndpoint {
-    base_url: String,
-    model: String,
-    api_key: Option<String>,
+pub struct EmbeddingEndpoint {
+    pub base_url: String,
+    pub model: String,
+    pub api_key: Option<String>,
 }
 
-fn resolve_embedding_endpoint() -> Result<EmbeddingEndpoint, String> {
+pub fn resolve_embedding_endpoint() -> Result<EmbeddingEndpoint, String> {
+    if let (Ok(base_url), Ok(model)) = (
+        std::env::var("CHAMP_BASE_URL"),
+        std::env::var("CHAMP_EMBEDDING_MODEL"),
+    ) {
+        if !base_url.trim().is_empty() && !model.trim().is_empty() {
+            return Ok(EmbeddingEndpoint {
+                base_url,
+                model,
+                api_key: std::env::var("CHAMP_API_KEY").ok(),
+            });
+        }
+    }
     use crate::config_cmd::{config_path, read_providers_document};
     let reg = read_providers_document()?;
     let assignments = reg.get("assignments").and_then(|a| a.as_object());

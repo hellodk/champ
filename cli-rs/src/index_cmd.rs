@@ -18,6 +18,7 @@ pub const DEFAULT_IGNORE_PATTERNS: &[&str] = &[
     "node_modules/**",
     "dist/**",
     ".git/**",
+    "target/**",
     "*.min.js",
     "package-lock.json",
     "yarn.lock",
@@ -569,14 +570,82 @@ struct FileScanState {
     size: u64,
 }
 
+struct CompiledIgnore {
+    file_res: Vec<regex::Regex>,
+    dir_res: Vec<regex::Regex>,
+}
+
+fn glob_to_regex_fragment(pattern: &str) -> String {
+    let chars: Vec<char> = pattern.chars().collect();
+    let mut out = String::with_capacity(pattern.len() * 2);
+    let mut i = 0usize;
+    while i < chars.len() {
+        if chars[i] == '*' {
+            if i + 1 < chars.len() && chars[i + 1] == '*' {
+                out.push_str(".*");
+                i += 2;
+                continue;
+            }
+            out.push_str("[^/]*");
+            i += 1;
+            continue;
+        }
+        if chars[i] == '?' {
+            out.push_str("[^/]");
+            i += 1;
+            continue;
+        }
+        let mut buf = [0u8; 4];
+        out.push_str(&regex::escape(chars[i].encode_utf8(&mut buf)));
+        i += 1;
+    }
+    out
+}
+
+fn compile_ignore_patterns(patterns: &[String]) -> CompiledIgnore {
+    let mut file_res = Vec::new();
+    let mut dir_res = Vec::new();
+    for pattern in patterns {
+        let p = glob_to_regex_fragment(pattern);
+        if let Ok(re) = regex::Regex::new(&format!("^{p}$")) {
+            file_res.push(re);
+        }
+        if let Ok(re) = regex::Regex::new(&format!("(^|/){p}(/|$)")) {
+            file_res.push(re);
+        }
+        if let Some(dir_pat) = pattern.strip_suffix("/**") {
+            let dp = glob_to_regex_fragment(dir_pat);
+            if let Ok(re) = regex::Regex::new(&format!("^{dp}$")) {
+                dir_res.push(re);
+            }
+            if let Ok(re) = regex::Regex::new(&format!("(^|/){dp}(/|$)")) {
+                dir_res.push(re);
+            }
+        }
+    }
+    CompiledIgnore { file_res, dir_res }
+}
+
 fn scan_workspace_files(
     workspace: &Path,
     ignore_patterns: &[String],
 ) -> Result<HashMap<String, FileScanState>, String> {
+    let compiled = compile_ignore_patterns(ignore_patterns);
     let mut out = HashMap::new();
     for entry in WalkDir::new(workspace)
         .follow_links(false)
         .into_iter()
+        .filter_entry(|e| {
+            if e.depth() == 0 || !e.file_type().is_dir() {
+                return true;
+            }
+            let Ok(rel) = e.path().strip_prefix(workspace) else {
+                return true;
+            };
+            let rel_s = rel.to_string_lossy().replace('\\', "/");
+            !compiled.dir_res.iter().any(|re| re.is_match(&rel_s))
+                && !compiled.file_res.iter().any(|re| re.is_match(&rel_s))
+        })
         .filter_map(|e| e.ok())
     {
         let path = entry.path();
@@ -588,13 +657,16 @@ fn scan_workspace_files(
             .map_err(|e| e.to_string())?
             .to_string_lossy()
             .replace('\\', "/");
-        if matches_ignore(&rel, ignore_patterns) {
+        if compiled.file_res.iter().any(|re| re.is_match(&rel)) {
             continue;
         }
         let content = match fs::read(path) {
             Ok(c) => c,
             Err(_) => continue,
         };
+        if std::str::from_utf8(&content).is_err() {
+            continue;
+        }
         out.insert(
             rel,
             FileScanState {
@@ -620,23 +692,10 @@ fn is_indexable_text_file(path: &Path) -> bool {
         .unwrap_or(false)
 }
 
+#[cfg(test)]
 fn matches_ignore(rel_path: &str, patterns: &[String]) -> bool {
-    for pattern in patterns {
-        let p = pattern.replace("**", ".*").replace('*', "[^/]*");
-        if regex_match(&format!("^{p}$"), rel_path) {
-            return true;
-        }
-        if regex_match(&format!("(^|/){p}(/|$)"), rel_path) {
-            return true;
-        }
-    }
-    false
-}
-
-fn regex_match(pattern: &str, text: &str) -> bool {
-    regex::Regex::new(pattern)
-        .ok()
-        .is_some_and(|re| re.is_match(text))
+    let compiled = compile_ignore_patterns(patterns);
+    compiled.file_res.iter().any(|re| re.is_match(rel_path))
 }
 
 pub fn ignore_fingerprint(patterns: &[String]) -> String {
@@ -670,6 +729,12 @@ fn indexing_ignore_patterns(workspace: &Path) -> Result<Vec<String>, String> {
 }
 
 fn resolve_embedding_model_id() -> Result<Option<String>, String> {
+    if let Ok(m) = std::env::var("CHAMP_EMBEDDING_MODEL") {
+        let t = m.trim();
+        if !t.is_empty() {
+            return Ok(Some(t.to_string()));
+        }
+    }
     let path = config_path();
     if let Ok(text) = fs::read_to_string(&path) {
         if let Ok(doc) = serde_yaml::from_str::<serde_yaml::Value>(&text) {
@@ -848,12 +913,436 @@ fn sha256_hex(data: &[u8]) -> String {
         .collect()
 }
 
+#[derive(Debug, Clone)]
+pub(crate) struct RawChunk {
+    pub(crate) file_path: String,
+    pub(crate) chunk_text: String,
+    pub(crate) start_line: u32,
+    pub(crate) end_line: u32,
+    pub(crate) symbol_name: Option<String>,
+    pub(crate) chunk_type: String,
+}
+
+pub(crate) fn chunk_file_lines(rel_path: &str, content: &str) -> Vec<RawChunk> {
+    const MAX_CHUNK_LINES: usize = 150;
+    const SLIDING_LINES: usize = 100;
+    const SLIDING_OVERLAP: usize = 20;
+
+    if content.trim().is_empty() {
+        return Vec::new();
+    }
+    let lines: Vec<&str> = content.lines().collect();
+    if lines.is_empty() {
+        return Vec::new();
+    }
+
+    let ext = Path::new(rel_path)
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+
+    let mut decls: Vec<(usize, String, &'static str)> = Vec::new();
+    for (idx, line) in lines.iter().enumerate() {
+        if let Some((sym, kind)) = detect_declaration(&ext, line) {
+            decls.push((idx, sym, kind));
+        }
+    }
+
+    if !decls.is_empty() {
+        let mut out = Vec::new();
+        for i in 0..decls.len() {
+            let (start_idx, ref sym, kind) = decls[i];
+            let end_bound = if i + 1 < decls.len() {
+                decls[i + 1].0
+            } else {
+                lines.len()
+            };
+            let mut cur = start_idx;
+            while cur < end_bound {
+                let stop = (cur + MAX_CHUNK_LINES).min(end_bound);
+                let snippet = lines[cur..stop].join("\n");
+                if !snippet.trim().is_empty() {
+                    out.push(RawChunk {
+                        file_path: rel_path.to_string(),
+                        chunk_text: snippet,
+                        start_line: (cur + 1) as u32,
+                        end_line: stop as u32,
+                        symbol_name: Some(sym.clone()),
+                        chunk_type: kind.to_string(),
+                    });
+                }
+                if stop >= end_bound {
+                    break;
+                }
+                cur = stop.saturating_sub(15).max(cur + 1);
+            }
+        }
+        if !out.is_empty() {
+            return out;
+        }
+    }
+
+    let mut out = Vec::new();
+    let mut start = 0usize;
+    while start < lines.len() {
+        let end = (start + SLIDING_LINES).min(lines.len());
+        let snippet = lines[start..end].join("\n");
+        if !snippet.trim().is_empty() {
+            out.push(RawChunk {
+                file_path: rel_path.to_string(),
+                chunk_text: snippet,
+                start_line: (start + 1) as u32,
+                end_line: end as u32,
+                symbol_name: None,
+                chunk_type: "block".to_string(),
+            });
+        }
+        if end >= lines.len() {
+            break;
+        }
+        start = end.saturating_sub(SLIDING_OVERLAP).max(start + 1);
+    }
+    out
+}
+
+fn detect_declaration(ext: &str, line: &str) -> Option<(String, &'static str)> {
+    let t = line.trim_start();
+    let extract_ident = |s: &str| -> Option<String> {
+        let ident: String = s
+            .chars()
+            .take_while(|c| c.is_ascii_alphanumeric() || *c == '_')
+            .collect();
+        if ident.is_empty() {
+            None
+        } else {
+            Some(ident)
+        }
+    };
+    match ext {
+        "rs" => {
+            let bare = t
+                .trim_start_matches("pub(crate) ")
+                .trim_start_matches("pub ")
+                .trim_start_matches("async ");
+            if let Some(rest) = bare.strip_prefix("fn ") {
+                return extract_ident(rest).map(|s| (s, "function"));
+            }
+            if let Some(rest) = bare
+                .strip_prefix("struct ")
+                .or_else(|| bare.strip_prefix("enum "))
+                .or_else(|| bare.strip_prefix("trait "))
+            {
+                return extract_ident(rest).map(|s| (s, "class"));
+            }
+        }
+        "ts" | "tsx" | "js" | "jsx" | "mjs" | "cjs" => {
+            let bare = t
+                .trim_start_matches("export default ")
+                .trim_start_matches("export ")
+                .trim_start_matches("async ");
+            if let Some(rest) = bare.strip_prefix("function ") {
+                return extract_ident(rest).map(|s| (s, "function"));
+            }
+            if let Some(rest) = bare
+                .strip_prefix("class ")
+                .or_else(|| bare.strip_prefix("interface "))
+            {
+                return extract_ident(rest).map(|s| (s, "class"));
+            }
+        }
+        "py" => {
+            let bare = t.trim_start_matches("async ");
+            if let Some(rest) = bare.strip_prefix("def ") {
+                return extract_ident(rest).map(|s| (s, "function"));
+            }
+            if let Some(rest) = bare.strip_prefix("class ") {
+                return extract_ident(rest).map(|s| (s, "class"));
+            }
+        }
+        "go" => {
+            if let Some(rest) = t.strip_prefix("func ") {
+                let clean = rest.strip_prefix('(').and_then(|r| r.split_once(')')).map(|x| x.1.trim_start()).unwrap_or(rest);
+                return extract_ident(clean).map(|s| (s, "function"));
+            }
+            if let Some(rest) = t.strip_prefix("type ") {
+                return extract_ident(rest).map(|s| (s, "class"));
+            }
+        }
+        "tf" | "hcl" => {
+            for kw in ["resource ", "module ", "data ", "variable ", "output "] {
+                if let Some(rest) = t.strip_prefix(kw) {
+                    let sym: String = rest
+                        .trim_start_matches('"')
+                        .chars()
+                        .take_while(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '-')
+                        .collect();
+                    if !sym.is_empty() {
+                        return Some((sym, "block"));
+                    }
+                }
+            }
+        }
+        _ => {}
+    }
+    None
+}
+
+fn now_utc_iso() -> String {
+    let secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0);
+    let dt = unix_to_utc(secs);
+    format!(
+        "{:04}-{:02}-{:02}T{:02}:{:02}:{:02}.000Z",
+        dt.year, dt.month, dt.day, dt.hour, dt.minute, dt.second
+    )
+}
+
+fn write_atomic_bytes(dest: &Path, bytes: &[u8]) -> Result<(), String> {
+    crate::security::write_atomic_secure(dest, bytes, false)
+}
+
+pub async fn run_index_rebuild(workspace: &Path) -> Result<String, String> {
+    use crate::index_search::{embed_texts, load_vector_index, resolve_embedding_endpoint};
+
+    let ep = resolve_embedding_endpoint()?;
+    let current_identity = format!("{}|{}", ep.base_url.trim_end_matches('/'), ep.model);
+    let ignore_patterns = indexing_ignore_patterns(workspace)?;
+    let ignore_fp = ignore_fingerprint(&ignore_patterns);
+    let scanned = scan_workspace_files(workspace, &ignore_patterns)?;
+    let index_path = index_cache_path(workspace);
+
+    let prev_manifest = read_index_manifest(&index_path);
+    let expected_dim = prev_manifest
+        .as_ref()
+        .and_then(|pm| pm.embedding_dimension)
+        .map(|d| d as usize)
+        .filter(|&d| d > 0);
+    let identity_matches = prev_manifest.as_ref().is_some_and(|pm| {
+        pm.embedding_model_id == ep.model
+            && pm
+                .embedding_identity
+                .as_deref()
+                .is_none_or(|id| id == current_identity)
+    });
+    let mut cached_by_file: HashMap<String, Vec<crate::index_search::VectorChunk>> = HashMap::new();
+    if identity_matches {
+        if let Ok(existing) = load_vector_index(&index_path) {
+            let dim_ok = existing.iter().all(|ch| {
+                !ch.embedding.is_empty()
+                    && expected_dim.is_none_or(|d| ch.embedding.len() == d)
+            });
+            if dim_ok {
+                for ch in existing {
+                    cached_by_file
+                        .entry(ch.file_path.clone())
+                        .or_default()
+                        .push(ch);
+                }
+            }
+        }
+    }
+
+    let mut all_chunks: Vec<crate::index_search::VectorChunk> = Vec::new();
+    let mut pending_embed: Vec<RawChunk> = Vec::new();
+    let mut manifest_files: HashMap<String, serde_json::Value> = HashMap::new();
+
+    let mut rel_paths: Vec<String> = scanned.keys().cloned().collect();
+    rel_paths.sort();
+
+    let mut reused_files = 0usize;
+    let mut embedded_files = 0usize;
+
+    for rel in &rel_paths {
+        let state = &scanned[rel];
+        let unchanged = prev_manifest
+            .as_ref()
+            .and_then(|m| m.files.get(rel))
+            .is_some_and(|prev| prev.sha256 == state.sha256 && m_model_ok(&prev_manifest, &ep.model));
+
+        if unchanged {
+            if let Some(reused) = cached_by_file.remove(rel) {
+                let c_count = reused.len() as u64;
+                all_chunks.extend(reused);
+                manifest_files.insert(
+                    rel.clone(),
+                    serde_json::json!({
+                        "sha256": state.sha256,
+                        "size": state.size,
+                        "chunks": c_count
+                    }),
+                );
+                reused_files += 1;
+                continue;
+            }
+        }
+
+        let abs = workspace.join(rel);
+        let Ok(text) = fs::read_to_string(&abs) else {
+            continue;
+        };
+        let chunks = chunk_file_lines(rel, &text);
+        let c_count = chunks.len() as u64;
+        pending_embed.extend(chunks);
+        manifest_files.insert(
+            rel.clone(),
+            serde_json::json!({
+                "sha256": state.sha256,
+                "size": state.size,
+                "chunks": c_count
+            }),
+        );
+        embedded_files += 1;
+    }
+
+    const BATCH: usize = 32;
+    for batch in pending_embed.chunks(BATCH) {
+        let inputs: Vec<String> = batch
+            .iter()
+            .map(|c| format!("{}\n{}", c.file_path, c.chunk_text))
+            .collect();
+        let vectors = embed_texts(&ep, &inputs).await?;
+        if vectors.len() != batch.len() {
+            return Err(format!(
+                "embedding server returned {} vector(s) for {} chunk(s)",
+                vectors.len(),
+                batch.len()
+            ));
+        }
+        for (raw, emb) in batch.iter().zip(vectors.into_iter()) {
+            all_chunks.push(crate::index_search::VectorChunk {
+                file_path: raw.file_path.clone(),
+                chunk_text: raw.chunk_text.clone(),
+                start_line: raw.start_line,
+                end_line: raw.end_line,
+                symbol_name: raw.symbol_name.clone(),
+                chunk_type: raw.chunk_type.clone(),
+                embedding: emb,
+            });
+        }
+    }
+
+    let dim = all_chunks.first().map(|c| c.embedding.len()).unwrap_or(0);
+    if dim > 0 {
+        let chunks_meta: Vec<serde_json::Value> = all_chunks
+            .iter()
+            .map(|c| {
+                serde_json::json!({
+                    "k": format!(
+                        "{}::{}-{}::{}",
+                        c.file_path,
+                        c.start_line,
+                        c.end_line,
+                        c.symbol_name.as_deref().unwrap_or("")
+                    ),
+                    "filePath": c.file_path,
+                    "chunkText": c.chunk_text,
+                    "startLine": c.start_line,
+                    "endLine": c.end_line,
+                    "symbolName": c.symbol_name,
+                    "chunkType": c.chunk_type
+                })
+            })
+            .collect();
+        let header = serde_json::json!({
+            "version": 1,
+            "count": all_chunks.len(),
+            "dim": dim,
+            "embeddingModelId": ep.model,
+            "chunks": chunks_meta
+        });
+        let mut buf = serde_json::to_vec(&header).map_err(|e| e.to_string())?;
+        buf.push(b'\n');
+        for ch in &all_chunks {
+            for i in 0..dim {
+                let val = ch.embedding.get(i).copied().unwrap_or(0.0);
+                buf.extend_from_slice(&val.to_le_bytes());
+            }
+        }
+        write_atomic_bytes(&index_path, &buf)?;
+    } else if index_path.exists() {
+        let _ = fs::remove_file(&index_path);
+    }
+    let gen_ptr = generation_pointer_path(&index_path);
+    if gen_ptr.exists() {
+        let _ = fs::remove_file(&gen_ptr);
+    }
+
+    let manifest = serde_json::json!({
+        "version": INDEX_MANIFEST_VERSION,
+        "embeddingModelId": ep.model,
+        "embeddingIdentity": current_identity,
+        "embeddingDimension": dim,
+        "ignoreFingerprint": ignore_fp,
+        "chunkCount": all_chunks.len(),
+        "files": manifest_files,
+        "createdAt": now_utc_iso()
+    });
+    let manifest_bytes = serde_json::to_vec_pretty(&manifest).map_err(|e| e.to_string())?;
+    write_atomic_bytes(&manifest_sidecar_path(&index_path), &manifest_bytes)?;
+
+    Ok(format!(
+        "Indexed {} file(s) ({} embedded, {} reused), {} chunk(s), dim={} -> {}\n",
+        rel_paths.len(),
+        embedded_files,
+        reused_files,
+        all_chunks.len(),
+        dim,
+        index_path.display()
+    ))
+}
+
+fn m_model_ok(manifest: &Option<IndexManifest>, model: &str) -> bool {
+    manifest
+        .as_ref()
+        .is_some_and(|m| m.embedding_model_id == model)
+}
+
+pub async fn run_index_watch(workspace: &Path, max_cycles: Option<usize>) -> Result<String, String> {
+    let ignore_patterns = indexing_ignore_patterns(workspace)?;
+    let mut prev = scan_workspace_files(workspace, &ignore_patterns)?;
+    let initial = run_index_rebuild(workspace).await?;
+    eprint!("{initial}");
+    let mut cycles = 0usize;
+    let mut updates = 0usize;
+
+    loop {
+        if let Some(limit) = max_cycles {
+            if cycles >= limit {
+                break;
+            }
+        }
+        tokio::select! {
+            _ = tokio::signal::ctrl_c() => {
+                break;
+            }
+            _ = tokio::time::sleep(std::time::Duration::from_millis(500)) => {}
+        }
+        cycles += 1;
+        let current = scan_workspace_files(workspace, &ignore_patterns)?;
+        let changed = current.len() != prev.len()
+            || current
+                .iter()
+                .any(|(k, v)| prev.get(k).is_none_or(|p| p.sha256 != v.sha256));
+        if changed {
+            tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+            let pre_rebuild = scan_workspace_files(workspace, &ignore_patterns)?;
+            let report = run_index_rebuild(workspace).await?;
+            eprint!("watch: {report}");
+            prev = pre_rebuild;
+            updates += 1;
+        }
+    }
+    Ok(format!(
+        "Index watch stopped after {cycles} cycle(s), {updates} rebuild(s).\n"
+    ))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::Mutex;
-
-    static ENV_LOCK: Mutex<()> = Mutex::new(());
 
     #[test]
     fn workspace_hash_matches_ts_fixture() {
@@ -885,7 +1374,9 @@ mod tests {
 
     #[test]
     fn run_index_status_no_index_message() {
-        let _guard = ENV_LOCK.lock().unwrap();
+        let _guard = crate::security::TEST_ENV_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         let home = tempfile_unique("champ-index-home");
         let ws = tempfile_unique("champ-index-ws");
         fs::create_dir_all(&home).unwrap();
@@ -904,6 +1395,9 @@ mod tests {
 
     #[test]
     fn run_index_clear_removes_sidecar() {
+        let _guard = crate::security::TEST_ENV_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         let home = tempfile_unique("champ-index-home3");
         let ws = tempfile_unique("champ-index-ws3");
         fs::create_dir_all(&home).unwrap();
@@ -928,7 +1422,9 @@ mod tests {
 
     #[test]
     fn run_index_status_reads_manifest_fixture() {
-        let _guard = ENV_LOCK.lock().unwrap();
+        let _guard = crate::security::TEST_ENV_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         let home = tempfile_unique("champ-index-home2");
         let ws = tempfile_unique("champ-index-ws2");
         fs::create_dir_all(&home).unwrap();
@@ -991,6 +1487,18 @@ mod tests {
         assert!(out.contains("Chunks: 2"));
         assert!(out.contains("Status: fresh"));
         assert!(out.contains("Reason: index is current"));
+    }
+
+    #[test]
+    fn matches_ignore_escapes_dots_and_ignores_target() {
+        let patterns: Vec<String> = DEFAULT_IGNORE_PATTERNS
+            .iter()
+            .map(|s| (*s).to_string())
+            .collect();
+        assert!(matches_ignore("target/debug/champ", &patterns));
+        assert!(matches_ignore("foo.min.js", &patterns));
+        assert!(!matches_ignore("fooxminxjs", &patterns));
+        assert!(!matches_ignore("src/main.rs", &patterns));
     }
 
     fn tempfile_unique(prefix: &str) -> PathBuf {

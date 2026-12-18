@@ -13,11 +13,12 @@
 | config, policy, review, sessions, skills | Yes | Yes |
 | board list/add, team list | Yes | Yes |
 | write_file, edit_file, grep, docs, Jira/Confluence | Yes | Yes |
-| TUI / REPL | Yes (ratatui preview; `CHAMP_DISABLE_RUST_TUI=1` for Ink via `champ-ts`) | Yes (Ink) |
-| `champ --rpc` | Yes (prompt, abort, state, session, model/mode, tools, approve) | Yes |
-| MCP servers | Yes (stdio + SSE gateway) | Yes |
-| LSP tools in agent loop | No | Yes (headless pool + VS Code) |
-| Full provider wizard, indexing rebuild/watch | No (`champ-ts`) | Yes |
+| TUI / REPL | Yes (Ratatui TUI with streaming/modals; `CHAMP_DISABLE_RUST_TUI=1` for Ink via `champ-ts`) | Yes (Ink) |
+| `champ --rpc` | Yes (prompt, abort, state, session, model/mode, compact, MCP/LSP, tools, approve) | Yes |
+| MCP client & server | Yes (stdio + HTTP + SSE gateway with SSRF guard + `champ mcp serve`) | Yes |
+| LSP tools in agent loop | Yes (native stdio JSON-RPC manager + `champ lsp` CLI) | Yes |
+| Provider wizard, indexing rebuild/watch | Yes (interactive `champ setup`, `doctor` embeddings check, `index --rebuild`/`--watch`) | Yes |
+| Hooks, plugins, background jobs, subagents, server | Yes (`PreToolUse`/`PostToolUse`/session hooks, `.champ/plugins`, background jobs, `delegate_task`, `champ server`/`connect`) | Yes |
 | `team run` | Yes (native) | Yes |
 | VS Code extension | N/A | TS |
 
