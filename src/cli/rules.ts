@@ -40,6 +40,7 @@ export async function loadCliRules(
     await engine.loadRulesFromDirectory(
       path.join(opts.workspaceRoot, ".champ", "rules"),
     );
+    await engine.loadWorkspaceInstructionFiles();
   } catch (err) {
     const msg = err instanceof Error ? err.message : String(err);
     process.stderr.write(`[champ] rules: ${msg}\n`);

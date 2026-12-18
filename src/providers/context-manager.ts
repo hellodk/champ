@@ -21,6 +21,8 @@ const IMAGE_TOKEN_ESTIMATE = 1024;
 
 export interface EstimateTokensOptions {
   tools?: ToolDefinition[];
+  /** Proactive compaction trigger fraction of available budget (e.g. 0.85). */
+  proactiveThresholdRatio?: number;
 }
 
 /**
@@ -523,8 +525,14 @@ export class ContextWindowManager {
     summarize: (dropped: LLMMessage[]) => Promise<string>,
     options?: EstimateTokensOptions,
   ): Promise<LLMMessage[]> {
-    const budget = this.availableTokens(messages);
-    if (this.estimateTokens(messages, options) <= budget) {
+    const rawBudget = this.availableTokens(messages);
+    const ratio = options?.proactiveThresholdRatio;
+    const triggerBudget =
+      ratio !== undefined && ratio > 0 && ratio < 1
+        ? Math.floor(rawBudget * ratio)
+        : rawBudget;
+    const budget = rawBudget;
+    if (this.estimateTokens(messages, options) <= triggerBudget) {
       return messages;
     }
 
@@ -542,7 +550,7 @@ export class ContextWindowManager {
     const dropped: LLMMessage[] = [];
     while (middle.length > 0) {
       const candidate = [...systemMessages, ...middle.flat(), ...newest];
-      if (this.estimateTokens(candidate, options) <= budget) {
+      if (this.estimateTokens(candidate, options) <= triggerBudget) {
         break;
       }
       dropped.push(...middle.shift()!);
