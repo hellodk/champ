@@ -805,6 +805,42 @@ impl McpManager {
     }
 }
 
+pub async fn build_pinned_http_client(url: &str) -> Result<Client, String> {
+    validate_sse_gateway_url(url)?;
+    let mut builder = Client::builder()
+        .timeout(Duration::from_secs(MCP_TIMEOUT_SECS))
+        .redirect(reqwest::redirect::Policy::none());
+    let allow_private = std::env::var("CHAMP_ALLOW_PRIVATE_MCP").ok().as_deref() == Some("1");
+    if !allow_private {
+        let parsed = reqwest::Url::parse(url.trim())
+            .map_err(|_| format!("MCP SSE/HTTP URL is invalid: {url}"))?;
+        if let Some(raw_host) = parsed.host_str() {
+            let host = raw_host
+                .trim_start_matches('[')
+                .trim_end_matches(']')
+                .trim_end_matches('.');
+            if host.parse::<std::net::IpAddr>().is_err() {
+                let port = parsed.port_or_known_default().unwrap_or(443);
+                let addrs: Vec<std::net::SocketAddr> =
+                    tokio::net::lookup_host((host, port))
+                        .await
+                        .map_err(|e| format!("MCP DNS lookup failed for {host}: {e}"))?
+                        .collect();
+                if addrs.is_empty() {
+                    return Err(format!("MCP DNS lookup returned no addresses for {host}"));
+                }
+                for addr in &addrs {
+                    if is_disallowed_ip(&addr.ip()) {
+                        return Err(format!("refused DNS resolving to private MCP IP: {url}"));
+                    }
+                }
+                builder = builder.resolve_to_addrs(host, &addrs);
+            }
+        }
+    }
+    builder.build().map_err(|e| e.to_string())
+}
+
 async fn connect_one(cfg: &McpServerConfig) -> Result<ConnectedServer, String> {
     let inner = match cfg.transport {
         McpTransport::Stdio => {
@@ -838,12 +874,7 @@ async fn connect_one(cfg: &McpServerConfig) -> Result<ConnectedServer, String> {
                 .url
                 .clone()
                 .ok_or_else(|| format!("MCP server {}: missing url", cfg.name))?;
-            validate_sse_gateway_url(&url)?;
-            let client = Client::builder()
-                .timeout(Duration::from_secs(MCP_TIMEOUT_SECS))
-                .redirect(reqwest::redirect::Policy::none())
-                .build()
-                .map_err(|e| e.to_string())?;
+            let client = build_pinned_http_client(&url).await?;
             ConnInner::Http(Mutex::new(HttpConn {
                 client,
                 url,
@@ -857,12 +888,7 @@ async fn connect_one(cfg: &McpServerConfig) -> Result<ConnectedServer, String> {
                 .url
                 .clone()
                 .ok_or_else(|| format!("MCP server {}: missing url", cfg.name))?;
-            validate_sse_gateway_url(&sse_url)?;
-            let client = Client::builder()
-                .timeout(Duration::from_secs(MCP_TIMEOUT_SECS))
-                .redirect(reqwest::redirect::Policy::none())
-                .build()
-                .map_err(|e| e.to_string())?;
+            let client = build_pinned_http_client(&sse_url).await?;
             let mut req = client.get(&sse_url).header("Accept", "text/event-stream");
             if let Some(tok) = &cfg.bearer_token {
                 req = req.bearer_auth(tok);
@@ -1172,5 +1198,57 @@ mod tests {
             input_schema: json!({}),
         };
         assert!(reg.qualified_name.starts_with("mcp_"));
+    }
+
+    #[tokio::test]
+    async fn http_mcp_blocks_redirects_and_pinned_private_urls() {
+        let _guard = crate::security::TEST_ENV_LOCK.lock().unwrap();
+        std::env::remove_var("CHAMP_ALLOW_PRIVATE_MCP");
+        assert!(build_pinned_http_client("http://127.0.0.1:9999/mcp").await.is_err());
+
+        // Start local HTTP server that responds with 302 redirect to localhost metadata/loopback.
+        use hyper::server::conn::http1;
+        use hyper::service::service_fn;
+        use hyper::{Response, StatusCode};
+        use hyper_util::rt::TokioIo;
+        use http_body_util::Full;
+        use bytes::Bytes;
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            loop {
+                let Ok((stream, _)) = listener.accept().await else { break };
+                let io = TokioIo::new(stream);
+                tokio::spawn(async move {
+                    let svc = service_fn(|_req| async {
+                        Ok::<_, std::convert::Infallible>(
+                            Response::builder()
+                                .status(StatusCode::FOUND)
+                                .header("Location", "http://169.254.169.254/latest")
+                                .body(Full::new(Bytes::new()))
+                                .unwrap(),
+                        )
+                    });
+                    let _ = http1::Builder::new().serve_connection(io, svc).await;
+                });
+            }
+        });
+
+        std::env::set_var("CHAMP_ALLOW_PRIVATE_MCP", "1");
+        let cfg = McpServerConfig {
+            name: "redir".into(),
+            transport: McpTransport::Http,
+            command: None,
+            args: vec![],
+            env: HashMap::new(),
+            url: Some(format!("http://{addr}/mcp")),
+            bearer_token: None,
+            headers: HashMap::new(),
+        };
+        let mgr = McpManager::connect_configs(vec![cfg]).await;
+        std::env::remove_var("CHAMP_ALLOW_PRIVATE_MCP");
+        assert!(!mgr.statuses().first().is_some_and(|s| s.connected));
+        srv.abort();
     }
 }

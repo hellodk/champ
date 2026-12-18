@@ -702,4 +702,23 @@ mod tests {
         assert!(!err.is_empty());
         let _ = fs::remove_dir_all(&ws);
     }
+
+    #[test]
+    fn fault_injection_tolerates_malformed_jsonl_lines_and_orphaned_tool_calls() {
+        let ws = tmp_ws("malformed-replay");
+        let dir = sessions_dir(&ws);
+        let log = concat!(
+            "{\"v\":1,\"kind\":\"header\",\"id\":\"sess-bad\",\"createdAt\":1,\"workspace\":\"/ws\"}\n",
+            "{corrupt truncated json line without closing brace\n",
+            "{\"v\":1,\"kind\":\"messages\",\"seq\":1,\"at\":2,\"messages\":[{\"role\":\"user\",\"content\":\"first\"},{\"role\":\"assistant\",\"content\":\"\",\"toolCalls\":[{\"id\":\"orphan1\",\"name\":\"read_file\",\"arguments\":{\"path\":\"a.rs\"}}]}]}\n",
+            "completely invalid line\n",
+            "{\"v\":1,\"kind\":\"messages\",\"seq\":2,\"at\":3,\"messages\":[{\"role\":\"user\",\"content\":\"recovered\"}]}\n",
+        );
+        fs::write(dir.join("sess-bad.jsonl"), log).unwrap();
+        let msgs = load_session_messages(&ws, "sess-bad").unwrap();
+        assert_eq!(msgs.len(), 3);
+        assert_eq!(msgs[0]["content"], "first");
+        assert_eq!(msgs[2]["content"], "recovered");
+        let _ = fs::remove_dir_all(&ws);
+    }
 }

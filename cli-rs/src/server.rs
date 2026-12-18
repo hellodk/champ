@@ -77,9 +77,14 @@ impl ServerState {
     }
 
     async fn get_or_create_session(&self, id: &str) -> Result<Arc<SessionSlot>, String> {
-        let mut guard = self.sessions.lock().await;
-        if let Some(s) = guard.get(id) {
-            return Ok(Arc::clone(s));
+        {
+            let guard = self.sessions.lock().await;
+            if let Some(s) = guard.get(id) {
+                return Ok(Arc::clone(s));
+            }
+            if guard.len() >= MAX_SERVER_SESSIONS {
+                return Err("server session limit reached".into());
+            }
         }
         let ep = agent::resolve_flags_endpoint(&self.flags)?;
         let ro = agent::permission_read_only(&self.flags);
@@ -88,12 +93,19 @@ impl ServerState {
         if crate::session::is_valid_session_id(id) {
             let _ = ctx.load_session(id);
         }
-        let slot = Arc::new(SessionSlot {
+        let new_slot = Arc::new(SessionSlot {
             ctx: Arc::new(Mutex::new(ctx)),
             abort: Arc::new(AtomicBool::new(false)),
         });
-        guard.insert(id.to_string(), Arc::clone(&slot));
-        Ok(slot)
+        let mut guard = self.sessions.lock().await;
+        if let Some(existing) = guard.get(id) {
+            return Ok(Arc::clone(existing));
+        }
+        if guard.len() >= MAX_SERVER_SESSIONS {
+            return Err("server session limit reached".into());
+        }
+        guard.insert(id.to_string(), Arc::clone(&new_slot));
+        Ok(new_slot)
     }
 }
 
@@ -131,6 +143,25 @@ pub fn load_or_create_token() -> Result<String, String> {
 }
 
 const MAX_HTTP_BODY: usize = 2 * 1024 * 1024;
+const MAX_SERVER_SESSIONS: usize = 128;
+const MAX_SERVER_RUNS: usize = 200;
+
+enum BodyReadErr {
+    TooLarge,
+    BadRequest(String),
+}
+
+impl BodyReadErr {
+    fn into_response(self) -> Response<BoxBody> {
+        match self {
+            Self::TooLarge => json_response(
+                StatusCode::PAYLOAD_TOO_LARGE,
+                json!({ "error": format!("request body exceeds {MAX_HTTP_BODY} bytes") }),
+            ),
+            Self::BadRequest(msg) => json_response(StatusCode::BAD_REQUEST, json!({ "error": msg })),
+        }
+    }
+}
 
 fn json_response(status: StatusCode, body: Value) -> Response<BoxBody> {
     let bytes = Bytes::from(body.to_string());
@@ -149,17 +180,22 @@ fn text_response(status: StatusCode, content_type: &str, body: String) -> Respon
         .unwrap()
 }
 
-async fn read_json_body(req: Request<Incoming>) -> Result<Value, String> {
+async fn read_json_body(req: Request<Incoming>) -> Result<Value, BodyReadErr> {
     let limited = http_body_util::Limited::new(req.into_body(), MAX_HTTP_BODY);
-    let bytes = limited
-        .collect()
-        .await
-        .map_err(|e| format!("request body error: {e}"))?
-        .to_bytes();
+    let bytes = match limited.collect().await {
+        Ok(c) => c.to_bytes(),
+        Err(e) => {
+            if e.is::<http_body_util::LengthLimitError>() {
+                return Err(BodyReadErr::TooLarge);
+            }
+            return Err(BodyReadErr::BadRequest(format!("request body error: {e}")));
+        }
+    };
     if bytes.is_empty() {
         return Ok(json!({}));
     }
-    serde_json::from_slice::<Value>(&bytes).map_err(|e| format!("invalid JSON: {e}"))
+    serde_json::from_slice::<Value>(&bytes)
+        .map_err(|e| BodyReadErr::BadRequest(format!("invalid JSON: {e}")))
 }
 
 pub async fn handle_http_request(
@@ -258,7 +294,7 @@ pub async fn handle_http_request(
     if method == Method::POST && path == "/run-team" {
         let body = match read_json_body(req).await {
             Ok(v) => v,
-            Err(e) => return Ok(json_response(StatusCode::BAD_REQUEST, json!({ "error": e }))),
+            Err(e) => return Ok(e.into_response()),
         };
         let team = body
             .get("team")
@@ -295,7 +331,19 @@ pub async fn handle_http_request(
             started_at: now_secs(),
             finished_at: None,
         };
-        state.runs.lock().await.insert(run_id.clone(), rec);
+        let mut runs_guard = state.runs.lock().await;
+        if runs_guard.len() >= MAX_SERVER_RUNS {
+            if let Some(oldest_done) = runs_guard
+                .iter()
+                .filter(|(_, r)| r.status != "running")
+                .min_by_key(|(_, r)| r.started_at)
+                .map(|(k, _)| k.clone())
+            {
+                runs_guard.remove(&oldest_done);
+            }
+        }
+        runs_guard.insert(run_id.clone(), rec);
+        drop(runs_guard);
         let _ = state.event_tx.send(
             json!({ "type": "run.started", "runId": run_id, "team": team }).to_string(),
         );
@@ -358,7 +406,7 @@ pub async fn handle_http_request(
     if method == Method::POST && path == "/chat" {
         let body = match read_json_body(req).await {
             Ok(v) => v,
-            Err(e) => return Ok(json_response(StatusCode::BAD_REQUEST, json!({ "error": e }))),
+            Err(e) => return Ok(e.into_response()),
         };
         let message = body
             .get("message")
@@ -388,9 +436,7 @@ pub async fn handle_http_request(
                 (Method::POST, "prompt") => {
                     let body = match read_json_body(req).await {
                         Ok(v) => v,
-                        Err(e) => {
-                            return Ok(json_response(StatusCode::BAD_REQUEST, json!({ "error": e })))
-                        }
+                        Err(e) => return Ok(e.into_response()),
                     };
                     let text = body
                         .get("text")
@@ -812,6 +858,111 @@ mod tests {
         assert!(metrics.contains("champ_http_requests_total"));
 
         task.abort();
+        let _ = fs::remove_dir_all(&ws);
+    }
+
+    #[tokio::test]
+    async fn http_server_enforces_413_limit_auth_schemes_and_concurrent_sessions() {
+        let ws = std::env::temp_dir().join(format!("champ-srv-conc-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&ws);
+        fs::create_dir_all(&ws).unwrap();
+
+        let llm_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let llm_addr = llm_listener.local_addr().unwrap();
+        let llm_srv = tokio::spawn(async move {
+            loop {
+                let Ok((stream, _)) = llm_listener.accept().await else { break };
+                let io = TokioIo::new(stream);
+                tokio::spawn(async move {
+                    let svc = service_fn(|_req: Request<hyper::body::Incoming>| async move {
+                        let body = json!({
+                            "choices": [{ "finish_reason": "stop", "message": { "role": "assistant", "content": "ok-conc" } }]
+                        })
+                        .to_string();
+                        Ok::<_, std::convert::Infallible>(
+                            Response::builder()
+                                .status(StatusCode::OK)
+                                .header("Content-Type", "application/json")
+                                .body(Full::new(Bytes::from(body)))
+                                .unwrap(),
+                        )
+                    });
+                    let _ = http1::Builder::new().serve_connection(io, svc).await;
+                });
+            }
+        });
+
+        let mut flags = Flags::default();
+        flags.base_url = Some(format!("http://{llm_addr}"));
+        flags.model = Some("llama3.2".into());
+        flags.yes = true;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let state = Arc::new(ServerState::new(&ws, &flags, "tok-conc-999".into()));
+        let st_bg = Arc::clone(&state);
+        let task = tokio::spawn(async move {
+            loop {
+                let Ok((stream, _)) = listener.accept().await else { break };
+                let io = TokioIo::new(stream);
+                let st = Arc::clone(&st_bg);
+                tokio::spawn(async move {
+                    let svc = service_fn(move |req| handle_http_request(Arc::clone(&st), req));
+                    let _ = http1::Builder::new().serve_connection(io, svc).await;
+                });
+            }
+        });
+
+        let client = Client::new();
+        // Wrong auth scheme and wrong token must 401
+        let r_basic = client
+            .get(format!("http://{addr}/health"))
+            .header("Authorization", "Basic tok-conc-999")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r_basic.status(), reqwest::StatusCode::UNAUTHORIZED);
+        let r_bad = client
+            .get(format!("http://{addr}/health"))
+            .bearer_auth("wrong-tok")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r_bad.status(), reqwest::StatusCode::UNAUTHORIZED);
+
+        // Oversized payload (> 2 MiB) must return 413 PAYLOAD_TOO_LARGE
+        let big_payload = format!(r#"{{"message":"{}"}}"#, "a".repeat(MAX_HTTP_BODY + 256));
+        let r_413 = client
+            .post(format!("http://{addr}/chat"))
+            .bearer_auth("tok-conc-999")
+            .header("Content-Type", "application/json")
+            .body(big_payload)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r_413.status(), reqwest::StatusCode::PAYLOAD_TOO_LARGE);
+
+        // 4 concurrent sessions executing /chat simultaneously
+        let futs = (0..4).map(|i| {
+            let c = client.clone();
+            async move {
+                let res = c
+                    .post(format!("http://{addr}/chat"))
+                    .bearer_auth("tok-conc-999")
+                    .json(&json!({ "message": format!("hi {i}"), "sessionId": format!("sess-{i}") }))
+                    .send()
+                    .await
+                    .unwrap();
+                assert_eq!(res.status(), reqwest::StatusCode::OK);
+                let v: Value = res.json().await.unwrap();
+                assert_eq!(v["ok"], true);
+                assert_eq!(v["text"], "ok-conc");
+            }
+        });
+        futures_util::future::join_all(futs).await;
+
+        task.abort();
+        llm_srv.abort();
         let _ = fs::remove_dir_all(&ws);
     }
 }

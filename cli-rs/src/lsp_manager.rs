@@ -4,7 +4,7 @@ use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -265,10 +265,24 @@ struct LspSession {
     pending: Arc<Mutex<HashMap<u64, tokio::sync::oneshot::Sender<Value>>>>,
     diagnostics: Arc<Mutex<HashMap<String, Vec<Value>>>>,
     opened_versions: Mutex<HashMap<String, i64>>,
+    alive: Arc<AtomicBool>,
     _reader_task: tokio::task::JoinHandle<()>,
 }
 
 impl LspSession {
+    async fn is_alive(&self) -> bool {
+        if !self.alive.load(Ordering::SeqCst) {
+            return false;
+        }
+        self.child
+            .lock()
+            .await
+            .try_wait()
+            .ok()
+            .flatten()
+            .is_none()
+    }
+
     async fn start(def: LspServerDef, root: PathBuf) -> Result<Arc<Self>, String> {
         let mut cmd = Command::new(&def.command);
         cmd.args(&def.args)
@@ -289,10 +303,12 @@ impl LspSession {
             Arc::new(Mutex::new(HashMap::new()));
         let diagnostics: Arc<Mutex<HashMap<String, Vec<Value>>>> =
             Arc::new(Mutex::new(HashMap::new()));
+        let alive = Arc::new(AtomicBool::new(true));
 
         let pending_bg = Arc::clone(&pending);
         let diag_bg = Arc::clone(&diagnostics);
         let stdin_bg = Arc::clone(&stdin);
+        let alive_bg = Arc::clone(&alive);
         let reader_task = tokio::spawn(async move {
             let mut reader = BufReader::new(stdout);
             while let Ok(Some(msg)) = read_lsp_message(&mut reader).await {
@@ -328,6 +344,7 @@ impl LspSession {
                     }
                 }
             }
+            alive_bg.store(false, Ordering::SeqCst);
             pending_bg.lock().await.clear();
         });
 
@@ -340,6 +357,7 @@ impl LspSession {
             pending,
             diagnostics,
             opened_versions: Mutex::new(HashMap::new()),
+            alive,
             _reader_task: reader_task,
         });
 
@@ -600,8 +618,16 @@ impl LspManager {
         let root = find_project_root(&self.workspace, &abs, &def.root_patterns);
         let key = (def.id.clone(), root.clone());
         let mut guard = self.sessions.lock().await;
-        if let Some(existing) = guard.get(&key) {
-            return Ok((Arc::clone(existing), abs, def.id));
+        if let Some(existing) = guard.get(&key).cloned() {
+            if existing.is_alive().await {
+                return Ok((existing, abs, def.id));
+            }
+            guard.remove(&key);
+            existing.alive.store(false, Ordering::SeqCst);
+            existing._reader_task.abort();
+            let mut ch = existing.child.lock().await;
+            let _ = ch.kill().await;
+            let _ = ch.wait().await;
         }
         match LspSession::start(def.clone(), root).await {
             Ok(sess) => {
@@ -1002,6 +1028,93 @@ mod tests {
             pick_server_for_path(&custom, "main.zig").unwrap().command,
             "my-ls"
         );
+        let _ = fs::remove_dir_all(&ws);
+    }
+
+    #[tokio::test]
+    async fn crashed_lsp_server_auto_restarts_and_shutdown_is_idempotent() {
+        let _guard = crate::security::TEST_ENV_LOCK.lock().unwrap();
+        let ws = std::env::temp_dir().join(format!("champ-lsp-crash-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&ws);
+        fs::create_dir_all(ws.join(".champ")).unwrap();
+        fs::write(ws.join("main.rs"), "fn main() {}\n").unwrap();
+
+        let script = r#"
+import sys, json, os
+def read_msg():
+    cl = 0
+    while True:
+        line = sys.stdin.buffer.readline()
+        if not line: return None
+        if line in (b"\r\n", b"\n"): break
+        if line.lower().startswith(b"content-length:"):
+            cl = int(line.split(b":",1)[1].strip())
+    return json.loads(sys.stdin.buffer.read(cl).decode())
+def send_msg(obj):
+    data = json.dumps(obj).encode()
+    sys.stdout.buffer.write(f"Content-Length: {len(data)}\r\n\r\n".encode() + data)
+    sys.stdout.buffer.flush()
+marker = sys.argv[1]
+while True:
+    m = read_msg()
+    if m is None: break
+    method = m.get("method", "")
+    mid = m.get("id")
+    if method == "initialize":
+        send_msg({"jsonrpc":"2.0","id":mid,"result":{"capabilities":{}}})
+    elif method == "textDocument/definition":
+        if not os.path.exists(marker):
+            open(marker, "w").write("crashed-once")
+            sys.exit(1)
+        uri = m["params"]["textDocument"]["uri"]
+        send_msg({"jsonrpc":"2.0","id":mid,"result":[{"uri":uri,"range":{"start":{"line":0,"character":0}}}]})
+    elif method == "shutdown":
+        send_msg({"jsonrpc":"2.0","id":mid,"result":None})
+"#;
+        let marker = ws.join("crashed.flag");
+        fs::write(ws.join("crash_lsp.py"), script).unwrap();
+        fs::write(
+            ws.join(".champ/lsp.json"),
+            json!({
+                "servers": {
+                    "rust": {
+                        "command": "python3",
+                        "args": [ws.join("crash_lsp.py").to_string_lossy(), marker.to_string_lossy()],
+                        "fileExtensions": [".rs"],
+                        "rootPatterns": ["main.rs"]
+                    }
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        std::env::set_var("CHAMP_TRUST_WORKSPACE", "1");
+        let mgr = LspManager::new(&ws);
+        std::env::remove_var("CHAMP_TRUST_WORKSPACE");
+
+        // First definition triggers crash
+        let err = mgr
+            .execute_tool(
+                "lsp_definition",
+                &json!({ "path": "main.rs", "line": 1, "character": 0 }),
+            )
+            .await;
+        assert!(err.is_err());
+
+        // Second call detects dead session and transparently restarts LSP server
+        tokio::time::sleep(Duration::from_millis(60)).await;
+        let recovered = mgr
+            .execute_tool(
+                "lsp_definition",
+                &json!({ "path": "main.rs", "line": 1, "character": 0 }),
+            )
+            .await
+            .unwrap();
+        assert!(recovered.contains("main.rs:1:0"));
+
+        mgr.shutdown().await;
+        mgr.shutdown().await;
         let _ = fs::remove_dir_all(&ws);
     }
 }

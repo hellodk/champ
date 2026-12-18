@@ -134,10 +134,7 @@ pub fn load_policy_layers_with_home(
 
     let project = load_file(&project_path, "project", false)?;
     invalid += project.invalid;
-    // workspaceTrusted defaults false in CLI context unless env says otherwise; keep simple: include non-ALLOW only unless trusted.
-    let trusted = std::env::var_os("CHAMP_TRUST_WORKSPACE")
-        .map(|v| v == "1" || v == "true")
-        .unwrap_or(false);
+    let trusted = crate::security::is_workspace_trusted_with_home(cwd, Some(&home));
     for r in project.rules {
         if trusted || r.decision != "ALLOW" {
             all.push(r);
@@ -185,6 +182,28 @@ pub struct PolicyLayers {
     pub invalid: usize,
 }
 
+impl PolicyLayers {
+    pub fn with_session_rules(&self, extra: &[PolicyRule]) -> Self {
+        let mut cloned = self.clone();
+        for rule in extra {
+            let mut r = rule.clone();
+            r.scope = "session".into();
+            cloned.session.push(r);
+        }
+        cloned
+    }
+}
+
+pub fn allow_tool_for_session_rule(tool: &str) -> PolicyRule {
+    PolicyRule {
+        scope: "session".into(),
+        kind: "tool".into(),
+        target: tool.to_string(),
+        decision: "ALLOW".into(),
+        reason: Some("session always-allow".into()),
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PolicyEvaluation {
     pub decision: String,
@@ -217,9 +236,7 @@ pub fn load_policy_layers_struct(
 
     let project = load_file(&project_path, "project", false)?;
     layers.invalid += project.invalid;
-    let trusted = std::env::var_os("CHAMP_TRUST_WORKSPACE")
-        .map(|v| v == "1" || v == "true")
-        .unwrap_or(false);
+    let trusted = crate::security::is_workspace_trusted_with_home(cwd, Some(&home));
     for r in project.rules {
         if trusted || r.decision != "ALLOW" {
             layers.project.push(r);
@@ -271,6 +288,20 @@ pub fn evaluate_one(
         for rule in rules {
             if rule.kind != kind || !pattern_matches(&rule.target, id) {
                 continue;
+            }
+            // A session ALLOW rule resolves non-managed ASK prompts, never overriding DENY.
+            if (scope == "user" || scope == "project")
+                && rule.decision == "ASK"
+                && layers
+                    .session
+                    .iter()
+                    .any(|sr| sr.kind == kind && sr.decision == "ALLOW" && pattern_matches(&sr.target, id))
+            {
+                return PolicyEvaluation {
+                    decision: "ALLOW".into(),
+                    source: "session".into(),
+                    reason: format!("session override: {kind} {id}"),
+                };
             }
             if headless && rule.decision == "ASK" {
                 return PolicyEvaluation {
@@ -616,6 +647,74 @@ mod tests {
         let (code, _out, err) = run_policy_with_home(&ws, false, Some(home.as_path()));
         assert_eq!(code, 1);
         assert!(err.contains("invalid JSON"));
+        let _ = fs::remove_dir_all(&ws);
+    }
+
+    #[test]
+    fn with_session_rules_is_immutable_and_respects_managed_deny() {
+        let base = PolicyLayers {
+            managed: vec![PolicyRule {
+                scope: "managed".into(),
+                kind: "tool".into(),
+                target: "delete_file".into(),
+                decision: "DENY".into(),
+                reason: Some("forbidden".into()),
+            }],
+            project: vec![PolicyRule {
+                scope: "project".into(),
+                kind: "tool".into(),
+                target: "write_file".into(),
+                decision: "ASK".into(),
+                reason: None,
+            }],
+            ..Default::default()
+        };
+        let merged = base.with_session_rules(&[
+            allow_tool_for_session_rule("write_file"),
+            allow_tool_for_session_rule("delete_file"),
+        ]);
+        assert!(base.session.is_empty());
+        assert_eq!(merged.session.len(), 2);
+
+        let ev_write = evaluate_tool_call(&merged, "write_file", &serde_json::json!({}), true, false);
+        assert_eq!(ev_write.decision, "ALLOW");
+        assert_eq!(ev_write.source, "session");
+
+        let ev_del = evaluate_tool_call(&merged, "delete_file", &serde_json::json!({}), true, false);
+        assert_eq!(ev_del.decision, "DENY");
+        assert_eq!(ev_del.source, "managed");
+    }
+
+    #[test]
+    fn trust_store_controls_project_allow_rules_consistently() {
+        let _guard = crate::security::TEST_ENV_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let ws = tmp("trust-store");
+        let home = ws.join("home");
+        fs::create_dir_all(home.join(".champ")).unwrap();
+        fs::create_dir_all(ws.join(".champ")).unwrap();
+        fs::write(
+            ws.join(".champ/policy.json"),
+            r#"[{"kind":"tool","target":"run_terminal_cmd","decision":"ALLOW"}]"#,
+        )
+        .unwrap();
+
+        std::env::remove_var("CHAMP_TRUST_WORKSPACE");
+        let untrusted = load_policy_layers_struct(&ws, Some(&home)).unwrap();
+        assert!(untrusted.project.is_empty());
+
+        let prev_home = std::env::var("CHAMP_HOME").ok();
+        std::env::set_var("CHAMP_HOME", &home);
+        crate::security::trust_workspace(&ws).unwrap();
+        let trusted = load_policy_layers_struct(&ws, Some(&home)).unwrap();
+        if let Some(p) = prev_home {
+            std::env::set_var("CHAMP_HOME", p);
+        } else {
+            std::env::remove_var("CHAMP_HOME");
+        }
+        assert_eq!(trusted.project.len(), 1);
+        assert_eq!(trusted.project[0].decision, "ALLOW");
         let _ = fs::remove_dir_all(&ws);
     }
 }

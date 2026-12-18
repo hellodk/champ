@@ -1,4 +1,4 @@
-//! Operator lifecycle hooks (`PreToolUse`, `PostToolUse`, `SessionStart`, `SessionEnd`).
+//! Operator lifecycle hooks (`PreToolUse`, `PostToolUse`, `SessionStart`, `SessionEnd`, `UserPromptSubmit`, `Stop`).
 
 use std::fs;
 use std::path::Path;
@@ -21,6 +21,8 @@ pub enum HookEvent {
     PostToolUse,
     SessionStart,
     SessionEnd,
+    UserPromptSubmit,
+    Stop,
 }
 
 impl HookEvent {
@@ -30,6 +32,8 @@ impl HookEvent {
             Self::PostToolUse => "PostToolUse",
             Self::SessionStart => "SessionStart",
             Self::SessionEnd => "SessionEnd",
+            Self::UserPromptSubmit => "UserPromptSubmit",
+            Self::Stop => "Stop",
         }
     }
 }
@@ -73,6 +77,49 @@ pub fn load_hook_definitions(workspace: &Path) -> Vec<HookDefinition> {
 #[derive(Debug, Clone, Default)]
 pub struct HookRunResult {
     pub blocked: Option<String>,
+    pub additional_context: Option<String>,
+    pub updated_args: Option<Value>,
+}
+
+fn parse_hook_stdout_json(stdout_bytes: &[u8]) -> HookRunResult {
+    let raw = String::from_utf8_lossy(stdout_bytes);
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return HookRunResult::default();
+    }
+    let Ok(val) = serde_json::from_str::<Value>(trimmed) else {
+        return HookRunResult::default();
+    };
+    let Some(obj) = val.as_object() else {
+        return HookRunResult::default();
+    };
+    let blocked = match obj.get("blocked") {
+        Some(Value::Bool(true)) => Some(
+            obj.get("reason")
+                .or_else(|| obj.get("message"))
+                .and_then(|v| v.as_str())
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or("Hook blocked this action.")
+                .to_string(),
+        ),
+        Some(Value::String(s)) if !s.trim().is_empty() => Some(s.clone()),
+        _ => None,
+    };
+    let additional_context = obj
+        .get("additionalContext")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let updated_args = obj
+        .get("updatedArgs")
+        .filter(|v| v.is_object())
+        .cloned();
+    HookRunResult {
+        blocked,
+        additional_context,
+        updated_args,
+    }
 }
 
 async fn run_hook_command(def: &HookDefinition, payload: &Value) -> HookRunResult {
@@ -88,6 +135,7 @@ async fn run_hook_command(def: &HookDefinition, payload: &Value) -> HookRunResul
         Err(e) => {
             return HookRunResult {
                 blocked: Some(format!("Hook failed to start: {e}")),
+                ..Default::default()
             }
         }
     };
@@ -110,15 +158,18 @@ async fn run_hook_command(def: &HookDefinition, payload: &Value) -> HookRunResul
                     } else {
                         reason
                     }),
+                    ..Default::default()
                 };
             }
-            HookRunResult::default()
+            parse_hook_stdout_json(&out.stdout)
         }
         Ok(Err(e)) => HookRunResult {
             blocked: Some(format!("Hook error: {e}")),
+            ..Default::default()
         },
         Err(_) => HookRunResult {
             blocked: Some(format!("Hook timed out after {HOOK_TIMEOUT_MS}ms")),
+            ..Default::default()
         },
     }
 }
@@ -128,6 +179,17 @@ pub async fn run_tool_hooks(
     tool: &str,
     args: &Value,
     workspace: &Path,
+) -> HookRunResult {
+    run_tool_hooks_with_outcome(event, tool, args, workspace, None, None).await
+}
+
+pub async fn run_tool_hooks_with_outcome(
+    event: HookEvent,
+    tool: &str,
+    args: &Value,
+    workspace: &Path,
+    output: Option<&str>,
+    success: Option<bool>,
 ) -> HookRunResult {
     let defs: Vec<HookDefinition> = load_hook_definitions(workspace)
         .into_iter()
@@ -141,36 +203,88 @@ pub async fn run_tool_hooks(
     if defs.is_empty() {
         return HookRunResult::default();
     }
-    let payload = json!({
-        "event": event.as_str(),
-        "tool": tool,
-        "args": args,
-        "workspaceRoot": workspace.display().to_string()
-    });
+    let mut current_args = args.clone();
+    let mut contexts = Vec::new();
+    let mut mutated = false;
     for def in defs {
+        let mut payload = json!({
+            "event": event.as_str(),
+            "tool": tool,
+            "args": current_args,
+            "workspaceRoot": workspace.display().to_string()
+        });
+        if let Some(out) = output {
+            payload["output"] = Value::String(out.to_string());
+        }
+        if let Some(ok) = success {
+            payload["success"] = Value::Bool(ok);
+        }
         let res = run_hook_command(&def, &payload).await;
+        if let Some(ctx) = res.additional_context {
+            contexts.push(ctx);
+        }
+        if let Some(next_args) = res.updated_args {
+            current_args = next_args;
+            mutated = true;
+        }
         if res.blocked.is_some() {
-            return res;
+            return HookRunResult {
+                blocked: res.blocked,
+                additional_context: (!contexts.is_empty()).then(|| contexts.join("\n")),
+                updated_args: mutated.then_some(current_args),
+            };
         }
     }
-    HookRunResult::default()
+    HookRunResult {
+        blocked: None,
+        additional_context: (!contexts.is_empty()).then(|| contexts.join("\n")),
+        updated_args: mutated.then_some(current_args),
+    }
 }
 
 pub async fn run_session_hooks(event: HookEvent, session_id: Option<&str>, workspace: &Path) {
+    let _ = run_lifecycle_hooks(event, session_id, None, workspace).await;
+}
+
+pub async fn run_lifecycle_hooks(
+    event: HookEvent,
+    session_id: Option<&str>,
+    prompt: Option<&str>,
+    workspace: &Path,
+) -> HookRunResult {
     let defs: Vec<HookDefinition> = load_hook_definitions(workspace)
         .into_iter()
         .filter(|d| d.event == event)
         .collect();
     if defs.is_empty() {
-        return;
+        return HookRunResult::default();
     }
-    let payload = json!({
+    let mut payload = json!({
         "event": event.as_str(),
         "sessionId": session_id,
         "workspaceRoot": workspace.display().to_string()
     });
+    if let Some(p) = prompt {
+        payload["prompt"] = Value::String(p.to_string());
+    }
+    let mut contexts = Vec::new();
     for def in defs {
-        let _ = run_hook_command(&def, &payload).await;
+        let res = run_hook_command(&def, &payload).await;
+        if let Some(ctx) = res.additional_context {
+            contexts.push(ctx);
+        }
+        if res.blocked.is_some() {
+            return HookRunResult {
+                blocked: res.blocked,
+                additional_context: (!contexts.is_empty()).then(|| contexts.join("\n")),
+                updated_args: None,
+            };
+        }
+    }
+    HookRunResult {
+        blocked: None,
+        additional_context: (!contexts.is_empty()).then(|| contexts.join("\n")),
+        updated_args: None,
     }
 }
 
@@ -197,8 +311,33 @@ mod tests {
 
         std::env::set_var("CHAMP_TRUST_WORKSPACE", "1");
         let res = run_tool_hooks(HookEvent::PreToolUse, "write_file", &json!({}), &ws).await;
-        std::env::remove_var("CHAMP_TRUST_WORKSPACE");
         assert_eq!(res.blocked.as_deref(), Some("blocked-by-hook"));
+
+        fs::write(
+            ws.join(".champ/hooks.json"),
+            r#"{"hooks":[
+                {"event":"PreToolUse","command":"sh","args":["-c","echo '{\"updatedArgs\":{\"path\":\"safe.txt\"},\"additionalContext\":\"hook-pre\"}'"]},
+                {"event":"PostToolUse","command":"sh","args":["-c","cat >/dev/null; echo '{\"additionalContext\":\"hook-post\"}'"]},
+                {"event":"UserPromptSubmit","command":"sh","args":["-c","echo '{\"additionalContext\":\"prompt-ctx\"}'"]},
+                {"event":"Stop","command":"sh","args":["-c","echo '{\"additionalContext\":\"stop-ctx\"}'"]}
+            ]}"#,
+        )
+        .unwrap();
+        let pre = run_tool_hooks(HookEvent::PreToolUse, "write_file", &json!({"path":"orig.txt"}), &ws).await;
+        assert!(pre.blocked.is_none());
+        assert_eq!(pre.updated_args.unwrap()["path"], "safe.txt");
+        assert_eq!(pre.additional_context.as_deref(), Some("hook-pre"));
+
+        let post = run_tool_hooks_with_outcome(HookEvent::PostToolUse, "write_file", &json!({}), &ws, Some("done"), Some(true)).await;
+        assert_eq!(post.additional_context.as_deref(), Some("hook-post"));
+
+        let prompt_res = run_lifecycle_hooks(HookEvent::UserPromptSubmit, Some("s1"), Some("hi"), &ws).await;
+        assert_eq!(prompt_res.additional_context.as_deref(), Some("prompt-ctx"));
+
+        let stop_res = run_lifecycle_hooks(HookEvent::Stop, Some("s1"), None, &ws).await;
+        assert_eq!(stop_res.additional_context.as_deref(), Some("stop-ctx"));
+
+        std::env::remove_var("CHAMP_TRUST_WORKSPACE");
         let _ = fs::remove_dir_all(&ws);
     }
 }

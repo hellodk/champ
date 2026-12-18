@@ -830,7 +830,7 @@ fn sha1_hex(data: &[u8]) -> String {
         .collect()
 }
 
-fn sha256_hex(data: &[u8]) -> String {
+pub fn sha256_hex(data: &[u8]) -> String {
     fn rotr(x: u32, n: u32) -> u32 {
         x.rotate_right(n)
     }

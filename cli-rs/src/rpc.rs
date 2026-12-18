@@ -580,7 +580,14 @@ fn handle_prompt(
                     }
                 }
             })),
+            on_plan: Some(Box::new({
+                let st = Arc::clone(&st);
+                move |items| {
+                    st.notify("plan.updated", json!({ "todos": items }));
+                }
+            })),
             abort: Some(abort_flag),
+            ..TurnHooks::default()
         };
 
         let mut jsonl = None;
