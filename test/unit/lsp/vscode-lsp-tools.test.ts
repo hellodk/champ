@@ -93,7 +93,7 @@ describe("vscode-lsp-tools openTextDocument before diagnostics", () => {
     const tools = createVscodeLspTools();
     const diagTool = tools.find((t) => t.name === "lsp_diagnostics")!;
     const expectedAbs = path.resolve(ctx.workspaceRoot, "src/app.ts");
-    const expectedRel = path.relative(ctx.workspaceRoot, expectedAbs);
+    const expectedRel = path.relative(ctx.workspaceRoot, expectedAbs).replace(/\\/g, "/");
     const res = await diagTool.execute({ path: "src/app.ts" }, ctx);
 
     expect(res.success).toBe(true);
