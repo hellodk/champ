@@ -6,13 +6,15 @@ import { describe, it, expect, beforeEach, vi } from "vitest";
 import { OpenAIProvider } from "@/providers/openai";
 import type { LLMMessage, StreamDelta, ChatOptions } from "@/providers/types";
 
+const { create } = vi.hoisted(() => ({ create: vi.fn() }));
+
 // Mock the OpenAI SDK
 vi.mock("openai", () => {
   return {
     default: vi.fn().mockImplementation(() => ({
       chat: {
         completions: {
-          create: vi.fn(),
+          create,
         },
       },
     })),
@@ -23,6 +25,7 @@ describe("OpenAIProvider", () => {
   let provider: OpenAIProvider;
 
   beforeEach(() => {
+    create.mockReset();
     provider = new OpenAIProvider({
       provider: "openai",
       model: "gpt-4o",
@@ -62,6 +65,58 @@ describe("OpenAIProvider", () => {
 
     expect(deltas.length).toBeGreaterThan(0);
     expect(deltas[deltas.length - 1].type).toBe("done");
+  });
+
+  it("requests and reports the final usage-only chunk", async () => {
+    create.mockResolvedValueOnce(
+      (async function* () {
+        yield { choices: [{ delta: { content: "Hello" } }] };
+        yield {
+          choices: [],
+          usage: {
+            prompt_tokens: 87,
+            completion_tokens: 6,
+            prompt_tokens_details: { cached_tokens: 64 },
+            completion_tokens_details: { reasoning_tokens: 2 },
+          },
+        };
+      })(),
+    );
+
+    const deltas: StreamDelta[] = [];
+    for await (const delta of provider.chat([
+      { role: "user", content: "Hi" },
+    ])) {
+      deltas.push(delta);
+    }
+
+    expect(create.mock.calls[0][0]).toMatchObject({
+      stream: true,
+      stream_options: { include_usage: true },
+    });
+    expect(deltas).toEqual([
+      { type: "text", text: "Hello" },
+      {
+        type: "done",
+        usage: {
+          inputTokens: 87,
+          outputTokens: 6,
+          cachedInputTokens: 64,
+          reasoningTokens: 2,
+        },
+      },
+    ]);
+  });
+
+  it("passes cancellation to the SDK before waiting for any stream chunks", async () => {
+    const controller = new AbortController();
+    create.mockResolvedValueOnce(undefined);
+    for await (const _ of provider.chat([{ role: "user", content: "Hi" }], {
+      abortSignal: controller.signal,
+    })) {
+      // Drain the generator so the SDK request is made.
+    }
+    expect(create.mock.calls[0][1]?.signal).toBe(controller.signal);
   });
 
   it("should handle tool calls in options", async () => {
@@ -104,6 +159,7 @@ describe("OpenAIProvider", () => {
     const hasErrorOrEmpty =
       deltas.length === 0 || deltas.some((d) => d.type === "error");
     expect(hasErrorOrEmpty).toBe(true);
+    expect(create).not.toHaveBeenCalled();
   });
 
   it("should count tokens", () => {
