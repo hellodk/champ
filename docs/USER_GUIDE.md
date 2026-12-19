@@ -1,6 +1,8 @@
 # Champ User Guide
 
-Complete guide for the **Champ VS Code extension** and the **headless `champ` CLI**. The extension needs VS Code 1.95+ (its embedded Node is used); running `champ` directly needs Node.js 20+ (`engines.node` in `package.json`). No root access is needed.
+Complete guide for the **Champ VS Code extension** and the **headless `champ` CLI**. The **native Rust `champ` binary does not require Node.js** at runtime (including `champ index --rebuild` / `--watch`). Node.js 20+ is needed only for **`champ-ts`**, extension development, or building the VS Code extension from source. The VS Code extension needs VS Code 1.95+ (embedded Node). No root access is needed.
+
+**Installation (all paths):** [INSTALL.md](INSTALL.md).
 
 ## Index
 
@@ -12,39 +14,43 @@ Complete guide for the **Champ VS Code extension** and the **headless `champ` CL
 6. [Agent Teams & Custom Agents](#agent-teams--custom-agents)
 7. [MCP Servers](#mcp-servers)
 8. [Keyboard Shortcuts](#keyboard-shortcuts)
-9. [Troubleshooting](#troubleshooting)
+9. [Choosing tools (LSP, search, MCP)](#choosing-tools-lsp-search-mcp)
+10. [Troubleshooting](#troubleshooting)
 
 ---
 
 ## Installation
 
-### Champ CLI (Linux / macOS rootless one-liner)
+See **[INSTALL.md](INSTALL.md)** for the full matrix. Short paths:
 
-Requires `node >= 20`, `corepack`, and `git` (installs into `~/.local`, safe to re-run to upgrade):
-
-```bash
-tmp=$(mktemp -d) && prefix="${CHAMP_PREFIX:-$HOME/.local}" && git clone --depth 1 https://github.com/hellodk/champ.git "$tmp/champ" && (cd "$tmp/champ" && corepack pnpm install --frozen-lockfile --ignore-scripts && node esbuild.mjs --production && corepack pnpm pack --pack-destination .) && PATH="$prefix/bin:$PATH" corepack pnpm add -g --global-dir "$prefix/pnpm-global" --global-bin-dir "$prefix/bin" "$tmp/champ"/champ-*.tgz && rm -rf "$tmp" && export PATH="$prefix/bin:$PATH" && hash -r && champ --version
-```
-
-Add `~/.local/bin` to `~/.bashrc` or `~/.zshrc` if not already on your `PATH`:
+### Headless CLI — Rust (recommended)
 
 ```bash
+curl -fsSL https://raw.githubusercontent.com/hellodk/champ/master/scripts/install.sh | bash
 export PATH="$HOME/.local/bin:$PATH"
+champ setup && champ doctor
 ```
 
-Updating an existing global install:
+### From git — Rust only (no Node)
 
 ```bash
-champ update                             # update global CLI installation from upstream git
-champ update --check                     # check for a newer version/commit without installing
-champ update --force --ref <branch/tag>  # force reinstall from a specific branch or tag
+git clone https://github.com/hellodk/champ.git && cd champ
+CHAMP_RUST_ONLY=1 ./scripts/install-from-git.sh
 ```
 
-From an existing checkout:
+### Optional TypeScript (`champ-ts`)
 
-- **Store link**: `pnpm link --global` (after `node esbuild.mjs`) for local development.
-- **Tarball**: `node esbuild.mjs --production && pnpm pack --pack-destination . && pnpm add -g --global-dir "$prefix/pnpm-global" --global-bin-dir "$prefix/bin" ./champ-<version>.tgz`.
-- **No install**: `node dist/cli.js --cwd /path/to/project -y "List the files"`.
+Legacy Ink TUI only (`champ-ts`; native Rust TUI is `champ tui`):
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/hellodk/champ/master/scripts/install.sh | CHAMP_INSTALL_TS=1 bash
+```
+
+Add `~/.local/bin` to your shell profile if needed: `export PATH="$HOME/.local/bin:$PATH"`.
+
+**Legacy `champ update` (Node global tarball):** still available when `champ-ts` is installed — `champ update`, `champ update --check`, `champ update --force --ref <branch/tag>`.
+
+From a developer checkout: `pnpm link --global` after `node esbuild.mjs`, or `./scripts/install-from-git.sh` for both `champ` and `champ-ts`.
 
 ### VS Code Extension
 
@@ -170,7 +176,9 @@ Switch modes from the dropdown or `Cmd/Ctrl + Shift + M`:
 
 ### Tools & Safety
 
-19 built-in tools in VS Code cover file I/O (`read_file`, `edit_file`, `apply_hunks`, `create_file`, `delete_file`, `list_directory`), search (`grep_search`, `file_search`, `codebase_search`, `web_search`), shell/git/web/browser (`run_terminal_cmd`, `run_tests`, `git`, `fetch_url`, `browser`), SSH (`remote_run_terminal_cmd`; `remote_edit_file` is not yet registered until SFTP transport is implemented), diagrams/docs (`generate_diagram`, `generate_doc`), delegation (`delegate_task`), and MCP (`mcp_<server>_<tool>`). The CLI and TUI expose the same 18 non-SSH built-in tools (SSH requires the extension's connection pool).
+Built-in tools in VS Code cover file I/O (`read_file`, `edit_file`, `apply_hunks`, `create_file`, `delete_file`, `list_directory`), search (`grep_search`, `file_search`, `codebase_search`, `web_search`), shell/git/web/browser (`run_terminal_cmd`, `run_tests`, `git`, `fetch_url`, `browser`), **language server** navigation (`lsp_*`, `wait_for_diagnostics` — live VS Code language extensions in the IDE), **background shells** (`list_terminal_jobs`, `read_terminal_job`, `kill_terminal_job` with `run_terminal_cmd` `background: true`), SSH (`remote_run_terminal_cmd`; `remote_edit_file` is not yet registered until SFTP transport is implemented), diagrams/docs (`generate_diagram`, `generate_doc`), delegation (`delegate_task`), and MCP (`mcp_<server>_<tool>`). The CLI and TUI expose the same non-SSH built-ins, including the headless LSP pool and job tools (SSH requires the extension's connection pool).
+
+When to use **grep/search vs LSP** is summarized in [Architecture — Extensibility integration matrix](ARCHITECTURE.md#extensibility-integration-matrix-c1).
 
 Permission profiles are an operator-set security floor: `read-only` denies every state-changing tool, `supervised` prompts for them, and `autonomous` allows them without a prompt. The profile comes from `--permission-profile`, `agent.permissionProfile`, `CHAMP_PERMISSION_PROFILE`, then `--yes`/`agent.yoloMode`, in that order. An explicit profile cannot be weakened by model output, project policy, or a sub-agent. Terminal execution passes through `CommandSandbox`, outbound tool results pass through `SecretScanner` + `PromptGuard`, and file paths are symlink-guarded.
 
@@ -207,13 +215,13 @@ champ index --watch                        # rebuild when content hashes change
 
 Key flags: `--cwd <dir>`, `--provider <name>`, `--base-url <url>`, `--model <id>`, `--api-key <key>`, `--permission-profile <read-only|supervised|autonomous>`, `--max-iter <n>`, `--theme <dark|light>`, `--skill <name>`, `--file <path>`, `--list-skills`, `--no-skills`, `--embedding-model <id>`, `--embedding-provider <name>`, `-h`/`--help`, `-v`/`--version`.
 
-The TUI consolidates navigation into 4 primary tabs (`Chat`, `Agents`, `Models`, `Settings`) with sub-views (`Chat`: Chat · Plan · Context · Usage · Review; `Agents`: Agents · Sessions; `Settings`: Models · Settings · MCP · Help). Press `Tab` to cycle primary tabs, `[` / `]` (or `Ctrl+Left` / `Ctrl+Right`, or `Ctrl+P` palette) to switch sub-views, `Esc` to return to Chat or dismiss completion, `Ctrl-C` to abort a turn or exit, and `A` on the Models screen to add an endpoint. On wide terminals (120+ columns, 28+ rows), a live right-side workspace context rail shows workspace, active model/provider, route, permission profile, context %, tasks, MCP health, and changed files; on narrower or shorter terminals it collapses cleanly while keeping details accessible via `Ctrl-E`. In Chat, typing `/` opens a command popup (`↑↓` select, `Tab`/`Enter` accept, `Esc` dismiss); `PgUp`/`PgDn` scroll lists and transcripts, `Ctrl-E` expands typed tool cards or latest activity groups, and `Up`/`Down` recall prompt history when the input is not empty. Settings actions: `Space`/`Enter`/`S` edit inline, `/` search, `A` toggle advanced keys, `I` open the config in `$EDITOR`, `V` validate, `D` diagnostics, `E` redacted export. Sessions: `↑↓`/`PgUp`/`PgDn` select, `Enter` resume. Review: `↑↓`/`PgUp`/`PgDn` select, `A` accept, `R` reject.
+The TUI consolidates navigation into 4 primary tabs (`Chat`, `Tasks`, `Models`, `Settings`) with sub-views (`Chat`: Chat · Plan · Context · Usage · Review; `Tasks`: Tasks · Sessions; `Settings`: Models · Settings · MCP · Help). Press `Tab` to cycle primary tabs, `[` / `]` (or `Ctrl+Left` / `Ctrl+Right`, or `Ctrl+P` palette) to switch sub-views, `Esc` to return to Chat or dismiss completion, `Ctrl-C` to abort a turn or exit, and `A` on the Models screen to add an endpoint. On wide terminals (120+ columns, 28+ rows), a live right-side workspace context rail shows workspace, active model/provider, route, permission profile, context %, tasks, MCP health, and changed files; on narrower or shorter terminals it collapses cleanly while keeping details accessible via `Ctrl-E`. In Chat, typing `/` opens a command popup (`↑↓` select, `Tab`/`Enter` accept, `Esc` dismiss); `PgUp`/`PgDn` scroll lists and transcripts, `Ctrl-E` expands typed tool cards or latest activity groups, and `Up`/`Down` recall prompt history when the input is not empty. Settings actions: `Space`/`Enter`/`S` edit inline, `/` search, `A` toggle advanced keys, `I` open the config in `$EDITOR`, `V` validate, `D` diagnostics, `E` redacted export. Sessions: `↑↓`/`PgUp`/`PgDn` select, `Enter` resume. Review: `↑↓`/`PgUp`/`PgDn` select, `A` accept, `R` reject.
 
 Drag inside the Session panel to select transcript text; releasing the drag copies the selection. `Ctrl+Shift+C` copies an active selection in terminals that pass the shortcut through; terminals that consume it can use copy-on-release. Copies go to the local clipboard helper (`pbcopy`, `wl-copy`, `xclip`) when one is available, and over OSC 52 (DCS-wrapped in tmux/screen) for SSH, tmux, screen or other remote sessions. Mouse capture is on by default (wheel scroll, drag-to-select transcript text, click the command popup near the bottom to run the highlighted slash command). Set `CHAMP_TUI_MOUSE=0` to disable it and keep the terminal’s native selection behavior.
 
 REPL and TUI commands: `/skills`, `/<skill> [args]`, `/session`, `/sessions`, `/checkpoint [label]`, `/compact`, `/help`, `/exit`. `/models` is an alias for `/model`. `champ review list` (or the TUI Review screen) inspects edits recorded after each turn; `accept` keeps them, `reject` restores the previous file contents.
 
-Tools: all 18 non-SSH built-ins are available in the CLI, including terminal, git, browser, fetch, web search, codebase search, tests, docs, `apply_hunks`, and delegation. MCP servers from `mcp.servers` are connected at startup and their tools appear as `mcp_<server>_<tool>`. `web_search` needs `BRAVE_API_KEY` in the environment or the `brave-search-api-key` OS keyring entry.
+Tools: all non-SSH built-ins are available in the CLI, including terminal (with **background jobs** via `run_terminal_cmd` `background: true` and `.champ/jobs/`), git, browser, fetch, web search, codebase search, tests, docs, `apply_hunks`, delegation, and **headless LSP** (`lsp_*`, `wait_for_diagnostics`) when language servers are on `PATH` or configured in `.champ/lsp.yaml`. MCP servers from `mcp.servers` are connected at startup and their tools appear as `mcp_<server>_<tool>`. `web_search` needs `BRAVE_API_KEY` in the environment or the `brave-search-api-key` OS keyring entry.
 
 Semantic RAG: `codebase_search` uses the same embedding index as the extension. An endpoint with an `embedding` model (or `indexing.embeddingModel` in `~/.champ/config.yaml` / `--embedding-model`) enables vector search; the index is initialized lazily on the first semantic query and `[rag] …` diagnostics go to `stderr`. Without an embedding model the tool falls back to ripgrep keyword search.
 
@@ -287,6 +295,18 @@ Built-in DevOps workflows under `.champ/teams/devops-*.yaml`: Daily Standup (`de
 Configure stdio/SSE servers in `~/.champ/config.yaml` under `mcp.servers` (`name`, `command`, `args`, `env: { KEY: "${env:KEY}" }`). Discovered tools appear as `mcp_<server>_<tool>`. Manage connections from the chat footer MCP panel or `Champ: Reload MCP Server`.
 
 The CLI/TUI read the same `mcp.servers` list at startup. `${{ secrets.KEY }}` tokens in `env` resolve from environment variables first, then the OS keyring; a failed server logs `[mcp] <name>: ...` to stderr and does not block the other tools.
+
+---
+
+## Choosing tools (LSP, search, MCP)
+
+Use the [extensibility integration matrix](ARCHITECTURE.md#extensibility-integration-matrix-c1) when picking tools:
+
+- **Exploratory lookup** → `codebase_search` / `grep_search` (tolerant of stale indexes).
+- **Authoritative navigation** → `lsp_definition` / `lsp_references` (IDE: VS Code language extensions; CLI/TUI: `.champ/lsp.yaml` pool).
+- **After edits** → `wait_for_diagnostics` or `lsp_diagnostics` instead of re-grepping for type errors.
+- **Long-running commands** → `run_terminal_cmd` with `background: true`, then `read_terminal_job`.
+- **External systems** → MCP servers instead of ad-hoc shell curls.
 
 ---
 

@@ -17,12 +17,18 @@ describe("scripts/install-from-git.sh", () => {
     expect(contents).toMatch(/CHAMP_INSTALL_TARBALL/);
     expect(contents).toMatch(/scripts\/install\.sh/);
     expect(contents).toMatch(/esbuild\.mjs --production/);
+    expect(contents).toMatch(/cli-rs/);
+    expect(contents).toMatch(/CHAMP_INSTALL_RUST_BIN/);
+    expect(contents).toMatch(/CHAMP_RUST_ONLY/);
+    expect(contents).toMatch(/read_package_version/);
   });
 
   it("install.sh accepts a local tarball for git-based installs", () => {
     const contents = readFileSync(installer, "utf8");
     expect(contents).toMatch(/CHAMP_INSTALL_TARBALL/);
     expect(contents).toMatch(/ARTIFACT_PATH/);
+    expect(contents).toMatch(/CHAMP_INSTALL_RUST_BIN/);
+    expect(contents).toMatch(/champ-ts/);
   });
 
   it("README documents install-from-git for restricted networks", () => {

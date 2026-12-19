@@ -17,11 +17,13 @@ import type { AddressInfo } from "net";
 import {
   buildCli,
   frames,
+  isModelsProbe,
   makeWorkspace,
   removeWorkspace,
   runCli,
   startMockOpenAI,
   writeChampConfig,
+  writeMockModelsResponse,
   type MockOpenAI,
   type SseFrame,
 } from "../helpers/cli-harness";
@@ -122,7 +124,7 @@ describe("champ CLI — one-shot agent turn (dist/cli.js)", () => {
         expect(result.stderr).toContain(
           "[champ] tools=2 tokens in=4500 out=194",
         );
-        const context = /context=(\d+)\/8,192/.exec(result.stderr);
+        const context = /context=(\d+)\/128,000/.exec(result.stderr);
         expect(context).not.toBeNull();
         expect(Number(context?.[1])).toBeGreaterThan(0);
         expect(Number(context?.[1])).not.toBe(1_842);
@@ -457,7 +459,11 @@ describe("champ CLI — one-shot agent turn (dist/cli.js)", () => {
     async () => {
       const ws = makeWorkspace("cli-provider-error");
       fixtures.push(ws);
-      const failing = http.createServer((_req, res) => {
+      const failing = http.createServer((req, res) => {
+        if (isModelsProbe(req.url ?? "")) {
+          writeMockModelsResponse(res);
+          return;
+        }
         res.writeHead(404, { "content-type": "application/json" });
         res.end(JSON.stringify({ error: "not found" }));
       });
@@ -921,7 +927,11 @@ describe("champ CLI — structured JSONL output", () => {
     async () => {
       const ws = makeWorkspace("cli-jsonl-error");
       fixtures.push(ws);
-      const failing = http.createServer((_req, res) => {
+      const failing = http.createServer((req, res) => {
+        if (isModelsProbe(req.url ?? "")) {
+          writeMockModelsResponse(res);
+          return;
+        }
         res.writeHead(404, { "content-type": "application/json" });
         res.end(JSON.stringify({ error: "not found" }));
       });
@@ -1247,7 +1257,11 @@ describe("champ CLI — subprocess RPC", () => {
     async () => {
       const ws = makeWorkspace("cli-rpc-error");
       fixtures.push(ws);
-      const failing = http.createServer((_req, res) => {
+      const failing = http.createServer((req, res) => {
+        if (isModelsProbe(req.url ?? "")) {
+          writeMockModelsResponse(res);
+          return;
+        }
         res.writeHead(404, { "content-type": "application/json" });
         res.end(JSON.stringify({ error: "not found" }));
       });

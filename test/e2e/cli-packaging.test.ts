@@ -7,11 +7,14 @@
  * `npm install -g` of it yields a working `champ` command.
  */
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
-import { execFileSync } from "node:child_process";
+import { execFile, execFileSync } from "node:child_process";
+import { promisify } from "node:util";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import { buildCli } from "../helpers/cli-harness";
+
+const execFileAsync = promisify(execFile);
 
 const ROOT = path.resolve(__dirname, "../..");
 const TIMEOUT = 180_000;
@@ -52,7 +55,7 @@ beforeAll(async () => {
   const packDir = path.join(tmp, "packed");
   fs.mkdirSync(packDir, { recursive: true });
 
-  const raw = execFileSync(
+  const { stdout: raw } = await execFileAsync(
     "npm",
     ["pack", "--ignore-scripts", "--json", "--pack-destination", packDir],
     { cwd: ROOT, encoding: "utf8", shell: process.platform === "win32" },
@@ -66,7 +69,7 @@ beforeAll(async () => {
 
   extracted = path.join(tmp, "extracted");
   fs.mkdirSync(extracted, { recursive: true });
-  execFileSync("tar", ["-xzf", tarball, "-C", extracted]);
+  await execFileAsync("tar", ["-xzf", tarball, "-C", extracted]);
 }, TIMEOUT);
 
 afterAll(() => {
@@ -174,9 +177,9 @@ describe("champ CLI packaging (#139)", () => {
     expect(setupHelp).toContain("--permission-profile");
   });
 
-  it("installs globally and exposes a working champ bin", () => {
+  it("installs globally and exposes a working champ-ts bin", async () => {
     const prefix = path.join(tmp, "prefix");
-    execFileSync(
+    await execFileAsync(
       "npm",
       [
         "install",
@@ -193,11 +196,11 @@ describe("champ CLI packaging (#139)", () => {
 
     const bin =
       process.platform === "win32"
-        ? path.join(prefix, "champ.cmd")
-        : path.join(prefix, "bin", "champ");
+        ? path.join(prefix, "champ-ts.cmd")
+        : path.join(prefix, "bin", "champ-ts");
     expect(fs.existsSync(bin)).toBe(true);
 
-    const version = execFileSync(bin, ["--version"], {
+    const { stdout: version } = await execFileAsync(bin, ["--version"], {
       cwd: tmp,
       encoding: "utf8",
       shell: process.platform === "win32",

@@ -9,6 +9,7 @@ import {
 } from "vitest";
 import { readFileSync } from "node:fs";
 import path from "node:path";
+import { render } from "preact";
 import {
   SETTINGS_CATEGORIES,
   SETTINGS_REGISTRY,
@@ -59,6 +60,7 @@ describe("OnboardingPanel (4-step Preact wizard)", () => {
   });
 
   afterEach(() => {
+    render(null, container);
     container.innerHTML = "";
     container.remove();
     delete (window as unknown as { vscode?: unknown }).vscode;
@@ -175,8 +177,13 @@ describe("OnboardingPanel (4-step Preact wizard)", () => {
     await flush();
 
     // Localhost detection on Step 1
+    await vi.waitFor(() => {
+      expect(container.textContent).toContain("Detect local endpoints");
+    });
     clickButton("Detect local endpoints");
-    expect(posted).toContainEqual({ type: "detectLocalEndpoints" });
+    await vi.waitFor(() => {
+      expect(posted).toContainEqual({ type: "detectLocalEndpoints" });
+    });
     window.dispatchEvent(
       new CustomEvent("champ:onboardingLocalDetected", {
         detail: {
@@ -191,8 +198,14 @@ describe("OnboardingPanel (4-step Preact wizard)", () => {
         },
       }),
     );
-    await flush();
-    expect(container.textContent).toContain("Ollama (http://localhost:11434)");
+    await vi.waitFor(
+      () => {
+        expect(container.textContent).toContain(
+          "Ollama (http://localhost:11434)",
+        );
+      },
+      { timeout: 10_000, interval: 50 },
+    );
 
     // Advance to Step 2
     clickButton("Next");

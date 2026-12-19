@@ -63,12 +63,23 @@ export interface SubAgentController {
       sessionPolicy?: import("../policy/engine").PolicyRule[];
       headless?: boolean;
       requestApproval?: (description: string) => Promise<boolean>;
+      delegationDepth?: number;
     },
   ): Promise<{
     text: string;
     toolCalls: Array<unknown>;
   }>;
+  /**
+   * Create an isolated child controller for the delegated subtask so it never
+   * deadlocks on the parent controller's active `_isProcessing` queue.
+   */
+  createChildController?: (options?: {
+    model?: string;
+    excludeTools?: string[];
+  }) => SubAgentController;
 }
+
+const MAX_DELEGATION_DEPTH = 3;
 
 /**
  * Minimal interface for shared memory between agents.
@@ -173,6 +184,13 @@ class DelegateTaskToolImpl implements Tool {
 
     const model = args.model as string | undefined;
     const taskContext = args.context as Record<string, unknown> | undefined;
+    const depth = context.delegationDepth ?? 0;
+    if (depth >= MAX_DELEGATION_DEPTH) {
+      return {
+        success: false,
+        output: `delegate_task refused: maximum delegation depth (${MAX_DELEGATION_DEPTH}) reached.`,
+      };
+    }
 
     try {
       // Report that we're delegating the task
@@ -194,24 +212,32 @@ class DelegateTaskToolImpl implements Tool {
         contextStr +
         `\n\nComplete this task efficiently and report your results.`;
 
-      // Execute the subtask via the agent controller
+      // Execute the subtask via an isolated child controller when available
+      // so we never deadlock on the parent's active _isProcessing lock.
       context.reportProgress(
         `Sub-agent processing: ${task.substring(0, 50)}...`,
       );
 
-      const result = await this.agentController.processMessage(
-        subagentMessage,
-        {
-          abortSignal: context.abortSignal,
-          maxIterations: 10, // Sub-agents get a smaller iteration limit
-          // A sub-agent must never escape the parent's permission floor.
-          permissionProfile: context.permissionProfile,
-          policy: context.policy,
-          sessionPolicy: context.sessionPolicy,
-          headless: context.headless,
-          requestApproval: context.requestApproval,
-        },
-      );
+      const nextDepth = depth + 1;
+      const runner = this.agentController.createChildController
+        ? this.agentController.createChildController({
+            model,
+            excludeTools:
+              nextDepth >= MAX_DELEGATION_DEPTH ? ["delegate_task"] : undefined,
+          })
+        : this.agentController;
+
+      const result = await runner.processMessage(subagentMessage, {
+        abortSignal: context.abortSignal,
+        maxIterations: 10, // Sub-agents get a smaller iteration limit
+        // A sub-agent must never escape the parent's permission floor.
+        permissionProfile: context.permissionProfile,
+        policy: context.policy,
+        sessionPolicy: context.sessionPolicy,
+        headless: context.headless,
+        requestApproval: context.requestApproval,
+        delegationDepth: nextDepth,
+      });
 
       const summary = summarizeSubagentResult(
         task,

@@ -27,6 +27,9 @@ const HEADLESS_BUILTINS = [
   "grep_search",
   "file_search",
   "run_terminal_cmd",
+  "list_terminal_jobs",
+  "read_terminal_job",
+  "kill_terminal_job",
   "run_tests",
   "generate_diagram",
   "generate_doc",
@@ -35,6 +38,15 @@ const HEADLESS_BUILTINS = [
   "codebase_search",
   "git",
   "delegate_task",
+  "lsp_diagnostics",
+  "wait_for_diagnostics",
+  "lsp_definition",
+  "lsp_references",
+  "lsp_document_symbols",
+  "lsp_workspace_symbols",
+  "todo_write",
+  "ask_user",
+  "fetch_rules",
 ];
 
 function context(): ToolExecutionContext {

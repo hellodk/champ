@@ -2,13 +2,27 @@
  * TDD: Tests for run_terminal_cmd tool.
  * Validates command execution, output capture, timeout, and sandboxing.
  */
-import { describe, it, expect, beforeEach, vi } from "vitest";
+import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
+import * as fs from "fs";
+import * as os from "os";
+import * as path from "path";
 import { createExecutionBackend } from "@/safety/execution-backend";
+import { resetTerminalJobManager } from "@/safety/terminal-job-manager";
 import { runTerminalTool } from "@/tools/run-terminal";
 import type { ToolExecutionContext } from "@/tools/types";
+import { removeDirWithRetry } from "../../helpers/remove-dir-retry";
 
 describe("run_terminal_cmd tool", () => {
   let context: ToolExecutionContext;
+  let tempWorkspace: string | undefined;
+
+  afterEach(async () => {
+    resetTerminalJobManager();
+    if (tempWorkspace && fs.existsSync(tempWorkspace)) {
+      await removeDirWithRetry(tempWorkspace);
+    }
+    tempWorkspace = undefined;
+  });
 
   beforeEach(() => {
     vi.clearAllMocks();
@@ -87,6 +101,21 @@ describe("run_terminal_cmd tool", () => {
     );
 
     expect(context.reportProgress).toHaveBeenCalled();
+  });
+
+  it("starts a background job without blocking", async () => {
+    tempWorkspace = fs.mkdtempSync(path.join(os.tmpdir(), "rt-bg-"));
+    context.workspaceRoot = tempWorkspace;
+    const result = await runTerminalTool.execute(
+      { command: 'echo "queued"', background: true, jobId: "demo-job" },
+      context,
+    );
+    expect(result.success).toBe(true);
+    expect(result.output).toContain("demo-job");
+    expect(result.metadata?.isolation).toMatchObject({
+      backgroundJobId: "demo-job",
+    });
+    await new Promise((r) => setTimeout(r, 500));
   });
 
   it("should block dangerous commands when sandboxed", async () => {

@@ -1,13 +1,15 @@
 # Champ — AI Coding Agent for VS Code & Terminal
 
-Open-source coding agent for **VS Code** and the **terminal (`champ` CLI)** with local-first LLM support, multi-agent orchestration, a watcher-fresh RAG codebase index, skills, project rules, and defense-in-depth safety. Built in TypeScript with TDD (400+ test files across unit, integration, and E2E suites).
+Open-source coding agent for **VS Code** and the **terminal (`champ` CLI)** — **security-first**, **local LLM by default**, task-aware **Smart Router**, and a **RAG** codebase index. Ships as a **native Rust** headless binary (no Node at runtime); the extension adds IDE integration, LSP tools, and the full indexer until native index rebuild lands.
 
 ```
-User ─▶ VS Code / CLI ─▶ AgentController ─┬─▶ EndpointRegistry (7 providers)
-      (@Files @Codebase @Git / Skills)    ├─▶ ToolRegistry (approval-gated)
-                                          ├─▶ RAG Index (watcher-fresh, persisted)
-                                          └─▶ Multi-Agent Teams / Workflows / MCP
+User ─▶ VS Code / Rust CLI ─▶ Agent ─┬─▶ SmartRouter (coding / chat / embedding)
+      (@Files @Codebase / Skills)     ├─▶ Policy + approval-gated tools + audit
+                                     ├─▶ RAG index (vector + lexical search)
+                                     └─▶ Teams / workflows / MCP
 ```
+
+**Install:** [docs/INSTALL.md](docs/INSTALL.md) · **Gaps & roadmap:** [docs/plans/LOCAL_FIRST_GAPS_IMPLEMENTATION.md](docs/plans/LOCAL_FIRST_GAPS_IMPLEMENTATION.md)
 
 ---
 
@@ -37,7 +39,7 @@ User ─▶ VS Code / CLI ─▶ AgentController ─┬─▶ EndpointRegistry (
 
 ### Headless CLI (no VS Code)
 
-Champ ships as a standalone CLI (`champ`) for terminals, CI, and remote machines without VS Code. Release installs download a **signed GitHub Release tarball** and verify its checksum signature before installation. Node.js 20+ and `pnpm` (or `corepack`) are required.
+Champ ships as a **native Rust** CLI (`champ`) for terminals, CI, and air-gapped machines — **no Node.js required** for the default release install. See **[docs/INSTALL.md](docs/INSTALL.md)** for all paths (release, git, Rust-only, optional `champ-ts`).
 
 **Linux / macOS (recommended):**
 
@@ -51,7 +53,7 @@ curl -fsSL https://raw.githubusercontent.com/hellodk/champ/master/install.sh | b
 curl -fsSL https://github.com/hellodk/champ/releases/latest/download/install.sh | bash
 ```
 
-The installer defaults to `~/.local` (`CHAMP_PREFIX` overrides it), verifies `champ-cli-<version>.tgz.sha256.sig` against the compiled release public key, and installs with `pnpm --global-dir`. It is safe to re-run to upgrade; `champ update` also updates an existing install.
+The installer defaults to `~/.local` (`CHAMP_PREFIX` overrides it), downloads the **native Rust** `champ` binary for your OS/arch (no Node required), and is safe to re-run to upgrade. Optional legacy TypeScript (Ink TUI): `CHAMP_INSTALL_TS=1` with the same script installs `champ-ts` from the signed `champ-cli-<version>.tgz`.
 
 **Restricted networks (git clone + build, no release download):**
 
@@ -60,26 +62,38 @@ Some environments block `curl | bash` or GitHub release downloads but still allo
 ```bash
 git clone https://github.com/hellodk/champ.git
 cd champ
-./scripts/install-from-git.sh
+CHAMP_RUST_ONLY=1 ./scripts/install-from-git.sh   # cargo only — recommended for local-first
+# or: ./scripts/install-from-git.sh                 # Rust + champ-ts (Node 20+, pnpm)
 ```
 
-Use `CHAMP_GIT_URL=git@github.com:hellodk/champ.git` for SSH remotes, or `CHAMP_REF=v2.0.0` for a specific tag or branch. This installs into `~/.local` like the release installer (`CHAMP_PREFIX` overrides the prefix). Built-from-source installs skip release signature verification.
+Use `CHAMP_GIT_URL=git@github.com:hellodk/champ.git` for SSH remotes, or `CHAMP_REF=v2.0.0` for a specific tag or branch (`CHAMP_PREFIX` overrides `~/.local`). Built-from-source installs skip release signature verification.
 
 **Update an existing clone-based install:**
 
 ```bash
 cd /path/to/champ
 git pull --ff-only
-./scripts/install-from-git.sh
+CHAMP_RUST_ONLY=1 ./scripts/install-from-git.sh
 ```
 
-Run the update from the same checkout that was used for installation. `--ff-only` refuses a divergent local branch instead of creating an implicit merge; resolve that divergence deliberately, then rerun the installer. The script rebuilds the CLI using the repository's pinned `pnpm` toolchain and installs the resulting version into the same `CHAMP_PREFIX` (default `~/.local`).
+Run the update from the same checkout that was used for installation. `--ff-only` refuses a divergent local branch instead of creating an implicit merge; resolve that divergence deliberately, then rerun the installer.
 
 Add `~/.local/bin` to your shell profile if needed:
 
 ```bash
 export PATH="$HOME/.local/bin:$PATH"
 ```
+
+### Platform matrix (D1)
+
+| Environment | Champ CLI | VS Code extension | Notes |
+|-------------|-----------|-------------------|--------|
+| Linux (glibc) | Supported | Supported | Primary CI target (`ubuntu-latest`) |
+| Linux (WSL2) | Supported | Supported | Use the Windows VS Code + WSL extension workflow |
+| macOS (arm64 / x64) | Supported | Supported | CI on `macos-latest` |
+| Windows | Supported | Supported | PowerShell/cmd fallbacks in `ExecutionBackend`; CI on `windows-latest` |
+| Alpine / musl | Best-effort | N/A | Use Docker or build from source; not in release matrix yet |
+| Node.js | **Not required** for Rust `champ` | Bundled with VS Code 1.95+ | **20+** only for `champ-ts` / extension dev |
 
 **From an existing local checkout (development):**
 
@@ -116,11 +130,13 @@ code --install-extension champ-<version>.vsix
 
 ### Terminal CLI
 
-1. Run the interactive provider wizard (no YAML hand-editing required):
+1. **Recommended (Rust, no Node):** build and install the native CLI — see [docs/RUST_CLI_USAGE.md](docs/RUST_CLI_USAGE.md).
    ```bash
-   champ setup
+   cd cli-rs && cargo build --release && install -m 0755 target/release/champ ~/.local/bin/champ
+   champ setup && champ doctor
    ```
-2. Run a one-shot task, pipe stdin, or start the full-screen TUI:
+2. **Legacy (Node):** `pnpm run compile` then `node dist/cli.js setup` — see [docs/DEPRECATE_TS_CLI.md](docs/DEPRECATE_TS_CLI.md).
+3. Run a one-shot task, pipe stdin, or start the TUI (Rust ratatui preview, or `champ-ts` for Ink):
    ```bash
    champ "find all TODOs under src/ and summarize"
    echo "explain src/cli.ts" | champ
@@ -132,6 +148,8 @@ code --install-extension champ-<version>.vsix
    champ --list-skills        # list built-in, user, and workspace skills
    champ doctor               # check runtime, providers, embeddings, git, browser & isolation
    ```
+
+**Rust CLI (native, no Node at runtime):** standalone binary in [`cli-rs/`](cli-rs/) — `cargo build --release`. Local Ollama defaults, native agent, policy/config/Jira/Confluence tools. See [docs/LOCAL_CHAMP.md](docs/LOCAL_CHAMP.md). VS Code extension still uses the TS build; set `CHAMP_USE_TS_CLI=1` only to delegate to `dist/cli.js`.
 
 Approvals prompt when a human is attached to the terminal. Non-interactive runs without `--permission-profile autonomous` (or `--yes`) deny approval-requiring actions; `-y` opts in to auto-approval. Model replies go to `stdout` and diagnostics go to `stderr`, so `champ "..." > plan.md` captures only the answer.
 
@@ -149,10 +167,12 @@ The CLI exposes the same 18 non-SSH built-in tools as the extension (`read_file`
 
 ### Providers & models
 
-- **7 provider kinds behind one interface** — Anthropic Claude, OpenAI, Google Gemini, Ollama, llama.cpp, vLLM, and any OpenAI-compatible server (MLX, LM Studio, etc.)
-- **Shared local-first registry** — `champ setup` and VS Code share `~/.champ/providers.json` while keeping credentials in OS keyring / env vars (CLI) or VS Code `SecretStorage` (extension)
-- **Live model discovery & health checks** — probes `/v1/models` or `/api/tags` (with Bearer auth when configured) and records latency via `champ provider test`
-- **Smart Router & fallback chains** — task-based routing (coding / chat / completion / embedding), circuit breakers, and fallback chains
+**Default SKU (recommended):** **Ollama** on localhost for chat + coding, plus **one OpenAI-compatible** endpoint (vLLM, LM Studio, MLX) when you need a second local server. Cloud providers are opt-in — see [docs/LOCAL_CHAMP.md](docs/LOCAL_CHAMP.md).
+
+- **Shared registry** — `champ setup` and VS Code share `~/.champ/providers.json`; secrets live in OS keyring / env (CLI) or `SecretStorage` (extension), never in YAML/JSON
+- **Advanced provider kinds** — Anthropic, OpenAI, Gemini, llama.cpp, vLLM, and generic OpenAI-compatible adapters for teams that need them ([docs/CONFIG.md](docs/CONFIG.md))
+- **Discovery & health** — `champ provider test` / `champ doctor` probe `/v1/models` or `/api/tags`
+- **Smart Router** — routes `coding`, `chat`, `completion`, and **`embedding`** (RAG) separately; user rules, circuit breakers, and fallback chains; explain decisions in VS Code (`Champ: Explain Last Routing Decision`)
 
 ### Agentic core
 
@@ -282,8 +302,12 @@ pnpm dlx @vscode/vsce package --no-dependencies
 
 ## Documentation
 
+- [Installation (Rust-first)](docs/INSTALL.md)
+- [Local Champ SKU](docs/LOCAL_CHAMP.md)
+- [Security positioning](docs/SECURITY_POSITIONING.md)
+- [Local-first gaps — implementation plan](docs/plans/LOCAL_FIRST_GAPS_IMPLEMENTATION.md)
 - [Documentation Index](docs/README.md)
-- [User Guide (Install, CLI, Extension, Skills, Teams)](docs/USER_GUIDE.md)
+- [User Guide (CLI, Extension, Skills, Teams)](docs/USER_GUIDE.md)
 - [Configuration & Model Guide](docs/CONFIG.md)
 - [Tools Reference](docs/TOOLS_REFERENCE.md)
 - [Enterprise Policy](docs/POLICY.md)

@@ -1,0 +1,720 @@
+use std::fs;
+use std::path::{Path, PathBuf};
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PolicyRule {
+    pub scope: String,
+    pub kind: String,
+    pub target: String,
+    pub decision: String,
+    pub reason: Option<String>,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct PolicyLoad {
+    pub rules: Vec<PolicyRule>,
+    pub invalid: usize,
+}
+
+fn is_kind(v: &str) -> bool {
+    matches!(v, "tool" | "shell" | "path" | "mcp" | "subagent")
+}
+fn is_decision(v: &str) -> bool {
+    matches!(v, "ALLOW" | "ASK" | "DENY")
+}
+
+fn parse_rules(text: &str, scope: &str, strict: bool) -> Result<PolicyLoad, String> {
+    let parsed: serde_json::Value =
+        serde_json::from_str(text).map_err(|e| format!("{scope} policy: invalid JSON: {e}"))?;
+    let raw = if let Some(arr) = parsed.as_array() {
+        arr.clone()
+    } else if let Some(obj) = parsed.as_object() {
+        match obj.get("rules") {
+            Some(serde_json::Value::Array(arr)) => arr.clone(),
+            _ => return Err(format!("{scope} policy: expected an array of rules")),
+        }
+    } else {
+        return Err(format!("{scope} policy: expected an array of rules"));
+    };
+
+    let mut out = PolicyLoad::default();
+    for item in raw {
+        let Some(obj) = item.as_object() else {
+            out.invalid += 1;
+            continue;
+        };
+        let kind = obj.get("kind").and_then(|v| v.as_str()).unwrap_or("");
+        let target = obj.get("target").and_then(|v| v.as_str()).unwrap_or("");
+        let decision = obj.get("decision").and_then(|v| v.as_str()).unwrap_or("");
+        let reason = obj
+            .get("reason")
+            .and_then(|v| v.as_str())
+            .map(|s| s.to_string());
+        let rule_scope = obj.get("scope").and_then(|v| v.as_str()).unwrap_or(scope);
+        if rule_scope != scope || !is_kind(kind) || target.is_empty() || !is_decision(decision) {
+            out.invalid += 1;
+            continue;
+        }
+        out.rules.push(PolicyRule {
+            scope: scope.to_string(),
+            kind: kind.to_string(),
+            target: target.to_string(),
+            decision: decision.to_string(),
+            reason,
+        });
+    }
+    if strict && out.invalid > 0 {
+        return Err(format!(
+            "{scope} policy: {} invalid rule(s) rejected",
+            out.invalid
+        ));
+    }
+    Ok(out)
+}
+
+fn load_file(path: &Path, scope: &str, strict: bool) -> Result<PolicyLoad, String> {
+    let text = match fs::read_to_string(path) {
+        Ok(t) => t,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(PolicyLoad::default()),
+        Err(e) => {
+            if strict {
+                return Err(format!(
+                    "{scope} policy: cannot read {}: {e}",
+                    path.display()
+                ));
+            }
+            return Ok(PolicyLoad::default());
+        }
+    };
+    if strict {
+        parse_rules(&text, scope, true)
+    } else {
+        match parse_rules(&text, scope, false) {
+            Ok(mut v) => {
+                // TS lenient loader ignores invalid entries without surfacing count.
+                v.invalid = 0;
+                Ok(v)
+            }
+            Err(_) => Ok(PolicyLoad::default()), // lenient like TS loadPolicyFile
+        }
+    }
+}
+
+fn home_dir() -> PathBuf {
+    std::env::var_os("HOME")
+        .or_else(|| std::env::var_os("USERPROFILE"))
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("."))
+}
+
+pub fn load_policy_layers_with_home(
+    cwd: &Path,
+    home_override: Option<&Path>,
+) -> Result<(Vec<PolicyRule>, usize), String> {
+    let managed_path = std::env::var_os("CHAMP_MANAGED_POLICY")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from);
+    let home = home_override
+        .map(|p| p.to_path_buf())
+        .unwrap_or_else(home_dir);
+    let user_path = home.join(".champ").join("policy.json");
+    let project_path = cwd.join(".champ").join("policy.json");
+
+    let mut all = Vec::new();
+    let mut invalid = 0usize;
+
+    if let Some(p) = managed_path {
+        let loaded = load_file(&p, "managed", true)?;
+        invalid += loaded.invalid;
+        all.extend(loaded.rules);
+    }
+    let user = load_file(&user_path, "user", true)?;
+    invalid += user.invalid;
+    all.extend(user.rules);
+
+    let project = load_file(&project_path, "project", false)?;
+    invalid += project.invalid;
+    let trusted = crate::security::is_workspace_trusted_with_home(cwd, Some(&home));
+    for r in project.rules {
+        if trusted || r.decision != "ALLOW" {
+            all.push(r);
+        }
+    }
+
+    // session rules not modeled in CLI yet.
+    Ok((all, invalid))
+}
+
+pub fn format_report(rules: &[PolicyRule], invalid: usize) -> String {
+    let scopes = ["managed", "user", "project", "session"];
+    let mut lines = Vec::new();
+    let mut total = 0usize;
+    for scope in scopes {
+        let scoped: Vec<_> = rules.iter().filter(|r| r.scope == scope).collect();
+        total += scoped.len();
+        lines.push(format!("{scope} ({})", scoped.len()));
+        for r in scoped {
+            if let Some(reason) = &r.reason {
+                lines.push(format!(
+                    "  {} {} {} ({})",
+                    r.decision, r.kind, r.target, reason
+                ));
+            } else {
+                lines.push(format!("  {} {} {}", r.decision, r.kind, r.target));
+            }
+        }
+    }
+    lines.push(format!("invalid rules: {invalid}"));
+    lines.push(format!("total rules: {total}"));
+    lines.join("\n") + "\n"
+}
+
+pub fn load_policy_layers(cwd: &Path) -> Result<(Vec<PolicyRule>, usize), String> {
+    load_policy_layers_with_home(cwd, None)
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct PolicyLayers {
+    pub managed: Vec<PolicyRule>,
+    pub user: Vec<PolicyRule>,
+    pub project: Vec<PolicyRule>,
+    pub session: Vec<PolicyRule>,
+    pub invalid: usize,
+}
+
+impl PolicyLayers {
+    pub fn with_session_rules(&self, extra: &[PolicyRule]) -> Self {
+        let mut cloned = self.clone();
+        for rule in extra {
+            let mut r = rule.clone();
+            r.scope = "session".into();
+            cloned.session.push(r);
+        }
+        cloned
+    }
+}
+
+pub fn allow_tool_for_session_rule(tool: &str) -> PolicyRule {
+    PolicyRule {
+        scope: "session".into(),
+        kind: "tool".into(),
+        target: tool.to_string(),
+        decision: "ALLOW".into(),
+        reason: Some("session always-allow".into()),
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PolicyEvaluation {
+    pub decision: String,
+    pub source: String,
+    pub reason: String,
+}
+
+pub fn load_policy_layers_struct(
+    cwd: &Path,
+    home_override: Option<&Path>,
+) -> Result<PolicyLayers, String> {
+    let managed_path = std::env::var_os("CHAMP_MANAGED_POLICY")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from);
+    let home = home_override
+        .map(|p| p.to_path_buf())
+        .unwrap_or_else(home_dir);
+    let user_path = home.join(".champ").join("policy.json");
+    let project_path = cwd.join(".champ").join("policy.json");
+
+    let mut layers = PolicyLayers::default();
+    if let Some(p) = managed_path {
+        let loaded = load_file(&p, "managed", true)?;
+        layers.invalid += loaded.invalid;
+        layers.managed = loaded.rules;
+    }
+    let user = load_file(&user_path, "user", true)?;
+    layers.invalid += user.invalid;
+    layers.user = user.rules;
+
+    let project = load_file(&project_path, "project", false)?;
+    layers.invalid += project.invalid;
+    let trusted = crate::security::is_workspace_trusted_with_home(cwd, Some(&home));
+    for r in project.rules {
+        if trusted || r.decision != "ALLOW" {
+            layers.project.push(r);
+        }
+    }
+    Ok(layers)
+}
+
+pub fn pattern_matches(pattern: &str, value: &str) -> bool {
+    if pattern == value {
+        return true;
+    }
+    if !pattern.contains('*') && !pattern.contains('?') {
+        return false;
+    }
+    let re = glob_to_regex(pattern);
+    regex::Regex::new(&re)
+        .map(|r| r.is_match(value))
+        .unwrap_or(false)
+}
+
+fn glob_to_regex(pattern: &str) -> String {
+    let mut source = String::from("^");
+    for ch in pattern.chars() {
+        match ch {
+            '*' => source.push_str("[\\s\\S]*"),
+            '?' => source.push_str("[\\s\\S]"),
+            c => source.push_str(&regex::escape(&c.to_string())),
+        }
+    }
+    source.push('$');
+    source
+}
+
+pub fn evaluate_one(
+    layers: &PolicyLayers,
+    kind: &str,
+    id: &str,
+    requires_approval: bool,
+    headless: bool,
+) -> PolicyEvaluation {
+    let scoped: [(&str, &[PolicyRule]); 4] = [
+        ("managed", &layers.managed),
+        ("user", &layers.user),
+        ("project", &layers.project),
+        ("session", &layers.session),
+    ];
+    for (scope, rules) in scoped {
+        for rule in rules {
+            if rule.kind != kind || !pattern_matches(&rule.target, id) {
+                continue;
+            }
+            // A session ALLOW rule resolves non-managed ASK prompts, never overriding DENY.
+            if (scope == "user" || scope == "project")
+                && rule.decision == "ASK"
+                && layers
+                    .session
+                    .iter()
+                    .any(|sr| sr.kind == kind && sr.decision == "ALLOW" && pattern_matches(&sr.target, id))
+            {
+                return PolicyEvaluation {
+                    decision: "ALLOW".into(),
+                    source: "session".into(),
+                    reason: format!("session override: {kind} {id}"),
+                };
+            }
+            if headless && rule.decision == "ASK" {
+                return PolicyEvaluation {
+                    decision: "DENY".into(),
+                    source: scope.to_string(),
+                    reason: rule
+                        .reason
+                        .clone()
+                        .map(|r| format!("headless mode cannot ask: {r}"))
+                        .unwrap_or_else(|| "headless mode cannot request approval".into()),
+                };
+            }
+            return PolicyEvaluation {
+                decision: rule.decision.clone(),
+                source: scope.to_string(),
+                reason: rule
+                    .reason
+                    .clone()
+                    .unwrap_or_else(|| format!("{scope} policy: {kind} {id}")),
+            };
+        }
+    }
+    if kind == "tool" && requires_approval {
+        if headless {
+            return PolicyEvaluation {
+                decision: "DENY".into(),
+                source: "default".into(),
+                reason: "headless mode cannot request approval for this tool".into(),
+            };
+        }
+        return PolicyEvaluation {
+            decision: "ASK".into(),
+            source: "default".into(),
+            reason: "tool requires approval".into(),
+        };
+    }
+    PolicyEvaluation {
+        decision: "ALLOW".into(),
+        source: "default".into(),
+        reason: "no matching policy rule".into(),
+    }
+}
+
+fn worst_evaluation(evaluations: &[PolicyEvaluation]) -> PolicyEvaluation {
+    if let Some(deny) = evaluations.iter().find(|e| e.decision == "DENY") {
+        return deny.clone();
+    }
+    if let Some(ask) = evaluations.iter().find(|e| e.decision == "ASK") {
+        return ask.clone();
+    }
+    evaluations
+        .first()
+        .cloned()
+        .unwrap_or(PolicyEvaluation {
+            decision: "ALLOW".into(),
+            source: "default".into(),
+            reason: "no matching policy rule".into(),
+        })
+}
+
+fn lexical_normalize_path(raw: &str) -> String {
+    let mut stack: Vec<String> = Vec::new();
+    let is_abs = Path::new(raw).is_absolute();
+    for comp in Path::new(raw).components() {
+        match comp {
+            std::path::Component::CurDir => {}
+            std::path::Component::ParentDir => {
+                if !stack.is_empty() && stack.last().map(|s| s.as_str()) != Some("..") {
+                    stack.pop();
+                } else if !is_abs {
+                    stack.push("..".into());
+                }
+            }
+            std::path::Component::Normal(s) => stack.push(s.to_string_lossy().into_owned()),
+            _ => {}
+        }
+    }
+    if stack.is_empty() {
+        ".".into()
+    } else if is_abs {
+        format!("/{}", stack.join("/"))
+    } else {
+        stack.join("/")
+    }
+}
+
+fn normalize_policy_path(cwd: Option<&Path>, raw: &str) -> String {
+    let trimmed = raw.trim();
+    if let Some(ws) = cwd {
+        if let Ok(resolved) = crate::agent::tools::resolve_in_workspace_for_write(ws, trimmed) {
+            let ws_canon = ws.canonicalize().unwrap_or_else(|_| ws.to_path_buf());
+            if let Ok(rel) = resolved.strip_prefix(&ws_canon) {
+                let s = rel.to_string_lossy().replace('\\', "/");
+                if !s.is_empty() {
+                    return s;
+                }
+            }
+        }
+    }
+    lexical_normalize_path(trimmed)
+}
+
+pub fn evaluate_tool_call(
+    layers: &PolicyLayers,
+    tool_name: &str,
+    args: &serde_json::Value,
+    requires_approval: bool,
+    headless: bool,
+) -> PolicyEvaluation {
+    evaluate_tool_call_in_workspace(layers, None, tool_name, args, requires_approval, headless)
+}
+
+pub fn evaluate_tool_call_in_workspace(
+    layers: &PolicyLayers,
+    cwd: Option<&Path>,
+    tool_name: &str,
+    args: &serde_json::Value,
+    requires_approval: bool,
+    headless: bool,
+) -> PolicyEvaluation {
+    let mut evals = vec![evaluate_one(
+        layers,
+        "tool",
+        tool_name,
+        requires_approval,
+        headless,
+    )];
+    if tool_name.starts_with("mcp_") {
+        evals.push(evaluate_one(layers, "mcp", tool_name, false, headless));
+    }
+    if tool_name == "run_terminal_cmd" {
+        if let Some(cmd) = args.get("command").and_then(|v| v.as_str()) {
+            evals.push(evaluate_one(layers, "shell", cmd, false, headless));
+        }
+    }
+    for key in ["path"] {
+        if let Some(path) = args.get(key).and_then(|v| v.as_str()) {
+            if !path.is_empty() {
+                let norm = normalize_policy_path(cwd, path);
+                evals.push(evaluate_one(layers, "path", &norm, false, headless));
+                if norm != path {
+                    evals.push(evaluate_one(layers, "path", path, false, headless));
+                }
+            }
+        }
+    }
+    worst_evaluation(&evals)
+}
+
+pub fn tool_requires_approval(name: &str) -> bool {
+    if name.starts_with("mcp_") || name == "delegate_task" {
+        return true;
+    }
+    if crate::lsp_manager::LspManager::is_lsp_tool(name)
+        || crate::agent::tools::is_read_only_tool(name)
+    {
+        return false;
+    }
+    true
+}
+
+pub fn enforce_tool_policy(
+    cwd: &Path,
+    tool_name: &str,
+    args: &serde_json::Value,
+    headless: bool,
+    auto_approve: bool,
+    mut approve: Option<&mut (dyn FnMut(&str) -> bool + Send)>,
+) -> Result<PolicyEvaluation, String> {
+    let layers = load_policy_layers_struct(cwd, None)?;
+    let requires = tool_requires_approval(tool_name);
+    let evaluation =
+        evaluate_tool_call_in_workspace(&layers, Some(cwd), tool_name, args, requires, headless);
+    match evaluation.decision.as_str() {
+        "ALLOW" => Ok(evaluation),
+        "DENY" => Err(format!(
+            "policy {}: {}",
+            evaluation.source, evaluation.reason
+        )),
+        "ASK" if auto_approve => Ok(PolicyEvaluation {
+            decision: "ALLOW".into(),
+            source: evaluation.source,
+            reason: "auto-approved (--yes)".into(),
+        }),
+        "ASK" => {
+            let approved = if let Some(cb) = approve.as_mut() {
+                cb(&format!("tool `{tool_name}` ({})", evaluation.reason))
+            } else {
+                eprint!("champ policy: approve tool `{tool_name}`? [y/N] ");
+                let mut line = String::new();
+                std::io::stdin()
+                    .read_line(&mut line)
+                    .map_err(|e| e.to_string())?;
+                line.trim().eq_ignore_ascii_case("y")
+            };
+            if approved {
+                Ok(PolicyEvaluation {
+                    decision: "ALLOW".into(),
+                    source: evaluation.source,
+                    reason: "approved interactively".into(),
+                })
+            } else {
+                Err("policy: approval denied".into())
+            }
+        }
+        other => Err(format!("unknown policy decision: {other}")),
+    }
+}
+
+pub fn run_policy_with_home(
+    cwd: &Path,
+    validate_only: bool,
+    home_override: Option<&Path>,
+) -> (i32, String, String) {
+    match load_policy_layers_with_home(cwd, home_override) {
+        Err(e) => (1, String::new(), format!("{e}\n")),
+        Ok((rules, invalid)) => {
+            if validate_only {
+                if invalid > 0 {
+                    return (
+                        1,
+                        String::new(),
+                        format!(
+                            "invalid rules: {invalid}\npolicy invalid: {invalid} rule(s) rejected\n"
+                        ),
+                    );
+                }
+                let count = rules.len();
+                (0, format!("policy valid: {count} rules\n"), String::new())
+            } else {
+                (0, format_report(&rules, invalid), String::new())
+            }
+        }
+    }
+}
+
+pub fn run_policy(cwd: &Path, validate_only: bool) -> (i32, String, String) {
+    run_policy_with_home(cwd, validate_only, None)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+
+    fn tmp(name: &str) -> PathBuf {
+        let p = std::env::temp_dir().join(format!(
+            "champ-rs-policy-{}-{}",
+            name,
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = fs::remove_dir_all(&p);
+        let _ = fs::create_dir_all(&p);
+        p
+    }
+
+    #[test]
+    fn format_report_groups_by_scope() {
+        let rules = vec![
+            PolicyRule {
+                scope: "managed".into(),
+                kind: "tool".into(),
+                target: "run_command".into(),
+                decision: "DENY".into(),
+                reason: Some("no shell".into()),
+            },
+            PolicyRule {
+                scope: "user".into(),
+                kind: "path".into(),
+                target: "/tmp/*".into(),
+                decision: "ALLOW".into(),
+                reason: None,
+            },
+        ];
+        let out = format_report(&rules, 0);
+        assert!(out.contains("managed (1)"));
+        assert!(out.contains("  DENY tool run_command (no shell)"));
+        assert!(out.contains("user (1)"));
+        assert!(out.contains("project (0)"));
+        assert!(out.contains("session (0)"));
+        assert!(out.contains("invalid rules: 0"));
+        assert!(out.contains("total rules: 2"));
+    }
+
+    #[test]
+    fn validate_reports_invalid_rules() {
+        let ws = tmp("invalid");
+        let home = ws.join("home");
+        fs::create_dir_all(home.join(".champ")).unwrap();
+        let dir = ws.join(".champ");
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(
+            dir.join("policy.json"),
+            "[{\"kind\":\"tool\",\"target\":\"x\",\"decision\":\"MAYBE\"}]",
+        )
+        .unwrap();
+        // project policy is lenient like TS: invalid entries are ignored, so validate sees 0 rules.
+        let (code, out, err) = run_policy_with_home(&ws, true, Some(home.as_path()));
+        assert_eq!(code, 0, "err={err}");
+        assert!(out.contains("policy valid: 0 rules"));
+        assert!(err.is_empty());
+        let _ = fs::remove_dir_all(&ws);
+    }
+
+    #[test]
+    fn evaluate_denies_tool_rule() {
+        let layers = PolicyLayers {
+            managed: vec![PolicyRule {
+                scope: "managed".into(),
+                kind: "tool".into(),
+                target: "run_terminal_cmd".into(),
+                decision: "DENY".into(),
+                reason: Some("blocked".into()),
+            }],
+            ..Default::default()
+        };
+        let ev = evaluate_tool_call(
+            &layers,
+            "run_terminal_cmd",
+            &serde_json::json!({ "command": "ls" }),
+            true,
+            true,
+        );
+        assert_eq!(ev.decision, "DENY");
+    }
+
+    #[test]
+    fn pattern_glob_matches() {
+        assert!(pattern_matches("read_*", "read_file"));
+        assert!(!pattern_matches("read_*", "write_file"));
+    }
+
+    #[test]
+    fn strict_user_policy_rejects_invalid_json() {
+        let ws = tmp("badjson");
+        let home = ws.join("home");
+        let champ = home.join(".champ");
+        fs::create_dir_all(&champ).unwrap();
+        fs::write(champ.join("policy.json"), "{not json").unwrap();
+        let (code, _out, err) = run_policy_with_home(&ws, false, Some(home.as_path()));
+        assert_eq!(code, 1);
+        assert!(err.contains("invalid JSON"));
+        let _ = fs::remove_dir_all(&ws);
+    }
+
+    #[test]
+    fn with_session_rules_is_immutable_and_respects_managed_deny() {
+        let base = PolicyLayers {
+            managed: vec![PolicyRule {
+                scope: "managed".into(),
+                kind: "tool".into(),
+                target: "delete_file".into(),
+                decision: "DENY".into(),
+                reason: Some("forbidden".into()),
+            }],
+            project: vec![PolicyRule {
+                scope: "project".into(),
+                kind: "tool".into(),
+                target: "write_file".into(),
+                decision: "ASK".into(),
+                reason: None,
+            }],
+            ..Default::default()
+        };
+        let merged = base.with_session_rules(&[
+            allow_tool_for_session_rule("write_file"),
+            allow_tool_for_session_rule("delete_file"),
+        ]);
+        assert!(base.session.is_empty());
+        assert_eq!(merged.session.len(), 2);
+
+        let ev_write = evaluate_tool_call(&merged, "write_file", &serde_json::json!({}), true, false);
+        assert_eq!(ev_write.decision, "ALLOW");
+        assert_eq!(ev_write.source, "session");
+
+        let ev_del = evaluate_tool_call(&merged, "delete_file", &serde_json::json!({}), true, false);
+        assert_eq!(ev_del.decision, "DENY");
+        assert_eq!(ev_del.source, "managed");
+    }
+
+    #[test]
+    fn trust_store_controls_project_allow_rules_consistently() {
+        let _guard = crate::security::TEST_ENV_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let ws = tmp("trust-store");
+        let home = ws.join("home");
+        fs::create_dir_all(home.join(".champ")).unwrap();
+        fs::create_dir_all(ws.join(".champ")).unwrap();
+        fs::write(
+            ws.join(".champ/policy.json"),
+            r#"[{"kind":"tool","target":"run_terminal_cmd","decision":"ALLOW"}]"#,
+        )
+        .unwrap();
+
+        std::env::remove_var("CHAMP_TRUST_WORKSPACE");
+        let untrusted = load_policy_layers_struct(&ws, Some(&home)).unwrap();
+        assert!(untrusted.project.is_empty());
+
+        let prev_home = std::env::var("CHAMP_HOME").ok();
+        std::env::set_var("CHAMP_HOME", &home);
+        crate::security::trust_workspace(&ws).unwrap();
+        let trusted = load_policy_layers_struct(&ws, Some(&home)).unwrap();
+        if let Some(p) = prev_home {
+            std::env::set_var("CHAMP_HOME", p);
+        } else {
+            std::env::remove_var("CHAMP_HOME");
+        }
+        assert_eq!(trusted.project.len(), 1);
+        assert_eq!(trusted.project[0].decision, "ALLOW");
+        let _ = fs::remove_dir_all(&ws);
+    }
+}

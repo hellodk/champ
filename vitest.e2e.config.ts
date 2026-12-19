@@ -8,6 +8,7 @@ export default defineConfig({
     // cli-packaging runs multi-minute global installs; avoid worker RPC timeouts on Windows CI.
     testTimeout: 120_000,
     hookTimeout: 180_000,
+    teardownTimeout: 60_000,
     // Parallel e2e files each call buildCli() → same dist/cli.js; serialize to prevent bundle races.
     fileParallelism: false,
     reporters: ["verbose", "json", "html"],

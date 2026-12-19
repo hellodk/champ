@@ -18,7 +18,14 @@ export async function applyFileHunks(
   hunks: FileHunk[],
   context: ToolExecutionContext,
   readFile: (absolutePath: string) => Promise<string>,
-): Promise<{ ok: true; paths: string[] } | { ok: false; output: string }> {
+): Promise<
+  | {
+      ok: true;
+      paths: string[];
+      diffs: Array<{ path: string; oldContent: string; newContent: string }>;
+    }
+  | { ok: false; output: string }
+> {
   if (!Array.isArray(hunks) || hunks.length === 0) {
     return {
       ok: false,
@@ -110,6 +117,8 @@ export async function applyFileHunks(
   }
 
   const paths: string[] = [];
+  const diffs: Array<{ path: string; oldContent: string; newContent: string }> =
+    [];
   for (const [absolutePath, finalText] of current) {
     const relativePath = relativeByAbs.get(absolutePath)!;
     const original = originals.get(absolutePath)!;
@@ -124,9 +133,19 @@ export async function applyFileHunks(
       );
     } else {
       await fsp.writeFile(absolutePath, finalText, "utf-8");
+      context.editReviewTracker?.record({
+        path: relativePath,
+        oldContent: original,
+        newContent: finalText,
+      });
     }
     paths.push(relativePath);
+    diffs.push({
+      path: relativePath,
+      oldContent: original,
+      newContent: finalText,
+    });
   }
 
-  return { ok: true, paths };
+  return { ok: true, paths, diffs };
 }

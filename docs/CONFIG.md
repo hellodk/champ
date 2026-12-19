@@ -28,6 +28,15 @@ Champ separates **provider endpoint management** (`~/.champ/providers.json`) fro
 
 Saving `~/.champ/providers.json` or `~/.champ/config.yaml` triggers automatic hot reload in VS Code via `ConfigWatcher`. Both the Ink TUI **Settings** screen and the VS Code webview **Settings** panel are generated from the shared `SETTINGS_REGISTRY` (`src/config/settings-registry.ts`) with consistent categories, validation, and restart indicators.
 
+### Recommended vs advanced providers
+
+| Tier | Kinds | Use when |
+|------|-------|----------|
+| **Recommended (default SKU)** | `ollama`, `openai-compatible` (vLLM, LM Studio, MLX, …) | Local-first, air-gapped, or single extra OpenAI-compatible server |
+| **Advanced (opt-in)** | `anthropic`, `openai`, `gemini`, `llama.cpp`, `vllm` | Escalation to a named cloud or dedicated inference stack |
+
+`champ setup` defaults to **Ollama** with separate task assignments for chat/coding and **`embedding`** (`nomic-embed-text`). Cloud keys use keyring refs — never plaintext in JSON/YAML. Product positioning: [LOCAL_CHAMP.md](LOCAL_CHAMP.md), [SECURITY_POSITIONING.md](SECURITY_POSITIONING.md).
+
 ### Selecting a model
 
 Add or refresh an endpoint with `champ setup` / `champ provider discover <id>`, then list the selectable ids:

@@ -63,6 +63,8 @@ export interface SessionCheckpoint {
   label: string;
   /** Summary of the elided messages, if one was recorded. */
   summary?: string;
+  /** Optional linked CliCheckpointManager snapshot id for disk restore. */
+  fileCheckpointId?: string;
 }
 
 /** `replay()` result: history already bounded by the newest checkpoint. */
@@ -542,7 +544,12 @@ export class SessionLog {
    * re-summarising; without one, pre-checkpoint turns are simply elided.
    */
   async markCheckpoint(
-    init: { label?: string; summary?: string; upTo?: number } = {},
+    init: {
+      label?: string;
+      summary?: string;
+      upTo?: number;
+      fileCheckpointId?: string;
+    } = {},
   ): Promise<SessionCheckpoint> {
     const upTo =
       init.upTo === undefined
@@ -557,6 +564,7 @@ export class SessionLog {
         "summary",
         init.summary === undefined ? undefined : redactText(init.summary),
       ),
+      ...optional("fileCheckpointId", init.fileCheckpointId),
     };
     const record: CheckpointRecord = {
       v: FILE_VERSION,

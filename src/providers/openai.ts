@@ -120,7 +120,7 @@ export class OpenAIProvider implements LLMProvider {
           top_p: options?.topP ?? this.config.topP,
           tools: tools as never,
         },
-        { signal: options?.abortSignal },
+        options?.abortSignal ? { signal: options.abortSignal } : undefined,
       );
 
       if (

@@ -95,6 +95,17 @@ export class PolicyEngine {
     this.invalidRules = invalid;
   }
 
+  /** Return a copy of this engine with additional session-scoped rules appended. */
+  withSessionRules(rules: PolicyRule[]): PolicyEngine {
+    if (rules.length === 0) return this;
+    return new PolicyEngine({
+      managed: this.layers.managed,
+      user: this.layers.user,
+      project: this.layers.project,
+      session: [...this.layers.session, ...rules],
+    });
+  }
+
   evaluate(
     subject: PolicySubject,
     options: PolicyEvaluationOptions = {},

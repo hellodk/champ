@@ -20,10 +20,11 @@ import { PolicyEngine } from "../policy/engine";
 import { terminalOutputBuffer } from "../agent/terminal-output-buffer";
 import { checkGitSafety } from "../safety/git-safety";
 import { safeCwd } from "../utils/safe-cwd";
+import { getTerminalJobManager } from "../safety/terminal-job-manager";
 
 const DEFAULT_TIMEOUT_MS = 30_000;
 const MAX_OUTPUT_BYTES = 15_000;
-const ENV_ALLOWLIST = ["PATH", "LANG", "LC_ALL", "TMPDIR"];
+const ENV_ALLOWLIST = ["PATH", "HOME", "LANG", "LC_ALL", "TMPDIR"];
 
 const sandbox = new CommandSandbox();
 let advancedSandbox: AdvancedCommandSandbox | undefined;
@@ -56,6 +57,20 @@ export const runTerminalTool: Tool = {
       timeout: {
         type: "number",
         description: "Timeout in milliseconds (default 30000)",
+      },
+      background: {
+        type: "boolean",
+        description:
+          "Run without waiting for completion; returns a job id to tail with read_terminal_job.",
+      },
+      jobId: {
+        type: "string",
+        description: "Optional stable id for a background job.",
+      },
+      detach: {
+        type: "boolean",
+        description:
+          "Alias for background — ignore turn abort and keep the process running.",
       },
     },
     required: ["command"],
@@ -162,6 +177,46 @@ export const runTerminalTool: Tool = {
     const cwd = fs.existsSync(context.workspaceRoot)
       ? context.workspaceRoot
       : safeCwd();
+
+    const runInBackground =
+      args.background === true ||
+      args.detach === true ||
+      (typeof args.background === "string" && args.background === "true");
+    if (runInBackground) {
+      try {
+        const job = getTerminalJobManager().start({
+          workspaceRoot: context.workspaceRoot,
+          command,
+          cwd,
+          jobId: typeof args.jobId === "string" ? args.jobId.trim() : undefined,
+          envAllowlist: ENV_ALLOWLIST,
+          extraEnv: { TERM: "dumb" },
+        });
+        context.auditLog?.record(
+          "terminal_run",
+          `tool=run_terminal_cmd background=true jobId=${job.id} pid=${job.pid ?? "null"}`,
+        );
+        return {
+          success: true,
+          output: [
+            `Background job started: ${job.id}`,
+            `PID: ${job.pid ?? "unknown"}`,
+            `Log: ${job.logPath}`,
+            "Use read_terminal_job to tail output or list_terminal_jobs to inspect status.",
+          ].join("\n"),
+          metadata: {
+            exitCode: 0,
+            isolation: { backgroundJobId: job.id, pid: job.pid },
+          },
+        };
+      } catch (err) {
+        const message = err instanceof Error ? err.message : String(err);
+        return {
+          success: false,
+          output: `Failed to start background job: ${message}`,
+        };
+      }
+    }
 
     const result = await (
       context.executionBackend ?? getDefaultBackend()

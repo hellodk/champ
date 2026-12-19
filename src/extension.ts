@@ -29,6 +29,7 @@ import { createFileTool } from "./tools/create-file";
 import { deleteFileTool } from "./tools/delete-file";
 import { listDirectoryTool } from "./tools/list-directory";
 import { runTerminalTool } from "./tools/run-terminal";
+import { terminalJobTools } from "./tools/terminal-jobs";
 import { grepSearchTool } from "./tools/grep-search";
 import { fileSearchTool } from "./tools/file-search";
 import { createFetchUrlTool } from "./tools/fetch-url";
@@ -99,8 +100,12 @@ import { generateDiagramTool } from "./tools/generate-diagram";
 import { generateDocTool } from "./tools/generate-doc";
 import { remoteRunTerminalTool } from "./tools/remote-run-terminal";
 import { createCodebaseSearchTool } from "./tools/codebase-search";
+import { createVscodeLspTools } from "./lsp/vscode-lsp-tools";
 import { gitTool } from "./tools/git-tool";
 import { createDelegateTaskTool } from "./tools/delegate-task";
+import { todoWriteTool } from "./tools/todo-write";
+import { askUserTool } from "./tools/ask-user";
+import { fetchRulesTool } from "./tools/fetch-rules";
 // Lazy-loaded: IndexingService, MultiAgentRunner (dynamic import() in handlers)
 import type { IndexingService } from "./indexing/indexing-service";
 import { executeIndexWorkspaceCommand } from "./indexing/index-workspace-command";
@@ -346,6 +351,9 @@ export async function activate(
   toolRegistry.register(deleteFileTool);
   toolRegistry.register(listDirectoryTool);
   toolRegistry.register(runTerminalTool);
+  for (const jobTool of terminalJobTools) {
+    toolRegistry.register(jobTool);
+  }
   toolRegistry.register(grepSearchTool);
   toolRegistry.register(fileSearchTool);
   toolRegistry.register(generateDiagramTool);
@@ -363,6 +371,12 @@ export async function activate(
   toolRegistry.register(
     createCodebaseSearchTool(() => indexingService ?? null),
   );
+  for (const lspTool of createVscodeLspTools()) {
+    toolRegistry.register(lspTool);
+  }
+  toolRegistry.register(todoWriteTool);
+  toolRegistry.register(askUserTool);
+  toolRegistry.register(fetchRulesTool);
   toolRegistry.register(gitTool);
   // delegate_task: spawn a scoped sub-agent via the live agent controller.
   const delegateMemoryStore = new Map<string, unknown>();
@@ -372,14 +386,32 @@ export async function activate(
     subscribe: async () => ({ status: "timeout" as const }),
     hasChannel: () => false,
   };
+  const buildExtensionSubAgent = (childOptions?: {
+    model?: string;
+    excludeTools?: string[];
+  }): import("./tools/delegate-task").SubAgentController => ({
+    processMessage: (messages, options) => {
+      const parent = agentControllerRef.current!;
+      const runner = parent.createChildController
+        ? parent.createChildController(childOptions)
+        : parent;
+      return runner.processMessage(messages as string, options as never);
+    },
+    createChildController: (nested) =>
+      buildExtensionSubAgent(nested ?? childOptions),
+  });
   toolRegistry.register(
     createDelegateTaskTool(
       {
-        processMessage: (messages, options) =>
-          agentControllerRef.current!.processMessage(
-            messages as string,
-            options as never,
-          ),
+        processMessage: (messages, options) => {
+          const parent = agentControllerRef.current!;
+          const runner = parent.createChildController
+            ? parent.createChildController()
+            : parent;
+          return runner.processMessage(messages as string, options as never);
+        },
+        createChildController: (childOptions) =>
+          buildExtensionSubAgent(childOptions),
       },
       delegateMemory,
     ),
@@ -488,6 +520,8 @@ export async function activate(
     toolRegistry,
     workspaceRoot,
   );
+  agentController.setProactiveCompactionRatio(0.85);
+  agentController.setDynamicToolOutputBudget(true);
   agentControllerRef.current = agentController;
 
   const syncActiveRules = (target?: AgentController): void => {

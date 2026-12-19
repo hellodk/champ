@@ -73,14 +73,14 @@ describe("TUI responsive breakpoints & information hierarchy (#340, #357)", () =
           railColor="cyan"
           placeholder="type a message"
           lines={[]}
-          badge="Agent"
+          badge="Auto"
           busy={false}
           queuedCount={0}
           hint={chatHint(false, columns)}
           columns={columns}
         />,
       );
-      expect(composer.lastFrame() ?? "").toContain("Agent");
+      expect(composer.lastFrame() ?? "").toContain("Auto");
       composer.unmount();
     }
   });
@@ -141,20 +141,26 @@ describe("TUI responsive breakpoints & information hierarchy (#340, #357)", () =
     const agents = render(
       <AgentsScreen
         palette={noColor}
-        tasks={[
+        panelRows={[
           {
-            id: "t1",
-            sessionId: "s1",
-            label: "Build",
-            status: "running",
-            createdAt: "2026-12-07T00:00:00Z",
+            kind: "turn",
+            task: {
+              id: "t1",
+              sessionId: "s1",
+              label: "Build",
+              status: "running",
+              createdAt: "2026-12-07T00:00:00Z",
+            },
           },
           {
-            id: "t2",
-            sessionId: "s1",
-            label: "Lint",
-            status: "failed",
-            createdAt: "2026-12-07T00:00:00Z",
+            kind: "turn",
+            task: {
+              id: "t2",
+              sessionId: "s1",
+              label: "Lint",
+              status: "failed",
+              createdAt: "2026-12-07T00:00:00Z",
+            },
           },
         ]}
         taskCursor={1}
@@ -167,8 +173,8 @@ describe("TUI responsive breakpoints & information hierarchy (#340, #357)", () =
     );
     const agentsFrame = agents.lastFrame() ?? "";
     agents.unmount();
-    expect(agentsFrame).toContain("Build [running]");
-    expect(agentsFrame).toContain("▸ ✗ Lint [failed]");
+    expect(agentsFrame).toContain("[turn] Build [running]");
+    expect(agentsFrame).toContain("▸ ✗ [turn] Lint [failed]");
     expect(agentsFrame).not.toMatch(/\u001b\[[0-9;]*m/);
 
     const mcp = render(
@@ -214,7 +220,7 @@ describe("TUI responsive breakpoints & information hierarchy (#340, #357)", () =
               "first line 日本語 🚀 " + "x".repeat(120),
               "second line " + "y".repeat(120),
             ]}
-            badge="Agent"
+            badge="Auto"
             busy
             queuedCount={2}
             hint={chatHint(true, columns)}
@@ -387,13 +393,16 @@ describe("TUI responsive breakpoints & information hierarchy (#340, #357)", () =
       const agentsDefault = render(
         <AgentsScreen
           palette={palette}
-          tasks={[
+          panelRows={[
             {
-              id: "task_raw_id_99",
-              sessionId: "sess_raw_id_88",
-              label: "Audit workspace",
-              status: "done",
-              createdAt: "2026-12-07T00:00:00Z",
+              kind: "turn",
+              task: {
+                id: "task_raw_id_99",
+                sessionId: "sess_raw_id_88",
+                label: "Audit workspace",
+                status: "done",
+                createdAt: "2026-12-07T00:00:00Z",
+              },
             },
           ]}
           taskCursor={0}
@@ -413,13 +422,16 @@ describe("TUI responsive breakpoints & information hierarchy (#340, #357)", () =
       const agentsDetail = render(
         <AgentsScreen
           palette={palette}
-          tasks={[
+          panelRows={[
             {
-              id: "task_raw_id_99",
-              sessionId: "sess_raw_id_88",
-              label: "Audit workspace",
-              status: "done",
-              createdAt: "2026-12-07T00:00:00Z",
+              kind: "turn",
+              task: {
+                id: "task_raw_id_99",
+                sessionId: "sess_raw_id_88",
+                label: "Audit workspace",
+                status: "done",
+                createdAt: "2026-12-07T00:00:00Z",
+              },
             },
           ]}
           taskCursor={0}

@@ -126,6 +126,16 @@ gh secret set RELEASE_SIGNING_KEY < /tmp/champ-release-signing.pem
 
 Set `CHAMP_REQUIRE_OS_ISOLATION=1` (see `deploy/fleet.env.example`) in CI and managed fleets. `run_terminal_cmd` then fails closed when verified bubblewrap isolation is unavailable instead of silently using the local backend.
 
+### Command isolation by platform
+
+| Platform | Default backend | OS-level isolation | `CHAMP_REQUIRE_OS_ISOLATION=1` |
+|----------|-----------------|--------------------|--------------------------------|
+| **Linux** | Denylist sandbox + timeouts | Bubblewrap when `bwrap` is installed and verified | Fails closed if bubblewrap is missing or fails verification |
+| **macOS** | Denylist sandbox + timeouts | Not available today (policy + approval only) | Treat as unavailable; commands use the local backend unless you disable the env flag |
+| **Windows** | Denylist sandbox + timeouts (`cmd.exe` / PowerShell) | Not available today | Same as macOS — no bubblewrap equivalent in the default stack |
+
+OS isolation constrains **tool** subprocess I/O and network where supported; it does **not** block HTTP to LLM endpoints in `providers.json`. See [SECURITY_POSITIONING.md](SECURITY_POSITIONING.md) for how this compares to other agents.
+
 ### Observability artifacts
 
 `deploy/prometheus/rules.yml` is the portable alert rule set (Watchdog, `champ_up == 0`, error rate and p99 latency). `deploy/k8s/servicemonitor.yaml` and `deploy/k8s/prometheusrule.yaml` wrap the same rules for Prometheus Operator. All three use the `/metrics` names emitted by `MetricsCollector.toPrometheus()`; standalone and docker-compose deployments can scrape the same endpoint with a static target.

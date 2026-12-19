@@ -105,10 +105,22 @@ export function parseMouseScrollDelta(
   return delta;
 }
 
+const MODE_BADGE_LABELS: Record<string, string> = {
+  agent: "Auto",
+  ask: "Ask",
+  manual: "Manual",
+  plan: "Plan",
+  composer: "Composer",
+};
+
+/** User-visible routing mode label (no “Agent” in the TUI chrome). */
 export function formatModeBadge(mode: string): string {
-  const trimmed = mode.trim();
-  if (!trimmed) return "Agent";
-  return trimmed.charAt(0).toUpperCase() + trimmed.slice(1).toLowerCase();
+  const key = mode.trim().toLowerCase();
+  if (!key) return MODE_BADGE_LABELS.agent;
+  return (
+    MODE_BADGE_LABELS[key] ??
+    key.charAt(0).toUpperCase() + key.slice(1).toLowerCase()
+  );
 }
 
 export function computeChangedFilesFromToolRecords(

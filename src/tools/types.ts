@@ -57,6 +57,20 @@ export interface ToolExecutionContext {
    * mutation. A missing callback means no automatic checkpoint is taken.
    */
   onBeforeMutation?: (paths: string[]) => Promise<void>;
+  /** Current nested sub-agent delegation depth (0 for top-level agent). */
+  delegationDepth?: number;
+  /** Optional interactive clarification callback for ask_user. */
+  askUser?: (question: string, choices?: string[]) => Promise<string | null>;
+  /** Optional RulesEngine reference for fetch_rules. */
+  rulesEngine?: import("../rules/rules-engine").RulesEngine;
+  /** Optional plan update emitter for todo_write. */
+  onPlanUpdate?: (
+    steps: Array<{
+      id: string;
+      text: string;
+      status: "pending" | "active" | "done" | "blocked";
+    }>,
+  ) => void;
 }
 
 /**

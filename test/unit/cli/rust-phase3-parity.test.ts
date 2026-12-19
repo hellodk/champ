@@ -1,0 +1,40 @@
+import { describe, expect, it } from "vitest";
+import { readFileSync } from "node:fs";
+import { resolve } from "node:path";
+
+const root = resolve(process.cwd());
+
+describe("Rust CLI Phase 3 (TS deprecation)", () => {
+  it("deprecation plan marks phase 3 complete and npm bin is champ-ts", () => {
+    const plan = readFileSync(
+      resolve(root, "docs/DEPRECATE_TS_CLI.md"),
+      "utf8",
+    );
+    expect(plan).toMatch(
+      /Phase 3 — Deprecate[\s\S]*install_rust_from_github_release/,
+    );
+    const pkg = JSON.parse(
+      readFileSync(resolve(root, "package.json"), "utf8"),
+    ) as { bin?: Record<string, string> };
+    expect(pkg.bin?.["champ-ts"]).toBe("dist/cli.js");
+    expect(pkg.bin?.champ).toBeUndefined();
+  });
+
+  it("install.sh defaults to Rust release binary without Node", () => {
+    const installer = readFileSync(resolve(root, "scripts/install.sh"), "utf8");
+    expect(installer).toMatch(/install_rust_from_github_release/);
+    expect(installer).toMatch(/CHAMP_INSTALL_TS/);
+    expect(installer).toMatch(/champ-ts/);
+    expect(installer).toMatch(/no Node required/i);
+  });
+
+  it("release workflow publishes per-target Rust archives", () => {
+    const wf = readFileSync(
+      resolve(root, ".github/workflows/release.yml"),
+      "utf8",
+    );
+    expect(wf).toMatch(/rust-binaries/);
+    expect(wf).toMatch(/package-rust-release\.sh/);
+    expect(wf).toMatch(/x86_64-unknown-linux-gnu/);
+  });
+});

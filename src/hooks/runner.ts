@@ -15,6 +15,14 @@ import type {
 const HOOK_TIMEOUT_MS = 5_000;
 const HOOK_DENY_EXIT = 2;
 
+const VALID_HOOK_EVENTS = new Set<HookEvent>([
+  "PreToolUse",
+  "PostToolUse",
+  "SessionStart",
+  "UserPromptSubmit",
+  "Stop",
+]);
+
 function parseHooksFile(filePath: string): HookDefinition[] {
   try {
     const raw = fs.readFileSync(filePath, "utf8");
@@ -22,9 +30,7 @@ function parseHooksFile(filePath: string): HookDefinition[] {
     if (!parsed || !Array.isArray(parsed.hooks)) return [];
     return parsed.hooks.filter(
       (h): h is HookDefinition =>
-        !!h &&
-        typeof h.command === "string" &&
-        (h.event === "PreToolUse" || h.event === "PostToolUse"),
+        !!h && typeof h.command === "string" && VALID_HOOK_EVENTS.has(h.event),
     );
   } catch {
     return [];
@@ -36,6 +42,35 @@ export function loadHookDefinitions(workspaceRoot: string): HookDefinition[] {
   const userFile = path.join(home, ".champ", "hooks.json");
   const projectFile = path.join(workspaceRoot, ".champ", "hooks.json");
   return [...parseHooksFile(userFile), ...parseHooksFile(projectFile)];
+}
+
+function parseHookStdout(stdout: string): Partial<HookRunResult> {
+  const trimmed = stdout.trim();
+  if (!trimmed.startsWith("{")) return {};
+  try {
+    const parsed = JSON.parse(trimmed) as {
+      blocked?: unknown;
+      additionalContext?: unknown;
+      updatedArgs?: unknown;
+    };
+    if (!parsed || typeof parsed !== "object") return {};
+    return {
+      ...(typeof parsed.blocked === "string" && parsed.blocked.trim()
+        ? { blocked: parsed.blocked.trim() }
+        : {}),
+      ...(typeof parsed.additionalContext === "string" &&
+      parsed.additionalContext.trim()
+        ? { additionalContext: parsed.additionalContext.trim() }
+        : {}),
+      ...(parsed.updatedArgs &&
+      typeof parsed.updatedArgs === "object" &&
+      !Array.isArray(parsed.updatedArgs)
+        ? { updatedArgs: parsed.updatedArgs as Record<string, unknown> }
+        : {}),
+    };
+  } catch {
+    return {};
+  }
 }
 
 function runHookCommand(
@@ -54,7 +89,11 @@ function runHookCommand(
       resolve({ blocked: `Hook timed out after ${HOOK_TIMEOUT_MS}ms` });
     }, HOOK_TIMEOUT_MS);
 
+    let stdout = "";
     let stderr = "";
+    child.stdout?.on("data", (chunk: Buffer) => {
+      stdout += chunk.toString();
+    });
     child.stderr?.on("data", (chunk: Buffer) => {
       stderr += chunk.toString();
     });
@@ -66,12 +105,14 @@ function runHookCommand(
 
     child.on("close", (code) => {
       clearTimeout(timer);
+      const parsed = parseHookStdout(stdout);
       if (code === HOOK_DENY_EXIT) {
-        const reason = stderr.trim() || "Hook denied this tool call.";
+        const reason =
+          parsed.blocked || stderr.trim() || "Hook denied this tool call.";
         resolve({ blocked: reason });
         return;
       }
-      resolve({});
+      resolve(parsed);
     });
 
     child.stdin?.on("error", () => undefined);
@@ -93,9 +134,21 @@ export async function runHooks(
     (d) => d.event === event,
   );
   const full: HookPayload = { ...payload, event };
+  const contexts: string[] = [];
+  let updatedArgs: Record<string, unknown> | undefined;
   for (const def of defs) {
-    const result = await runHookCommand(def.command, def.args, full);
+    const result = await runHookCommand(def.command, def.args, {
+      ...full,
+      args: updatedArgs ? { ...full.args, ...updatedArgs } : full.args,
+    });
     if (result.blocked) return result;
+    if (result.additionalContext) contexts.push(result.additionalContext);
+    if (result.updatedArgs) {
+      updatedArgs = { ...(updatedArgs ?? {}), ...result.updatedArgs };
+    }
   }
-  return {};
+  return {
+    ...(contexts.length > 0 ? { additionalContext: contexts.join("\n") } : {}),
+    ...(updatedArgs ? { updatedArgs } : {}),
+  };
 }

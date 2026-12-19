@@ -105,22 +105,37 @@ export class ClaudeProvider implements LLMProvider {
 
     try {
       const { system, claudeMessages } = this.convertMessages(messages);
-      const claudeTools = options?.tools?.map((t) => ({
+      const claudeTools = options?.tools?.map((t, idx, arr) => ({
         name: t.name,
         description: t.description,
         input_schema: t.parameters as unknown as Record<string, unknown>,
+        ...(idx === arr.length - 1
+          ? { cache_control: { type: "ephemeral" as const } }
+          : {}),
       }));
+      const systemBlocks = system
+        ? [
+            {
+              type: "text" as const,
+              text: system,
+              cache_control: { type: "ephemeral" as const },
+            },
+          ]
+        : undefined;
 
-      const stream = await this.client.messages.create({
-        model: this.config.model,
-        max_tokens: options?.maxTokens ?? this.config.maxTokens,
-        temperature: options?.temperature ?? this.config.temperature,
-        top_p: options?.topP ?? this.config.topP,
-        system: system || undefined,
-        messages: claudeMessages as never,
-        tools: claudeTools as never,
-        stream: true,
-      });
+      const stream = await this.client.messages.create(
+        {
+          model: this.config.model,
+          max_tokens: options?.maxTokens ?? this.config.maxTokens,
+          temperature: options?.temperature ?? this.config.temperature,
+          top_p: options?.topP ?? this.config.topP,
+          system: systemBlocks as never,
+          messages: claudeMessages as never,
+          tools: claudeTools as never,
+          stream: true,
+        },
+        options?.abortSignal ? { signal: options.abortSignal } : undefined,
+      );
 
       // Guard against mocked/undefined responses in test environments.
       if (
@@ -291,17 +306,49 @@ export class ClaudeProvider implements LLMProvider {
       }
 
       if (msg.role === "tool") {
-        // Tool results are attached to the next user turn in Claude's format.
-        claudeMessages.push({
-          role: "user",
-          content: [
-            {
-              type: "tool_result",
-              tool_use_id: msg.toolCallId,
-              content: typeof msg.content === "string" ? msg.content : "",
-            },
-          ],
-        });
+        // Extract tool_result blocks whether content is string or ContentBlock[],
+        // and merge consecutive tool results into a single user message per Anthropic API rules.
+        const blocks: Array<{
+          type: "tool_result";
+          tool_use_id: string | undefined;
+          content: string;
+          is_error?: boolean;
+        }> = [];
+        if (typeof msg.content === "string") {
+          blocks.push({
+            type: "tool_result",
+            tool_use_id: msg.toolCallId,
+            content: msg.content,
+          });
+        } else {
+          for (const block of msg.content) {
+            if (block.type === "tool_result") {
+              blocks.push({
+                type: "tool_result",
+                tool_use_id: block.toolUseId ?? msg.toolCallId,
+                content: block.content,
+                ...(block.isError !== undefined
+                  ? { is_error: block.isError }
+                  : {}),
+              });
+            } else if (block.type === "text") {
+              blocks.push({
+                type: "tool_result",
+                tool_use_id: msg.toolCallId,
+                content: block.text,
+              });
+            }
+          }
+        }
+        const prev = claudeMessages[claudeMessages.length - 1];
+        if (prev && prev.role === "user" && Array.isArray(prev.content)) {
+          prev.content.push(...blocks);
+        } else {
+          claudeMessages.push({
+            role: "user",
+            content: blocks,
+          });
+        }
         continue;
       }
 

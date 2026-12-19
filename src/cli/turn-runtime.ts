@@ -97,6 +97,7 @@ export interface ExecuteTurnOptions {
   headless?: boolean;
   budget?: BudgetEnforcer;
   policy?: PolicyEngine;
+  sessionPolicy?: import("../policy/engine").PolicyRule[];
   permissionProfile?: import("../policy/profiles").PermissionProfile;
   onTurnEnd?: () => Promise<void>;
   /** Snapshot paths before mutating tools write. */
@@ -104,6 +105,9 @@ export interface ExecuteTurnOptions {
   correlation?: Partial<ExecutionCorrelation>;
   /** Suppress synthetic "Using `tool`…" text deltas when structured activity UI is active. */
   suppressToolNarration?: boolean;
+  rulesEngine?: import("../rules/rules-engine").RulesEngine;
+  askUser?: import("../tools/types").ToolExecutionContext["askUser"];
+  onPlanUpdate?: import("../tools/types").ToolExecutionContext["onPlanUpdate"];
 }
 
 /** Additive outcome classification; exit codes are derived from this. */
@@ -208,11 +212,15 @@ export async function executeTurn({
   headless,
   budget,
   policy,
+  sessionPolicy,
   permissionProfile,
   onTurnEnd,
   onBeforeMutation,
   correlation: initialCorrelation,
   suppressToolNarration,
+  rulesEngine,
+  askUser,
+  onPlanUpdate,
 }: ExecuteTurnOptions): Promise<TurnOutcome> {
   const correlation = createExecutionCorrelation(initialCorrelation);
   const turnKey = ++turnSequence;
@@ -341,10 +349,14 @@ export async function executeTurn({
       headless,
       budget,
       policy,
+      sessionPolicy,
       permissionProfile,
       onBeforeMutation,
       correlation,
       suppressToolNarration,
+      rulesEngine,
+      askUser,
+      onPlanUpdate,
     } as import("../agent/agent-controller").ProcessMessageOptions);
     const sanitizedText = sanitizeChatbotBoilerplate(result.text ?? "");
     if (!sawText && sanitizedText) events.onText?.(sanitizedText);
