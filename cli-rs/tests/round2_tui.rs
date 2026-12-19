@@ -1,0 +1,683 @@
+#![cfg(feature = "tui")]
+
+use std::io::Cursor;
+use std::path::PathBuf;
+use std::sync::atomic::AtomicBool;
+use std::sync::{mpsc, Arc};
+
+use champ_cli_rs::agent::llm::LlmEndpoint;
+use champ_cli_rs::agent::providers::{detect_capabilities, ProviderKind};
+use champ_cli_rs::agent::tool_preview::ApprovalRequest;
+use champ_cli_rs::agent::AgentRuntimeContext;
+use champ_cli_rs::lsp_manager::LspServerStatus;
+use champ_cli_rs::mcp_client::McpServerStatus;
+use champ_cli_rs::tui::render::{draw_ui, wrapped_line_count};
+use champ_cli_rs::tui::state::{
+    format_lsp_details, format_lsp_summary, format_mcp_summary, tail_chars, ModelChoiceInfo,
+    OverlayModal, SessionRow, TranscriptKind, TuiState, TuiTheme, WorkerCmd, WorkerEvent,
+};
+use champ_cli_rs::tui::worker::{repl_prompt_approval, repl_prompt_ask_user};
+use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+use ratatui::backend::TestBackend;
+use ratatui::text::Line;
+use ratatui::Terminal;
+
+fn temp_ws(name: &str) -> PathBuf {
+    let ws = std::env::temp_dir().join(format!("champ-r2-tui-{name}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&ws);
+    std::fs::create_dir_all(&ws).unwrap();
+    ws
+}
+
+async fn make_state(ws: &std::path::Path) -> TuiState {
+    let ep = LlmEndpoint {
+        id: "ep-main".into(),
+        name: "Ollama".into(),
+        kind: ProviderKind::Ollama,
+        base_url: "http://127.0.0.1:11434".into(),
+        model: "llama3.2".into(),
+        api_key: None,
+        capabilities: detect_capabilities(ProviderKind::Ollama, "llama3.2", None),
+    };
+    let ctx = AgentRuntimeContext::new(ws, ep, false, false).await;
+    let mut st = TuiState::new(ws, &ctx, TuiTheme::Dark);
+    st.modal = OverlayModal::None;
+    st
+}
+
+fn buffer_text(term: &Terminal<TestBackend>) -> String {
+    let buf = term.backend().buffer();
+    let mut s = String::new();
+    for y in 0..buf.area.height {
+        for x in 0..buf.area.width {
+            s.push_str(buf[(x, y)].symbol());
+        }
+        s.push('\n');
+    }
+    s
+}
+
+#[tokio::test]
+async fn wrapped_transcript_scroll_and_empty_line_prefixes() {
+    let ws = temp_ws("wrap-scroll");
+    let mut st = make_state(&ws).await;
+    st.transcript.clear();
+
+    // Empty item and multi-line item with blank interior line
+    st.push_item(TranscriptKind::User, "");
+    st.push_item(TranscriptKind::Assistant, "alpha\n\nomega");
+    let long_msg = "word ".repeat(35);
+    st.push_item(TranscriptKind::User, long_msg.trim());
+
+    let lines = vec![
+        Line::raw("You: "),
+        Line::raw(""),
+        Line::raw("Champ: alpha"),
+        Line::raw(""),
+        Line::raw("  omega"),
+        Line::raw(""),
+        Line::raw(format!("You: {}", long_msg.trim())),
+        Line::raw(""),
+    ];
+    let wrapped = wrapped_line_count(&lines, 40);
+    assert!(wrapped > lines.len(), "expected wrapped rows ({wrapped}) > logical lines ({})", lines.len());
+
+    let mut term = Terminal::new(TestBackend::new(44, 14)).unwrap();
+    term.draw(|f| draw_ui(f, &st)).unwrap();
+    let bottom_view = buffer_text(&term);
+    assert!(bottom_view.contains("word word"));
+
+    // Scroll up past top should clamp safely and reveal earlier lines with prefixes
+    st.scroll_from_bottom = u16::MAX;
+    term.draw(|f| draw_ui(f, &st)).unwrap();
+    let top_view = buffer_text(&term);
+    assert!(top_view.contains("You:"), "empty user item must keep speaker prefix");
+    assert!(top_view.contains("Champ: alpha"));
+    assert!(top_view.contains("omega"), "top_view=\n{top_view}");
+
+    let _ = std::fs::remove_dir_all(&ws);
+}
+
+#[tokio::test]
+async fn slash_finished_does_not_clear_busy_and_mutating_slash_blocked_when_busy() {
+    let ws = temp_ws("slash-busy");
+    let mut st = make_state(&ws).await;
+    let (tx, rx) = mpsc::channel();
+    let abort = Arc::new(AtomicBool::new(false));
+
+    st.submit_text("run long task", &tx, &abort);
+    assert!(st.busy);
+    let _ = rx.try_recv().unwrap();
+
+    st.apply_worker_event(WorkerEvent::Delta("partial ".into()));
+    st.apply_worker_event(WorkerEvent::SlashFinished {
+        provider: "ollama".into(),
+        model: "llama3.2".into(),
+        context_window: 128_000,
+        tokens_est: 42,
+        mode_label: "supervised".into(),
+        route_label: String::new(),
+    });
+    assert!(st.busy, "SlashFinished must never clear active turn busy flag");
+    assert_eq!(st.streaming_buf, "partial ");
+
+    for cmd in [
+        "/compact",
+        "/rewind",
+        "/session s1",
+        "/model qwen2.5",
+        "/mode autonomous",
+        "/skill deploy",
+    ] {
+        st.submit_text(cmd, &tx, &abort);
+        assert!(
+            rx.try_recv().is_err(),
+            "mutating command {cmd} must not dispatch while busy"
+        );
+    }
+    let blocked_notices = st
+        .transcript
+        .iter()
+        .filter(|t| t.kind == TranscriptKind::System && t.text.contains("while a turn is active"))
+        .count();
+    assert_eq!(blocked_notices, 6);
+
+    // Non-mutating /help still dispatches cleanly
+    st.submit_text("/help", &tx, &abort);
+    assert!(matches!(rx.try_recv().unwrap(), WorkerCmd::Slash(s) if s == "/help"));
+
+    let _ = std::fs::remove_dir_all(&ws);
+}
+
+#[tokio::test]
+async fn turn_finished_preserves_streamed_text_and_error_or_cancel_message() {
+    let ws = temp_ws("turn-finish-drop");
+    let mut st = make_state(&ws).await;
+
+    st.busy = true;
+    st.apply_worker_event(WorkerEvent::Delta("partial output before crash".into()));
+    st.apply_worker_event(WorkerEvent::TurnFinished {
+        ok: false,
+        cancelled: false,
+        message: "HTTP 502 upstream failure".into(),
+        provider: "ollama".into(),
+        model: "llama3.2".into(),
+        context_window: 128_000,
+        tokens_est: 50,
+        mode_label: "supervised".into(),
+        route_label: String::new(),
+    });
+    assert!(!st.busy);
+    assert!(st
+        .transcript
+        .iter()
+        .any(|t| t.kind == TranscriptKind::Assistant && t.text == "partial output before crash"));
+    assert!(st
+        .transcript
+        .iter()
+        .any(|t| t.kind == TranscriptKind::Error && t.text == "HTTP 502 upstream failure"));
+
+    st.busy = true;
+    st.apply_worker_event(WorkerEvent::Delta("streamed before abort".into()));
+    st.apply_worker_event(WorkerEvent::TurnFinished {
+        ok: false,
+        cancelled: true,
+        message: "Turn cancelled.".into(),
+        provider: "ollama".into(),
+        model: "llama3.2".into(),
+        context_window: 128_000,
+        tokens_est: 55,
+        mode_label: "supervised".into(),
+        route_label: String::new(),
+    });
+    assert!(st
+        .transcript
+        .iter()
+        .any(|t| t.kind == TranscriptKind::Assistant && t.text == "streamed before abort"));
+    assert!(st
+        .transcript
+        .iter()
+        .any(|t| t.kind == TranscriptKind::System && t.text == "Turn cancelled."));
+
+    let _ = std::fs::remove_dir_all(&ws);
+}
+
+#[test]
+fn repl_prompt_helpers_handle_approval_and_ask_user() {
+    let req = ApprovalRequest::new(
+        "write_file",
+        &serde_json::json!({"path": "a.rs"}),
+        "supervised",
+        None,
+    );
+
+    let mut out = Vec::new();
+    assert_eq!(
+        repl_prompt_approval(&req, &mut Cursor::new(b"y\n".as_slice()), &mut out),
+        (true, false)
+    );
+    assert_eq!(
+        repl_prompt_approval(&req, &mut Cursor::new(b"a\n".as_slice()), &mut out),
+        (true, true)
+    );
+    assert_eq!(
+        repl_prompt_approval(&req, &mut Cursor::new(b"n\n".as_slice()), &mut out),
+        (false, false)
+    );
+    assert_eq!(
+        repl_prompt_approval(&req, &mut Cursor::new(b"\n".as_slice()), &mut out),
+        (false, false)
+    );
+    assert_eq!(
+        repl_prompt_approval(&req, &mut Cursor::new(b"".as_slice()), &mut out),
+        (false, false)
+    );
+
+    let opts = vec!["optA".into(), "optB".into()];
+    assert_eq!(
+        repl_prompt_ask_user("Pick?", &opts, &mut Cursor::new(b"custom\n".as_slice()), &mut out),
+        Some("custom".into())
+    );
+    assert_eq!(
+        repl_prompt_ask_user("Pick?", &opts, &mut Cursor::new(b"\n".as_slice()), &mut out),
+        Some("optA".into())
+    );
+    assert_eq!(
+        repl_prompt_ask_user("Pick?", &[], &mut Cursor::new(b"\n".as_slice()), &mut out),
+        None
+    );
+    assert_eq!(
+        repl_prompt_ask_user("Pick?", &opts, &mut Cursor::new(b"".as_slice()), &mut out),
+        None
+    );
+}
+
+#[tokio::test]
+async fn scrollable_modals_and_searchable_model_picker() {
+    let ws = temp_ws("modals-filter");
+    let mut st = make_state(&ws).await;
+    let (tx, rx) = mpsc::channel();
+    let abort = Arc::new(AtomicBool::new(false));
+
+    st.model_infos = (0..30)
+        .map(|i| ModelChoiceInfo {
+            display: format!("ollama · model-{i:02}"),
+            provider: if i == 25 { "anthropic".into() } else { "ollama".into() },
+            model: if i == 0 {
+                "llama3.2".into()
+            } else {
+                format!("model-{i:02}")
+            },
+            detail_id: format!("ep-{i:02}"),
+        })
+        .collect();
+    st.available_sessions = (0..30)
+        .map(|i| SessionRow {
+            id: format!("sess-{i:02}"),
+            label: format!("sess-{i:02} · {i} msgs"),
+            messages: i,
+        })
+        .collect();
+
+    // ModelPicker scrolls to item 25 in a small viewport
+    st.modal = OverlayModal::ModelPicker {
+        cursor: 0,
+        filter: String::new(),
+    };
+    for _ in 0..25 {
+        st.handle_key(KeyEvent::from(KeyCode::Down), &tx, &abort);
+    }
+    let mut term = Terminal::new(TestBackend::new(90, 18)).unwrap();
+    term.draw(|f| draw_ui(f, &st)).unwrap();
+    let mp_buf = buffer_text(&term);
+    assert!(mp_buf.contains("[ep-25] model-25 (anthropic)"), "buf={mp_buf}");
+    assert!(mp_buf.contains("▶ "));
+
+    // Filter by endpoint id / provider / model and select
+    for c in "ep-25".chars() {
+        st.handle_key(KeyEvent::from(KeyCode::Char(c)), &tx, &abort);
+    }
+    term.draw(|f| draw_ui(f, &st)).unwrap();
+    let filtered_buf = buffer_text(&term);
+    assert!(filtered_buf.contains("[ep-25] model-25 (anthropic)"));
+    assert!(!filtered_buf.contains("[ep-01]"));
+
+    st.handle_key(KeyEvent::from(KeyCode::Enter), &tx, &abort);
+    assert_eq!(st.modal, OverlayModal::None);
+    assert!(
+        matches!(rx.try_recv().unwrap(), WorkerCmd::Slash(s) if s == "/model ep-25/model-25")
+    );
+
+    // Fallback when detail_id is empty -> provider/model
+    st.model_infos.push(ModelChoiceInfo {
+        display: "openai · gpt-4o".into(),
+        provider: "openai".into(),
+        model: "gpt-4o".into(),
+        detail_id: String::new(),
+    });
+    st.modal = OverlayModal::ModelPicker {
+        cursor: 0,
+        filter: "gpt-4o".into(),
+    };
+    st.handle_key(KeyEvent::from(KeyCode::Enter), &tx, &abort);
+    assert!(
+        matches!(rx.try_recv().unwrap(), WorkerCmd::Slash(s) if s == "/model openai/gpt-4o")
+    );
+
+    // Sessions modal scrolls to item 25 in small viewport
+    st.modal = OverlayModal::Sessions { cursor: 0 };
+    for _ in 0..25 {
+        st.handle_key(KeyEvent::from(KeyCode::Down), &tx, &abort);
+    }
+    term.draw(|f| draw_ui(f, &st)).unwrap();
+    let sess_buf = buffer_text(&term);
+    assert!(sess_buf.contains("sess-25"));
+
+    let _ = std::fs::remove_dir_all(&ws);
+}
+
+#[tokio::test]
+async fn live_lsp_mcp_sync_and_unshadowed_slash_commands() {
+    let ws = temp_ws("lsp-mcp-sync");
+    let mut st = make_state(&ws).await;
+    let (tx, rx) = mpsc::channel();
+    let abort = Arc::new(AtomicBool::new(false));
+
+    let mcp_stats = vec![
+        McpServerStatus {
+            name: "gh".into(),
+            transport: "stdio".into(),
+            connected: true,
+            tool_count: 5,
+            resource_count: 0,
+            prompt_count: 0,
+            error: None,
+        },
+        McpServerStatus {
+            name: "db".into(),
+            transport: "http".into(),
+            connected: false,
+            tool_count: 0,
+            resource_count: 0,
+            prompt_count: 0,
+            error: Some("conn refused".into()),
+        },
+    ];
+    let lsp_stats = vec![
+        LspServerStatus {
+            id: "rust".into(),
+            command: "rust-analyzer".into(),
+            running: true,
+            root: Some(".".into()),
+            diagnostics_files: 2,
+            error: None,
+        },
+        LspServerStatus {
+            id: "ts".into(),
+            command: "typescript-language-server".into(),
+            running: false,
+            root: None,
+            diagnostics_files: 0,
+            error: Some("not installed".into()),
+        },
+    ];
+
+    st.apply_worker_event(WorkerEvent::IntegrationsSync {
+        mcp_summary: format_mcp_summary(&mcp_stats),
+        lsp_summary: format_lsp_summary(&lsp_stats),
+        mcp_details: vec!["gh [stdio] connected (5 tools)".into()],
+        lsp_details: format_lsp_details(&lsp_stats),
+    });
+    assert_ne!(st.lsp_summary, "lazy");
+    assert_eq!(st.lsp_summary, "1/2 running (1 err)");
+    assert_eq!(st.mcp_summary, "1/2 connected (1 err)");
+
+    // /lsp and /mcp are no longer shadowed into only opening Integrations modal
+    st.submit_text("/lsp", &tx, &abort);
+    assert_eq!(st.modal, OverlayModal::None);
+    assert!(matches!(rx.try_recv().unwrap(), WorkerCmd::Slash(s) if s == "/lsp"));
+
+    st.submit_text("/mcp", &tx, &abort);
+    assert_eq!(st.modal, OverlayModal::None);
+    assert!(matches!(rx.try_recv().unwrap(), WorkerCmd::Slash(s) if s == "/mcp"));
+
+    // F4 opens Integrations modal with per-server rows and triggers SyncIntegrations
+    st.handle_key(KeyEvent::from(KeyCode::F(4)), &tx, &abort);
+    assert_eq!(st.modal, OverlayModal::Integrations);
+    assert!(matches!(rx.try_recv().unwrap(), WorkerCmd::SyncIntegrations));
+
+    let mut term = Terminal::new(TestBackend::new(100, 30)).unwrap();
+    term.draw(|f| draw_ui(f, &st)).unwrap();
+    let buf = buffer_text(&term);
+    assert!(buf.contains("1/2 running (1 err)"));
+    assert!(buf.contains("rust-analyzer"));
+    assert!(buf.contains("not installed"));
+
+    let _ = std::fs::remove_dir_all(&ws);
+}
+
+#[tokio::test]
+async fn multiline_history_paste_question_autocomplete_and_allowlist_separation() {
+    let ws = temp_ws("ux-details");
+    std::fs::create_dir_all(ws.join("src")).unwrap();
+    std::fs::write(ws.join("src/main.rs"), "fn main() {}\n").unwrap();
+
+    let ep = LlmEndpoint {
+        id: "ep-main".into(),
+        name: "Ollama".into(),
+        kind: ProviderKind::Ollama,
+        base_url: "http://127.0.0.1:11434".into(),
+        model: "llama3.2".into(),
+        api_key: None,
+        capabilities: detect_capabilities(ProviderKind::Ollama, "llama3.2", None),
+    };
+    let ctx = AgentRuntimeContext::new(&ws, ep, false, false).await;
+
+    let mut st = {
+        let _guard = champ_cli_rs::security::TEST_ENV_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let prev_trust = std::env::var("CHAMP_TRUST_WORKSPACE").ok();
+        std::env::set_var("CHAMP_TRUST_WORKSPACE", "1");
+        champ_cli_rs::allowlist::add_tool(&ws, "read_file").unwrap();
+        let mut st = TuiState::new(&ws, &ctx, TuiTheme::Dark);
+        st.modal = OverlayModal::None;
+        if let Some(v) = prev_trust {
+            std::env::set_var("CHAMP_TRUST_WORKSPACE", v);
+        } else {
+            std::env::remove_var("CHAMP_TRUST_WORKSPACE");
+        }
+        st
+    };
+    let (tx, rx) = mpsc::channel();
+    let abort = Arc::new(AtomicBool::new(false));
+
+    assert!(st.persistent_allowed_tools.contains("read_file"));
+    assert!(!st.session_allowed_tools.contains("read_file"));
+
+    // /settings and /sessions listed in slash commands
+    let cmds = st.list_slash_commands("");
+    assert!(cmds.iter().any(|(c, _)| c == "/settings"));
+    assert!(cmds.iter().any(|(c, _)| c == "/sessions"));
+
+    // @ autocomplete closes after trailing whitespace
+    st.input = "@main".into();
+    st.cursor_pos = st.input.len();
+    assert!(!st.active_autocomplete().is_empty());
+    st.handle_key(KeyEvent::from(KeyCode::Char(' ')), &tx, &abort);
+    assert!(st.active_autocomplete().is_empty());
+
+    // Delete key & filtering Ctrl/Alt from Char(c)
+    st.input = "abc".into();
+    st.cursor_pos = 1;
+    st.handle_key(KeyEvent::from(KeyCode::Delete), &tx, &abort);
+    assert_eq!(st.input, "ac");
+    st.handle_key(
+        KeyEvent::new(KeyCode::Char('z'), KeyModifiers::ALT),
+        &tx,
+        &abort,
+    );
+    assert_eq!(st.input, "ac");
+
+    // Shift+Enter multiline + paste + prompt history
+    st.input.clear();
+    st.cursor_pos = 0;
+    st.handle_paste("line one\r\nline two");
+    assert_eq!(st.input, "line one\nline two");
+    st.handle_key(
+        KeyEvent::new(KeyCode::Enter, KeyModifiers::SHIFT),
+        &tx,
+        &abort,
+    );
+    assert_eq!(st.input, "line one\nline two\n");
+    st.handle_key(KeyEvent::from(KeyCode::Char('3')), &tx, &abort);
+    st.handle_key(KeyEvent::from(KeyCode::Enter), &tx, &abort);
+    let _ = rx.try_recv().unwrap(); // Prompt
+    st.apply_worker_event(WorkerEvent::TurnFinished {
+        ok: true,
+        cancelled: false,
+        message: "ok".into(),
+        provider: "ollama".into(),
+        model: "llama3.2".into(),
+        context_window: 128_000,
+        tokens_est: 10,
+        mode_label: "supervised".into(),
+        route_label: String::new(),
+    });
+
+    // History Up/Down preserves draft
+    st.handle_key(KeyEvent::from(KeyCode::Char('d')), &tx, &abort);
+    st.handle_key(KeyEvent::from(KeyCode::Up), &tx, &abort);
+    assert_eq!(st.input, "line one\nline two\n3");
+    // Up inside multiline moves up lines first before cycling history
+    st.handle_key(KeyEvent::from(KeyCode::Up), &tx, &abort);
+    st.handle_key(KeyEvent::from(KeyCode::Up), &tx, &abort);
+    // Down back down to draft
+    for _ in 0..4 {
+        st.handle_key(KeyEvent::from(KeyCode::Down), &tx, &abort);
+    }
+    assert_eq!(st.input, "d");
+
+    // Trailing 120 chars of reasoning_buf
+    let long_reason = format!("START_{}_END", "x".repeat(150));
+    assert!(tail_chars(&long_reason, 120).ends_with("_END"));
+    assert!(!tail_chars(&long_reason, 120).contains("START_"));
+
+    // Ctrl+E cycles multiple tool cards
+    st.apply_worker_event(WorkerEvent::ToolStart {
+        id: "t1".into(),
+        name: "read_file".into(),
+        summary: "{}".into(),
+        path: None,
+    });
+    st.apply_worker_event(WorkerEvent::ToolStart {
+        id: "t2".into(),
+        name: "grep_search".into(),
+        summary: "{}".into(),
+        path: None,
+    });
+    let ctrl_e = KeyEvent::new(KeyCode::Char('e'), KeyModifiers::CONTROL);
+    st.handle_key(ctrl_e, &tx, &abort);
+    assert_eq!(st.expanded_tool, Some(1));
+    st.handle_key(ctrl_e, &tx, &abort);
+    assert_eq!(st.expanded_tool, Some(0));
+
+    // PendingQuestion keeps dedicated answer/cursor, does not clobber st.input,
+    // and renders ABOVE expanded_tool!
+    st.input = "keep my draft".into();
+    st.cursor_pos = st.input.len();
+    let (qtx, qrx) = mpsc::channel();
+    st.apply_worker_event(WorkerEvent::AskUserRequest {
+        question: "Which target?".into(),
+        options: vec!["dev".into()],
+        reply: qtx,
+    });
+    let mut term = Terminal::new(TestBackend::new(100, 30)).unwrap();
+    term.draw(|f| draw_ui(f, &st)).unwrap();
+    let q_buf = buffer_text(&term);
+    assert!(q_buf.contains("Question from Agent"), "Question modal must render above expanded_tool");
+
+    st.handle_key(KeyEvent::from(KeyCode::Char('p')), &tx, &abort);
+    st.handle_key(KeyEvent::from(KeyCode::Char('r')), &tx, &abort);
+    st.handle_key(KeyEvent::from(KeyCode::Char('o')), &tx, &abort);
+    st.handle_key(KeyEvent::from(KeyCode::Char('d')), &tx, &abort);
+    term.draw(|f| draw_ui(f, &st)).unwrap();
+    let q_cur = term.get_cursor_position().unwrap();
+    // Cursor must be positioned inside the centered Question popup (well above the bottom prompt bar at y=27..29)
+    assert!(q_cur.y < 25, "cursor must be inside Question modal, got y={}", q_cur.y);
+    assert_eq!(st.input, "keep my draft");
+    st.handle_key(KeyEvent::from(KeyCode::Enter), &tx, &abort);
+    assert_eq!(qrx.recv().unwrap().as_deref(), Some("prod"));
+    assert_eq!(st.input, "keep my draft");
+
+    // Ephemeral session allow cleared on /mode switch, persistent allow preserved,
+    // and Approval modal renders ABOVE expanded_tool
+    let (atx, _arx) = mpsc::channel();
+    st.apply_worker_event(WorkerEvent::ApprovalRequest {
+        request: ApprovalRequest::new("write_file", &serde_json::json!({}), "test", None),
+        reply: atx,
+    });
+    term.draw(|f| draw_ui(f, &st)).unwrap();
+    let app_buf = buffer_text(&term);
+    assert!(app_buf.contains("Approval Required"), "Approval modal must render above expanded_tool");
+
+    st.handle_key(KeyEvent::from(KeyCode::Char('a')), &tx, &abort);
+    let _ = rx.try_recv().unwrap(); // /allow-session write_file
+    assert!(st.session_allowed_tools.contains("write_file"));
+
+    st.submit_text("/mode autonomous", &tx, &abort);
+    let _ = rx.try_recv().unwrap();
+    assert!(!st.session_allowed_tools.contains("write_file"));
+    assert!(st.persistent_allowed_tools.contains("read_file"));
+
+    // Ctrl+L resets consistently and emits /clear
+    st.expanded_tool = None;
+    st.handle_key(
+        KeyEvent::new(KeyCode::Char('l'), KeyModifiers::CONTROL),
+        &tx,
+        &abort,
+    );
+    assert!(st.transcript.is_empty());
+    assert!(st.tool_records.is_empty());
+    assert!(matches!(rx.try_recv().unwrap(), WorkerCmd::Slash(s) if s == "/clear"));
+
+    let _ = std::fs::remove_dir_all(&ws);
+}
+
+#[tokio::test]
+async fn windows_key_release_ignored_utf8_cursor_and_jobs_scroll() {
+    use crossterm::event::KeyEventKind;
+
+    let ws = temp_ws("release-utf8-jobs");
+    let ep = LlmEndpoint {
+        id: "ep-main".into(),
+        name: "Ollama".into(),
+        kind: ProviderKind::Ollama,
+        base_url: "http://127.0.0.1:11434".into(),
+        model: "llama3.2".into(),
+        api_key: None,
+        capabilities: detect_capabilities(ProviderKind::Ollama, "llama3.2", None),
+    };
+    let ctx = AgentRuntimeContext::new(&ws, ep, false, false).await;
+    let mut st = TuiState::new(&ws, &ctx, TuiTheme::Dark);
+    st.modal = OverlayModal::None;
+    let (tx, _rx) = mpsc::channel();
+    let abort = Arc::new(AtomicBool::new(false));
+
+    // Windows crossterm emits Release alongside Press; Release must be ignored.
+    let mut release_a = KeyEvent::from(KeyCode::Char('a'));
+    release_a.kind = KeyEventKind::Release;
+    st.handle_key(KeyEvent::from(KeyCode::Char('a')), &tx, &abort);
+    st.handle_key(release_a, &tx, &abort);
+    assert_eq!(st.input, "a");
+
+    // UTF-8 multibyte paste & Left/Right cursor navigation must stay on char boundaries.
+    st.handle_paste("é🚀");
+    assert_eq!(st.input, "aé🚀");
+    st.handle_key(KeyEvent::from(KeyCode::Left), &tx, &abort);
+    st.handle_key(KeyEvent::from(KeyCode::Char('x')), &tx, &abort);
+    assert_eq!(st.input, "aéx🚀");
+
+    // Jobs modal viewport scrolling keeps selected cursor inside visible rows.
+    for i in 0..24 {
+        let _ = champ_cli_rs::agent::jobs::JobManager::global()
+            .start(&ws, &format!("echo jobtag-{i:02}"))
+            .await
+            .unwrap();
+    }
+    let rows = champ_cli_rs::agent::jobs::JobManager::global().list(Some(&ws));
+    assert!(rows.len() >= 24);
+    st.handle_key(KeyEvent::from(KeyCode::F(7)), &tx, &abort);
+    for _ in 0..20 {
+        st.handle_key(KeyEvent::from(KeyCode::Down), &tx, &abort);
+    }
+    let mut term = Terminal::new(TestBackend::new(90, 20)).unwrap();
+    term.draw(|f| draw_ui(f, &st)).unwrap();
+    let buf = buffer_text(&term);
+    let expected_tag = rows[20]
+        .command
+        .split_whitespace()
+        .last()
+        .unwrap_or("jobtag-");
+    assert!(
+        buf.contains(expected_tag),
+        "expected scrolled row ({}) in viewport, got:\n{buf}",
+        rows[20].command
+    );
+    let _ = champ_cli_rs::agent::jobs::JobManager::global().kill_workspace(&ws);
+
+    // Allowlist write failure surfaces a visible transcript notice instead of silently dropping.
+    let (atx, _arx) = mpsc::channel();
+    std::fs::create_dir_all(ws.join(".champ/allowlist.json")).unwrap();
+    st.apply_worker_event(WorkerEvent::ApprovalRequest {
+        request: ApprovalRequest::new("bash", &serde_json::json!({}), "test", None),
+        reply: atx,
+    });
+    st.handle_key(KeyEvent::from(KeyCode::Char('A')), &tx, &abort);
+    assert!(st
+        .transcript
+        .iter()
+        .any(|it| it.text.contains("failed to persist allow rule")));
+
+    let _ = std::fs::remove_dir_all(&ws);
+}
