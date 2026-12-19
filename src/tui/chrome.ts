@@ -271,7 +271,17 @@ export function approvalDecision(
   return null;
 }
 
-export const APPROVAL_HINT = "[y] Approve · [n] Deny · default: Deny";
+export function isAlwaysAllowApprovalInput(
+  input: string,
+  policyProfile?: PermissionOperationalProfile,
+): boolean {
+  if (policyProfile === "read-only") return false;
+  const answer = input.trim().toLowerCase();
+  return answer === "a" || answer === "always";
+}
+
+export const APPROVAL_HINT =
+  "[y] Approve · [n] Deny · default: Deny · [a] Always (session)";
 
 export function approvalHintForPolicy(
   policyProfile?: PermissionOperationalProfile,

@@ -22,7 +22,10 @@ import {
   isContextOverflowOrMemoryError,
 } from "../providers/context-manager";
 import { createContextSummariser } from "../providers/context-summariser";
-import { truncateToolOutput } from "../utils/tool-output-budget";
+import {
+  DEFAULT_TOOL_OUTPUT_BUDGET_CHARS,
+  truncateToolOutput,
+} from "../utils/tool-output-budget";
 import { SecretScanner } from "../safety/secret-scanner";
 import { PromptGuard } from "../safety/prompt-guard";
 import { executionStatus, type ExecutionStatus } from "./execution-status";
@@ -56,6 +59,26 @@ const READ_ONLY_TOOLS = new Set([
   "file_search",
   "list_directory",
   "codebase_search",
+  "fetch_rules",
+  "list_terminal_jobs",
+  "read_terminal_job",
+  "lsp_diagnostics",
+  "lsp_definition",
+  "lsp_references",
+  "lsp_document_symbols",
+  "lsp_workspace_symbols",
+]);
+
+const DISK_OBSERVING_TOOLS = new Set([
+  "run_tests",
+  "run_terminal_cmd",
+  "git",
+  "lsp_diagnostics",
+  "wait_for_diagnostics",
+  "lsp_definition",
+  "lsp_references",
+  "lsp_document_symbols",
+  "lsp_workspace_symbols",
 ]);
 
 /**
@@ -86,6 +109,7 @@ export class ToolCallingLoop {
     private readonly responseCache?: ResponseCache,
     private readonly maxIterations: number = MAX_ITERATIONS,
     private readonly budgetGuard?: ToolLoopBudgetGuard,
+    private readonly toolOutputBudgetChars: number = DEFAULT_TOOL_OUTPUT_BUDGET_CHARS,
   ) {}
 
   async run(
@@ -500,6 +524,23 @@ export class ToolCallingLoop {
         let toolError: string | undefined;
         let result: Awaited<ReturnType<ToolRegistry["execute"]>>;
         try {
+          if (
+            DISK_OBSERVING_TOOLS.has(tc.name) &&
+            this.context.stagedEdits &&
+            this.context.stagedEdits.size() > 0 &&
+            !this.context.abortSignal?.aborted
+          ) {
+            const flushed = await this.context.stagedEdits.flush(
+              this.context.abortSignal,
+            );
+            for (const change of flushed) {
+              this.context.editReviewTracker?.record({
+                path: change.relativePath,
+                oldContent: change.oldContent,
+                newContent: change.newContent,
+              });
+            }
+          }
           result = await this.toolRegistry.execute(
             tc.name,
             tc.args,
@@ -549,7 +590,10 @@ export class ToolCallingLoop {
           // History gets the budgeted copy (#114 AC3): a 100 KB tool result
           // must not enter the prompt whole, or the next iteration — and every
           // iteration after it — overflows a small local model's window.
-          content: truncateToolOutput(screenedOutput),
+          content: truncateToolOutput(
+            screenedOutput,
+            this.toolOutputBudgetChars,
+          ),
           isError: !result.success,
         };
       };

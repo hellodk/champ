@@ -13,7 +13,68 @@
  * and summaries usually are. The marker is explicit so the model knows data is
  * missing instead of assuming the output ended where it did.
  */
+import * as fs from "fs";
+import * as path from "path";
+
 export const DEFAULT_TOOL_OUTPUT_BUDGET_CHARS = 4000;
+export const MAX_TOOL_OUTPUT_BUDGET_CHARS = 24_000;
+
+/**
+ * Scale the per-tool-result character budget with the active model's context window.
+ * Small local models (<=16k) keep the conservative 4k char cap, while 128k+ models
+ * get up to 24k chars (~6k tokens) so medium files and stack traces are not gutted.
+ */
+export function toolOutputBudgetForContext(contextWindow?: number): number {
+  if (!contextWindow || !Number.isFinite(contextWindow) || contextWindow <= 0) {
+    return DEFAULT_TOOL_OUTPUT_BUDGET_CHARS;
+  }
+  if (contextWindow <= 16_384) return DEFAULT_TOOL_OUTPUT_BUDGET_CHARS;
+  if (contextWindow >= 128_000) return MAX_TOOL_OUTPUT_BUDGET_CHARS;
+  const ratio = (contextWindow - 16_384) / (128_000 - 16_384);
+  return Math.round(
+    DEFAULT_TOOL_OUTPUT_BUDGET_CHARS +
+      ratio * (MAX_TOOL_OUTPUT_BUDGET_CHARS - DEFAULT_TOOL_OUTPUT_BUDGET_CHARS),
+  );
+}
+
+/**
+ * Spill oversized tool output to `.champ/tool-outputs/` when a workspaceRoot is
+ * provided so the model can inspect elided middle lines via `read_file`.
+ */
+export function budgetToolOutputWithSpill(
+  output: string,
+  options: {
+    budget?: number;
+    workspaceRoot?: string;
+    toolName?: string;
+    callId?: string;
+  } = {},
+): string {
+  const budget = options.budget ?? DEFAULT_TOOL_OUTPUT_BUDGET_CHARS;
+  if (output.length <= budget) return output;
+
+  const truncated = truncateToolOutput(output, budget);
+  if (!options.workspaceRoot) return truncated;
+
+  try {
+    const dir = path.join(options.workspaceRoot, ".champ", "tool-outputs");
+    fs.mkdirSync(dir, { recursive: true });
+    const safeTool = (options.toolName ?? "tool").replace(
+      /[^A-Za-z0-9_-]/g,
+      "_",
+    );
+    const safeId = (options.callId ?? String(Date.now())).replace(
+      /[^A-Za-z0-9_-]/g,
+      "_",
+    );
+    const filename = `${safeTool}-${safeId}.log`;
+    const relPath = path.posix.join(".champ", "tool-outputs", filename);
+    fs.writeFileSync(path.join(dir, filename), output, "utf8");
+    return `${truncated}\n[Full output (${output.length} chars) saved to ${relPath} — use read_file with startLine/endLine to inspect elided sections]`;
+  } catch {
+    return truncated;
+  }
+}
 
 /** Fraction of the kept budget given to the head (the rest goes to the tail). */
 const HEAD_SHARE = 0.5;

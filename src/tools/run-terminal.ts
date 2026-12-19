@@ -24,7 +24,7 @@ import { getTerminalJobManager } from "../safety/terminal-job-manager";
 
 const DEFAULT_TIMEOUT_MS = 30_000;
 const MAX_OUTPUT_BYTES = 15_000;
-const ENV_ALLOWLIST = ["PATH", "LANG", "LC_ALL", "TMPDIR"];
+const ENV_ALLOWLIST = ["PATH", "HOME", "LANG", "LC_ALL", "TMPDIR"];
 
 const sandbox = new CommandSandbox();
 let advancedSandbox: AdvancedCommandSandbox | undefined;

@@ -31,6 +31,9 @@ import { createWebSearchTool } from "../web-search";
 import { WebSourceRegistry } from "../web-sources";
 import { createHeadlessLspTools } from "../../lsp/headless-lsp-tools";
 import { terminalJobTools } from "../terminal-jobs";
+import { todoWriteTool } from "../todo-write";
+import { askUserTool } from "../ask-user";
+import { fetchRulesTool } from "../fetch-rules";
 import { headlessFsTools } from "./fs-tools";
 
 export * from "./fs-tools";
@@ -108,6 +111,29 @@ export function createHeadlessToolRegistry(
   );
 
   const delegateMemoryStore = new Map<string, unknown>();
+  const buildDelegateSubAgentController = (childOptions?: {
+    model?: string;
+    excludeTools?: string[];
+  }): SubAgentController => ({
+    processMessage: (message, toolOptions) => {
+      const controller = options.getAgentController?.() ?? null;
+      if (!controller) {
+        return Promise.resolve({
+          text: "delegate_task is unavailable: no live agent controller in this run",
+          toolCalls: [],
+        });
+      }
+      if (controller.createChildController) {
+        return controller
+          .createChildController(childOptions)
+          .processMessage(message, toolOptions);
+      }
+      return controller.processMessage(message, toolOptions);
+    },
+    createChildController: (nested) =>
+      buildDelegateSubAgentController(nested ?? childOptions),
+  });
+
   registry.register(
     createDelegateTaskTool(
       {
@@ -119,8 +145,15 @@ export function createHeadlessToolRegistry(
               toolCalls: [],
             });
           }
+          if (controller.createChildController) {
+            return controller
+              .createChildController()
+              .processMessage(message, toolOptions);
+          }
           return controller.processMessage(message, toolOptions);
         },
+        createChildController: (childOptions) =>
+          buildDelegateSubAgentController(childOptions),
       },
       {
         set: (key, value) => delegateMemoryStore.set(key, value),
@@ -134,6 +167,9 @@ export function createHeadlessToolRegistry(
   for (const lspTool of createHeadlessLspTools()) {
     registry.register(lspTool);
   }
+  registry.register(todoWriteTool);
+  registry.register(askUserTool);
+  registry.register(fetchRulesTool);
 
   return registry;
 }

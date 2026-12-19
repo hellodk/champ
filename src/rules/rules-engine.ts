@@ -224,6 +224,44 @@ export class RulesEngine {
   }
 
   /**
+   * Load standard repository instruction files (`AGENTS.md`, `CLAUDE.md`,
+   * `.cursorrules`) from the workspace root as `always` project rules.
+   */
+  async loadWorkspaceInstructionFiles(): Promise<Rule[]> {
+    if (!this.workspaceRoot) return [];
+    const candidates = ["AGENTS.md", "CLAUDE.md", ".cursorrules"] as const;
+    const loaded: Rule[] = [];
+    let realWorkspace: string;
+    try {
+      realWorkspace = await fs.realpath(path.resolve(this.workspaceRoot));
+    } catch {
+      return [];
+    }
+    for (const filename of candidates) {
+      const filePath = path.join(this.workspaceRoot, filename);
+      try {
+        const st = await fs.lstat(filePath);
+        if (st.isSymbolicLink() || !st.isFile()) continue;
+        const realFile = await fs.realpath(filePath);
+        if (!isWithinBoundary(realFile, realWorkspace)) continue;
+        const raw = (await fs.readFile(filePath, "utf8")).trim();
+        if (!raw) continue;
+        const rule: Rule = {
+          name: filename,
+          content: raw,
+          type: "always",
+          source: "project",
+        };
+        this.addRule(rule);
+        loaded.push(rule);
+      } catch {
+        // Missing or unreadable instruction file — skip cleanly.
+      }
+    }
+    return loaded;
+  }
+
+  /**
    * Compute the set of rules that should be injected into the current
    * system prompt. Includes:
    *   - all `always` rules
