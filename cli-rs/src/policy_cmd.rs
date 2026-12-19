@@ -469,7 +469,7 @@ pub fn enforce_tool_policy(
     args: &serde_json::Value,
     headless: bool,
     auto_approve: bool,
-    mut approve: Option<&mut (dyn FnMut(&str) -> bool + Send)>,
+    mut approve: Option<&mut (dyn FnMut(&crate::agent::tool_preview::ApprovalRequest) -> bool + Send)>,
 ) -> Result<PolicyEvaluation, String> {
     let layers = load_policy_layers_struct(cwd, None)?;
     let requires = tool_requires_approval(tool_name);
@@ -487,8 +487,15 @@ pub fn enforce_tool_policy(
             reason: "auto-approved (--yes)".into(),
         }),
         "ASK" => {
+            let preview = crate::agent::tool_preview::build_tool_preview(cwd, tool_name, args);
+            let req = crate::agent::tool_preview::ApprovalRequest::new(
+                tool_name,
+                args,
+                &evaluation.reason,
+                preview,
+            );
             let approved = if let Some(cb) = approve.as_mut() {
-                cb(&format!("tool `{tool_name}` ({})", evaluation.reason))
+                cb(&req)
             } else {
                 eprint!("champ policy: approve tool `{tool_name}`? [y/N] ");
                 let mut line = String::new();

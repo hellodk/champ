@@ -148,3 +148,17 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - name: Run cli-rs unit tests
         run: cargo test --manifest-path cli-rs/Cargo.toml -- --test-threads=1
+
+  terminal-daily-driver:
+    name: Terminal daily driver (Rust RPC)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Build champ with TUI feature
+        run: cargo build --manifest-path cli-rs/Cargo.toml --release --features tui
+      - name: Approval preview integration test
+        run: cargo test --manifest-path cli-rs/Cargo.toml terminal_approval -- --test-threads=1
+      - name: Routing explain CLI
+        run: |
+          ./cli-rs/target/release/champ routing explain | grep -qi routing

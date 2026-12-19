@@ -91,6 +91,13 @@ pub enum ParseResult {
     Help,
     Version,
     Sessions { cwd: String },
+    SessionExport {
+        cwd: String,
+        id: String,
+        redact: bool,
+    },
+    SessionPrune { cwd: String },
+    RoutingExplain,
     ListSkills { cwd: String, no_skills: bool },
     Policy { cwd: String, command: PolicyCommand },
     Config { cwd: String, command: ConfigCommand },
@@ -118,6 +125,7 @@ fn flag_default(cwd: &str) -> Flags {
 const TOP_LEVEL_COMMANDS: &[&str] = &[
     "index", "doctor", "team", "board", "update", "browser", "provider", "models", "model",
     "config", "policy", "review", "setup", "mcp", "lsp", "plugin", "server", "connect",
+    "sessions", "routing",
 ];
 
 fn take_value(
@@ -348,6 +356,69 @@ fn parse_command(head: &str, positionals: &[String], flags: &Flags) -> ParseResu
                 cwd: flags.cwd.clone(),
                 argv: positionals.to_vec(),
                 yes: flags.yes,
+            }
+        }
+        "sessions" => {
+            let sub = positionals.get(1).map(|s| s.as_str());
+            match sub {
+                None if positionals.len() == 1 => ParseResult::Sessions {
+                    cwd: flags.cwd.clone(),
+                },
+                Some("export") => {
+                    let Some(id) = positionals.get(2) else {
+                        return ParseResult::Error(
+                            "\"sessions export\" requires a session id".to_string(),
+                        );
+                    };
+                    if positionals.len() > 3 {
+                        return ParseResult::Error(format!(
+                            "unexpected arguments for \"sessions export\": {}",
+                            positionals[3..].join(" ")
+                        ));
+                    }
+                    ParseResult::SessionExport {
+                        cwd: flags.cwd.clone(),
+                        id: id.clone(),
+                        redact: flags.redact,
+                    }
+                }
+                Some("prune") => {
+                    if positionals.len() > 2 {
+                        return ParseResult::Error(format!(
+                            "unexpected arguments for \"sessions prune\": {}",
+                            positionals[2..].join(" ")
+                        ));
+                    }
+                    ParseResult::SessionPrune {
+                        cwd: flags.cwd.clone(),
+                    }
+                }
+                Some(other) => ParseResult::Error(format!(
+                    "unknown sessions subcommand \"{other}\" (expected: export, prune)"
+                )),
+                None => ParseResult::Error(
+                    "expected \"sessions export <id>\" or \"sessions prune\"".to_string(),
+                ),
+            }
+        }
+        "routing" => {
+            let sub = positionals.get(1).map(|s| s.as_str());
+            match sub {
+                Some("explain") => {
+                    if positionals.len() > 2 {
+                        return ParseResult::Error(format!(
+                            "unexpected arguments for \"routing explain\": {}",
+                            positionals[2..].join(" ")
+                        ));
+                    }
+                    ParseResult::RoutingExplain
+                }
+                Some(other) => ParseResult::Error(format!(
+                    "unknown routing subcommand \"{other}\" (expected: explain)"
+                )),
+                None => ParseResult::Error(
+                    "unknown routing subcommand \"\" (expected: explain)".to_string(),
+                ),
             }
         }
         "review" => {

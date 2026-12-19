@@ -10,6 +10,7 @@
 - [INSTALL.md](../INSTALL.md) — installation paths (Rust-first)
 - [SECURITY_POSITIONING.md](../SECURITY_POSITIONING.md) — how Champ compares on controls
 - [RUST_CLI_POST_DEPRECATION_PLAN.md](RUST_CLI_POST_DEPRECATION_PLAN.md) — detailed Rust parity workstreams (index, LSP, TUI)
+- [NATIVE_TERMINAL_AGENT_PLAN.md](NATIVE_TERMINAL_AGENT_PLAN.md) — terminal category leadership (permissions, TUI, setup, Windows release)
 
 ---
 
@@ -21,8 +22,8 @@
 | G2 | ~~Rust-only install cannot rebuild/watch the RAG index~~ **Closed (PR #398)** | Native `champ index --rebuild` / `--watch` | — | `cli-rs/src/index_cmd.rs` |
 | G3 | **Install docs mixed Node-first vs Rust-first** | Wrong prerequisites (`node` for headless users) | P0 | [INSTALL.md](../INSTALL.md), README, USER_GUIDE |
 | G4 | **Security story not collected in one place** | Hard to compare vs Crush permissions / Kilo sandbox | P1 | [SECURITY_POSITIONING.md](../SECURITY_POSITIONING.md) |
-| G5 | **Provider wizard parity on Rust** | Full multi-step onboarding still Ink/TS-heavy | P2 | Post-deprecation workstream C |
-| G6 | **Rust TUI vs Ink daily-driver parity** | Terminal UX behind Crush 1.x | P2 | Post-deprecation workstream D |
+| G5 | ~~Provider quick-setup on Rust~~ **Closed (setup --yes --ollama + TUI F1)** | Ink still has richer multi-step wizard for advanced providers | — | `setup_cmd.rs`, TUI onboarding |
+| G6 | ~~Rust TUI daily-driver parity~~ **Closed ([NATIVE_TERMINAL_AGENT_PLAN](NATIVE_TERMINAL_AGENT_PLAN.md))** | Native Ratatui default; Ink via `CHAMP_USE_INK_TUI` | — | `tui_app.rs`, `cli-rs/src/tui/*` |
 | G7 | **Windows OS-level sandbox** | Linux bubblewrap documented; Windows uneven vs Kilo (no OS sandbox) | P2 | OPERATIONS + safety |
 | G8 | **Narrow provider SKU in product UI** | Advanced cloud kinds still prominent in settings | P2 | Onboarding + CONFIG |
 

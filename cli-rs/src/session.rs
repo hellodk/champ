@@ -517,6 +517,37 @@ pub fn sessions_report(workspace: &Path) -> Result<String, String> {
     ))
 }
 
+pub fn export_session(workspace: &Path, session_id: &str, redact: bool) -> Result<String, String> {
+    if !is_valid_session_id(session_id) {
+        return Err(format!("invalid session id: {session_id}"));
+    }
+    let path = sessions_dir(workspace).join(format!("{session_id}.jsonl"));
+    let raw = fs::read_to_string(&path).map_err(|e| format!("read session: {e}"))?;
+    if !redact {
+        return Ok(raw);
+    }
+    Ok(crate::security::scrub_secrets_in_text(&raw))
+}
+
+pub fn delete_session(workspace: &Path, session_id: &str) -> Result<(), String> {
+    if !is_valid_session_id(session_id) {
+        return Err(format!("invalid session id: {session_id}"));
+    }
+    let path = sessions_dir(workspace).join(format!("{session_id}.jsonl"));
+    fs::remove_file(&path).map_err(|e| format!("delete session: {e}"))
+}
+
+pub fn prune_empty_sessions(workspace: &Path) -> Result<String, String> {
+    let mut removed = 0usize;
+    for s in list_sessions(workspace)? {
+        if s.messages == 0 && s.checkpoints == 0 {
+            let _ = fs::remove_file(&s.path);
+            removed += 1;
+        }
+    }
+    Ok(format!("pruned {removed} empty session(s)\n"))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -691,6 +722,21 @@ mod tests {
     }
 
     #[test]
+    fn export_session_redacts_secrets() {
+        let ws = tmp_ws("export-redact");
+        let dir = sessions_dir(&ws);
+        fs::write(
+            dir.join("s1.jsonl"),
+            r#"{"kind":"header","id":"s1"}
+{"kind":"message","role":"user","content":"token sk-secret123abc"}
+"#,
+        )
+        .unwrap();
+        let out = export_session(&ws, "s1", true).unwrap();
+        assert!(!out.contains("sk-secret123abc"));
+        let _ = fs::remove_dir_all(&ws);
+    }
+
     fn sessions_report_errors_when_sessions_path_is_not_directory() {
         let ws = tmp_ws("not-dir");
         let champ = ws.join(".champ");

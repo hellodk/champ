@@ -21,6 +21,7 @@
 | Document | Covers |
 |---|---|
 | [Local-first gaps](plans/LOCAL_FIRST_GAPS_IMPLEMENTATION.md) | Competitive gaps (index rebuild, doc alignment, narrow provider SKU) and workstreams E/A/F/G |
+| [Native terminal agent](plans/NATIVE_TERMINAL_AGENT_PLAN.md) | Terminal daily-driver leadership: permissions UX, ratatui parity, setup, release matrix |
 | [Rust CLI post-deprecation](plans/RUST_CLI_POST_DEPRECATION_PLAN.md) | Native index, LSP, provider wizard, Rust TUI parity |
 | [Engineering Roadmap](IMPLEMENTATION_PLAN.md) | Current CI baseline, completed/active/outstanding workstreams, and acceptance criteria policy |
 | [Production UX & Parity Plan](PRODUCTION_UX_IMPLEMENTATION_PLAN.md) | Ordered work to close open TUI/webview/docs issues (#336–#341, #356–#361); sync issues via `scripts/create-production-ux-github-issues.sh` |

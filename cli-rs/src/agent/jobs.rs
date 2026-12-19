@@ -360,6 +360,21 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn kill_workspace_terminates_active_jobs() {
+        let mgr = Arc::new(JobManager::new());
+        let ws = std::env::temp_dir().join(format!("champ-jobs-ws-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&ws);
+        let snap = mgr.start(&ws, "sleep 60").await.unwrap();
+        assert_eq!(snap.status, "running");
+        let killed = mgr.kill_workspace(&ws);
+        assert!(killed >= 1);
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        let (after, _) = mgr.read(&snap.id, None, None).unwrap();
+        assert!(after.status == "killed" || after.status == "killing");
+        let _ = std::fs::remove_dir_all(&ws);
+    }
+
+    #[tokio::test]
     async fn log_truncates_and_concurrent_kill_all_terminates_jobs_and_children() {
         let mgr = Arc::new(JobManager::new());
         let ws = std::env::temp_dir();

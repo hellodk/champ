@@ -22,11 +22,21 @@ pub fn run_setup() -> (i32, String, String) {
 }
 
 pub fn run_setup_with_args(argv: &[String]) -> (i32, String, String) {
-    let non_interactive = argv.iter().any(|a| a == "--non-interactive")
+    let quick_yes = argv.iter().any(|a| a == "--yes" || a == "-y" || a == "--ollama");
+    let non_interactive = quick_yes
+        || argv.iter().any(|a| a == "--non-interactive")
         || (!argv.iter().any(|a| a == "--interactive") && !io::stdin().is_terminal());
     if non_interactive {
         return match ensure_local_defaults() {
-            Ok(()) => (0, local_profile_readme_hint().to_string(), String::new()),
+            Ok(()) => {
+                let mut msg = local_profile_readme_hint().to_string();
+                if quick_yes {
+                    msg.push_str(
+                        "Quick setup: Ollama defaults written. Run `champ doctor` then `champ index --rebuild` when ready.\n",
+                    );
+                }
+                (0, msg, String::new())
+            }
             Err(e) => (1, String::new(), format!("champ: {e}\n")),
         };
     }

@@ -514,7 +514,7 @@ pub async fn execute(
     args: &Value,
     auto_approve: bool,
     headless: bool,
-    approve: Option<&mut (dyn FnMut(&str) -> bool + Send)>,
+    approve: Option<&mut (dyn FnMut(&super::tool_preview::ApprovalRequest) -> bool + Send)>,
     pending_edits: &mut Vec<crate::review_cmd::PendingEdit>,
     mcp: Option<&crate::mcp_client::McpHub>,
 ) -> Result<String, String> {
@@ -539,7 +539,7 @@ pub async fn execute_with_session_rules(
     auto_approve: bool,
     headless: bool,
     session_rules: &[crate::policy_cmd::PolicyRule],
-    approve: Option<&mut (dyn FnMut(&str) -> bool + Send)>,
+    approve: Option<&mut (dyn FnMut(&super::tool_preview::ApprovalRequest) -> bool + Send)>,
     pending_edits: &mut Vec<crate::review_cmd::PendingEdit>,
     mcp: Option<&crate::mcp_client::McpHub>,
 ) -> Result<String, String> {
@@ -565,11 +565,16 @@ pub async fn execute_with_session_rules(
         return Err(eval.reason);
     }
     if policy_decision == "ASK" {
-        let prompt = format!("Allow {name} with args {effective_args}?");
-        let allowed = match approve {
-            Some(cb) if !headless => cb(&prompt),
-            _ => false,
-        };
+        let preview =
+            super::tool_preview::build_tool_preview(workspace, name, effective_args);
+        let req = super::tool_preview::ApprovalRequest::new(
+            name,
+            effective_args,
+            &eval.reason,
+            preview,
+        );
+        let allowed =
+            super::tool_preview::request_tool_approval(headless, approve, &req);
         if !allowed {
             let reason = format!("approval required for {name} ({})", eval.reason);
             crate::audit_log::record_tool(workspace, name, "ASK", "denied", Some(&reason));
