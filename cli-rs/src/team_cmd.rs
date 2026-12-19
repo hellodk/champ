@@ -24,6 +24,7 @@ fn parse_team_options(argv: &[String]) -> TeamRunOptions {
             .iter()
             .any(|a| a == "--apply-worktree-diff" || a == "--worktree"),
         preserve_worktree: argv.iter().any(|a| a == "--preserve-worktree"),
+        force_read_only: false,
     }
 }
 

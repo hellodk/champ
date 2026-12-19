@@ -360,11 +360,13 @@ pub fn load_cli_skills(
                 .unwrap_or_else(|| PathBuf::from("."))
         });
         let user_dir = home.join(".champ").join("skills");
-        load_dir(&ws_dir, "workspace", &mut out);
-        load_dir(&user_dir, "user", &mut out);
-        for pdir in crate::plugins::load_plugin_skill_dirs(workspace_root) {
-            load_dir(&pdir, "plugin", &mut out);
+        if crate::security::is_workspace_trusted(workspace_root) {
+            load_dir(&ws_dir, "workspace", &mut out);
+            for pdir in crate::plugins::load_plugin_skill_dirs(workspace_root) {
+                load_dir(&pdir, "plugin", &mut out);
+            }
         }
+        load_dir(&user_dir, "user", &mut out);
     }
 
     out
@@ -462,6 +464,7 @@ mod tests {
 
     #[test]
     fn loads_workspace_skill_and_overrides_builtin() {
+        let _guard = crate::security::TEST_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let ws = tmp("ws");
         let dir = ws.join(".champ/skills");
         write_skill(
@@ -469,7 +472,14 @@ mod tests {
             "explain.md",
             "---\nname: explain\ndescription: custom explain\nmode: ask\n---\n\nBody\n",
         );
+        std::env::remove_var("CHAMP_TRUST_WORKSPACE");
+        let untrusted = load_cli_skills(&ws, false, Some(ws.join("home").as_path()));
+        let untrusted_explain = untrusted.skills.iter().find(|s| s.name == "explain").unwrap();
+        assert_eq!(untrusted_explain.source, "built-in");
+
+        std::env::set_var("CHAMP_TRUST_WORKSPACE", "1");
         let loaded = load_cli_skills(&ws, false, Some(ws.join("home").as_path()));
+        std::env::remove_var("CHAMP_TRUST_WORKSPACE");
         let explain = loaded.skills.iter().find(|s| s.name == "explain").unwrap();
         assert_eq!(explain.description, "custom explain");
         assert_eq!(explain.source, "workspace");
@@ -495,6 +505,7 @@ mod tests {
 
     #[test]
     fn invalid_skill_reports_problem_but_keeps_others() {
+        let _guard = crate::security::TEST_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let ws = tmp("invalid");
         let dir = ws.join(".champ/skills");
         write_skill(&dir, "bad.md", "---\nname: bad\n---\n\nBody\n"); // missing description
@@ -503,7 +514,9 @@ mod tests {
             "good.md",
             "---\nname: good\ndescription: ok\n---\n\nBody\n",
         );
+        std::env::set_var("CHAMP_TRUST_WORKSPACE", "1");
         let loaded = load_cli_skills(&ws, false, Some(ws.join("home").as_path()));
+        std::env::remove_var("CHAMP_TRUST_WORKSPACE");
         assert!(loaded
             .problems
             .iter()
@@ -514,6 +527,7 @@ mod tests {
 
     #[test]
     fn reserved_name_shadowing_warning() {
+        let _guard = crate::security::TEST_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let ws = tmp("reserved");
         let dir = ws.join(".champ/skills");
         write_skill(
@@ -521,7 +535,9 @@ mod tests {
             "help.md",
             "---\nname: help\ndescription: custom help\n---\n\nBody\n",
         );
+        std::env::set_var("CHAMP_TRUST_WORKSPACE", "1");
         let loaded = load_cli_skills(&ws, false, Some(ws.join("home").as_path()));
+        std::env::remove_var("CHAMP_TRUST_WORKSPACE");
         assert!(loaded
             .problems
             .iter()
@@ -558,6 +574,7 @@ mod tests {
 
     #[test]
     fn multiline_allowed_tools_frontmatter_is_accepted() {
+        let _guard = crate::security::TEST_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let ws = tmp("multiline");
         let dir = ws.join(".champ/skills");
         write_skill(
@@ -565,7 +582,9 @@ mod tests {
             "multi.md",
             "---\nname: multi\ndescription: multiline tools\nallowedTools:\n  - read_file\n  - grep_search\nmode: ask\n---\n\nBody\n",
         );
+        std::env::set_var("CHAMP_TRUST_WORKSPACE", "1");
         let loaded = load_cli_skills(&ws, false, Some(ws.join("home").as_path()));
+        std::env::remove_var("CHAMP_TRUST_WORKSPACE");
         let found = loaded.skills.iter().find(|s| s.name == "multi").unwrap();
         assert_eq!(found.allowed_tools, vec!["read_file", "grep_search"]);
         assert!(!loaded.problems.iter().any(|p| p.contains("multi.md")));

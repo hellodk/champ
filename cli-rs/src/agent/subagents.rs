@@ -1,5 +1,6 @@
 //! Native subagents (`delegate_task`) and multi-agent team runner (`champ team run`).
 
+#[cfg(test)]
 use std::fs;
 use std::future::Future;
 use std::path::Path;
@@ -7,7 +8,9 @@ use std::pin::Pin;
 use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
 
-use serde::{Deserialize, Serialize};
+#[cfg(test)]
+use serde::Deserialize;
+use serde::Serialize;
 use serde_json::{json, Value};
 
 use super::llm::{self, LlmEndpoint};
@@ -34,6 +37,7 @@ pub struct SubagentOutcome {
     pub output: String,
 }
 
+#[cfg(test)]
 #[derive(Debug, Clone, Deserialize)]
 pub struct TeamMemberDef {
     pub role: String,
@@ -47,6 +51,7 @@ pub struct TeamMemberDef {
     pub max_iterations: Option<u32>,
 }
 
+#[cfg(test)]
 #[derive(Debug, Clone, Deserialize)]
 pub struct TeamDef {
     #[serde(default)]
@@ -167,6 +172,7 @@ pub fn run_subagent<'a>(
     })
 }
 
+#[cfg(test)]
 pub fn load_team_def(workspace: &Path, team_name: &str) -> Result<TeamDef, String> {
     if !crate::session::is_valid_session_id(team_name) {
         return Err(format!("invalid team name: {team_name}"));
@@ -191,30 +197,6 @@ pub fn load_team_def(workspace: &Path, team_name: &str) -> Result<TeamDef, Strin
     Err(format!(
         "team '{team_name}' not found under .champ/teams/*.yaml|json"
     ))
-}
-
-pub async fn run_team(
-    workspace: &Path,
-    team_name: &str,
-    task: &str,
-    auto_approve: bool,
-) -> Result<String, String> {
-    let (code, stdout, stderr) = crate::team_runner::run_team_with_options(
-        workspace,
-        team_name,
-        task,
-        auto_approve,
-        crate::team_runner::TeamRunOptions::default(),
-        None,
-    )
-    .await?;
-    if code == crate::team_runner::EXIT_OK {
-        Ok(stdout)
-    } else if !stderr.is_empty() {
-        Err(stderr)
-    } else {
-        Err(stdout)
-    }
 }
 
 pub fn subagent_tool_spec() -> Value {

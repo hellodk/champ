@@ -352,7 +352,8 @@ pub async fn handle_http_request(
 
         let st = Arc::clone(&state);
         let rid = run_id.clone();
-        let auto = state.flags.yes;
+        let auto = state.flags.yes || state.flags.permission_profile.as_deref() == Some("autonomous");
+        let force_ro = agent::permission_read_only(&state.flags);
         let abort = Arc::new(AtomicBool::new(false));
         state
             .run_aborts
@@ -365,7 +366,10 @@ pub async fn handle_http_request(
                 &team,
                 &task,
                 auto,
-                crate::team_runner::TeamRunOptions::default(),
+                crate::team_runner::TeamRunOptions {
+                    force_read_only: force_ro,
+                    ..crate::team_runner::TeamRunOptions::default()
+                },
                 Some(Arc::clone(&abort)),
             )
             .await;
@@ -529,8 +533,8 @@ async fn run_session_prompt(
         }
     };
     state.turns_total.fetch_add(1, Ordering::Relaxed);
-    slot.abort.store(false, Ordering::SeqCst);
     let mut ctx = slot.ctx.lock().await;
+    slot.abort.store(false, Ordering::SeqCst);
     if let Some(m) = model_override {
         if let Err(e) = ctx.switch_model(m) {
             return json_response(StatusCode::BAD_REQUEST, json!({ "error": e }));
@@ -609,19 +613,29 @@ fn async_stream_sse(
                 loop {
                     match r.recv().await {
                         Ok(msg) => {
-                            let matches = serde_json::from_str::<Value>(&msg)
-                                .ok()
-                                .and_then(|v| v.get("runId").and_then(|r| r.as_str()).map(|s| s == target))
-                                .unwrap_or(false);
-                            if matches {
-                                let chunk = format!("data: {msg}\n\n");
-                                return Some((
-                                    Ok(Frame::data(Bytes::from(chunk))),
-                                    (None, Some(r)),
-                                ));
+                            if let Ok(v) = serde_json::from_str::<Value>(&msg) {
+                                let matches = v
+                                    .get("runId")
+                                    .and_then(|r| r.as_str())
+                                    .is_some_and(|s| s == target);
+                                if matches {
+                                    let done = v
+                                        .get("status")
+                                        .and_then(|s| s.as_str())
+                                        .is_some_and(|st| {
+                                            matches!(st, "completed" | "failed" | "cancelled")
+                                        });
+                                    let chunk = format!("data: {msg}\n\n");
+                                    let next_rx = if done { None } else { Some(r) };
+                                    return Some((
+                                        Ok(Frame::data(Bytes::from(chunk))),
+                                        (None, next_rx),
+                                    ));
+                                }
                             }
                         }
-                        Err(_) => return None,
+                        Err(broadcast::error::RecvError::Lagged(_)) => continue,
+                        Err(broadcast::error::RecvError::Closed) => return None,
                     }
                 }
             }

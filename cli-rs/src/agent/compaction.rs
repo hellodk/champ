@@ -176,7 +176,8 @@ pub fn build_summariser_prompt(dropped: &[Value], max_prompt_chars: usize) -> St
 const COMPACT_SUMMARY_PREFIX: &str = "Compacted conversation summary";
 
 /// Choose a split index keeping recent messages starting on a `"user"` boundary
-/// so neither `"tool"` nor `"assistant"` ever becomes the first non-system message.
+/// (or `"assistant"` boundary in long single-turn tool loops) so `"tool"` never
+/// becomes orphaned without its preceding `"assistant"` tool_calls message.
 fn safe_split_index(messages: &[Value]) -> usize {
     let start = messages
         .iter()
@@ -185,20 +186,44 @@ fn safe_split_index(messages: &[Value]) -> usize {
     if messages.len() <= start + MIN_KEEP_TAIL {
         return start;
     }
-    let mut split = messages.len() - MIN_KEEP_TAIL;
+    let tail_target = messages.len() - MIN_KEEP_TAIL;
+    let mut split = tail_target;
     while split > start && messages[split].get("role").and_then(|v| v.as_str()) != Some("user") {
         split -= 1;
     }
-    if messages.get(split).and_then(|m| m.get("role")).and_then(|v| v.as_str()) != Some("user") {
-        let mut fwd = messages.len() - MIN_KEEP_TAIL;
-        while fwd < messages.len()
-            && messages[fwd].get("role").and_then(|v| v.as_str()) != Some("user")
-        {
-            fwd += 1;
-        }
-        return if fwd < messages.len() { fwd } else { start };
+    if split > start && messages.get(split).and_then(|m| m.get("role")).and_then(|v| v.as_str()) == Some("user") {
+        return split;
     }
-    split
+    let mut fwd = tail_target;
+    while fwd < messages.len()
+        && messages[fwd].get("role").and_then(|v| v.as_str()) != Some("user")
+    {
+        fwd += 1;
+    }
+    if fwd < messages.len() {
+        return fwd;
+    }
+    // Single-turn tool-calling session: split on an assistant boundary strictly after `start`.
+    let mut asst = tail_target;
+    while asst > start && messages[asst].get("role").and_then(|v| v.as_str()) != Some("assistant") {
+        asst -= 1;
+    }
+    if asst > start
+        && messages.get(asst).and_then(|m| m.get("role")).and_then(|v| v.as_str()) == Some("assistant")
+    {
+        return asst;
+    }
+    let mut fwd_asst = tail_target;
+    while fwd_asst < messages.len()
+        && messages[fwd_asst].get("role").and_then(|v| v.as_str()) != Some("assistant")
+    {
+        fwd_asst += 1;
+    }
+    if fwd_asst < messages.len() && fwd_asst > start {
+        fwd_asst
+    } else {
+        start
+    }
 }
 
 pub fn deterministic_fallback_summary(dropped: &[Value]) -> String {
@@ -463,5 +488,30 @@ mod tests {
         assert!(report.tokens_after < report.tokens_before);
         assert_eq!(msgs[0]["role"], "system");
         assert!(msgs.len() < 30);
+
+        // Single-turn long tool-calling loop must also compact at an assistant boundary.
+        let mut single_turn = vec![
+            json!({"role": "system", "content": "sys"}),
+            json!({"role": "user", "content": "fix everything"}),
+        ];
+        for i in 0..50 {
+            single_turn.push(json!({
+                "role": "assistant",
+                "content": null,
+                "tool_calls": [{"id": format!("st_{i}"), "type": "function", "function": {"name": "read_file", "arguments": "{}"}}]
+            }));
+            single_turn.push(json!({
+                "role": "tool",
+                "tool_call_id": format!("st_{i}"),
+                "content": "data\n".repeat(80)
+            }));
+        }
+        let st_report =
+            compact_messages_calibrated(&ep, &mut single_turn, None, None, false, 0.85, 4.0, None)
+                .await;
+        assert!(st_report.compacted);
+        assert_eq!(single_turn[0]["role"], "system");
+        assert_eq!(single_turn[1]["role"], "system");
+        assert_eq!(single_turn[2]["role"], "assistant");
     }
 }

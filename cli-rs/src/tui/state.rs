@@ -7,7 +7,6 @@ use std::sync::mpsc;
 use crossterm::event::{KeyCode, KeyEvent};
 use ratatui::style::Color;
 
-use crate::agent::compaction::estimate_messages_tokens;
 use crate::agent::jobs::JobManager;
 use crate::agent::llm::list_configured_models;
 use crate::agent::tool_preview::ApprovalRequest;
@@ -321,6 +320,7 @@ pub struct TuiState {
     pub pending_approval: Option<PendingApprovalState>,
     pub tool_records: Vec<ToolRecord>,
     pub tool_id_map: HashMap<String, usize>,
+    pub pending_tool_paths: HashMap<String, String>,
     pub expanded_tool: Option<usize>,
     pub next_tool_card_id: u64,
     pub pending_question: Option<(String, Vec<String>, mpsc::Sender<Option<String>>)>,
@@ -396,14 +396,14 @@ impl TuiState {
         }
         .to_string();
 
-        let tokens_est = estimate_messages_tokens(&ctx.messages);
+        let tokens_est = ctx.token_calibration.estimate_messages_tokens(&ctx.messages);
         let (doctor_dot, _) = doctor_dot_label(workspace);
         let policy_path = workspace
             .join(".champ")
             .join("policy.json")
             .display()
             .to_string();
-        let needs_onboarding = configured.is_empty();
+        let needs_onboarding = configured.is_empty() && crate::agent::llm::resolve_endpoint().is_err();
         let route_label = crate::routing_state::last_snapshot()
             .map(|s| format!("{} · {}", s.task_type, s.endpoint_id))
             .unwrap_or_else(|| ctx.endpoint.name.clone());
@@ -448,6 +448,7 @@ impl TuiState {
             pending_approval: None,
             tool_records: Vec::new(),
             tool_id_map: HashMap::new(),
+            pending_tool_paths: HashMap::new(),
             expanded_tool: None,
             next_tool_card_id: 1,
             pending_question: None,
@@ -611,9 +612,7 @@ impl TuiState {
                     "write_file" | "create_file" | "edit_file" | "apply_hunks" | "delete_file"
                 ) {
                     if let Some(p) = path {
-                        if !self.changed_files.contains(&p) {
-                            self.changed_files.push(p);
-                        }
+                        self.pending_tool_paths.insert(id.clone(), p);
                     }
                 }
                 let card_id = self.next_tool_card_id;
@@ -631,6 +630,11 @@ impl TuiState {
                 ok,
                 summary,
             } => {
+                if let Some(p) = self.pending_tool_paths.remove(&id) {
+                    if ok && !self.changed_files.contains(&p) {
+                        self.changed_files.push(p);
+                    }
+                }
                 if let Some(&idx) = self.tool_id_map.get(&id) {
                     if let Some(rec) = self.tool_records.get_mut(idx) {
                         rec.finish(ok, &summary);
@@ -684,7 +688,9 @@ impl TuiState {
             }
             WorkerEvent::ApprovalRequest { request, reply } => {
                 let tool_name = request.tool_name.clone();
-                if self.session_always_approve || self.session_allowed_tools.contains(&tool_name) {
+                if request.allow_session_cache
+                    && (self.session_always_approve || self.session_allowed_tools.contains(&tool_name))
+                {
                     let _ = reply.send(true);
                 } else {
                     self.pending_approval = Some(PendingApprovalState { request, reply });
