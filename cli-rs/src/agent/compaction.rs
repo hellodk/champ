@@ -12,7 +12,45 @@ const TURN_SLICE_CHARS: usize = 300;
 const MAX_PROMPT_CHARS: usize = 8_000;
 const MIN_KEEP_TAIL: usize = 6;
 
-pub fn estimate_message_tokens(msg: &Value) -> usize {
+#[derive(Debug, Clone, Copy)]
+pub struct TokenCalibration {
+    pub chars_per_token: f64,
+    pub samples: usize,
+}
+
+impl Default for TokenCalibration {
+    fn default() -> Self {
+        Self {
+            chars_per_token: 4.0,
+            samples: 0,
+        }
+    }
+}
+
+impl TokenCalibration {
+    pub fn observe(&mut self, messages: &[Value], actual_prompt_tokens: u64) {
+        if actual_prompt_tokens < 64 {
+            return;
+        }
+        let total_chars: usize = messages.iter().map(estimate_message_chars).sum();
+        if total_chars < 128 {
+            return;
+        }
+        let observed = (total_chars as f64 / actual_prompt_tokens as f64).clamp(2.0, 6.0);
+        self.chars_per_token = if self.samples == 0 {
+            observed
+        } else {
+            (self.chars_per_token * 0.7 + observed * 0.3).clamp(2.0, 6.0)
+        };
+        self.samples += 1;
+    }
+
+    pub fn estimate_messages_tokens(&self, messages: &[Value]) -> usize {
+        estimate_messages_tokens_calibrated(messages, self.chars_per_token)
+    }
+}
+
+fn estimate_message_chars(msg: &Value) -> usize {
     let mut chars = 16usize;
     if let Some(s) = msg.get("content").and_then(|v| v.as_str()) {
         chars += s.len();
@@ -22,7 +60,19 @@ pub fn estimate_message_tokens(msg: &Value) -> usize {
     if let Some(tcs) = msg.get("tool_calls").and_then(|v| v.as_array()) {
         chars += Value::Array(tcs.clone()).to_string().len();
     }
-    (chars / 4).max(1)
+    chars
+}
+
+pub fn estimate_message_tokens(msg: &Value) -> usize {
+    (estimate_message_chars(msg) / 4).max(1)
+}
+
+pub fn estimate_messages_tokens_calibrated(messages: &[Value], chars_per_token: f64) -> usize {
+    let cpt = chars_per_token.clamp(2.0, 6.0);
+    messages
+        .iter()
+        .map(|m| ((estimate_message_chars(m) as f64 / cpt).ceil() as usize).max(1))
+        .sum()
 }
 
 pub fn estimate_messages_tokens(messages: &[Value]) -> usize {
@@ -42,12 +92,21 @@ pub fn needs_compaction_with_ratio(
     context_window: usize,
     ratio: f64,
 ) -> bool {
+    needs_compaction_calibrated(messages, context_window, ratio, 4.0)
+}
+
+pub fn needs_compaction_calibrated(
+    messages: &[Value],
+    context_window: usize,
+    ratio: f64,
+    chars_per_token: f64,
+) -> bool {
     if messages.len() <= MIN_KEEP_TAIL + 2 {
         return false;
     }
     let effective_ratio = ratio.clamp(0.25, 0.98);
     let budget = ((context_window as f64) * effective_ratio) as usize;
-    estimate_messages_tokens(messages) > budget
+    estimate_messages_tokens_calibrated(messages, chars_per_token) > budget
 }
 
 pub fn needs_compaction(messages: &[Value], context_window: usize) -> bool {
@@ -195,8 +254,28 @@ pub async fn compact_messages_with_options(
     ratio: f64,
     abort: Option<&std::sync::atomic::AtomicBool>,
 ) -> CompactionReport {
-    let tokens_before = estimate_messages_tokens(messages);
-    if !force && !needs_compaction_with_ratio(messages, ep.capabilities.context_window, ratio) {
+    compact_messages_calibrated(ep, messages, workspace, session_id, force, ratio, 4.0, abort).await
+}
+
+pub async fn compact_messages_calibrated(
+    ep: &LlmEndpoint,
+    messages: &mut Vec<Value>,
+    workspace: Option<&Path>,
+    session_id: Option<&str>,
+    force: bool,
+    ratio: f64,
+    chars_per_token: f64,
+    abort: Option<&std::sync::atomic::AtomicBool>,
+) -> CompactionReport {
+    let tokens_before = estimate_messages_tokens_calibrated(messages, chars_per_token);
+    if !force
+        && !needs_compaction_calibrated(
+            messages,
+            ep.capabilities.context_window,
+            ratio,
+            chars_per_token,
+        )
+    {
         return CompactionReport {
             compacted: false,
             dropped_count: 0,
@@ -272,7 +351,7 @@ pub async fn compact_messages_with_options(
         }
     }
 
-    let tokens_after = estimate_messages_tokens(messages);
+    let tokens_after = estimate_messages_tokens_calibrated(messages, chars_per_token);
     CompactionReport {
         compacted: true,
         dropped_count,
@@ -343,5 +422,46 @@ mod tests {
         assert!(report.compacted);
         assert!(report.summary.contains("Compacted"));
         assert_eq!(msgs[0]["content"], "sys");
+    }
+
+    #[tokio::test]
+    async fn calibration_adapts_within_bounds_and_compacts_50_turn_session() {
+        let mut cal = TokenCalibration::default();
+        let sample = vec![json!({ "role": "user", "content": "a".repeat(500) })];
+        // Dense tokenization (~2 chars/token -> ~250 prompt tokens for ~516 chars)
+        cal.observe(&sample, 250);
+        assert!(cal.chars_per_token >= 2.0 && cal.chars_per_token < 2.5);
+        // Sparse tokenization clamped at 6.0
+        for _ in 0..10 {
+            cal.observe(&sample, 70);
+        }
+        assert!(cal.chars_per_token <= 6.0);
+
+        let mut ep = LlmEndpoint {
+            id: "test".into(),
+            name: "test".into(),
+            kind: ProviderKind::Ollama,
+            base_url: "http://127.0.0.1:9".into(),
+            model: "llama3.2".into(),
+            api_key: None,
+            capabilities: detect_capabilities(ProviderKind::Ollama, "llama3.2", None),
+        };
+        ep.capabilities.context_window = 4_000;
+        let mut msgs = vec![json!({"role": "system", "content": "sys"})];
+        for i in 0..50 {
+            msgs.push(json!({"role": "user", "content": format!("step {i} {}", "code ".repeat(40))}));
+            msgs.push(json!({
+                "role": "assistant",
+                "content": null,
+                "tool_calls": [{"id": format!("c_{i}"), "type": "function", "function": {"name": "read_file", "arguments": "{}"}}]
+            }));
+            msgs.push(json!({"role": "tool", "tool_call_id": format!("c_{i}"), "content": "ok\n".repeat(40)}));
+        }
+        let report =
+            compact_messages_calibrated(&ep, &mut msgs, None, None, false, 0.85, 2.5, None).await;
+        assert!(report.compacted);
+        assert!(report.tokens_after < report.tokens_before);
+        assert_eq!(msgs[0]["role"], "system");
+        assert!(msgs.len() < 30);
     }
 }

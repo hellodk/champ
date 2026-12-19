@@ -737,6 +737,7 @@ mod tests {
         let _ = fs::remove_dir_all(&ws);
     }
 
+    #[test]
     fn sessions_report_errors_when_sessions_path_is_not_directory() {
         let ws = tmp_ws("not-dir");
         let champ = ws.join(".champ");

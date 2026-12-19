@@ -393,10 +393,8 @@ pub fn tool_specs(read_only: bool, mcp: Option<&crate::mcp_client::McpHub>) -> V
             },
         }),
     ));
-    if !read_only {
-        if let Some(hub) = mcp {
-            tools.extend(hub.tool_specs());
-        }
+    if let Some(hub) = mcp {
+        tools.extend(hub.tool_specs_for_mode(read_only));
     }
     tools
 }
@@ -532,80 +530,89 @@ pub async fn execute(
     .await
 }
 
-pub async fn execute_with_session_rules(
+/// Run PreToolUse hooks, evaluate layered tool policy, and prompt for approval when needed.
+pub async fn preflight_hooks_and_policy(
     workspace: &Path,
+    session_rules: &[crate::policy_cmd::PolicyRule],
     name: &str,
     args: &Value,
-    auto_approve: bool,
     headless: bool,
-    session_rules: &[crate::policy_cmd::PolicyRule],
+    auto_approve: bool,
+    requires_approval: bool,
     approve: Option<&mut (dyn FnMut(&super::tool_preview::ApprovalRequest) -> bool + Send)>,
-    pending_edits: &mut Vec<crate::review_cmd::PendingEdit>,
-    mcp: Option<&crate::mcp_client::McpHub>,
-) -> Result<String, String> {
+) -> Result<(String, Value, Option<String>), String> {
     let pre = run_tool_hooks(HookEvent::PreToolUse, name, args, workspace).await;
     if let Some(reason) = pre.blocked {
         crate::audit_log::record_tool(workspace, name, "HOOK_DENY", "denied", Some(&reason));
         return Err(reason);
     }
-    let effective_args = pre.updated_args.as_ref().unwrap_or(args);
+    let effective_args = pre.updated_args.unwrap_or_else(|| args.clone());
     let layers = crate::policy_cmd::load_policy_layers_struct(workspace, None)?
         .with_session_rules(session_rules);
-    let eval = crate::policy_cmd::evaluate_tool_call_in_workspace(
+    let eval = crate::policy_cmd::evaluate_effective_tool_policy(
         &layers,
         Some(workspace),
         name,
-        effective_args,
-        auto_approve,
+        &effective_args,
+        requires_approval,
         headless,
+        auto_approve,
     );
-    let policy_decision = eval.decision.as_str();
-    if policy_decision == "DENY" {
+    if eval.decision == "DENY" {
         crate::audit_log::record_tool(workspace, name, "DENY", "denied", Some(&eval.reason));
         return Err(eval.reason);
     }
-    if policy_decision == "ASK" {
+    if eval.decision == "ASK" {
         let preview =
-            super::tool_preview::build_tool_preview(workspace, name, effective_args);
+            super::tool_preview::build_tool_preview(workspace, name, &effective_args);
         let req = super::tool_preview::ApprovalRequest::new(
             name,
-            effective_args,
+            &effective_args,
             &eval.reason,
             preview,
         );
-        let allowed =
-            super::tool_preview::request_tool_approval(headless, approve, &req);
+        let allowed = super::tool_preview::request_tool_approval(headless, approve, &req);
         if !allowed {
             let reason = format!("approval required for {name} ({})", eval.reason);
             crate::audit_log::record_tool(workspace, name, "ASK", "denied", Some(&reason));
             return Err(reason);
         }
     }
-    let run_result =
-        execute_inner(workspace, name, effective_args, auto_approve, pending_edits, mcp).await;
-    let outcome = if run_result.is_ok() { "ok" } else { "error" };
+    Ok((eval.decision, effective_args, pre.additional_context))
+}
+
+/// Record tool audit entry, execute PostToolUse hooks, and attach hook context.
+pub async fn finish_hooked_tool(
+    workspace: &Path,
+    name: &str,
+    args: &Value,
+    policy_label: &str,
+    pre_ctx: Option<String>,
+    res: Result<String, String>,
+) -> Result<String, String> {
+    let outcome = if res.is_ok() { "ok" } else { "error" };
     crate::audit_log::record_tool(
         workspace,
         name,
-        policy_decision,
+        policy_label,
         outcome,
-        run_result.as_ref().err().map(|s| s.as_str()),
+        res.as_ref().err().map(|s| s.as_str()),
     );
     let post = crate::hooks::run_tool_hooks_with_outcome(
         HookEvent::PostToolUse,
         name,
-        effective_args,
+        args,
         workspace,
-        run_result.as_ref().ok().map(|s| s.as_str()),
-        Some(run_result.is_ok()),
+        res.as_ref().ok().map(|s| s.as_str()),
+        Some(res.is_ok()),
     )
     .await;
-    let extra_ctx = [pre.additional_context, post.additional_context]
+    let extra_ctx = [pre_ctx, post.additional_context]
         .into_iter()
         .flatten()
         .collect::<Vec<_>>()
         .join("\n");
-    match run_result {
+    match res {
         Ok(mut out) => {
             if !extra_ctx.is_empty() {
                 if !out.ends_with('\n') && !out.is_empty() {
@@ -617,6 +624,42 @@ pub async fn execute_with_session_rules(
         }
         Err(e) => Err(e),
     }
+}
+
+pub async fn execute_with_session_rules(
+    workspace: &Path,
+    name: &str,
+    args: &Value,
+    auto_approve: bool,
+    headless: bool,
+    session_rules: &[crate::policy_cmd::PolicyRule],
+    approve: Option<&mut (dyn FnMut(&super::tool_preview::ApprovalRequest) -> bool + Send)>,
+    pending_edits: &mut Vec<crate::review_cmd::PendingEdit>,
+    mcp: Option<&crate::mcp_client::McpHub>,
+) -> Result<String, String> {
+    let requires = crate::policy_cmd::tool_requires_approval(name);
+    let (policy_label, effective_args, pre_ctx) = preflight_hooks_and_policy(
+        workspace,
+        session_rules,
+        name,
+        args,
+        headless,
+        auto_approve,
+        requires,
+        approve,
+    )
+    .await?;
+    let run_result =
+        execute_inner(workspace, name, &effective_args, auto_approve, pending_edits, mcp).await;
+    finish_hooked_tool(
+        workspace,
+        name,
+        &effective_args,
+        &policy_label,
+        pre_ctx,
+        run_result,
+    )
+    .await
 }
 
 pub async fn execute_inner(

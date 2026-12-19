@@ -52,6 +52,7 @@ pub struct ServerState {
     token: String,
     sessions: Mutex<HashMap<String, Arc<SessionSlot>>>,
     runs: Mutex<HashMap<String, TeamRunRecord>>,
+    run_aborts: Mutex<HashMap<String, Arc<AtomicBool>>>,
     run_seq: AtomicU64,
     requests_total: AtomicU64,
     turns_total: AtomicU64,
@@ -68,6 +69,7 @@ impl ServerState {
             token,
             sessions: Mutex::new(HashMap::new()),
             runs: Mutex::new(HashMap::new()),
+            run_aborts: Mutex::new(HashMap::new()),
             run_seq: AtomicU64::new(0),
             requests_total: AtomicU64::new(0),
             turns_total: AtomicU64::new(0),
@@ -351,15 +353,39 @@ pub async fn handle_http_request(
         let st = Arc::clone(&state);
         let rid = run_id.clone();
         let auto = state.flags.yes;
+        let abort = Arc::new(AtomicBool::new(false));
+        state
+            .run_aborts
+            .lock()
+            .await
+            .insert(run_id.clone(), Arc::clone(&abort));
         tokio::spawn(async move {
-            let res = agent::subagents::run_team(&st.workspace, &team, &task, auto).await;
+            let res = crate::team_runner::run_team_with_options(
+                &st.workspace,
+                &team,
+                &task,
+                auto,
+                crate::team_runner::TeamRunOptions::default(),
+                Some(Arc::clone(&abort)),
+            )
+            .await;
+            st.run_aborts.lock().await.remove(&rid);
             let mut runs = st.runs.lock().await;
             if let Some(entry) = runs.get_mut(&rid) {
                 entry.finished_at = Some(now_secs());
                 match res {
-                    Ok(out) => {
+                    Ok((code, out, err)) if code == crate::team_runner::EXIT_OK => {
                         entry.status = "completed".into();
                         entry.output = Some(out);
+                        let _ = err;
+                    }
+                    Ok((_, out, err)) => {
+                        entry.status = if abort.load(Ordering::SeqCst) {
+                            "cancelled".into()
+                        } else {
+                            "failed".into()
+                        };
+                        entry.error = Some(if !err.is_empty() { err } else { out });
                     }
                     Err(e) => {
                         entry.status = "failed".into();
@@ -377,6 +403,20 @@ pub async fn handle_http_request(
             StatusCode::ACCEPTED,
             json!({ "runId": run_id, "status": "running" }),
         ));
+    }
+
+    if method == Method::POST && path.starts_with("/run/") {
+        let rest = path.trim_start_matches("/run/");
+        if let Some(run_id) = rest.strip_suffix("/abort") {
+            if let Some(flag) = state.run_aborts.lock().await.get(run_id).cloned() {
+                flag.store(true, Ordering::SeqCst);
+                return Ok(json_response(StatusCode::OK, json!({ "aborted": true })));
+            }
+            return Ok(json_response(
+                StatusCode::NOT_FOUND,
+                json!({ "error": "active run not found" }),
+            ));
+        }
     }
 
     if method == Method::GET && path.starts_with("/run/") {

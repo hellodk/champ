@@ -95,7 +95,18 @@ async fn streaming_retries_on_503_and_parallel_tools_plus_subagent_and_compactio
                         }
 
                         // Step 1 (after retry): ask for two parallel read_file tool calls.
-                        let has_tool_results = req_json["messages"]
+                        let has_alpha_and_beta = req_json["messages"].as_array().is_some_and(|arr| {
+                            let has_a = arr.iter().any(|m| {
+                                m["role"] == "tool"
+                                    && m["content"].as_str().unwrap_or("").contains("ALPHA_CONTENT")
+                            });
+                            let has_b = arr.iter().any(|m| {
+                                m["role"] == "tool"
+                                    && m["content"].as_str().unwrap_or("").contains("BETA_CONTENT")
+                            });
+                            has_a && has_b
+                        });
+                        let has_any_tool_result = req_json["messages"]
                             .as_array()
                             .is_some_and(|arr| arr.iter().any(|m| m["role"] == "tool"));
                         let has_subagent_result = req_json["messages"].as_array().is_some_and(|arr| {
@@ -108,7 +119,7 @@ async fn streaming_retries_on_503_and_parallel_tools_plus_subagent_and_compactio
                             })
                         });
 
-                        if !has_tool_results {
+                        if !has_any_tool_result {
                             let payload = json!({
                                 "choices": [{
                                     "finish_reason": "tool_calls",
@@ -138,6 +149,11 @@ async fn streaming_retries_on_503_and_parallel_tools_plus_subagent_and_compactio
                         }
 
                         if !has_subagent_result {
+                            assert!(
+                                has_alpha_and_beta,
+                                "parallel read_file results must contain file contents, got: {:?}",
+                                req_json["messages"]
+                            );
                             let payload = json!({
                                 "choices": [{
                                     "finish_reason": "tool_calls",
@@ -216,9 +232,11 @@ async fn streaming_retries_on_503_and_parallel_tools_plus_subagent_and_compactio
     assert!(streamed.lock().unwrap().contains("Final verified."));
     assert!(call_count.load(Ordering::SeqCst) >= 4);
 
-    // Verify audit log recorded read_file + delegate_task.
+    // Verify audit log recorded read_file + delegate_task with ALLOW + ok.
     let audit = fs::read_to_string(ws.join(".champ/audit.jsonl")).unwrap();
     assert!(audit.contains("\"tool\":\"read_file\""));
+    assert!(audit.contains("\"policy\":\"ALLOW\""));
+    assert!(audit.contains("\"outcome\":\"ok\""));
     assert!(audit.contains("\"tool\":\"delegate_task\""));
 
     // Verify manual compaction persists checkpoint and session replay picks it up.

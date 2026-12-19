@@ -101,10 +101,7 @@ fn load_file(path: &Path, scope: &str, strict: bool) -> Result<PolicyLoad, Strin
 }
 
 fn home_dir() -> PathBuf {
-    std::env::var_os("HOME")
-        .or_else(|| std::env::var_os("USERPROFILE"))
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from("."))
+    crate::config_cmd::champ_home()
 }
 
 pub fn load_policy_layers_with_home(
@@ -451,11 +448,43 @@ pub fn evaluate_tool_call_in_workspace(
     worst_evaluation(&evals)
 }
 
+pub fn evaluate_effective_tool_policy(
+    layers: &PolicyLayers,
+    cwd: Option<&Path>,
+    tool_name: &str,
+    args: &serde_json::Value,
+    requires_approval: bool,
+    headless: bool,
+    auto_approve: bool,
+) -> PolicyEvaluation {
+    // Only treat headless as blocking ASK when auto_approve is false; `--yes` / autonomous
+    // may satisfy ASK rules while never overriding explicit DENY rules.
+    let effective_headless = headless && !auto_approve;
+    let eval = evaluate_tool_call_in_workspace(
+        layers,
+        cwd,
+        tool_name,
+        args,
+        requires_approval,
+        effective_headless,
+    );
+    if eval.decision == "ASK" && auto_approve {
+        PolicyEvaluation {
+            decision: "ALLOW".into(),
+            source: eval.source,
+            reason: format!("auto-approved ({})", eval.reason),
+        }
+    } else {
+        eval
+    }
+}
+
 pub fn tool_requires_approval(name: &str) -> bool {
     if name.starts_with("mcp_") || name == "delegate_task" {
         return true;
     }
-    if crate::lsp_manager::LspManager::is_lsp_tool(name)
+    if matches!(name, "todo_write" | "ask_user")
+        || crate::lsp_manager::LspManager::is_lsp_tool(name)
         || crate::agent::tools::is_read_only_tool(name)
     {
         return false;

@@ -147,6 +147,8 @@ jobs:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
       - name: Run cli-rs unit tests
+        env:
+          RUSTFLAGS: "-D warnings"
         run: cargo test --manifest-path cli-rs/Cargo.toml -- --test-threads=1
 
   terminal-daily-driver:

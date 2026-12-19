@@ -18,9 +18,7 @@ use std::time::SystemTime;
 use serde_json::{json, Value};
 
 use crate::args::Flags;
-use crate::hooks::{
-    run_lifecycle_hooks, run_session_hooks, run_tool_hooks, run_tool_hooks_with_outcome, HookEvent,
-};
+use crate::hooks::{run_lifecycle_hooks, run_session_hooks, HookEvent};
 use crate::lsp_manager::LspManager;
 use crate::mcp_client::McpManager;
 
@@ -205,6 +203,8 @@ pub struct AgentRuntimeContext {
     pub messages: Vec<Value>,
     pub session_id: Option<String>,
     pub last_usage: Option<llm::TokenUsage>,
+    pub cumulative_usage: llm::TokenUsage,
+    pub token_calibration: compaction::TokenCalibration,
 }
 
 impl AgentRuntimeContext {
@@ -240,6 +240,8 @@ impl AgentRuntimeContext {
             messages,
             session_id: None,
             last_usage: None,
+            cumulative_usage: llm::TokenUsage::default(),
+            token_calibration: compaction::TokenCalibration::default(),
         }
     }
 
@@ -348,13 +350,14 @@ impl AgentRuntimeContext {
     }
 
     pub async fn compact(&mut self, force: bool) -> compaction::CompactionReport {
-        compaction::compact_messages_with_options(
+        compaction::compact_messages_calibrated(
             &self.endpoint,
             &mut self.messages,
             Some(&self.workspace),
             self.session_id.as_deref(),
             force,
             self.proactive_compact_ratio,
+            self.token_calibration.chars_per_token,
             None,
         )
         .await
@@ -662,8 +665,12 @@ pub async fn run_loop_with_ctx(
         }
         resp.content = strip_thinking_tags(&resp.content);
 
-        if resp.usage.is_some() {
-            ctx.last_usage = resp.usage.clone();
+        if let Some(ref u) = resp.usage {
+            ctx.token_calibration.observe(&ctx.messages, u.prompt_tokens);
+            ctx.last_usage = Some(u.clone());
+            ctx.cumulative_usage.prompt_tokens += u.prompt_tokens;
+            ctx.cumulative_usage.completion_tokens += u.completion_tokens;
+            ctx.cumulative_usage.total_tokens += u.total_tokens;
         }
         ctx.messages.push(resp.to_assistant_message());
 
@@ -841,21 +848,21 @@ fn can_run_in_parallel(ctx: &AgentRuntimeContext, name: &str, args: &Value) -> b
     if !tools::is_read_only_tool(name) || LspManager::is_lsp_tool(name) {
         return false;
     }
-    if let Ok(layers) = crate::policy_cmd::load_policy_layers_struct(&ctx.workspace, None) {
-        let merged = layers.with_session_rules(&ctx.session_policy_rules);
-        let eval = crate::policy_cmd::evaluate_tool_call_in_workspace(
-            &merged,
-            Some(&ctx.workspace),
-            name,
-            args,
-            false,
-            true,
-        );
-        if eval.decision != "ALLOW" {
-            return false;
-        }
-    }
-    true
+    let Ok(layers) = crate::policy_cmd::load_policy_layers_struct(&ctx.workspace, None) else {
+        // Fail closed by forcing sequential path where preflight surfaces the policy error.
+        return false;
+    };
+    let merged = layers.with_session_rules(&ctx.session_policy_rules);
+    let eval = crate::policy_cmd::evaluate_effective_tool_policy(
+        &merged,
+        Some(&ctx.workspace),
+        name,
+        args,
+        false,
+        true,
+        ctx.auto_approve,
+    );
+    eval.decision == "ALLOW"
 }
 
 async fn execute_tool_batch(
@@ -1002,97 +1009,6 @@ fn read_before_edit_warning(ctx: &AgentRuntimeContext, rel: &str) -> Option<Stri
     }
 }
 
-async fn run_preflight_hooks_and_policy(
-    workspace: &Path,
-    session_rules: &[crate::policy_cmd::PolicyRule],
-    name: &str,
-    args: &Value,
-    headless: bool,
-    auto_approve: bool,
-    approve: Option<&mut (dyn FnMut(&tool_preview::ApprovalRequest) -> bool + Send)>,
-) -> Result<(String, Value, Option<String>), String> {
-    let pre = run_tool_hooks(HookEvent::PreToolUse, name, args, workspace).await;
-    if let Some(reason) = pre.blocked {
-        crate::audit_log::record_tool(workspace, name, "HOOK_DENY", "denied", Some(&reason));
-        return Err(reason);
-    }
-    let effective_args = pre.updated_args.unwrap_or_else(|| args.clone());
-    let layers = crate::policy_cmd::load_policy_layers_struct(workspace, None)?
-        .with_session_rules(session_rules);
-    let eval = crate::policy_cmd::evaluate_tool_call_in_workspace(
-        &layers,
-        Some(workspace),
-        name,
-        &effective_args,
-        auto_approve,
-        headless,
-    );
-    if eval.decision == "DENY" {
-        crate::audit_log::record_tool(workspace, name, "DENY", "denied", Some(&eval.reason));
-        return Err(eval.reason);
-    }
-    if eval.decision == "ASK" {
-        let preview =
-            tool_preview::build_tool_preview(workspace, name, &effective_args);
-        let req = tool_preview::ApprovalRequest::new(
-            name,
-            &effective_args,
-            &eval.reason,
-            preview,
-        );
-        let allowed = tool_preview::request_tool_approval(headless, approve, &req);
-        if !allowed {
-            let reason = format!("approval required for {name} ({})", eval.reason);
-            crate::audit_log::record_tool(workspace, name, "ASK", "denied", Some(&reason));
-            return Err(reason);
-        }
-    }
-    Ok((eval.decision, effective_args, pre.additional_context))
-}
-
-async fn finish_hooked_tool(
-    workspace: &Path,
-    name: &str,
-    args: &Value,
-    policy_label: &str,
-    pre_ctx: Option<String>,
-    res: Result<String, String>,
-) -> Result<String, String> {
-    crate::audit_log::record_tool(
-        workspace,
-        name,
-        policy_label,
-        if res.is_ok() { "ok" } else { "error" },
-        res.as_ref().err().map(|s| s.as_str()),
-    );
-    let post = run_tool_hooks_with_outcome(
-        HookEvent::PostToolUse,
-        name,
-        args,
-        workspace,
-        res.as_ref().ok().map(|s| s.as_str()),
-        Some(res.is_ok()),
-    )
-    .await;
-    let extra_ctx = [pre_ctx, post.additional_context]
-        .into_iter()
-        .flatten()
-        .collect::<Vec<_>>()
-        .join("\n");
-    match res {
-        Ok(mut out) => {
-            if !extra_ctx.is_empty() {
-                if !out.ends_with('\n') && !out.is_empty() {
-                    out.push('\n');
-                }
-                out.push_str(&format!("[hook context]\n{extra_ctx}\n"));
-            }
-            Ok(out)
-        }
-        Err(e) => Err(e),
-    }
-}
-
 async fn execute_one_tool(
     ctx: &mut AgentRuntimeContext,
     name: &str,
@@ -1105,39 +1021,59 @@ async fn execute_one_tool(
             .approve
             .as_mut()
             .map(|b| b.as_mut() as &mut (dyn FnMut(&tool_preview::ApprovalRequest) -> bool + Send));
-        let (policy_label, effective_args, pre_ctx) = run_preflight_hooks_and_policy(
+        let (policy_label, effective_args, pre_ctx) = tools::preflight_hooks_and_policy(
             &ctx.workspace,
             &ctx.session_policy_rules,
             name,
             args,
             headless,
             ctx.auto_approve,
+            crate::policy_cmd::tool_requires_approval(name),
             approve_cb,
         )
         .await?;
         let res = ctx.lsp.execute_tool(name, &effective_args).await;
-        return finish_hooked_tool(&ctx.workspace, name, &effective_args, &policy_label, pre_ctx, res)
-            .await;
+        return tools::finish_hooked_tool(
+            &ctx.workspace,
+            name,
+            &effective_args,
+            &policy_label,
+            pre_ctx,
+            res,
+        )
+        .await;
     }
 
-    if ctx.mcp.has_tool(name) && !ctx.read_only {
+    if ctx.mcp.has_tool(name) {
+        let is_ro_mcp = ctx.mcp.is_read_only_tool(name);
+        if ctx.read_only && !is_ro_mcp {
+            return Err(format!("MCP tool {name} disabled in read-only mode"));
+        }
         let approve_cb = hooks
             .approve
             .as_mut()
             .map(|b| b.as_mut() as &mut (dyn FnMut(&tool_preview::ApprovalRequest) -> bool + Send));
-        let (policy_label, effective_args, pre_ctx) = run_preflight_hooks_and_policy(
+        let (policy_label, effective_args, pre_ctx) = tools::preflight_hooks_and_policy(
             &ctx.workspace,
             &ctx.session_policy_rules,
             name,
             args,
             headless,
             ctx.auto_approve,
+            !is_ro_mcp,
             approve_cb,
         )
         .await?;
         let res = ctx.mcp.call_tool(name, &effective_args).await;
-        return finish_hooked_tool(&ctx.workspace, name, &effective_args, &policy_label, pre_ctx, res)
-            .await;
+        return tools::finish_hooked_tool(
+            &ctx.workspace,
+            name,
+            &effective_args,
+            &policy_label,
+            pre_ctx,
+            res,
+        )
+        .await;
     }
 
     if let Some(plugin_tool) = crate::plugins::find_custom_tool(&ctx.workspace, name) {
@@ -1148,46 +1084,69 @@ async fn execute_one_tool(
             .approve
             .as_mut()
             .map(|b| b.as_mut() as &mut (dyn FnMut(&tool_preview::ApprovalRequest) -> bool + Send));
-        let (policy_label, effective_args, pre_ctx) = run_preflight_hooks_and_policy(
+        let (policy_label, effective_args, pre_ctx) = tools::preflight_hooks_and_policy(
             &ctx.workspace,
             &ctx.session_policy_rules,
             name,
             args,
             headless,
             ctx.auto_approve,
+            !plugin_tool.read_only,
             approve_cb,
         )
         .await?;
         let res =
             crate::plugins::execute_custom_tool(&ctx.workspace, &plugin_tool, &effective_args).await;
-        return finish_hooked_tool(&ctx.workspace, name, &effective_args, &policy_label, pre_ctx, res)
-            .await;
+        return tools::finish_hooked_tool(
+            &ctx.workspace,
+            name,
+            &effective_args,
+            &policy_label,
+            pre_ctx,
+            res,
+        )
+        .await;
     }
 
     if name == "delegate_task" {
-        let role = args
+        let approve_cb = hooks
+            .approve
+            .as_mut()
+            .map(|b| b.as_mut() as &mut (dyn FnMut(&tool_preview::ApprovalRequest) -> bool + Send));
+        let (policy_label, effective_args, pre_ctx) = tools::preflight_hooks_and_policy(
+            &ctx.workspace,
+            &ctx.session_policy_rules,
+            name,
+            args,
+            headless,
+            ctx.auto_approve,
+            crate::policy_cmd::tool_requires_approval(name),
+            approve_cb,
+        )
+        .await?;
+        let role = effective_args
             .get("role")
             .and_then(|v| v.as_str())
             .ok_or_else(|| "missing arg role".to_string())?
             .to_string();
-        let task = args
+        let task = effective_args
             .get("task")
             .and_then(|v| v.as_str())
             .ok_or_else(|| "missing arg task".to_string())?
             .to_string();
-        let ro = args
+        let ro = effective_args
             .get("readOnly")
             .and_then(|v| v.as_bool())
             .unwrap_or(false);
-        let model = args
+        let model = effective_args
             .get("model")
             .and_then(|v| v.as_str())
             .map(|s| s.to_string());
-        let max_iterations = args
+        let max_iterations = effective_args
             .get("maxIterations")
             .and_then(|v| v.as_u64())
             .unwrap_or(15) as u32;
-        let outcome = subagents::run_subagent(
+        let res = subagents::run_subagent(
             &ctx.workspace,
             &ctx.endpoint,
             subagents::SubagentRequest {
@@ -1197,16 +1156,28 @@ async fn execute_one_tool(
                 max_iterations,
                 model,
                 depth: ctx.subagent_depth,
+                session_policy_rules: ctx.session_policy_rules.clone(),
             },
             ctx.read_only,
             ctx.auto_approve,
             hooks.abort.clone(),
         )
-        .await?;
-        return Ok(format!(
-            "[Subagent {} | model={}]\n{}",
-            outcome.role, outcome.model, outcome.output
-        ));
+        .await
+        .map(|outcome| {
+            format!(
+                "[Subagent {} | model={}]\n{}",
+                outcome.role, outcome.model, outcome.output
+            )
+        });
+        return tools::finish_hooked_tool(
+            &ctx.workspace,
+            name,
+            &effective_args,
+            &policy_label,
+            pre_ctx,
+            res,
+        )
+        .await;
     }
 
     if name == "todo_write" {
