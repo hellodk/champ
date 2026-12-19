@@ -65,7 +65,43 @@ function absPathForRel(
   return abs;
 }
 
-function flattenLocations(
+function safeDecodeUriComponent(raw: string): string {
+  try {
+    return decodeURIComponent(raw);
+  } catch {
+    return raw.replace(/(?:%[0-9A-Fa-f]{2})+/g, (seq) => {
+      try {
+        return decodeURIComponent(seq);
+      } catch {
+        return seq;
+      }
+    });
+  }
+}
+
+function uriToFilePath(uri: string): string {
+  if (!uri.startsWith("file://")) return uri;
+  let raw = uri.slice("file://".length);
+  if (raw.startsWith("localhost/")) {
+    raw = raw.slice("localhost".length);
+  }
+  const decoded = safeDecodeUriComponent(raw);
+  return decoded.replace(/^\/([A-Za-z]:)/, "$1");
+}
+
+function uriToWorkspaceRelative(
+  workspaceRoot: string,
+  uriOrPath: string,
+): string {
+  const filePath = uriToFilePath(uriOrPath);
+  if (!path.isAbsolute(filePath) && !/^[A-Za-z]:[/\\]/.test(filePath)) {
+    return filePath.replace(/\\/g, "/");
+  }
+  const rel = path.relative(workspaceRoot, filePath).replace(/\\/g, "/");
+  return rel || ".";
+}
+
+export function flattenLocations(
   workspaceRoot: string,
   raw: unknown,
 ): LspLocationHit[] {
@@ -83,12 +119,7 @@ function flattenLocations(
     const uri = rec.uri ?? rec.targetUri;
     const range = rec.range ?? rec.targetRange;
     if (!uri || !range?.start) continue;
-    const filePath = uri.startsWith("file://")
-      ? decodeURIComponent(
-          uri.slice("file://".length).replace(/^\/([A-Za-z]:)/, "$1"),
-        )
-      : uri;
-    const rel = path.relative(workspaceRoot, filePath).replace(/\\/g, "/");
+    const rel = uriToWorkspaceRelative(workspaceRoot, uri);
     hits.push({
       path: rel,
       line: (range.start.line ?? 0) + 1,
@@ -98,7 +129,11 @@ function flattenLocations(
   return hits;
 }
 
-function flattenDocumentSymbols(relPath: string, raw: unknown): LspSymbolHit[] {
+export function flattenDocumentSymbols(
+  workspaceRoot: string,
+  relPath: string,
+  raw: unknown,
+): LspSymbolHit[] {
   if (!Array.isArray(raw)) return [];
   const out: LspSymbolHit[] = [];
   const walk = (nodes: unknown[]) => {
@@ -120,22 +155,16 @@ function flattenDocumentSymbols(relPath: string, raw: unknown): LspSymbolHit[] {
         typeof sym.kind === "number"
           ? (SYMBOL_KINDS[sym.kind] ?? String(sym.kind))
           : "Unknown";
-      let filePath = relPath;
+      let filePath = relPath.replace(/\\/g, "/");
       let line = (sym.range?.start?.line ?? 0) + 1;
       if (sym.location?.uri) {
-        const uri = sym.location.uri;
-        const abs = uri.startsWith("file://")
-          ? decodeURIComponent(
-              uri.slice("file://".length).replace(/^\/([A-Za-z]:)/, "$1"),
-            )
-          : uri;
-        filePath = path.basename(abs) === abs ? relPath : abs;
+        filePath = uriToWorkspaceRelative(workspaceRoot, sym.location.uri);
         line = (sym.location.range?.start?.line ?? 0) + 1;
       }
       out.push({
         name,
         kind,
-        path: filePath.replace(/\\/g, "/"),
+        path: filePath,
         line,
         detail: sym.detail,
       });
@@ -148,7 +177,7 @@ function flattenDocumentSymbols(relPath: string, raw: unknown): LspSymbolHit[] {
   return out;
 }
 
-function flattenWorkspaceSymbols(
+export function flattenWorkspaceSymbols(
   workspaceRoot: string,
   raw: unknown,
   limit: number,
@@ -165,18 +194,14 @@ function flattenWorkspaceSymbols(
       };
     };
     const uri = sym.location?.uri ?? "";
-    const filePath = uri.startsWith("file://")
-      ? decodeURIComponent(
-          uri.slice("file://".length).replace(/^\/([A-Za-z]:)/, "$1"),
-        )
-      : uri;
+    const rel = uri ? uriToWorkspaceRelative(workspaceRoot, uri) : "";
     return {
       name: sym.name ?? "",
       kind:
         typeof sym.kind === "number"
           ? (SYMBOL_KINDS[sym.kind] ?? String(sym.kind))
           : "Unknown",
-      path: path.relative(workspaceRoot, filePath).replace(/\\/g, "/"),
+      path: rel,
       line: (sym.location?.range?.start?.line ?? 0) + 1,
       detail: sym.containerName,
     };
@@ -333,7 +358,7 @@ async function runDocumentSymbols(
       relPath,
     );
     const raw = await session.documentSymbols(resolved, relPath);
-    const symbols = flattenDocumentSymbols(relPath, raw);
+    const symbols = flattenDocumentSymbols(context.workspaceRoot, relPath, raw);
     return { success: true, output: formatSymbols(symbols) };
   } catch (err) {
     return { success: false, output: serverStartHint("documentSymbol", err) };
