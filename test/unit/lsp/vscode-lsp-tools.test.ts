@@ -92,19 +92,22 @@ describe("vscode-lsp-tools openTextDocument before diagnostics", () => {
   it("calls openTextDocument before getDiagnostics in lsp_diagnostics", async () => {
     const tools = createVscodeLspTools();
     const diagTool = tools.find((t) => t.name === "lsp_diagnostics")!;
+    const expectedAbs = path.resolve(ctx.workspaceRoot, "src/app.ts");
+    const expectedRel = path.relative(ctx.workspaceRoot, expectedAbs);
     const res = await diagTool.execute({ path: "src/app.ts" }, ctx);
 
     expect(res.success).toBe(true);
-    expect(res.output).toContain("error src/app.ts:3:4 [ts]: type mismatch");
+    expect(res.output).toContain(`error ${expectedRel}:3:4 [ts]: type mismatch`);
     expect(callOrder).toEqual([
-      "openTextDocument:/tmp/vscode-ws/src/app.ts",
-      "getDiagnostics:/tmp/vscode-ws/src/app.ts",
+      `openTextDocument:${expectedAbs}`,
+      `getDiagnostics:${expectedAbs}`,
     ]);
   });
 
   it("calls openTextDocument before polling getDiagnostics in wait_for_diagnostics", async () => {
     const tools = createVscodeLspTools();
     const waitTool = tools.find((t) => t.name === "wait_for_diagnostics")!;
+    const expectedAbs = path.resolve(ctx.workspaceRoot, "src/app.ts");
     const res = await waitTool.execute(
       { path: "src/app.ts", timeoutMs: 200, stableMs: 50 },
       ctx,
@@ -112,7 +115,7 @@ describe("vscode-lsp-tools openTextDocument before diagnostics", () => {
 
     expect(res.success).toBe(true);
     expect(res.output).toContain("type mismatch");
-    expect(callOrder[0]).toBe("openTextDocument:/tmp/vscode-ws/src/app.ts");
+    expect(callOrder[0]).toBe(`openTextDocument:${expectedAbs}`);
     const firstGetIdx = callOrder.findIndex((c) =>
       c.startsWith("getDiagnostics:"),
     );
