@@ -388,8 +388,18 @@ fn lexical_normalize_path(raw: &str) -> String {
 fn normalize_policy_path(cwd: Option<&Path>, raw: &str) -> String {
     let trimmed = raw.trim();
     if let Some(ws) = cwd {
+        let ws_canon = ws.canonicalize().unwrap_or_else(|_| ws.to_path_buf());
         if let Ok(resolved) = crate::agent::tools::resolve_in_workspace_for_write(ws, trimmed) {
-            let ws_canon = ws.canonicalize().unwrap_or_else(|_| ws.to_path_buf());
+            if let Ok(rel) = resolved.strip_prefix(&ws_canon) {
+                let s = rel.to_string_lossy().replace('\\', "/");
+                if !s.is_empty() {
+                    return s;
+                }
+            }
+        }
+        // Fallback to canonical read resolution so `sub/../.env` and workspace symlinks
+        // still match `path` DENY/ASK rules for the underlying canonical workspace file.
+        if let Ok(resolved) = crate::agent::tools::resolve_in_workspace(ws, trimmed) {
             if let Ok(rel) = resolved.strip_prefix(&ws_canon) {
                 let s = rel.to_string_lossy().replace('\\', "/");
                 if !s.is_empty() {
@@ -492,6 +502,46 @@ pub fn tool_requires_approval(name: &str) -> bool {
     true
 }
 
+/// Returns true only when an ASK decision can safely be cached per-tool for the session
+/// (never for managed rules or targeted shell/path/mcp rules).
+pub fn is_session_cacheable_ask(
+    layers: &PolicyLayers,
+    cwd: Option<&Path>,
+    tool_name: &str,
+    args: &serde_json::Value,
+    eval: &PolicyEvaluation,
+) -> bool {
+    if eval.source == "managed" {
+        return false;
+    }
+    if tool_name.starts_with("mcp_") {
+        let mcp_eval = evaluate_one(layers, "mcp", tool_name, false, false);
+        if mcp_eval.decision != "ALLOW" {
+            return false;
+        }
+    }
+    if tool_name == "run_terminal_cmd" {
+        if let Some(cmd) = args.get("command").and_then(|v| v.as_str()) {
+            let sh_eval = evaluate_one(layers, "shell", cmd, false, false);
+            if sh_eval.decision != "ALLOW" {
+                return false;
+            }
+        }
+    }
+    if let Some(path) = args.get("path").and_then(|v| v.as_str()) {
+        if !path.is_empty() {
+            let norm = normalize_policy_path(cwd, path);
+            if evaluate_one(layers, "path", &norm, false, false).decision != "ALLOW"
+                || (norm != path
+                    && evaluate_one(layers, "path", path, false, false).decision != "ALLOW")
+            {
+                return false;
+            }
+        }
+    }
+    true
+}
+
 pub fn enforce_tool_policy(
     cwd: &Path,
     tool_name: &str,
@@ -502,8 +552,15 @@ pub fn enforce_tool_policy(
 ) -> Result<PolicyEvaluation, String> {
     let layers = load_policy_layers_struct(cwd, None)?;
     let requires = tool_requires_approval(tool_name);
-    let evaluation =
-        evaluate_tool_call_in_workspace(&layers, Some(cwd), tool_name, args, requires, headless);
+    let evaluation = evaluate_effective_tool_policy(
+        &layers,
+        Some(cwd),
+        tool_name,
+        args,
+        requires,
+        headless,
+        auto_approve,
+    );
     match evaluation.decision.as_str() {
         "ALLOW" => Ok(evaluation),
         "DENY" => Err(format!(
@@ -516,13 +573,18 @@ pub fn enforce_tool_policy(
             reason: "auto-approved (--yes)".into(),
         }),
         "ASK" => {
+            if headless {
+                return Err("policy: headless mode cannot request approval".into());
+            }
             let preview = crate::agent::tool_preview::build_tool_preview(cwd, tool_name, args);
+            let cacheable = is_session_cacheable_ask(&layers, Some(cwd), tool_name, args, &evaluation);
             let req = crate::agent::tool_preview::ApprovalRequest::new(
                 tool_name,
                 args,
                 &evaluation.reason,
                 preview,
-            );
+            )
+            .with_session_cache(cacheable);
             let approved = if let Some(cb) = approve.as_mut() {
                 cb(&req)
             } else {

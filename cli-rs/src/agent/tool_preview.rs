@@ -68,6 +68,7 @@ pub struct ApprovalRequest {
     pub args_json: String,
     pub preview: Option<ToolPreview>,
     pub policy_reason: String,
+    pub allow_session_cache: bool,
 }
 
 impl ApprovalRequest {
@@ -82,7 +83,13 @@ impl ApprovalRequest {
             args_json: args.to_string(),
             preview,
             policy_reason: policy_reason.into(),
+            allow_session_cache: true,
         }
+    }
+
+    pub fn with_session_cache(mut self, allow: bool) -> Self {
+        self.allow_session_cache = allow;
+        self
     }
 
     /// Legacy single-line prompt (stdin / logs).

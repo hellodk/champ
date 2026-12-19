@@ -48,7 +48,12 @@ impl TuiState {
         if let Some(pending) = self.pending_approval.take() {
             let tool_name = pending.request.tool_name.clone();
             if is_always_allow_approval_input(key) {
-                if !tool_name.is_empty() {
+                if !pending.request.allow_session_cache {
+                    self.push_item(
+                        TranscriptKind::System,
+                        "Approved once (managed or scoped shell/path rule cannot be cached for session).",
+                    );
+                } else if !tool_name.is_empty() {
                     self.session_allowed_tools.insert(tool_name.clone());
                     let _ = cmd_tx.send(WorkerCmd::Slash(format!("/allow-session {tool_name}")));
                     if matches!(key.code, KeyCode::Char('A')) {
@@ -161,7 +166,7 @@ impl TuiState {
                     self.modal = OverlayModal::ModelPicker { cursor: 0 };
                     return;
                 }
-                KeyCode::Char('e') => {
+                KeyCode::Char('g') | KeyCode::Char('G') => {
                     self.modal = OverlayModal::Details;
                     return;
                 }
@@ -294,11 +299,16 @@ impl TuiState {
                 _ => {}
             },
             KeyCode::Char('k') | KeyCode::Char('K') => {
-                if let OverlayModal::Sessions { cursor } = &self.modal {
+                if let OverlayModal::Sessions { cursor } = &mut self.modal {
                     if let Some(row) = self.available_sessions.get(*cursor).cloned() {
                         match crate::session::delete_session(&self.workspace, &row.id) {
                             Ok(()) => {
                                 self.available_sessions.retain(|s| s.id != row.id);
+                                if self.available_sessions.is_empty() {
+                                    *cursor = 0;
+                                } else {
+                                    *cursor = (*cursor).min(self.available_sessions.len() - 1);
+                                }
                                 self.push_item(
                                     TranscriptKind::System,
                                     format!("Deleted session {}.", row.id),
@@ -334,12 +344,18 @@ impl TuiState {
                     }
                     OverlayModal::Settings { cursor } => match cursor {
                         0 => {
+                            self.session_always_approve = false;
+                            self.session_allowed_tools.clear();
                             let _ = cmd_tx.send(WorkerCmd::Slash("/mode read-only".into()));
                         }
                         1 => {
+                            self.session_always_approve = false;
+                            self.session_allowed_tools.clear();
                             let _ = cmd_tx.send(WorkerCmd::Slash("/mode supervised".into()));
                         }
                         2 => {
+                            self.session_always_approve = false;
+                            self.session_allowed_tools.clear();
                             let _ = cmd_tx.send(WorkerCmd::Slash("/mode autonomous".into()));
                         }
                         3 => {
@@ -416,8 +432,18 @@ impl TuiState {
                 return;
             }
             self.transcript.clear();
+            self.tool_records.clear();
+            self.tool_id_map.clear();
+            self.pending_tool_paths.clear();
+            self.expanded_tool = None;
+            self.plan_items.clear();
+            self.changed_files.clear();
             let _ = cmd_tx.send(WorkerCmd::Slash("/clear".into()));
             return;
+        }
+        if text.starts_with("/mode") {
+            self.session_always_approve = false;
+            self.session_allowed_tools.clear();
         }
         if text.starts_with('/') {
             let _ = cmd_tx.send(WorkerCmd::Slash(text.to_string()));

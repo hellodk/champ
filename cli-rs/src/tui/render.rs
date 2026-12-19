@@ -289,7 +289,7 @@ pub fn draw_ui(f: &mut Frame, state: &TuiState) {
             format!(" {} Running… (Ctrl+C abort)", spinner[state.tick % spinner.len()])
         } else {
             format!(
-                " {} Running… (Ctrl+C abort) | F2 Models  F3 Settings  F5 Plan  Ctrl+E Details",
+                " {} Running… (Ctrl+C abort) | F2 Models  F3 Settings  F5 Plan  Ctrl+G Details  Ctrl+E Tools",
                 spinner[state.tick % spinner.len()]
             )
         }

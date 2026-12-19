@@ -91,7 +91,7 @@ pub fn budget_tool_output_with_spill(
         };
         let spill_rel = format!(".champ/tool-outputs/{file_name}");
         let spill_abs = ws.join(&spill_rel);
-        if crate::security::write_atomic_secure(&spill_abs, output.as_bytes(), true).is_ok() {
+        if crate::security::write_atomic_secure_bytes_under(ws, &spill_abs, output.as_bytes(), true).is_ok() {
             return format!(
                 "{head}\n\n... [output truncated ({total_chars} chars, budget {budget}); full output saved to {spill_rel} — use read_file with start_line/end_line to inspect] ...\n\n{tail}"
             );
@@ -565,12 +565,20 @@ pub async fn preflight_hooks_and_policy(
     if eval.decision == "ASK" {
         let preview =
             super::tool_preview::build_tool_preview(workspace, name, &effective_args);
+        let cacheable = crate::policy_cmd::is_session_cacheable_ask(
+            &layers,
+            Some(workspace),
+            name,
+            &effective_args,
+            &eval,
+        );
         let req = super::tool_preview::ApprovalRequest::new(
             name,
             &effective_args,
             &eval.reason,
             preview,
-        );
+        )
+        .with_session_cache(cacheable);
         let allowed = super::tool_preview::request_tool_approval(headless, approve, &req);
         if !allowed {
             let reason = format!("approval required for {name} ({})", eval.reason);
@@ -672,7 +680,7 @@ pub async fn execute_inner(
 ) -> Result<String, String> {
     if name.starts_with("mcp_") {
         let hub = mcp.ok_or_else(|| "MCP tools are not configured".to_string())?;
-        return hub.invoke(name, args);
+        return hub.call_tool(name, args).await;
     }
     match name {
         "read_file" => {
@@ -940,7 +948,7 @@ pub async fn execute_inner(
                 .get("replace_all")
                 .and_then(|v| v.as_bool())
                 .unwrap_or(false);
-            let path = resolve_in_workspace(workspace, &rel)?;
+            let path = resolve_in_workspace_for_write(workspace, &rel)?;
             check_protected_write_path(workspace, &path)?;
             let text = fs::read_to_string(&path).map_err(|e| e.to_string())?;
             if !text.contains(&old) {
@@ -969,7 +977,7 @@ pub async fn execute_inner(
             if hunks.is_empty() {
                 return Err("hunks array cannot be empty".into());
             }
-            let path = resolve_in_workspace(workspace, &rel)?;
+            let path = resolve_in_workspace_for_write(workspace, &rel)?;
             check_protected_write_path(workspace, &path)?;
             let orig = fs::read_to_string(&path).map_err(|e| e.to_string())?;
             let mut updated = orig.clone();
@@ -1073,7 +1081,13 @@ pub async fn execute_inner(
             }
             let mut sections = Vec::new();
             for (label, path) in candidates {
-                let Ok(text) = fs::read_to_string(&path) else {
+                if fs::symlink_metadata(&path).is_ok_and(|m| m.file_type().is_symlink()) {
+                    continue;
+                }
+                let Ok(canon) = resolve_in_workspace(workspace, &path.to_string_lossy()) else {
+                    continue;
+                };
+                let Ok(text) = fs::read_to_string(&canon) else {
                     continue;
                 };
                 if text.trim().is_empty() {
@@ -1102,7 +1116,7 @@ pub async fn execute_inner(
         }
         "delete_file" => {
             let rel = arg_str(args, "path")?;
-            let path = resolve_in_workspace(workspace, &rel)?;
+            let path = resolve_in_workspace_for_write(workspace, &rel)?;
             check_protected_write_path(workspace, &path)?;
             if path.is_dir() {
                 return Err("delete_file only removes files, not directories".into());

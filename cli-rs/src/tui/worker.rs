@@ -14,7 +14,6 @@ use crossterm::terminal::{
 use ratatui::backend::CrosstermBackend;
 use ratatui::Terminal;
 
-use crate::agent::compaction::estimate_messages_tokens;
 use crate::agent::jobs::JobManager;
 use crate::agent::llm::list_configured_models;
 use crate::agent::{self, AgentRuntimeContext, TurnHooks};
@@ -302,7 +301,7 @@ pub fn run_tui_sync(workspace: &Path, flags: &Flags) -> i32 {
                         provider: ctx.endpoint.kind.as_str().to_string(),
                         model: ctx.endpoint.model.clone(),
                         context_window: ctx.endpoint.capabilities.context_window,
-                        tokens_est: estimate_messages_tokens(&ctx.messages),
+                        tokens_est: ctx.token_calibration.estimate_messages_tokens(&ctx.messages),
                         mode_label: current_mode_label(&ctx),
                         route_label: route_label_from_state(),
                     });
@@ -355,25 +354,55 @@ pub fn run_tui_sync(workspace: &Path, flags: &Flags) -> i32 {
                         })),
                         on_ask_user: Some(Box::new({
                             let tx = ev_tx.clone();
+                            let ab = Arc::clone(&abort_worker);
                             move |question, options| {
                                 let (rtx, rrx) = mpsc::channel();
-                                let _ = tx.send(WorkerEvent::AskUserRequest {
-                                    question: question.to_string(),
-                                    options: options.to_vec(),
-                                    reply: rtx,
-                                });
-                                rrx.recv().unwrap_or(None)
+                                if tx
+                                    .send(WorkerEvent::AskUserRequest {
+                                        question: question.to_string(),
+                                        options: options.to_vec(),
+                                        reply: rtx,
+                                    })
+                                    .is_err()
+                                {
+                                    return None;
+                                }
+                                loop {
+                                    if ab.load(Ordering::SeqCst) {
+                                        return None;
+                                    }
+                                    match rrx.recv_timeout(Duration::from_millis(100)) {
+                                        Ok(ans) => return ans,
+                                        Err(mpsc::RecvTimeoutError::Timeout) => continue,
+                                        Err(mpsc::RecvTimeoutError::Disconnected) => return None,
+                                    }
+                                }
                             }
                         })),
                         approve: Some(Box::new({
                             let tx = ev_tx.clone();
+                            let ab = Arc::clone(&abort_worker);
                             move |req| {
                                 let (rtx, rrx) = mpsc::channel();
-                                let _ = tx.send(WorkerEvent::ApprovalRequest {
-                                    request: req.clone(),
-                                    reply: rtx,
-                                });
-                                rrx.recv().unwrap_or(false)
+                                if tx
+                                    .send(WorkerEvent::ApprovalRequest {
+                                        request: req.clone(),
+                                        reply: rtx,
+                                    })
+                                    .is_err()
+                                {
+                                    return false;
+                                }
+                                loop {
+                                    if ab.load(Ordering::SeqCst) {
+                                        return false;
+                                    }
+                                    match rrx.recv_timeout(Duration::from_millis(100)) {
+                                        Ok(ok) => return ok,
+                                        Err(mpsc::RecvTimeoutError::Timeout) => continue,
+                                        Err(mpsc::RecvTimeoutError::Disconnected) => return false,
+                                    }
+                                }
                             }
                         })),
                         abort: Some(Arc::clone(&abort_worker)),
@@ -411,7 +440,7 @@ pub fn run_tui_sync(workspace: &Path, flags: &Flags) -> i32 {
                                 provider: ctx.endpoint.kind.as_str().to_string(),
                                 model: ctx.endpoint.model.clone(),
                                 context_window: ctx.endpoint.capabilities.context_window,
-                                tokens_est: estimate_messages_tokens(&ctx.messages),
+                                tokens_est: ctx.token_calibration.estimate_messages_tokens(&ctx.messages),
                                 mode_label: current_mode_label(&ctx),
                                 route_label: route_label_from_state(),
                             });
@@ -423,7 +452,7 @@ pub fn run_tui_sync(workspace: &Path, flags: &Flags) -> i32 {
                                 provider: ctx.endpoint.kind.as_str().to_string(),
                                 model: ctx.endpoint.model.clone(),
                                 context_window: ctx.endpoint.capabilities.context_window,
-                                tokens_est: estimate_messages_tokens(&ctx.messages),
+                                tokens_est: ctx.token_calibration.estimate_messages_tokens(&ctx.messages),
                                 mode_label: current_mode_label(&ctx),
                                 route_label: route_label_from_state(),
                             });
@@ -481,6 +510,13 @@ pub fn run_tui_sync(workspace: &Path, flags: &Flags) -> i32 {
     }
 
     abort_flag.store(true, Ordering::SeqCst);
+    if let Some(pending) = state.pending_approval.take() {
+        let _ = pending.reply.send(false);
+    }
+    if let Some((_, _, reply)) = state.pending_question.take() {
+        let _ = reply.send(None);
+    }
+    drop(ev_rx);
     let _ = cmd_tx.send(WorkerCmd::Quit);
     let _ = worker.join();
     let killed = JobManager::global().kill_workspace(workspace);
