@@ -1,4 +1,8 @@
-//! Ratatui helpers (approval overlay, tool activity cards).
+//! Ratatui TUI modules (state, rendering, events, worker, approval UI, tool cards).
 
 pub mod approval_ui;
+pub mod events;
+pub mod render;
+pub mod state;
 pub mod tool_cards;
+pub mod worker;

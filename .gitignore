@@ -8,6 +8,7 @@ out/
 .champ/sessions/
 .champ/team-runs/
 .champ/memory.json
+.champ/tool-outputs/
 # Config lives only in ~/.champ/config.yaml (#126) — never commit a workspace copy.
 .champ/config.yaml
 .superpowers/
@@ -27,3 +28,5 @@ deprecated/external-fixes
 deprecated/external-implementation/
 deprecated/external_implementation/
 deprecated/nested-champ-checkout/
+# Local audit/implementation planning docs and helper scripts
+local-plans/

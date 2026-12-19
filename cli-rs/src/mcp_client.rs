@@ -76,6 +76,17 @@ pub struct McpToolSpec {
     pub qualified_name: String,
     pub description: String,
     pub input_schema: Value,
+    #[serde(default)]
+    pub read_only_hint: Option<bool>,
+    #[serde(default)]
+    pub destructive_hint: Option<bool>,
+}
+
+impl McpToolSpec {
+    /// Fail closed: only tools explicitly annotated read-only (and non-destructive) qualify.
+    pub fn is_safe_read_only(&self) -> bool {
+        self.read_only_hint == Some(true) && self.destructive_hint != Some(true)
+    }
 }
 
 pub type McpToolRegistration = McpToolSpec;
@@ -610,10 +621,17 @@ fn sanitize_tool_segment(s: &str) -> String {
         .collect()
 }
 
+#[derive(Debug, Clone)]
+struct McpToolIndexEntry {
+    server: String,
+    raw_name: String,
+    read_only: bool,
+}
+
 pub struct McpManager {
     servers: HashMap<String, Arc<ConnectedServer>>,
     errors: HashMap<String, String>,
-    tool_index: HashMap<String, (String, String)>,
+    tool_index: HashMap<String, McpToolIndexEntry>,
     configs: Vec<McpServerConfig>,
 }
 
@@ -655,7 +673,11 @@ impl McpManager {
                     for t in &conn.tools {
                         tool_index.insert(
                             t.qualified_name.clone(),
-                            (cfg.name.clone(), t.name.clone()),
+                            McpToolIndexEntry {
+                                server: cfg.name.clone(),
+                                raw_name: t.name.clone(),
+                                read_only: t.is_safe_read_only(),
+                            },
                         );
                     }
                     servers.insert(cfg.name.clone(), Arc::new(conn));
@@ -675,9 +697,16 @@ impl McpManager {
     }
 
     pub fn tool_specs(&self) -> Vec<Value> {
+        self.tool_specs_for_mode(false)
+    }
+
+    pub fn tool_specs_for_mode(&self, read_only: bool) -> Vec<Value> {
         let mut out = Vec::new();
         for conn in self.servers.values() {
             for t in &conn.tools {
+                if read_only && !t.is_safe_read_only() {
+                    continue;
+                }
                 out.push(json!({
                     "type": "function",
                     "function": {
@@ -698,6 +727,12 @@ impl McpManager {
 
     pub fn has_tool(&self, qualified_name: &str) -> bool {
         self.tool_index.contains_key(qualified_name)
+    }
+
+    pub fn is_read_only_tool(&self, qualified_name: &str) -> bool {
+        self.tool_index
+            .get(qualified_name)
+            .is_some_and(|e| e.read_only)
     }
 
     pub fn statuses(&self) -> Vec<McpServerStatus> {
@@ -738,19 +773,19 @@ impl McpManager {
     }
 
     pub async fn call_tool(&self, qualified_name: &str, args: &Value) -> Result<String, String> {
-        let (server_name, raw_name) = self
+        let entry = self
             .tool_index
             .get(qualified_name)
             .ok_or_else(|| format!("unknown MCP tool: {qualified_name}"))?;
         let conn = self
             .servers
-            .get(server_name)
-            .ok_or_else(|| format!("MCP server {server_name} not connected"))?;
+            .get(&entry.server)
+            .ok_or_else(|| format!("MCP server {} not connected", entry.server))?;
         let res = conn
             .request(
                 "tools/call",
                 json!({
-                    "name": raw_name,
+                    "name": entry.raw_name,
                     "arguments": args
                 }),
             )
@@ -1003,6 +1038,13 @@ async fn connect_one(cfg: &McpServerConfig) -> Result<ConnectedServer, String> {
                 .get("inputSchema")
                 .cloned()
                 .unwrap_or_else(|| json!({"type": "object", "properties": {}}));
+            let annotations = t.get("annotations");
+            let read_only_hint = annotations
+                .and_then(|a| a.get("readOnlyHint"))
+                .and_then(|v| v.as_bool());
+            let destructive_hint = annotations
+                .and_then(|a| a.get("destructiveHint"))
+                .and_then(|v| v.as_bool());
             let qualified = format!(
                 "mcp_{}__{}",
                 sanitize_tool_segment(&cfg.name),
@@ -1014,6 +1056,8 @@ async fn connect_one(cfg: &McpServerConfig) -> Result<ConnectedServer, String> {
                 qualified_name: qualified,
                 description: desc,
                 input_schema,
+                read_only_hint,
+                destructive_hint,
             });
         }
     }
@@ -1189,15 +1233,30 @@ mod tests {
     }
 
     #[test]
-    fn mcp_tool_names_are_prefixed() {
-        let reg = McpToolRegistration {
+    fn mcp_tool_names_and_read_only_capability_classification() {
+        let ro = McpToolRegistration {
             server: "demo".into(),
             name: "ping".into(),
-            qualified_name: "mcp_demo_ping".into(),
+            qualified_name: "mcp_demo__ping".into(),
             description: "ping".into(),
             input_schema: json!({}),
+            read_only_hint: Some(true),
+            destructive_hint: None,
         };
-        assert!(reg.qualified_name.starts_with("mcp_"));
+        assert!(ro.qualified_name.starts_with("mcp_"));
+        assert!(ro.is_safe_read_only());
+
+        let unannotated = McpToolRegistration {
+            read_only_hint: None,
+            ..ro.clone()
+        };
+        assert!(!unannotated.is_safe_read_only());
+
+        let destructive_ro = McpToolRegistration {
+            destructive_hint: Some(true),
+            ..ro
+        };
+        assert!(!destructive_ro.is_safe_read_only());
     }
 
     #[tokio::test]
