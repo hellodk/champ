@@ -138,4 +138,56 @@ describe("release automation", () => {
   it("marks the published release as latest explicitly", () => {
     expect(workflow).toContain("--latest");
   });
+
+  it("gates publish on rust-binaries success without always() (#438)", () => {
+    const publishStart = workflow.indexOf("\n  publish:");
+    expect(publishStart).toBeGreaterThan(-1);
+    const publishSection = workflow.slice(publishStart);
+    const runsOnIdx = publishSection.indexOf("\n    runs-on:");
+    expect(runsOnIdx).toBeGreaterThan(-1);
+    const publishIf = publishSection.slice(0, runsOnIdx);
+    expect(publishIf).toContain("!cancelled()");
+    expect(publishIf).toContain("needs.rust-binaries.result == 'success'");
+    expect(publishIf).toContain(
+      "needs.version.result == 'success' || needs.version.result == 'skipped'",
+    );
+    expect(publishIf).not.toContain("always()");
+  });
+
+  it("checks Rust target tarballs, checksums, and signatures before skipping publish (#438)", () => {
+    const skipStart = workflow.indexOf(
+      "name: Skip if this release is already published",
+    );
+    const downloadStart = workflow.indexOf("name: Download Rust CLI artifacts");
+    const skipSection = workflow.slice(skipStart, downloadStart);
+    for (const triple of [
+      "x86_64-unknown-linux-gnu",
+      "aarch64-unknown-linux-gnu",
+      "x86_64-apple-darwin",
+      "aarch64-apple-darwin",
+      "x86_64-pc-windows-msvc",
+    ]) {
+      expect(skipSection).toContain(triple);
+    }
+    expect(skipSection).toContain(".tar.gz");
+    expect(skipSection).toContain(".tar.gz.sha256");
+    expect(skipSection).toContain(".tar.gz.sha256.sig");
+  });
+
+  it("signs and verifies every Rust release tarball checksum and uploads signatures (#438)", () => {
+    const signStart = workflow.indexOf("name: Sign CLI and Rust checksums");
+    const tagStart = workflow.indexOf("name: Tag and publish release");
+    expect(signStart).toBeGreaterThan(-1);
+    expect(tagStart).toBeGreaterThan(signStart);
+    const signSection = workflow.slice(signStart, tagStart);
+    expect(signSection).toContain('champ-"${NEXT}"-*.tar.gz');
+    expect(signSection).toContain('openssl dgst -sha256 -sign "$signing_key"');
+    expect(signSection).toContain('.sha256.sig');
+    expect(signSection).toContain("crypto.verify");
+    expect(signSection).toContain('"$TGZ" "${rust_tarballs[@]}"');
+
+    const tagSection = workflow.slice(tagStart);
+    expect(tagSection).toContain("shopt -s nullglob");
+    expect(tagSection).toContain("champ-*-*.tar.gz.sha256.sig");
+  });
 });

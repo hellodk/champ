@@ -227,7 +227,9 @@ jobs:
     needs: [version, rust-binaries]
     if: >-
       ${{
-        always() && (
+        !cancelled() &&
+        needs.rust-binaries.result == 'success' &&
+        (needs.version.result == 'success' || needs.version.result == 'skipped') && (
         needs.version.outputs.sha != '' ||
         (github.event_name == 'push' && startsWith(github.event.head_commit.message, 'chore(release):')) ||
         (github.event_name == 'pull_request' && github.event.pull_request.merged && startsWith(github.event.pull_request.title, 'chore(release):')) ||
@@ -276,6 +278,7 @@ jobs:
         id: publish_skip
         env:
           TAG: ${{ steps.version.outputs.tag }}
+          VERSION: ${{ steps.version.outputs.version }}
           VSIX: ${{ steps.version.outputs.vsix }}
           TGZ: ${{ steps.version.outputs.tgz }}
         run: |
@@ -283,8 +286,11 @@ jobs:
           if release_json="$(gh release view "${TAG}" --json isDraft,assets 2>/dev/null)"; then
             is_draft="$(printf '%s' "$release_json" | jq -r '.isDraft')"
             has_all="$(printf '%s' "$release_json" | jq -r \
-              --arg vsix "$VSIX" --arg tgz "$TGZ" --arg sha "${TGZ}.sha256" --arg sig "${TGZ}.sha256.sig" --arg inst "install.sh" \
-              '[.assets[].name] as $a | ([$vsix, $tgz, $sha, $sig, $inst] | all(. as $req | ($a | index($req)) != null))')"
+              --arg ver "$VERSION" --arg vsix "$VSIX" --arg tgz "$TGZ" --arg sha "${TGZ}.sha256" --arg sig "${TGZ}.sha256.sig" --arg inst "install.sh" \
+              '["x86_64-unknown-linux-gnu", "aarch64-unknown-linux-gnu", "x86_64-apple-darwin", "aarch64-apple-darwin", "x86_64-pc-windows-msvc"] as $targets |
+              ([$vsix, $tgz, $sha, $sig, $inst] + ($targets | map("champ-" + $ver + "-" + . + ".tar.gz", "champ-" + $ver + "-" + . + ".tar.gz.sha256", "champ-" + $ver + "-" + . + ".tar.gz.sha256.sig"))) as $required |
+              [.assets[].name] as $a |
+              ($required | all(. as $req | ($a | index($req)) != null))')"
             if [[ "$is_draft" == "false" && "$has_all" == "true" ]]; then
               echo "skip=true" >> "$GITHUB_OUTPUT"
               echo "Published release ${TAG} already exists with all required assets — nothing to publish."
@@ -328,22 +334,38 @@ jobs:
           unzip -l "$VSIX" | grep -q "extension/package.json"
           unzip -l "$VSIX" | grep -q "extension/dist/extension.js"
 
-      - name: Sign CLI checksum
+      - name: Sign CLI and Rust checksums
         if: steps.publish_skip.outputs.skip != 'true'
         env:
+          NEXT: ${{ steps.version.outputs.version }}
           TGZ: ${{ steps.version.outputs.tgz }}
           RELEASE_SIGNING_KEY: ${{ secrets.RELEASE_SIGNING_KEY }}
         run: |
           set -euo pipefail
           if [ -z "${RELEASE_SIGNING_KEY:-}" ]; then
-            echo "RELEASE_SIGNING_KEY secret is required to publish a signed CLI tarball" >&2
+            echo "RELEASE_SIGNING_KEY secret is required to publish signed CLI assets" >&2
             exit 1
           fi
           sha256sum "$TGZ" > "${TGZ}.sha256"
+          shopt -s nullglob
+          rust_tarballs=(champ-"${NEXT}"-*.tar.gz)
+          shopt -u nullglob
+          if [ "${#rust_tarballs[@]}" -eq 0 ]; then
+            echo "No Rust CLI release tarballs found for version ${NEXT}" >&2
+            exit 1
+          fi
           signing_key="$(mktemp)"
+          trap 'rm -f "$signing_key"' EXIT
           printf '%s\n' "$RELEASE_SIGNING_KEY" > "$signing_key"
           chmod 600 "$signing_key"
           openssl dgst -sha256 -sign "$signing_key" -out "${TGZ}.sha256.sig" "${TGZ}.sha256"
+          for tarball in "${rust_tarballs[@]}"; do
+            if [ ! -f "${tarball}.sha256" ]; then
+              sha256sum "$tarball" > "${tarball}.sha256"
+            fi
+            sha256sum -c "${tarball}.sha256"
+            openssl dgst -sha256 -sign "$signing_key" -out "${tarball}.sha256.sig" "${tarball}.sha256"
+          done
           rm -f "$signing_key"
           node -e '
             const fs = require("node:fs");
@@ -351,13 +373,14 @@ jobs:
             const installer = fs.readFileSync("install.sh", "utf8");
             const m = /-----BEGIN PUBLIC KEY-----[\s\S]+?-----END PUBLIC KEY-----/.exec(installer);
             if (!m) throw new Error("public key missing from install.sh");
-            const tgz = process.env.TGZ;
-            const checksum = fs.readFileSync(tgz + ".sha256");
-            const sig = fs.readFileSync(tgz + ".sha256.sig");
-            if (!crypto.verify("sha256", checksum, m[0], sig)) {
-              throw new Error("generated signature failed verification against install.sh public key");
+            for (const artifact of process.argv.slice(1)) {
+              const checksum = fs.readFileSync(artifact + ".sha256");
+              const sig = fs.readFileSync(artifact + ".sha256.sig");
+              if (!crypto.verify("sha256", checksum, m[0], sig)) {
+                throw new Error(`generated signature for ${artifact} failed verification against install.sh public key`);
+              }
             }
-          '
+          ' "$TGZ" "${rust_tarballs[@]}"
 
       - name: Tag and publish release
         if: steps.publish_skip.outputs.skip != 'true'
@@ -380,12 +403,17 @@ jobs:
             git tag "$TAG" "$SHA"
             git push origin "$TAG"
           fi
+          shopt -s nullglob
+          rust_assets=(champ-*-*.tar.gz champ-*-*.tar.gz.sha256 champ-*-*.tar.gz.sha256.sig)
+          shopt -u nullglob
+          if [ "${#rust_assets[@]}" -eq 0 ]; then
+            echo "No Rust CLI release assets found to publish" >&2
+            exit 1
+          fi
           if gh release view "${TAG}" >/dev/null 2>&1; then
             gh release edit "${TAG}" --draft=true
-            rust_assets=(champ-*-*.tar.gz champ-*-*.tar.gz.sha256)
             gh release upload "${TAG}" "$VSIX" "$TGZ" "${TGZ}.sha256" "${TGZ}.sha256.sig" install.sh "${rust_assets[@]}" --clobber
           else
-            rust_assets=(champ-*-*.tar.gz champ-*-*.tar.gz.sha256)
             gh release create "${TAG}" "$VSIX" "$TGZ" "${TGZ}.sha256" "${TGZ}.sha256.sig" install.sh "${rust_assets[@]}" \
               --draft --title "Champ v${TAG#v}" --target "$SHA" --generate-notes
           fi

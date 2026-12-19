@@ -18,6 +18,16 @@ API_BASE="${CHAMP_GITHUB_API:-https://api.github.com}"
 RELEASE_BASE="${CHAMP_GITHUB_RELEASES:-https://github.com}"
 RUST_BIN="${CHAMP_INSTALL_RUST_BIN:-}"
 
+CHAMP_RELEASE_PUBLIC_KEY='-----BEGIN PUBLIC KEY-----
+MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAwSTe0qhcUM2dFxsFJBcO
+xgPnRp5/xBMzbp43D6E37xBj2Kf5/FUCqhBb/9a6EuzPa0UJ+6gfrRB85b2OwbOw
+dQ4I4DAeHMz2uQNNAr1tdtqbFuyJ7wTOqM4F0CDK23bcFEJRroWWDPh849GygEKS
+kFBawnSqXT7j2aRr1H7rAcr52MAYik2IiN67IpMfCklE92+/VzpoNkog14ByQNzg
+3KQvzfWxPPCSkni+xe63IiLObeQCGc53tBFnyfM0qvTJJdcZhdbZetLRIxGh7oAC
+Sjq5q6TWRIr13eGRSLhEeyE6tFMNGvog87GnOteYmD5PvEHUIdfN0xK/Egtnfvai
+cQIDAQAB
+-----END PUBLIC KEY-----'
+
 need_cmd() {
   if ! command -v "$1" >/dev/null 2>&1; then
     echo "champ install: required command not found: $1" >&2
@@ -54,8 +64,92 @@ champ_detect_target() {
   esac
 }
 
+verify_signature() {
+  local checksum_path="$1" sig_path="$2"
+  local pub_file
+  if [ ! -f "$checksum_path" ] || [ ! -f "$sig_path" ]; then
+    echo "champ install: missing checksum or signature file" >&2
+    return 1
+  fi
+  if command -v openssl >/dev/null 2>&1; then
+    pub_file="$(mktemp)"
+    printf '%s\n' "$CHAMP_RELEASE_PUBLIC_KEY" > "$pub_file"
+    if ! openssl dgst -sha256 -verify "$pub_file" -signature "$sig_path" "$checksum_path" >/dev/null 2>&1; then
+      rm -f "$pub_file"
+      echo "champ install: checksum signature is invalid" >&2
+      return 1
+    fi
+    rm -f "$pub_file"
+    return 0
+  fi
+  if command -v node >/dev/null 2>&1; then
+    if ! CHAMP_RELEASE_PUBLIC_KEY="$CHAMP_RELEASE_PUBLIC_KEY" node <<'NODE' "$checksum_path" "$sig_path"; then
+const fs = require("node:fs");
+const crypto = require("node:crypto");
+const [,, checksumPath, sigPath] = process.argv;
+const pub = process.env.CHAMP_RELEASE_PUBLIC_KEY;
+const checksum = fs.readFileSync(checksumPath);
+const signature = fs.readFileSync(sigPath);
+if (!crypto.verify("sha256", checksum, pub, signature)) {
+  console.error("champ install: checksum signature is invalid");
+  process.exit(1);
+}
+NODE
+      return 1
+    fi
+    return 0
+  fi
+  echo "champ install: openssl is required to verify release signature" >&2
+  return 1
+}
+
+compute_sha256() {
+  local file="$1"
+  if command -v sha256sum >/dev/null 2>&1; then
+    sha256sum "$file" | awk '{print $1}'
+  elif command -v shasum >/dev/null 2>&1; then
+    shasum -a 256 "$file" | awk '{print $1}'
+  elif command -v openssl >/dev/null 2>&1; then
+    openssl dgst -sha256 "$file" | awk '{print $NF}'
+  elif command -v node >/dev/null 2>&1; then
+    node -e 'const fs=require("node:fs"),c=require("node:crypto");process.stdout.write(c.createHash("sha256").update(fs.readFileSync(process.argv[1])).digest("hex"))' "$file"
+  else
+    echo "champ install: sha256sum, shasum, or openssl is required to verify checksum" >&2
+    return 1
+  fi
+}
+
+verify_signed_artifact() {
+  local artifact_path="$1" checksum_path="$2" sig_path="$3"
+  local first_line expected expected_file artifact_name actual
+  verify_signature "$checksum_path" "$sig_path" || return 1
+  first_line="$(awk 'NR==1 {print; exit}' "$checksum_path" 2>/dev/null || true)"
+  first_line="${first_line%$'\r'}"
+  expected="$(printf '%s' "$first_line" | awk '{print $1}')"
+  if [[ ! "$expected" =~ ^[0-9a-f]{64}$ ]]; then
+    echo "champ install: malformed checksum file" >&2
+    return 1
+  fi
+  expected_file="$(printf '%s' "$first_line" | sed -E 's/^[0-9a-f]{64}[[:space:]]+\*?//')"
+  if [ "$expected_file" = "$first_line" ] || [ -z "$expected_file" ]; then
+    echo "champ install: checksum file missing filename" >&2
+    return 1
+  fi
+  artifact_name="$(basename "$artifact_path")"
+  if [ "$expected_file" != "$artifact_name" ]; then
+    echo "champ install: checksum filename mismatch (expected $artifact_name, got $expected_file)" >&2
+    return 1
+  fi
+  actual="$(compute_sha256 "$artifact_path")" || return 1
+  if [ "$actual" != "$expected" ]; then
+    echo "champ install: artifact digest mismatch (expected $expected, got $actual)" >&2
+    return 1
+  fi
+  return 0
+}
+
 install_rust_from_github_release() {
-  local triple asset tmpdir unpack ver_raw
+  local triple asset tmpdir ver_raw
   triple="$(champ_detect_target)" || {
     echo "champ install: unsupported platform for Rust release binary ($(uname -s)-$(uname -m))" >&2
     return 1
@@ -70,7 +164,11 @@ install_rust_from_github_release() {
     local latest_json
     latest_json="$(mktemp)"
     trap 'rm -f "$latest_json"' RETURN
-    curl -fsSL --proto '=https' --tlsv1.2 "$API_BASE/repos/$REPO/releases/latest" -o "$latest_json"
+    if ! curl -fsSL --proto '=https' --tlsv1.2 "$API_BASE/repos/$REPO/releases/latest" -o "$latest_json"; then
+      rm -f "$latest_json"
+      trap - RETURN
+      return 1
+    fi
     VERSION="$(sed -n 's/.*"tag_name"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' "$latest_json" | head -n1)"
     rm -f "$latest_json"
     trap - RETURN
@@ -88,26 +186,35 @@ install_rust_from_github_release() {
   if ! curl -fsSL --proto '=https' --tlsv1.2 "$BASE_URL/$asset" -o "$tmpdir/$asset"; then
     return 1
   fi
-  if curl -fsSL --proto '=https' --tlsv1.2 "$BASE_URL/${asset}.sha256" -o "$tmpdir/${asset}.sha256" 2>/dev/null; then
-    if command -v sha256sum >/dev/null 2>&1; then
-      (cd "$tmpdir" && sha256sum -c "${asset}.sha256") || return 1
-    else
-      (cd "$tmpdir" && shasum -a 256 -c "${asset}.sha256") || return 1
-    fi
+  if ! curl -fsSL --proto '=https' --tlsv1.2 "$BASE_URL/${asset}.sha256" -o "$tmpdir/${asset}.sha256"; then
+    echo "champ install: failed to download checksum ${asset}.sha256" >&2
+    return 2
   fi
-  tar -xzf "$tmpdir/$asset" -C "$tmpdir"
+  if ! curl -fsSL --proto '=https' --tlsv1.2 "$BASE_URL/${asset}.sha256.sig" -o "$tmpdir/${asset}.sha256.sig"; then
+    echo "champ install: failed to download signature ${asset}.sha256.sig" >&2
+    return 2
+  fi
+  if ! verify_signed_artifact "$tmpdir/$asset" "$tmpdir/${asset}.sha256" "$tmpdir/${asset}.sha256.sig"; then
+    return 2
+  fi
+  if ! tar -xzf "$tmpdir/$asset" -C "$tmpdir"; then
+    echo "champ install: failed to extract $asset" >&2
+    return 2
+  fi
   if [ ! -f "$tmpdir/champ" ]; then
     echo "champ install: archive missing champ binary" >&2
-    return 1
+    return 2
   fi
-  install_rust_cli "$tmpdir/champ"
+  if ! install_rust_cli "$tmpdir/champ"; then
+    return 2
+  fi
   ver_raw="$("$CHAMP_BIN" --version 2>/dev/null || true)"
   if [ -n "$VER" ]; then
     local reported
     reported="$(parse_champ_version "$ver_raw")"
-    if [ -n "$reported" ] && [ "$reported" != "$VER" ]; then
+    if [ -z "$reported" ] || [ "$reported" != "$VER" ]; then
       echo "champ install: rust CLI version mismatch (expected $VER, got ${ver_raw:-<empty>})" >&2
-      return 1
+      return 2
     fi
   fi
   rm -rf "$tmpdir"
@@ -154,7 +261,9 @@ if [ -z "$LOCAL_TARBALL" ] && [ -z "$RUST_BIN" ]; then
   BIN_DIR="${CHAMP_PREFIX:-$HOME/.local}/bin"
   CHAMP_BIN="$BIN_DIR/champ"
   mkdir -p "$BIN_DIR"
-  if install_rust_from_github_release; then
+  rust_status=0
+  install_rust_from_github_release || rust_status=$?
+  if [ "$rust_status" -eq 0 ]; then
     export PATH="$BIN_DIR:$PATH"
     hash -r 2>/dev/null || true
     REPORTED_RAW="$("$CHAMP_BIN" --version 2>/dev/null || true)"
@@ -166,6 +275,8 @@ if [ -z "$LOCAL_TARBALL" ] && [ -z "$RUST_BIN" ]; then
     fi
     RUST_BIN="$CHAMP_BIN"
     echo "champ install: Rust CLI at $CHAMP_BIN; installing champ-ts from signed tarball…" >&2
+  elif [ "$rust_status" -eq 2 ]; then
+    exit 1
   else
     echo "champ install: Rust release asset unavailable — using signed npm tarball (champ-ts)" >&2
   fi
@@ -243,36 +354,7 @@ else
   http_get "$BASE_URL/$PKG.sha256" "$TMP/$PKG.sha256"
   http_get "$BASE_URL/$PKG.sha256.sig" "$TMP/$PKG.sha256.sig"
 
-  node <<'NODE' "$TMP/$PKG" "$TMP/$PKG.sha256" "$TMP/$PKG.sha256.sig"
-const fs = require("node:fs");
-const crypto = require("node:crypto");
-const [,, artifactPath, checksumPath, sigPath] = process.argv;
-const pub = `-----BEGIN PUBLIC KEY-----
-MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAwSTe0qhcUM2dFxsFJBcO
-xgPnRp5/xBMzbp43D6E37xBj2Kf5/FUCqhBb/9a6EuzPa0UJ+6gfrRB85b2OwbOw
-dQ4I4DAeHMz2uQNNAr1tdtqbFuyJ7wTOqM4F0CDK23bcFEJRroWWDPh849GygEKS
-kFBawnSqXT7j2aRr1H7rAcr52MAYik2IiN67IpMfCklE92+/VzpoNkog14ByQNzg
-3KQvzfWxPPCSkni+xe63IiLObeQCGc53tBFnyfM0qvTJJdcZhdbZetLRIxGh7oAC
-Sjq5q6TWRIr13eGRSLhEeyE6tFMNGvog87GnOteYmD5PvEHUIdfN0xK/Egtnfvai
-cQIDAQAB
------END PUBLIC KEY-----`;
-const checksum = fs.readFileSync(checksumPath);
-const signature = fs.readFileSync(sigPath);
-if (!crypto.verify("sha256", checksum, pub, signature)) {
-  console.error("champ install: checksum signature is invalid");
-  process.exit(1);
-}
-const first = checksum.toString("utf8").trim().split(/\s+/)[0] || "";
-if (!/^[0-9a-f]{64}$/.test(first)) {
-  console.error("champ install: malformed checksum file");
-  process.exit(1);
-}
-const actual = crypto.createHash("sha256").update(fs.readFileSync(artifactPath)).digest("hex");
-if (actual !== first) {
-  console.error(`champ install: artifact digest mismatch (expected ${first}, got ${actual})`);
-  process.exit(1);
-}
-NODE
+  verify_signed_artifact "$TMP/$PKG" "$TMP/$PKG.sha256" "$TMP/$PKG.sha256.sig"
 
   ARTIFACT_PATH="$TMP/$PKG"
 fi
