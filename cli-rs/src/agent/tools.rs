@@ -43,6 +43,21 @@ pub fn is_read_only_tool(name: &str) -> bool {
     )
 }
 
+pub fn is_builtin_tool(name: &str) -> bool {
+    is_read_only_tool(name)
+        || matches!(
+            name,
+            "write_file"
+                | "edit_file"
+                | "apply_hunks"
+                | "delete_file"
+                | "run_terminal_cmd"
+                | "kill_terminal_job"
+                | "todo_write"
+                | "ask_user"
+        )
+}
+
 pub const DEFAULT_TOOL_OUTPUT_BUDGET_CHARS: usize = 4_000;
 pub const MAX_TOOL_OUTPUT_BUDGET_CHARS: usize = 24_000;
 
@@ -492,14 +507,77 @@ pub fn resolve_in_workspace_for_write(workspace: &Path, rel: &str) -> Result<Pat
     Err("path escapes workspace".into())
 }
 
+fn normalize_owns_pattern(pattern: &str) -> String {
+    let mut value = pattern
+        .trim()
+        .replace('\\', "/")
+        .trim_start_matches("./")
+        .to_string();
+    while value.ends_with('/') {
+        value.pop();
+    }
+    value
+}
+
+pub fn path_matches_owns(rel_path: &str, owns: &[String]) -> bool {
+    let norm_path = normalize_owns_pattern(rel_path);
+    owns.iter().any(|pat| {
+        let norm_pat = normalize_owns_pattern(pat);
+        if norm_pat.is_empty() {
+            return false;
+        }
+        if !norm_pat.contains(['*', '?']) {
+            return norm_path == norm_pat || norm_path.starts_with(&format!("{norm_pat}/"));
+        }
+        glob_to_regex(&norm_pat)
+            .map(|re| re.is_match(&norm_path))
+            .unwrap_or(false)
+    })
+}
+
+fn check_allowed_write_path(
+    workspace: &Path,
+    path: &Path,
+    allowed_write_paths: Option<&[String]>,
+) -> Result<(), String> {
+    let Some(owns) = allowed_write_paths else {
+        return Ok(());
+    };
+    let rel = strip_prefix(workspace, path).replace('\\', "/");
+    if owns.is_empty() || !path_matches_owns(&rel, owns) {
+        return Err(format!(
+            "refusing write to '{rel}' outside agent owns ({})",
+            owns.join(", ")
+        ));
+    }
+    Ok(())
+}
+
 fn check_protected_write_path(workspace: &Path, path: &Path) -> Result<(), String> {
     let rel = strip_prefix(workspace, path).replace('\\', "/");
     let lower = rel.trim_start_matches("./").to_ascii_lowercase();
-    if lower == ".champ/audit.jsonl"
-        || lower == ".champ/policy.json"
-        || lower == ".champ/hooks.json"
-        || lower == ".champ/plugins.json"
-        || lower.starts_with(".champ/plugins/")
+    if matches!(
+        lower.as_str(),
+        ".champ/audit.jsonl"
+            | ".champ/policy.json"
+            | ".champ/hooks.json"
+            | ".champ/plugins.json"
+            | ".champ/plugins"
+            | ".champ/mcp.json"
+            | "champ.json"
+            | ".champ/lsp.yaml"
+            | ".champ/lsp.yml"
+            | ".champ/lsp.json"
+            | ".champ/allowlist.json"
+            | ".champ/teams"
+            | ".champ/skills"
+            | ".champ/rules"
+            | ".git"
+    ) || lower.starts_with(".champ/plugins/")
+        || lower.starts_with(".champ/teams/")
+        || lower.starts_with(".champ/skills/")
+        || lower.starts_with(".champ/rules/")
+        || lower.starts_with(".git/")
     {
         return Err(format!("refusing to modify protected security file: {rel}"));
     }
@@ -615,6 +693,9 @@ pub async fn finish_hooked_tool(
         Some(res.is_ok()),
     )
     .await;
+    if let Some(reason) = post.blocked {
+        return Err(reason);
+    }
     let extra_ctx = [pre_ctx, post.additional_context]
         .into_iter()
         .flatten()
@@ -645,6 +726,34 @@ pub async fn execute_with_session_rules(
     pending_edits: &mut Vec<crate::review_cmd::PendingEdit>,
     mcp: Option<&crate::mcp_client::McpHub>,
 ) -> Result<String, String> {
+    execute_with_session_rules_and_writes(
+        workspace,
+        name,
+        args,
+        auto_approve,
+        headless,
+        session_rules,
+        approve,
+        pending_edits,
+        mcp,
+        None,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn execute_with_session_rules_and_writes(
+    workspace: &Path,
+    name: &str,
+    args: &Value,
+    auto_approve: bool,
+    headless: bool,
+    session_rules: &[crate::policy_cmd::PolicyRule],
+    approve: Option<&mut (dyn FnMut(&super::tool_preview::ApprovalRequest) -> bool + Send)>,
+    pending_edits: &mut Vec<crate::review_cmd::PendingEdit>,
+    mcp: Option<&crate::mcp_client::McpHub>,
+    allowed_write_paths: Option<&[String]>,
+) -> Result<String, String> {
     let requires = crate::policy_cmd::tool_requires_approval(name);
     let (policy_label, effective_args, pre_ctx) = preflight_hooks_and_policy(
         workspace,
@@ -657,8 +766,18 @@ pub async fn execute_with_session_rules(
         approve,
     )
     .await?;
-    let run_result =
-        execute_inner(workspace, name, &effective_args, auto_approve, pending_edits, mcp).await;
+    let run_result = execute_inner_with_context(
+        workspace,
+        name,
+        &effective_args,
+        auto_approve,
+        headless,
+        session_rules,
+        pending_edits,
+        mcp,
+        allowed_write_paths,
+    )
+    .await;
     finish_hooked_tool(
         workspace,
         name,
@@ -677,6 +796,79 @@ pub async fn execute_inner(
     auto_approve: bool,
     pending_edits: &mut Vec<crate::review_cmd::PendingEdit>,
     mcp: Option<&crate::mcp_client::McpHub>,
+) -> Result<String, String> {
+    execute_inner_with_context(
+        workspace,
+        name,
+        args,
+        auto_approve,
+        !auto_approve,
+        &[],
+        pending_edits,
+        mcp,
+        None,
+    )
+    .await
+}
+
+fn load_search_policy_layers(
+    workspace: &Path,
+    session_rules: &[crate::policy_cmd::PolicyRule],
+) -> Result<crate::policy_cmd::PolicyLayers, String> {
+    Ok(crate::policy_cmd::load_policy_layers_struct(workspace, None)?
+        .with_session_rules(session_rules))
+}
+
+fn entry_readable_under_policy(
+    layers: &crate::policy_cmd::PolicyLayers,
+    workspace: &Path,
+    entry_path: &Path,
+    is_dir: bool,
+    headless: bool,
+    auto_approve: bool,
+) -> bool {
+    let rel_raw = strip_prefix(workspace, entry_path).replace('\\', "/");
+    let rel = rel_raw.trim_start_matches("./");
+    if rel.is_empty() || rel == "." {
+        return true;
+    }
+    if resolve_in_workspace(workspace, rel).is_err() {
+        return false;
+    }
+    if !crate::policy_cmd::is_path_readable_under_policy(
+        layers,
+        workspace,
+        rel,
+        headless,
+        auto_approve,
+    ) {
+        return false;
+    }
+    if is_dir
+        && !crate::policy_cmd::is_path_readable_under_policy(
+            layers,
+            workspace,
+            &format!("{rel}/"),
+            headless,
+            auto_approve,
+        )
+    {
+        return false;
+    }
+    true
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn execute_inner_with_context(
+    workspace: &Path,
+    name: &str,
+    args: &Value,
+    auto_approve: bool,
+    headless: bool,
+    session_rules: &[crate::policy_cmd::PolicyRule],
+    pending_edits: &mut Vec<crate::review_cmd::PendingEdit>,
+    mcp: Option<&crate::mcp_client::McpHub>,
+    allowed_write_paths: Option<&[String]>,
 ) -> Result<String, String> {
     if name.starts_with("mcp_") {
         let hub = mcp.ok_or_else(|| "MCP tools are not configured".to_string())?;
@@ -736,14 +928,23 @@ pub async fn execute_inner(
         "list_directory" => {
             let rel = arg_str(args, "path").unwrap_or_else(|_| ".".into());
             let path = resolve_in_workspace(workspace, &rel)?;
+            let layers = load_search_policy_layers(workspace, session_rules)?;
             let mut names = Vec::new();
             for entry in fs::read_dir(&path).map_err(|e| e.to_string())? {
                 let entry = entry.map_err(|e| e.to_string())?;
-                let suffix = if entry.file_type().is_ok_and(|t| t.is_dir()) {
-                    "/"
-                } else {
-                    ""
-                };
+                let is_dir = entry.file_type().is_ok_and(|t| t.is_dir())
+                    || (entry.file_type().is_ok_and(|t| t.is_symlink()) && entry.path().is_dir());
+                if !entry_readable_under_policy(
+                    &layers,
+                    workspace,
+                    &entry.path(),
+                    is_dir,
+                    headless,
+                    auto_approve,
+                ) {
+                    continue;
+                }
+                let suffix = if is_dir { "/" } else { "" };
                 names.push(format!(
                     "{}{}",
                     entry.file_name().to_string_lossy(),
@@ -762,14 +963,37 @@ pub async fn execute_inner(
                 .map(|n| (n as usize).clamp(1, MAX_FILE_SEARCH))
                 .unwrap_or(MAX_FILE_SEARCH);
             let root = resolve_in_workspace(workspace, &sub)?;
+            let layers = load_search_policy_layers(workspace, session_rules)?;
             let glob_re = glob_to_regex(&pattern)?;
             let mut matches = Vec::new();
             for entry in WalkDir::new(&root)
                 .into_iter()
-                .filter_entry(|e| !should_skip_dir(e.path(), &root))
+                .filter_entry(|e| {
+                    !should_skip_dir(e.path(), &root)
+                        && (!e.file_type().is_dir()
+                            || e.path() == root.as_path()
+                            || entry_readable_under_policy(
+                                &layers,
+                                workspace,
+                                e.path(),
+                                true,
+                                headless,
+                                auto_approve,
+                            ))
+                })
                 .filter_map(|e| e.ok())
             {
                 if !entry.file_type().is_file() {
+                    continue;
+                }
+                if !entry_readable_under_policy(
+                    &layers,
+                    workspace,
+                    entry.path(),
+                    false,
+                    headless,
+                    auto_approve,
+                ) {
                     continue;
                 }
                 let rel_p = strip_prefix(workspace, entry.path()).replace('\\', "/");
@@ -796,6 +1020,7 @@ pub async fn execute_inner(
             let pattern = arg_str(args, "pattern")?;
             let sub = arg_str(args, "path").unwrap_or_else(|_| ".".into());
             let root = resolve_in_workspace(workspace, &sub)?;
+            let layers = load_search_policy_layers(workspace, session_rules)?;
             let case_insensitive = args
                 .get("case_insensitive")
                 .and_then(|v| v.as_bool())
@@ -824,7 +1049,19 @@ pub async fn execute_inner(
             let mut out = Vec::new();
             for entry in WalkDir::new(&root)
                 .into_iter()
-                .filter_entry(|e| !should_skip_dir(e.path(), &root))
+                .filter_entry(|e| {
+                    !should_skip_dir(e.path(), &root)
+                        && (!e.file_type().is_dir()
+                            || e.path() == root.as_path()
+                            || entry_readable_under_policy(
+                                &layers,
+                                workspace,
+                                e.path(),
+                                true,
+                                headless,
+                                auto_approve,
+                            ))
+                })
                 .filter_map(|e| e.ok())
             {
                 if !entry.file_type().is_file() {
@@ -832,6 +1069,16 @@ pub async fn execute_inner(
                 }
                 let p = entry.path();
                 if is_binary_name(p) {
+                    continue;
+                }
+                if !entry_readable_under_policy(
+                    &layers,
+                    workspace,
+                    p,
+                    false,
+                    headless,
+                    auto_approve,
+                ) {
                     continue;
                 }
                 let rel_p = strip_prefix(workspace, p).replace('\\', "/");
@@ -927,6 +1174,7 @@ pub async fn execute_inner(
             let content = arg_str(args, "content")?;
             let path = resolve_in_workspace_for_write(workspace, &rel)?;
             check_protected_write_path(workspace, &path)?;
+            check_allowed_write_path(workspace, &path, allowed_write_paths)?;
             let old_content = fs::read_to_string(&path).unwrap_or_default();
             if let Some(parent) = path.parent() {
                 fs::create_dir_all(parent).map_err(|e| e.to_string())?;
@@ -950,6 +1198,7 @@ pub async fn execute_inner(
                 .unwrap_or(false);
             let path = resolve_in_workspace_for_write(workspace, &rel)?;
             check_protected_write_path(workspace, &path)?;
+            check_allowed_write_path(workspace, &path, allowed_write_paths)?;
             let text = fs::read_to_string(&path).map_err(|e| e.to_string())?;
             if !text.contains(&old) {
                 return Err("old_string not found".into());
@@ -979,6 +1228,7 @@ pub async fn execute_inner(
             }
             let path = resolve_in_workspace_for_write(workspace, &rel)?;
             check_protected_write_path(workspace, &path)?;
+            check_allowed_write_path(workspace, &path, allowed_write_paths)?;
             let orig = fs::read_to_string(&path).map_err(|e| e.to_string())?;
             let mut updated = orig.clone();
             for (idx, h) in hunks.iter().enumerate() {
@@ -1118,6 +1368,7 @@ pub async fn execute_inner(
             let rel = arg_str(args, "path")?;
             let path = resolve_in_workspace_for_write(workspace, &rel)?;
             check_protected_write_path(workspace, &path)?;
+            check_allowed_write_path(workspace, &path, allowed_write_paths)?;
             if path.is_dir() {
                 return Err("delete_file only removes files, not directories".into());
             }
@@ -1450,6 +1701,9 @@ mod tests {
 
     #[tokio::test]
     async fn read_file_lines_write_new_file_apply_hunks_and_delete() {
+        let _guard = crate::security::TEST_ENV_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         let ws = std::env::temp_dir().join(format!("champ-tools-{}", std::process::id()));
         let _ = fs::remove_dir_all(&ws);
         fs::create_dir_all(&ws).unwrap();

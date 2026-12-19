@@ -13,14 +13,23 @@ pub fn handle_mcp_request(
     request: &Value,
     rt: &tokio::runtime::Runtime,
 ) -> Option<Value> {
-    let id = request.get("id").cloned();
-    let method = request.get("method").and_then(|v| v.as_str()).unwrap_or("");
-    let params = request.get("params").cloned().unwrap_or_else(|| json!({}));
+    handle_mcp_request_with_auto_approve(workspace, read_only, false, request, rt)
+}
 
-    // Notifications (no id) produce no JSON-RPC response.
-    if id.is_none() && method.starts_with("notifications/") {
+pub fn handle_mcp_request_with_auto_approve(
+    workspace: &Path,
+    read_only: bool,
+    auto_approve: bool,
+    request: &Value,
+    rt: &tokio::runtime::Runtime,
+) -> Option<Value> {
+    let id = request.get("id").cloned();
+    // Ignore ALL JSON-RPC notifications (missing id or null id) cleanly before dispatch.
+    if id.is_none() || id.as_ref() == Some(&Value::Null) {
         return None;
     }
+    let method = request.get("method").and_then(|v| v.as_str()).unwrap_or("");
+    let params = request.get("params").cloned().unwrap_or_else(|| json!({}));
 
     let result: Result<Value, (i64, String)> = match method {
         "initialize" => Ok(json!({
@@ -76,12 +85,15 @@ pub fn handle_mcp_request(
                     workspace,
                     name,
                     &args,
-                    !read_only,
+                    !read_only && auto_approve,
                     true,
                     None,
                     &mut pending,
                     None,
                 ));
+                if !pending.is_empty() {
+                    let _ = crate::review_cmd::record_agent_edits(workspace, &pending);
+                }
                 match res {
                     Ok(out) => Ok(json!({
                         "content": [{ "type": "text", "text": out }],
@@ -114,6 +126,15 @@ pub fn handle_mcp_request(
 }
 
 pub fn run_mcp_server_sync(workspace: &Path, read_only: bool) -> i32 {
+    let auto_approve = std::env::args().any(|a| a == "--auto-approve");
+    run_mcp_server_sync_with_options(workspace, read_only, auto_approve)
+}
+
+pub fn run_mcp_server_sync_with_options(
+    workspace: &Path,
+    read_only: bool,
+    auto_approve: bool,
+) -> i32 {
     let rt = tokio::runtime::Runtime::new().expect("tokio");
     let stdin = io::stdin();
     let mut stdout = io::stdout().lock();
@@ -132,7 +153,9 @@ pub fn run_mcp_server_sync(workspace: &Path, read_only: bool) -> i32 {
             let _ = stdout.flush();
             continue;
         };
-        if let Some(resp) = handle_mcp_request(workspace, read_only, &req, &rt) {
+        if let Some(resp) =
+            handle_mcp_request_with_auto_approve(workspace, read_only, auto_approve, &req, &rt)
+        {
             let _ = writeln!(stdout, "{resp}");
             let _ = stdout.flush();
         }
@@ -146,6 +169,9 @@ mod tests {
 
     #[test]
     fn mcp_server_handles_initialize_and_tools_list_and_read_file() {
+        let _guard = crate::security::TEST_ENV_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         let ws = std::env::temp_dir().join(format!("champ-mcpsrv-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&ws);
         std::fs::create_dir_all(&ws).unwrap();

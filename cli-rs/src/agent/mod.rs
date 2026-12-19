@@ -197,6 +197,7 @@ pub struct AgentRuntimeContext {
     pub subagent_depth: u8,
     pub system_prompt: String,
     pub allowed_tools: Option<Vec<String>>,
+    pub allowed_write_paths: Option<Vec<String>>,
     pub pending_edits: Vec<crate::review_cmd::PendingEdit>,
     pub session_policy_rules: Vec<crate::policy_cmd::PolicyRule>,
     pub files_read: HashMap<String, Option<SystemTime>>,
@@ -234,6 +235,7 @@ impl AgentRuntimeContext {
             subagent_depth: 0,
             system_prompt: sys_prompt,
             allowed_tools: None,
+            allowed_write_paths: None,
             pending_edits: Vec::new(),
             session_policy_rules: Vec::new(),
             files_read: HashMap::new(),
@@ -287,6 +289,11 @@ impl AgentRuntimeContext {
 
     pub fn with_subagent_depth(mut self, depth: u8) -> Self {
         self.subagent_depth = depth;
+        self
+    }
+
+    pub fn with_allowed_write_paths(mut self, paths: Vec<String>) -> Self {
+        self.allowed_write_paths = Some(paths);
         self
     }
 
@@ -866,10 +873,7 @@ fn check_runtime_tool_allowed(ctx: &AgentRuntimeContext, name: &str) -> Result<(
             }
             return Err(format!("MCP tool {name} disabled in read-only mode"));
         }
-        if let Some(plugin_tool) = crate::plugins::find_custom_tool(&ctx.workspace, name) {
-            if plugin_tool.read_only {
-                return Ok(());
-            }
+        if crate::plugins::find_custom_tool(&ctx.workspace, name).is_some() {
             return Err(format!("plugin tool {name} disabled in read-only mode"));
         }
         return Err(format!("tool {name} disabled in read-only mode"));
@@ -1099,70 +1103,6 @@ async fn execute_one_tool(
         .await;
     }
 
-    if ctx.mcp.has_tool(name) {
-        let is_ro_mcp = ctx.mcp.is_read_only_tool(name);
-        if ctx.read_only && !is_ro_mcp {
-            return Err(format!("MCP tool {name} disabled in read-only mode"));
-        }
-        let approve_cb = hooks
-            .approve
-            .as_mut()
-            .map(|b| b.as_mut() as &mut (dyn FnMut(&tool_preview::ApprovalRequest) -> bool + Send));
-        let (policy_label, effective_args, pre_ctx) = tools::preflight_hooks_and_policy(
-            &ctx.workspace,
-            &ctx.session_policy_rules,
-            name,
-            args,
-            headless,
-            ctx.auto_approve,
-            !is_ro_mcp,
-            approve_cb,
-        )
-        .await?;
-        let res = ctx.mcp.call_tool(name, &effective_args).await;
-        return tools::finish_hooked_tool(
-            &ctx.workspace,
-            name,
-            &effective_args,
-            &policy_label,
-            pre_ctx,
-            res,
-        )
-        .await;
-    }
-
-    if let Some(plugin_tool) = crate::plugins::find_custom_tool(&ctx.workspace, name) {
-        if ctx.read_only && !plugin_tool.read_only {
-            return Err(format!("plugin tool {name} disabled in read-only mode"));
-        }
-        let approve_cb = hooks
-            .approve
-            .as_mut()
-            .map(|b| b.as_mut() as &mut (dyn FnMut(&tool_preview::ApprovalRequest) -> bool + Send));
-        let (policy_label, effective_args, pre_ctx) = tools::preflight_hooks_and_policy(
-            &ctx.workspace,
-            &ctx.session_policy_rules,
-            name,
-            args,
-            headless,
-            ctx.auto_approve,
-            !plugin_tool.read_only,
-            approve_cb,
-        )
-        .await?;
-        let res =
-            crate::plugins::execute_custom_tool(&ctx.workspace, &plugin_tool, &effective_args).await;
-        return tools::finish_hooked_tool(
-            &ctx.workspace,
-            name,
-            &effective_args,
-            &policy_label,
-            pre_ctx,
-            res,
-        )
-        .await;
-    }
-
     if name == "delegate_task" {
         let approve_cb = hooks
             .approve
@@ -1213,6 +1153,8 @@ async fn execute_one_tool(
                 model,
                 depth: ctx.subagent_depth,
                 session_policy_rules: ctx.session_policy_rules.clone(),
+                allowed_tools: ctx.allowed_tools.clone(),
+                allowed_write_paths: ctx.allowed_write_paths.clone(),
             },
             ctx.read_only,
             ctx.auto_approve,
@@ -1315,21 +1257,127 @@ async fn execute_one_tool(
                 .await;
             }
         }
+        return tools::execute_with_session_rules_and_writes(
+            &ctx.workspace,
+            name,
+            args,
+            ctx.auto_approve,
+            headless,
+            &ctx.session_policy_rules,
+            None,
+            &mut ctx.pending_edits,
+            Some(&ctx.mcp),
+            ctx.allowed_write_paths.as_deref(),
+        )
+        .await;
     }
 
-    let warning = if matches!(name, "edit_file" | "apply_hunks") {
-        args.get("path")
-            .and_then(|v| v.as_str())
-            .and_then(|rel| read_before_edit_warning(ctx, rel))
-    } else {
-        None
-    };
+    if tools::is_builtin_tool(name) {
+        let warning = if matches!(name, "edit_file" | "apply_hunks") {
+            args.get("path")
+                .and_then(|v| v.as_str())
+                .and_then(|rel| read_before_edit_warning(ctx, rel))
+        } else {
+            None
+        };
+        let approve_cb = hooks
+            .approve
+            .as_mut()
+            .map(|b| b.as_mut() as &mut (dyn FnMut(&tool_preview::ApprovalRequest) -> bool + Send));
+        let mut res = tools::execute_with_session_rules_and_writes(
+            &ctx.workspace,
+            name,
+            args,
+            ctx.auto_approve,
+            headless,
+            &ctx.session_policy_rules,
+            approve_cb,
+            &mut ctx.pending_edits,
+            Some(&ctx.mcp),
+            ctx.allowed_write_paths.as_deref(),
+        )
+        .await?;
+        if matches!(
+            name,
+            "read_file" | "write_file" | "create_file" | "edit_file" | "apply_hunks"
+        ) {
+            record_file_read(ctx, args);
+        }
+        if let Some(w) = warning {
+            res = format!("{w}{res}");
+        }
+        return Ok(res);
+    }
+
+    if ctx.mcp.has_tool(name) {
+        let is_ro_mcp = ctx.mcp.is_read_only_tool(name);
+        if ctx.read_only && !is_ro_mcp {
+            return Err(format!("MCP tool {name} disabled in read-only mode"));
+        }
+        let approve_cb = hooks
+            .approve
+            .as_mut()
+            .map(|b| b.as_mut() as &mut (dyn FnMut(&tool_preview::ApprovalRequest) -> bool + Send));
+        let (policy_label, effective_args, pre_ctx) = tools::preflight_hooks_and_policy(
+            &ctx.workspace,
+            &ctx.session_policy_rules,
+            name,
+            args,
+            headless,
+            ctx.auto_approve,
+            !is_ro_mcp,
+            approve_cb,
+        )
+        .await?;
+        let res = ctx.mcp.call_tool(name, &effective_args).await;
+        return tools::finish_hooked_tool(
+            &ctx.workspace,
+            name,
+            &effective_args,
+            &policy_label,
+            pre_ctx,
+            res,
+        )
+        .await;
+    }
+
+    if let Some(plugin_tool) = crate::plugins::find_custom_tool(&ctx.workspace, name) {
+        if ctx.read_only {
+            return Err(format!("plugin tool {name} disabled in read-only mode"));
+        }
+        let approve_cb = hooks
+            .approve
+            .as_mut()
+            .map(|b| b.as_mut() as &mut (dyn FnMut(&tool_preview::ApprovalRequest) -> bool + Send));
+        let (policy_label, effective_args, pre_ctx) = tools::preflight_hooks_and_policy(
+            &ctx.workspace,
+            &ctx.session_policy_rules,
+            name,
+            args,
+            headless,
+            ctx.auto_approve,
+            crate::policy_cmd::tool_requires_approval(name),
+            approve_cb,
+        )
+        .await?;
+        let res =
+            crate::plugins::execute_custom_tool(&ctx.workspace, &plugin_tool, &effective_args).await;
+        return tools::finish_hooked_tool(
+            &ctx.workspace,
+            name,
+            &effective_args,
+            &policy_label,
+            pre_ctx,
+            res,
+        )
+        .await;
+    }
 
     let approve_cb = hooks
         .approve
         .as_mut()
         .map(|b| b.as_mut() as &mut (dyn FnMut(&tool_preview::ApprovalRequest) -> bool + Send));
-    let mut res = tools::execute_with_session_rules(
+    tools::execute_with_session_rules_and_writes(
         &ctx.workspace,
         name,
         args,
@@ -1339,19 +1387,9 @@ async fn execute_one_tool(
         approve_cb,
         &mut ctx.pending_edits,
         Some(&ctx.mcp),
+        ctx.allowed_write_paths.as_deref(),
     )
-    .await?;
-
-    if matches!(
-        name,
-        "read_file" | "write_file" | "create_file" | "edit_file" | "apply_hunks"
-    ) {
-        record_file_read(ctx, args);
-    }
-    if let Some(w) = warning {
-        res = format!("{w}{res}");
-    }
-    Ok(res)
+    .await
 }
 
 #[cfg(test)]
