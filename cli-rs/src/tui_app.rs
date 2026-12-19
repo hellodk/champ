@@ -7,7 +7,8 @@ use crate::args::{Flags, Mode};
 pub use crate::tui::render::draw_ui;
 pub use crate::tui::state::{
     is_always_allow_approval_input, ModelChoiceInfo, OverlayModal, PendingApprovalState,
-    SessionRow, TranscriptItem, TranscriptKind, TuiState, TuiTheme, WorkerCmd, WorkerEvent,
+    PendingQuestionState, SessionRow, TranscriptItem, TranscriptKind, TuiState, TuiTheme,
+    WorkerCmd, WorkerEvent,
 };
 pub use crate::tui::worker::{run_repl_sync, run_tui_sync};
 
@@ -101,6 +102,7 @@ mod tests {
 
         st.apply_worker_event(WorkerEvent::TurnFinished {
             ok: true,
+            cancelled: false,
             message: "Hi there!".into(),
             provider: "ollama".into(),
             model: "qwen2.5".into(),
@@ -117,12 +119,6 @@ mod tests {
     #[tokio::test]
     async fn tui_supports_session_allow_skills_files_plan_and_responsive_breakpoints() {
         use ratatui::backend::TestBackend;
-
-        let _guard = crate::security::TEST_ENV_LOCK
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        let prev_trust = std::env::var("CHAMP_TRUST_WORKSPACE").ok();
-        std::env::set_var("CHAMP_TRUST_WORKSPACE", "1");
 
         let ws = std::env::temp_dir().join(format!("champ-tui-ux-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&ws);
@@ -149,7 +145,20 @@ mod tests {
             ),
         };
         let ctx = AgentRuntimeContext::new(&ws, ep, false, false).await;
-        let mut st = TuiState::new(&ws, &ctx, TuiTheme::Dark);
+        let mut st = {
+            let _guard = crate::security::TEST_ENV_LOCK
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            let prev_trust = std::env::var("CHAMP_TRUST_WORKSPACE").ok();
+            std::env::set_var("CHAMP_TRUST_WORKSPACE", "1");
+            let st = TuiState::new(&ws, &ctx, TuiTheme::Dark);
+            if let Some(v) = prev_trust {
+                std::env::set_var("CHAMP_TRUST_WORKSPACE", v);
+            } else {
+                std::env::remove_var("CHAMP_TRUST_WORKSPACE");
+            }
+            st
+        };
         let (tx, rx) = mpsc::channel();
         let abort = Arc::new(AtomicBool::new(false));
 
@@ -174,7 +183,7 @@ mod tests {
         });
         assert!(is_always_allow_approval_input(KeyEvent::from(KeyCode::Char('a'))));
         st.handle_key(KeyEvent::from(KeyCode::Char('a')), &tx, &abort);
-        assert_eq!(rrx.recv().unwrap(), true);
+        assert!(rrx.recv().unwrap());
         assert!(st.session_allowed_tools.contains("write_file"));
         assert!(matches!(rx.try_recv().unwrap(), WorkerCmd::Slash(s) if s == "/allow-session write_file"));
 
@@ -231,21 +240,27 @@ mod tests {
             assert!(!text.contains("internal-ep-999"));
         }
 
-        st.modal = OverlayModal::ModelPicker { cursor: 0 };
+        st.modal = OverlayModal::ModelPicker {
+            cursor: 0,
+            filter: String::new(),
+        };
         let mut term_mp = Terminal::new(TestBackend::new(100, 30)).unwrap();
         term_mp.draw(|f| draw_ui(f, &st)).unwrap();
-        let hidden = buffer_text(&term_mp);
-        assert!(!hidden.contains("internal-ep-999"));
-        st.handle_key(KeyEvent::from(KeyCode::Char('d')), &tx, &abort);
-        term_mp.draw(|f| draw_ui(f, &st)).unwrap();
         let shown = buffer_text(&term_mp);
-        assert!(shown.contains("internal-ep-999"));
+        assert!(shown.contains("[internal-ep-999]"));
+        assert!(shown.contains("* [internal-ep-999]"));
+        // Typing into ModelPicker filters by endpoint/model/provider
+        st.handle_key(KeyEvent::from(KeyCode::Char('z')), &tx, &abort);
+        st.handle_key(KeyEvent::from(KeyCode::Char('z')), &tx, &abort);
+        term_mp.draw(|f| draw_ui(f, &st)).unwrap();
+        let empty_filter = buffer_text(&term_mp);
+        assert!(empty_filter.contains("no models match filter"));
+        st.handle_key(KeyEvent::from(KeyCode::Backspace), &tx, &abort);
+        st.handle_key(KeyEvent::from(KeyCode::Backspace), &tx, &abort);
+        term_mp.draw(|f| draw_ui(f, &st)).unwrap();
+        let restored = buffer_text(&term_mp);
+        assert!(restored.contains("[internal-ep-999]"));
 
-        if let Some(v) = prev_trust {
-            std::env::set_var("CHAMP_TRUST_WORKSPACE", v);
-        } else {
-            std::env::remove_var("CHAMP_TRUST_WORKSPACE");
-        }
         let _ = std::fs::remove_dir_all(&ws);
     }
 
@@ -278,6 +293,7 @@ mod tests {
             assert!(abort.load(Ordering::SeqCst));
             st.apply_worker_event(WorkerEvent::TurnFinished {
                 ok: false,
+                cancelled: true,
                 message: "Turn cancelled.".into(),
                 provider: "ollama".into(),
                 model: "llama3.2".into(),
@@ -287,6 +303,10 @@ mod tests {
                 route_label: String::new(),
             });
             assert!(!st.busy);
+            assert!(
+                st.transcript.iter().any(|t| t.kind == TranscriptKind::System && t.text == "Turn cancelled."),
+                "cancelled message must be preserved even after streamed deltas"
+            );
         }
 
         abort.store(false, Ordering::SeqCst);
@@ -302,7 +322,7 @@ mod tests {
             reply: rtx,
         });
         st.handle_key(ctrl_c, &tx, &abort);
-        assert_eq!(rrx.recv().unwrap(), false);
+        assert!(!rrx.recv().unwrap());
         assert!(abort.load(Ordering::SeqCst));
         let _ = std::fs::remove_dir_all(&ws);
     }
