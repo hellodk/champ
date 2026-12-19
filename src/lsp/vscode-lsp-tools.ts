@@ -159,6 +159,14 @@ async function runDiagnostics(
     if ("error" in uri) {
       return { success: false, output: uri.error };
     }
+    try {
+      await vscode.workspace.openTextDocument(uri);
+    } catch (err) {
+      return {
+        success: false,
+        output: err instanceof Error ? err.message : String(err),
+      };
+    }
     pushUri(uri, vscode.languages.getDiagnostics(uri));
   } else {
     const all = vscode.languages.getDiagnostics();
@@ -271,6 +279,14 @@ async function runWaitForDiagnostics(
   const uri = uriForWorkspacePath(context.workspaceRoot, relPath);
   if ("error" in uri) {
     return { success: false, output: uri.error };
+  }
+  try {
+    await vscode.workspace.openTextDocument(uri);
+  } catch (err) {
+    return {
+      success: false,
+      output: err instanceof Error ? err.message : String(err),
+    };
   }
   const deadline = Date.now() + timeoutMs;
   let lastKey = "";
