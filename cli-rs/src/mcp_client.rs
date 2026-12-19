@@ -1182,9 +1182,30 @@ pub fn run_mcp_cli(workspace: &Path, argv: &[String]) -> (i32, String, String) {
 mod tests {
     use super::*;
 
+    struct EnvRestore(Vec<(&'static str, Option<String>)>);
+    impl EnvRestore {
+        fn capture(keys: &[&'static str]) -> Self {
+            Self(keys.iter().map(|&k| (k, std::env::var(k).ok())).collect())
+        }
+    }
+    impl Drop for EnvRestore {
+        fn drop(&mut self) {
+            for (k, v) in &self.0 {
+                if let Some(val) = v {
+                    std::env::set_var(k, val);
+                } else {
+                    std::env::remove_var(k);
+                }
+            }
+        }
+    }
+
     #[test]
     fn loads_mcp_json_configs_across_transports() {
-        let _guard = crate::security::TEST_ENV_LOCK.lock().unwrap();
+        let _guard = crate::security::TEST_ENV_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let _restore = EnvRestore::capture(&["CHAMP_TRUST_WORKSPACE"]);
         let ws = std::env::temp_dir().join(format!("champ-mcp-cfg-{}", std::process::id()));
         let _ = fs::remove_dir_all(&ws);
         fs::create_dir_all(ws.join(".champ")).unwrap();
@@ -1214,7 +1235,10 @@ mod tests {
 
     #[test]
     fn safe_env_strips_parent_secrets() {
-        let _guard = crate::security::TEST_ENV_LOCK.lock().unwrap();
+        let _guard = crate::security::TEST_ENV_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let _restore = EnvRestore::capture(&["PATH", "ANTHROPIC_API_KEY"]);
         std::env::set_var("PATH", "/usr/bin");
         std::env::set_var("ANTHROPIC_API_KEY", "secret");
         let env = build_safe_mcp_env(&HashMap::from([(
@@ -1228,7 +1252,10 @@ mod tests {
 
     #[test]
     fn blocks_private_sse_by_default() {
-        let _guard = crate::security::TEST_ENV_LOCK.lock().unwrap();
+        let _guard = crate::security::TEST_ENV_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let _restore = EnvRestore::capture(&["CHAMP_ALLOW_PRIVATE_MCP"]);
         assert!(validate_sse_gateway_url("http://127.0.0.1:3000").is_err());
         assert!(validate_sse_gateway_url("http://[::ffff:127.0.0.1]:3000").is_err());
         assert!(validate_sse_gateway_url("http://[fe80::1]/").is_err());
@@ -1268,7 +1295,10 @@ mod tests {
 
     #[tokio::test]
     async fn http_mcp_blocks_redirects_and_pinned_private_urls() {
-        let _guard = crate::security::TEST_ENV_LOCK.lock().unwrap();
+        let _guard = crate::security::TEST_ENV_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let _restore = EnvRestore::capture(&["CHAMP_ALLOW_PRIVATE_MCP"]);
         std::env::remove_var("CHAMP_ALLOW_PRIVATE_MCP");
         assert!(build_pinned_http_client("http://127.0.0.1:9999/mcp").await.is_err());
 

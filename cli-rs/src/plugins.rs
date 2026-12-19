@@ -1,5 +1,6 @@
 //! Native plugin loader: custom tools, hooks, and skills directories from `.champ/plugins/`.
 
+use std::collections::HashSet;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
@@ -7,13 +8,14 @@ use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use tokio::io::AsyncWriteExt;
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
 use tokio::process::Command;
 
 use crate::config_cmd::champ_home;
 use crate::hooks::HookDefinition;
 
 const CUSTOM_TOOL_TIMEOUT_SECS: u64 = 30;
+const MAX_PLUGIN_OUTPUT_BYTES: usize = 1024 * 1024;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CustomToolDef {
@@ -74,13 +76,15 @@ fn scan_plugins_dir(dir: &Path, out: &mut Vec<PluginManifest>) {
     let Ok(entries) = fs::read_dir(dir) else {
         return;
     };
-    for entry in entries.filter_map(|e| e.ok()) {
-        let p = entry.path();
-        if p.is_dir() {
-            let manifest_path = p.join("plugin.json");
-            if let Some(m) = parse_manifest(&manifest_path) {
-                out.push(m);
-            }
+    let mut dirs: Vec<PathBuf> = entries
+        .filter_map(|e| e.ok().map(|x| x.path()))
+        .filter(|p| p.is_dir())
+        .collect();
+    dirs.sort();
+    for p in dirs {
+        let manifest_path = p.join("plugin.json");
+        if let Some(m) = parse_manifest(&manifest_path) {
+            out.push(m);
         }
     }
 }
@@ -124,9 +128,13 @@ fn is_reserved_or_builtin_tool(name: &str) -> bool {
     name.starts_with("mcp_")
         || name == "delegate_task"
         || crate::lsp_manager::LspManager::is_lsp_tool(name)
+        || crate::agent::tools::is_builtin_tool(name)
         || matches!(
             name,
-            "read_file"
+            "todo_write"
+                | "ask_user"
+                | "fetch_rules"
+                | "read_file"
                 | "write_file"
                 | "edit_file"
                 | "apply_hunks"
@@ -153,11 +161,13 @@ pub fn load_custom_tools(workspace: &Path, read_only: bool) -> Vec<CustomToolDef
     if read_only {
         return Vec::new();
     }
+    let mut seen = HashSet::new();
     load_plugins(workspace)
         .into_iter()
         .flat_map(|p| p.tools)
         .filter(|t| !t.name.trim().is_empty() && !t.command.trim().is_empty())
         .filter(|t| !is_reserved_or_builtin_tool(&t.name))
+        .filter(|t| seen.insert(t.name.clone()))
         .collect()
 }
 
@@ -183,6 +193,50 @@ pub fn find_custom_tool(workspace: &Path, name: &str) -> Option<CustomToolDef> {
         .find(|t| t.name == name)
 }
 
+async fn read_capped<R: AsyncRead + Unpin>(reader_opt: Option<R>, cap: usize) -> (Vec<u8>, bool) {
+    let Some(mut reader) = reader_opt else {
+        return (Vec::new(), false);
+    };
+    let mut out = Vec::new();
+    let mut buf = [0u8; 8192];
+    let mut truncated = false;
+    let mut total_read = 0usize;
+    let drain_limit = cap.saturating_mul(8);
+    loop {
+        match reader.read(&mut buf).await {
+            Ok(0) => break,
+            Ok(n) => {
+                total_read = total_read.saturating_add(n);
+                if out.len() < cap {
+                    let take = (cap - out.len()).min(n);
+                    out.extend_from_slice(&buf[..take]);
+                    if take < n {
+                        truncated = true;
+                    }
+                } else {
+                    truncated = true;
+                }
+                if total_read >= drain_limit {
+                    break;
+                }
+            }
+            Err(_) => break,
+        }
+    }
+    (out, truncated)
+}
+
+fn format_capped_output(bytes: &[u8], truncated: bool) -> String {
+    let mut s = String::from_utf8_lossy(bytes).into_owned();
+    if truncated {
+        if !s.ends_with('\n') && !s.is_empty() {
+            s.push('\n');
+        }
+        s.push_str("… (output truncated at 1 MiB)\n");
+    }
+    s
+}
+
 pub async fn execute_custom_tool(
     workspace: &Path,
     def: &CustomToolDef,
@@ -195,30 +249,39 @@ pub async fn execute_custom_tool(
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
-    crate::security::strip_sensitive_env_tokio(&mut cmd);
+    crate::security::apply_safe_subprocess_env_tokio(&mut cmd);
     let mut child = cmd
         .spawn()
         .map_err(|e| format!("failed to launch custom tool {}: {e}", def.name))?;
     let stdin = child.stdin.take();
+    let stdout_pipe = child.stdout.take();
+    let stderr_pipe = child.stderr.take();
     let payload = json!({
         "tool": def.name,
         "arguments": args,
         "workspace": workspace.display().to_string()
     })
     .to_string();
-    let out = tokio::time::timeout(Duration::from_secs(CUSTOM_TOOL_TIMEOUT_SECS), async {
-        if let Some(mut s) = stdin {
-            let _ = s.write_all(payload.as_bytes()).await;
-            let _ = s.shutdown().await;
-        }
-        child.wait_with_output().await
-    })
-    .await
-    .map_err(|_| format!("custom tool {} timed out", def.name))?
-    .map_err(|e| e.to_string())?;
-    let stdout = String::from_utf8_lossy(&out.stdout).into_owned();
-    let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
-    if out.status.success() {
+    let ((stdout_bytes, stdout_trunc), (stderr_bytes, stderr_trunc), status_res) =
+        tokio::time::timeout(Duration::from_secs(CUSTOM_TOOL_TIMEOUT_SECS), async {
+            let write_fut = async {
+                if let Some(mut s) = stdin {
+                    let _ = s.write_all(payload.as_bytes()).await;
+                    let _ = s.shutdown().await;
+                }
+            };
+            let out_fut = read_capped(stdout_pipe, MAX_PLUGIN_OUTPUT_BYTES);
+            let err_fut = read_capped(stderr_pipe, MAX_PLUGIN_OUTPUT_BYTES);
+            let (_, out_res, err_res) = tokio::join!(write_fut, out_fut, err_fut);
+            let status = child.wait().await;
+            (out_res, err_res, status)
+        })
+        .await
+        .map_err(|_| format!("custom tool {} timed out", def.name))?;
+    let status = status_res.map_err(|e| e.to_string())?;
+    let stdout = format_capped_output(&stdout_bytes, stdout_trunc);
+    let stderr = format_capped_output(&stderr_bytes, stderr_trunc);
+    if status.success() {
         Ok(if stdout.is_empty() {
             "(ok)\n".into()
         } else {
@@ -228,7 +291,7 @@ pub async fn execute_custom_tool(
         Err(format!(
             "custom tool {} exited {}: {}",
             def.name,
-            out.status.code().unwrap_or(-1),
+            status.code().unwrap_or(-1),
             if stderr.is_empty() { stdout } else { stderr }
         ))
     }
@@ -287,24 +350,54 @@ pub fn run_plugin_cli(workspace: &Path, argv: &[String]) -> (i32, String, String
 mod tests {
     use super::*;
 
+    struct EnvGuard(&'static str, Option<String>);
+    impl Drop for EnvGuard {
+        fn drop(&mut self) {
+            if let Some(ref val) = self.1 {
+                std::env::set_var(self.0, val);
+            } else {
+                std::env::remove_var(self.0);
+            }
+        }
+    }
+
     #[tokio::test]
     async fn loads_and_executes_plugin_custom_tool() {
-        let _guard = crate::security::TEST_ENV_LOCK.lock().unwrap();
+        let _guard = crate::security::TEST_ENV_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let _restore_trust = EnvGuard(
+            "CHAMP_TRUST_WORKSPACE",
+            std::env::var("CHAMP_TRUST_WORKSPACE").ok(),
+        );
+        let _restore_path = EnvGuard("PATH", std::env::var("PATH").ok());
         let ws = std::env::temp_dir().join(format!("champ-plugin-{}", std::process::id()));
         let _ = fs::remove_dir_all(&ws);
         fs::create_dir_all(ws.join(".champ/plugins/echoer")).unwrap();
-        fs::write(
-            ws.join(".champ/plugins/echoer/plugin.json"),
-            r#"{
-              "name": "echoer",
-              "version": "1.0.0",
-              "tools": [{
+        #[cfg(unix)]
+        let tool_spec = r#"{
                 "name": "custom_echo",
                 "description": "Echo JSON stdin",
                 "command": "cat",
                 "readOnly": true
-              }]
-            }"#,
+              }"#;
+        #[cfg(windows)]
+        let tool_spec = r#"{
+                "name": "custom_echo",
+                "description": "Echo JSON stdin",
+                "command": "powershell",
+                "args": ["-NoProfile", "-Command", "[Console]::In.ReadToEnd()"],
+                "readOnly": true
+              }"#;
+        fs::write(
+            ws.join(".champ/plugins/echoer/plugin.json"),
+            format!(
+                r#"{{
+              "name": "echoer",
+              "version": "1.0.0",
+              "tools": [{tool_spec}]
+            }}"#
+            ),
         )
         .unwrap();
 

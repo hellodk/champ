@@ -19,11 +19,14 @@ fn spawn_ctrl_c_abort() -> Arc<AtomicBool> {
 }
 
 fn parse_team_options(argv: &[String]) -> TeamRunOptions {
+    let no_worktree = argv.iter().any(|a| a == "--no-worktree");
     TeamRunOptions {
-        apply_worktree_diff: argv
-            .iter()
-            .any(|a| a == "--apply-worktree-diff" || a == "--worktree"),
-        preserve_worktree: argv.iter().any(|a| a == "--preserve-worktree"),
+        apply_worktree_diff: !no_worktree
+            && argv
+                .iter()
+                .any(|a| a == "--apply-worktree-diff" || a == "--worktree"),
+        preserve_worktree: !no_worktree && argv.iter().any(|a| a == "--preserve-worktree"),
+        no_worktree,
         force_read_only: false,
     }
 }
@@ -59,7 +62,12 @@ pub async fn run_team_command(
     argv: &[String],
     yes: bool,
 ) -> (i32, String, String) {
-    let sub = argv.get(1).map(|s| s.as_str());
+    let positionals: Vec<&str> = argv
+        .iter()
+        .map(|s| s.as_str())
+        .filter(|a| !a.starts_with('-'))
+        .collect();
+    let sub = positionals.get(1).copied();
     match sub {
         Some("list") => run_team_list(workspace),
         Some("history") => match run_team_history(workspace) {
@@ -67,7 +75,7 @@ pub async fn run_team_command(
             Err(e) => (1, String::new(), format!("champ: {e}\n")),
         },
         Some("run") => {
-            let team = match argv.get(2).map(|s| s.as_str()) {
+            let team = match positionals.get(2).copied() {
                 Some(t) if !t.is_empty() => t,
                 _ => {
                     return (
@@ -77,11 +85,10 @@ pub async fn run_team_command(
                     );
                 }
             };
-            let task = argv
+            let task = positionals
                 .iter()
                 .skip(3)
-                .filter(|a| !a.starts_with('-'))
-                .cloned()
+                .copied()
                 .collect::<Vec<_>>()
                 .join(" ");
             if task.trim().is_empty() {
@@ -99,7 +106,7 @@ pub async fn run_team_command(
             }
         }
         Some("resume") => {
-            let run_id = argv.get(2).map(|s| s.as_str()).unwrap_or("");
+            let run_id = positionals.get(2).copied().unwrap_or("");
             if !crate::session::is_valid_session_id(run_id) {
                 return (
                     EXIT_USAGE,

@@ -835,7 +835,7 @@ pub fn parse_args(argv: &[String], stdin_is_tty: bool, cwd: &str) -> ParseResult
             }
             "--status" | "--rebuild" | "--clear" | "--watch" | "--read-only" | "--explain"
             | "--non-interactive" | "--interactive" | "--apply-worktree-diff" | "--worktree"
-            | "--preserve-worktree" => {
+            | "--preserve-worktree" | "--no-worktree" | "--auto-approve" => {
                 // Subcommand-specific flags kept as positionals.
                 positionals.push(arg);
             }
@@ -1399,5 +1399,38 @@ mod tests {
             }
             other => panic!("expected run, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn parses_team_no_worktree_and_mcp_auto_approve() {
+        let r_run = parse_args(
+            &args(&["team", "run", "--no-worktree", "parallel", "fix bug"]),
+            true,
+            "/ws",
+        );
+        match r_run {
+            ParseResult::Team { argv, .. } => {
+                assert!(argv.iter().any(|a| a == "--no-worktree"));
+            }
+            other => panic!("expected team, got {other:?}"),
+        }
+
+        let r_resume = parse_args(
+            &args(&["team", "resume", "--no-worktree", "run_1"]),
+            true,
+            "/ws",
+        );
+        match r_resume {
+            ParseResult::Team { argv, .. } => {
+                assert!(argv.iter().any(|a| a == "--no-worktree"));
+            }
+            other => panic!("expected team, got {other:?}"),
+        }
+
+        let r_mcp = parse_args(&args(&["mcp", "serve", "--auto-approve"]), true, "/ws");
+        assert!(
+            matches!(r_mcp, ParseResult::DelegateTs { .. }),
+            "expected mcp delegate, got {r_mcp:?}"
+        );
     }
 }
