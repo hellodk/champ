@@ -1,74 +1,85 @@
-# Champ — AI Coding Agent for VS Code & Terminal
+# Champ
 
-Open-source coding agent for **VS Code** and the **terminal (`champ` CLI)** — **security-first**, **local LLM by default**, task-aware **Smart Router**, and a **RAG** codebase index. Ships as a **native Rust** headless binary (no Node at runtime); the extension adds IDE integration, LSP tools, and the full indexer until native index rebuild lands.
+[![CI](https://github.com/hellodk/champ/actions/workflows/ci.yml/badge.svg)](https://github.com/hellodk/champ/actions/workflows/ci.yml)
+[![License: MIT](https://img.shields.io/github/license/hellodk/champ)](LICENSE)
+[![Release](https://img.shields.io/github/v/release/hellodk/champ)](https://github.com/hellodk/champ/releases/latest)
+
+**Security-first coding agent** for the **terminal** and **VS Code** — local LLM by default (Ollama), task-aware routing, hybrid RAG index, policy-gated tools, and audit.
 
 ```
-User ─▶ VS Code / Rust CLI ─▶ Agent ─┬─▶ SmartRouter (coding / chat / embedding)
-      (@Files @Codebase / Skills)     ├─▶ Policy + approval-gated tools + audit
-                                     ├─▶ RAG index (vector + lexical search)
-                                     └─▶ Teams / workflows / MCP
+You ──▶ champ (Rust) / VS Code ──▶ Agent ─┬─▶ SmartRouter (coding · chat · embedding)
+                                         ├─▶ Policy · approvals · audit trail
+                                         ├─▶ RAG index (vector + lexical)
+                                         └─▶ Teams · MCP · LSP
 ```
 
-**Install:** [docs/INSTALL.md](docs/INSTALL.md) · **Gaps & roadmap:** [docs/plans/LOCAL_FIRST_GAPS_IMPLEMENTATION.md](docs/plans/LOCAL_FIRST_GAPS_IMPLEMENTATION.md)
+**Install:** [docs/INSTALL.md](docs/INSTALL.md) · **Terminal roadmap:** [docs/plans/NATIVE_TERMINAL_AGENT_PLAN.md](docs/plans/NATIVE_TERMINAL_AGENT_PLAN.md) · **Local-first gaps:** [docs/plans/LOCAL_FIRST_GAPS_IMPLEMENTATION.md](docs/plans/LOCAL_FIRST_GAPS_IMPLEMENTATION.md)
 
 ---
 
 ## Index
 
+- [Why Champ](#why-champ)
 - [Install](#install)
-  - [Headless CLI (no VS Code)](#headless-cli-no-vs-code)
-  - [VS Code Extension](#vs-code-extension)
-- [Quick Start](#quick-start)
+- [Quick start](#quick-start)
+- [Platforms](#platforms)
 - [Features](#features)
-  - [Providers & models](#providers--models)
-  - [Agentic core](#agentic-core)
-  - [Multi-agent & automation](#multi-agent--automation)
-  - [RAG codebase index](#rag-codebase-index)
-  - [Editor integrations](#editor-integrations)
-  - [Safety](#safety)
-  - [Observability](#observability)
 - [Configuration](#configuration)
-- [Useful Commands](#useful-commands)
+- [Commands](#commands)
 - [Development](#development)
 - [Documentation](#documentation)
 - [License](#license)
 
 ---
 
+## Why Champ
+
+| Concern | What you get |
+|--------|----------------|
+| **Local-first** | Ollama + one OpenAI-compatible slot as the default SKU — no cloud required |
+| **Trust** | Readable approval previews (diff, shell, paths), enterprise policy, hash-chained audit |
+| **Terminal-native** | Single **Rust** `champ` binary — native Ratatui TUI by default; no Node on PATH for releases |
+| **IDE depth** | VS Code sidebar, inline completions, hunk diffs, LSP tools, full indexer UX |
+| **Intelligence** | Hybrid `codebase_search`, headless LSP in the CLI, Smart Router with explainability |
+
+Legacy Ink TUI (`champ-ts`) remains available via `CHAMP_USE_INK_TUI=1` — see [docs/DEPRECATE_TS_CLI.md](docs/DEPRECATE_TS_CLI.md).
+
+---
+
 ## Install
 
-### Headless CLI (no VS Code)
+Full matrix: **[docs/INSTALL.md](docs/INSTALL.md)**.
 
-Champ ships as a **native Rust** CLI (`champ`) for terminals, CI, and air-gapped machines — **no Node.js required** for the default release install. See **[docs/INSTALL.md](docs/INSTALL.md)** for all paths (release, git, Rust-only, optional `champ-ts`).
+### Headless CLI (recommended)
 
-**Linux / macOS (recommended):**
-
-```bash
-curl -fsSL https://raw.githubusercontent.com/hellodk/champ/master/install.sh | bash
-```
-
-**Download the installer from the latest GitHub Release asset instead:**
+**Linux / macOS:**
 
 ```bash
 curl -fsSL https://github.com/hellodk/champ/releases/latest/download/install.sh | bash
 ```
 
-The installer defaults to `~/.local` (`CHAMP_PREFIX` overrides it), downloads the **native Rust** `champ` binary for your OS/arch (no Node required), and is safe to re-run to upgrade. Optional legacy TypeScript (Ink TUI): `CHAMP_INSTALL_TS=1` with the same script installs `champ-ts` from the signed `champ-cli-<version>.tgz`.
+Or from this repository’s `install.sh` / `scripts/install.sh` (kept in sync in CI).
 
-**Restricted networks (git clone + build, no release download):**
+Defaults to `~/.local/bin` (`CHAMP_PREFIX` overrides). Downloads the **native Rust** binary for your OS/arch. Optional TypeScript Ink stack: `CHAMP_INSTALL_TS=1` with the same installer.
 
-Some environments block `curl | bash` or GitHub release downloads but still allow `git clone`. Clone the repository and run the install script from the checkout:
+**Windows (PowerShell):**
+
+```powershell
+# See scripts/install.ps1 — downloads release tarball for x86_64-pc-windows-msvc
+irm https://raw.githubusercontent.com/hellodk/champ/master/scripts/install.ps1 | iex
+```
+
+### Restricted networks (git clone)
+
+When release downloads or `curl | bash` are blocked but `git clone` works:
 
 ```bash
 git clone https://github.com/hellodk/champ.git
 cd champ
-CHAMP_RUST_ONLY=1 ./scripts/install-from-git.sh   # cargo only — recommended for local-first
-# or: ./scripts/install-from-git.sh                 # Rust + champ-ts (Node 20+, pnpm)
+CHAMP_RUST_ONLY=1 ./scripts/install-from-git.sh
 ```
 
-Use `CHAMP_GIT_URL=git@github.com:hellodk/champ.git` for SSH remotes, or `CHAMP_REF=v2.0.0` for a specific tag or branch (`CHAMP_PREFIX` overrides `~/.local`). Built-from-source installs skip release signature verification.
-
-**Update an existing clone-based install:**
+Update an existing clone:
 
 ```bash
 cd /path/to/champ
@@ -76,214 +87,113 @@ git pull --ff-only
 CHAMP_RUST_ONLY=1 ./scripts/install-from-git.sh
 ```
 
-Run the update from the same checkout that was used for installation. `--ff-only` refuses a divergent local branch instead of creating an implicit merge; resolve that divergence deliberately, then rerun the installer.
+Add `~/.local/bin` (or your `CHAMP_PREFIX/bin`) to `PATH`.
 
-Add `~/.local/bin` to your shell profile if needed:
-
-```bash
-export PATH="$HOME/.local/bin:$PATH"
-```
-
-### Platform matrix (D1)
-
-| Environment | Champ CLI | VS Code extension | Notes |
-|-------------|-----------|-------------------|--------|
-| Linux (glibc) | Supported | Supported | Primary CI target (`ubuntu-latest`) |
-| Linux (WSL2) | Supported | Supported | Use the Windows VS Code + WSL extension workflow |
-| macOS (arm64 / x64) | Supported | Supported | CI on `macos-latest` |
-| Windows | Supported | Supported | PowerShell/cmd fallbacks in `ExecutionBackend`; CI on `windows-latest` |
-| Alpine / musl | Best-effort | N/A | Use Docker or build from source; not in release matrix yet |
-| Node.js | **Not required** for Rust `champ` | Bundled with VS Code 1.95+ | **20+** only for `champ-ts` / extension dev |
-
-**From an existing local checkout (development):**
+### VS Code extension
 
 ```bash
-node esbuild.mjs --production              # builds dist/cli.js (standalone, vscode-free)
-pnpm pack --pack-destination .             # creates champ-<version>.tgz (CLI payload only)
-prefix="${CHAMP_PREFIX:-$HOME/.local}"
-PATH="$prefix/bin:$PATH" pnpm add -g --global-dir "$prefix/pnpm-global" --global-bin-dir "$prefix/bin" ./champ-*.tgz
-champ --version
-```
-
-### VS Code Extension
-
-Install from a `.vsix` file or via the repo script:
-
-```bash
-code --install-extension champ-<version>.vsix
-# or from a checkout:
-scripts/champ install
-```
-
-Or build from source:
-
-```bash
-pnpm install
-pnpm run compile
-pnpm dlx @vscode/vsce package --no-dependencies
+scripts/champ install          # latest release VSIX
+# or build from source:
+pnpm install && pnpm run compile && pnpm dlx @vscode/vsce package --no-dependencies
 code --install-extension champ-<version>.vsix
 ```
 
 ---
 
-## Quick Start
+## Quick start
 
-### Terminal CLI
+### Terminal
 
-1. **Recommended (Rust, no Node):** build and install the native CLI — see [docs/RUST_CLI_USAGE.md](docs/RUST_CLI_USAGE.md).
-   ```bash
-   cd cli-rs && cargo build --release && install -m 0755 target/release/champ ~/.local/bin/champ
-   champ setup && champ doctor
-   ```
-2. **Legacy (Node):** `pnpm run compile` then `node dist/cli.js setup` — see [docs/DEPRECATE_TS_CLI.md](docs/DEPRECATE_TS_CLI.md).
-3. Run a one-shot task, pipe stdin, or start the TUI (Rust ratatui preview, or `champ-ts` for Ink):
-   ```bash
-   champ "find all TODOs under src/ and summarize"
-   echo "explain src/cli.ts" | champ
-   champ                      # full-screen TUI (when stdin is a terminal)
-   champ --repl               # line REPL instead of the TUI
-   champ --json "summarize"   # structured JSONL events on stdout
-   champ --rpc                # newline-delimited JSON-RPC server on stdin/stdout
-   champ --sessions           # list stored workspace sessions
-   champ --list-skills        # list built-in, user, and workspace skills
-   champ doctor               # check runtime, providers, embeddings, git, browser & isolation
-   ```
+```bash
+champ setup --yes --ollama   # quick local defaults (interactive: champ setup)
+champ doctor                 # LLM, embeddings, index, isolation
+champ                        # native TUI on a TTY
+champ "summarize src/agent"  # one-shot task
+champ --rpc                  # JSON-RPC for automation
+champ routing explain       # last routing decision
+champ sessions export --redact <id>
+```
 
-**Rust CLI (native, no Node at runtime):** standalone binary in [`cli-rs/`](cli-rs/) — `cargo build --release`. Local Ollama defaults, native agent, policy/config/Jira/Confluence tools. See [docs/LOCAL_CHAMP.md](docs/LOCAL_CHAMP.md). VS Code extension still uses the TS build; set `CHAMP_USE_TS_CLI=1` only to delegate to `dist/cli.js`.
+Build from source: `cd cli-rs && cargo build --release --features tui` → `target/release/champ`. Details: [docs/RUST_CLI_USAGE.md](docs/RUST_CLI_USAGE.md).
 
-Approvals prompt when a human is attached to the terminal. Non-interactive runs without `--permission-profile autonomous` (or `--yes`) deny approval-requiring actions; `-y` opts in to auto-approval. Model replies go to `stdout` and diagnostics go to `stderr`, so `champ "..." > plan.md` captures only the answer.
+Approvals apply in supervised mode; use `--yes` or `--permission-profile autonomous` only when you accept auto-approval. Model output goes to **stdout**; diagnostics to **stderr**.
 
-The CLI exposes the same 18 non-SSH built-in tools as the extension (`read_file`, `edit_file`, `apply_hunks`, `create_file`, `delete_file`, `list_directory`, `grep_search`, `file_search`, `run_terminal_cmd`, `run_tests`, `generate_diagram`, `generate_doc`, `browser`, `fetch_url`, `git`, `codebase_search`, `web_search`, `delegate_task`) plus MCP tools from `mcp.servers`. `web_search` reads its Brave key from `BRAVE_API_KEY` or the OS keyring entry `brave-search-api-key`.
+### VS Code
 
-### VS Code Extension
+1. Open the **Champ** sidebar.
+2. Run **Champ: Configure Provider** (or reuse endpoints from `champ setup`).
+3. Chat in Agent, Ask, Plan, or Composer mode.
 
-1. Open the **Champ** sidebar in VS Code.
-2. Run **`Champ: Configure Provider`** (`Ctrl+Shift+P` / `Cmd+Shift+P`) or reuse endpoints already saved by `champ setup`.
-3. Chat in **Agent**, **Ask**, **Manual**, **Plan**, or **Composer** mode. Destructive actions prompt before running unless `champ.permissionProfile: "autonomous"` or `champ.yoloMode` is enabled.
+---
+
+## Platforms
+
+| Environment | `champ` CLI | VS Code | Notes |
+|-------------|------------|---------|--------|
+| Linux (glibc) | ✅ | ✅ | Primary CI |
+| macOS (arm64 / x64) | ✅ | ✅ | Release + CI |
+| Windows (MSVC) | ✅ | ✅ | `scripts/install.ps1`; CI on `windows-latest` |
+| WSL2 | ✅ | ✅ | VS Code remote workflow |
+| Alpine / musl | best-effort | — | build from source |
+| Node.js | **not required** for Rust `champ` | bundled with VS Code 1.95+ | Node 20+ for `champ-ts` / extension dev only |
 
 ---
 
 ## Features
 
-### Providers & models
+### Providers & routing
 
-**Default SKU (recommended):** **Ollama** on localhost for chat + coding, plus **one OpenAI-compatible** endpoint (vLLM, LM Studio, MLX) when you need a second local server. Cloud providers are opt-in — see [docs/LOCAL_CHAMP.md](docs/LOCAL_CHAMP.md).
+- Shared registry: `~/.champ/providers.json` (CLI + extension); secrets in OS keyring / env
+- **Smart Router** — separate paths for coding, chat, completion, embedding
+- `champ provider` / **Champ: Explain Last Routing Decision** for transparency
 
-- **Shared registry** — `champ setup` and VS Code share `~/.champ/providers.json`; secrets live in OS keyring / env (CLI) or `SecretStorage` (extension), never in YAML/JSON
-- **Advanced provider kinds** — Anthropic, OpenAI, Gemini, llama.cpp, vLLM, and generic OpenAI-compatible adapters for teams that need them ([docs/CONFIG.md](docs/CONFIG.md))
-- **Discovery & health** — `champ provider test` / `champ doctor` probe `/v1/models` or `/api/tags`
-- **Smart Router** — routes `coding`, `chat`, `completion`, and **`embedding`** (RAG) separately; user rules, circuit breakers, and fallback chains; explain decisions in VS Code (`Champ: Explain Last Routing Decision`)
+### Agent & tools
 
-### Agentic core
-
-- **Agent loop** with iteration caps, abort safety, staged atomic edits, and per-tool approval previews
-- **Hallucination guard** — detects narrated-but-never-executed tool calls and enforces real tool invocation
-- **Tool-call hardening** — arguments schema-validated before execution with corrective feedback
-- **Resilience** — per-request HTTP timeouts, bounded exponential backoff honoring `Retry-After`, and workflow-wide retry budgets
-- **Context management** — token-budgeted compaction with LLM summaries, repo-map grounding, and `@Terminal` output buffering
-
-### Multi-agent & automation
-
-- **Pipeline runner** (`planner → context → code → reviewer → validator`) and DAG orchestrator with conditional branching and dynamic routing
-- **Agent Teams** — YAML-defined teams running in parallel dependency groups with shared memory, token budgets, pause/resume, checkpoints, and dynamic `SPAWN:` agents
-- **Auto-fix loop** — LSP-diagnostics-driven fix iterations after edits
-- **Test-driven fix loop** — runs your test suite and iterates until green
-
-### RAG codebase index
-
-- Language-aware AST chunking (TS/JS) plus sliding windows elsewhere
-- HNSW vector search with a persisted, model-scoped embedding cache on disk
-- File-watcher incremental reindexing and `codebase_search` / `@Codebase`
-
-### Editor integrations
-
-- **Sidebar chat** — rAF-batched streaming and lazy-loaded syntax highlighting
-- **Inline ghost-text autocomplete** with stale-request cancellation
-- **Hunk-level diff overlay** — accept/reject individual changes via CodeLens and gutter markers
-- **@-context symbols** — `@Files`, `@Folders`, `@Code`, `@Codebase`, `@Web`, `@Git`, `@Docs`, `@Symbols`, `@Terminal`, `@GitBlame`, `@TestFor`, `@PR(123)`, `@Issue(456)`, `@MCP(server:uri)`
-- **Skills & rules** — built-in skills (`/explain`, `/test`, `/refactor`, `/review`, `/commit`, `/doc`, `/fix`, `/optimize`) plus workspace/user skills (`.champ/skills/*.md`) and rules (`.champ/rules/*.md`) in both VS Code and the CLI
+- Iteration caps, abort safety, staged edits, tool argument validation
+- 18+ built-in tools (files, shell, git, search, browser, delegate, tests, …) plus MCP
+- Native **index** rebuild/watch and `codebase_search` in the Rust CLI
 
 ### Safety
 
-- Command denylist sandbox (`rm -rf /`, `curl | bash`, `sudo`, …) and allowlist mode
-- Secret scanner redacts credentials before they reach tool output; PII scanner on input
-- PromptGuard screens user input and tool outputs for injection patterns
-- Symlink-aware path-traversal guards on every file tool
-- Hash-chained audit log with tamper verification
-- Per-action approval prompts by default, operator `permissionProfile` floor (`read-only` / `supervised` / `autonomous`), optional `yoloMode`, enterprise policy rules (`champ policy`), and team safety modes (`safe`/`supervised`/`auto`)
-- Optional OS-level command isolation (`CHAMP_REQUIRE_OS_ISOLATION=1` with Bubblewrap)
+- Denylist sandbox, optional Bubblewrap (`CHAMP_REQUIRE_OS_ISOLATION=1`)
+- PromptGuard, PII/secret scanners, symlink-safe file tools
+- Policy profiles (`read-only` / `supervised` / `autonomous`) and `champ policy`
 
-### Observability
+### Editor (extension)
 
-- Bounded metrics buffers and authenticated Prometheus `/metrics` on the local API server
-- Optional OTLP analytics export
-- Hash-chained audit log (`Champ: Verify Audit Log`), timing-safe local API server (`Champ: Show API Server Info`), and `champ doctor` diagnostics
+- Streaming chat, ghost-text completion, hunk-level apply
+- `@` context symbols, skills, rules, multi-agent teams, checkpoints
 
 ---
 
 ## Configuration
 
-Provider endpoints are managed automatically via `champ setup` / `Champ: Configure Provider`; non-provider settings (`userRules`, `agent`, `indexing`, `mcp`, `routing`, `telemetry`) live in `~/.champ/config.yaml`.
-
-| Layer             | Purpose                                                                                   | Location                                               |
-| ----------------- | ----------------------------------------------------------------------------------------- | ------------------------------------------------------ |
-| CLI flags         | Explicit per-run overrides (`--provider`, `--base-url`, `--model`, `--api-key`)           | Command line                                           |
-| Workspace ref     | Optional non-secret endpoint/model pointer (`champ model use <id>/<model> --workspace`)   | `<repo>/.champ/provider.json`                          |
-| Endpoint registry | Named endpoints, discovered models, task assignments (no secrets)                         | `~/.champ/providers.json`                              |
-| User YAML         | Non-provider settings (`userRules`, `agent`, `mcp`, `indexing`) + legacy migration source | `~/.champ/config.yaml` (or `CHAMP_CONFIG`)             |
-| Credentials       | Secrets kept out of JSON/YAML                                                             | OS keyring / env vars (CLI), `SecretStorage` (VS Code) |
-
-Migrate an existing `~/.champ/config.yaml` provider block into the registry at any time:
+| Layer | Location |
+|-------|----------|
+| Endpoint registry | `~/.champ/providers.json` |
+| User settings | `~/.champ/config.yaml` |
+| Workspace model pin | `.champ/provider.json` |
+| Policy | `.champ/policy.json` (workspace) + user rules |
 
 ```bash
-champ config migrate --dry-run
-champ config migrate
+champ config migrate --dry-run && champ config migrate
 ```
+
+See [docs/CONFIG.md](docs/CONFIG.md).
 
 ---
 
-## Useful Commands
+## Commands
 
-### CLI commands
+| Area | Examples |
+|------|----------|
+| Setup | `champ setup`, `champ doctor`, `champ provider list` |
+| Index | `champ index --status`, `--rebuild`, `--watch` |
+| Sessions | `champ --sessions`, `champ sessions export --redact <id>`, `champ sessions prune` |
+| Policy / review | `champ policy show`, `champ review list` |
+| Teams / board | `champ team run`, `champ board list` |
 
-| Command                                                  | Purpose                                               |
-| -------------------------------------------------------- | ----------------------------------------------------- |
-| `champ setup`                                            | Interactive endpoint setup + model discovery          |
-| `champ provider list \| add \| edit <id> \| remove <id>` | Manage saved endpoints                                |
-| `champ provider test <id> \| discover <id>`              | Test connectivity/latency or refresh models           |
-| `champ provider onboard <url> [--api-key <key>]`         | Detect and save an endpoint                           |
-| `champ models [refresh] [--details]`                     | List/refresh models with evidence, context and status |
-| `champ model use <id>/<model> [--workspace]`             | Pin an exact endpoint/model globally or for a repo    |
-| `champ model smart [--preference <p>]`                   | Clear the pin and keep SmartRoute in the current scope |
-| `champ model scope <endpoint\|pool\|global> [id]`         | Select the eligible routing scope                     |
-| `champ model pool add <name> <id,id,...>`                 | Create a selectable endpoint pool                     |
-| `champ model failover <on\|off> [--max-attempts <n>]`     | Opt in to safe, bounded failover                      |
-| `champ config show \| migrate [--dry-run]`               | Inspect redacted config or import legacy YAML         |
-| `champ config set <key> <value> \| edit`                  | Edit a typed setting in place or open `$EDITOR`       |
-| `champ doctor`                                           | Check runtime, providers, embeddings, git & isolation |
-| `champ review list \| show \| accept \| reject <id>`     | Inspect and accept/reject recorded file edits         |
-| `champ policy show \| validate`                          | Inspect and validate enterprise policy rules          |
-| `champ index [--status \| --rebuild \| --clear \| --watch]` | Manage the workspace semantic RAG index            |
-| `champ team list \| run \| history \| resume`            | List, run, inspect, and resume `.champ/teams/` DAGs   |
-| `champ board list \| add \| move \| assign \| remove`    | Manage the local `.champ/board.json` Kanban board     |
-| `champ browser check \| install`                         | Check WebDriver/CDP/Playwright adapter configuration  |
-| `champ update [--check \| --force \| --ref <ref>]`       | Update the `champ` CLI installation from upstream git |
-
-### VS Code commands
-
-| Command                                                | Purpose                                    |
-| ------------------------------------------------------ | ------------------------------------------ |
-| `Champ: Configure Provider`                            | Guided provider setup wizard               |
-| `Champ: Show Effective Config`                         | Active config and origin diagnostics       |
-| `Champ: Index Workspace`                               | Rebuild / refresh RAG index                |
-| `Champ: Rescan Models`                                 | Re-discover models on configured endpoints |
-| `Champ: Explain Last Routing Decision`                 | Show the last canonical routing decision   |
-| `Champ: Create Endpoint Pool`                          | Create a named endpoint pool               |
-| `Champ: Select Routing Pool Scope`                     | Restrict routing to a pool                 |
-| `Champ: Set API Key`                                   | Store cloud keys in `SecretStorage`        |
-| `Champ: Save Checkpoint` / `Champ: Restore Checkpoint` | Snapshot & restore workspace state         |
-| `Champ: Run Multi-Agent Workflow`                      | Multi-agent orchestration entry point      |
-| `Champ: Verify Audit Log`                              | Validate audit hash chain                  |
+VS Code command palette: **Champ:*** — see [docs/USER_GUIDE.md](docs/USER_GUIDE.md).
 
 ---
 
@@ -291,32 +201,34 @@ champ config migrate
 
 ```bash
 pnpm install
-pnpm run watch
+pnpm run watch              # extension + webview
 pnpm run test:unit
 pnpm run check-types && pnpm run lint
 pnpm run compile
-pnpm dlx @vscode/vsce package --no-dependencies
+
+cd cli-rs && cargo test --features tui
 ```
+
+**Headless CLI from a dev checkout** (legacy npm global install of the TS bundle):
+
+```bash
+node esbuild.mjs --production
+pnpm pack --pack-destination .
+prefix="${CHAMP_PREFIX:-$HOME/.local}"
+PATH="$prefix/bin:$PATH" pnpm add -g --global-dir "$prefix/pnpm-global" --global-bin-dir "$prefix/bin" ./champ-*.tgz
+champ --version
+```
+
+Repo hygiene: local-only trees belong under [`deprecated/`](deprecated/README.md), not the repository root.
 
 ---
 
 ## Documentation
 
-- [Installation (Rust-first)](docs/INSTALL.md)
-- [Local Champ SKU](docs/LOCAL_CHAMP.md)
-- [Security positioning](docs/SECURITY_POSITIONING.md)
-- [Local-first gaps — implementation plan](docs/plans/LOCAL_FIRST_GAPS_IMPLEMENTATION.md)
-- [Documentation Index](docs/README.md)
-- [User Guide (CLI, Extension, Skills, Teams)](docs/USER_GUIDE.md)
-- [Configuration & Model Guide](docs/CONFIG.md)
-- [Tools Reference](docs/TOOLS_REFERENCE.md)
-- [Enterprise Policy](docs/POLICY.md)
-- [RPC SDK](docs/SDK.md)
-- [Architecture Overview](docs/ARCHITECTURE.md)
-- [Interfaces & System Prompts Reference](docs/REFERENCE.md)
-- [Operations, Security & Publishing](docs/OPERATIONS.md)
-- [Releasing](docs/RELEASING.md)
-- [Examples & Sample Configs](examples/README.md)
+- [Installation](docs/INSTALL.md) · [Rust CLI](docs/RUST_CLI_USAGE.md) · [User guide](docs/USER_GUIDE.md)
+- [Configuration](docs/CONFIG.md) · [Tools](docs/TOOLS_REFERENCE.md) · [Policy](docs/POLICY.md)
+- [Architecture](docs/ARCHITECTURE.md) · [Security positioning](docs/SECURITY_POSITIONING.md)
+- [Operations & release](docs/OPERATIONS.md) · [Docs index](docs/README.md)
 
 ---
 

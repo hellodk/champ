@@ -988,10 +988,44 @@ pub fn run_lsp_cli(workspace: &Path, argv: &[String]) -> (i32, String, String) {
                 Err(e) => (1, String::new(), format!("error: {e}\n")),
             }
         }
+        "doctor" => {
+            let rt = tokio::runtime::Runtime::new().expect("tokio");
+            let mut lines = Vec::new();
+            let mut code = 0i32;
+            for def in &mgr.defs {
+                let mut cmd = Command::new(&def.command);
+                cmd.args(&def.args)
+                    .stdin(Stdio::piped())
+                    .stdout(Stdio::piped())
+                    .stderr(Stdio::piped());
+                #[cfg(windows)]
+                {
+                    use std::os::windows::process::CommandExt;
+                    const CREATE_NO_WINDOW: u32 = 0x08000000;
+                    cmd.creation_flags(CREATE_NO_WINDOW);
+                }
+                match cmd.spawn() {
+                    Ok(mut child) => {
+                        let _ = child.start_kill();
+                        lines.push(format!("ok\t{}\tspawned", def.id));
+                    }
+                    Err(e) => {
+                        code = 1;
+                        lines.push(format!("FAIL\t{}\t{e}", def.id));
+                    }
+                }
+            }
+            rt.block_on(mgr.shutdown());
+            (
+                code,
+                format!("LSP doctor (spawn probe)\n{}\n", lines.join("\n")),
+                String::new(),
+            )
+        }
         other => (
             2,
             String::new(),
-            format!("unknown lsp subcommand: {other} (expected status|diagnostics)\n"),
+            format!("unknown lsp subcommand: {other} (expected status|diagnostics|doctor)\n"),
         ),
     }
 }

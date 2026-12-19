@@ -1,5 +1,6 @@
 pub mod agent;
 pub mod args;
+pub mod allowlist;
 pub mod audit_log;
 pub mod board_cmd;
 pub mod config_cmd;
@@ -15,6 +16,8 @@ pub mod plugins;
 pub mod policy_cmd;
 pub mod provider_cmd;
 pub mod review_cmd;
+pub mod routing_cmd;
+pub mod routing_state;
 pub mod rpc;
 pub mod security;
 pub mod server;
@@ -25,6 +28,8 @@ pub mod skills;
 pub mod team_cmd;
 pub mod team_runner;
 pub mod ts_delegate;
+#[cfg(feature = "tui")]
+pub mod tui;
 #[cfg(feature = "tui")]
 pub mod tui_app;
 

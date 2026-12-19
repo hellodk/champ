@@ -545,7 +545,7 @@ fn handle_prompt(
             })),
             approve: Some(Box::new({
                 let st = Arc::clone(&st);
-                move |description| {
+                move |req| {
                     seq += 1;
                     let token = format!("approval-{seq}");
                     let (tx, rx) = mpsc::channel();
@@ -563,7 +563,13 @@ fn handle_prompt(
                     }
                     st.notify(
                         "approval.required",
-                        json!({ "token": token, "description": description }),
+                        json!({
+                            "token": token,
+                            "description": req.legacy_prompt(),
+                            "tool": req.tool_name,
+                            "preview": req.preview,
+                            "policyReason": req.policy_reason,
+                        }),
                     );
                     loop {
                         if st.abort.load(Ordering::SeqCst) {

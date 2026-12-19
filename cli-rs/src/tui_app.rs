@@ -2,7 +2,7 @@
 
 use std::collections::HashSet;
 use std::io::{self, BufRead, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc};
 use std::time::Duration;
@@ -22,10 +22,20 @@ use ratatui::{Frame, Terminal};
 use crate::agent::compaction::estimate_messages_tokens;
 use crate::agent::jobs::JobManager;
 use crate::agent::llm::list_configured_models;
+use crate::agent::tool_preview::ApprovalRequest;
 use crate::agent::{self, AgentRuntimeContext, TurnHooks};
 use crate::args::{Flags, Mode};
+use crate::tui::approval_ui;
+use crate::tui::tool_cards::{card_one_line, ToolRecord};
 
 pub fn rust_tui_enabled() -> bool {
+    if std::env::var("CHAMP_USE_INK_TUI")
+        .ok()
+        .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+    {
+        return false;
+    }
+    // Deprecated alias — prefer CHAMP_USE_INK_TUI=1
     !std::env::var("CHAMP_DISABLE_RUST_TUI")
         .ok()
         .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"))
@@ -140,8 +150,14 @@ pub enum OverlayModal {
     Settings { cursor: usize },
     Integrations,
     Sessions { cursor: usize },
+    Jobs { cursor: usize },
     Plan,
     Details,
+    Doctor,
+    Audit,
+    Policy,
+    RoutingExplain,
+    Onboarding,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -152,13 +168,39 @@ pub struct ModelChoiceInfo {
     pub detail_id: String,
 }
 
+#[derive(Debug, Clone)]
+pub struct SessionRow {
+    pub id: String,
+    pub label: String,
+    pub messages: usize,
+}
+
+#[derive(Debug)]
+pub struct PendingApprovalState {
+    pub request: ApprovalRequest,
+    pub reply: mpsc::Sender<bool>,
+}
+
 pub enum WorkerEvent {
     Delta(String),
     Reasoning(String),
-    ToolStart { name: String, summary: String, path: Option<String> },
-    ToolResult { name: String, ok: bool, summary: String },
+    ToolStart {
+        id: String,
+        name: String,
+        summary: String,
+        path: Option<String>,
+    },
+    ToolResult {
+        id: String,
+        name: String,
+        ok: bool,
+        summary: String,
+    },
     PlanUpdate(Vec<crate::agent::tools::TodoItem>),
-    ApprovalRequest { tool_name: String, description: String, reply: mpsc::Sender<bool> },
+    ApprovalRequest {
+        request: ApprovalRequest,
+        reply: mpsc::Sender<bool>,
+    },
     AskUserRequest { question: String, options: Vec<String>, reply: mpsc::Sender<Option<String>> },
     TurnFinished {
         ok: bool,
@@ -168,6 +210,7 @@ pub enum WorkerEvent {
         context_window: usize,
         tokens_est: usize,
         mode_label: String,
+        route_label: String,
     },
     Info(String),
 }
@@ -175,7 +218,55 @@ pub enum WorkerEvent {
 pub enum WorkerCmd {
     Prompt(String),
     Slash(String),
+    RunSetup,
     Quit,
+}
+
+fn terminal_auto_diagnostics(workspace: &Path) -> bool {
+    if std::env::var("CHAMP_AUTO_DIAGNOSTICS")
+        .ok()
+        .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+    {
+        return true;
+    }
+    let path = workspace.join("config.yaml");
+    let Ok(text) = std::fs::read_to_string(&path) else {
+        return false;
+    };
+    text.contains("autoDiagnostics: true") || text.contains("auto_diagnostics: true")
+}
+
+fn index_status_label(workspace: &Path) -> String {
+    let cache = crate::index_cmd::index_cache_path(workspace);
+    if crate::index_cmd::read_index_manifest(&cache).is_some() {
+        "index: ready".into()
+    } else {
+        "index: none (run index --rebuild)".into()
+    }
+}
+
+fn route_label_from_state() -> String {
+    crate::routing_state::last_snapshot()
+        .map(|s| format!("{} · {}/{}", s.task_type, s.provider, s.model))
+        .unwrap_or_default()
+}
+
+fn job_rows(workspace: &Path) -> Vec<String> {
+    JobManager::global()
+        .list(Some(workspace))
+        .into_iter()
+        .map(|j| format!("{} [{}] pid={:?} {}", j.id, j.status, j.pid, j.command))
+        .collect()
+}
+
+fn doctor_dot_label(_workspace: &Path) -> (String, String) {
+    match crate::agent::llm::resolve_endpoint() {
+        Ok(e) => (
+            "ok".into(),
+            format!("doctor: ok ({}/{})", e.kind.as_str(), e.model),
+        ),
+        Err(msg) => ("fail".into(), format!("doctor: fail ({msg})")),
+    }
 }
 
 pub fn is_always_allow_approval_input(key: KeyEvent) -> bool {
@@ -207,11 +298,16 @@ fn scan_workspace_pick_files(workspace: &Path) -> Vec<String> {
 }
 
 pub struct TuiState {
+    pub workspace: PathBuf,
     pub workspace_label: String,
     pub model_label: String,
     pub provider_label: String,
     pub mode_label: String,
     pub route_label: String,
+    pub index_label: String,
+    pub doctor_dot: String,
+    pub doctor_report: String,
+    pub policy_path: String,
     pub context_window: usize,
     pub tokens_est: usize,
     pub mcp_summary: String,
@@ -227,14 +323,18 @@ pub struct TuiState {
     pub tick: usize,
     pub modal: OverlayModal,
     pub show_technical_details: bool,
-    pub pending_approval: Option<(String, String, mpsc::Sender<bool>)>,
+    pub pending_approval: Option<PendingApprovalState>,
+    pub tool_records: Vec<ToolRecord>,
+    pub tool_id_map: std::collections::HashMap<String, usize>,
+    pub expanded_tool: Option<usize>,
+    pub next_tool_card_id: u64,
     pub pending_question: Option<(String, Vec<String>, mpsc::Sender<Option<String>>)>,
     pub session_always_approve: bool,
     pub session_allowed_tools: HashSet<String>,
     pub should_quit: bool,
     pub available_models: Vec<String>,
     pub model_infos: Vec<ModelChoiceInfo>,
-    pub available_sessions: Vec<String>,
+    pub available_sessions: Vec<SessionRow>,
     pub available_skills: Vec<(String, String)>,
     pub available_files: Vec<String>,
     pub autocomplete_cursor: usize,
@@ -274,7 +374,11 @@ impl TuiState {
         let sessions = crate::session::list_sessions(workspace)
             .unwrap_or_default()
             .into_iter()
-            .map(|s| s.id)
+            .map(|s| SessionRow {
+                label: format!("{} · {} msgs", truncate_chars(&s.id, 12), s.messages),
+                id: s.id,
+                messages: s.messages,
+            })
             .collect();
         let loaded_skills = crate::skills::load_cli_skills(workspace, false, None);
         let available_skills = loaded_skills
@@ -298,8 +402,19 @@ impl TuiState {
         .to_string();
 
         let tokens_est = estimate_messages_tokens(&ctx.messages);
+        let (doctor_dot, _) = doctor_dot_label(workspace);
+        let policy_path = workspace
+            .join(".champ")
+            .join("policy.json")
+            .display()
+            .to_string();
+        let needs_onboarding = configured.is_empty();
+        let route_label = crate::routing_state::last_snapshot()
+            .map(|s| format!("{} · {}", s.task_type, s.endpoint_id))
+            .unwrap_or_else(|| ctx.endpoint.name.clone());
 
-        Self {
+        let mut s = Self {
+            workspace: workspace.to_path_buf(),
             workspace_label: workspace
                 .file_name()
                 .and_then(|s| s.to_str())
@@ -308,7 +423,11 @@ impl TuiState {
             model_label: ctx.endpoint.model.clone(),
             provider_label: ctx.endpoint.kind.as_str().to_string(),
             mode_label,
-            route_label: ctx.endpoint.name.clone(),
+            route_label,
+            index_label: index_status_label(workspace),
+            doctor_dot,
+            doctor_report: String::new(),
+            policy_path,
             context_window: ctx.endpoint.capabilities.context_window,
             tokens_est,
             mcp_summary,
@@ -325,9 +444,17 @@ impl TuiState {
             reasoning_buf: String::new(),
             busy: false,
             tick: 0,
-            modal: OverlayModal::None,
+            modal: if needs_onboarding {
+                OverlayModal::Onboarding
+            } else {
+                OverlayModal::None
+            },
             show_technical_details: false,
             pending_approval: None,
+            tool_records: Vec::new(),
+            tool_id_map: std::collections::HashMap::new(),
+            expanded_tool: None,
+            next_tool_card_id: 1,
             pending_question: None,
             session_always_approve: false,
             session_allowed_tools: HashSet::new(),
@@ -340,7 +467,11 @@ impl TuiState {
             autocomplete_cursor: 0,
             plan_items: Vec::new(),
             changed_files: Vec::new(),
+        };
+        for tool in crate::allowlist::load_tools(workspace) {
+            s.session_allowed_tools.insert(tool);
         }
+        s
     }
 
     pub fn list_slash_commands(&self, query: &str) -> Vec<(String, String)> {
@@ -466,7 +597,12 @@ impl TuiState {
             WorkerEvent::Reasoning(chunk) => {
                 self.reasoning_buf.push_str(&chunk);
             }
-            WorkerEvent::ToolStart { name, summary, path } => {
+            WorkerEvent::ToolStart {
+                id,
+                name,
+                summary,
+                path,
+            } => {
                 if !self.streaming_buf.is_empty() {
                     let buf = std::mem::take(&mut self.streaming_buf);
                     self.push_item(TranscriptKind::Assistant, buf);
@@ -481,32 +617,78 @@ impl TuiState {
                         }
                     }
                 }
-                self.push_item(TranscriptKind::Tool, format!("▶ {name} {summary}"));
+                let card_id = self.next_tool_card_id;
+                self.next_tool_card_id += 1;
+                let rec = ToolRecord::start(card_id, &name, &summary);
+                let idx = self.tool_records.len();
+                self.tool_records.push(rec);
+                self.tool_id_map.insert(id, idx);
+                let line = card_one_line(&self.tool_records[idx].to_card());
+                self.push_item(TranscriptKind::Tool, line);
             }
-            WorkerEvent::ToolResult { name, ok, summary } => {
-                let mark = if ok { "✓" } else { "✗" };
-                let snippet: String = summary.lines().take(3).collect::<Vec<_>>().join(" | ");
-                self.push_item(
-                    if ok {
-                        TranscriptKind::Tool
-                    } else {
-                        TranscriptKind::Error
-                    },
-                    format!("{mark} {name}: {snippet}"),
-                );
+            WorkerEvent::ToolResult {
+                id,
+                name,
+                ok,
+                summary,
+            } => {
+                if let Some(&idx) = self.tool_id_map.get(&id) {
+                    if let Some(rec) = self.tool_records.get_mut(idx) {
+                        rec.finish(ok, &summary);
+                        let line = card_one_line(&rec.to_card());
+                        self.push_item(
+                            if ok {
+                                TranscriptKind::Tool
+                            } else {
+                                TranscriptKind::Error
+                            },
+                            line,
+                        );
+                    }
+                } else {
+                    let mark = if ok { "✓" } else { "✗" };
+                    let snippet: String = summary.lines().take(3).collect::<Vec<_>>().join(" | ");
+                    self.push_item(
+                        if ok {
+                            TranscriptKind::Tool
+                        } else {
+                            TranscriptKind::Error
+                        },
+                        format!("{mark}: {snippet}"),
+                    );
+                }
+                if matches!(
+                    name.as_str(),
+                    "wait_for_diagnostics" | "lsp_diagnostics"
+                ) && summary.to_ascii_lowercase().contains("error")
+                {
+                    self.push_item(
+                        TranscriptKind::System,
+                        "⚠ LSP diagnostics reported errors — expand the tool card (Ctrl-E) for details.",
+                    );
+                }
+                if ok
+                    && matches!(
+                        name.as_str(),
+                        "edit_file" | "write_file" | "apply_hunks" | "create_file"
+                    )
+                    && terminal_auto_diagnostics(&self.workspace)
+                {
+                    self.push_item(
+                        TranscriptKind::System,
+                        "Post-edit: autoDiagnostics is on — consider wait_for_diagnostics on changed files.",
+                    );
+                }
             }
             WorkerEvent::PlanUpdate(items) => {
                 self.plan_items = items;
             }
-            WorkerEvent::ApprovalRequest {
-                tool_name,
-                description,
-                reply,
-            } => {
+            WorkerEvent::ApprovalRequest { request, reply } => {
+                let tool_name = request.tool_name.clone();
                 if self.session_always_approve || self.session_allowed_tools.contains(&tool_name) {
                     let _ = reply.send(true);
                 } else {
-                    self.pending_approval = Some((tool_name, description, reply));
+                    self.pending_approval = Some(PendingApprovalState { request, reply });
                 }
             }
             WorkerEvent::AskUserRequest {
@@ -524,6 +706,7 @@ impl TuiState {
                 context_window,
                 tokens_est,
                 mode_label,
+                route_label,
             } => {
                 if !self.streaming_buf.is_empty() {
                     let buf = std::mem::take(&mut self.streaming_buf);
@@ -545,6 +728,12 @@ impl TuiState {
                 self.context_window = context_window;
                 self.tokens_est = tokens_est;
                 self.mode_label = mode_label;
+                if !route_label.is_empty() {
+                    self.route_label = route_label;
+                }
+                let (dot, _) = doctor_dot_label(&self.workspace);
+                self.doctor_dot = dot;
+                self.index_label = index_status_label(&self.workspace);
             }
             WorkerEvent::Info(msg) => {
                 self.push_item(TranscriptKind::System, msg);
@@ -559,8 +748,8 @@ impl TuiState {
         abort_flag: &Arc<AtomicBool>,
     ) {
         if key.modifiers.contains(KeyModifiers::CONTROL) && matches!(key.code, KeyCode::Char('c') | KeyCode::Char('d')) {
-            if let Some((_, _, reply)) = self.pending_approval.take() {
-                let _ = reply.send(false);
+            if let Some(pending) = self.pending_approval.take() {
+                let _ = pending.reply.send(false);
             }
             if let Some((_, _, reply)) = self.pending_question.take() {
                 let _ = reply.send(None);
@@ -584,15 +773,25 @@ impl TuiState {
             return;
         }
 
-        if let Some((tool_name, _, reply)) = self.pending_approval.take() {
+        if let Some(pending) = self.pending_approval.take() {
+            let tool_name = pending.request.tool_name.clone();
             if is_always_allow_approval_input(key) {
                 if !tool_name.is_empty() {
                     self.session_allowed_tools.insert(tool_name.clone());
                     let _ = cmd_tx.send(WorkerCmd::Slash(format!("/allow-session {tool_name}")));
-                    self.push_item(
-                        TranscriptKind::System,
-                        format!("Always allowing '{tool_name}' for this session."),
-                    );
+                    if matches!(key.code, KeyCode::Char('A')) {
+                        if crate::allowlist::add_tool(&self.workspace, &tool_name).is_ok() {
+                            self.push_item(
+                                TranscriptKind::System,
+                                format!("Persisted allow rule for '{tool_name}' in .champ/allowlist.json."),
+                            );
+                        }
+                    } else {
+                        self.push_item(
+                            TranscriptKind::System,
+                            format!("Always allowing '{tool_name}' for this session."),
+                        );
+                    }
                 } else {
                     self.session_always_approve = true;
                     self.push_item(
@@ -600,17 +799,20 @@ impl TuiState {
                         "Approved tool call (session allow).",
                     );
                 }
-                let _ = reply.send(true);
+                let _ = pending.reply.send(true);
                 return;
             }
             match key.code {
                 KeyCode::Char('y') | KeyCode::Char('Y') | KeyCode::Enter => {
-                    let _ = reply.send(true);
+                    let _ = pending.reply.send(true);
                     self.push_item(TranscriptKind::System, "Approved tool call.");
                 }
-                _ => {
-                    let _ = reply.send(false);
+                KeyCode::Esc | KeyCode::Char('n') | KeyCode::Char('N') => {
+                    let _ = pending.reply.send(false);
                     self.push_item(TranscriptKind::System, "Denied tool call.");
+                }
+                _ => {
+                    self.pending_approval = Some(pending);
                 }
             }
             return;
@@ -662,6 +864,23 @@ impl TuiState {
             return;
         }
 
+        if key.modifiers.contains(KeyModifiers::CONTROL) && matches!(key.code, KeyCode::Char('e') | KeyCode::Char('E')) {
+            if !self.tool_records.is_empty() {
+                let last = self.tool_records.len() - 1;
+                self.expanded_tool = if self.expanded_tool == Some(last) {
+                    None
+                } else {
+                    Some(last)
+                };
+            }
+            return;
+        }
+
+        if self.expanded_tool.is_some() && matches!(key.code, KeyCode::Esc) {
+            self.expanded_tool = None;
+            return;
+        }
+
         if key.modifiers.contains(KeyModifiers::CONTROL) {
             match key.code {
                 KeyCode::Char('c') => {
@@ -701,10 +920,26 @@ impl TuiState {
 
         let ac_len = self.active_autocomplete().len();
         match key.code {
+            KeyCode::F(1) => self.modal = OverlayModal::Onboarding,
             KeyCode::F(2) => self.modal = OverlayModal::ModelPicker { cursor: 0 },
             KeyCode::F(3) => self.modal = OverlayModal::Settings { cursor: 0 },
             KeyCode::F(4) => self.modal = OverlayModal::Integrations,
             KeyCode::F(5) => self.modal = OverlayModal::Plan,
+            KeyCode::F(6) => self.modal = OverlayModal::Sessions { cursor: 0 },
+            KeyCode::F(7) => self.modal = OverlayModal::Jobs { cursor: 0 },
+            KeyCode::F(8) => self.modal = OverlayModal::RoutingExplain,
+            KeyCode::F(9) => self.modal = OverlayModal::Audit,
+            KeyCode::F(10) => self.modal = OverlayModal::Policy,
+            KeyCode::F(12) => {
+                let (_, report) = doctor_dot_label(&self.workspace);
+                let (code, full, _) = crate::doctor_cmd::run_doctor(&self.workspace);
+                self.doctor_report = if code == 0 {
+                    full
+                } else {
+                    format!("{report}\n{full}")
+                };
+                self.modal = OverlayModal::Doctor;
+            }
             KeyCode::Tab if ac_len > 0 => {
                 self.apply_selected_autocomplete();
             }
@@ -773,12 +1008,18 @@ impl TuiState {
             KeyCode::Up => match &mut self.modal {
                 OverlayModal::ModelPicker { cursor }
                 | OverlayModal::Settings { cursor }
-                | OverlayModal::Sessions { cursor } => {
+                | OverlayModal::Sessions { cursor }
+                | OverlayModal::Jobs { cursor } => {
                     *cursor = cursor.saturating_sub(1);
                 }
                 OverlayModal::Integrations
                 | OverlayModal::Plan
                 | OverlayModal::Details
+                | OverlayModal::Doctor
+                | OverlayModal::Audit
+                | OverlayModal::Policy
+                | OverlayModal::RoutingExplain
+                | OverlayModal::Onboarding
                 | OverlayModal::None => {}
             },
             KeyCode::Down => match &mut self.modal {
@@ -797,11 +1038,54 @@ impl TuiState {
                         *cursor += 1;
                     }
                 }
+                OverlayModal::Jobs { cursor } => {
+                    let n = job_rows(&self.workspace).len();
+                    if *cursor + 1 < n {
+                        *cursor += 1;
+                    }
+                }
                 OverlayModal::Integrations
                 | OverlayModal::Plan
                 | OverlayModal::Details
+                | OverlayModal::Doctor
+                | OverlayModal::Audit
+                | OverlayModal::Policy
+                | OverlayModal::RoutingExplain
+                | OverlayModal::Onboarding
                 | OverlayModal::None => {}
             },
+            KeyCode::Char('k') | KeyCode::Char('K') => {
+                if let OverlayModal::Sessions { cursor } = &self.modal {
+                    if let Some(row) = self.available_sessions.get(*cursor).cloned() {
+                        match crate::session::delete_session(&self.workspace, &row.id) {
+                            Ok(()) => {
+                                self.available_sessions.retain(|s| s.id != row.id);
+                                self.push_item(
+                                    TranscriptKind::System,
+                                    format!("Deleted session {}.", row.id),
+                                );
+                            }
+                            Err(e) => {
+                                self.push_item(TranscriptKind::System, format!("Delete failed: {e}"));
+                            }
+                        }
+                    }
+                    return;
+                }
+            }
+            KeyCode::Char('x') | KeyCode::Char('X') => {
+                if let OverlayModal::Jobs { cursor } = &self.modal {
+                    let rows = job_rows(&self.workspace);
+                    if let Some(line) = rows.get(*cursor) {
+                        let id = line.split_whitespace().next().unwrap_or("");
+                        if !id.is_empty() {
+                            let _ = cmd_tx.send(WorkerCmd::Slash(format!("/kill-job {id}")));
+                            self.modal = OverlayModal::Jobs { cursor: *cursor };
+                            return;
+                        }
+                    }
+                }
+            }
             KeyCode::Enter => {
                 let current = self.modal.clone();
                 self.modal = OverlayModal::None;
@@ -831,9 +1115,12 @@ impl TuiState {
                         _ => {}
                     },
                     OverlayModal::Sessions { cursor } => {
-                        if let Some(sid) = self.available_sessions.get(cursor).cloned() {
-                            let _ = cmd_tx.send(WorkerCmd::Slash(format!("/session {sid}")));
+                        if let Some(row) = self.available_sessions.get(cursor).cloned() {
+                            let _ = cmd_tx.send(WorkerCmd::Slash(format!("/session {}", row.id)));
                         }
+                    }
+                    OverlayModal::Onboarding => {
+                        let _ = cmd_tx.send(WorkerCmd::RunSetup);
                     }
                     _ => {}
                 }
@@ -983,6 +1270,17 @@ fn context_rail_lines<'a>(state: &TuiState) -> Vec<Line<'a>> {
             Span::styled("LSP: ", Style::default().fg(t.muted())),
             Span::styled(state.lsp_summary.clone(), Style::default().fg(t.fg())),
         ]),
+        Line::from(vec![
+            Span::styled("Route: ", Style::default().fg(t.muted())),
+            Span::styled(
+                truncate_chars(&state.route_label, 28),
+                Style::default().fg(t.accent()),
+            ),
+        ]),
+        Line::from(vec![
+            Span::styled("Index: ", Style::default().fg(t.muted())),
+            Span::styled(state.index_label.clone(), Style::default().fg(t.fg())),
+        ]),
         Line::from(""),
         Line::from(Span::styled("Plan", Style::default().fg(t.accent()).add_modifier(Modifier::BOLD))),
     ];
@@ -1032,7 +1330,7 @@ fn draw_ui(f: &mut Frame, state: &TuiState) {
     f.render_widget(root_bg, area);
 
     let compact = area.width < 80;
-    let wide = area.width >= 120;
+    let wide = area.width >= 100;
 
     let chunks = Layout::default()
         .direction(Direction::Vertical)
@@ -1214,9 +1512,15 @@ fn draw_ui(f: &mut Frame, state: &TuiState) {
             )
         }
     } else if compact {
-        " Ready | /help  F2 Models  F5 Plan".into()
+        format!(
+            " Ready | ●{} | F6 Sess F7 Jobs | /help",
+            state.doctor_dot.chars().next().unwrap_or('?')
+        )
     } else {
-        " Ready | F2 Models  F3 Settings  F4 MCP  F5 Plan  Ctrl+E Details  /rewind  /quit".into()
+        format!(
+            " Ready | doctor:{} | F1 Setup F6 Sessions F7 Jobs F8 Route F9 Audit F10 Policy F12 Doctor | Ctrl+E tools",
+            state.doctor_dot
+        )
     };
     f.render_widget(
         Paragraph::new(status_text).style(Style::default().fg(t.muted())),
@@ -1265,20 +1569,47 @@ fn draw_ui(f: &mut Frame, state: &TuiState) {
         f.render_widget(ac_list, popup);
     }
 
+    if let Some(idx) = state.expanded_tool {
+        if let Some(rec) = state.tool_records.get(idx) {
+            let popup = centered_rect(if compact { 92 } else { 75 }, 50, area);
+            f.render_widget(Clear, popup);
+            let card = rec.to_card();
+            let body = format!(
+                "{}\n\nSummary: {}\n\nOutput:\n{}",
+                card_one_line(&card),
+                rec.args_summary,
+                rec.output_tail
+            );
+            let modal = Paragraph::new(body)
+                .wrap(Wrap { trim: false })
+                .block(
+                    Block::default()
+                        .title(" Tool details (Ctrl-E close, Esc) ")
+                        .borders(Borders::ALL)
+                        .border_style(Style::default().fg(t.accent())),
+                );
+            f.render_widget(modal, popup);
+            return;
+        }
+    }
+
     // Modals
-    if let Some((tool_name, desc, _)) = &state.pending_approval {
-        let popup = centered_rect(if compact { 92 } else { 70 }, 40, area);
+    if let Some(pending) = &state.pending_approval {
+        let popup = centered_rect(if compact { 92 } else { 70 }, 55, area);
         f.render_widget(Clear, popup);
-        let modal = Paragraph::new(format!(
-            "Tool '{tool_name}' requires approval:\n\n{desc}\n\n[y] Allow once   [a] Always (session)   [n/Esc] Deny"
-        ))
-        .wrap(Wrap { trim: false })
-        .block(
-            Block::default()
-                .title(" Approval Required ")
-                .borders(Borders::ALL)
-                .border_style(Style::default().fg(t.warn())),
+        let lines = approval_ui::approval_lines(
+            &pending.request,
+            &state.mode_label,
+            popup.width as usize,
         );
+        let modal = Paragraph::new(lines)
+            .wrap(Wrap { trim: false })
+            .block(
+                Block::default()
+                    .title(" Approval Required ")
+                    .borders(Borders::ALL)
+                    .border_style(Style::default().fg(t.warn())),
+            );
         f.render_widget(modal, popup);
         return;
     }
@@ -1375,12 +1706,12 @@ fn draw_ui(f: &mut Frame, state: &TuiState) {
                     .available_sessions
                     .iter()
                     .enumerate()
-                    .map(|(i, s)| {
+                    .map(|(i, row)| {
                         let prefix = if i == *cursor { "▶ " } else { "  " };
                         let label = if state.show_technical_details {
-                            format!("{prefix}{s}")
+                            format!("{prefix}{} · {}", row.id, row.messages)
                         } else {
-                            format!("{prefix}Session #{}", i + 1)
+                            format!("{prefix}{}", row.label)
                         };
                         ListItem::new(label)
                     })
@@ -1388,7 +1719,7 @@ fn draw_ui(f: &mut Frame, state: &TuiState) {
             };
             let list = List::new(items).block(
                 Block::default()
-                    .title(" Sessions (Enter=Resume, d=IDs, Esc=Close) ")
+                    .title(" Sessions (Enter=Resume, k=Delete, d=IDs, Esc=Close) ")
                     .borders(Borders::ALL)
                     .border_style(Style::default().fg(t.accent())),
             );
@@ -1454,6 +1785,117 @@ fn draw_ui(f: &mut Frame, state: &TuiState) {
                         .borders(Borders::ALL)
                         .border_style(Style::default().fg(t.accent())),
                 );
+            f.render_widget(p, popup);
+        }
+        OverlayModal::Jobs { cursor } => {
+            let popup = centered_rect(if compact { 92 } else { 70 }, 55, area);
+            f.render_widget(Clear, popup);
+            let rows = job_rows(&state.workspace);
+            let items: Vec<ListItem> = if rows.is_empty() {
+                vec![ListItem::new("  No background jobs (.champ/jobs).")]
+            } else {
+                rows.iter()
+                    .enumerate()
+                    .map(|(i, row)| {
+                        let prefix = if i == *cursor { "▶ " } else { "  " };
+                        ListItem::new(format!("{prefix}{row}"))
+                    })
+                    .collect()
+            };
+            let list = List::new(items).block(
+                Block::default()
+                    .title(" Background jobs (x=Kill, Esc=Close) ")
+                    .borders(Borders::ALL)
+                    .border_style(Style::default().fg(t.accent())),
+            );
+            f.render_widget(list, popup);
+        }
+        OverlayModal::Doctor => {
+            let popup = centered_rect(if compact { 92 } else { 75 }, 65, area);
+            f.render_widget(Clear, popup);
+            let body = if state.doctor_report.is_empty() {
+                "Press F12 to refresh doctor report.".into()
+            } else {
+                state.doctor_report.clone()
+            };
+            let p = Paragraph::new(body).wrap(Wrap { trim: false }).block(
+                Block::default()
+                    .title(" Champ Doctor (F12=Refresh, Esc=Close) ")
+                    .borders(Borders::ALL)
+                    .border_style(Style::default().fg(t.ok())),
+            );
+            f.render_widget(p, popup);
+        }
+        OverlayModal::Audit => {
+            let popup = centered_rect(if compact { 92 } else { 75 }, 60, area);
+            f.render_widget(Clear, popup);
+            let status = crate::audit_log::hash_chain_status(&state.workspace);
+            let events = crate::audit_log::tail_events(&state.workspace, 20);
+            let body = if events.is_empty() {
+                format!("No audit events yet.\nIntegrity: {status}\n")
+            } else {
+                let mut lines = vec![format!("Integrity: {status}")];
+                for e in events {
+                    lines.push(format!(
+                        "{}  {}  {}  {}  {}",
+                        e.at,
+                        e.tool,
+                        e.policy,
+                        e.outcome,
+                        e.detail.as_deref().unwrap_or("")
+                    ));
+                }
+                lines.join("\n")
+            };
+            let p = Paragraph::new(body).wrap(Wrap { trim: false }).block(
+                Block::default()
+                    .title(" Audit tail (F9, Esc=Close) ")
+                    .borders(Borders::ALL)
+                    .border_style(Style::default().fg(t.warn())),
+            );
+            f.render_widget(p, popup);
+        }
+        OverlayModal::Policy => {
+            let popup = centered_rect(if compact { 92 } else { 70 }, 55, area);
+            f.render_widget(Clear, popup);
+            let (code, text, _) = crate::policy_cmd::run_policy(&state.workspace, false);
+            let body = format!(
+                "Active permission profile: {}\nPolicy file: {}\n\n{}\n(exit code {})\n",
+                state.mode_label, state.policy_path, text, code
+            );
+            let p = Paragraph::new(body).wrap(Wrap { trim: false }).block(
+                Block::default()
+                    .title(" Policy snapshot (F10, Esc=Close) ")
+                    .borders(Borders::ALL)
+                    .border_style(Style::default().fg(t.warn())),
+            );
+            f.render_widget(p, popup);
+        }
+        OverlayModal::RoutingExplain => {
+            let popup = centered_rect(if compact { 92 } else { 70 }, 45, area);
+            f.render_widget(Clear, popup);
+            let body = crate::routing_state::explain_text();
+            let p = Paragraph::new(body).wrap(Wrap { trim: false }).block(
+                Block::default()
+                    .title(" Routing explain (F8, Esc=Close) ")
+                    .borders(Borders::ALL)
+                    .border_style(Style::default().fg(t.accent())),
+            );
+            f.render_widget(p, popup);
+        }
+        OverlayModal::Onboarding => {
+            let popup = centered_rect(if compact { 92 } else { 65 }, 40, area);
+            f.render_widget(Clear, popup);
+            let body = "No LLM providers configured yet.\n\n\
+                [Enter] Run quick setup (`champ setup --yes --ollama`)\n\
+                [Esc] Dismiss and configure manually (`champ provider` / docs)\n\
+                [F1] Reopen this panel";
+            let p = Paragraph::new(body).wrap(Wrap { trim: false }).block(
+                Block::default()
+                    .title(" First-run setup ")
+                    .borders(Borders::ALL)
+                    .border_style(Style::default().fg(t.accent())),
+            );
             f.render_widget(p, popup);
         }
     }
@@ -1632,9 +2074,19 @@ async fn handle_slash_command(
                 "No background jobs.".into()
             } else {
                 jobs.iter()
-                    .map(|j| format!("{} [{}] {}", j.id, j.status, j.command))
+                    .map(|j| format!("{} [{}] {:?}", j.id, j.status, j.pid))
                     .collect::<Vec<_>>()
                     .join("\n")
+            }
+        }
+        "/kill-job" => {
+            if arg.is_empty() {
+                "usage: /kill-job <id>".into()
+            } else {
+                match JobManager::global().kill(arg) {
+                    Ok(s) => format!("Killed job {} (status={}).", s.id, s.status),
+                    Err(e) => format!("kill failed: {e}"),
+                }
             }
         }
         "/clear" => {
@@ -1724,6 +2176,22 @@ pub fn run_tui_sync(workspace: &Path, flags: &Flags) -> i32 {
         while let Ok(cmd) = cmd_rx.recv() {
             match cmd {
                 WorkerCmd::Quit => break,
+                WorkerCmd::RunSetup => {
+                    let exe = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("champ"));
+                    let status = std::process::Command::new(exe)
+                        .args(["setup", "--yes", "--ollama"])
+                        .current_dir(&ctx.workspace)
+                        .status();
+                    let info = match status {
+                        Ok(s) if s.success() => {
+                            "Quick setup finished. Run F12 (doctor) to verify LLM + embeddings."
+                                .into()
+                        }
+                        Ok(s) => format!("Setup exited with status {s}."),
+                        Err(e) => format!("Setup failed to start: {e}"),
+                    };
+                    let _ = ev_tx.send(WorkerEvent::Info(info));
+                }
                 WorkerCmd::Slash(s) => {
                     let info = rt_w.block_on(handle_slash_command(&mut ctx, &s));
                     let _ = ev_tx.send(WorkerEvent::Info(info));
@@ -1735,6 +2203,7 @@ pub fn run_tui_sync(workspace: &Path, flags: &Flags) -> i32 {
                         context_window: ctx.endpoint.capabilities.context_window,
                         tokens_est: estimate_messages_tokens(&ctx.messages),
                         mode_label: current_mode_label(&ctx),
+                        route_label: route_label_from_state(),
                     });
                 }
                 WorkerCmd::Prompt(prompt) => {
@@ -1753,12 +2222,13 @@ pub fn run_tui_sync(workspace: &Path, flags: &Flags) -> i32 {
                         })),
                         on_tool_start: Some(Box::new({
                             let tx = ev_tx.clone();
-                            move |_, name, args| {
+                            move |tool_id, name, args| {
                                 let path = args
                                     .get("path")
                                     .and_then(|v| v.as_str())
                                     .map(str::to_string);
                                 let _ = tx.send(WorkerEvent::ToolStart {
+                                    id: tool_id.to_string(),
                                     name: name.to_string(),
                                     summary: args.to_string(),
                                     path,
@@ -1767,8 +2237,9 @@ pub fn run_tui_sync(workspace: &Path, flags: &Flags) -> i32 {
                         })),
                         on_tool_result: Some(Box::new({
                             let tx = ev_tx.clone();
-                            move |_, name, ok, out| {
+                            move |tool_id, name, ok, out| {
                                 let _ = tx.send(WorkerEvent::ToolResult {
+                                    id: tool_id.to_string(),
                                     name: name.to_string(),
                                     ok,
                                     summary: out.to_string(),
@@ -1795,16 +2266,10 @@ pub fn run_tui_sync(workspace: &Path, flags: &Flags) -> i32 {
                         })),
                         approve: Some(Box::new({
                             let tx = ev_tx.clone();
-                            move |desc| {
-                                let tool_name = desc
-                                    .strip_prefix("Allow ")
-                                    .and_then(|s| s.split_whitespace().next())
-                                    .unwrap_or("")
-                                    .to_string();
+                            move |req| {
                                 let (rtx, rrx) = mpsc::channel();
                                 let _ = tx.send(WorkerEvent::ApprovalRequest {
-                                    tool_name,
-                                    description: desc.to_string(),
+                                    request: req.clone(),
                                     reply: rtx,
                                 });
                                 rrx.recv().unwrap_or(false)
@@ -1847,6 +2312,7 @@ pub fn run_tui_sync(workspace: &Path, flags: &Flags) -> i32 {
                                 context_window: ctx.endpoint.capabilities.context_window,
                                 tokens_est: estimate_messages_tokens(&ctx.messages),
                                 mode_label: current_mode_label(&ctx),
+                                route_label: route_label_from_state(),
                             });
                         }
                         Err(e) => {
@@ -1858,6 +2324,7 @@ pub fn run_tui_sync(workspace: &Path, flags: &Flags) -> i32 {
                                 context_window: ctx.endpoint.capabilities.context_window,
                                 tokens_est: estimate_messages_tokens(&ctx.messages),
                                 mode_label: current_mode_label(&ctx),
+                                route_label: route_label_from_state(),
                             });
                         }
                     }
@@ -1915,6 +2382,10 @@ pub fn run_tui_sync(workspace: &Path, flags: &Flags) -> i32 {
     abort_flag.store(true, Ordering::SeqCst);
     let _ = cmd_tx.send(WorkerCmd::Quit);
     let _ = worker.join();
+    let killed = JobManager::global().kill_workspace(workspace);
+    if killed > 0 {
+        eprintln!("champ: terminated {killed} background job(s) on exit");
+    }
     0
 }
 
@@ -2002,6 +2473,20 @@ mod tests {
     use super::*;
     use crate::agent::providers::{detect_capabilities, ProviderKind};
 
+    #[test]
+    fn rust_tui_respects_ink_escape_hatch() {
+        let _guard = crate::security::TEST_ENV_LOCK.lock().unwrap();
+        std::env::remove_var("CHAMP_USE_INK_TUI");
+        std::env::remove_var("CHAMP_DISABLE_RUST_TUI");
+        assert!(rust_tui_enabled());
+        std::env::set_var("CHAMP_USE_INK_TUI", "1");
+        assert!(!rust_tui_enabled());
+        std::env::remove_var("CHAMP_USE_INK_TUI");
+        std::env::set_var("CHAMP_DISABLE_RUST_TUI", "1");
+        assert!(!rust_tui_enabled());
+        std::env::remove_var("CHAMP_DISABLE_RUST_TUI");
+    }
+
     #[tokio::test]
     async fn tui_state_handles_input_modals_and_slash_commands() {
         let ws = std::env::temp_dir().join(format!("champ-tui-{}", std::process::id()));
@@ -2042,6 +2527,7 @@ mod tests {
             context_window: 128_000,
             tokens_est: 120,
             mode_label: "supervised".into(),
+            route_label: "coding · ollama/qwen2.5".into(),
         });
         assert!(!st.busy);
         assert_eq!(st.model_label, "qwen2.5");
@@ -2095,8 +2581,12 @@ mod tests {
         // 3. [a] Always (session) per-tool approval rule
         let (rtx, rrx) = mpsc::channel();
         st.apply_worker_event(WorkerEvent::ApprovalRequest {
-            tool_name: "write_file".into(),
-            description: "Allow write_file".into(),
+            request: ApprovalRequest::new(
+                "write_file",
+                &serde_json::json!({"path": "x"}),
+                "supervised profile",
+                None,
+            ),
             reply: rtx,
         });
         assert!(is_always_allow_approval_input(KeyEvent::from(KeyCode::Char('a'))));
@@ -2112,8 +2602,9 @@ mod tests {
             status: "completed".into(),
         }]));
         st.apply_worker_event(WorkerEvent::ToolStart {
+            id: "t1".into(),
             name: "edit_file".into(),
-            summary: "{}".into(),
+            summary: r#"{"path":"src/auth_token.rs"}"#.into(),
             path: Some("src/auth_token.rs".into()),
         });
         assert_eq!(st.plan_items.len(), 1);
@@ -2137,7 +2628,7 @@ mod tests {
             (60u16, 20u16, false),
             (80, 24, false),
             (80, 16, false),
-            (100, 30, false),
+            (100, 30, true),
             (120, 35, true),
             (140, 35, true),
         ] {
@@ -2202,6 +2693,7 @@ mod tests {
                 context_window: 128_000,
                 tokens_est: 100,
                 mode_label: "supervised".into(),
+                route_label: String::new(),
             });
             assert!(!st.busy);
         }
@@ -2211,8 +2703,12 @@ mod tests {
         st.submit_text("needs tool", &tx, &abort);
         let (rtx, rrx) = mpsc::channel();
         st.apply_worker_event(WorkerEvent::ApprovalRequest {
-            tool_name: "run_terminal_cmd".into(),
-            description: "Allow shell?".into(),
+            request: ApprovalRequest::new(
+                "run_terminal_cmd",
+                &serde_json::json!({"command": "echo hi"}),
+                "shell policy",
+                None,
+            ),
             reply: rtx,
         });
         st.handle_key(ctrl_c, &tx, &abort);

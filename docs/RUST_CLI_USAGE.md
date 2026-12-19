@@ -117,6 +117,6 @@ Confluence: `CONFLUENCE_BASE_URL`, `CONFLUENCE_EMAIL`, `CONFLUENCE_API_TOKEN`.
 
 ## VS Code + full TUI
 
-The **extension and Ink TUI** run on the TypeScript build (`champ-ts`). Native `champ` includes a **ratatui preview TUI** on a TTY (`champ` / `champ --tui`); set `CHAMP_DISABLE_RUST_TUI=1` to force Ink via `champ-ts`.
+The **extension and Ink TUI** run on the TypeScript build (`champ-ts`). Native `champ` uses the **Ratatui TUI** by default on a TTY (`champ` / `champ --tui`). Set `CHAMP_USE_INK_TUI=1` (or legacy `CHAMP_DISABLE_RUST_TUI=1`) to force Ink via `champ-ts`.
 
 See also [LOCAL_CHAMP.md](LOCAL_CHAMP.md), [INSTALL.md](INSTALL.md).

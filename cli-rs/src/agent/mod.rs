@@ -6,6 +6,7 @@ pub mod llm;
 pub mod providers;
 mod sandbox;
 pub mod subagents;
+pub mod tool_preview;
 pub mod tools;
 
 use std::collections::HashMap;
@@ -166,7 +167,7 @@ pub struct TurnHooks {
     pub on_tool_result: Option<Box<dyn FnMut(&str, &str, bool, &str) + Send>>,
     pub on_plan: Option<Box<dyn FnMut(&[tools::TodoItem]) + Send>>,
     pub on_ask_user: Option<Box<dyn FnMut(&str, &[String]) -> Option<String> + Send>>,
-    pub approve: Option<Box<dyn FnMut(&str) -> bool + Send>>,
+    pub approve: Option<Box<dyn FnMut(&tool_preview::ApprovalRequest) -> bool + Send>>,
     pub abort: Option<Arc<AtomicBool>>,
 }
 
@@ -569,7 +570,7 @@ pub async fn run_loop_with_ctx(
     )
     .await;
     if let Some(reason) = prompt_hook.blocked {
-        return Err(reason);
+        return Err(format!("Prompt blocked by policy/hooks: {reason}"));
     }
     let effective_task = match prompt_hook.additional_context {
         Some(extra) => format!("{task}\n\n[Hook context]\n{extra}"),
@@ -596,6 +597,12 @@ pub async fn run_loop_with_ctx(
 
         let _compact_report = ctx.compact(false).await;
         let ep = ctx.endpoint.clone();
+        crate::routing_state::record_coding_turn(
+            &ep.id,
+            ep.kind.as_str(),
+            &ep.model,
+            &ep.name,
+        );
         let abort_ref = hooks.abort.as_deref();
         let mut router = ThinkingTagRouter::default();
 
@@ -1002,7 +1009,7 @@ async fn run_preflight_hooks_and_policy(
     args: &Value,
     headless: bool,
     auto_approve: bool,
-    approve: Option<&mut (dyn FnMut(&str) -> bool + Send)>,
+    approve: Option<&mut (dyn FnMut(&tool_preview::ApprovalRequest) -> bool + Send)>,
 ) -> Result<(String, Value, Option<String>), String> {
     let pre = run_tool_hooks(HookEvent::PreToolUse, name, args, workspace).await;
     if let Some(reason) = pre.blocked {
@@ -1025,11 +1032,15 @@ async fn run_preflight_hooks_and_policy(
         return Err(eval.reason);
     }
     if eval.decision == "ASK" {
-        let prompt = format!("Allow {name} with args {effective_args}?");
-        let allowed = match approve {
-            Some(cb) if !headless => cb(&prompt),
-            _ => false,
-        };
+        let preview =
+            tool_preview::build_tool_preview(workspace, name, &effective_args);
+        let req = tool_preview::ApprovalRequest::new(
+            name,
+            &effective_args,
+            &eval.reason,
+            preview,
+        );
+        let allowed = tool_preview::request_tool_approval(headless, approve, &req);
         if !allowed {
             let reason = format!("approval required for {name} ({})", eval.reason);
             crate::audit_log::record_tool(workspace, name, "ASK", "denied", Some(&reason));
@@ -1093,7 +1104,7 @@ async fn execute_one_tool(
         let approve_cb = hooks
             .approve
             .as_mut()
-            .map(|b| b.as_mut() as &mut (dyn FnMut(&str) -> bool + Send));
+            .map(|b| b.as_mut() as &mut (dyn FnMut(&tool_preview::ApprovalRequest) -> bool + Send));
         let (policy_label, effective_args, pre_ctx) = run_preflight_hooks_and_policy(
             &ctx.workspace,
             &ctx.session_policy_rules,
@@ -1113,7 +1124,7 @@ async fn execute_one_tool(
         let approve_cb = hooks
             .approve
             .as_mut()
-            .map(|b| b.as_mut() as &mut (dyn FnMut(&str) -> bool + Send));
+            .map(|b| b.as_mut() as &mut (dyn FnMut(&tool_preview::ApprovalRequest) -> bool + Send));
         let (policy_label, effective_args, pre_ctx) = run_preflight_hooks_and_policy(
             &ctx.workspace,
             &ctx.session_policy_rules,
@@ -1136,7 +1147,7 @@ async fn execute_one_tool(
         let approve_cb = hooks
             .approve
             .as_mut()
-            .map(|b| b.as_mut() as &mut (dyn FnMut(&str) -> bool + Send));
+            .map(|b| b.as_mut() as &mut (dyn FnMut(&tool_preview::ApprovalRequest) -> bool + Send));
         let (policy_label, effective_args, pre_ctx) = run_preflight_hooks_and_policy(
             &ctx.workspace,
             &ctx.session_policy_rules,
@@ -1247,7 +1258,7 @@ async fn execute_one_tool(
     let approve_cb = hooks
         .approve
         .as_mut()
-        .map(|b| b.as_mut() as &mut (dyn FnMut(&str) -> bool + Send));
+        .map(|b| b.as_mut() as &mut (dyn FnMut(&tool_preview::ApprovalRequest) -> bool + Send));
     let mut res = tools::execute_with_session_rules(
         &ctx.workspace,
         name,

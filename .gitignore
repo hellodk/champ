@@ -20,7 +20,10 @@ test-reports/
 .claude/worktrees/
 .worktrees/
 /champ-*.sh
-external-fixes
-# Local-only external implementation artifacts and notes
-/external-implementation/
-/external_implementation/
+# Accidental nested clone of this repository (use a sibling directory instead)
+/champ/
+# Deprecated local-only trees (see deprecated/README.md)
+deprecated/external-fixes
+deprecated/external-implementation/
+deprecated/external_implementation/
+deprecated/nested-champ-checkout/
