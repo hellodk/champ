@@ -455,7 +455,7 @@
     "@vscode/codicons": "^0.0.45",
     "highlight.js": "^11.11.1",
     "ink": "3.2.0",
-    "js-yaml": "^4.1.1",
+    "js-yaml": "^5.6.0",
     "marked": "18.3.0",
     "openai": "^4.77.0",
     "preact": "^10.29.1",
