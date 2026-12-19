@@ -41,8 +41,12 @@ pub fn handle_mcp_request(
                 .into_iter()
                 .filter_map(|t| {
                     let f = t.get("function")?;
+                    let name = f.get("name")?.as_str()?;
+                    if read_only && !tools::is_read_only_tool(name) {
+                        return None;
+                    }
                     Some(json!({
-                        "name": f.get("name")?,
+                        "name": name,
                         "description": f.get("description").and_then(|v| v.as_str()).unwrap_or(""),
                         "inputSchema": f.get("parameters").cloned().unwrap_or_else(|| json!({"type": "object", "properties": {}}))
                     }))

@@ -316,10 +316,14 @@ fn parse_command(head: &str, positionals: &[String], flags: &Flags) -> ParseResu
             if flags.repl || flags.tui {
                 return ParseResult::Error("cannot combine team with --tui or --repl".to_string());
             }
-            let sub = positionals.get(1).map(|s| s.as_str());
+            let non_flag: Vec<&String> = positionals
+                .iter()
+                .filter(|a| !a.starts_with('-'))
+                .collect();
+            let sub = non_flag.get(1).map(|s| s.as_str());
             match sub {
                 Some("list") | Some("history") => {
-                    if positionals.len() > 2 {
+                    if non_flag.len() > 2 {
                         return ParseResult::Error(format!(
                             "unexpected arguments for \"team {}\"",
                             sub.unwrap()
@@ -327,14 +331,14 @@ fn parse_command(head: &str, positionals: &[String], flags: &Flags) -> ParseResu
                     }
                 }
                 Some("run") => {
-                    if positionals.len() < 4 {
+                    if non_flag.len() < 4 {
                         return ParseResult::Error(
                             "\"team run\" requires a team name and a task description".to_string(),
                         );
                     }
                 }
                 Some("resume") => {
-                    if positionals.len() != 3 {
+                    if non_flag.len() != 3 {
                         return ParseResult::Error(
                             "\"team resume\" requires a run id".to_string(),
                         );
@@ -830,7 +834,8 @@ pub fn parse_args(argv: &[String], stdin_is_tty: bool, cwd: &str) -> ParseResult
                 }
             }
             "--status" | "--rebuild" | "--clear" | "--watch" | "--read-only" | "--explain"
-            | "--non-interactive" | "--interactive" => {
+            | "--non-interactive" | "--interactive" | "--apply-worktree-diff" | "--worktree"
+            | "--preserve-worktree" => {
                 // Subcommand-specific flags kept as positionals.
                 positionals.push(arg);
             }

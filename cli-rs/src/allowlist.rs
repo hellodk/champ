@@ -41,13 +41,14 @@ pub fn add_tool(workspace: &Path, tool: &str) -> Result<(), String> {
     if tool.is_empty() {
         return Err("empty tool name".into());
     }
-    let mut tools: Vec<String> = load_tools_unchecked(workspace).into_iter().collect();
+    let mut tools: Vec<String> = load_tools(workspace).into_iter().collect();
     if !tools.iter().any(|t| t == tool) {
         tools.push(tool.to_string());
         tools.sort();
     }
     let body = json!({ "version": 1, "tools": tools });
-    crate::security::write_atomic_secure(
+    crate::security::write_atomic_secure_bytes_under(
+        workspace,
         &allowlist_path(workspace),
         body.to_string().as_bytes(),
         true,

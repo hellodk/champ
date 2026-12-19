@@ -3,8 +3,10 @@
 use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
+
+static RUN_SEQ: AtomicU64 = AtomicU64::new(0);
 
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -76,6 +78,7 @@ pub struct TeamRunState {
 pub struct TeamRunOptions {
     pub apply_worktree_diff: bool,
     pub preserve_worktree: bool,
+    pub force_read_only: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -130,15 +133,66 @@ pub fn teardown_agent_worktree(
     branch: Option<&str>,
     options: TeamRunOptions,
 ) -> Result<WorktreeTeardownResult, String> {
+    teardown_agent_worktree_with_owns(parent_ws, worktree_dir, branch, options, &[])
+}
+
+fn path_matches_owns(rel_path: &str, owns: &[String]) -> bool {
+    let norm_path = normalize_pattern(rel_path);
+    owns.iter().any(|pat| {
+        let norm_pat = normalize_pattern(pat);
+        if norm_pat.is_empty() {
+            return false;
+        }
+        if !norm_pat.contains(['*', '?']) {
+            return norm_path == norm_pat || norm_path.starts_with(&format!("{norm_pat}/"));
+        }
+        crate::policy_cmd::pattern_matches(&norm_pat, &norm_path)
+    })
+}
+
+fn teardown_agent_worktree_with_owns(
+    parent_ws: &Path,
+    worktree_dir: &Path,
+    branch: Option<&str>,
+    options: TeamRunOptions,
+    owns: &[String],
+) -> Result<WorktreeTeardownResult, String> {
     let mut applied_diff = false;
     if options.apply_worktree_diff {
-        let add_out = run_git_sync(worktree_dir, &["add", "-A"])?;
+        let add_out = run_git_sync(worktree_dir, &["add", "-A", "--", ".", ":!.champ"])?;
         if !add_out.status.success() {
             return Err(format!(
                 "git add -A failed in worktree {}: {}",
                 worktree_dir.display(),
                 String::from_utf8_lossy(&add_out.stderr).trim()
             ));
+        }
+        let names_out = run_git_sync(worktree_dir, &["diff", "--cached", "--name-only", "HEAD"])?;
+        let summary_out = run_git_sync(worktree_dir, &["diff", "--cached", "--summary", "HEAD"])?;
+        let summary_str = String::from_utf8_lossy(&summary_out.stdout);
+        if summary_str.contains("mode 120000") {
+            return Err(format!(
+                "refusing symlink changes in worktree {}",
+                worktree_dir.display()
+            ));
+        }
+        for changed in String::from_utf8_lossy(&names_out.stdout).lines() {
+            let clean = changed.trim().replace('\\', "/");
+            if clean.is_empty() {
+                continue;
+            }
+            if clean == ".git" || clean.starts_with(".git/") || clean == ".champ" || clean.starts_with(".champ/") {
+                return Err(format!(
+                    "refusing protected path edit '{clean}' from worktree {}",
+                    worktree_dir.display()
+                ));
+            }
+            if !owns.is_empty() && !path_matches_owns(&clean, owns) {
+                return Err(format!(
+                    "worktree edited unowned path '{clean}' (allowed: {})",
+                    owns.join(", ")
+                ));
+            }
         }
         let diff_out = run_git_sync(worktree_dir, &["diff", "--cached", "--binary", "HEAD"])?;
         if !diff_out.status.success() {
@@ -153,7 +207,12 @@ pub fn teardown_agent_worktree(
                 .join(".champ")
                 .join("worktrees")
                 .join(format!("patch-{}.diff", crate::security::random_hex(6)));
-            crate::security::write_atomic_secure(&patch_path, &diff_out.stdout, true)?;
+            crate::security::write_atomic_secure_bytes_under(
+                parent_ws,
+                &patch_path,
+                &diff_out.stdout,
+                true,
+            )?;
             let check = run_git_sync(
                 parent_ws,
                 &["apply", "--check", &patch_path.to_string_lossy()],
@@ -248,6 +307,7 @@ fn normalize_team(mut team: TeamYaml, expected_name: Option<&str>) -> Result<Tea
         .mode
         .as_deref()
         .is_some_and(|m| m.eq_ignore_ascii_case("sequential"));
+    let mut seen_ids = HashSet::new();
     let mut prev_id: Option<String> = None;
     for (idx, agent) in team.agents.iter_mut().enumerate() {
         if agent.id.trim().is_empty() {
@@ -258,11 +318,23 @@ fn normalize_team(mut team: TeamYaml, expected_name: Option<&str>) -> Result<Tea
             } else {
                 "agent"
             };
-            let slug: String = base
+            let mut slug: String = base
                 .chars()
-                .map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' { c.to_ascii_lowercase() } else { '-' })
+                .map(|c| {
+                    if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                        c.to_ascii_lowercase()
+                    } else {
+                        '-'
+                    }
+                })
                 .collect();
+            if !slug.chars().next().is_some_and(|c| c.is_ascii_alphanumeric()) {
+                slug = format!("a{slug}");
+            }
             agent.id = format!("{slug}-{}", idx + 1);
+        }
+        if !seen_ids.insert(agent.id.clone()) {
+            return Err(format!("duplicate team agent id \"{}\"", agent.id));
         }
         if agent.name.trim().is_empty() {
             agent.name = if !agent.role.trim().is_empty() {
@@ -296,6 +368,9 @@ fn parse_team_file(path: &Path, expected_name: Option<&str>) -> Result<TeamYaml,
 }
 
 pub fn list_teams(workspace: &Path) -> Result<Vec<TeamSummary>, String> {
+    if !crate::security::is_workspace_trusted(workspace) {
+        return Ok(Vec::new());
+    }
     let dir = workspace.join(".champ").join("teams");
     if !dir.is_dir() {
         return Ok(Vec::new());
@@ -325,6 +400,11 @@ pub fn list_teams(workspace: &Path) -> Result<Vec<TeamSummary>, String> {
 }
 
 fn load_team(workspace: &Path, name: &str) -> Result<TeamYaml, String> {
+    if !crate::security::is_workspace_trusted(workspace) {
+        return Err(format!(
+            "refusing to load workspace team \"{name}\" in untrusted workspace"
+        ));
+    }
     if !crate::session::is_valid_session_id(name) {
         return Err(format!("invalid team name \"{name}\""));
     }
@@ -467,6 +547,7 @@ async fn run_team_agent_with_tools(
     agent_def: &TeamAgentYaml,
     user_prompt: &str,
     auto_approve: bool,
+    force_read_only: bool,
     abort: Option<Arc<AtomicBool>>,
 ) -> Result<(String, u64), String> {
     if abort.as_ref().is_some_and(|f| f.load(Ordering::SeqCst)) {
@@ -477,9 +558,10 @@ async fn run_team_agent_with_tools(
     } else {
         ep.clone()
     };
-    let read_only = agent_def
-        .read_only
-        .unwrap_or_else(|| !can_mutate(agent_def));
+    let read_only = force_read_only
+        || agent_def
+            .read_only
+            .unwrap_or_else(|| !can_mutate(agent_def));
     let role_label = if agent_def.role.is_empty() {
         agent_def.name.as_str()
     } else {
@@ -611,7 +693,33 @@ async fn run_team_internal(
             }
             continue;
         }
-        for agent_def in &pending_group {
+        let runnable: Vec<&TeamAgentYaml> = pending_group
+            .iter()
+            .copied()
+            .filter(|agent_def| {
+                let bad_dep = agent_def.depends_on.iter().find(|dep| {
+                    !dep.is_empty()
+                        && agent_states
+                            .get(dep.as_str())
+                            .is_some_and(|st| st.status != "done")
+                });
+                if let Some(dep) = bad_dep {
+                    failed = true;
+                    if let Some(st) = agent_states.get_mut(&agent_def.id) {
+                        st.status = "failed".into();
+                        st.output = format!("skipped: upstream dependency '{dep}' did not complete");
+                    }
+                    stdout.push_str(&format!("[{}] failed (upstream {dep})\n", agent_def.id));
+                    false
+                } else {
+                    true
+                }
+            })
+            .collect();
+        if runnable.is_empty() {
+            continue;
+        }
+        for agent_def in &runnable {
             if let Some(st) = agent_states.get_mut(&agent_def.id) {
                 st.status = "running".into();
             }
@@ -619,14 +727,16 @@ async fn run_team_internal(
         }
 
         let memory_snap = memory.clone();
-        let futs = pending_group.iter().map(|agent_def| {
+        let owns_map = &file_ownership;
+        let futs = runnable.iter().map(|agent_def| {
             let ep_c = ep.clone();
             let ws_c = workspace.to_path_buf();
             let abort_c = abort.clone();
             let user_prompt = build_agent_prompt(agent_def, task, &memory_snap);
             let agent_owned = (*agent_def).clone();
             let aid = agent_def.id.clone();
-            let can_mutate_agent = can_mutate(agent_def);
+            let can_mutate_agent = !options.force_read_only && can_mutate(agent_def);
+            let force_ro = options.force_read_only;
             async move {
                 if abort_c.as_ref().is_some_and(|f| f.load(Ordering::SeqCst)) {
                     return (
@@ -661,6 +771,7 @@ async fn run_team_internal(
                     &agent_owned,
                     &user_prompt,
                     yes,
+                    force_ro,
                     abort_c,
                 )
                 .await
@@ -673,7 +784,19 @@ async fn run_team_internal(
 
         for (aid, outcome, usage, wt) in futures_util::future::join_all(futs).await {
             if let Some((wt_dir, br)) = wt {
-                match teardown_agent_worktree(workspace, &wt_dir, Some(&br), options) {
+                let mut td_opts = options;
+                if outcome.is_err() {
+                    // Never apply partial edits from failed or cancelled agents.
+                    td_opts.apply_worktree_diff = false;
+                }
+                let owns = owns_map.get(&aid).map(|v| v.as_slice()).unwrap_or(&[]);
+                match teardown_agent_worktree_with_owns(
+                    workspace,
+                    &wt_dir,
+                    Some(&br),
+                    td_opts,
+                    owns,
+                ) {
                     Ok(td) => {
                         if td.applied_diff {
                             files_changed.push(format!("applied:{aid}"));
@@ -778,7 +901,15 @@ fn build_file_ownership(team: &TeamYaml) -> HashMap<String, Vec<String>> {
 }
 
 fn can_mutate(agent: &TeamAgentYaml) -> bool {
-    agent.tools.iter().any(|t| MUTATING_TOOLS.contains(&t.as_str()))
+    if agent.read_only == Some(true) {
+        return false;
+    }
+    if agent.read_only == Some(false) && agent.tools.is_empty() {
+        return true;
+    }
+    agent.tools.iter().any(|t| {
+        MUTATING_TOOLS.contains(&t.as_str()) || !crate::agent::tools::is_read_only_tool(t)
+    })
 }
 
 fn normalize_pattern(pattern: &str) -> String {
@@ -957,8 +1088,9 @@ fn save_run_with_task(workspace: &Path, state: &TeamRunState, task: &str) -> Res
 }
 
 fn make_run_id() -> String {
+    let seq = RUN_SEQ.fetch_add(1, Ordering::Relaxed);
     format!(
-        "team-{:x}-{:x}",
+        "team-{:x}-{:x}-{seq}",
         now_ms(),
         std::process::id() as u64 ^ now_ms() as u64
     )
@@ -975,7 +1107,10 @@ pub fn ist(ms: i64) -> String {
     const MONTHS: [&str; 12] = [
         "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
     ];
-    let secs = (ms / 1000).max(0);
+    if ms <= 0 {
+        return "unknown".into();
+    }
+    let secs = ms / 1000;
     let ist_secs = secs + 5 * 3600 + 30 * 60;
     let days = ist_secs / 86_400;
     let rem = ist_secs % 86_400;
@@ -1064,6 +1199,7 @@ mod tests {
             TeamRunOptions {
                 apply_worktree_diff: false,
                 preserve_worktree: true,
+                force_read_only: false,
             },
         )
         .unwrap();
@@ -1079,6 +1215,7 @@ mod tests {
             TeamRunOptions {
                 apply_worktree_diff: true,
                 preserve_worktree: false,
+                force_read_only: false,
             },
         )
         .unwrap_err();
@@ -1094,6 +1231,7 @@ mod tests {
             TeamRunOptions {
                 apply_worktree_diff: true,
                 preserve_worktree: false,
+                force_read_only: false,
             },
         )
         .unwrap();
@@ -1164,12 +1302,14 @@ mod tests {
         let prev_base = std::env::var("CHAMP_BASE_URL").ok();
         let prev_model = std::env::var("CHAMP_MODEL").ok();
         let prev_home = std::env::var("CHAMP_HOME").ok();
+        let prev_trust = std::env::var("CHAMP_TRUST_WORKSPACE").ok();
         let home = ws.join(".champ-home");
         let _ = fs::remove_dir_all(&home);
         fs::create_dir_all(&home).unwrap();
         std::env::set_var("CHAMP_HOME", &home);
         std::env::set_var("CHAMP_BASE_URL", format!("http://{addr}"));
         std::env::set_var("CHAMP_MODEL", "team-test-model");
+        std::env::set_var("CHAMP_TRUST_WORKSPACE", "1");
 
         // 1. Partial failure: a1 done, a2 failed -> EXIT_FAILURE with run persisted
         let (code, out, _) = run_team(&ws, "pair", "do work", true).await.unwrap();
@@ -1206,6 +1346,11 @@ mod tests {
             std::env::set_var("CHAMP_HOME", v);
         } else {
             std::env::remove_var("CHAMP_HOME");
+        }
+        if let Some(v) = prev_trust {
+            std::env::set_var("CHAMP_TRUST_WORKSPACE", v);
+        } else {
+            std::env::remove_var("CHAMP_TRUST_WORKSPACE");
         }
         srv.abort();
         let _ = fs::remove_dir_all(&ws);
@@ -1302,11 +1447,13 @@ mod tests {
         let prev_base = std::env::var("CHAMP_BASE_URL").ok();
         let prev_model = std::env::var("CHAMP_MODEL").ok();
         let prev_home = std::env::var("CHAMP_HOME").ok();
+        let prev_trust = std::env::var("CHAMP_TRUST_WORKSPACE").ok();
         let home = ws.join(".champ-home");
         fs::create_dir_all(&home).unwrap();
         std::env::set_var("CHAMP_HOME", &home);
         std::env::set_var("CHAMP_BASE_URL", format!("http://{addr}"));
         std::env::set_var("CHAMP_MODEL", "team-tool-model");
+        std::env::set_var("CHAMP_TRUST_WORKSPACE", "1");
 
         let (code, out, err) = run_team_with_options(
             &ws,
@@ -1316,6 +1463,7 @@ mod tests {
             TeamRunOptions {
                 apply_worktree_diff: true,
                 preserve_worktree: false,
+                force_read_only: false,
             },
             None,
         )
@@ -1357,6 +1505,11 @@ mod tests {
             std::env::set_var("CHAMP_HOME", v);
         } else {
             std::env::remove_var("CHAMP_HOME");
+        }
+        if let Some(v) = prev_trust {
+            std::env::set_var("CHAMP_TRUST_WORKSPACE", v);
+        } else {
+            std::env::remove_var("CHAMP_TRUST_WORKSPACE");
         }
         srv.abort();
         let _ = fs::remove_dir_all(&ws);

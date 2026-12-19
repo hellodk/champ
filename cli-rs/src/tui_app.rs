@@ -118,6 +118,12 @@ mod tests {
     async fn tui_supports_session_allow_skills_files_plan_and_responsive_breakpoints() {
         use ratatui::backend::TestBackend;
 
+        let _guard = crate::security::TEST_ENV_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let prev_trust = std::env::var("CHAMP_TRUST_WORKSPACE").ok();
+        std::env::set_var("CHAMP_TRUST_WORKSPACE", "1");
+
         let ws = std::env::temp_dir().join(format!("champ-tui-ux-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&ws);
         std::fs::create_dir_all(ws.join(".champ/skills")).unwrap();
@@ -183,6 +189,13 @@ mod tests {
             summary: r#"{"path":"src/auth_token.rs"}"#.into(),
             path: Some("src/auth_token.rs".into()),
         });
+        assert!(st.changed_files.is_empty(), "changed_files updates only after ok ToolResult");
+        st.apply_worker_event(WorkerEvent::ToolResult {
+            id: "t1".into(),
+            name: "edit_file".into(),
+            ok: true,
+            summary: "edited src/auth_token.rs".into(),
+        });
         assert_eq!(st.plan_items.len(), 1);
         assert_eq!(st.plan_items[0].content, "Migrate workspace rail");
         assert_eq!(st.changed_files, vec!["src/auth_token.rs".to_string()]);
@@ -228,6 +241,11 @@ mod tests {
         let shown = buffer_text(&term_mp);
         assert!(shown.contains("internal-ep-999"));
 
+        if let Some(v) = prev_trust {
+            std::env::set_var("CHAMP_TRUST_WORKSPACE", v);
+        } else {
+            std::env::remove_var("CHAMP_TRUST_WORKSPACE");
+        }
         let _ = std::fs::remove_dir_all(&ws);
     }
 

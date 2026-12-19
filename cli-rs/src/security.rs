@@ -115,12 +115,73 @@ pub fn random_hex(num_bytes: usize) -> String {
     format!("{nanos:032x}")
 }
 
+fn check_no_symlink_components_under(root: &Path, dest: &Path) -> Result<(), String> {
+    let rel = dest
+        .strip_prefix(root)
+        .map_err(|_| format!("refusing write outside root: {}", dest.display()))?;
+    let mut cur = root.to_path_buf();
+    for comp in rel.components() {
+        cur.push(comp);
+        if let Ok(meta) = fs::symlink_metadata(&cur) {
+            if meta.file_type().is_symlink() {
+                return Err(format!("refusing to write through symlink: {}", cur.display()));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn check_champ_ancestors_no_symlink(dest: &Path) -> Result<(), String> {
+    let mut walk = Vec::new();
+    let mut cur = Some(dest);
+    while let Some(p) = cur {
+        walk.push(p);
+        if p.file_name().and_then(|n| n.to_str()) == Some(".champ") {
+            break;
+        }
+        cur = p.parent();
+    }
+    if walk
+        .last()
+        .is_some_and(|p| p.file_name().and_then(|n| n.to_str()) == Some(".champ"))
+    {
+        for p in walk.into_iter().rev() {
+            if let Ok(meta) = fs::symlink_metadata(p) {
+                if meta.file_type().is_symlink() {
+                    return Err(format!("refusing to write through symlink: {}", p.display()));
+                }
+            }
+        }
+    } else if let Some(parent) = dest.parent() {
+        if let Ok(meta) = fs::symlink_metadata(parent) {
+            if meta.file_type().is_symlink() {
+                return Err(format!(
+                    "refusing to write into symlinked directory: {}",
+                    parent.display()
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+pub fn write_atomic_secure_bytes_under(
+    root: &Path,
+    dest: &Path,
+    data: &[u8],
+    secret: bool,
+) -> Result<(), String> {
+    check_no_symlink_components_under(root, dest)?;
+    write_atomic_secure(dest, data, secret)
+}
+
 pub fn write_atomic_secure(dest: &Path, data: &[u8], secret: bool) -> Result<(), String> {
     if let Ok(meta) = fs::symlink_metadata(dest) {
         if meta.file_type().is_symlink() {
             return Err(format!("refusing to write through symlink: {}", dest.display()));
         }
     }
+    check_champ_ancestors_no_symlink(dest)?;
     if let Some(parent) = dest.parent() {
         fs::create_dir_all(parent).map_err(|e| e.to_string())?;
     }
@@ -316,7 +377,7 @@ pub fn constant_time_eq_secret(a: &str, b: &str) -> bool {
     // Compare SHA-256 digests so comparison timing is independent of secret length.
     let da = sha256_bytes(a.as_bytes());
     let db = sha256_bytes(b.as_bytes());
-    let mut diff = (a.len() ^ b.len()) as u8;
+    let mut diff = (a.len() != b.len()) as u8;
     for i in 0..32 {
         diff |= da[i] ^ db[i];
     }

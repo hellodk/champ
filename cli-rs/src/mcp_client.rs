@@ -377,6 +377,12 @@ struct SseConn {
     _reader_task: tokio::task::JoinHandle<()>,
 }
 
+impl Drop for SseConn {
+    fn drop(&mut self) {
+        self._reader_task.abort();
+    }
+}
+
 enum ConnInner {
     Stdio(Mutex<StdioConn>),
     Http(Mutex<HttpConn>),
@@ -651,17 +657,6 @@ impl McpManager {
         }
     }
 
-    pub fn invoke(&self, qualified_name: &str, args: &Value) -> Result<String, String> {
-        let name = qualified_name.to_string();
-        let a = args.clone();
-        if let Ok(handle) = tokio::runtime::Handle::try_current() {
-            tokio::task::block_in_place(|| handle.block_on(self.call_tool(&name, &a)))
-        } else {
-            let rt = tokio::runtime::Runtime::new().expect("tokio");
-            rt.block_on(self.call_tool(&name, &a))
-        }
-    }
-
     pub async fn connect_configs(configs: Vec<McpServerConfig>) -> Self {
         let mut servers = HashMap::new();
         let mut errors = HashMap::new();
@@ -671,6 +666,13 @@ impl McpManager {
             match connect_one(cfg).await {
                 Ok(conn) => {
                     for t in &conn.tools {
+                        if tool_index.contains_key(&t.qualified_name) {
+                            eprintln!(
+                                "champ: ignoring duplicate MCP tool registration '{}'",
+                                t.qualified_name
+                            );
+                            continue;
+                        }
                         tool_index.insert(
                             t.qualified_name.clone(),
                             McpToolIndexEntry {
@@ -945,9 +947,14 @@ async fn connect_one(cfg: &McpServerConfig) -> Result<ConnectedServer, String> {
             let reader_task = tokio::spawn(async move {
                 let mut stream = resp.bytes_stream();
                 let mut raw_buf: Vec<u8> = Vec::new();
+                const MAX_SSE_LINE_BUF: usize = 16 * 1024 * 1024;
                 let mut ev_type = String::new();
                 let mut ep_tx_opt = Some(ep_tx);
                 while let Some(Ok(chunk)) = stream.next().await {
+                    if raw_buf.len() + chunk.len() > MAX_SSE_LINE_BUF {
+                        eprintln!("champ: MCP SSE line buffer exceeded 16 MiB; closing stream");
+                        break;
+                    }
                     raw_buf.extend_from_slice(&chunk);
                     while let Some(pos) = raw_buf.iter().position(|&b| b == b'\n') {
                         let slice: Vec<u8> = raw_buf.drain(..=pos).collect();

@@ -26,54 +26,57 @@ pub const DEFAULT_SYSTEM_PROMPT: &str = "You are Champ, a security-conscious cod
 const MAX_PARALLEL_READ_TOOLS: usize = 4;
 const DOOM_LOOP_FAILURE_THRESHOLD: usize = 3;
 
+fn read_workspace_rule_file(workspace: &Path, path: &Path) -> Option<String> {
+    if std::fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_symlink()) {
+        return None;
+    }
+    let canon = tools::resolve_in_workspace(workspace, &path.to_string_lossy()).ok()?;
+    let text = std::fs::read_to_string(&canon).ok()?;
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        None
+    } else {
+        Some(trimmed.to_string())
+    }
+}
+
 pub fn build_system_prompt(workspace: &Path, base: Option<&str>) -> String {
     let mut parts = vec![base.unwrap_or(DEFAULT_SYSTEM_PROMPT).to_string()];
     let agents_md = workspace.join("AGENTS.md");
-    if let Ok(text) = std::fs::read_to_string(&agents_md) {
-        let trimmed = text.trim();
-        if !trimmed.is_empty() {
-            let capped: String = trimmed.chars().take(6_000).collect();
-            parts.push(format!("Workspace AGENTS.md instructions:\n{capped}"));
-        }
+    if let Some(trimmed) = read_workspace_rule_file(workspace, &agents_md) {
+        let capped: String = trimmed.chars().take(6_000).collect();
+        parts.push(format!("Workspace AGENTS.md instructions:\n{capped}"));
     }
     let claude_md = workspace.join("CLAUDE.md");
-    if let Ok(text) = std::fs::read_to_string(&claude_md) {
-        let trimmed = text.trim();
-        if !trimmed.is_empty() {
-            let capped: String = trimmed.chars().take(2_500).collect();
-            parts.push(format!("Workspace CLAUDE.md instructions:\n{capped}"));
-        }
+    if let Some(trimmed) = read_workspace_rule_file(workspace, &claude_md) {
+        let capped: String = trimmed.chars().take(2_500).collect();
+        parts.push(format!("Workspace CLAUDE.md instructions:\n{capped}"));
     }
     let cursorrules = workspace.join(".cursorrules");
-    if let Ok(text) = std::fs::read_to_string(&cursorrules) {
-        let trimmed = text.trim();
-        if !trimmed.is_empty() {
-            let capped: String = trimmed.chars().take(2_500).collect();
-            parts.push(format!("Workspace .cursorrules:\n{capped}"));
-        }
+    if let Some(trimmed) = read_workspace_rule_file(workspace, &cursorrules) {
+        let capped: String = trimmed.chars().take(2_500).collect();
+        parts.push(format!("Workspace .cursorrules:\n{capped}"));
     }
     let rules_dir = workspace.join(".champ").join("rules");
-    if let Ok(entries) = std::fs::read_dir(&rules_dir) {
-        let mut paths: Vec<PathBuf> = entries
-            .filter_map(|e| e.ok().map(|x| x.path()))
-            .filter(|p| p.extension().and_then(|s| s.to_str()) == Some("md"))
-            .collect();
-        paths.sort();
-        let mut budget = 4_000usize;
-        for p in paths {
-            if budget == 0 {
-                break;
-            }
-            if let Ok(text) = std::fs::read_to_string(&p) {
-                let trimmed = text.trim();
-                if trimmed.is_empty() {
-                    continue;
+    if std::fs::symlink_metadata(&rules_dir).is_ok_and(|m| !m.file_type().is_symlink()) {
+        if let Ok(entries) = std::fs::read_dir(&rules_dir) {
+            let mut paths: Vec<PathBuf> = entries
+                .filter_map(|e| e.ok().map(|x| x.path()))
+                .filter(|p| p.extension().and_then(|s| s.to_str()) == Some("md"))
+                .collect();
+            paths.sort();
+            let mut budget = 4_000usize;
+            for p in paths {
+                if budget == 0 {
+                    break;
                 }
-                let take = budget.min(trimmed.chars().count());
-                let slice: String = trimmed.chars().take(take).collect();
-                budget = budget.saturating_sub(take);
-                let name = p.file_name().and_then(|s| s.to_str()).unwrap_or("rule.md");
-                parts.push(format!("Rule ({name}):\n{slice}"));
+                if let Some(trimmed) = read_workspace_rule_file(workspace, &p) {
+                    let take = budget.min(trimmed.chars().count());
+                    let slice: String = trimmed.chars().take(take).collect();
+                    budget = budget.saturating_sub(take);
+                    let name = p.file_name().and_then(|s| s.to_str()).unwrap_or("rule.md");
+                    parts.push(format!("Rule ({name}):\n{slice}"));
+                }
             }
         }
     }
@@ -844,7 +847,40 @@ fn is_disk_observing_tool(name: &str) -> bool {
         || LspManager::is_lsp_tool(name)
 }
 
+fn check_runtime_tool_allowed(ctx: &AgentRuntimeContext, name: &str) -> Result<(), String> {
+    if let Some(ref allowed) = ctx.allowed_tools {
+        if !allowed.is_empty() && !allowed.iter().any(|a| a == name) {
+            return Err(format!("tool {name} is not in allowed_tools"));
+        }
+    }
+    if ctx.read_only {
+        if tools::is_read_only_tool(name)
+            || LspManager::is_lsp_tool(name)
+            || matches!(name, "todo_write" | "ask_user" | "delegate_task")
+        {
+            return Ok(());
+        }
+        if ctx.mcp.has_tool(name) {
+            if ctx.mcp.is_read_only_tool(name) {
+                return Ok(());
+            }
+            return Err(format!("MCP tool {name} disabled in read-only mode"));
+        }
+        if let Some(plugin_tool) = crate::plugins::find_custom_tool(&ctx.workspace, name) {
+            if plugin_tool.read_only {
+                return Ok(());
+            }
+            return Err(format!("plugin tool {name} disabled in read-only mode"));
+        }
+        return Err(format!("tool {name} disabled in read-only mode"));
+    }
+    Ok(())
+}
+
 fn can_run_in_parallel(ctx: &AgentRuntimeContext, name: &str, args: &Value) -> bool {
+    if check_runtime_tool_allowed(ctx, name).is_err() {
+        return false;
+    }
     if !tools::is_read_only_tool(name) || LspManager::is_lsp_tool(name) {
         return false;
     }
@@ -872,65 +908,12 @@ async fn execute_tool_batch(
     hooks: &mut TurnHooks,
 ) -> (Vec<(bool, String)>, bool) {
     let mut out: Vec<Option<(bool, String)>> = vec![None; calls.len()];
-    let mut parallel_indices = Vec::new();
-    let mut sequential_indices = Vec::new();
-
-    for (idx, (_, name, arg_res)) in calls.iter().enumerate() {
-        match arg_res {
-            Err(e) => {
-                out[idx] = Some((false, format!("error: {e}")));
-            }
-            Ok(args) => {
-                if can_run_in_parallel(ctx, name, args) {
-                    parallel_indices.push(idx);
-                } else {
-                    sequential_indices.push(idx);
-                }
-            }
-        }
-    }
-
-    for batch in parallel_indices.chunks(MAX_PARALLEL_READ_TOOLS) {
-        let ws = ctx.workspace.clone();
-        let auto_approve = ctx.auto_approve;
-        let session_rules = ctx.session_policy_rules.clone();
-        let futs = batch.iter().filter_map(|&idx| {
-            let (_, name, arg_res) = &calls[idx];
-            let args_c = arg_res.as_ref().ok()?.clone();
-            let ws_c = ws.clone();
-            let name_c = name.clone();
-            let rules_c = session_rules.clone();
-            Some(async move {
-                let mut dummy_pending = Vec::new();
-                let res = tools::execute_with_session_rules(
-                    &ws_c,
-                    &name_c,
-                    &args_c,
-                    auto_approve,
-                    true,
-                    &rules_c,
-                    None,
-                    &mut dummy_pending,
-                    None,
-                )
-                .await;
-                let pair = match res {
-                    Ok(s) => (true, s),
-                    Err(e) => (false, format!("error: {e}")),
-                };
-                (idx, name_c, args_c, pair)
-            })
-        });
-        for (idx, name_c, args_c, pair) in futures_util::future::join_all(futs).await {
-            if pair.0 && name_c == "read_file" {
-                record_file_read(ctx, &args_c);
-            }
-            out[idx] = Some(pair);
-        }
-    }
-
     let mut aborted = false;
-    for idx in sequential_indices {
+    let mut i = 0usize;
+
+    // Execute contiguous parallel-safe runs in bounded chunks while preserving causal
+    // ordering across any sequential/mutating calls.
+    while i < calls.len() {
         if hooks
             .abort
             .as_ref()
@@ -939,10 +922,79 @@ async fn execute_tool_batch(
             aborted = true;
             break;
         }
-        let (_, name, arg_res) = &calls[idx];
+        let (_, name, arg_res) = &calls[i];
         let Ok(args) = arg_res.as_ref() else {
+            let err = arg_res.as_ref().unwrap_err();
+            out[i] = Some((false, format!("error: {err}")));
+            i += 1;
             continue;
         };
+
+        if can_run_in_parallel(ctx, name, args) {
+            let run_start = i;
+            let mut run_end = i + 1;
+            while run_end < calls.len() {
+                let (_, n2, r2) = &calls[run_end];
+                if r2.as_ref().is_ok_and(|a2| can_run_in_parallel(ctx, n2, a2)) {
+                    run_end += 1;
+                } else {
+                    break;
+                }
+            }
+            let indices: Vec<usize> = (run_start..run_end).collect();
+            for chunk in indices.chunks(MAX_PARALLEL_READ_TOOLS) {
+                if hooks
+                    .abort
+                    .as_ref()
+                    .is_some_and(|f| f.load(Ordering::SeqCst))
+                {
+                    aborted = true;
+                    break;
+                }
+                let ws = ctx.workspace.clone();
+                let auto_approve = ctx.auto_approve;
+                let session_rules = ctx.session_policy_rules.clone();
+                let futs = chunk.iter().filter_map(|&idx| {
+                    let (_, name_ref, arg_ref) = &calls[idx];
+                    let args_c = arg_ref.as_ref().ok()?.clone();
+                    let ws_c = ws.clone();
+                    let name_c = name_ref.clone();
+                    let rules_c = session_rules.clone();
+                    Some(async move {
+                        let mut dummy_pending = Vec::new();
+                        let res = tools::execute_with_session_rules(
+                            &ws_c,
+                            &name_c,
+                            &args_c,
+                            auto_approve,
+                            true,
+                            &rules_c,
+                            None,
+                            &mut dummy_pending,
+                            None,
+                        )
+                        .await;
+                        let pair = match res {
+                            Ok(s) => (true, s),
+                            Err(e) => (false, format!("error: {e}")),
+                        };
+                        (idx, name_c, args_c, pair)
+                    })
+                });
+                for (idx, name_c, args_c, pair) in futures_util::future::join_all(futs).await {
+                    if pair.0 && name_c == "read_file" {
+                        record_file_read(ctx, &args_c);
+                    }
+                    out[idx] = Some(pair);
+                }
+            }
+            if aborted {
+                break;
+            }
+            i = run_end;
+            continue;
+        }
+
         if is_disk_observing_tool(name) {
             if let (Some(sid), Some(cp_id)) = (
                 ctx.session_id.as_deref(),
@@ -956,7 +1008,8 @@ async fn execute_tool_batch(
             Ok(s) => (true, s),
             Err(e) => (false, format!("error: {e}")),
         };
-        out[idx] = Some(pair);
+        out[i] = Some(pair);
+        i += 1;
     }
 
     let finalized = out
@@ -1016,6 +1069,8 @@ async fn execute_one_tool(
     headless: bool,
     hooks: &mut TurnHooks,
 ) -> Result<String, String> {
+    check_runtime_tool_allowed(ctx, name)?;
+
     if LspManager::is_lsp_tool(name) {
         let approve_cb = hooks
             .approve
@@ -1134,10 +1189,11 @@ async fn execute_one_tool(
             .and_then(|v| v.as_str())
             .ok_or_else(|| "missing arg task".to_string())?
             .to_string();
-        let ro = effective_args
-            .get("readOnly")
-            .and_then(|v| v.as_bool())
-            .unwrap_or(false);
+        let ro = ctx.read_only
+            || effective_args
+                .get("readOnly")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
         let model = effective_args
             .get("model")
             .and_then(|v| v.as_str())
@@ -1181,39 +1237,82 @@ async fn execute_one_tool(
     }
 
     if name == "todo_write" {
-        let res = tools::execute_with_session_rules(
+        let (policy_label, effective_args, pre_ctx) = tools::preflight_hooks_and_policy(
             &ctx.workspace,
+            &ctx.session_policy_rules,
             name,
             args,
-            ctx.auto_approve,
             headless,
-            &ctx.session_policy_rules,
+            ctx.auto_approve,
+            crate::policy_cmd::tool_requires_approval(name),
             None,
+        )
+        .await?;
+        let res = tools::execute_inner(
+            &ctx.workspace,
+            name,
+            &effective_args,
+            ctx.auto_approve,
             &mut ctx.pending_edits,
             Some(&ctx.mcp),
         )
+        .await;
+        let out = tools::finish_hooked_tool(
+            &ctx.workspace,
+            name,
+            &effective_args,
+            &policy_label,
+            pre_ctx,
+            res,
+        )
         .await?;
-        if let Ok(items) = tools::parse_todo_items(args) {
+        if let Ok(items) = tools::parse_todo_items(&effective_args) {
             ctx.plan_items = items.clone();
             if let Some(cb) = hooks.on_plan.as_mut() {
                 cb(&items);
             }
         }
-        return Ok(res);
+        return Ok(out);
     }
 
     if name == "ask_user" {
         if !headless {
             if let Some(cb) = hooks.on_ask_user.as_mut() {
-                let q = args.get("question").and_then(|v| v.as_str()).unwrap_or("");
-                let opts: Vec<String> = args
+                let (policy_label, effective_args, pre_ctx) = tools::preflight_hooks_and_policy(
+                    &ctx.workspace,
+                    &ctx.session_policy_rules,
+                    name,
+                    args,
+                    headless,
+                    ctx.auto_approve,
+                    crate::policy_cmd::tool_requires_approval(name),
+                    None,
+                )
+                .await?;
+                let q = effective_args
+                    .get("question")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("");
+                let opts: Vec<String> = effective_args
                     .get("options")
                     .and_then(|v| v.as_array())
                     .map(|a| a.iter().filter_map(|v| v.as_str().map(str::to_string)).collect())
                     .unwrap_or_default();
-                if let Some(answer) = cb(q, &opts) {
-                    return Ok(format!("User answer: {answer}\n"));
-                }
+                let res = match cb(q, &opts) {
+                    Some(answer) => Ok(format!("User answer: {answer}\n")),
+                    None => Ok(format!(
+                        "[ask_user: dismissed] User dismissed prompt \"{q}\". Proceed carefully using repository conventions and state assumptions clearly.\n"
+                    )),
+                };
+                return tools::finish_hooked_tool(
+                    &ctx.workspace,
+                    name,
+                    &effective_args,
+                    &policy_label,
+                    pre_ctx,
+                    res,
+                )
+                .await;
             }
         }
     }

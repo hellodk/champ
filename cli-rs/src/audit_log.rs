@@ -1,5 +1,7 @@
 //! Hash-chained append-only audit trail for native CLI tool use (`.champ/audit.jsonl`).
 
+use std::fs::{File, OpenOptions};
+use std::io::{BufRead, BufReader, Seek, SeekFrom};
 use std::path::Path;
 use std::sync::Mutex;
 
@@ -25,31 +27,75 @@ fn entry_hash(
     prev_hash: &str,
     duration_ms: Option<u64>,
 ) -> String {
-    let payload = format!(
-        "{at}|{kind}|{tool}|{policy}|{outcome}|{}|{prev_hash}|{}",
-        detail.unwrap_or(""),
-        duration_ms.map(|d| d.to_string()).unwrap_or_default()
-    );
-    sha256_hex(payload.as_bytes())
+    // Canonical JSON array avoids delimiter collisions and preserves Option<str> distinction.
+    let canonical = json!([at, kind, tool, policy, outcome, detail, prev_hash, duration_ms]);
+    sha256_hex(canonical.to_string().as_bytes())
 }
 
-fn last_audit_hash(path: &Path) -> String {
-    let Ok(text) = std::fs::read_to_string(path) else {
-        return GENESIS_HASH.to_string();
-    };
-    for line in text.lines().rev() {
-        let trimmed = line.trim();
-        if trimmed.is_empty() {
-            continue;
+#[cfg(unix)]
+struct AuditFileLock(File);
+
+#[cfg(unix)]
+impl AuditFileLock {
+    fn acquire(dir: &Path) -> Option<Self> {
+        use std::os::unix::io::AsRawFd;
+        let lock_path = dir.join(".audit.lock");
+        let f = OpenOptions::new()
+            .create(true)
+            .read(true)
+            .write(true)
+            .open(lock_path)
+            .ok()?;
+        unsafe {
+            libc::flock(f.as_raw_fd(), libc::LOCK_EX);
         }
-        if let Ok(v) = serde_json::from_str::<serde_json::Value>(trimmed) {
-            if let Some(h) = v.get("hash").and_then(|x| x.as_str()) {
-                return h.to_string();
-            }
-            return sha256_hex(trimmed.as_bytes());
+        Some(Self(f))
+    }
+}
+
+#[cfg(unix)]
+impl Drop for AuditFileLock {
+    fn drop(&mut self) {
+        use std::os::unix::io::AsRawFd;
+        unsafe {
+            libc::flock(self.0.as_raw_fd(), libc::LOCK_UN);
         }
     }
-    GENESIS_HASH.to_string()
+}
+
+fn read_last_non_empty_line(path: &Path) -> Option<String> {
+    let f = File::open(path).ok()?;
+    let len = f.metadata().ok()?.len();
+    if len == 0 {
+        return None;
+    }
+    let tail_window = len.min(64 * 1024);
+    let mut reader = BufReader::new(f);
+    if reader.seek(SeekFrom::End(-(tail_window as i64))).is_err() {
+        return None;
+    }
+    let mut last: Option<String> = None;
+    for line in reader.lines().map_while(Result::ok) {
+        let t = line.trim();
+        if !t.is_empty() {
+            last = Some(t.to_string());
+        }
+    }
+    last
+}
+
+fn last_audit_hash(path: &Path) -> Result<String, &'static str> {
+    let Some(last) = read_last_non_empty_line(path) else {
+        return Ok(GENESIS_HASH.to_string());
+    };
+    let Ok(v) = serde_json::from_str::<serde_json::Value>(&last) else {
+        return Err("corrupt trailing audit line");
+    };
+    if let Some(h) = v.get("hash").and_then(|x| x.as_str()) {
+        Ok(h.to_string())
+    } else {
+        Ok(sha256_hex(last.as_bytes()))
+    }
 }
 
 pub fn record_tool(
@@ -72,11 +118,24 @@ pub fn record_tool_with_duration(
 ) {
     let _guard = AUDIT_WRITE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let dir = workspace.join(".champ");
-    let _ = std::fs::create_dir_all(&dir);
+    if let Err(e) = std::fs::create_dir_all(&dir) {
+        eprintln!("champ: audit dir error: {e}");
+        return;
+    }
+    #[cfg(unix)]
+    let _file_lock = AuditFileLock::acquire(&dir);
     let path = dir.join("audit.jsonl");
     let at = chrono_lite_iso();
     let scrubbed = detail.map(crate::security::scrub_secrets_in_text);
-    let prev_hash = last_audit_hash(&path);
+    let prev_hash = match last_audit_hash(&path) {
+        Ok(h) => h,
+        Err(reason) => {
+            eprintln!("champ: audit chain warning ({reason}); anchoring on file tail digest");
+            read_last_non_empty_line(&path)
+                .map(|s| sha256_hex(s.as_bytes()))
+                .unwrap_or_else(|| GENESIS_HASH.to_string())
+        }
+    };
     let hash = entry_hash(
         &at,
         "tool",
@@ -100,7 +159,9 @@ pub fn record_tool_with_duration(
     if let Some(ms) = duration_ms {
         line["durationMs"] = json!(ms);
     }
-    let _ = crate::security::append_line_no_symlink(&path, &line.to_string());
+    if let Err(e) = crate::security::append_line_no_symlink(&path, &line.to_string()) {
+        eprintln!("champ: audit write failed: {e}");
+    }
 }
 
 #[derive(Debug, Clone)]

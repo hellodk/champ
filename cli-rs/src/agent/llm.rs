@@ -326,13 +326,22 @@ pub fn parse_openai_json(
                 .collect()
         })
         .unwrap_or_default();
-    let usage = body.get("usage").map(|u| TokenUsage {
-        prompt_tokens: u.get("prompt_tokens").and_then(|v| v.as_u64()).unwrap_or(0),
-        completion_tokens: u
+    let usage = body.get("usage").map(|u| {
+        let prompt_tokens = u.get("prompt_tokens").and_then(|v| v.as_u64()).unwrap_or(0);
+        let completion_tokens = u
             .get("completion_tokens")
             .and_then(|v| v.as_u64())
-            .unwrap_or(0),
-        total_tokens: u.get("total_tokens").and_then(|v| v.as_u64()).unwrap_or(0),
+            .unwrap_or(0);
+        let raw_total = u.get("total_tokens").and_then(|v| v.as_u64()).unwrap_or(0);
+        TokenUsage {
+            prompt_tokens,
+            completion_tokens,
+            total_tokens: if raw_total > 0 {
+                raw_total
+            } else {
+                prompt_tokens + completion_tokens
+            },
+        }
     });
     Ok(LlmTurnResponse {
         content,
@@ -384,13 +393,20 @@ async fn parse_openai_sse(
                 continue;
             };
             if let Some(u) = ev.get("usage").filter(|v| v.is_object()) {
+                let prompt_tokens = u.get("prompt_tokens").and_then(|v| v.as_u64()).unwrap_or(0);
+                let completion_tokens = u
+                    .get("completion_tokens")
+                    .and_then(|v| v.as_u64())
+                    .unwrap_or(0);
+                let raw_total = u.get("total_tokens").and_then(|v| v.as_u64()).unwrap_or(0);
                 usage = Some(TokenUsage {
-                    prompt_tokens: u.get("prompt_tokens").and_then(|v| v.as_u64()).unwrap_or(0),
-                    completion_tokens: u
-                        .get("completion_tokens")
-                        .and_then(|v| v.as_u64())
-                        .unwrap_or(0),
-                    total_tokens: u.get("total_tokens").and_then(|v| v.as_u64()).unwrap_or(0),
+                    prompt_tokens,
+                    completion_tokens,
+                    total_tokens: if raw_total > 0 {
+                        raw_total
+                    } else {
+                        prompt_tokens + completion_tokens
+                    },
                 });
             }
             let Some(choice) = ev
