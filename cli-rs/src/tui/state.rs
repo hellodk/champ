@@ -102,7 +102,7 @@ pub struct TranscriptItem {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum OverlayModal {
     None,
-    ModelPicker { cursor: usize },
+    ModelPicker { cursor: usize, filter: String },
     Settings { cursor: usize },
     Integrations,
     Sessions { cursor: usize },
@@ -137,6 +137,15 @@ pub struct PendingApprovalState {
     pub reply: mpsc::Sender<bool>,
 }
 
+#[derive(Debug)]
+pub struct PendingQuestionState {
+    pub question: String,
+    pub options: Vec<String>,
+    pub reply: mpsc::Sender<Option<String>>,
+    pub answer: String,
+    pub cursor: usize,
+}
+
 pub enum WorkerEvent {
     Delta(String),
     Reasoning(String),
@@ -164,6 +173,7 @@ pub enum WorkerEvent {
     },
     TurnFinished {
         ok: bool,
+        cancelled: bool,
         message: String,
         provider: String,
         model: String,
@@ -172,12 +182,27 @@ pub enum WorkerEvent {
         mode_label: String,
         route_label: String,
     },
+    SlashFinished {
+        provider: String,
+        model: String,
+        context_window: usize,
+        tokens_est: usize,
+        mode_label: String,
+        route_label: String,
+    },
+    IntegrationsSync {
+        mcp_summary: String,
+        lsp_summary: String,
+        mcp_details: Vec<String>,
+        lsp_details: Vec<String>,
+    },
     Info(String),
 }
 
 pub enum WorkerCmd {
     Prompt(String),
     Slash(String),
+    SyncIntegrations,
     RunSetup,
     Quit,
 }
@@ -291,6 +316,81 @@ pub fn truncate_chars(s: &str, max_chars: usize) -> String {
     out
 }
 
+pub fn tail_chars(s: &str, max_chars: usize) -> String {
+    if max_chars == 0 {
+        return String::new();
+    }
+    let count = s.chars().count();
+    if count <= max_chars {
+        return s.to_string();
+    }
+    let skip = count.saturating_sub(max_chars.saturating_sub(1));
+    let mut out = String::from("…");
+    out.extend(s.chars().skip(skip));
+    out
+}
+
+pub fn format_mcp_summary(statuses: &[crate::mcp_client::McpServerStatus]) -> String {
+    if statuses.is_empty() {
+        return "0 configured".into();
+    }
+    let connected = statuses.iter().filter(|s| s.connected).count();
+    let errs = statuses.iter().filter(|s| s.error.is_some()).count();
+    if errs > 0 {
+        format!("{connected}/{} connected ({errs} err)", statuses.len())
+    } else {
+        format!("{connected}/{} connected", statuses.len())
+    }
+}
+
+pub fn format_mcp_details(statuses: &[crate::mcp_client::McpServerStatus]) -> Vec<String> {
+    statuses
+        .iter()
+        .map(|s| {
+            let state = if s.connected { "connected" } else { "disconnected" };
+            let err = s
+                .error
+                .as_deref()
+                .map(|e| format!(" — err: {e}"))
+                .unwrap_or_default();
+            format!("{} [{}] {state} ({} tools){err}", s.name, s.transport, s.tool_count)
+        })
+        .collect()
+}
+
+pub fn format_lsp_summary(statuses: &[crate::lsp_manager::LspServerStatus]) -> String {
+    if statuses.is_empty() {
+        return "0 configured".into();
+    }
+    let running = statuses.iter().filter(|s| s.running).count();
+    let errs = statuses.iter().filter(|s| s.error.is_some()).count();
+    if errs > 0 {
+        format!("{running}/{} running ({errs} err)", statuses.len())
+    } else {
+        format!("{running}/{} running", statuses.len())
+    }
+}
+
+pub fn format_lsp_details(statuses: &[crate::lsp_manager::LspServerStatus]) -> Vec<String> {
+    statuses
+        .iter()
+        .map(|s| {
+            let state = if s.running { "running" } else { "idle" };
+            let diags = if s.diagnostics_files > 0 {
+                format!(" [{} diag files]", s.diagnostics_files)
+            } else {
+                String::new()
+            };
+            let err = s
+                .error
+                .as_deref()
+                .map(|e| format!(" — err: {e}"))
+                .unwrap_or_default();
+            format!("{} ({}) {state}{diags}{err}", s.id, s.command)
+        })
+        .collect()
+}
+
 pub struct TuiState {
     pub workspace: PathBuf,
     pub workspace_label: String,
@@ -306,9 +406,14 @@ pub struct TuiState {
     pub tokens_est: usize,
     pub mcp_summary: String,
     pub lsp_summary: String,
+    pub mcp_details: Vec<String>,
+    pub lsp_details: Vec<String>,
     pub theme: TuiTheme,
     pub input: String,
     pub cursor_pos: usize,
+    pub prompt_history: Vec<String>,
+    pub history_index: Option<usize>,
+    pub history_draft: String,
     pub scroll_from_bottom: u16,
     pub transcript: Vec<TranscriptItem>,
     pub streaming_buf: String,
@@ -323,9 +428,10 @@ pub struct TuiState {
     pub pending_tool_paths: HashMap<String, String>,
     pub expanded_tool: Option<usize>,
     pub next_tool_card_id: u64,
-    pub pending_question: Option<(String, Vec<String>, mpsc::Sender<Option<String>>)>,
+    pub pending_question: Option<PendingQuestionState>,
     pub session_always_approve: bool,
     pub session_allowed_tools: HashSet<String>,
+    pub persistent_allowed_tools: HashSet<String>,
     pub should_quit: bool,
     pub available_models: Vec<String>,
     pub model_infos: Vec<ModelChoiceInfo>,
@@ -384,8 +490,8 @@ impl TuiState {
         let available_files = scan_workspace_pick_files(workspace);
 
         let mcp_statuses = ctx.mcp.statuses();
-        let mcp_ok = mcp_statuses.iter().filter(|s| s.connected).count();
-        let mcp_summary = format!("{mcp_ok}/{} connected", mcp_statuses.len());
+        let mcp_summary = format_mcp_summary(&mcp_statuses);
+        let mcp_details = format_mcp_details(&mcp_statuses);
 
         let mode_label = if ctx.read_only {
             "read-only"
@@ -426,14 +532,19 @@ impl TuiState {
             context_window: ctx.endpoint.capabilities.context_window,
             tokens_est,
             mcp_summary,
-            lsp_summary: "lazy".into(),
+            lsp_summary: "syncing…".into(),
+            mcp_details,
+            lsp_details: Vec::new(),
             theme,
             input: String::new(),
             cursor_pos: 0,
+            prompt_history: Vec::new(),
+            history_index: None,
+            history_draft: String::new(),
             scroll_from_bottom: 0,
             transcript: vec![TranscriptItem {
                 kind: TranscriptKind::System,
-                text: "Champ native Rust TUI ready. Type a task, or /help, /model, /settings, /mcp, /plan, /details, /rewind, /quit.".into(),
+                text: "Champ native Rust TUI ready. Type a task, or /help, /model, /settings, /mcp, /lsp, /plan, /details, /rewind, /quit.".into(),
             }],
             streaming_buf: String::new(),
             reasoning_buf: String::new(),
@@ -454,6 +565,7 @@ impl TuiState {
             pending_question: None,
             session_always_approve: false,
             session_allowed_tools: HashSet::new(),
+            persistent_allowed_tools: HashSet::new(),
             should_quit: false,
             available_models: models,
             model_infos,
@@ -465,7 +577,7 @@ impl TuiState {
             changed_files: Vec::new(),
         };
         for tool in crate::allowlist::load_tools(workspace) {
-            s.session_allowed_tools.insert(tool);
+            s.persistent_allowed_tools.insert(tool);
         }
         s
     }
@@ -475,8 +587,10 @@ impl TuiState {
             ("/help".into(), "Show commands & keybindings".into()),
             ("/model".into(), "Switch model mid-session".into()),
             ("/mode".into(), "Set permission profile".into()),
+            ("/settings".into(), "Open settings & theme".into()),
             ("/compact".into(), "Compact context window".into()),
             ("/session".into(), "Load or list sessions".into()),
+            ("/sessions".into(), "Browse & resume sessions".into()),
             ("/rewind".into(), "Restore last file + message checkpoint".into()),
             ("/plan".into(), "Inspect current task plan".into()),
             ("/details".into(), "Show workspace runtime context".into()),
@@ -524,7 +638,7 @@ impl TuiState {
     }
 
     pub fn active_autocomplete(&self) -> Vec<String> {
-        if self.input.starts_with('/') && !self.input.contains(' ') {
+        if self.input.starts_with('/') && !self.input.chars().any(char::is_whitespace) {
             return self
                 .list_slash_commands(&self.input)
                 .into_iter()
@@ -532,7 +646,12 @@ impl TuiState {
                 .map(|(c, d)| format!("{c}  — {d}"))
                 .collect();
         }
-        if let Some(last_tok) = self.input[..self.cursor_pos].split_whitespace().last() {
+        let prefix = &self.input[..self.cursor_pos.min(self.input.len())];
+        if !prefix.is_empty() && !prefix.chars().last().is_some_and(char::is_whitespace) {
+            let last_tok = prefix
+                .rsplit_once(char::is_whitespace)
+                .map(|(_, tok)| tok)
+                .unwrap_or(prefix);
             if last_tok.starts_with('@') {
                 return self.list_at_suggestions(last_tok);
             }
@@ -540,8 +659,62 @@ impl TuiState {
         Vec::new()
     }
 
+    pub fn clamp_autocomplete_cursor(&mut self) {
+        let len = self.active_autocomplete().len();
+        if len == 0 {
+            self.autocomplete_cursor = 0;
+        } else {
+            self.autocomplete_cursor = self.autocomplete_cursor.min(len - 1);
+        }
+    }
+
+    pub fn filtered_model_infos(&self, filter: &str) -> Vec<&ModelChoiceInfo> {
+        let q = filter.trim().to_ascii_lowercase();
+        if q.is_empty() {
+            return self.model_infos.iter().collect();
+        }
+        self.model_infos
+            .iter()
+            .filter(|info| {
+                info.detail_id.to_ascii_lowercase().contains(&q)
+                    || info.provider.to_ascii_lowercase().contains(&q)
+                    || info.model.to_ascii_lowercase().contains(&q)
+                    || info.display.to_ascii_lowercase().contains(&q)
+            })
+            .collect()
+    }
+
+    pub fn is_active_model(&self, info: &ModelChoiceInfo) -> bool {
+        info.model == self.model_label && info.provider == self.provider_label
+    }
+
+    pub fn refresh_sessions(&mut self) {
+        self.available_sessions = crate::session::list_sessions(&self.workspace)
+            .unwrap_or_default()
+            .into_iter()
+            .map(|s| SessionRow {
+                label: format!("{} · {} msgs", truncate_chars(&s.id, 12), s.messages),
+                id: s.id,
+                messages: s.messages,
+            })
+            .collect();
+    }
+
+    pub fn clear_conversation(&mut self) {
+        self.transcript.clear();
+        self.streaming_buf.clear();
+        self.reasoning_buf.clear();
+        self.tool_records.clear();
+        self.tool_id_map.clear();
+        self.pending_tool_paths.clear();
+        self.expanded_tool = None;
+        self.plan_items.clear();
+        self.changed_files.clear();
+        self.scroll_from_bottom = 0;
+    }
+
     pub fn apply_selected_autocomplete(&mut self) -> bool {
-        if self.input.starts_with('/') && !self.input.contains(' ') {
+        if self.input.starts_with('/') && !self.input.chars().any(char::is_whitespace) {
             let matches = self.list_slash_commands(&self.input);
             let Some((cmd, _)) =
                 matches.get(self.autocomplete_cursor.min(matches.len().saturating_sub(1)))
@@ -553,7 +726,7 @@ impl TuiState {
             self.autocomplete_cursor = 0;
             return true;
         }
-        let prefix_slice = &self.input[..self.cursor_pos];
+        let prefix_slice = &self.input[..self.cursor_pos.min(self.input.len())];
         if let Some(at_pos) = prefix_slice.rfind('@') {
             let valid_boundary = at_pos == 0
                 || prefix_slice[..at_pos]
@@ -689,7 +862,9 @@ impl TuiState {
             WorkerEvent::ApprovalRequest { request, reply } => {
                 let tool_name = request.tool_name.clone();
                 if request.allow_session_cache
-                    && (self.session_always_approve || self.session_allowed_tools.contains(&tool_name))
+                    && (self.session_always_approve
+                        || self.session_allowed_tools.contains(&tool_name)
+                        || self.persistent_allowed_tools.contains(&tool_name))
                 {
                     let _ = reply.send(true);
                 } else {
@@ -701,10 +876,17 @@ impl TuiState {
                 options,
                 reply,
             } => {
-                self.pending_question = Some((question, options, reply));
+                self.pending_question = Some(PendingQuestionState {
+                    question,
+                    options,
+                    reply,
+                    answer: String::new(),
+                    cursor: 0,
+                });
             }
             WorkerEvent::TurnFinished {
                 ok,
+                cancelled,
                 message,
                 provider,
                 model,
@@ -713,18 +895,19 @@ impl TuiState {
                 mode_label,
                 route_label,
             } => {
-                if !self.streaming_buf.is_empty() {
+                let had_streamed = !self.streaming_buf.is_empty();
+                if had_streamed {
                     let buf = std::mem::take(&mut self.streaming_buf);
                     self.push_item(TranscriptKind::Assistant, buf);
-                } else if !message.is_empty() {
-                    self.push_item(
-                        if ok {
-                            TranscriptKind::Assistant
-                        } else {
-                            TranscriptKind::Error
-                        },
-                        message,
-                    );
+                }
+                if !message.is_empty() {
+                    if cancelled {
+                        self.push_item(TranscriptKind::System, message);
+                    } else if !ok {
+                        self.push_item(TranscriptKind::Error, message);
+                    } else if !had_streamed {
+                        self.push_item(TranscriptKind::Assistant, message);
+                    }
                 }
                 self.reasoning_buf.clear();
                 self.busy = false;
@@ -739,6 +922,38 @@ impl TuiState {
                 let (dot, _) = doctor_dot_label(&self.workspace);
                 self.doctor_dot = dot;
                 self.index_label = index_status_label(&self.workspace);
+            }
+            WorkerEvent::SlashFinished {
+                provider,
+                model,
+                context_window,
+                tokens_est,
+                mode_label,
+                route_label,
+            } => {
+                self.provider_label = provider;
+                self.model_label = model;
+                self.context_window = context_window;
+                self.tokens_est = tokens_est;
+                self.mode_label = mode_label;
+                if !route_label.is_empty() {
+                    self.route_label = route_label;
+                }
+                let (dot, _) = doctor_dot_label(&self.workspace);
+                self.doctor_dot = dot;
+                self.index_label = index_status_label(&self.workspace);
+                self.refresh_sessions();
+            }
+            WorkerEvent::IntegrationsSync {
+                mcp_summary,
+                lsp_summary,
+                mcp_details,
+                lsp_details,
+            } => {
+                self.mcp_summary = mcp_summary;
+                self.lsp_summary = lsp_summary;
+                self.mcp_details = mcp_details;
+                self.lsp_details = lsp_details;
             }
             WorkerEvent::Info(msg) => {
                 self.push_item(TranscriptKind::System, msg);
