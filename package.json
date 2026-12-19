@@ -421,7 +421,7 @@
     "@testing-library/preact": "^3.2.4",
     "@types/js-yaml": "^4.0.9",
     "@types/node": "^20.11.0",
-    "@types/react": "18.3.31",
+    "@types/react": "19.3.4",
     "@types/vscode": "^1.95.0",
     "@typescript-eslint/eslint-plugin": "^8.0.0",
     "@typescript-eslint/parser": "^8.0.0",
@@ -459,7 +459,7 @@
     "marked": "18.3.0",
     "openai": "^4.77.0",
     "preact": "^10.29.1",
-    "react": "18.3.1",
+    "react": "19.3.1",
     "tiktoken": "^1.0.0"
   },
   "peerDependencies": {
