@@ -2,11 +2,14 @@
 
 use std::collections::HashMap;
 use std::fs;
+use std::future::Future;
 use std::io::{self, BufRead, Write as IoWrite};
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
+use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
+use std::task::{Context, Poll};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use bytes::Bytes;
@@ -15,12 +18,13 @@ use hyper::body::{Frame, Incoming};
 use hyper::server::conn::http1;
 use hyper::service::service_fn;
 use hyper::{Method, Request, Response, StatusCode};
-use hyper_util::rt::TokioIo;
+use hyper_util::rt::{TokioIo, TokioTimer};
 use reqwest::Client;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
+use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::net::TcpListener;
-use tokio::sync::{broadcast, Mutex};
+use tokio::sync::{broadcast, Mutex, Semaphore};
 
 use crate::agent::llm::list_configured_models;
 use crate::agent::{self, AgentRuntimeContext, TurnHooks};
@@ -44,6 +48,13 @@ pub struct TeamRunRecord {
 struct SessionSlot {
     ctx: Arc<Mutex<AgentRuntimeContext>>,
     abort: Arc<AtomicBool>,
+    last_used: AtomicU64,
+}
+
+enum SessionLookupErr {
+    InvalidId(String),
+    Saturated(String),
+    Internal(String),
 }
 
 pub struct ServerState {
@@ -51,6 +62,9 @@ pub struct ServerState {
     flags: Flags,
     token: String,
     sessions: Mutex<HashMap<String, Arc<SessionSlot>>>,
+    session_seq: AtomicU64,
+    max_sessions: usize,
+    max_active_runs: usize,
     runs: Mutex<HashMap<String, TeamRunRecord>>,
     run_aborts: Mutex<HashMap<String, Arc<AtomicBool>>>,
     run_seq: AtomicU64,
@@ -58,6 +72,22 @@ pub struct ServerState {
     turns_total: AtomicU64,
     errors_total: AtomicU64,
     event_tx: broadcast::Sender<String>,
+}
+
+pub fn is_valid_http_session_id(id: &str) -> bool {
+    !id.is_empty()
+        && id.len() <= MAX_SESSION_ID_LEN
+        && !id.contains("..")
+        && crate::session::is_valid_session_id(id)
+}
+
+fn server_auto_approve(flags: &Flags) -> bool {
+    if agent::permission_read_only(flags) {
+        return false;
+    }
+    flags.yes
+        || flags.permission_profile.as_deref() == Some("autonomous")
+        || std::env::var("CHAMP_PERMISSION_PROFILE").ok().as_deref() == Some("autonomous")
 }
 
 impl ServerState {
@@ -68,6 +98,9 @@ impl ServerState {
             flags: flags.clone(),
             token,
             sessions: Mutex::new(HashMap::new()),
+            session_seq: AtomicU64::new(0),
+            max_sessions: MAX_SERVER_SESSIONS,
+            max_active_runs: MAX_ACTIVE_TEAM_RUNS,
             runs: Mutex::new(HashMap::new()),
             run_aborts: Mutex::new(HashMap::new()),
             run_seq: AtomicU64::new(0),
@@ -78,36 +111,85 @@ impl ServerState {
         }
     }
 
-    async fn get_or_create_session(&self, id: &str) -> Result<Arc<SessionSlot>, String> {
+    pub fn with_limits(mut self, max_sessions: usize, max_active_runs: usize) -> Self {
+        self.max_sessions = max_sessions.max(1);
+        self.max_active_runs = max_active_runs.max(1);
+        self
+    }
+
+    pub fn flags(&self) -> &Flags {
+        &self.flags
+    }
+
+    pub async fn session_count(&self) -> usize {
+        self.sessions.lock().await.len()
+    }
+
+    pub async fn has_session(&self, id: &str) -> bool {
+        self.sessions.lock().await.contains_key(id)
+    }
+
+    async fn get_or_create_session(&self, id: &str) -> Result<Arc<SessionSlot>, SessionLookupErr> {
+        if !is_valid_http_session_id(id) {
+            return Err(SessionLookupErr::InvalidId(format!("invalid session id: {id}")));
+        }
         {
             let guard = self.sessions.lock().await;
             if let Some(s) = guard.get(id) {
+                let seq = self.session_seq.fetch_add(1, Ordering::Relaxed) + 1;
+                s.last_used.store(seq, Ordering::Relaxed);
                 return Ok(Arc::clone(s));
             }
-            if guard.len() >= MAX_SERVER_SESSIONS {
-                return Err("server session limit reached".into());
-            }
         }
-        let ep = agent::resolve_flags_endpoint(&self.flags)?;
+        let ep = agent::resolve_flags_endpoint(&self.flags).map_err(SessionLookupErr::Internal)?;
         let ro = agent::permission_read_only(&self.flags);
-        let auto = self.flags.yes || self.flags.permission_profile.as_deref() == Some("autonomous");
+        let auto = server_auto_approve(&self.flags);
         let mut ctx = AgentRuntimeContext::new(&self.workspace, ep, ro, auto).await;
-        if crate::session::is_valid_session_id(id) {
-            let _ = ctx.load_session(id);
-        }
+        let _ = ctx.load_session(id);
+        let seq = self.session_seq.fetch_add(1, Ordering::Relaxed) + 1;
         let new_slot = Arc::new(SessionSlot {
             ctx: Arc::new(Mutex::new(ctx)),
             abort: Arc::new(AtomicBool::new(false)),
+            last_used: AtomicU64::new(seq),
         });
-        let mut guard = self.sessions.lock().await;
-        if let Some(existing) = guard.get(id) {
-            return Ok(Arc::clone(existing));
+
+        let mut evicted: Vec<Arc<SessionSlot>> = Vec::new();
+        let chosen = {
+            let mut guard = self.sessions.lock().await;
+            if let Some(existing) = guard.get(id) {
+                let hit_seq = self.session_seq.fetch_add(1, Ordering::Relaxed) + 1;
+                existing.last_used.store(hit_seq, Ordering::Relaxed);
+                Arc::clone(existing)
+            } else {
+                while guard.len() >= self.max_sessions {
+                    let victim = guard
+                        .iter()
+                        .filter(|(_, slot)| slot.ctx.try_lock().is_ok())
+                        .min_by_key(|(_, slot)| slot.last_used.load(Ordering::Relaxed))
+                        .map(|(k, _)| k.clone());
+                    let Some(victim_key) = victim else {
+                        drop(guard);
+                        new_slot.ctx.lock().await.shutdown().await;
+                        return Err(SessionLookupErr::Saturated(
+                            "all server session slots are currently busy".into(),
+                        ));
+                    };
+                    if let Some(old_slot) = guard.remove(&victim_key) {
+                        evicted.push(old_slot);
+                    }
+                }
+                guard.insert(id.to_string(), Arc::clone(&new_slot));
+                Arc::clone(&new_slot)
+            }
+        };
+
+        if !Arc::ptr_eq(&chosen, &new_slot) {
+            new_slot.ctx.lock().await.shutdown().await;
         }
-        if guard.len() >= MAX_SERVER_SESSIONS {
-            return Err("server session limit reached".into());
+        for old in evicted {
+            old.ctx.lock().await.shutdown().await;
         }
-        guard.insert(id.to_string(), Arc::clone(&new_slot));
-        Ok(new_slot)
+        Ok(chosen)
     }
 }
 
@@ -146,10 +228,101 @@ pub fn load_or_create_token() -> Result<String, String> {
 
 const MAX_HTTP_BODY: usize = 2 * 1024 * 1024;
 const MAX_SERVER_SESSIONS: usize = 128;
+const MAX_SESSION_ID_LEN: usize = 128;
 const MAX_SERVER_RUNS: usize = 200;
+const MAX_ACTIVE_TEAM_RUNS: usize = 8;
+const MAX_HTTP_CONNECTIONS: usize = 128;
+const HTTP_HEADER_READ_TIMEOUT: Duration = Duration::from_secs(15);
+const HTTP_BODY_READ_TIMEOUT: Duration = Duration::from_secs(30);
+const HTTP_WRITE_TIMEOUT: Duration = Duration::from_secs(30);
+
+struct TimeoutWriteIo<S> {
+    inner: S,
+    write_timeout: Duration,
+    write_deadline: Option<Pin<Box<tokio::time::Sleep>>>,
+}
+
+impl<S> TimeoutWriteIo<S> {
+    fn new(inner: S, write_timeout: Duration) -> Self {
+        Self {
+            inner,
+            write_timeout,
+            write_deadline: None,
+        }
+    }
+}
+
+impl<S: AsyncRead + Unpin> AsyncRead for TimeoutWriteIo<S> {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.inner).poll_read(cx, buf)
+    }
+}
+
+impl<S: AsyncWrite + Unpin> AsyncWrite for TimeoutWriteIo<S> {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        let res = Pin::new(&mut self.inner).poll_write(cx, buf);
+        match res {
+            Poll::Ready(out) => {
+                self.write_deadline = None;
+                Poll::Ready(out)
+            }
+            Poll::Pending => {
+                let timeout = self.write_timeout;
+                let deadline = self
+                    .write_deadline
+                    .get_or_insert_with(|| Box::pin(tokio::time::sleep(timeout)));
+                if deadline.as_mut().poll(cx).is_ready() {
+                    self.write_deadline = None;
+                    return Poll::Ready(Err(io::Error::new(
+                        io::ErrorKind::TimedOut,
+                        "HTTP response write timeout",
+                    )));
+                }
+                Poll::Pending
+            }
+        }
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        let res = Pin::new(&mut self.inner).poll_flush(cx);
+        match res {
+            Poll::Ready(out) => {
+                self.write_deadline = None;
+                Poll::Ready(out)
+            }
+            Poll::Pending => {
+                let timeout = self.write_timeout;
+                let deadline = self
+                    .write_deadline
+                    .get_or_insert_with(|| Box::pin(tokio::time::sleep(timeout)));
+                if deadline.as_mut().poll(cx).is_ready() {
+                    self.write_deadline = None;
+                    return Poll::Ready(Err(io::Error::new(
+                        io::ErrorKind::TimedOut,
+                        "HTTP response flush timeout",
+                    )));
+                }
+                Poll::Pending
+            }
+        }
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.inner).poll_shutdown(cx)
+    }
+}
 
 enum BodyReadErr {
     TooLarge,
+    Timeout,
     BadRequest(String),
 }
 
@@ -159,6 +332,10 @@ impl BodyReadErr {
             Self::TooLarge => json_response(
                 StatusCode::PAYLOAD_TOO_LARGE,
                 json!({ "error": format!("request body exceeds {MAX_HTTP_BODY} bytes") }),
+            ),
+            Self::Timeout => json_response(
+                StatusCode::REQUEST_TIMEOUT,
+                json!({ "error": "request body read timed out" }),
             ),
             Self::BadRequest(msg) => json_response(StatusCode::BAD_REQUEST, json!({ "error": msg })),
         }
@@ -184,7 +361,11 @@ fn text_response(status: StatusCode, content_type: &str, body: String) -> Respon
 
 async fn read_json_body(req: Request<Incoming>) -> Result<Value, BodyReadErr> {
     let limited = http_body_util::Limited::new(req.into_body(), MAX_HTTP_BODY);
-    let bytes = match limited.collect().await {
+    let collected = match tokio::time::timeout(HTTP_BODY_READ_TIMEOUT, limited.collect()).await {
+        Ok(res) => res,
+        Err(_) => return Err(BodyReadErr::Timeout),
+    };
+    let bytes = match collected {
         Ok(c) => c.to_bytes(),
         Err(e) => {
             if e.is::<http_body_util::LengthLimitError>() {
@@ -270,7 +451,44 @@ pub async fn handle_http_request(
 
     if method == Method::GET && path == "/v1/tools" {
         let ro = agent::permission_read_only(&state.flags);
-        let tools = crate::agent::tools::tool_specs(ro, None);
+        let auto = server_auto_approve(&state.flags);
+        let mut mcp = crate::mcp_client::McpManager::connect_workspace_async(&state.workspace).await;
+        let mut tools = crate::agent::tools::tool_specs(ro, Some(&mcp));
+        mcp.shutdown().await;
+        tools.extend(crate::lsp_manager::LspManager::tool_specs());
+        tools.extend(crate::plugins::custom_tool_specs(&state.workspace, ro));
+        if !ro {
+            tools.push(crate::agent::subagents::subagent_tool_spec());
+        }
+        let layers = match crate::policy_cmd::load_policy_layers_struct(&state.workspace, None) {
+            Ok(l) => l,
+            Err(e) => {
+                state.errors_total.fetch_add(1, Ordering::Relaxed);
+                return Ok(json_response(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    json!({ "error": format!("failed to load tool policy: {e}") }),
+                ));
+            }
+        };
+        tools.retain(|spec| {
+            let Some(name) = spec
+                .get("function")
+                .and_then(|f| f.get("name"))
+                .and_then(|n| n.as_str())
+            else {
+                return false;
+            };
+            let eval = crate::policy_cmd::evaluate_effective_tool_policy(
+                &layers,
+                Some(&state.workspace),
+                name,
+                &json!({}),
+                false,
+                false,
+                auto,
+            );
+            eval.decision != "DENY"
+        });
         return Ok(json_response(StatusCode::OK, json!({ "tools": tools })));
     }
 
@@ -288,7 +506,7 @@ pub async fn handle_http_request(
 
     if method == Method::GET && path == "/runs" {
         let mut runs: Vec<TeamRunRecord> = state.runs.lock().await.values().cloned().collect();
-        runs.sort_by(|a, b| b.started_at.cmp(&a.started_at));
+        runs.sort_by_key(|a| std::cmp::Reverse(a.started_at));
         runs.truncate(20);
         return Ok(json_response(StatusCode::OK, json!({ "runs": runs })));
     }
@@ -333,7 +551,27 @@ pub async fn handle_http_request(
             started_at: now_secs(),
             finished_at: None,
         };
+        let abort = Arc::new(AtomicBool::new(false));
+        // Register abort handle before making the run visible or broadcasting `run.started`
+        // so immediate POST /run/{id}/abort calls cannot race and miss cancellation.
+        state
+            .run_aborts
+            .lock()
+            .await
+            .insert(run_id.clone(), Arc::clone(&abort));
         let mut runs_guard = state.runs.lock().await;
+        let active_count = runs_guard
+            .values()
+            .filter(|r| r.status == "running")
+            .count();
+        if active_count >= state.max_active_runs {
+            drop(runs_guard);
+            state.run_aborts.lock().await.remove(&run_id);
+            return Ok(json_response(
+                StatusCode::TOO_MANY_REQUESTS,
+                json!({ "error": "server busy: active team run limit reached" }),
+            ));
+        }
         if runs_guard.len() >= MAX_SERVER_RUNS {
             if let Some(oldest_done) = runs_guard
                 .iter()
@@ -352,15 +590,50 @@ pub async fn handle_http_request(
 
         let st = Arc::clone(&state);
         let rid = run_id.clone();
-        let auto = state.flags.yes || state.flags.permission_profile.as_deref() == Some("autonomous");
+        let auto = server_auto_approve(&state.flags);
         let force_ro = agent::permission_read_only(&state.flags);
-        let abort = Arc::new(AtomicBool::new(false));
-        state
-            .run_aborts
-            .lock()
-            .await
-            .insert(run_id.clone(), Arc::clone(&abort));
         tokio::spawn(async move {
+            struct TeamRunCleanupGuard {
+                state: Arc<ServerState>,
+                run_id: String,
+                armed: bool,
+            }
+            impl Drop for TeamRunCleanupGuard {
+                fn drop(&mut self) {
+                    if !self.armed {
+                        return;
+                    }
+                    let st = Arc::clone(&self.state);
+                    let rid = self.run_id.clone();
+                    if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                        handle.spawn(async move {
+                            st.run_aborts.lock().await.remove(&rid);
+                            let mut runs = st.runs.lock().await;
+                            if let Some(entry) = runs.get_mut(&rid) {
+                                if entry.status == "running" {
+                                    entry.status = "failed".into();
+                                    entry.finished_at = Some(now_secs());
+                                    entry.error = Some("team run task panicked".into());
+                                    let _ = st.event_tx.send(
+                                        json!({
+                                            "type": "run.updated",
+                                            "runId": rid,
+                                            "status": entry.status
+                                        })
+                                        .to_string(),
+                                    );
+                                }
+                            }
+                        });
+                    }
+                }
+            }
+
+            let mut panic_guard = TeamRunCleanupGuard {
+                state: Arc::clone(&st),
+                run_id: rid.clone(),
+                armed: true,
+            };
             let res = crate::team_runner::run_team_with_options(
                 &st.workspace,
                 &team,
@@ -377,14 +650,15 @@ pub async fn handle_http_request(
             let mut runs = st.runs.lock().await;
             if let Some(entry) = runs.get_mut(&rid) {
                 entry.finished_at = Some(now_secs());
+                let was_aborted = abort.load(Ordering::SeqCst);
                 match res {
-                    Ok((code, out, err)) if code == crate::team_runner::EXIT_OK => {
+                    Ok((code, out, err)) if code == crate::team_runner::EXIT_OK && !was_aborted => {
                         entry.status = "completed".into();
                         entry.output = Some(out);
                         let _ = err;
                     }
                     Ok((_, out, err)) => {
-                        entry.status = if abort.load(Ordering::SeqCst) {
+                        entry.status = if was_aborted {
                             "cancelled".into()
                         } else {
                             "failed".into()
@@ -392,7 +666,11 @@ pub async fn handle_http_request(
                         entry.error = Some(if !err.is_empty() { err } else { out });
                     }
                     Err(e) => {
-                        entry.status = "failed".into();
+                        entry.status = if was_aborted {
+                            "cancelled".into()
+                        } else {
+                            "failed".into()
+                        };
                         entry.error = Some(e);
                     }
                 }
@@ -401,6 +679,7 @@ pub async fn handle_http_request(
                         .to_string(),
                 );
             }
+            panic_guard.armed = false;
         });
 
         return Ok(json_response(
@@ -426,10 +705,12 @@ pub async fn handle_http_request(
     if method == Method::GET && path.starts_with("/run/") {
         let rest = path.trim_start_matches("/run/");
         if let Some(run_id) = rest.strip_suffix("/stream") {
-            let rx = state.event_tx.subscribe();
-            let target = run_id.to_string();
-            let initial = state.runs.lock().await.get(&target).cloned();
-            let stream = async_stream_sse(initial, target, rx);
+            let Some(stream) = open_run_sse_stream(Arc::clone(&state), run_id).await else {
+                return Ok(json_response(
+                    StatusCode::NOT_FOUND,
+                    json!({ "error": "run not found" }),
+                ));
+            };
             return Ok(Response::builder()
                 .status(StatusCode::OK)
                 .header("Content-Type", "text/event-stream")
@@ -470,12 +751,24 @@ pub async fn handle_http_request(
             .and_then(|v| v.as_str())
             .unwrap_or("http-default")
             .to_string();
+        if !is_valid_http_session_id(&sid) {
+            return Ok(json_response(
+                StatusCode::BAD_REQUEST,
+                json!({ "error": "invalid sessionId" }),
+            ));
+        }
         return Ok(run_session_prompt(&state, &sid, &message, body.get("model").and_then(|v| v.as_str())).await);
     }
 
     if path.starts_with("/v1/sessions/") {
         let rest = path.trim_start_matches("/v1/sessions/");
         if let Some((sid, action)) = rest.split_once('/') {
+            if !is_valid_http_session_id(sid) {
+                return Ok(json_response(
+                    StatusCode::BAD_REQUEST,
+                    json!({ "error": "invalid session id" }),
+                ));
+            }
             match (method.clone(), action) {
                 (Method::POST, "prompt") => {
                     let body = match read_json_body(req).await {
@@ -510,6 +803,27 @@ pub async fn handle_http_request(
                 }
                 _ => {}
             }
+        } else if method == Method::DELETE {
+            if !is_valid_http_session_id(rest) {
+                return Ok(json_response(
+                    StatusCode::BAD_REQUEST,
+                    json!({ "error": "invalid session id" }),
+                ));
+            }
+            if let Some(slot) = state.sessions.lock().await.remove(rest) {
+                slot.abort.store(true, Ordering::SeqCst);
+                tokio::spawn(async move {
+                    slot.ctx.lock().await.shutdown().await;
+                });
+                return Ok(json_response(
+                    StatusCode::OK,
+                    json!({ "deleted": true, "sessionId": rest }),
+                ));
+            }
+            return Ok(json_response(
+                StatusCode::NOT_FOUND,
+                json!({ "error": "session not found" }),
+            ));
         }
     }
 
@@ -527,7 +841,14 @@ async fn run_session_prompt(
 ) -> Response<BoxBody> {
     let slot = match state.get_or_create_session(session_id).await {
         Ok(s) => s,
-        Err(e) => {
+        Err(SessionLookupErr::InvalidId(e)) => {
+            return json_response(StatusCode::BAD_REQUEST, json!({ "error": e }));
+        }
+        Err(SessionLookupErr::Saturated(e)) => {
+            state.errors_total.fetch_add(1, Ordering::Relaxed);
+            return json_response(StatusCode::TOO_MANY_REQUESTS, json!({ "error": e }));
+        }
+        Err(SessionLookupErr::Internal(e)) => {
             state.errors_total.fetch_add(1, Ordering::Relaxed);
             return json_response(StatusCode::INTERNAL_SERVER_ERROR, json!({ "error": e }));
         }
@@ -559,19 +880,23 @@ async fn run_session_prompt(
     .await
     {
         Ok((text, status)) => {
-            let _ = crate::session_log::append_agent_turn(
-                &ctx.workspace,
-                Some(session_id),
-                &ctx.endpoint.model,
-                prompt,
-                &text,
-            );
+            let cancelled = status == "cancelled" || slot.abort.load(Ordering::SeqCst);
+            if !cancelled {
+                let _ = crate::session_log::append_agent_turn(
+                    &ctx.workspace,
+                    Some(session_id),
+                    &ctx.endpoint.model,
+                    prompt,
+                    &text,
+                );
+            }
             json_response(
                 StatusCode::OK,
                 json!({
                     "ok": true,
                     "sessionId": session_id,
-                    "status": status,
+                    "status": if cancelled { "cancelled" } else { status },
+                    "aborted": cancelled,
                     "model": ctx.endpoint.model,
                     "text": text
                 }),
@@ -584,8 +909,16 @@ async fn run_session_prompt(
     }
 }
 
+pub async fn open_run_sse_stream(state: Arc<ServerState>, run_id: &str) -> Option<BoxBody> {
+    let rx = state.event_tx.subscribe();
+    let target = run_id.to_string();
+    let rec = state.runs.lock().await.get(&target).cloned()?;
+    Some(async_stream_sse(state, rec, target, rx))
+}
+
 fn async_stream_sse(
-    initial: Option<TeamRunRecord>,
+    state: Arc<ServerState>,
+    initial: TeamRunRecord,
     target_run: String,
     rx: broadcast::Receiver<String>,
 ) -> BoxBody {
@@ -593,21 +926,19 @@ fn async_stream_sse(
         (Some(initial), Some(rx)),
         move |(init_opt, rx_opt)| {
             let target = target_run.clone();
+            let st = Arc::clone(&state);
             async move {
-                if let Some(init) = init_opt {
-                    if let Some(rec) = init {
-                        let chunk = format!("data: {}\n\n", json!(rec));
-                        let done = matches!(
-                            rec.status.as_str(),
-                            "completed" | "failed" | "cancelled"
-                        );
-                        let next_rx = if done { None } else { rx_opt };
-                        return Some((
-                            Ok::<_, std::convert::Infallible>(Frame::data(Bytes::from(chunk))),
-                            (None, next_rx),
-                        ));
-                    }
-                    return None;
+                if let Some(rec) = init_opt {
+                    let chunk = format!("data: {}\n\n", json!(rec));
+                    let done = matches!(
+                        rec.status.as_str(),
+                        "completed" | "failed" | "cancelled"
+                    );
+                    let next_rx = if done { None } else { rx_opt };
+                    return Some((
+                        Ok::<_, std::convert::Infallible>(Frame::data(Bytes::from(chunk))),
+                        (None, next_rx),
+                    ));
                 }
                 let mut r = rx_opt?;
                 loop {
@@ -634,7 +965,28 @@ fn async_stream_sse(
                                 }
                             }
                         }
-                        Err(broadcast::error::RecvError::Lagged(_)) => continue,
+                        Err(broadcast::error::RecvError::Lagged(skipped)) => {
+                            let latest = st.runs.lock().await.get(&target).cloned();
+                            let done = latest.as_ref().is_none_or(|rec| {
+                                matches!(
+                                    rec.status.as_str(),
+                                    "completed" | "failed" | "cancelled"
+                                )
+                            });
+                            let payload = json!({
+                                "type": "run.resync",
+                                "runId": target,
+                                "skipped": skipped,
+                                "status": latest.as_ref().map(|rec| rec.status.as_str()).unwrap_or("unknown"),
+                                "run": latest,
+                            });
+                            let chunk = format!("event: resync\ndata: {payload}\n\n");
+                            let next_rx = if done { None } else { Some(r) };
+                            return Some((
+                                Ok(Frame::data(Bytes::from(chunk))),
+                                (None, next_rx),
+                            ));
+                        }
                         Err(broadcast::error::RecvError::Closed) => return None,
                     }
                 }
@@ -651,7 +1003,14 @@ fn now_secs() -> u64 {
         .unwrap_or(0)
 }
 
-pub fn run_server_cli(workspace: &Path, flags: &Flags, argv: &[String]) -> i32 {
+pub struct ServerCliOptions {
+    pub host: String,
+    pub port: u16,
+    pub allow_remote: bool,
+    pub flags: Flags,
+}
+
+pub fn parse_server_cli_options(flags: &Flags, argv: &[String]) -> Result<ServerCliOptions, String> {
     let mut port: u16 = std::env::var("CHAMP_SERVER_PORT")
         .ok()
         .and_then(|s| s.parse().ok())
@@ -660,40 +1019,256 @@ pub fn run_server_cli(workspace: &Path, flags: &Flags, argv: &[String]) -> i32 {
     let mut allow_remote = std::env::var("CHAMP_ALLOW_UNENCRYPTED_REMOTE")
         .ok()
         .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
-    let mut i = 1usize;
-    while i < argv.len() {
-        match argv[i].as_str() {
-            "--port" if i + 1 < argv.len() => {
-                if let Ok(p) = argv[i + 1].parse() {
-                    port = p;
-                }
-                i += 2;
+    let mut effective_flags = flags.clone();
+
+    fn take_opt_val<'a>(argv: &'a [String], i: &mut usize, flag: &str) -> Result<&'a str, String> {
+        if *i + 1 >= argv.len() {
+            return Err(format!("missing value for {flag}"));
+        }
+        *i += 2;
+        Ok(argv[*i - 1].as_str())
+    }
+
+    fn validate_profile(profile: &str) -> Result<String, String> {
+        let p = profile.trim();
+        if !matches!(p, "read-only" | "supervised" | "autonomous") {
+            return Err(format!(
+                "invalid --permission-profile '{p}' (expected read-only, supervised, or autonomous)"
+            ));
+        }
+        Ok(p.to_string())
+    }
+
+    // Locate `"server"` while honoring leading `"champ"` / global flags (e.g. `--cwd /dir server ...`).
+    let mut i = if argv.first().is_some_and(|s| s == "champ") {
+        1
+    } else {
+        0
+    };
+    let mut seen_server = false;
+    while i < argv.len() && !seen_server {
+        let arg = argv[i].as_str();
+        match arg {
+            "server" => {
+                seen_server = true;
+                i += 1;
             }
-            "--host" if i + 1 < argv.len() => {
-                host = argv[i + 1].clone();
-                i += 2;
+            "--cwd" => {
+                let _ = take_opt_val(argv, &mut i, "--cwd")?;
+            }
+            _ if arg.starts_with("--cwd=") => {
+                let val = arg.trim_start_matches("--cwd=").trim();
+                if val.is_empty() {
+                    return Err("missing value for --cwd".into());
+                }
+                i += 1;
+            }
+            "-y" | "--yes" => {
+                effective_flags.yes = true;
+                i += 1;
+            }
+            "--permission-profile" => {
+                let val = take_opt_val(argv, &mut i, "--permission-profile")?;
+                effective_flags.permission_profile = Some(validate_profile(val)?);
+            }
+            _ if arg.starts_with("--permission-profile=") => {
+                let val = arg.trim_start_matches("--permission-profile=");
+                effective_flags.permission_profile = Some(validate_profile(val)?);
+                i += 1;
+            }
+            other => return Err(format!("unknown server option: {other}")),
+        }
+    }
+
+    while i < argv.len() {
+        let arg = argv[i].as_str();
+        match arg {
+            "--port" => {
+                let val = take_opt_val(argv, &mut i, "--port")?;
+                port = val
+                    .parse::<u16>()
+                    .map_err(|e| format!("invalid --port '{val}': {e}"))?;
+            }
+            _ if arg.starts_with("--port=") => {
+                let val = arg.trim_start_matches("--port=").trim();
+                port = val
+                    .parse::<u16>()
+                    .map_err(|e| format!("invalid --port '{val}': {e}"))?;
+                i += 1;
+            }
+            "--host" => {
+                let val = take_opt_val(argv, &mut i, "--host")?.trim();
+                if val.is_empty() {
+                    return Err("missing value for --host".into());
+                }
+                host = val.to_string();
+            }
+            _ if arg.starts_with("--host=") => {
+                let val = arg.trim_start_matches("--host=").trim();
+                if val.is_empty() {
+                    return Err("missing value for --host".into());
+                }
+                host = val.to_string();
+                i += 1;
             }
             "--allow-remote" => {
                 allow_remote = true;
                 i += 1;
             }
-            _ => i += 1,
+            "-y" | "--yes" => {
+                effective_flags.yes = true;
+                i += 1;
+            }
+            "--permission-profile" => {
+                let val = take_opt_val(argv, &mut i, "--permission-profile")?;
+                effective_flags.permission_profile = Some(validate_profile(val)?);
+            }
+            _ if arg.starts_with("--permission-profile=") => {
+                let val = arg.trim_start_matches("--permission-profile=");
+                effective_flags.permission_profile = Some(validate_profile(val)?);
+                i += 1;
+            }
+            "--model" => {
+                let val = take_opt_val(argv, &mut i, "--model")?;
+                effective_flags.model = Some(val.to_string());
+            }
+            _ if arg.starts_with("--model=") => {
+                effective_flags.model = Some(arg.trim_start_matches("--model=").to_string());
+                i += 1;
+            }
+            "--provider" => {
+                let val = take_opt_val(argv, &mut i, "--provider")?;
+                effective_flags.provider = Some(val.to_string());
+            }
+            _ if arg.starts_with("--provider=") => {
+                effective_flags.provider = Some(arg.trim_start_matches("--provider=").to_string());
+                i += 1;
+            }
+            "--base-url" => {
+                let val = take_opt_val(argv, &mut i, "--base-url")?;
+                effective_flags.base_url = Some(val.to_string());
+            }
+            _ if arg.starts_with("--base-url=") => {
+                effective_flags.base_url = Some(arg.trim_start_matches("--base-url=").to_string());
+                i += 1;
+            }
+            "--api-key" => {
+                let val = take_opt_val(argv, &mut i, "--api-key")?;
+                effective_flags.api_key = Some(val.to_string());
+            }
+            _ if arg.starts_with("--api-key=") => {
+                effective_flags.api_key = Some(arg.trim_start_matches("--api-key=").to_string());
+                i += 1;
+            }
+            "--max-iter" => {
+                let val = take_opt_val(argv, &mut i, "--max-iter")?;
+                let parsed = val
+                    .parse::<u32>()
+                    .map_err(|e| format!("invalid --max-iter '{val}': {e}"))?;
+                effective_flags.max_iterations = Some(parsed);
+            }
+            _ if arg.starts_with("--max-iter=") => {
+                let val = arg.trim_start_matches("--max-iter=").trim();
+                let parsed = val
+                    .parse::<u32>()
+                    .map_err(|e| format!("invalid --max-iter '{val}': {e}"))?;
+                effective_flags.max_iterations = Some(parsed);
+                i += 1;
+            }
+            "--cwd" => {
+                let _ = take_opt_val(argv, &mut i, "--cwd")?;
+            }
+            _ if arg.starts_with("--cwd=") => {
+                let val = arg.trim_start_matches("--cwd=").trim();
+                if val.is_empty() {
+                    return Err("missing value for --cwd".into());
+                }
+                i += 1;
+            }
+            other => return Err(format!("unknown server option: {other}")),
         }
     }
+    Ok(ServerCliOptions {
+        host,
+        port,
+        allow_remote,
+        flags: effective_flags,
+    })
+}
 
-    let addr: SocketAddr = match format!("{host}:{port}").parse() {
-        Ok(a) => a,
-        Err(e) => {
-            eprintln!("champ server: invalid bind address {host}:{port}: {e}");
-            return 1;
+pub async fn resolve_bind_addr(
+    host: &str,
+    port: u16,
+    allow_remote: bool,
+) -> Result<SocketAddr, String> {
+    let trimmed = host.trim();
+    let bare = trimmed
+        .strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+        .unwrap_or(trimmed);
+    if bare.is_empty() {
+        return Err("bind host cannot be empty".into());
+    }
+    let addrs: Vec<SocketAddr> = if let Ok(ip) = bare.parse::<std::net::IpAddr>() {
+        vec![SocketAddr::new(ip, port)]
+    } else {
+        match tokio::net::lookup_host((bare, port)).await {
+            Ok(iter) => iter.collect(),
+            Err(_) if bare.eq_ignore_ascii_case("localhost") => {
+                vec![SocketAddr::new(
+                    std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
+                    port,
+                )]
+            }
+            Err(e) => return Err(format!("invalid bind address {host}:{port}: {e}")),
         }
     };
-    if !addr.ip().is_loopback() && !allow_remote {
-        eprintln!(
-            "champ server: refusing cleartext bind on non-loopback {addr} without CHAMP_ALLOW_UNENCRYPTED_REMOTE=1"
-        );
-        return 1;
+    if addrs.is_empty() {
+        return Err(format!(
+            "bind address {host}:{port} resolved to no addresses"
+        ));
     }
+    let chosen = addrs
+        .iter()
+        .copied()
+        .find(|a| a.is_ipv4() && a.ip().is_loopback())
+        .or_else(|| addrs.iter().copied().find(|a| a.ip().is_loopback()))
+        .unwrap_or(addrs[0]);
+    if !chosen.ip().is_loopback() && !allow_remote {
+        return Err(format!(
+            "refusing cleartext bind on non-loopback {chosen} without CHAMP_ALLOW_UNENCRYPTED_REMOTE=1"
+        ));
+    }
+    Ok(chosen)
+}
+
+pub async fn serve_http_connection<S>(
+    stream: S,
+    state: Arc<ServerState>,
+    header_timeout: Duration,
+    write_timeout: Duration,
+) where
+    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+{
+    let timed = TimeoutWriteIo::new(stream, write_timeout);
+    let io = TokioIo::new(timed);
+    let svc = service_fn(move |req| handle_http_request(Arc::clone(&state), req));
+    let _ = http1::Builder::new()
+        .timer(TokioTimer::new())
+        .header_read_timeout(header_timeout)
+        .max_buf_size(64 * 1024)
+        .serve_connection(io, svc)
+        .await;
+}
+
+pub fn run_server_cli(workspace: &Path, flags: &Flags, argv: &[String]) -> i32 {
+    let opts = match parse_server_cli_options(flags, argv) {
+        Ok(o) => o,
+        Err(e) => {
+            eprintln!("champ server: {e}");
+            return 2;
+        }
+    };
 
     let token = match load_or_create_token() {
         Ok(t) => t,
@@ -703,8 +1278,18 @@ pub fn run_server_cli(workspace: &Path, flags: &Flags, argv: &[String]) -> i32 {
         }
     };
 
-    let rt = tokio::runtime::Runtime::new().expect("tokio");
+    let Ok(rt) = tokio::runtime::Runtime::new() else {
+        eprintln!("champ server: failed to initialize async runtime");
+        return 1;
+    };
     rt.block_on(async move {
+        let addr = match resolve_bind_addr(&opts.host, opts.port, opts.allow_remote).await {
+            Ok(a) => a,
+            Err(e) => {
+                eprintln!("champ server: {e}");
+                return 1;
+            }
+        };
         let listener = match TcpListener::bind(addr).await {
             Ok(l) => l,
             Err(e) => {
@@ -712,7 +1297,8 @@ pub fn run_server_cli(workspace: &Path, flags: &Flags, argv: &[String]) -> i32 {
                 return 1;
             }
         };
-        let state = Arc::new(ServerState::new(workspace, flags, token));
+        let state = Arc::new(ServerState::new(workspace, &opts.flags, token));
+        let conn_sem = Arc::new(Semaphore::new(MAX_HTTP_CONNECTIONS));
         println!("Champ server listening on http://{addr}");
         println!("Bearer token file: {}", token_path().display());
         loop {
@@ -723,11 +1309,20 @@ pub fn run_server_cli(workspace: &Path, flags: &Flags, argv: &[String]) -> i32 {
                 }
                 accepted = listener.accept() => {
                     let Ok((stream, _)) = accepted else { continue };
-                    let io = TokioIo::new(stream);
+                    let Ok(permit) = conn_sem.clone().try_acquire_owned() else {
+                        drop(stream);
+                        continue;
+                    };
                     let st = Arc::clone(&state);
                     tokio::spawn(async move {
-                        let svc = service_fn(move |req| handle_http_request(Arc::clone(&st), req));
-                        let _ = http1::Builder::new().serve_connection(io, svc).await;
+                        let _permit = permit;
+                        serve_http_connection(
+                            stream,
+                            st,
+                            HTTP_HEADER_READ_TIMEOUT,
+                            HTTP_WRITE_TIMEOUT,
+                        )
+                        .await;
                     });
                 }
             }
@@ -946,10 +1541,12 @@ mod tests {
             }
         });
 
-        let mut flags = Flags::default();
-        flags.base_url = Some(format!("http://{llm_addr}"));
-        flags.model = Some("llama3.2".into());
-        flags.yes = true;
+        let flags = Flags {
+            base_url: Some(format!("http://{llm_addr}")),
+            model: Some("llama3.2".into()),
+            yes: true,
+            ..Flags::default()
+        };
 
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
