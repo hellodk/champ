@@ -27,6 +27,8 @@ pub struct SubagentRequest {
     pub model: Option<String>,
     pub depth: u8,
     pub session_policy_rules: Vec<crate::policy_cmd::PolicyRule>,
+    pub allowed_tools: Option<Vec<String>>,
+    pub allowed_write_paths: Option<Vec<String>>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -124,6 +126,8 @@ pub fn run_subagent<'a>(
             .with_subagent_depth(req.depth + 1)
             .with_system_prompt(system_prompt);
         ctx.session_policy_rules = req.session_policy_rules;
+        ctx.allowed_tools = req.allowed_tools;
+        ctx.allowed_write_paths = req.allowed_write_paths;
         let mut hooks = TurnHooks {
             abort,
             ..TurnHooks::default()
@@ -278,6 +282,8 @@ mod tests {
                 model: None,
                 depth: 0,
                 session_policy_rules: Vec::new(),
+                allowed_tools: None,
+                allowed_write_paths: None,
             },
             false,
             true,

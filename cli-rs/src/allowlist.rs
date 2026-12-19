@@ -18,7 +18,7 @@ pub fn load_tools(workspace: &Path) -> HashSet<String> {
     load_tools_unchecked(workspace)
 }
 
-fn load_tools_unchecked(workspace: &Path) -> HashSet<String> {
+pub fn load_tools_unchecked(workspace: &Path) -> HashSet<String> {
     let path = allowlist_path(workspace);
     let Ok(text) = fs::read_to_string(&path) else {
         return HashSet::new();
@@ -41,7 +41,7 @@ pub fn add_tool(workspace: &Path, tool: &str) -> Result<(), String> {
     if tool.is_empty() {
         return Err("empty tool name".into());
     }
-    let mut tools: Vec<String> = load_tools(workspace).into_iter().collect();
+    let mut tools: Vec<String> = load_tools_unchecked(workspace).into_iter().collect();
     if !tools.iter().any(|t| t == tool) {
         tools.push(tool.to_string());
         tools.sort();
