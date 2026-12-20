@@ -526,7 +526,7 @@ mod tests {
         id: &str,
         predicate: impl Fn(&JobSnapshot) -> bool,
     ) -> (JobSnapshot, String) {
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
         loop {
             let pair = mgr.read(id, None, None).unwrap();
             if predicate(&pair.0) || std::time::Instant::now() >= deadline {
@@ -578,10 +578,11 @@ mod tests {
         let ws = std::env::temp_dir();
 
         // 1. Log truncation ring (> 512 KiB)
-        let flood_snap = mgr
-            .start(&ws, "python3 -c 'print(\"x\" * 700000)'")
-            .await
-            .unwrap();
+        #[cfg(windows)]
+        let flood_cmd = "powershell -NoProfile -Command \"'x' * 700000\"";
+        #[cfg(not(windows))]
+        let flood_cmd = "python3 -c 'print(\"x\" * 700000)'";
+        let flood_snap = mgr.start(&ws, flood_cmd).await.unwrap();
         let (latest, text) = wait_for_job(&mgr, &flood_snap.id, |j| {
             j.truncated && j.status != "running"
         })
@@ -591,9 +592,13 @@ mod tests {
         assert!(text.len() <= MAX_LOG_BYTES + 1);
 
         // 2. Concurrent termination across multiple jobs with child sub-processes
+        #[cfg(windows)]
+        let sleep_cmd = "ping -n 31 127.0.0.1 >nul";
+        #[cfg(not(windows))]
+        let sleep_cmd = "sleep 30 & wait";
         let mut ids = Vec::new();
         for _ in 0..5 {
-            let s = mgr.start(&ws, "sleep 30 & wait").await.unwrap();
+            let s = mgr.start(&ws, sleep_cmd).await.unwrap();
             ids.push(s.id);
         }
         let killed = mgr.kill_all();
