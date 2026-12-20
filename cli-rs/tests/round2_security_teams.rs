@@ -1016,7 +1016,12 @@ agents:
     .await;
     assert_eq!(code, EXIT_OK, "err={err} out={out}");
     assert_eq!(fs::read_to_string(ws.join("a.txt")).unwrap().trim(), "A_OK");
-    assert_eq!(fs::read_to_string(ws.join("b.txt")).unwrap(), "B_OK\n");
+    assert_eq!(
+        fs::read_to_string(ws.join("b.txt"))
+            .unwrap()
+            .replace("\r\n", "\n"),
+        "B_OK\n"
+    );
     let _ = fs::remove_file(ws.join("a.txt"));
     let _ = fs::remove_file(ws.join("b.txt"));
 
@@ -1099,7 +1104,12 @@ agents:
     .await;
     assert_eq!(nw_code, EXIT_OK, "nw_err={nw_err} nw_out={nw_out}");
     assert_eq!(fs::read_to_string(ws.join("a.txt")).unwrap().trim(), "A_OK");
-    assert_eq!(fs::read_to_string(ws.join("b.txt")).unwrap(), "B_OK\n");
+    assert_eq!(
+        fs::read_to_string(ws.join("b.txt"))
+            .unwrap()
+            .replace("\r\n", "\n"),
+        "B_OK\n"
+    );
     let wt_after_nw: Vec<_> = fs::read_dir(&wt_dir)
         .map(|d| d.filter_map(|e| e.ok()).collect())
         .unwrap_or_default();
