@@ -352,6 +352,8 @@ fn composer_top_render(state: &TuiState, compact: bool) -> ComposerTopRender {
     };
     let model_shown = if compact {
         truncate_chars(&model_text, 18)
+    } else if !state.queued_prompts.is_empty() {
+        truncate_chars(&model_text, 20)
     } else {
         truncate_chars(&model_text, 34)
     };
