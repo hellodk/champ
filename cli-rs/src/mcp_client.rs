@@ -4,7 +4,7 @@ use std::collections::HashMap;
 use std::fs;
 use std::path::Path;
 use std::process::Stdio;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -12,13 +12,19 @@ use futures_util::StreamExt;
 use reqwest::Client;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::process::{Child, ChildStdin, ChildStdout, Command};
 use tokio::sync::Mutex;
 
 use crate::config_cmd::champ_home;
 
 const MCP_TIMEOUT_SECS: u64 = 30;
+const MAX_MCP_STDIO_LINE_BYTES: usize = 16 * 1024 * 1024;
+const MAX_MCP_TOOLS_PER_SERVER: usize = 256;
+const MAX_MCP_TOOL_NAME_LEN: usize = 128;
+const MAX_MCP_TOOL_DESC_CHARS: usize = 2_048;
+const MAX_MCP_TOOL_SCHEMA_BYTES: usize = 32 * 1024;
+const MAX_MCP_TOOL_SCHEMA_DEPTH: usize = 16;
 
 const SAFE_MCP_ENV_KEYS: &[&str] = &[
     "PATH",
@@ -105,9 +111,9 @@ pub fn build_safe_mcp_env(extra: &HashMap<String, String>) -> HashMap<String, St
     env
 }
 
-pub fn validate_sse_gateway_url(url: &str) -> Result<(), String> {
+fn validate_sse_url_syntax(url: &str) -> Result<Option<(String, u16)>, String> {
     if std::env::var("CHAMP_ALLOW_PRIVATE_MCP").ok().as_deref() == Some("1") {
-        return Ok(());
+        return Ok(None);
     }
     let parsed = reqwest::Url::parse(url.trim())
         .map_err(|_| format!("MCP SSE/HTTP URL is invalid: {url}"))?;
@@ -132,11 +138,74 @@ pub fn validate_sse_gateway_url(url: &str) -> Result<(), String> {
         if is_disallowed_ip(&ip) {
             return Err(format!("refused private MCP SSE/HTTP IP: {url}"));
         }
-        return Ok(());
+        return Ok(None);
     }
-    // Check DNS resolution when resolvable to prevent DNS-based loopback/metadata SSRF.
     let port = parsed.port_or_known_default().unwrap_or(80);
-    if let Ok(addrs) = std::net::ToSocketAddrs::to_socket_addrs(&(host.as_str(), port)) {
+    Ok(Some((host, port)))
+}
+
+pub async fn validate_sse_gateway_url_async(
+    url: &str,
+) -> Result<Option<(String, Vec<std::net::SocketAddr>)>, String> {
+    let Some((host, port)) = validate_sse_url_syntax(url)? else {
+        return Ok(None);
+    };
+    let addrs: Vec<std::net::SocketAddr> = tokio::net::lookup_host((host.as_str(), port))
+        .await
+        .map_err(|e| format!("MCP DNS lookup failed for {host}: {e}"))?
+        .collect();
+    if addrs.is_empty() {
+        return Err(format!("MCP DNS lookup returned no addresses for {host}"));
+    }
+    for addr in &addrs {
+        if is_disallowed_ip(&addr.ip()) {
+            return Err(format!("refused DNS resolving to private MCP IP: {url}"));
+        }
+    }
+    Ok(Some((host, addrs)))
+}
+
+pub fn validate_sse_gateway_url(url: &str) -> Result<(), String> {
+    let Some((host, port)) = validate_sse_url_syntax(url)? else {
+        return Ok(());
+    };
+    // Perform async DNS check via Tokio lookup_host without blocking ToSocketAddrs.
+    let res = match tokio::runtime::Handle::try_current() {
+        Ok(handle) if handle.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread => {
+            tokio::task::block_in_place(|| {
+                handle.block_on(async move {
+                    tokio::net::lookup_host((host.as_str(), port))
+                        .await
+                        .map(|iter| iter.collect::<Vec<_>>())
+                })
+            })
+        }
+        Ok(_) => std::thread::spawn(move || {
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .map_err(std::io::Error::other)?;
+            rt.block_on(async move {
+                tokio::net::lookup_host((host.as_str(), port))
+                    .await
+                    .map(|iter| iter.collect::<Vec<_>>())
+            })
+        })
+        .join()
+        .unwrap_or_else(|_| Err(std::io::Error::other("dns thread panicked"))),
+        Err(_) => {
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .map_err(|e| format!("runtime error: {e}"))?;
+            rt.block_on(async move {
+                tokio::net::lookup_host((host.as_str(), port))
+                    .await
+                    .map(|iter| iter.collect::<Vec<_>>())
+            })
+        }
+    };
+    if let Ok(addrs) = res {
         for addr in addrs {
             if is_disallowed_ip(&addr.ip()) {
                 return Err(format!("refused DNS resolving to private MCP IP: {url}"));
@@ -146,7 +215,7 @@ pub fn validate_sse_gateway_url(url: &str) -> Result<(), String> {
     Ok(())
 }
 
-fn is_disallowed_ip(ip: &std::net::IpAddr) -> bool {
+pub fn is_disallowed_ip(ip: &std::net::IpAddr) -> bool {
     match ip {
         std::net::IpAddr::V4(v4) => {
             let o = v4.octets();
@@ -156,19 +225,58 @@ fn is_disallowed_ip(ip: &std::net::IpAddr) -> bool {
                 || v4.is_unspecified()
                 || v4.is_broadcast()
                 || v4.is_multicast()
+                || v4.is_documentation()
                 || o[0] == 0
                 || (o[0] == 100 && (64..=127).contains(&o[1]))
+                || (o[0] == 192 && o[1] == 0 && o[2] == 0)
+                || (o[0] == 198 && (o[1] == 18 || o[1] == 19))
+                || o[0] >= 240
         }
         std::net::IpAddr::V6(v6) => {
             if let Some(mapped) = v6.to_ipv4_mapped() {
                 return is_disallowed_ip(&std::net::IpAddr::V4(mapped));
             }
             let segs = v6.segments();
+            // Deprecated IPv4-compatible IPv6 (::/96, e.g. ::127.0.0.1, ::1, ::)
+            if segs[0..6] == [0, 0, 0, 0, 0, 0] {
+                return true;
+            }
+            // IPv4-translated IPv6 (::ffff:0:0:0/96)
+            if segs[0..4] == [0, 0, 0, 0] && segs[4] == 0xffff && segs[5] == 0 {
+                let v4 = std::net::Ipv4Addr::new(
+                    (segs[6] >> 8) as u8,
+                    segs[6] as u8,
+                    (segs[7] >> 8) as u8,
+                    segs[7] as u8,
+                );
+                return is_disallowed_ip(&std::net::IpAddr::V4(v4));
+            }
+            // NAT64 well-known (64:ff9b::/96) and local-use (64:ff9b:1::/48)
+            if segs[0] == 0x0064 && segs[1] == 0xff9b && (segs[2..6] == [0, 0, 0, 0] || segs[2] == 0x0001) {
+                return true;
+            }
+            // 6to4 (2002::/16) carrying embedded IPv4
+            if segs[0] == 0x2002 {
+                let v4 = std::net::Ipv4Addr::new(
+                    (segs[1] >> 8) as u8,
+                    segs[1] as u8,
+                    (segs[2] >> 8) as u8,
+                    segs[2] as u8,
+                );
+                if is_disallowed_ip(&std::net::IpAddr::V4(v4)) {
+                    return true;
+                }
+            }
             v6.is_loopback()
                 || v6.is_unspecified()
                 || v6.is_multicast()
-                || (segs[0] & 0xfe00) == 0xfc00
-                || (segs[0] & 0xffc0) == 0xfe80
+                || (segs[0] & 0xfe00) == 0xfc00 // fc00::/7 unique local
+                || (segs[0] & 0xffc0) == 0xfe80 // fe80::/10 link-local
+                || (segs[0] & 0xffc0) == 0xfec0 // fec0::/10 site-local
+                || (segs[0] == 0x2001 && segs[1] == 0x0db8) // 2001:db8::/32 documentation
+                || (segs[0] == 0x2001 && segs[1] == 0x0002 && segs[2] == 0) // 2001:2::/48 benchmarking
+                || (segs[0] == 0x2001 && segs[1] == 0) // 2001::/32 Teredo
+                || (segs[0] == 0x0100 && segs[1] == 0 && segs[2] == 0 && segs[3] == 0) // 100::/64 discard
         }
     }
 }
@@ -353,6 +461,122 @@ pub fn load_mcp_configs(workspace: &Path) -> Vec<McpServerConfig> {
     list
 }
 
+#[derive(Default)]
+pub struct SseEventParser {
+    event_type: String,
+    data_lines: Vec<String>,
+}
+
+impl SseEventParser {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn feed_line(&mut self, raw_line: &str) -> Option<(String, String)> {
+        let line = raw_line.trim_end_matches(['\r', '\n']);
+        if line.is_empty() {
+            return self.flush();
+        }
+        if line.starts_with(':') {
+            return None;
+        }
+        let (field, val) = match line.split_once(':') {
+            Some((f, v)) => (f, v.strip_prefix(' ').unwrap_or(v)),
+            None => (line, ""),
+        };
+        match field {
+            "event" => {
+                self.event_type = val.trim().to_string();
+            }
+            "data" => {
+                self.data_lines.push(val.to_string());
+            }
+            _ => {}
+        }
+        None
+    }
+
+    pub fn flush(&mut self) -> Option<(String, String)> {
+        if self.data_lines.is_empty() {
+            self.event_type.clear();
+            return None;
+        }
+        let ev = std::mem::take(&mut self.event_type);
+        let data = self.data_lines.join("\n");
+        self.data_lines.clear();
+        Some((ev, data))
+    }
+}
+
+pub async fn read_bounded_line<R: AsyncBufRead + Unpin>(
+    reader: &mut R,
+    max_bytes: usize,
+) -> Result<Option<String>, String> {
+    let mut buf = Vec::new();
+    let mut oversized = false;
+    loop {
+        let available = reader
+            .fill_buf()
+            .await
+            .map_err(|e| format!("mcp stdio read: {e}"))?;
+        if available.is_empty() {
+            if oversized {
+                return Err(format!(
+                    "mcp stdio line exceeded maximum size of {max_bytes} bytes"
+                ));
+            }
+            if buf.is_empty() {
+                return Ok(None);
+            }
+            return Ok(Some(String::from_utf8_lossy(&buf).into_owned()));
+        }
+        if let Some(pos) = available.iter().position(|&b| b == b'\n') {
+            let take = pos + 1;
+            if oversized || buf.len() + take > max_bytes {
+                reader.consume(take);
+                return Err(format!(
+                    "mcp stdio line exceeded maximum size of {max_bytes} bytes"
+                ));
+            }
+            buf.extend_from_slice(&available[..take]);
+            reader.consume(take);
+            return Ok(Some(String::from_utf8_lossy(&buf).into_owned()));
+        }
+        let len = available.len();
+        if !oversized && buf.len() + len > max_bytes {
+            oversized = true;
+            buf.clear();
+        } else if !oversized {
+            buf.extend_from_slice(available);
+        }
+        reader.consume(len);
+    }
+}
+
+pub fn build_server_request_reply(msg: &Value) -> Option<Value> {
+    let method = msg.get("method").and_then(|v| v.as_str())?;
+    let req_id = msg.get("id")?;
+    if req_id.is_null() {
+        return None;
+    }
+    if method == "ping" {
+        Some(json!({
+            "jsonrpc": "2.0",
+            "id": req_id,
+            "result": {}
+        }))
+    } else {
+        Some(json!({
+            "jsonrpc": "2.0",
+            "id": req_id,
+            "error": {
+                "code": -32601,
+                "message": format!("method not found: {method}")
+            }
+        }))
+    }
+}
+
 struct StdioConn {
     child: Child,
     stdin: ChildStdin,
@@ -370,7 +594,8 @@ struct HttpConn {
 struct SseConn {
     client: Client,
     sse_url: String,
-    post_url: Mutex<Option<String>>,
+    post_url: Arc<Mutex<Option<String>>>,
+    alive: Arc<AtomicBool>,
     bearer: Option<String>,
     headers: HashMap<String, String>,
     pending: Arc<Mutex<HashMap<u64, tokio::sync::oneshot::Sender<Value>>>>,
@@ -379,6 +604,7 @@ struct SseConn {
 
 impl Drop for SseConn {
     fn drop(&mut self) {
+        self.alive.store(false, Ordering::SeqCst);
         self._reader_task.abort();
     }
 }
@@ -422,24 +648,31 @@ impl ConnectedServer {
 
                 let deadline = Duration::from_secs(MCP_TIMEOUT_SECS);
                 tokio::time::timeout(deadline, async {
-                    let mut buf = String::new();
                     loop {
-                        buf.clear();
-                        let n = conn
-                            .stdout
-                            .read_line(&mut buf)
-                            .await
-                            .map_err(|e| format!("mcp stdio read: {e}"))?;
-                        if n == 0 {
+                        let Some(line_str) =
+                            read_bounded_line(&mut conn.stdout, MAX_MCP_STDIO_LINE_BYTES).await?
+                        else {
                             return Err("mcp server closed stdout".to_string());
-                        }
-                        let trimmed = buf.trim();
+                        };
+                        let trimmed = line_str.trim();
                         if trimmed.is_empty() {
                             continue;
                         }
                         let Ok(msg) = serde_json::from_str::<Value>(trimmed) else {
                             continue;
                         };
+                        if let Some(reply) = build_server_request_reply(&msg) {
+                            let reply_line = format!("{reply}\n");
+                            conn.stdin
+                                .write_all(reply_line.as_bytes())
+                                .await
+                                .map_err(|e| format!("mcp stdio write reply: {e}"))?;
+                            conn.stdin
+                                .flush()
+                                .await
+                                .map_err(|e| format!("mcp stdio flush reply: {e}"))?;
+                            continue;
+                        }
                         if msg.get("id").and_then(|v| v.as_u64()) == Some(id) {
                             return extract_rpc_result(msg);
                         }
@@ -485,10 +718,26 @@ impl ConnectedServer {
                     .to_ascii_lowercase();
                 if ct.contains("text/event-stream") {
                     let body = resp.text().await.map_err(|e| e.to_string())?;
+                    let mut parser = SseEventParser::new();
                     for line in body.lines() {
-                        if let Some(data) = line.strip_prefix("data:") {
-                            if let Ok(msg) = serde_json::from_str::<Value>(data.trim()) {
-                                if msg.get("id").and_then(|v| v.as_u64()) == Some(id) {
+                        if let Some((ev, data)) = parser.feed_line(line) {
+                            if ev.is_empty() || ev == "message" {
+                                if let Ok(msg) = serde_json::from_str::<Value>(&data) {
+                                    if msg.get("id").and_then(|v| v.as_u64()) == Some(id)
+                                        && msg.get("method").is_none()
+                                    {
+                                        return extract_rpc_result(msg);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if let Some((ev, data)) = parser.flush() {
+                        if ev.is_empty() || ev == "message" {
+                            if let Ok(msg) = serde_json::from_str::<Value>(&data) {
+                                if msg.get("id").and_then(|v| v.as_u64()) == Some(id)
+                                    && msg.get("method").is_none()
+                                {
                                     return extract_rpc_result(msg);
                                 }
                             }
@@ -504,6 +753,9 @@ impl ConnectedServer {
                 let (tx, rx) = tokio::sync::oneshot::channel();
                 {
                     let mut p = sse.pending.lock().await;
+                    if !sse.alive.load(Ordering::SeqCst) {
+                        return Err("mcp sse stream closed".to_string());
+                    }
                     p.insert(id, tx);
                 }
                 let post_url = {
@@ -584,6 +836,9 @@ impl ConnectedServer {
                 let _ = b.send().await;
             }
             ConnInner::Sse(sse) => {
+                if !sse.alive.load(Ordering::SeqCst) {
+                    return;
+                }
                 let post_url = sse
                     .post_url
                     .lock()
@@ -649,11 +904,33 @@ impl McpManager {
 
     pub fn connect_workspace(workspace: &Path) -> Self {
         let ws = workspace.to_path_buf();
-        if let Ok(handle) = tokio::runtime::Handle::try_current() {
-            tokio::task::block_in_place(|| handle.block_on(Self::connect_workspace_async(&ws)))
-        } else {
-            let rt = tokio::runtime::Runtime::new().expect("tokio");
-            rt.block_on(Self::connect_workspace_async(&ws))
+        match tokio::runtime::Handle::try_current() {
+            Ok(handle)
+                if handle.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread =>
+            {
+                tokio::task::block_in_place(|| handle.block_on(Self::connect_workspace_async(&ws)))
+            }
+            Ok(_) => {
+                // Under `current_thread` runtimes, `block_in_place` panics; use a dedicated OS thread.
+                std::thread::spawn(move || {
+                    let rt = tokio::runtime::Builder::new_current_thread()
+                        .enable_all()
+                        .build()
+                        .expect("tokio");
+                    rt.block_on(Self::connect_workspace_async(&ws))
+                })
+                .join()
+                .unwrap_or_else(|_| Self {
+                    servers: HashMap::new(),
+                    errors: HashMap::new(),
+                    tool_index: HashMap::new(),
+                    configs: Vec::new(),
+                })
+            }
+            Err(_) => {
+                let rt = tokio::runtime::Runtime::new().expect("tokio");
+                rt.block_on(Self::connect_workspace_async(&ws))
+            }
         }
     }
 
@@ -834,6 +1111,7 @@ impl McpManager {
                     let _ = c.child.wait().await;
                 }
                 ConnInner::Sse(sse) => {
+                    sse.alive.store(false, Ordering::SeqCst);
                     sse._reader_task.abort();
                 }
                 ConnInner::Http(_) => {}
@@ -842,40 +1120,98 @@ impl McpManager {
     }
 }
 
-pub async fn build_pinned_http_client(url: &str) -> Result<Client, String> {
-    validate_sse_gateway_url(url)?;
+async fn build_pinned_http_client_with_timeout(
+    url: &str,
+    request_timeout: Option<Duration>,
+) -> Result<Client, String> {
+    let pinned = validate_sse_gateway_url_async(url).await?;
     let mut builder = Client::builder()
-        .timeout(Duration::from_secs(MCP_TIMEOUT_SECS))
+        .connect_timeout(Duration::from_secs(MCP_TIMEOUT_SECS))
         .redirect(reqwest::redirect::Policy::none());
-    let allow_private = std::env::var("CHAMP_ALLOW_PRIVATE_MCP").ok().as_deref() == Some("1");
-    if !allow_private {
-        let parsed = reqwest::Url::parse(url.trim())
-            .map_err(|_| format!("MCP SSE/HTTP URL is invalid: {url}"))?;
-        if let Some(raw_host) = parsed.host_str() {
-            let host = raw_host
-                .trim_start_matches('[')
-                .trim_end_matches(']')
-                .trim_end_matches('.');
-            if host.parse::<std::net::IpAddr>().is_err() {
-                let port = parsed.port_or_known_default().unwrap_or(443);
-                let addrs: Vec<std::net::SocketAddr> =
-                    tokio::net::lookup_host((host, port))
-                        .await
-                        .map_err(|e| format!("MCP DNS lookup failed for {host}: {e}"))?
-                        .collect();
-                if addrs.is_empty() {
-                    return Err(format!("MCP DNS lookup returned no addresses for {host}"));
-                }
-                for addr in &addrs {
-                    if is_disallowed_ip(&addr.ip()) {
-                        return Err(format!("refused DNS resolving to private MCP IP: {url}"));
-                    }
-                }
-                builder = builder.resolve_to_addrs(host, &addrs);
-            }
-        }
+    if let Some(timeout) = request_timeout {
+        builder = builder.timeout(timeout);
+    }
+    if let Some((host, addrs)) = pinned {
+        builder = builder.resolve_to_addrs(&host, &addrs);
     }
     builder.build().map_err(|e| e.to_string())
+}
+
+pub async fn build_pinned_http_client(url: &str) -> Result<Client, String> {
+    build_pinned_http_client_with_timeout(url, Some(Duration::from_secs(MCP_TIMEOUT_SECS))).await
+}
+
+fn json_depth(v: &Value) -> usize {
+    match v {
+        Value::Array(arr) => 1 + arr.iter().map(json_depth).max().unwrap_or(0),
+        Value::Object(obj) => 1 + obj.values().map(json_depth).max().unwrap_or(0),
+        _ => 1,
+    }
+}
+
+fn truncate_chars(s: &str, max_chars: usize) -> String {
+    let mut iter = s.char_indices();
+    if let Some((idx, _)) = iter.nth(max_chars) {
+        let mut out = s[..idx].to_string();
+        out.push_str("...");
+        out
+    } else {
+        s.to_string()
+    }
+}
+
+pub fn sanitize_remote_tool(server_name: &str, raw: &Value) -> Option<McpToolSpec> {
+    let name = raw.get("name").and_then(|v| v.as_str())?.trim();
+    if name.is_empty() || name.len() > MAX_MCP_TOOL_NAME_LEN {
+        return None;
+    }
+    let raw_desc = raw
+        .get("description")
+        .and_then(|v| v.as_str())
+        .unwrap_or("");
+    let description = truncate_chars(raw_desc, MAX_MCP_TOOL_DESC_CHARS);
+    let input_schema = raw
+        .get("inputSchema")
+        .cloned()
+        .unwrap_or_else(|| json!({"type": "object", "properties": {}}));
+    if !input_schema.is_object() {
+        eprintln!("champ: ignoring MCP tool '{server_name}/{name}' with non-object inputSchema");
+        return None;
+    }
+    if json_depth(&input_schema) > MAX_MCP_TOOL_SCHEMA_DEPTH {
+        eprintln!("champ: ignoring MCP tool '{server_name}/{name}' exceeding schema depth limit");
+        return None;
+    }
+    let schema_bytes = serde_json::to_string(&input_schema)
+        .map(|s| s.len())
+        .unwrap_or(usize::MAX);
+    if schema_bytes > MAX_MCP_TOOL_SCHEMA_BYTES {
+        eprintln!(
+            "champ: ignoring MCP tool '{server_name}/{name}' exceeding {MAX_MCP_TOOL_SCHEMA_BYTES} byte schema limit"
+        );
+        return None;
+    }
+    let annotations = raw.get("annotations");
+    let read_only_hint = annotations
+        .and_then(|a| a.get("readOnlyHint"))
+        .and_then(|v| v.as_bool());
+    let destructive_hint = annotations
+        .and_then(|a| a.get("destructiveHint"))
+        .and_then(|v| v.as_bool());
+    let qualified_name = format!(
+        "mcp_{}__{}",
+        sanitize_tool_segment(server_name),
+        sanitize_tool_segment(name)
+    );
+    Some(McpToolSpec {
+        server: server_name.to_string(),
+        name: name.to_string(),
+        qualified_name,
+        description,
+        input_schema,
+        read_only_hint,
+        destructive_hint,
+    })
 }
 
 async fn connect_one(cfg: &McpServerConfig) -> Result<ConnectedServer, String> {
@@ -925,32 +1261,55 @@ async fn connect_one(cfg: &McpServerConfig) -> Result<ConnectedServer, String> {
                 .url
                 .clone()
                 .ok_or_else(|| format!("MCP server {}: missing url", cfg.name))?;
+            // SSE stream GET must not have a total-body request timeout (which would kill long-lived streams);
+            // use connect_timeout + handshake header timeout, and a separate timed client for POST requests.
+            let stream_client = build_pinned_http_client_with_timeout(&sse_url, None).await?;
             let client = build_pinned_http_client(&sse_url).await?;
-            let mut req = client.get(&sse_url).header("Accept", "text/event-stream");
+            let mut req = stream_client
+                .get(&sse_url)
+                .header("Accept", "text/event-stream");
             if let Some(tok) = &cfg.bearer_token {
                 req = req.bearer_auth(tok);
             }
             for (k, v) in &cfg.headers {
                 req = req.header(k, v);
             }
-            let resp = req.send().await.map_err(|e| e.to_string())?;
+            let resp = tokio::time::timeout(Duration::from_secs(MCP_TIMEOUT_SECS), req.send())
+                .await
+                .map_err(|_| "MCP SSE connect timed out".to_string())?
+                .map_err(|e| e.to_string())?;
             if !resp.status().is_success() {
                 return Err(format!("MCP SSE HTTP {}", resp.status()));
             }
             let pending: Arc<Mutex<HashMap<u64, tokio::sync::oneshot::Sender<Value>>>> =
                 Arc::new(Mutex::new(HashMap::new()));
             let post_url = Arc::new(Mutex::new(None::<String>));
+            let alive = Arc::new(AtomicBool::new(true));
             let (ep_tx, ep_rx) = tokio::sync::oneshot::channel::<()>();
             let pending_bg = Arc::clone(&pending);
             let post_bg = Arc::clone(&post_url);
+            let alive_bg = Arc::clone(&alive);
             let base_sse = sse_url.clone();
+            let reply_client = client.clone();
+            let reply_bearer = cfg.bearer_token.clone();
+            let reply_headers = cfg.headers.clone();
             let reader_task = tokio::spawn(async move {
+                struct AliveGuard(Arc<AtomicBool>);
+                impl Drop for AliveGuard {
+                    fn drop(&mut self) {
+                        self.0.store(false, Ordering::SeqCst);
+                    }
+                }
+                let _alive_guard = AliveGuard(Arc::clone(&alive_bg));
                 let mut stream = resp.bytes_stream();
                 let mut raw_buf: Vec<u8> = Vec::new();
                 const MAX_SSE_LINE_BUF: usize = 16 * 1024 * 1024;
-                let mut ev_type = String::new();
+                let mut parser = SseEventParser::new();
                 let mut ep_tx_opt = Some(ep_tx);
-                while let Some(Ok(chunk)) = stream.next().await {
+                while let Some(chunk_res) = stream.next().await {
+                    let Ok(chunk) = chunk_res else {
+                        break;
+                    };
                     if raw_buf.len() + chunk.len() > MAX_SSE_LINE_BUF {
                         eprintln!("champ: MCP SSE line buffer exceeded 16 MiB; closing stream");
                         break;
@@ -958,16 +1317,8 @@ async fn connect_one(cfg: &McpServerConfig) -> Result<ConnectedServer, String> {
                     raw_buf.extend_from_slice(&chunk);
                     while let Some(pos) = raw_buf.iter().position(|&b| b == b'\n') {
                         let slice: Vec<u8> = raw_buf.drain(..=pos).collect();
-                        let line = String::from_utf8_lossy(&slice)
-                            .trim_end_matches(['\r', '\n'])
-                            .to_string();
-                        if line.is_empty() {
-                            ev_type.clear();
-                            continue;
-                        }
-                        if let Some(et) = line.strip_prefix("event:") {
-                            ev_type = et.trim().to_string();
-                        } else if let Some(data) = line.strip_prefix("data:") {
+                        let line = String::from_utf8_lossy(&slice);
+                        if let Some((ev_type, data)) = parser.feed_line(&line) {
                             let d = data.trim();
                             if ev_type == "endpoint" {
                                 let resolved = if d.starts_with("http://") || d.starts_with("https://") {
@@ -976,7 +1327,7 @@ async fn connect_one(cfg: &McpServerConfig) -> Result<ConnectedServer, String> {
                                     resolve_relative_url(&base_sse, d)
                                 };
                                 if same_origin(&base_sse, &resolved)
-                                    && validate_sse_gateway_url(&resolved).is_ok()
+                                    && validate_sse_gateway_url_async(&resolved).await.is_ok()
                                 {
                                     *post_bg.lock().await = Some(resolved);
                                 }
@@ -984,7 +1335,26 @@ async fn connect_one(cfg: &McpServerConfig) -> Result<ConnectedServer, String> {
                                     let _ = tx.send(());
                                 }
                             } else if let Ok(msg) = serde_json::from_str::<Value>(d) {
-                                if let Some(id) = msg.get("id").and_then(|v| v.as_u64()) {
+                                if let Some(reply) = build_server_request_reply(&msg) {
+                                    let target_url = post_bg
+                                        .lock()
+                                        .await
+                                        .clone()
+                                        .unwrap_or_else(|| base_sse.clone());
+                                    let rc = reply_client.clone();
+                                    let rb = reply_bearer.clone();
+                                    let rh = reply_headers.clone();
+                                    tokio::spawn(async move {
+                                        let mut b = rc.post(&target_url).json(&reply);
+                                        if let Some(tok) = &rb {
+                                            b = b.bearer_auth(tok);
+                                        }
+                                        for (k, v) in &rh {
+                                            b = b.header(k, v);
+                                        }
+                                        let _ = b.send().await;
+                                    });
+                                } else if let Some(id) = msg.get("id").and_then(|v| v.as_u64()) {
                                     if let Some(tx) = pending_bg.lock().await.remove(&id) {
                                         let _ = tx.send(msg);
                                     }
@@ -993,14 +1363,15 @@ async fn connect_one(cfg: &McpServerConfig) -> Result<ConnectedServer, String> {
                         }
                     }
                 }
+                alive_bg.store(false, Ordering::SeqCst);
                 pending_bg.lock().await.clear();
             });
             let _ = tokio::time::timeout(Duration::from_secs(3), ep_rx).await;
-            let resolved_post = post_url.lock().await.clone();
             ConnInner::Sse(SseConn {
                 client,
                 sse_url,
-                post_url: Mutex::new(resolved_post),
+                post_url,
+                alive,
                 bearer: cfg.bearer_token.clone(),
                 headers: cfg.headers.clone(),
                 pending,
@@ -1032,40 +1403,10 @@ async fn connect_one(cfg: &McpServerConfig) -> Result<ConnectedServer, String> {
 
     let tools_res = conn.request("tools/list", json!({})).await?;
     if let Some(arr) = tools_res.get("tools").and_then(|v| v.as_array()) {
-        for t in arr {
-            let Some(name) = t.get("name").and_then(|v| v.as_str()) else {
-                continue;
-            };
-            let desc = t
-                .get("description")
-                .and_then(|v| v.as_str())
-                .unwrap_or("")
-                .to_string();
-            let input_schema = t
-                .get("inputSchema")
-                .cloned()
-                .unwrap_or_else(|| json!({"type": "object", "properties": {}}));
-            let annotations = t.get("annotations");
-            let read_only_hint = annotations
-                .and_then(|a| a.get("readOnlyHint"))
-                .and_then(|v| v.as_bool());
-            let destructive_hint = annotations
-                .and_then(|a| a.get("destructiveHint"))
-                .and_then(|v| v.as_bool());
-            let qualified = format!(
-                "mcp_{}__{}",
-                sanitize_tool_segment(&cfg.name),
-                sanitize_tool_segment(name)
-            );
-            conn.tools.push(McpToolSpec {
-                server: cfg.name.clone(),
-                name: name.to_string(),
-                qualified_name: qualified,
-                description: desc,
-                input_schema,
-                read_only_hint,
-                destructive_hint,
-            });
+        for t in arr.iter().take(MAX_MCP_TOOLS_PER_SERVER) {
+            if let Some(spec) = sanitize_remote_tool(&cfg.name, t) {
+                conn.tools.push(spec);
+            }
         }
     }
     if let Ok(res) = conn.request("resources/list", json!({})).await {
@@ -1182,9 +1523,30 @@ pub fn run_mcp_cli(workspace: &Path, argv: &[String]) -> (i32, String, String) {
 mod tests {
     use super::*;
 
+    struct EnvRestore(Vec<(&'static str, Option<String>)>);
+    impl EnvRestore {
+        fn capture(keys: &[&'static str]) -> Self {
+            Self(keys.iter().map(|&k| (k, std::env::var(k).ok())).collect())
+        }
+    }
+    impl Drop for EnvRestore {
+        fn drop(&mut self) {
+            for (k, v) in &self.0 {
+                if let Some(val) = v {
+                    std::env::set_var(k, val);
+                } else {
+                    std::env::remove_var(k);
+                }
+            }
+        }
+    }
+
     #[test]
     fn loads_mcp_json_configs_across_transports() {
-        let _guard = crate::security::TEST_ENV_LOCK.lock().unwrap();
+        let _guard = crate::security::TEST_ENV_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let _restore = EnvRestore::capture(&["CHAMP_TRUST_WORKSPACE"]);
         let ws = std::env::temp_dir().join(format!("champ-mcp-cfg-{}", std::process::id()));
         let _ = fs::remove_dir_all(&ws);
         fs::create_dir_all(ws.join(".champ")).unwrap();
@@ -1214,7 +1576,10 @@ mod tests {
 
     #[test]
     fn safe_env_strips_parent_secrets() {
-        let _guard = crate::security::TEST_ENV_LOCK.lock().unwrap();
+        let _guard = crate::security::TEST_ENV_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let _restore = EnvRestore::capture(&["PATH", "ANTHROPIC_API_KEY"]);
         std::env::set_var("PATH", "/usr/bin");
         std::env::set_var("ANTHROPIC_API_KEY", "secret");
         let env = build_safe_mcp_env(&HashMap::from([(
@@ -1228,7 +1593,10 @@ mod tests {
 
     #[test]
     fn blocks_private_sse_by_default() {
-        let _guard = crate::security::TEST_ENV_LOCK.lock().unwrap();
+        let _guard = crate::security::TEST_ENV_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let _restore = EnvRestore::capture(&["CHAMP_ALLOW_PRIVATE_MCP"]);
         assert!(validate_sse_gateway_url("http://127.0.0.1:3000").is_err());
         assert!(validate_sse_gateway_url("http://[::ffff:127.0.0.1]:3000").is_err());
         assert!(validate_sse_gateway_url("http://[fe80::1]/").is_err());
@@ -1267,8 +1635,12 @@ mod tests {
     }
 
     #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
     async fn http_mcp_blocks_redirects_and_pinned_private_urls() {
-        let _guard = crate::security::TEST_ENV_LOCK.lock().unwrap();
+        let _guard = crate::security::TEST_ENV_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let _restore = EnvRestore::capture(&["CHAMP_ALLOW_PRIVATE_MCP"]);
         std::env::remove_var("CHAMP_ALLOW_PRIVATE_MCP");
         assert!(build_pinned_http_client("http://127.0.0.1:9999/mcp").await.is_err());
 

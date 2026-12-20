@@ -78,6 +78,7 @@ pub struct TeamRunState {
 pub struct TeamRunOptions {
     pub apply_worktree_diff: bool,
     pub preserve_worktree: bool,
+    pub no_worktree: bool,
     pub force_read_only: bool,
 }
 
@@ -136,18 +137,97 @@ pub fn teardown_agent_worktree(
     teardown_agent_worktree_with_owns(parent_ws, worktree_dir, branch, options, &[])
 }
 
-fn path_matches_owns(rel_path: &str, owns: &[String]) -> bool {
-    let norm_path = normalize_pattern(rel_path);
-    owns.iter().any(|pat| {
-        let norm_pat = normalize_pattern(pat);
-        if norm_pat.is_empty() {
-            return false;
+fn cleanup_worktree_if_not_preserved(
+    parent_ws: &Path,
+    worktree_dir: &Path,
+    branch: Option<&str>,
+    preserve_worktree: bool,
+) {
+    if preserve_worktree {
+        return;
+    }
+    let _ = run_git_sync(
+        parent_ws,
+        &[
+            "worktree",
+            "remove",
+            "--force",
+            &worktree_dir.to_string_lossy(),
+        ],
+    );
+    if let Some(br) = branch {
+        let _ = run_git_sync(parent_ws, &["branch", "-D", br]);
+    }
+}
+
+fn check_dirty_parent_before_worktree(
+    parent_ws: &Path,
+    mutators: &[&TeamAgentYaml],
+    owns_map: &HashMap<String, Vec<String>>,
+) -> Result<Option<String>, String> {
+    let out = run_git_sync(parent_ws, &["status", "--porcelain", "-z", "-uall"])?;
+    if !out.status.success() {
+        return Err(format!(
+            "git status failed before worktree creation: {}",
+            String::from_utf8_lossy(&out.stderr).trim()
+        ));
+    }
+    let mut dirty_paths = Vec::new();
+    let mut iter = out.stdout.split(|&b| b == 0);
+    while let Some(raw_entry) = iter.next() {
+        if raw_entry.len() < 4 {
+            continue;
         }
-        if !norm_pat.contains(['*', '?']) {
-            return norm_path == norm_pat || norm_path.starts_with(&format!("{norm_pat}/"));
+        let x = raw_entry[0] as char;
+        let y = raw_entry[1] as char;
+        let path = String::from_utf8_lossy(&raw_entry[3..])
+            .replace('\\', "/")
+            .trim_start_matches("./")
+            .to_string();
+        if !path.is_empty() && path != ".champ" && !path.starts_with(".champ/") {
+            dirty_paths.push(path);
         }
-        crate::policy_cmd::pattern_matches(&norm_pat, &norm_path)
-    })
+        if matches!(x, 'R' | 'C') || matches!(y, 'R' | 'C') {
+            if let Some(orig) = iter.next() {
+                let orig_path = String::from_utf8_lossy(orig)
+                    .replace('\\', "/")
+                    .trim_start_matches("./")
+                    .to_string();
+                if !orig_path.is_empty()
+                    && orig_path != ".champ"
+                    && !orig_path.starts_with(".champ/")
+                {
+                    dirty_paths.push(orig_path);
+                }
+            }
+        }
+    }
+    if dirty_paths.is_empty() {
+        return Ok(None);
+    }
+    let mut overlapping = Vec::new();
+    let mut non_overlapping = Vec::new();
+    for dirty in &dirty_paths {
+        let overlaps_agent = mutators.iter().any(|agent| {
+            let owns = owns_map.get(&agent.id).map(|v| v.as_slice()).unwrap_or(&[]);
+            owns.is_empty() || crate::agent::tools::path_matches_owns(dirty, owns)
+        });
+        if overlaps_agent {
+            overlapping.push(dirty.clone());
+        } else {
+            non_overlapping.push(dirty.clone());
+        }
+    }
+    if !overlapping.is_empty() {
+        return Err(format!(
+            "refusing to branch worktrees from HEAD with uncommitted changes overlapping owned files: {} (commit, stash, or pass --no-worktree)",
+            overlapping.join(", ")
+        ));
+    }
+    Ok(Some(format!(
+        "[warn] parent workspace has uncommitted changes outside agent owns: {}",
+        non_overlapping.join(", ")
+    )))
 }
 
 fn teardown_agent_worktree_with_owns(
@@ -161,33 +241,89 @@ fn teardown_agent_worktree_with_owns(
     if options.apply_worktree_diff {
         let add_out = run_git_sync(worktree_dir, &["add", "-A", "--", ".", ":!.champ"])?;
         if !add_out.status.success() {
+            cleanup_worktree_if_not_preserved(
+                parent_ws,
+                worktree_dir,
+                branch,
+                options.preserve_worktree,
+            );
             return Err(format!(
                 "git add -A failed in worktree {}: {}",
                 worktree_dir.display(),
                 String::from_utf8_lossy(&add_out.stderr).trim()
             ));
         }
-        let names_out = run_git_sync(worktree_dir, &["diff", "--cached", "--name-only", "HEAD"])?;
+        let names_out =
+            run_git_sync(worktree_dir, &["diff", "--cached", "--name-only", "-z", "HEAD"])?;
+        if !names_out.status.success() {
+            cleanup_worktree_if_not_preserved(
+                parent_ws,
+                worktree_dir,
+                branch,
+                options.preserve_worktree,
+            );
+            return Err(format!(
+                "git diff --name-only failed in worktree {}: {}",
+                worktree_dir.display(),
+                String::from_utf8_lossy(&names_out.stderr).trim()
+            ));
+        }
         let summary_out = run_git_sync(worktree_dir, &["diff", "--cached", "--summary", "HEAD"])?;
+        if !summary_out.status.success() {
+            cleanup_worktree_if_not_preserved(
+                parent_ws,
+                worktree_dir,
+                branch,
+                options.preserve_worktree,
+            );
+            return Err(format!(
+                "git diff --summary failed in worktree {}: {}",
+                worktree_dir.display(),
+                String::from_utf8_lossy(&summary_out.stderr).trim()
+            ));
+        }
         let summary_str = String::from_utf8_lossy(&summary_out.stdout);
         if summary_str.contains("mode 120000") {
+            cleanup_worktree_if_not_preserved(
+                parent_ws,
+                worktree_dir,
+                branch,
+                options.preserve_worktree,
+            );
             return Err(format!(
                 "refusing symlink changes in worktree {}",
                 worktree_dir.display()
             ));
         }
-        for changed in String::from_utf8_lossy(&names_out.stdout).lines() {
+        for raw_changed in names_out.stdout.split(|&b| b == 0) {
+            let changed = String::from_utf8_lossy(raw_changed);
             let clean = changed.trim().replace('\\', "/");
             if clean.is_empty() {
                 continue;
             }
-            if clean == ".git" || clean.starts_with(".git/") || clean == ".champ" || clean.starts_with(".champ/") {
+            if clean == ".git"
+                || clean.starts_with(".git/")
+                || clean == ".champ"
+                || clean.starts_with(".champ/")
+            {
+                cleanup_worktree_if_not_preserved(
+                    parent_ws,
+                    worktree_dir,
+                    branch,
+                    options.preserve_worktree,
+                );
                 return Err(format!(
                     "refusing protected path edit '{clean}' from worktree {}",
                     worktree_dir.display()
                 ));
             }
-            if !owns.is_empty() && !path_matches_owns(&clean, owns) {
+            if !owns.is_empty() && !crate::agent::tools::path_matches_owns(&clean, owns) {
+                cleanup_worktree_if_not_preserved(
+                    parent_ws,
+                    worktree_dir,
+                    branch,
+                    options.preserve_worktree,
+                );
                 return Err(format!(
                     "worktree edited unowned path '{clean}' (allowed: {})",
                     owns.join(", ")
@@ -250,18 +386,7 @@ fn teardown_agent_worktree_with_owns(
         });
     }
 
-    let _ = run_git_sync(
-        parent_ws,
-        &[
-            "worktree",
-            "remove",
-            "--force",
-            &worktree_dir.to_string_lossy(),
-        ],
-    );
-    if let Some(br) = branch {
-        let _ = run_git_sync(parent_ws, &["branch", "-D", br]);
-    }
+    cleanup_worktree_if_not_preserved(parent_ws, worktree_dir, branch, false);
     Ok(WorktreeTeardownResult {
         applied_diff,
         preserved_path: None,
@@ -586,6 +711,9 @@ async fn run_team_agent_with_tools(
     if !agent_def.tools.is_empty() {
         ctx.allowed_tools = Some(agent_def.tools.clone());
     }
+    if !agent_def.owns.is_empty() {
+        ctx.allowed_write_paths = Some(agent_def.owns.clone());
+    }
     let mut hooks = TurnHooks {
         abort,
         ..TurnHooks::default()
@@ -671,8 +799,7 @@ async fn run_team_internal(
     let mut files_changed = Vec::new();
     let mut failed = false;
     let mut cancelled = false;
-    let isolate_worktrees = (options.apply_worktree_diff || options.preserve_worktree)
-        && workspace.join(".git").exists();
+    let has_git = workspace.join(".git").exists();
 
     for group in &groups {
         let pending_group: Vec<&TeamAgentYaml> = group
@@ -719,6 +846,55 @@ async fn run_team_internal(
         if runnable.is_empty() {
             continue;
         }
+
+        let mutators_in_group: Vec<&TeamAgentYaml> = runnable
+            .iter()
+            .copied()
+            .filter(|a| !options.force_read_only && can_mutate(a))
+            .collect();
+        let isolate_worktrees = has_git
+            && !options.no_worktree
+            && !mutators_in_group.is_empty()
+            && (options.apply_worktree_diff
+                || options.preserve_worktree
+                || runnable.len() > 1);
+        let effective_apply_diff = if isolate_worktrees {
+            options.apply_worktree_diff || !options.preserve_worktree
+        } else {
+            false
+        };
+        let serialize_non_git_mutators = !has_git
+            && !options.no_worktree
+            && !mutators_in_group.is_empty()
+            && runnable.len() > 1;
+
+        if isolate_worktrees {
+            match check_dirty_parent_before_worktree(
+                workspace,
+                &mutators_in_group,
+                &file_ownership,
+            ) {
+                Ok(Some(warn)) => stdout.push_str(&format!("{warn}\n")),
+                Ok(None) => {}
+                Err(err_msg) => {
+                    failed = true;
+                    for agent_def in &runnable {
+                        if let Some(st) = agent_states.get_mut(&agent_def.id) {
+                            st.status = "failed".into();
+                            st.output = err_msg.clone();
+                        }
+                        stdout.push_str(&format!("[{}] failed ({err_msg})\n", agent_def.id));
+                    }
+                    continue;
+                }
+            }
+        }
+        if serialize_non_git_mutators {
+            stdout.push_str(
+                "[team] non-git workspace: serializing mutating group to avoid concurrent file races\n",
+            );
+        }
+
         for agent_def in &runnable {
             if let Some(st) = agent_states.get_mut(&agent_def.id) {
                 st.status = "running".into();
@@ -728,12 +904,12 @@ async fn run_team_internal(
 
         let memory_snap = memory.clone();
         let owns_map = &file_ownership;
-        let futs = runnable.iter().map(|agent_def| {
+        let run_one = |agent_def: &TeamAgentYaml| {
             let ep_c = ep.clone();
             let ws_c = workspace.to_path_buf();
             let abort_c = abort.clone();
             let user_prompt = build_agent_prompt(agent_def, task, &memory_snap);
-            let agent_owned = (*agent_def).clone();
+            let agent_owned = agent_def.clone();
             let aid = agent_def.id.clone();
             let can_mutate_agent = !options.force_read_only && can_mutate(agent_def);
             let force_ro = options.force_read_only;
@@ -780,11 +956,23 @@ async fn run_team_internal(
                     Err(e) => (aid, Err(e), 0u64, wt),
                 }
             }
-        });
+        };
 
-        for (aid, outcome, usage, wt) in futures_util::future::join_all(futs).await {
+        let group_results = if serialize_non_git_mutators {
+            let mut seq_results = Vec::with_capacity(runnable.len());
+            for agent_def in &runnable {
+                seq_results.push(run_one(agent_def).await);
+            }
+            seq_results
+        } else {
+            futures_util::future::join_all(runnable.iter().map(|a| run_one(a))).await
+        };
+
+        for (aid, outcome, usage, wt) in group_results {
+            let mut teardown_err: Option<String> = None;
             if let Some((wt_dir, br)) = wt {
                 let mut td_opts = options;
+                td_opts.apply_worktree_diff = effective_apply_diff;
                 if outcome.is_err() {
                     // Never apply partial edits from failed or cancelled agents.
                     td_opts.apply_worktree_diff = false;
@@ -808,10 +996,21 @@ async fn run_team_internal(
                     Err(e) => {
                         failed = true;
                         stdout.push_str(&format!("[{aid}] worktree teardown error: {e}\n"));
+                        teardown_err = Some(e);
                     }
                 }
             }
             match outcome {
+                Ok(_content) if teardown_err.is_some() => {
+                    failed = true;
+                    let err_msg = teardown_err.unwrap_or_default();
+                    if let Some(st) = agent_states.get_mut(&aid) {
+                        st.status = "failed".into();
+                        st.output = err_msg;
+                        st.token_count = usage;
+                    }
+                    stdout.push_str(&format!("[{aid}] failed (worktree teardown)\n"));
+                }
                 Ok(content) => {
                     total_tokens += usage;
                     memory.insert(aid.clone(), content.clone());
@@ -904,11 +1103,13 @@ fn can_mutate(agent: &TeamAgentYaml) -> bool {
     if agent.read_only == Some(true) {
         return false;
     }
-    if agent.read_only == Some(false) && agent.tools.is_empty() {
-        return true;
+    if agent.tools.is_empty() {
+        return agent.read_only == Some(false) || !agent.owns.is_empty();
     }
     agent.tools.iter().any(|t| {
-        MUTATING_TOOLS.contains(&t.as_str()) || !crate::agent::tools::is_read_only_tool(t)
+        let name = t.as_str();
+        !matches!(name, "todo_write" | "ask_user")
+            && (MUTATING_TOOLS.contains(&name) || !crate::agent::tools::is_read_only_tool(name))
     })
 }
 
@@ -1199,7 +1400,7 @@ mod tests {
             TeamRunOptions {
                 apply_worktree_diff: false,
                 preserve_worktree: true,
-                force_read_only: false,
+                ..Default::default()
             },
         )
         .unwrap();
@@ -1215,7 +1416,7 @@ mod tests {
             TeamRunOptions {
                 apply_worktree_diff: true,
                 preserve_worktree: false,
-                force_read_only: false,
+                ..Default::default()
             },
         )
         .unwrap_err();
@@ -1231,7 +1432,7 @@ mod tests {
             TeamRunOptions {
                 apply_worktree_diff: true,
                 preserve_worktree: false,
-                force_read_only: false,
+                ..Default::default()
             },
         )
         .unwrap();
@@ -1463,7 +1664,7 @@ mod tests {
             TeamRunOptions {
                 apply_worktree_diff: true,
                 preserve_worktree: false,
-                force_read_only: false,
+                ..Default::default()
             },
             None,
         )
@@ -1512,6 +1713,52 @@ mod tests {
             std::env::remove_var("CHAMP_TRUST_WORKSPACE");
         }
         srv.abort();
+        let _ = fs::remove_dir_all(&ws);
+    }
+
+    #[test]
+    fn dirty_parent_check_expands_untracked_subdirs_with_uall() {
+        let ws = std::env::temp_dir().join(format!("champ-dirty-uall-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&ws);
+        fs::create_dir_all(&ws).unwrap();
+        assert!(run_git_sync(&ws, &["init"]).unwrap().status.success());
+        let _ = run_git_sync(&ws, &["config", "user.email", "t@example.com"]);
+        let _ = run_git_sync(&ws, &["config", "user.name", "Test"]);
+        fs::write(ws.join("base.txt"), "base\n").unwrap();
+        assert!(run_git_sync(&ws, &["add", "."]).unwrap().status.success());
+        assert!(run_git_sync(&ws, &["commit", "-m", "init"]).unwrap().status.success());
+
+        // Create an untracked file nested inside an untracked directory.
+        fs::create_dir_all(ws.join("newdir/sub")).unwrap();
+        fs::write(ws.join("newdir/sub/owned.rs"), "// dirty\n").unwrap();
+
+        let agent = TeamAgentYaml {
+            id: "a".into(),
+            name: "A".into(),
+            role: "a".into(),
+            model: None,
+            tools: vec!["write_file".into()],
+            owns: vec!["newdir/sub/owned.rs".into()],
+            depends_on: vec![],
+            system_prompt: String::new(),
+            max_iterations: None,
+            read_only: Some(false),
+        };
+        let mut owns_map = HashMap::new();
+        owns_map.insert(agent.id.clone(), agent.owns.clone());
+        let err = check_dirty_parent_before_worktree(&ws, &[&agent], &owns_map).unwrap_err();
+        assert!(
+            err.contains("newdir/sub/owned.rs"),
+            "expected expanded nested untracked file in error, got: {err}"
+        );
+
+        let mut other_owns = HashMap::new();
+        other_owns.insert(agent.id.clone(), vec!["src/**".to_string()]);
+        let warn = check_dirty_parent_before_worktree(&ws, &[&agent], &other_owns)
+            .unwrap()
+            .unwrap();
+        assert!(warn.contains("newdir/sub/owned.rs"));
+
         let _ = fs::remove_dir_all(&ws);
     }
 }

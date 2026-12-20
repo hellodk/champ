@@ -13,7 +13,6 @@ use tokio::process::Command;
 use crate::config_cmd::champ_home;
 
 const HOOK_TIMEOUT_MS: u64 = 5_000;
-const HOOK_DENY_EXIT: i32 = 2;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum HookEvent {
@@ -129,7 +128,7 @@ async fn run_hook_command(def: &HookDefinition, payload: &Value) -> HookRunResul
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
-    crate::security::strip_sensitive_env_tokio(&mut cmd);
+    crate::security::apply_safe_subprocess_env_tokio(&mut cmd);
     let mut child = match cmd.spawn() {
         Ok(c) => c,
         Err(e) => {
@@ -150,14 +149,27 @@ async fn run_hook_command(def: &HookDefinition, payload: &Value) -> HookRunResul
     };
     match tokio::time::timeout(Duration::from_millis(HOOK_TIMEOUT_MS), run_fut).await {
         Ok(Ok(out)) => {
-            if out.status.code() == Some(HOOK_DENY_EXIT) {
-                let reason = String::from_utf8_lossy(&out.stderr).trim().to_string();
-                return HookRunResult {
-                    blocked: Some(if reason.is_empty() {
-                        "Hook denied this action.".into()
+            if !out.status.success() {
+                let parsed = parse_hook_stdout_json(&out.stdout);
+                let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+                let stdout = String::from_utf8_lossy(&out.stdout).trim().to_string();
+                let reason = parsed.blocked.unwrap_or_else(|| {
+                    if !stderr.is_empty() {
+                        stderr
+                    } else if !stdout.is_empty() {
+                        stdout
                     } else {
-                        reason
-                    }),
+                        format!(
+                            "Hook exited with status {}",
+                            out.status
+                                .code()
+                                .map(|c| c.to_string())
+                                .unwrap_or_else(|| "signal".into())
+                        )
+                    }
+                });
+                return HookRunResult {
+                    blocked: Some(reason),
                     ..Default::default()
                 };
             }
@@ -294,7 +306,10 @@ mod tests {
 
     #[tokio::test]
     async fn pre_tool_use_exit_2_blocks_tool() {
-        let _guard = crate::security::TEST_ENV_LOCK.lock().unwrap();
+        let _guard = crate::security::TEST_ENV_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let prev_trust = std::env::var("CHAMP_TRUST_WORKSPACE").ok();
         let ws = std::env::temp_dir().join(format!("champ-hooks-{}", std::process::id()));
         let _ = fs::remove_dir_all(&ws);
         fs::create_dir_all(ws.join(".champ")).unwrap();
@@ -337,7 +352,11 @@ mod tests {
         let stop_res = run_lifecycle_hooks(HookEvent::Stop, Some("s1"), None, &ws).await;
         assert_eq!(stop_res.additional_context.as_deref(), Some("stop-ctx"));
 
-        std::env::remove_var("CHAMP_TRUST_WORKSPACE");
+        if let Some(v) = prev_trust {
+            std::env::set_var("CHAMP_TRUST_WORKSPACE", v);
+        } else {
+            std::env::remove_var("CHAMP_TRUST_WORKSPACE");
+        }
         let _ = fs::remove_dir_all(&ws);
     }
 }

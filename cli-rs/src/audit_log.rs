@@ -1,6 +1,6 @@
 //! Hash-chained append-only audit trail for native CLI tool use (`.champ/audit.jsonl`).
 
-use std::fs::{File, OpenOptions};
+use std::fs::File;
 use std::io::{BufRead, BufReader, Seek, SeekFrom};
 use std::path::Path;
 use std::sync::Mutex;
@@ -37,19 +37,26 @@ struct AuditFileLock(File);
 
 #[cfg(unix)]
 impl AuditFileLock {
-    fn acquire(dir: &Path) -> Option<Self> {
+    fn acquire(workspace: &Path, exclusive: bool) -> Result<Self, String> {
         use std::os::unix::io::AsRawFd;
-        let lock_path = dir.join(".audit.lock");
-        let f = OpenOptions::new()
-            .create(true)
-            .read(true)
-            .write(true)
-            .open(lock_path)
-            .ok()?;
-        unsafe {
-            libc::flock(f.as_raw_fd(), libc::LOCK_EX);
+        let lock_path = workspace.join(".champ").join(".audit.lock");
+        let f = crate::security::open_no_symlink_rw_under(workspace, &lock_path)?;
+        let op = if exclusive {
+            libc::LOCK_EX
+        } else {
+            libc::LOCK_SH
+        };
+        loop {
+            let rc = unsafe { libc::flock(f.as_raw_fd(), op) };
+            if rc == 0 {
+                return Ok(Self(f));
+            }
+            let err = std::io::Error::last_os_error();
+            if err.raw_os_error() == Some(libc::EINTR) {
+                continue;
+            }
+            return Err(format!("flock {}: {err}", lock_path.display()));
         }
-        Some(Self(f))
     }
 }
 
@@ -123,7 +130,13 @@ pub fn record_tool_with_duration(
         return;
     }
     #[cfg(unix)]
-    let _file_lock = AuditFileLock::acquire(&dir);
+    let _file_lock = match AuditFileLock::acquire(workspace, true) {
+        Ok(lock) => lock,
+        Err(e) => {
+            eprintln!("champ: audit lock failed (refusing unlocked write): {e}");
+            return;
+        }
+    };
     let path = dir.join("audit.jsonl");
     let at = chrono_lite_iso();
     let scrubbed = detail.map(crate::security::scrub_secrets_in_text);
@@ -159,7 +172,7 @@ pub fn record_tool_with_duration(
     if let Some(ms) = duration_ms {
         line["durationMs"] = json!(ms);
     }
-    if let Err(e) = crate::security::append_line_no_symlink(&path, &line.to_string()) {
+    if let Err(e) = crate::security::append_line_no_symlink_under(workspace, &path, &line.to_string()) {
         eprintln!("champ: audit write failed: {e}");
     }
 }
@@ -173,9 +186,20 @@ pub struct AuditTailEntry {
     pub detail: Option<String>,
 }
 
+fn read_audit_snapshot(workspace: &Path) -> Result<String, &'static str> {
+    let dir = workspace.join(".champ");
+    let path = dir.join("audit.jsonl");
+    if !path.exists() {
+        return Err("no audit log");
+    }
+    let _guard = AUDIT_WRITE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    #[cfg(unix)]
+    let _file_lock = AuditFileLock::acquire(workspace, false).map_err(|_| "audit lock failed")?;
+    std::fs::read_to_string(&path).map_err(|_| "no audit log")
+}
+
 pub fn tail_events(workspace: &Path, limit: usize) -> Vec<AuditTailEntry> {
-    let path = workspace.join(".champ").join("audit.jsonl");
-    let Ok(text) = std::fs::read_to_string(&path) else {
+    let Ok(text) = read_audit_snapshot(workspace) else {
         return Vec::new();
     };
     let mut entries = Vec::new();
@@ -204,10 +228,7 @@ pub fn tail_events(workspace: &Path, limit: usize) -> Vec<AuditTailEntry> {
 
 /// Verify SHA-256 hash chain across `.champ/audit.jsonl`.
 pub fn verify_hash_chain(workspace: &Path) -> Result<usize, &'static str> {
-    let path = workspace.join(".champ").join("audit.jsonl");
-    let Ok(text) = std::fs::read_to_string(&path) else {
-        return Err("no audit log");
-    };
+    let text = read_audit_snapshot(workspace)?;
     let mut n = 0usize;
     let mut expected_prev = GENESIS_HASH.to_string();
     let mut saw_unchained = false;

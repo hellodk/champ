@@ -489,6 +489,35 @@ pub fn evaluate_effective_tool_policy(
     }
 }
 
+/// Evaluate `path` policy for a candidate entry during `file_search`, `grep_search`, or `list_directory`.
+/// Returns `false` for `DENY` (always) and for `ASK` when not auto-approved.
+pub fn is_path_readable_under_policy(
+    layers: &PolicyLayers,
+    cwd: &Path,
+    rel_path: &str,
+    headless: bool,
+    auto_approve: bool,
+) -> bool {
+    let effective_headless = headless && !auto_approve;
+    let norm = normalize_policy_path(Some(cwd), rel_path);
+    let mut evals = vec![evaluate_one(layers, "path", &norm, false, effective_headless)];
+    if norm != rel_path {
+        evals.push(evaluate_one(
+            layers,
+            "path",
+            rel_path,
+            false,
+            effective_headless,
+        ));
+    }
+    let eval = worst_evaluation(&evals);
+    match eval.decision.as_str() {
+        "ALLOW" => true,
+        "ASK" => auto_approve,
+        _ => false,
+    }
+}
+
 pub fn tool_requires_approval(name: &str) -> bool {
     if name.starts_with("mcp_") || name == "delegate_task" {
         return true;
