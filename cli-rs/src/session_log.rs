@@ -109,6 +109,8 @@ pub struct FileSnapshotEntry {
     pub path: String,
     pub existed: bool,
     pub before_content: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub before_content_b64: Option<String>,
     pub after_sha256: Option<String>,
 }
 
@@ -134,8 +136,21 @@ pub fn load_file_checkpoints(
     session_id: &str,
 ) -> Result<Vec<FileCheckpointRecord>, String> {
     let path = checkpoints_file(workspace, session_id)?;
-    let Ok(raw) = std::fs::read_to_string(&path) else {
-        return Ok(Vec::new());
+    match std::fs::symlink_metadata(&path) {
+        Ok(meta) if meta.file_type().is_symlink() => {
+            return Err(format!(
+                "refusing symlinked checkpoint store: {}",
+                path.display()
+            ));
+        }
+        Ok(_) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) => return Err(format!("failed to inspect checkpoint store: {e}")),
+    }
+    let raw = match std::fs::read_to_string(&path) {
+        Ok(s) => s,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) => return Err(format!("failed to read checkpoint store: {e}")),
     };
     serde_json::from_str(&raw).map_err(|e| format!("corrupt checkpoint store: {e}"))
 }
@@ -153,15 +168,21 @@ pub fn create_file_checkpoint(
             continue;
         };
         let existed = abs.exists();
-        let before_content = if existed {
-            std::fs::read_to_string(&abs).ok()
+        let (before_content, before_content_b64) = if existed {
+            let bytes = std::fs::read(&abs)
+                .map_err(|e| format!("failed to snapshot {}: {e}", rel))?;
+            match String::from_utf8(bytes) {
+                Ok(text) => (Some(text), None),
+                Err(err) => (None, Some(encode_base64(&err.into_bytes()))),
+            }
         } else {
-            None
+            (None, None)
         };
         entries.push(FileSnapshotEntry {
             path: rel.clone(),
             existed,
             before_content,
+            before_content_b64,
             after_sha256: None,
         });
     }
@@ -215,13 +236,31 @@ pub fn restore_file_checkpoint(
             .last()
             .ok_or_else(|| "no checkpoints recorded for this session".to_string())?
     };
+    let ws_canon = workspace.canonicalize().map_err(|e| e.to_string())?;
     let mut restored = Vec::new();
     for entry in &target.entries {
         let abs = crate::agent::tools::resolve_in_workspace_for_write(workspace, &entry.path)?;
         if entry.existed {
-            if let Some(content) = &entry.before_content {
-                crate::security::write_atomic_secure(&abs, content.as_bytes(), false)?;
+            if let Some(b64) = &entry.before_content_b64 {
+                let bytes = decode_base64(b64)
+                    .map_err(|e| format!("corrupt binary snapshot for {}: {e}", entry.path))?;
+                crate::security::write_atomic_secure_bytes_under(
+                    &ws_canon, &abs, &bytes, false,
+                )?;
                 restored.push(entry.path.clone());
+            } else if let Some(content) = &entry.before_content {
+                crate::security::write_atomic_secure_bytes_under(
+                    &ws_canon,
+                    &abs,
+                    content.as_bytes(),
+                    false,
+                )?;
+                restored.push(entry.path.clone());
+            } else {
+                return Err(format!(
+                    "checkpoint entry {} is missing snapshot content",
+                    entry.path
+                ));
             }
         } else if abs.exists() {
             std::fs::remove_file(&abs).map_err(|e| e.to_string())?;
@@ -231,10 +270,13 @@ pub fn restore_file_checkpoint(
     Ok(restored)
 }
 
+/// Truncate a session JSONL log to at most `keep_turns` recorded user/assistant turns.
+/// Turns are counted by `"role": "user"` boundaries inside `"kind": "messages"` records,
+/// and any `"checkpoint"` records beyond the kept messages are also dropped.
 pub fn truncate_session_to_turn_count(
     workspace: &Path,
     session_id: &str,
-    keep_messages: usize,
+    keep_turns: usize,
 ) -> Result<(), String> {
     if !is_valid_session_id(session_id) {
         return Err(format!("invalid session id: {session_id}"));
@@ -244,27 +286,72 @@ pub fn truncate_session_to_turn_count(
         return Ok(());
     };
     let mut out = Vec::new();
-    let mut seen_msgs = 0usize;
+    let mut turns_seen = 0usize;
+    let mut kept_messages = 0usize;
+    let mut truncated = false;
     for line in raw.lines() {
         let trimmed = line.trim();
         if trimmed.is_empty() {
             continue;
         }
-        let Ok(v) = serde_json::from_str::<serde_json::Value>(trimmed) else {
+        let Ok(mut v) = serde_json::from_str::<serde_json::Value>(trimmed) else {
             continue;
         };
-        if v.get("kind").and_then(|k| k.as_str()) == Some("messages") {
-            let count = v
-                .get("messages")
-                .and_then(|m| m.as_array())
-                .map(|a| a.len())
-                .unwrap_or(0);
-            if seen_msgs >= keep_messages {
-                continue;
+        let kind = v.get("kind").and_then(|k| k.as_str()).unwrap_or("");
+        match kind {
+            "header" => {
+                out.push(trimmed.to_string());
             }
-            seen_msgs += count;
+            "messages" => {
+                if truncated || keep_turns == 0 {
+                    truncated = true;
+                    continue;
+                }
+                let Some(arr) = v.get("messages").and_then(|m| m.as_array()) else {
+                    continue;
+                };
+                let orig_len = arr.len();
+                let mut kept = Vec::with_capacity(orig_len);
+                for msg in arr {
+                    let is_user = msg.get("role").and_then(|r| r.as_str()) == Some("user");
+                    if is_user {
+                        if turns_seen >= keep_turns {
+                            truncated = true;
+                            break;
+                        }
+                        turns_seen += 1;
+                    }
+                    kept.push(msg.clone());
+                }
+                if !kept.is_empty() {
+                    kept_messages += kept.len();
+                    if kept.len() == orig_len {
+                        out.push(trimmed.to_string());
+                    } else {
+                        v["messages"] = serde_json::Value::Array(kept);
+                        out.push(v.to_string());
+                    }
+                }
+            }
+            "checkpoint" => {
+                if truncated {
+                    continue;
+                }
+                let up_to = v
+                    .get("upTo")
+                    .and_then(|u| u.as_u64())
+                    .map(|n| n as usize)
+                    .unwrap_or(0);
+                if up_to <= kept_messages {
+                    out.push(trimmed.to_string());
+                }
+            }
+            _ => {
+                if !truncated {
+                    out.push(trimmed.to_string());
+                }
+            }
         }
-        out.push(trimmed.to_string());
     }
     let body = if out.is_empty() {
         String::new()
@@ -272,6 +359,70 @@ pub fn truncate_session_to_turn_count(
         out.join("\n") + "\n"
     };
     crate::security::write_atomic_secure(&path, body.as_bytes(), true)
+}
+
+fn encode_base64(input: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
+    for chunk in input.chunks(3) {
+        let b0 = chunk[0] as u32;
+        let b1 = if chunk.len() > 1 { chunk[1] as u32 } else { 0 };
+        let b2 = if chunk.len() > 2 { chunk[2] as u32 } else { 0 };
+        let triple = (b0 << 16) | (b1 << 8) | b2;
+        out.push(TABLE[((triple >> 18) & 0x3f) as usize] as char);
+        out.push(TABLE[((triple >> 12) & 0x3f) as usize] as char);
+        if chunk.len() > 1 {
+            out.push(TABLE[((triple >> 6) & 0x3f) as usize] as char);
+        } else {
+            out.push('=');
+        }
+        if chunk.len() > 2 {
+            out.push(TABLE[(triple & 0x3f) as usize] as char);
+        } else {
+            out.push('=');
+        }
+    }
+    out
+}
+
+fn decode_base64(input: &str) -> Result<Vec<u8>, String> {
+    fn val(b: u8) -> Result<u8, String> {
+        match b {
+            b'A'..=b'Z' => Ok(b - b'A'),
+            b'a'..=b'z' => Ok(b - b'a' + 26),
+            b'0'..=b'9' => Ok(b - b'0' + 52),
+            b'+' => Ok(62),
+            b'/' => Ok(63),
+            _ => Err(format!("invalid base64 byte: {}", b as char)),
+        }
+    }
+    let bytes: Vec<u8> = input
+        .bytes()
+        .filter(|b| !b.is_ascii_whitespace())
+        .collect();
+    if !bytes.len().is_multiple_of(4) {
+        return Err("invalid base64 length".into());
+    }
+    let mut out = Vec::with_capacity((bytes.len() / 4) * 3);
+    for chunk in bytes.as_chunks::<4>().0 {
+        let a = val(chunk[0])?;
+        let b = val(chunk[1])?;
+        let pad1 = chunk[2] == b'=';
+        let pad2 = chunk[3] == b'=';
+        if pad1 && !pad2 {
+            return Err("invalid base64 padding".into());
+        }
+        let c = if pad1 { 0 } else { val(chunk[2])? };
+        let d = if pad2 { 0 } else { val(chunk[3])? };
+        out.push((a << 2) | (b >> 4));
+        if !pad1 {
+            out.push((b << 4) | (c >> 2));
+        }
+        if !pad2 {
+            out.push((c << 6) | d);
+        }
+    }
+    Ok(out)
 }
 
 fn count_total_messages(path: &Path) -> usize {
@@ -342,6 +493,48 @@ mod tests {
         std::fs::write(ws.join(".champ/checkpoints/s-cp.json"), "{truncated").unwrap();
         let err = restore_file_checkpoint(&ws, "s-cp", None).unwrap_err();
         assert!(err.contains("corrupt checkpoint store"));
+        let _ = std::fs::remove_dir_all(&ws);
+    }
+
+    #[test]
+    fn binary_file_checkpoint_roundtrips_non_utf8_bytes() {
+        let ws = std::env::temp_dir().join(format!("champ-cp-bin-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&ws);
+        std::fs::create_dir_all(&ws).unwrap();
+        let orig_bytes: Vec<u8> = vec![0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0xff, 0x00, 0xfe];
+        std::fs::write(ws.join("img.bin"), &orig_bytes).unwrap();
+        let cp = create_file_checkpoint(&ws, "s-bin", &["img.bin".into()]).unwrap();
+        std::fs::write(ws.join("img.bin"), b"corrupted").unwrap();
+        let restored = restore_file_checkpoint(&ws, "s-bin", Some(&cp)).unwrap();
+        assert_eq!(restored, vec!["img.bin"]);
+        assert_eq!(std::fs::read(ws.join("img.bin")).unwrap(), orig_bytes);
+        let _ = std::fs::remove_dir_all(&ws);
+    }
+
+    #[test]
+    fn truncate_session_to_turn_count_uses_turn_boundaries_and_drops_stale_checkpoints() {
+        let ws = std::env::temp_dir().join(format!("champ-trunc-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&ws);
+        std::fs::create_dir_all(&ws).unwrap();
+        append_agent_turn(&ws, Some("s-t"), "m", "u1", "a1").unwrap();
+        append_checkpoint(&ws, "s-t", "cp1", "after turn 1").unwrap();
+        append_agent_turn(&ws, Some("s-t"), "m", "u2", "a2").unwrap();
+        append_checkpoint(&ws, "s-t", "cp2", "after turn 2").unwrap();
+        append_agent_turn(&ws, Some("s-t"), "m", "u3", "a3").unwrap();
+
+        truncate_session_to_turn_count(&ws, "s-t", 1).unwrap();
+        let raw = std::fs::read_to_string(sessions_dir(&ws).join("s-t.jsonl")).unwrap();
+        assert!(raw.contains("\"u1\""));
+        assert!(raw.contains("\"cp1\""));
+        assert!(!raw.contains("\"u2\""));
+        assert!(!raw.contains("\"cp2\""));
+        assert!(!raw.contains("\"u3\""));
+
+        truncate_session_to_turn_count(&ws, "s-t", 0).unwrap();
+        let raw_zero = std::fs::read_to_string(sessions_dir(&ws).join("s-t.jsonl")).unwrap();
+        assert!(raw_zero.contains("\"kind\":\"header\""));
+        assert!(!raw_zero.contains("\"u1\""));
+        assert!(!raw_zero.contains("\"cp1\""));
         let _ = std::fs::remove_dir_all(&ws);
     }
 }

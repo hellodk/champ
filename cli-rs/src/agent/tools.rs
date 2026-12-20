@@ -584,6 +584,7 @@ fn check_protected_write_path(workspace: &Path, path: &Path) -> Result<(), Strin
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 pub async fn execute(
     workspace: &Path,
     name: &str,
@@ -609,6 +610,7 @@ pub async fn execute(
 }
 
 /// Run PreToolUse hooks, evaluate layered tool policy, and prompt for approval when needed.
+#[allow(clippy::too_many_arguments)]
 pub async fn preflight_hooks_and_policy(
     workspace: &Path,
     session_rules: &[crate::policy_cmd::PolicyRule],
@@ -715,6 +717,7 @@ pub async fn finish_hooked_tool(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 pub async fn execute_with_session_rules(
     workspace: &Path,
     name: &str,
@@ -876,13 +879,10 @@ async fn execute_inner_with_context(
     }
     match name {
         "read_file" => {
+            use std::io::Read;
+
             let rel = arg_str(args, "path")?;
             let path = resolve_in_workspace(workspace, &rel)?;
-            let data = fs::read(&path).map_err(|e| e.to_string())?;
-            if data.iter().take(512).any(|&b| b == 0) {
-                return Err("binary file cannot be read as UTF-8 text".into());
-            }
-            let text = String::from_utf8_lossy(&data);
             let start_line = args
                 .get("start_line")
                 .or_else(|| args.get("startLine"))
@@ -899,14 +899,48 @@ async fn execute_inner_with_context(
                 if e < s {
                     return Err("end_line must be >= start_line".into());
                 }
+                let file = fs::File::open(&path).map_err(|err| err.to_string())?;
+                let mut reader = std::io::BufReader::with_capacity(8192, file);
                 let mut out = Vec::new();
-                for (idx, line) in text.lines().enumerate() {
-                    let line_no = idx + 1;
-                    if line_no >= s && line_no <= e {
-                        out.push(format!("{line_no}: {line}"));
+                let mut out_bytes = 0usize;
+                let mut line_no = 0usize;
+                let mut checked_bytes = 0usize;
+                let mut line_buf = Vec::new();
+                loop {
+                    line_buf.clear();
+                    let read_n = read_line_bounded(
+                        &mut reader,
+                        &mut line_buf,
+                        MAX_READ + 1,
+                        line_no + 1 >= s,
+                    )
+                    .map_err(|err| err.to_string())?;
+                    if read_n == 0 {
+                        break;
                     }
+                    if checked_bytes < 512 {
+                        let check_len = (512 - checked_bytes).min(line_buf.len());
+                        if line_buf[..check_len].contains(&0) {
+                            return Err("binary file cannot be read as UTF-8 text".into());
+                        }
+                        checked_bytes += check_len;
+                    }
+                    line_no += 1;
                     if line_no > e {
                         break;
+                    }
+                    if line_no >= s {
+                        while matches!(line_buf.last(), Some(b'\n' | b'\r')) {
+                            line_buf.pop();
+                        }
+                        let capped_len = line_buf.len().min(MAX_READ);
+                        let line_text = String::from_utf8_lossy(&line_buf[..capped_len]);
+                        let formatted = format!("{line_no}: {line_text}");
+                        out_bytes += formatted.len() + 1;
+                        out.push(formatted);
+                        if out_bytes >= MAX_READ {
+                            break;
+                        }
                     }
                 }
                 let joined = out.join("\n") + "\n";
@@ -916,14 +950,30 @@ async fn execute_inner_with_context(
                     joined
                 });
             }
-            if data.len() > MAX_READ {
+
+            let file = fs::File::open(&path).map_err(|e| e.to_string())?;
+            let mut buf = Vec::with_capacity(8192);
+            file.take((MAX_READ + 1) as u64)
+                .read_to_end(&mut buf)
+                .map_err(|e| e.to_string())?;
+            if buf.iter().take(512).any(|&b| b == 0) {
+                return Err("binary file cannot be read as UTF-8 text".into());
+            }
+            if buf.len() > MAX_READ {
+                let mut end = MAX_READ;
+                while end > 0 && (buf[end] & 0b1100_0000) == 0b1000_0000 {
+                    end -= 1;
+                }
+                if end == 0 {
+                    end = MAX_READ;
+                }
                 return Ok(format!(
                     "(truncated {} bytes)\n{}",
                     MAX_READ,
-                    String::from_utf8_lossy(&data[..MAX_READ])
+                    String::from_utf8_lossy(&buf[..end])
                 ));
             }
-            Ok(text.into_owned())
+            Ok(String::from_utf8_lossy(&buf).into_owned())
         }
         "list_directory" => {
             let rel = arg_str(args, "path").unwrap_or_else(|_| ".".into());
@@ -1092,21 +1142,52 @@ async fn execute_inner_with_context(
                     continue;
                 };
                 let lines: Vec<&str> = text.lines().collect();
-                for (i, line) in lines.iter().enumerate() {
-                    if re.is_match(line) {
-                        if context_lines == 0 {
+                if context_lines == 0 {
+                    for (i, line) in lines.iter().enumerate() {
+                        if re.is_match(line) {
                             out.push(format!("{rel_p}:{}:{}", i + 1, line));
-                        } else {
-                            let lo = i.saturating_sub(context_lines);
-                            let hi = (i + context_lines).min(lines.len().saturating_sub(1));
-                            for idx in lo..=hi {
-                                let sep = if idx == i { ':' } else { '-' };
-                                out.push(format!("{rel_p}{}{}{}", sep, idx + 1, lines[idx]));
+                            if out.len() >= MAX_GREP_MATCHES {
+                                out.push("… (truncated)".into());
+                                return Ok(out.join("\n") + "\n");
                             }
                         }
-                        if out.len() >= MAX_GREP_MATCHES {
-                            out.push("… (truncated)".into());
-                            return Ok(out.join("\n") + "\n");
+                    }
+                } else {
+                    let mut matched_indices = Vec::new();
+                    for (i, line) in lines.iter().enumerate() {
+                        if re.is_match(line) {
+                            matched_indices.push(i);
+                        }
+                    }
+                    if !matched_indices.is_empty() {
+                        let matched_set: std::collections::HashSet<usize> =
+                            matched_indices.iter().copied().collect();
+                        let mut windows: Vec<(usize, usize)> = Vec::new();
+                        for &i in &matched_indices {
+                            let lo = i.saturating_sub(context_lines);
+                            let hi = (i + context_lines).min(lines.len().saturating_sub(1));
+                            if let Some(last) = windows.last_mut() {
+                                if lo <= last.1 + 1 {
+                                    last.1 = last.1.max(hi);
+                                    continue;
+                                }
+                            }
+                            windows.push((lo, hi));
+                        }
+                        for (w_idx, (lo, hi)) in windows.into_iter().enumerate() {
+                            if w_idx > 0 {
+                                out.push("--".into());
+                            }
+                            for (idx, line_text) in
+                                lines.iter().enumerate().take(hi + 1).skip(lo)
+                            {
+                                let sep = if matched_set.contains(&idx) { ':' } else { '-' };
+                                out.push(format!("{rel_p}{sep}{}{sep}{line_text}", idx + 1));
+                                if out.len() >= MAX_GREP_MATCHES {
+                                    out.push("… (truncated)".into());
+                                    return Ok(out.join("\n") + "\n");
+                                }
+                            }
                         }
                     }
                 }
@@ -1191,6 +1272,9 @@ async fn execute_inner_with_context(
         "edit_file" => {
             let rel = arg_str(args, "path")?;
             let old = arg_str(args, "old_string")?;
+            if old.is_empty() {
+                return Err("old_string cannot be empty".into());
+            }
             let new = arg_str(args, "new_string")?;
             let replace_all = args
                 .get("replace_all")
@@ -1236,6 +1320,9 @@ async fn execute_inner_with_context(
                     .get("old_string")
                     .and_then(|v| v.as_str())
                     .ok_or_else(|| format!("hunk {idx} missing old_string"))?;
+                if old.is_empty() {
+                    return Err(format!("hunk {idx}: old_string cannot be empty"));
+                }
                 let new = h
                     .get("new_string")
                     .and_then(|v| v.as_str())
@@ -1448,7 +1535,12 @@ async fn execute_inner_with_context(
                 .get("offsetBytes")
                 .and_then(|v| v.as_u64())
                 .map(|n| n as usize);
-            let (snap, out) = JobManager::global().read(&job_id, tail_lines, offset_bytes)?;
+            let (snap, out) = JobManager::global().read_in_workspace(
+                workspace,
+                &job_id,
+                tail_lines,
+                offset_bytes,
+            )?;
             Ok(format!(
                 "Job {} [{}] exit={:?} truncated={}\n\n{}",
                 snap.id,
@@ -1460,7 +1552,7 @@ async fn execute_inner_with_context(
         }
         "kill_terminal_job" => {
             let job_id = arg_str(args, "jobId")?;
-            let snap = JobManager::global().kill(&job_id)?;
+            let snap = JobManager::global().kill_in_workspace(workspace, &job_id)?;
             Ok(format!("Job {} [{}]\n", snap.id, snap.status))
         }
         other => Err(format!("unknown tool: {other}")),
@@ -1629,8 +1721,40 @@ async fn run_git_args(workspace: &Path, args: &[&str]) -> Result<String, String>
 }
 
 async fn run_shell(workspace: &Path, command: &str) -> Result<String, String> {
-    let cmd = build_shell_command(workspace, command);
+    let cmd = build_shell_command(workspace, command)?;
     format_process_output(cmd, shell_timeout_duration()).await
+}
+
+fn read_line_bounded<R: std::io::BufRead>(
+    reader: &mut R,
+    buf: &mut Vec<u8>,
+    max_bytes: usize,
+    stop_when_capped: bool,
+) -> std::io::Result<usize> {
+    let mut total = 0usize;
+    loop {
+        let avail = reader.fill_buf()?;
+        if avail.is_empty() {
+            return Ok(total);
+        }
+        if let Some(pos) = avail.iter().position(|&b| b == b'\n') {
+            let take = (pos + 1).min(max_bytes.saturating_sub(buf.len()));
+            buf.extend_from_slice(&avail[..take]);
+            reader.consume(pos + 1);
+            total += pos + 1;
+            return Ok(total);
+        }
+        let n = avail.len();
+        if buf.len() < max_bytes {
+            let take = n.min(max_bytes - buf.len());
+            buf.extend_from_slice(&avail[..take]);
+        }
+        reader.consume(n);
+        total += n;
+        if stop_when_capped && buf.len() >= max_bytes {
+            return Ok(total);
+        }
+    }
 }
 
 /// Returns true when relative path stays strictly inside workspace (no `..`, root, or Windows drive prefix).
@@ -1699,8 +1823,8 @@ mod tests {
         assert!(!names.contains(&"delete_file".into()));
     }
 
-    #[tokio::test]
-    async fn read_file_lines_write_new_file_apply_hunks_and_delete() {
+    #[test]
+    fn read_file_lines_write_new_file_apply_hunks_and_delete() {
         let _guard = crate::security::TEST_ENV_LOCK
             .lock()
             .unwrap_or_else(|e| e.into_inner());
@@ -1708,74 +1832,76 @@ mod tests {
         let _ = fs::remove_dir_all(&ws);
         fs::create_dir_all(&ws).unwrap();
         let mut pending = Vec::new();
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        rt.block_on(async {
+            execute_inner(
+                &ws,
+                "write_file",
+                &json!({ "path": "nested/demo.rs", "content": "line1\nline2\nline3\n" }),
+                true,
+                &mut pending,
+                None,
+            )
+            .await
+            .unwrap();
 
-        execute_inner(
-            &ws,
-            "write_file",
-            &json!({ "path": "nested/demo.rs", "content": "line1\nline2\nline3\n" }),
-            true,
-            &mut pending,
-            None,
-        )
-        .await
-        .unwrap();
+            let ranged = execute_inner(
+                &ws,
+                "read_file",
+                &json!({ "path": "nested/demo.rs", "start_line": 2, "end_line": 3 }),
+                true,
+                &mut pending,
+                None,
+            )
+            .await
+            .unwrap();
+            assert!(ranged.contains("2: line2"));
+            assert!(ranged.contains("3: line3"));
+            assert!(!ranged.contains("1: line1"));
 
-        let ranged = execute_inner(
-            &ws,
-            "read_file",
-            &json!({ "path": "nested/demo.rs", "start_line": 2, "end_line": 3 }),
-            true,
-            &mut pending,
-            None,
-        )
-        .await
-        .unwrap();
-        assert!(ranged.contains("2: line2"));
-        assert!(ranged.contains("3: line3"));
-        assert!(!ranged.contains("1: line1"));
+            execute_inner(
+                &ws,
+                "apply_hunks",
+                &json!({
+                    "path": "nested/demo.rs",
+                    "hunks": [
+                        { "old_string": "line1", "new_string": "alpha" },
+                        { "old_string": "line3", "new_string": "omega" }
+                    ]
+                }),
+                true,
+                &mut pending,
+                None,
+            )
+            .await
+            .unwrap();
+            let text = fs::read_to_string(ws.join("nested/demo.rs")).unwrap();
+            assert_eq!(text, "alpha\nline2\nomega\n");
 
-        execute_inner(
-            &ws,
-            "apply_hunks",
-            &json!({
-                "path": "nested/demo.rs",
-                "hunks": [
-                    { "old_string": "line1", "new_string": "alpha" },
-                    { "old_string": "line3", "new_string": "omega" }
-                ]
-            }),
-            true,
-            &mut pending,
-            None,
-        )
-        .await
-        .unwrap();
-        let text = fs::read_to_string(ws.join("nested/demo.rs")).unwrap();
-        assert_eq!(text, "alpha\nline2\nomega\n");
+            let found = execute_inner(
+                &ws,
+                "file_search",
+                &json!({ "pattern": "**/*.rs" }),
+                true,
+                &mut pending,
+                None,
+            )
+            .await
+            .unwrap();
+            assert!(found.contains("nested/demo.rs"));
 
-        let found = execute_inner(
-            &ws,
-            "file_search",
-            &json!({ "pattern": "**/*.rs" }),
-            true,
-            &mut pending,
-            None,
-        )
-        .await
-        .unwrap();
-        assert!(found.contains("nested/demo.rs"));
-
-        execute_inner(
-            &ws,
-            "delete_file",
-            &json!({ "path": "nested/demo.rs" }),
-            true,
-            &mut pending,
-            None,
-        )
-        .await
-        .unwrap();
-        assert!(!ws.join("nested/demo.rs").exists());
+            execute_inner(
+                &ws,
+                "delete_file",
+                &json!({ "path": "nested/demo.rs" }),
+                true,
+                &mut pending,
+                None,
+            )
+            .await
+            .unwrap();
+            assert!(!ws.join("nested/demo.rs").exists());
+        });
 
         let _ = fs::remove_dir_all(&ws);
     }
