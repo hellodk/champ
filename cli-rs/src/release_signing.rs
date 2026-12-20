@@ -43,7 +43,7 @@ pub fn parse_checksum_file(bytes: &[u8]) -> Option<ChecksumLine> {
     })
 }
 
-fn verify_signature(checksum_bytes: &[u8], signature: &[u8], public_key_pem: &str) -> bool {
+pub fn verify_signature(checksum_bytes: &[u8], signature: &[u8], public_key_pem: &str) -> bool {
     use rsa::pkcs8::DecodePublicKey;
     use rsa::{Pkcs1v15Sign, RsaPublicKey};
     let Ok(key) = RsaPublicKey::from_public_key_pem(public_key_pem) else {

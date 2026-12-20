@@ -1,12 +1,15 @@
 use std::fs;
 use std::io::{self, BufRead, IsTerminal, Write};
-use std::time::Duration;
 
 use serde_json::{json, Value};
 use serde_yaml::Value as YamlValue;
 
 use crate::config_cmd::{config_path, read_providers_document, write_providers_document};
 use crate::local_profile::{ensure_local_defaults, local_profile_readme_hint, LOCAL_BASE_URL, LOCAL_MODEL};
+use crate::provider_cmd::{
+    classify_discovered_model, normalize_provider, probe_endpoint_smart,
+    store_secret_in_keyring_or_env_ref, validate_onboarding_url,
+};
 
 #[derive(Debug, Clone)]
 pub struct SetupSelection {
@@ -22,6 +25,18 @@ pub fn run_setup() -> (i32, String, String) {
 }
 
 pub fn run_setup_with_args(argv: &[String]) -> (i32, String, String) {
+    for arg in argv.iter().skip(1) {
+        if !matches!(
+            arg.as_str(),
+            "--yes" | "-y" | "--ollama" | "--non-interactive" | "--interactive"
+        ) {
+            return (
+                2,
+                String::new(),
+                format!("champ setup: unexpected argument \"{arg}\"\n"),
+            );
+        }
+    }
     let quick_yes = argv.iter().any(|a| a == "--yes" || a == "-y" || a == "--ollama");
     let non_interactive = quick_yes
         || argv.iter().any(|a| a == "--non-interactive")
@@ -88,51 +103,126 @@ fn default_for_provider(provider: &str) -> (&'static str, &'static str, &'static
             "OPENAI_API_KEY",
             "text-embedding-3-small",
         ),
+        "vllm" => ("http://127.0.0.1:8000", "Qwen/Qwen2.5-Coder-7B-Instruct", "", ""),
+        "llamacpp" => ("http://127.0.0.1:8080", "qwen2.5-coder", "", ""),
         _ => (LOCAL_BASE_URL, LOCAL_MODEL, "", "nomic-embed-text"),
     }
 }
 
-fn normalize_setup_provider(raw: &str) -> String {
-    match raw.trim().to_ascii_lowercase().as_str() {
-        "anthropic" | "claude" => "anthropic".into(),
-        "gemini" | "google" => "gemini".into(),
-        "openai" | "openai-compatible" | "openaicompatible" => "openai-compatible".into(),
-        _ => "ollama".into(),
-    }
-}
-
 fn run_interactive_wizard() -> Result<String, String> {
-    println!("Champ Setup Wizard (native)");
-    println!("---------------------------");
-    let raw_prov = prompt_line(
-        "Provider (ollama | openai-compatible | anthropic | gemini)",
-        "ollama",
-    )?;
-    let provider = normalize_setup_provider(&raw_prov);
-    let (def_url, def_model, def_env, def_emb) = default_for_provider(&provider);
-    let base_url = prompt_line("Base URL", def_url)?;
-    let model = prompt_line("Default model", def_model)?;
-    let env_name = prompt_line("API key env var name (blank if none)", def_env)?;
-    let emb_model = prompt_line("Embedding model (blank to skip)", def_emb)?;
+    println!("Champ Setup Wizard (Smart Endpoint-First)");
+    println!("-----------------------------------------");
+    let raw_url = prompt_line("Endpoint URL", LOCAL_BASE_URL)?;
+    let base_url = validate_onboarding_url(&raw_url)?;
+    let mut probe = probe_endpoint_smart(&base_url, None, None);
+    let mut api_key_env: Option<String> = None;
+    let mut raw_secret: Option<String> = None;
+
+    if probe.auth_required {
+        let cred_in = prompt_line(
+            "Endpoint requires auth (401/403). Enter API key or env:VAR_NAME",
+            "",
+        )?;
+        if let Some(var) = cred_in.strip_prefix("env:") {
+            let v = var.trim();
+            if !v.is_empty() {
+                api_key_env = Some(v.to_string());
+                let secret = std::env::var(v).ok();
+                probe = probe_endpoint_smart(&base_url, Some(probe.protocol), secret.as_deref());
+            }
+        } else if !cred_in.trim().is_empty() {
+            raw_secret = Some(cred_in.trim().to_string());
+            probe = probe_endpoint_smart(&base_url, Some(probe.protocol), raw_secret.as_deref());
+        }
+    }
+
+    let (provider, model, embedding_model, reachable) = if !probe.models.is_empty() {
+        let prov = probe.protocol.to_string();
+        println!("Detected {prov} with {} model(s):", probe.models.len());
+        println!("  [0] Auto (SmartRoute)");
+        for (i, m) in probe.models.iter().enumerate() {
+            let mid = m.get("id").and_then(|v| v.as_str()).unwrap_or("?");
+            println!("  [{}] {}", i + 1, mid);
+        }
+        let pick = prompt_line("Select model [0 for Auto]", "0")?;
+        let best_chat = probe
+            .models
+            .iter()
+            .find(|m| {
+                m.get("capabilitySet")
+                    .and_then(|c| c.get("chat"))
+                    .and_then(|v| v.as_str())
+                    == Some("yes")
+            })
+            .or_else(|| probe.models.first())
+            .and_then(|m| m.get("id").and_then(|v| v.as_str()))
+            .unwrap_or(LOCAL_MODEL)
+            .to_string();
+        let chosen = if pick == "0" || pick.eq_ignore_ascii_case("auto") {
+            best_chat
+        } else if let Ok(n) = pick.parse::<usize>() {
+            probe
+                .models
+                .get(n.saturating_sub(1))
+                .and_then(|m| m.get("id").and_then(|v| v.as_str()))
+                .map(str::to_string)
+                .unwrap_or(best_chat)
+        } else {
+            pick
+        };
+        let detected_embed = probe
+            .models
+            .iter()
+            .find(|m| {
+                m.get("capabilitySet")
+                    .and_then(|c| c.get("embeddings"))
+                    .and_then(|v| v.as_str())
+                    == Some("yes")
+            })
+            .and_then(|m| m.get("id").and_then(|v| v.as_str()))
+            .map(str::to_string);
+        let emb_in = prompt_line(
+            "Embedding model (blank to skip)",
+            detected_embed.as_deref().unwrap_or(""),
+        )?;
+        let emb = if emb_in.trim().is_empty() {
+            None
+        } else {
+            Some(emb_in.trim().to_string())
+        };
+        (prov, chosen, emb, true)
+    } else {
+        let raw_prov = prompt_line(
+            "Endpoint unreachable; provider (ollama | openai-compatible | openai | anthropic | gemini | vllm | llamacpp)",
+            probe.protocol,
+        )?;
+        let provider = normalize_provider(&raw_prov)?.to_string();
+        let (_, def_model, def_env, def_emb) = default_for_provider(&provider);
+        let model = prompt_line("Default model", def_model)?;
+        if api_key_env.is_none() && raw_secret.is_none() {
+            let env_name = prompt_line("API key env var name (blank if none)", def_env)?;
+            if !env_name.trim().is_empty() {
+                api_key_env = Some(env_name.trim().to_string());
+            }
+        }
+        let emb_model = prompt_line("Embedding model (blank to skip)", def_emb)?;
+        let emb = if emb_model.trim().is_empty() {
+            None
+        } else {
+            Some(emb_model.trim().to_string())
+        };
+        (provider, model, emb, false)
+    };
 
     let sel = SetupSelection {
         provider: provider.clone(),
         base_url: base_url.clone(),
         model: model.clone(),
-        api_key_env: if env_name.trim().is_empty() {
-            None
-        } else {
-            Some(env_name.trim().to_string())
-        },
-        embedding_model: if emb_model.trim().is_empty() {
-            None
-        } else {
-            Some(emb_model.trim().to_string())
-        },
+        api_key_env,
+        embedding_model,
     };
 
-    let reachable = probe_endpoint(&sel.provider, &sel.base_url);
-    apply_setup_selection(&sel)?;
+    apply_setup_selection_with_secret(&sel, raw_secret.as_deref())?;
 
     let mut summary = format!(
         "Saved provider `{}` ({}) -> `{}`.\n",
@@ -152,21 +242,14 @@ fn run_interactive_wizard() -> Result<String, String> {
     Ok(summary)
 }
 
-fn probe_endpoint(provider: &str, base_url: &str) -> bool {
-    let url = if provider == "ollama" {
-        format!("{}/api/tags", base_url.trim_end_matches('/'))
-    } else {
-        base_url.trim_end_matches('/').to_string()
-    };
-    reqwest::blocking::Client::builder()
-        .timeout(Duration::from_secs(3))
-        .build()
-        .ok()
-        .and_then(|c| c.get(url).send().ok())
-        .is_some()
+pub fn apply_setup_selection(sel: &SetupSelection) -> Result<(), String> {
+    apply_setup_selection_with_secret(sel, None)
 }
 
-pub fn apply_setup_selection(sel: &SetupSelection) -> Result<(), String> {
+fn apply_setup_selection_with_secret(
+    sel: &SetupSelection,
+    raw_secret: Option<&str>,
+) -> Result<(), String> {
     let path = config_path();
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent).map_err(|e| e.to_string())?;
@@ -185,7 +268,7 @@ pub fn apply_setup_selection(sel: &SetupSelection) -> Result<(), String> {
         );
         if let Some(ref em) = sel.embedding_model {
             let mut idx_map = map
-                .get(&YamlValue::String("indexing".into()))
+                .get(YamlValue::String("indexing".into()))
                 .and_then(|v| v.as_mapping())
                 .cloned()
                 .unwrap_or_default();
@@ -212,11 +295,14 @@ pub fn apply_setup_selection(sel: &SetupSelection) -> Result<(), String> {
         })
     });
     let ep_id = format!("ep_{}", sel.provider.replace('-', "_"));
-    let credential = sel
-        .api_key_env
-        .as_ref()
-        .map(|name| json!({ "kind": "env", "name": name }))
-        .unwrap_or(Value::Null);
+    let credential = if let Some(name) = sel.api_key_env.as_deref() {
+        json!({ "kind": "env", "name": name })
+    } else if let Some(secret) = raw_secret.filter(|s| !s.trim().is_empty()) {
+        let (cred, _) = store_secret_in_keyring_or_env_ref(&ep_id, secret.trim());
+        cred
+    } else {
+        Value::Null
+    };
     let ep_entry = json!({
         "id": ep_id,
         "name": format!("Setup ({})", sel.provider),
@@ -225,7 +311,7 @@ pub fn apply_setup_selection(sel: &SetupSelection) -> Result<(), String> {
         "credential": credential,
         "enabled": true,
         "isDefault": true,
-        "models": [{ "id": sel.model }]
+        "models": [classify_discovered_model(&sel.provider, &sel.model)]
     });
     if let Some(eps) = reg.get_mut("endpoints").and_then(|v| v.as_array_mut()) {
         for e in eps.iter_mut() {

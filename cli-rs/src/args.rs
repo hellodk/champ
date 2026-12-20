@@ -28,6 +28,11 @@ pub struct Flags {
     pub inference: bool,
     pub check: bool,
     pub force: bool,
+    pub ollama: bool,
+    pub non_interactive: bool,
+    pub interactive: bool,
+    pub from_source: bool,
+    pub allow_unsigned: bool,
     pub index_status: bool,
     pub index_rebuild: bool,
     pub index_clear: bool,
@@ -111,8 +116,12 @@ pub enum ParseResult {
     },
     Run(Box<Flags>),
     Update {
+        cwd: String,
         check: bool,
+        dry_run: bool,
         force: bool,
+        from_source: bool,
+        allow_unsigned: bool,
         git_ref: Option<String>,
         repo: Option<String>,
         prefix: Option<String>,
@@ -514,7 +523,32 @@ fn parse_command(head: &str, positionals: &[String], flags: &Flags) -> ParseResu
                 ),
             }
         }
+        "board" => {
+            if flags.tui || flags.repl || flags.rpc {
+                return ParseResult::Error("cannot combine board with --tui, --repl, or --rpc".to_string());
+            }
+            ParseResult::DelegateTs {
+                cwd: flags.cwd.clone(),
+            }
+        }
+        "setup" => {
+            if flags.tui || flags.repl || flags.rpc {
+                return ParseResult::Error("cannot combine setup with --tui, --repl, or --rpc".to_string());
+            }
+            if positionals.len() > 1 {
+                return ParseResult::Error(format!(
+                    "unexpected arguments for \"setup\": {}",
+                    positionals[1..].join(" ")
+                ));
+            }
+            ParseResult::DelegateTs {
+                cwd: flags.cwd.clone(),
+            }
+        }
         "update" => {
+            if flags.tui || flags.repl || flags.rpc {
+                return ParseResult::Error("cannot combine update with --tui, --repl, or --rpc".to_string());
+            }
             if positionals.len() > 1 {
                 return ParseResult::Error(format!(
                     "unexpected arguments for \"update\": {}",
@@ -522,11 +556,25 @@ fn parse_command(head: &str, positionals: &[String], flags: &Flags) -> ParseResu
                 ));
             }
             ParseResult::Update {
-                check: flags.check || flags.dry_run,
+                cwd: flags.cwd.clone(),
+                check: flags.check,
+                dry_run: flags.dry_run,
                 force: flags.force,
+                from_source: flags.from_source,
+                allow_unsigned: flags.allow_unsigned,
                 git_ref: flags.git_ref.clone(),
                 repo: flags.repo.clone(),
                 prefix: flags.prefix.clone(),
+            }
+        }
+        "provider" | "models" | "model" | "doctor" | "browser" => {
+            if flags.tui || flags.repl || flags.rpc {
+                return ParseResult::Error(format!(
+                    "cannot combine {head} with --tui, --repl, or --rpc"
+                ));
+            }
+            ParseResult::DelegateTs {
+                cwd: flags.cwd.clone(),
             }
         }
         _ => ParseResult::DelegateTs {
@@ -538,6 +586,7 @@ fn parse_command(head: &str, positionals: &[String], flags: &Flags) -> ParseResu
 pub fn parse_args(argv: &[String], stdin_is_tty: bool, cwd: &str) -> ParseResult {
     let mut flags = flag_default(cwd);
     let mut positionals: Vec<String> = Vec::new();
+    let mut provider_only_flags: Vec<String> = Vec::new();
     let mut explicit_stdin = false;
     let mut end_of_flags = false;
     let mut i = 0usize;
@@ -798,34 +847,76 @@ pub fn parse_args(argv: &[String], stdin_is_tty: bool, cwd: &str) -> ParseResult
                 flags.preference = Some(v);
             }
             "--ref" => {
-                flags.git_ref = Some(match take_value(argv, &mut i, &name, inline) {
+                let v = match take_value(argv, &mut i, &name, inline) {
                     Ok(v) => v,
                     Err(e) => return ParseResult::Error(e),
-                });
+                };
+                let t = v.trim();
+                if t.is_empty() {
+                    return ParseResult::Error("ref cannot be empty".to_string());
+                }
+                if t.starts_with('-') {
+                    return ParseResult::Error(format!("invalid ref \"{t}\" — cannot start with \"-\""));
+                }
+                if t.chars().any(char::is_whitespace) {
+                    return ParseResult::Error(format!("invalid ref \"{t}\" — cannot contain whitespace"));
+                }
+                flags.git_ref = Some(t.to_string());
             }
             "--repo" => {
-                flags.repo = Some(match take_value(argv, &mut i, &name, inline) {
+                let v = match take_value(argv, &mut i, &name, inline) {
                     Ok(v) => v,
                     Err(e) => return ParseResult::Error(e),
+                };
+                let t = v.trim();
+                if t.is_empty() {
+                    return ParseResult::Error("repo cannot be empty".to_string());
+                }
+                if t.starts_with('-') {
+                    return ParseResult::Error(format!("invalid repo \"{t}\" — cannot start with \"-\""));
+                }
+                if t.chars().any(char::is_whitespace) {
+                    return ParseResult::Error(format!("invalid repo \"{t}\" — cannot contain whitespace"));
+                }
+                let ok_https = reqwest::Url::parse(t).is_ok_and(|u| {
+                    u.scheme() == "https" && u.host_str().is_some_and(|h| !h.is_empty())
                 });
+                if !ok_https {
+                    return ParseResult::Error(format!(
+                        "invalid repo \"{t}\" — must be an https:// URL"
+                    ));
+                }
+                flags.repo = Some(t.to_string());
             }
             "--prefix" => {
-                flags.prefix = Some(match take_value(argv, &mut i, &name, inline) {
+                let v = match take_value(argv, &mut i, &name, inline) {
                     Ok(v) => v,
                     Err(e) => return ParseResult::Error(e),
-                });
+                };
+                if v.trim().is_empty() {
+                    return ParseResult::Error("--prefix cannot be empty".to_string());
+                }
+                flags.prefix = Some(v.trim().to_string());
             }
             "--embedding-model" => {
-                flags.embedding_model = Some(match take_value(argv, &mut i, &name, inline) {
+                let v = match take_value(argv, &mut i, &name, inline) {
                     Ok(v) => v,
                     Err(e) => return ParseResult::Error(e),
-                });
+                };
+                if v.trim().is_empty() {
+                    return ParseResult::Error("--embedding-model cannot be empty".to_string());
+                }
+                flags.embedding_model = Some(v.trim().to_string());
             }
             "--embedding-provider" => {
-                flags.embedding_provider = Some(match take_value(argv, &mut i, &name, inline) {
+                let v = match take_value(argv, &mut i, &name, inline) {
                     Ok(v) => v,
                     Err(e) => return ParseResult::Error(e),
-                });
+                };
+                if v.trim().is_empty() {
+                    return ParseResult::Error("--embedding-provider cannot be empty".to_string());
+                }
+                flags.embedding_provider = Some(v.trim().to_string());
             }
             "--max-iter" | "--max-iterations" => {
                 let v = match take_value(argv, &mut i, &name, inline) {
@@ -855,8 +946,32 @@ pub fn parse_args(argv: &[String], stdin_is_tty: bool, cwd: &str) -> ParseResult
                     }
                 }
             }
+            "--ollama" => {
+                flags.ollama = true;
+            }
+            "--non-interactive" => {
+                flags.non_interactive = true;
+            }
+            "--interactive" => {
+                flags.interactive = true;
+            }
+            "--from-source" => {
+                flags.from_source = true;
+            }
+            "--allow-unsigned" => {
+                flags.allow_unsigned = true;
+            }
+            "--name" | "--add-model" | "--remove-model" | "--api-key-env" => {
+                if let Err(e) = take_value(argv, &mut i, &name, inline) {
+                    return ParseResult::Error(e);
+                }
+                provider_only_flags.push(name);
+            }
+            "--clear-credential" | "--enabled" | "--disabled" => {
+                provider_only_flags.push(name);
+            }
             "--status" | "--rebuild" | "--clear" | "--watch" | "--read-only" | "--explain"
-            | "--non-interactive" | "--interactive" | "--apply-worktree-diff" | "--worktree"
+            | "--apply-worktree-diff" | "--worktree"
             | "--preserve-worktree" | "--no-worktree" | "--auto-approve" => {
                 // Subcommand-specific flags kept as positionals.
                 positionals.push(arg);
@@ -884,6 +999,77 @@ pub fn parse_args(argv: &[String], stdin_is_tty: bool, cwd: &str) -> ParseResult
     }
     if flags.version {
         return ParseResult::Version;
+    }
+
+    // Scoped command-only flags must be validated BEFORE early-exit flags like --sessions / --list-skills.
+    let head_cmd = positionals.first().map(|s| s.as_str());
+    if head_cmd != Some("setup") {
+        if flags.ollama {
+            return ParseResult::Error("--ollama is only valid with `champ setup`".to_string());
+        }
+        if flags.non_interactive {
+            return ParseResult::Error(
+                "--non-interactive is only valid with `champ setup`".to_string(),
+            );
+        }
+        if flags.interactive {
+            return ParseResult::Error(
+                "--interactive is only valid with `champ setup`".to_string(),
+            );
+        }
+    }
+    if head_cmd != Some("provider") {
+        if let Some(bad) = provider_only_flags.first() {
+            return ParseResult::Error(format!("Unknown option: {bad}"));
+        }
+    }
+    if head_cmd != Some("update") {
+        if flags.git_ref.is_some() {
+            return ParseResult::Error("--ref is only valid with `champ update`".to_string());
+        }
+        if flags.repo.is_some() {
+            return ParseResult::Error("--repo is only valid with `champ update`".to_string());
+        }
+        if flags.prefix.is_some() {
+            return ParseResult::Error("--prefix is only valid with `champ update`".to_string());
+        }
+        if flags.from_source {
+            return ParseResult::Error(
+                "--from-source is only valid with `champ update`".to_string(),
+            );
+        }
+        if flags.allow_unsigned {
+            return ParseResult::Error(
+                "--allow-unsigned is only valid with `champ update`".to_string(),
+            );
+        }
+    }
+    if head_cmd != Some("index") {
+        if flags.embedding_model.is_some() {
+            return ParseResult::Error(
+                "--embedding-model is only valid with `champ index`".to_string(),
+            );
+        }
+        if flags.embedding_provider.is_some() {
+            return ParseResult::Error(
+                "--embedding-provider is only valid with `champ index`".to_string(),
+            );
+        }
+    }
+    if (flags.list_sessions || flags.list_skills || head_cmd.is_some_and(is_known_command))
+        && (flags.commit || flags.file.is_some())
+    {
+        if flags.commit {
+            return ParseResult::Error(
+                "--commit only supports one-shot agent runs".to_string(),
+            );
+        }
+        return ParseResult::Error("--file only supports one-shot agent runs".to_string());
+    }
+    if flags.commit && flags.permission_profile.as_deref() == Some("read-only") {
+        return ParseResult::Error(
+            "--commit cannot be combined with --permission-profile read-only".to_string(),
+        );
     }
 
     if flags.list_sessions {
@@ -991,6 +1177,16 @@ pub fn parse_args(argv: &[String], stdin_is_tty: bool, cwd: &str) -> ParseResult
 
     if flags.json && matches!(mode, Mode::Tui | Mode::Repl) {
         return ParseResult::Error("--json only supports one-shot agent runs".to_string());
+    }
+    if flags.commit && matches!(mode, Mode::Tui | Mode::Repl | Mode::Rpc) {
+        return ParseResult::Error(
+            "--commit only supports one-shot agent runs (cannot combine with --tui, --repl, or --rpc)".to_string(),
+        );
+    }
+    if flags.file.is_some() && matches!(mode, Mode::Tui | Mode::Repl | Mode::Rpc) {
+        return ParseResult::Error(
+            "--file only supports one-shot agent runs (cannot combine with --tui, --repl, or --rpc)".to_string(),
+        );
     }
 
     ParseResult::Run(Box::new(flags))
@@ -1387,16 +1583,6 @@ mod tests {
                 "--inference",
                 "--check",
                 "--force",
-                "--ref",
-                "main",
-                "--repo",
-                "https://github.com/x/y.git",
-                "--prefix",
-                "/tmp/p",
-                "--embedding-model",
-                "m",
-                "--embedding-provider",
-                "p",
                 "do it",
             ]),
             true,
@@ -1423,15 +1609,71 @@ mod tests {
                 );
                 assert_eq!(f.preference.as_deref(), Some("balanced"));
                 assert_eq!(f.max_attempts, Some(2));
-                assert_eq!(f.git_ref.as_deref(), Some("main"));
-                assert_eq!(f.repo.as_deref(), Some("https://github.com/x/y.git"));
-                assert_eq!(f.prefix.as_deref(), Some("/tmp/p"));
-                assert_eq!(f.embedding_model.as_deref(), Some("m"));
-                assert_eq!(f.embedding_provider.as_deref(), Some("p"));
                 assert_eq!(f.task.as_deref(), Some("do it"));
             }
             other => panic!("expected run, got {other:?}"),
         }
+
+        // Update-only flags work with `update` and error outside `update`.
+        assert!(matches!(
+            parse_args(
+                &args(&[
+                    "update",
+                    "--ref",
+                    "main",
+                    "--repo",
+                    "https://github.com/x/y.git",
+                    "--prefix",
+                    "/tmp/p",
+                    "--from-source",
+                    "--allow-unsigned",
+                ]),
+                true,
+                "/ws"
+            ),
+            ParseResult::Update {
+                from_source: true,
+                allow_unsigned: true,
+                ref git_ref,
+                ref repo,
+                ref prefix,
+                ..
+            } if git_ref.as_deref() == Some("main")
+                && repo.as_deref() == Some("https://github.com/x/y.git")
+                && prefix.as_deref() == Some("/tmp/p")
+        ));
+        assert!(matches!(
+            parse_args(&args(&["--ref", "main", "do it"]), true, "/ws"),
+            ParseResult::Error(_)
+        ));
+        assert!(matches!(
+            parse_args(&args(&["update", "--prefix", ""]), true, "/ws"),
+            ParseResult::Error(_)
+        ));
+        assert!(matches!(
+            parse_args(&args(&["update", "--prefix", "   "]), true, "/ws"),
+            ParseResult::Error(_)
+        ));
+
+        // Index-only flags work with `index` and error outside `index`.
+        assert!(matches!(
+            parse_args(
+                &args(&[
+                    "index",
+                    "--embedding-model",
+                    "m",
+                    "--embedding-provider",
+                    "p",
+                ]),
+                true,
+                "/ws"
+            ),
+            ParseResult::Index { .. }
+        ));
+        assert!(matches!(
+            parse_args(&args(&["--embedding-model", "m", "do it"]), true, "/ws"),
+            ParseResult::Error(_)
+        ));
     }
 
     #[test]

@@ -24,108 +24,181 @@ use crate::args::Flags;
 use super::render::draw_ui;
 use super::state::{
     format_lsp_details, format_lsp_summary, format_mcp_details, format_mcp_summary,
-    route_label_from_state, TuiState, TuiTheme, WorkerCmd, WorkerEvent,
+    route_label_from_state, transcript_items_from_messages, TuiState, TuiTheme, WorkerCmd,
+    WorkerEvent,
 };
 
+pub fn parse_bang_shell_command(raw: &str) -> Option<Result<&str, &'static str>> {
+    let trimmed = raw.trim();
+    let rest = trimmed.strip_prefix('!')?;
+    let cmd = rest.trim();
+    if cmd.is_empty() {
+        Some(Err("Usage: !<shell command>"))
+    } else {
+        Some(Ok(cmd))
+    }
+}
+
+pub async fn execute_local_bang_command(
+    ctx: &mut AgentRuntimeContext,
+    shell_cmd: &str,
+    headless: bool,
+    approve_cb: Option<&mut (dyn FnMut(&ApprovalRequest) -> bool + Send)>,
+) -> Result<String, String> {
+    if ctx.read_only {
+        return Err("Shell execution (!cmd) is disabled in read-only mode.".to_string());
+    }
+    let args = serde_json::json!({ "command": shell_cmd });
+    crate::agent::tools::execute_with_session_rules_and_writes(
+        &ctx.workspace,
+        "run_terminal_cmd",
+        &args,
+        ctx.auto_approve,
+        headless,
+        &ctx.session_policy_rules,
+        approve_cb,
+        &mut ctx.pending_edits,
+        None,
+        ctx.allowed_write_paths.as_deref(),
+    )
+    .await
+}
+
 async fn handle_slash_command(ctx: &mut AgentRuntimeContext, raw: &str) -> String {
+    handle_slash_command_with_events(ctx, raw, None)
+        .await
+        .unwrap_or_default()
+}
+
+async fn handle_slash_command_with_events(
+    ctx: &mut AgentRuntimeContext,
+    raw: &str,
+    ev_tx: Option<&mpsc::Sender<WorkerEvent>>,
+) -> Option<String> {
     let mut parts = raw.trim().splitn(2, char::is_whitespace);
     let cmd = parts.next().unwrap_or("");
     let arg = parts.next().unwrap_or("").trim();
 
     match cmd {
-        "/help" => [
-            "Commands:",
-            "  /model <provider/model|model>   Switch model mid-session",
-            "  /mode <read-only|supervised|autonomous>  Switch permission mode",
-            "  /compact                        Compact context window now",
-            "  /session <id>                   Load/resume saved session",
-            "  /rewind [checkpoint-id]         Restore file checkpoint + conversation turn",
-            "  /plan                           Open task plan modal",
-            "  /details                        Open workspace context drawer",
-            "  /skill <name>                   Inject skill instructions",
-            "  /skills                         List available skills",
-            "  /mcp                            Show MCP servers & tool counts",
-            "  /lsp                            Show LSP server status",
-            "  /plugins                        List loaded plugins",
-            "  /jobs                           List background jobs",
-            "  /clear                          Clear conversation context",
-            "  /quit                           Exit",
-        ]
-        .join("\n"),
+        "/help" => Some(
+            [
+                "Commands:",
+                "  /model <provider/model|model>   Switch model mid-session",
+                "  /mode <read-only|supervised|autonomous>  Switch permission mode",
+                "  /compact                        Compact context window now",
+                "  /session <id>                   Load/resume saved session",
+                "  /rewind [checkpoint-id]         Restore file checkpoint + conversation turn",
+                "  /plan                           Open task plan modal",
+                "  /details                        Open workspace context drawer",
+                "  /skill <name>                   Inject skill instructions",
+                "  /skills                         List available skills",
+                "  /mcp                            Show MCP servers & tool counts",
+                "  /lsp                            Show LSP server status",
+                "  /plugins                        List loaded plugins",
+                "  /jobs                           List background jobs",
+                "  /clear                          Clear conversation context",
+                "  /quit                           Exit",
+                "  !<shell command>                Run local shell command directly",
+            ]
+            .join("\n"),
+        ),
         "/rewind" => {
             let cp = if arg.is_empty() { None } else { Some(arg) };
             match ctx.rewind_last_turn(cp) {
                 Ok(files) => {
+                    if let Some(tx) = ev_tx {
+                        let _ = tx.send(WorkerEvent::Rewound {
+                            restored_files: files,
+                            items: transcript_items_from_messages(&ctx.messages),
+                        });
+                        return None;
+                    }
                     if files.is_empty() {
-                        "Rewound conversation turn cleanly.".into()
+                        Some("Rewound conversation turn cleanly.".into())
                     } else {
-                        format!("Rewound turn and restored: {}", files.join(", "))
+                        Some(format!("Rewound turn and restored: {}", files.join(", ")))
                     }
                 }
-                Err(e) => format!("rewind failed: {e}"),
+                Err(e) => Some(format!("rewind failed: {e}")),
             }
         }
         "/allow-session" => {
             if arg.is_empty() {
-                "usage: /allow-session <tool>".into()
+                Some("usage: /allow-session <tool>".into())
             } else {
                 ctx.allow_tool_for_session(arg);
-                format!("Session allow rule added for {arg}")
+                Some(format!("Session allow rule added for {arg}"))
             }
         }
         "/model" => {
             if arg.is_empty() {
                 let models = list_configured_models();
                 if models.is_empty() {
-                    format!("Current: {}/{}", ctx.endpoint.kind.as_str(), ctx.endpoint.model)
+                    Some(format!("Current: {}/{}", ctx.endpoint.kind.as_str(), ctx.endpoint.model))
                 } else {
-                    models
-                        .iter()
-                        .map(|m| format!("{}/{}", m.provider, m.model))
-                        .collect::<Vec<_>>()
-                        .join("\n")
+                    Some(
+                        models
+                            .iter()
+                            .map(|m| format!("{}/{}", m.provider, m.model))
+                            .collect::<Vec<_>>()
+                            .join("\n"),
+                    )
                 }
             } else {
                 match ctx.switch_model(arg) {
-                    Ok(ep) => format!(
+                    Ok(ep) => Some(format!(
                         "Switched to {}/{} (ctx={} tokens)",
                         ep.kind.as_str(),
                         ep.model,
                         ep.capabilities.context_window
-                    ),
-                    Err(e) => format!("model switch failed: {e}"),
+                    )),
+                    Err(e) => Some(format!("model switch failed: {e}")),
                 }
             }
         }
         "/mode" => match ctx.set_permission_profile(arg) {
-            Ok(()) => format!("Permission profile set to {arg}"),
-            Err(e) => e,
+            Ok(()) => {
+                ctx.session_policy_rules.clear();
+                Some(format!("Permission profile set to {arg}"))
+            }
+            Err(e) => Some(e),
         },
         "/compact" => {
             let report = ctx.compact(true).await;
             if report.compacted {
-                format!(
+                Some(format!(
                     "Compacted {} messages ({} -> {} est. tokens): {}",
                     report.dropped_count, report.tokens_before, report.tokens_after, report.summary
-                )
+                ))
             } else {
-                "Nothing to compact yet.".into()
+                Some("Nothing to compact yet.".into())
             }
         }
         "/session" => {
             if arg.is_empty() {
-                crate::session::sessions_report(&ctx.workspace)
-                    .unwrap_or_else(|e| format!("error: {e}"))
+                Some(
+                    crate::session::sessions_report(&ctx.workspace)
+                        .unwrap_or_else(|e| format!("error: {e}")),
+                )
             } else {
                 match ctx.load_session(arg) {
-                    Ok(n) => format!("Resumed session '{arg}' ({n} messages)."),
-                    Err(e) => format!("error: {e}"),
+                    Ok(n) => {
+                        if let Some(tx) = ev_tx {
+                            let _ = tx.send(WorkerEvent::SessionLoaded {
+                                session_id: arg.to_string(),
+                                items: transcript_items_from_messages(&ctx.messages),
+                            });
+                            return None;
+                        }
+                        Some(format!("Resumed session '{arg}' ({n} messages)."))
+                    }
+                    Err(e) => Some(format!("error: {e}")),
                 }
             }
         }
         "/skill" => {
             if arg.is_empty() {
-                "usage: /skill <name>".into()
+                Some("usage: /skill <name>".into())
             } else if let Some(sk) = crate::skills::resolve_skill(&ctx.workspace, arg, false) {
                 if !sk.allowed_tools.is_empty() {
                     ctx.allowed_tools = Some(sk.allowed_tools);
@@ -134,60 +207,66 @@ async fn handle_slash_command(ctx: &mut AgentRuntimeContext, raw: &str) -> Strin
                     "role": "system",
                     "content": format!("Active skill /{}:\n{}", sk.name, sk.body)
                 }));
-                format!("Activated skill /{}", sk.name)
+                Some(format!("Activated skill /{}", sk.name))
             } else {
-                format!("Skill not found: {arg}")
+                Some(format!("Skill not found: {arg}"))
             }
         }
         "/skills" => {
             let loaded = crate::skills::load_cli_skills(&ctx.workspace, false, None);
-            crate::skills::format_skill_list(&loaded.skills)
+            Some(crate::skills::format_skill_list(&loaded.skills))
         }
         "/mcp" => {
             let statuses = ctx.mcp.statuses();
             if statuses.is_empty() {
-                "No MCP servers configured.".into()
+                Some("No MCP servers configured.".into())
             } else {
-                format_mcp_details(&statuses).join("\n")
+                Some(format_mcp_details(&statuses).join("\n"))
             }
         }
         "/lsp" => {
             let statuses = ctx.lsp.statuses().await;
             if statuses.is_empty() {
-                "No LSP servers configured.".into()
+                Some("No LSP servers configured.".into())
             } else {
-                format_lsp_details(&statuses).join("\n")
+                Some(format_lsp_details(&statuses).join("\n"))
             }
         }
         "/plugins" => {
             let (_, out, _) =
                 crate::plugins::run_plugin_cli(&ctx.workspace, &["plugin".into(), "list".into()]);
-            out.trim_end().to_string()
+            Some(out.trim_end().to_string())
         }
         "/jobs" => {
             let jobs = JobManager::global().list(Some(&ctx.workspace));
             if jobs.is_empty() {
-                "No background jobs.".into()
+                Some("No background jobs.".into())
             } else {
-                jobs.iter()
-                    .map(|j| format!("{} [{}] {:?}", j.id, j.status, j.pid))
-                    .collect::<Vec<_>>()
-                    .join("\n")
+                Some(
+                    jobs.iter()
+                        .map(|j| format!("{} [{}] {:?}", j.id, j.status, j.pid))
+                        .collect::<Vec<_>>()
+                        .join("\n"),
+                )
             }
         }
         "/kill-job" => {
             if arg.is_empty() {
-                "usage: /kill-job <id>".into()
+                Some("usage: /kill-job <id>".into())
             } else {
-                match JobManager::global().kill(arg) {
-                    Ok(s) => format!("Killed job {} (status={}).", s.id, s.status),
-                    Err(e) => format!("kill failed: {e}"),
+                match JobManager::global().kill_in_workspace(&ctx.workspace, arg) {
+                    Ok(s) => Some(format!("Killed job {} (status={}).", s.id, s.status)),
+                    Err(e) => Some(format!("kill failed: {e}")),
                 }
             }
         }
         "/clear" => {
             ctx.reset_conversation();
-            "Cleared conversation history.".into()
+            if let Some(tx) = ev_tx {
+                let _ = tx.send(WorkerEvent::ConversationCleared);
+                return None;
+            }
+            Some("Cleared conversation history.".into())
         }
         other => {
             let skill_name = other.trim_start_matches('/');
@@ -199,9 +278,9 @@ async fn handle_slash_command(ctx: &mut AgentRuntimeContext, raw: &str) -> Strin
                     "role": "system",
                     "content": format!("Active skill /{}:\n{}", sk.name, sk.body)
                 }));
-                format!("Activated skill /{}", sk.name)
+                Some(format!("Activated skill /{}", sk.name))
             } else {
-                format!("Unknown command: {other} (try /help)")
+                Some(format!("Unknown command: {other} (try /help)"))
             }
         }
     }
@@ -256,10 +335,103 @@ fn default_session_id() -> String {
     format!("rust_{ms}")
 }
 
+fn run_tui_bang_shell(
+    ctx: &mut AgentRuntimeContext,
+    rt_w: &tokio::runtime::Runtime,
+    ev_tx: &mpsc::Sender<WorkerEvent>,
+    abort_worker: &Arc<AtomicBool>,
+    shell_cmd: &str,
+) {
+    let tool_id = format!("bang-{}", default_session_id());
+    let _ = ev_tx.send(WorkerEvent::ToolStart {
+        id: tool_id.clone(),
+        name: "run_terminal_cmd".into(),
+        summary: shell_cmd.to_string(),
+        path: None,
+    });
+    let tx_app = ev_tx.clone();
+    let ab_app = Arc::clone(abort_worker);
+    let mut approve_cb = move |req: &ApprovalRequest| -> bool {
+        let (rtx, rrx) = mpsc::channel();
+        if tx_app
+            .send(WorkerEvent::ApprovalRequest {
+                request: req.clone(),
+                reply: rtx,
+            })
+            .is_err()
+        {
+            return false;
+        }
+        loop {
+            if ab_app.load(Ordering::SeqCst) {
+                return false;
+            }
+            match rrx.recv_timeout(Duration::from_millis(100)) {
+                Ok(ok) => return ok,
+                Err(mpsc::RecvTimeoutError::Timeout) => continue,
+                Err(mpsc::RecvTimeoutError::Disconnected) => return false,
+            }
+        }
+    };
+    let res = rt_w.block_on(execute_local_bang_command(
+        ctx,
+        shell_cmd,
+        false,
+        Some(&mut approve_cb),
+    ));
+    match res {
+        Ok(out) => {
+            let _ = ev_tx.send(WorkerEvent::ToolResult {
+                id: tool_id,
+                name: "run_terminal_cmd".into(),
+                ok: true,
+                summary: if out.trim().is_empty() {
+                    "(no output)".into()
+                } else {
+                    out.clone()
+                },
+            });
+            if !out.trim().is_empty() {
+                let _ = ev_tx.send(WorkerEvent::Info(out));
+            }
+            let _ = ev_tx.send(WorkerEvent::TurnFinished {
+                ok: true,
+                cancelled: false,
+                message: String::new(),
+                provider: ctx.endpoint.kind.as_str().to_string(),
+                model: ctx.endpoint.model.clone(),
+                context_window: ctx.endpoint.capabilities.context_window,
+                tokens_est: ctx.token_calibration.estimate_messages_tokens(&ctx.messages),
+                mode_label: current_mode_label(ctx),
+                route_label: route_label_from_state(),
+            });
+        }
+        Err(err) => {
+            let _ = ev_tx.send(WorkerEvent::ToolResult {
+                id: tool_id,
+                name: "run_terminal_cmd".into(),
+                ok: false,
+                summary: err.clone(),
+            });
+            let _ = ev_tx.send(WorkerEvent::TurnFinished {
+                ok: false,
+                cancelled: false,
+                message: err,
+                provider: ctx.endpoint.kind.as_str().to_string(),
+                model: ctx.endpoint.model.clone(),
+                context_window: ctx.endpoint.capabilities.context_window,
+                tokens_est: ctx.token_calibration.estimate_messages_tokens(&ctx.messages),
+                mode_label: current_mode_label(ctx),
+                route_label: route_label_from_state(),
+            });
+        }
+    }
+}
+
 /// Run the full-screen Ratatui TUI synchronously.
 pub fn run_tui_sync(workspace: &Path, flags: &Flags) -> i32 {
     let rt = tokio::runtime::Runtime::new().expect("tokio");
-    let ep = match agent::resolve_flags_endpoint(flags) {
+    let ep = match agent::resolve_flags_endpoint_in_workspace(workspace, flags) {
         Ok(e) => e,
         Err(e) => {
             eprintln!("champ: {e}");
@@ -274,8 +446,25 @@ pub fn run_tui_sync(workspace: &Path, flags: &Flags) -> i32 {
         read_only,
         auto_approve,
     ));
-    if let Some(id) = flags.session.as_deref() {
-        let _ = ctx.load_session(id);
+    if let Some(ref import_path) = flags.import_session {
+        match crate::session::import_session_file(
+            workspace,
+            Path::new(import_path),
+            flags.session.as_deref(),
+        )
+        .and_then(|sid| ctx.load_session(&sid).map(|_| ()))
+        {
+            Ok(()) => {}
+            Err(e) => {
+                eprintln!("champ: failed to import session: {e}");
+                return 1;
+            }
+        }
+    } else if let Some(id) = flags.session.as_deref() {
+        if let Err(e) = ctx.load_session(id) {
+            eprintln!("champ: failed to load session '{id}': {e}");
+            return 1;
+        }
     } else {
         ctx.session_id = Some(default_session_id());
     }
@@ -338,8 +527,11 @@ pub fn run_tui_sync(workspace: &Path, flags: &Flags) -> i32 {
                     let _ = ev_tx.send(WorkerEvent::Info(info));
                 }
                 WorkerCmd::Slash(s) => {
-                    let info = rt_w.block_on(handle_slash_command(&mut ctx, &s));
-                    let _ = ev_tx.send(WorkerEvent::Info(info));
+                    if let Some(info) =
+                        rt_w.block_on(handle_slash_command_with_events(&mut ctx, &s, Some(&ev_tx)))
+                    {
+                        let _ = ev_tx.send(WorkerEvent::Info(info));
+                    }
                     let _ = ev_tx.send(WorkerEvent::SlashFinished {
                         provider: ctx.endpoint.kind.as_str().to_string(),
                         model: ctx.endpoint.model.clone(),
@@ -350,7 +542,42 @@ pub fn run_tui_sync(workspace: &Path, flags: &Flags) -> i32 {
                     });
                     emit_integrations_sync(&ctx, &rt_w, &ev_tx);
                 }
+                WorkerCmd::Shell(shell_cmd) => {
+                    run_tui_bang_shell(&mut ctx, &rt_w, &ev_tx, &abort_worker, &shell_cmd);
+                    emit_integrations_sync(&ctx, &rt_w, &ev_tx);
+                }
                 WorkerCmd::Prompt(prompt) => {
+                    if let Some(parsed_shell) = parse_bang_shell_command(&prompt) {
+                        match parsed_shell {
+                            Ok(shell_cmd) => {
+                                run_tui_bang_shell(
+                                    &mut ctx,
+                                    &rt_w,
+                                    &ev_tx,
+                                    &abort_worker,
+                                    shell_cmd,
+                                );
+                            }
+                            Err(usage) => {
+                                let _ = ev_tx.send(WorkerEvent::Info(usage.to_string()));
+                                let _ = ev_tx.send(WorkerEvent::TurnFinished {
+                                    ok: true,
+                                    cancelled: false,
+                                    message: String::new(),
+                                    provider: ctx.endpoint.kind.as_str().to_string(),
+                                    model: ctx.endpoint.model.clone(),
+                                    context_window: ctx.endpoint.capabilities.context_window,
+                                    tokens_est: ctx
+                                        .token_calibration
+                                        .estimate_messages_tokens(&ctx.messages),
+                                    mode_label: current_mode_label(&ctx),
+                                    route_label: route_label_from_state(),
+                                });
+                            }
+                        }
+                        emit_integrations_sync(&ctx, &rt_w, &ev_tx);
+                        continue;
+                    }
                     let mut hooks = TurnHooks {
                         on_text: Some(Box::new({
                             let tx = ev_tx.clone();
@@ -668,7 +895,7 @@ pub fn repl_prompt_ask_user(
 /// Interactive line REPL (`champ --repl`) for non-alt-screen or piped interactive use.
 pub fn run_repl_sync(workspace: &Path, flags: &Flags) -> i32 {
     let rt = tokio::runtime::Runtime::new().expect("tokio");
-    let ep = match agent::resolve_flags_endpoint(flags) {
+    let ep = match agent::resolve_flags_endpoint_in_workspace(workspace, flags) {
         Ok(e) => e,
         Err(e) => {
             eprintln!("champ: {e}");
@@ -683,8 +910,34 @@ pub fn run_repl_sync(workspace: &Path, flags: &Flags) -> i32 {
         read_only,
         auto_approve,
     ));
-    if let Some(id) = flags.session.as_deref() {
-        let _ = ctx.load_session(id);
+    if let Some(ref import_path) = flags.import_session {
+        match crate::session::import_session_file(
+            workspace,
+            Path::new(import_path),
+            flags.session.as_deref(),
+        )
+        .and_then(|sid| ctx.load_session(&sid).map(|n| (sid, n)))
+        {
+            Ok((sid, n)) => {
+                println!("Imported session '{sid}' ({n} message(s) in context).");
+            }
+            Err(e) => {
+                eprintln!("champ: failed to import session: {e}");
+                return 1;
+            }
+        }
+    } else if let Some(id) = flags.session.as_deref() {
+        match ctx.load_session(id) {
+            Ok(n) => {
+                if n > 0 {
+                    println!("Resumed session '{id}' ({n} message(s) in context).");
+                }
+            }
+            Err(e) => {
+                eprintln!("champ: failed to load session '{id}': {e}");
+                return 1;
+            }
+        }
     } else {
         ctx.session_id = Some(default_session_id());
     }
@@ -728,7 +981,62 @@ pub fn run_repl_sync(workspace: &Path, flags: &Flags) -> i32 {
         if trimmed == "/exit" || trimmed == "/quit" {
             break;
         }
+        if let Some(parsed_shell) = parse_bang_shell_command(trimmed) {
+            match parsed_shell {
+                Err(usage) => println!("{usage}"),
+                Ok(shell_cmd) => {
+                    abort_flag.store(false, Ordering::SeqCst);
+                    in_turn.store(true, Ordering::SeqCst);
+                    let allowed_for_approve = Arc::clone(&session_allowed);
+                    let ab_for_approve = Arc::clone(&abort_flag);
+                    let mut approve_fn = move |req: &ApprovalRequest| -> bool {
+                        if ab_for_approve.load(Ordering::SeqCst) {
+                            return false;
+                        }
+                        if req.allow_session_cache && !req.tool_name.is_empty() {
+                            if let Ok(guard) = allowed_for_approve.lock() {
+                                if guard.contains(&req.tool_name) {
+                                    return true;
+                                }
+                            }
+                        }
+                        let stdin = io::stdin();
+                        let mut reader = stdin.lock();
+                        let mut stderr = io::stderr();
+                        let (approved, allow_sess) =
+                            repl_prompt_approval(req, &mut reader, &mut stderr);
+                        if approved
+                            && allow_sess
+                            && req.allow_session_cache
+                            && !req.tool_name.is_empty()
+                        {
+                            if let Ok(mut guard) = allowed_for_approve.lock() {
+                                guard.insert(req.tool_name.clone());
+                            }
+                        }
+                        approved
+                    };
+                    let res = rt.block_on(execute_local_bang_command(
+                        &mut ctx,
+                        shell_cmd,
+                        false,
+                        Some(&mut approve_fn),
+                    ));
+                    in_turn.store(false, Ordering::SeqCst);
+                    match res {
+                        Ok(out) => print!("{out}"),
+                        Err(e) => eprintln!("error: {e}"),
+                    }
+                }
+            }
+            continue;
+        }
         if trimmed.starts_with('/') {
+            if trimmed.starts_with("/mode ") || trimmed == "/mode" {
+                if let Ok(mut guard) = session_allowed.lock() {
+                    *guard = crate::allowlist::load_tools(workspace);
+                }
+            }
             let msg = rt.block_on(handle_slash_command(&mut ctx, trimmed));
             println!("{msg}");
             continue;
@@ -737,6 +1045,7 @@ pub fn run_repl_sync(workspace: &Path, flags: &Flags) -> i32 {
         abort_flag.store(false, Ordering::SeqCst);
         in_turn.store(true, Ordering::SeqCst);
         let allowed_for_approve = Arc::clone(&session_allowed);
+        let ab_for_approve = Arc::clone(&abort_flag);
         let mut hooks = TurnHooks {
             on_ask_user: Some(Box::new(|question, options| {
                 let stdin = io::stdin();
@@ -745,6 +1054,9 @@ pub fn run_repl_sync(workspace: &Path, flags: &Flags) -> i32 {
                 repl_prompt_ask_user(question, options, &mut reader, &mut stderr)
             })),
             approve: Some(Box::new(move |req| {
+                if ab_for_approve.load(Ordering::SeqCst) {
+                    return false;
+                }
                 if req.allow_session_cache && !req.tool_name.is_empty() {
                     if let Ok(guard) = allowed_for_approve.lock() {
                         if guard.contains(&req.tool_name) {
