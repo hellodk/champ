@@ -732,6 +732,7 @@ fn run_provider_edit(argv: &[String]) -> (i32, String, String) {
         .to_string();
 
     let mut warnings = String::new();
+    let mut pending_keyring_delete: Option<String> = None;
     if let Some(obj) = ep.as_object_mut() {
         if let Some(ref name) = flags.name {
             if !name.trim().is_empty() {
@@ -747,13 +748,11 @@ fn run_provider_edit(argv: &[String]) -> (i32, String, String) {
             obj.insert("enabled".into(), json!(en));
         }
         if flags.clear_credential {
-            if let Some(old_id) = obj
+            pending_keyring_delete = obj
                 .get("credential")
                 .and_then(|c| c.get("id"))
                 .and_then(|v| v.as_str())
-            {
-                delete_keyring_secret(old_id);
-            }
+                .map(str::to_string);
             obj.insert("credential".into(), Value::Null);
         } else if let Some(ref env) = flags.api_key_env {
             if !env.trim().is_empty() {
@@ -808,7 +807,12 @@ fn run_provider_edit(argv: &[String]) -> (i32, String, String) {
     }
 
     match write_providers_document(&doc) {
-        Ok(()) => (0, format!("Updated endpoint {ep_id}.\n"), warnings),
+        Ok(()) => {
+            if let Some(old_id) = pending_keyring_delete {
+                delete_keyring_secret(&old_id);
+            }
+            (0, format!("Updated endpoint {ep_id}.\n"), warnings)
+        }
         Err(e) => (1, String::new(), format!("champ: {e}\n")),
     }
 }
@@ -866,13 +870,11 @@ fn run_provider_remove(argv: &[String]) -> (i32, String, String) {
         .and_then(|v| v.as_str())
         .unwrap_or(&removed_id)
         .to_string();
-    if let Some(cred_id) = removed
+    let pending_keyring_delete = removed
         .get("credential")
         .and_then(|c| c.get("id"))
         .and_then(|v| v.as_str())
-    {
-        delete_keyring_secret(cred_id);
-    }
+        .map(str::to_string);
 
     let mut cleared_tasks: Vec<String> = Vec::new();
     if let Some(assign) = doc.get_mut("assignments").and_then(|v| v.as_object_mut()) {
@@ -922,6 +924,9 @@ fn run_provider_remove(argv: &[String]) -> (i32, String, String) {
 
     match write_providers_document(&doc) {
         Ok(()) => {
+            if let Some(cred_id) = pending_keyring_delete {
+                delete_keyring_secret(&cred_id);
+            }
             let note = if cleared_tasks.is_empty() {
                 String::new()
             } else {

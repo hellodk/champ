@@ -4,6 +4,7 @@ pub mod allowlist;
 pub mod audit_log;
 pub mod board_cmd;
 pub mod config_cmd;
+pub mod diag_log;
 pub mod doctor_cmd;
 pub mod hooks;
 pub mod index_cmd;
@@ -79,11 +80,12 @@ Commands:
                                           Connect to a remote Champ server
   sessions [export <id> --redact|prune]   List, export, or prune workspace sessions
   routing explain                         Explain the last SmartRouter decision
+  logs [--tail <N>] [--clear]             Show or clear diagnostic logs (~/.champ/logs/champ.log)
 
 Interactive TUI / REPL:
   !<cmd> / ! <cmd>        Run a local shell command directly (e.g. `! ls -ltr`)
   /<skill> [args]         Invoke a skill (`/skills` lists built-in, user & plugin skills)
-  /compact /rewind /model /mode /session /plan /details /mcp /lsp /plugins /jobs /clear /quit
+  /compact /rewind /model /mode /session /plan /details /mcp /lsp /plugins /jobs /logs /queue /clear /quit
 
 Options:
   -h, --help              Show this help

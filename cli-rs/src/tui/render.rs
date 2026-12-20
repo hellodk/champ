@@ -9,7 +9,7 @@ use ratatui::widgets::{Block, Borders, Clear, List, ListItem, ListState, Paragra
 use ratatui::Frame;
 
 use super::approval_ui;
-use super::state::{job_rows, truncate_chars, OverlayModal, TuiState};
+use super::state::{job_rows, truncate_chars, EndpointModalMode, OverlayModal, TuiState};
 use super::tool_cards::card_one_line;
 
 /// Compute the exact number of wrapped visual rows for `lines` inside `width`,
@@ -258,29 +258,37 @@ pub fn draw_ui(f: &mut Frame, state: &mut TuiState) {
                 ListItem::new(format!("{prefix}{s}"))
             })
             .collect();
-        let ac_list = List::new(list_items).block(
-            Block::default()
-                .title(" Suggestions (Tab=Complete) ")
-                .borders(Borders::ALL)
-                .border_style(Style::default().fg(t.accent())),
-        );
+        let ac_list = List::new(list_items)
+            .style(modal_surface_style(t))
+            .block(
+                Block::default()
+                    .title(" Suggestions (Tab=Complete) ")
+                    .borders(Borders::ALL)
+                    .border_style(Style::default().fg(t.accent()))
+                    .style(modal_surface_style(t)),
+            );
         f.render_widget(ac_list, popup);
     }
 
     if let Some(pending) = &state.pending_approval {
         let popup = centered_rect(if compact { 92 } else { 70 }, 55, area);
         f.render_widget(Clear, popup);
-        let lines = approval_ui::approval_lines(
+        let lines = approval_ui::approval_lines_for_theme(
             &pending.request,
             &state.mode_label,
             popup.width as usize,
+            t,
         );
-        let modal = Paragraph::new(lines).wrap(Wrap { trim: false }).block(
-            Block::default()
-                .title(" Approval Required ")
-                .borders(Borders::ALL)
-                .border_style(Style::default().fg(t.warn())),
-        );
+        let modal = Paragraph::new(lines)
+            .style(modal_surface_style(t))
+            .wrap(Wrap { trim: false })
+            .block(
+                Block::default()
+                    .title(" Approval Required ")
+                    .borders(Borders::ALL)
+                    .border_style(Style::default().fg(t.warn()))
+                    .style(modal_surface_style(t)),
+            );
         f.render_widget(modal, popup);
         return;
     }
@@ -291,7 +299,8 @@ pub fn draw_ui(f: &mut Frame, state: &mut TuiState) {
         let block = Block::default()
             .title(" Question from Agent ")
             .borders(Borders::ALL)
-            .border_style(Style::default().fg(t.accent()));
+            .border_style(Style::default().fg(t.accent()))
+            .style(modal_surface_style(t));
         let inner = block.inner(popup);
         f.render_widget(block, popup);
 
@@ -309,6 +318,7 @@ pub fn draw_ui(f: &mut Frame, state: &mut TuiState) {
             format!("\nOptions: {}", pq.options.join(", "))
         };
         let q_body = Paragraph::new(format!("{}{opts_line}", pq.question))
+            .style(modal_surface_style(t))
             .wrap(Wrap { trim: false });
         f.render_widget(q_body, q_chunks[0]);
 
@@ -321,10 +331,12 @@ pub fn draw_ui(f: &mut Frame, state: &mut TuiState) {
             ans_disp_w.saturating_sub(qw.saturating_sub(1))
         };
         let ans_para = Paragraph::new(format!("Answer: {}", pq.answer))
+            .style(modal_surface_style(t))
             .scroll((0, ans_h_scroll as u16));
         f.render_widget(ans_para, q_chunks[1]);
         f.render_widget(
-            Paragraph::new("[Enter] Submit   [Esc] Dismiss").style(Style::default().fg(t.muted())),
+            Paragraph::new("[Enter] Submit   [Esc] Dismiss")
+                .style(Style::default().bg(t.llm_card_bg()).fg(t.muted())),
             q_chunks[2],
         );
         if q_chunks[1].width > 0 && q_chunks[1].height > 0 {
@@ -353,18 +365,26 @@ pub fn draw_ui(f: &mut Frame, state: &mut TuiState) {
                 idx + 1,
                 state.tool_records.len()
             );
-            let modal = Paragraph::new(body).wrap(Wrap { trim: false }).block(
-                Block::default()
-                    .title(title)
-                    .borders(Borders::ALL)
-                    .border_style(Style::default().fg(t.accent())),
-            );
+            let modal = Paragraph::new(body)
+                .style(modal_surface_style(t))
+                .wrap(Wrap { trim: false })
+                .block(
+                    Block::default()
+                        .title(title)
+                        .borders(Borders::ALL)
+                        .border_style(Style::default().fg(t.accent()))
+                        .style(modal_surface_style(t)),
+                );
             f.render_widget(modal, popup);
             return;
         }
     }
 
     draw_overlay_modal(f, state, compact, area);
+}
+
+fn modal_surface_style(t: super::state::TuiTheme) -> Style {
+    Style::default().bg(t.llm_card_bg()).fg(t.fg())
 }
 
 fn draw_overlay_modal(f: &mut Frame, state: &TuiState, compact: bool, area: Rect) {
@@ -377,7 +397,8 @@ fn draw_overlay_modal(f: &mut Frame, state: &TuiState, compact: bool, area: Rect
             let outer = Block::default()
                 .title(" Select Model (Type to filter, Enter=Switch, Esc=Close) ")
                 .borders(Borders::ALL)
-                .border_style(Style::default().fg(t.accent()));
+                .border_style(Style::default().fg(t.accent()))
+                .style(modal_surface_style(t));
             let inner = outer.inner(popup);
             f.render_widget(outer, popup);
 
@@ -397,7 +418,10 @@ fn draw_overlay_modal(f: &mut Frame, state: &TuiState, compact: bool, area: Rect
                     Style::default().fg(if filter.is_empty() { t.muted() } else { t.fg() }),
                 ),
             ]);
-            f.render_widget(Paragraph::new(filter_line), mp_chunks[0]);
+            f.render_widget(
+                Paragraph::new(filter_line).style(modal_surface_style(t)),
+                mp_chunks[0],
+            );
 
             let filtered = state.filtered_model_infos(filter);
             let max_w = (mp_chunks[1].width as usize).saturating_sub(4);
@@ -428,6 +452,7 @@ fn draw_overlay_modal(f: &mut Frame, state: &TuiState, compact: bool, area: Rect
                 Some((*cursor).min(list_items.len().saturating_sub(1)))
             };
             let list = List::new(list_items)
+                .style(modal_surface_style(t))
                 .highlight_symbol("▶ ")
                 .highlight_style(Style::default().fg(t.accent()).add_modifier(Modifier::BOLD));
             let mut list_state = ListState::default().with_selected(sel);
@@ -441,6 +466,7 @@ fn draw_overlay_modal(f: &mut Frame, state: &TuiState, compact: bool, area: Rect
                 "Permission Mode: supervised",
                 "Permission Mode: autonomous",
                 "Toggle Theme (Dark / Light)",
+                "Manage Endpoints (/endpoints)",
             ];
             let items: Vec<ListItem> = opts
                 .iter()
@@ -450,12 +476,15 @@ fn draw_overlay_modal(f: &mut Frame, state: &TuiState, compact: bool, area: Rect
                     ListItem::new(format!("{prefix}{label}"))
                 })
                 .collect();
-            let list = List::new(items).block(
-                Block::default()
-                    .title(" Settings (Enter=Apply, Esc=Close) ")
-                    .borders(Borders::ALL)
-                    .border_style(Style::default().fg(t.accent())),
-            );
+            let list = List::new(items)
+                .style(modal_surface_style(t))
+                .block(
+                    Block::default()
+                        .title(" Settings (Enter=Apply, Esc=Close) ")
+                        .borders(Borders::ALL)
+                        .border_style(Style::default().fg(t.accent()))
+                        .style(modal_surface_style(t)),
+                );
             f.render_widget(list, popup);
         }
         OverlayModal::Sessions { cursor } => {
@@ -484,13 +513,15 @@ fn draw_overlay_modal(f: &mut Frame, state: &TuiState, compact: bool, area: Rect
                     (rows, Some(sel))
                 };
             let list = List::new(items)
+                .style(modal_surface_style(t))
                 .highlight_symbol("▶ ")
                 .highlight_style(Style::default().fg(t.accent()).add_modifier(Modifier::BOLD))
                 .block(
                     Block::default()
                         .title(" Sessions (Enter=Resume, k=Delete, d=IDs, Esc=Close) ")
                         .borders(Borders::ALL)
-                        .border_style(Style::default().fg(t.accent())),
+                        .border_style(Style::default().fg(t.accent()))
+                        .style(modal_surface_style(t)),
                 );
             let mut list_state = ListState::default().with_selected(selected);
             f.render_stateful_widget(list, popup, &mut list_state);
@@ -526,12 +557,16 @@ fn draw_overlay_modal(f: &mut Frame, state: &TuiState, compact: bool, area: Rect
                 lines.push(format!("Workspace: {}", state.workspace_label));
                 lines.push("Press d for details, Esc to close.".into());
             }
-            let p = Paragraph::new(lines.join("\n")).wrap(Wrap { trim: false }).block(
-                Block::default()
-                    .title(" Integrations (MCP / LSP) ")
-                    .borders(Borders::ALL)
-                    .border_style(Style::default().fg(t.accent())),
-            );
+            let p = Paragraph::new(lines.join("\n"))
+                .style(modal_surface_style(t))
+                .wrap(Wrap { trim: false })
+                .block(
+                    Block::default()
+                        .title(" Integrations (MCP / LSP) ")
+                        .borders(Borders::ALL)
+                        .border_style(Style::default().fg(t.accent()))
+                        .style(modal_surface_style(t)),
+                );
             f.render_widget(p, popup);
         }
         OverlayModal::Plan => {
@@ -555,24 +590,29 @@ fn draw_overlay_modal(f: &mut Frame, state: &TuiState, compact: bool, area: Rect
                     })
                     .collect()
             };
-            let list = List::new(items).block(
-                Block::default()
-                    .title(" Active Plan (Esc=Close) ")
-                    .borders(Borders::ALL)
-                    .border_style(Style::default().fg(t.accent())),
-            );
+            let list = List::new(items)
+                .style(modal_surface_style(t))
+                .block(
+                    Block::default()
+                        .title(" Active Plan (Esc=Close) ")
+                        .borders(Borders::ALL)
+                        .border_style(Style::default().fg(t.accent()))
+                        .style(modal_surface_style(t)),
+                );
             f.render_widget(list, popup);
         }
         OverlayModal::Details => {
             let popup = centered_rect(if compact { 92 } else { 70 }, 65, area);
             f.render_widget(Clear, popup);
             let p = Paragraph::new(context_rail_lines(state))
+                .style(modal_surface_style(t))
                 .wrap(Wrap { trim: false })
                 .block(
                     Block::default()
                         .title(" Workspace Context Details (Esc=Close) ")
                         .borders(Borders::ALL)
-                        .border_style(Style::default().fg(t.accent())),
+                        .border_style(Style::default().fg(t.accent()))
+                        .style(modal_surface_style(t)),
                 );
             f.render_widget(p, popup);
         }
@@ -588,13 +628,15 @@ fn draw_overlay_modal(f: &mut Frame, state: &TuiState, compact: bool, area: Rect
                 (list_items, Some(sel))
             };
             let list = List::new(items)
+                .style(modal_surface_style(t))
                 .highlight_symbol("▶ ")
                 .highlight_style(Style::default().fg(t.accent()).add_modifier(Modifier::BOLD))
                 .block(
                     Block::default()
                         .title(" Background jobs (x=Kill, Esc=Close) ")
                         .borders(Borders::ALL)
-                        .border_style(Style::default().fg(t.accent())),
+                        .border_style(Style::default().fg(t.accent()))
+                        .style(modal_surface_style(t)),
                 );
             let mut list_state = ListState::default().with_selected(selected);
             f.render_stateful_widget(list, popup, &mut list_state);
@@ -607,12 +649,16 @@ fn draw_overlay_modal(f: &mut Frame, state: &TuiState, compact: bool, area: Rect
             } else {
                 state.doctor_report.clone()
             };
-            let p = Paragraph::new(body).wrap(Wrap { trim: false }).block(
-                Block::default()
-                    .title(" Champ Doctor (F12=Refresh, Esc=Close) ")
-                    .borders(Borders::ALL)
-                    .border_style(Style::default().fg(t.ok())),
-            );
+            let p = Paragraph::new(body)
+                .style(modal_surface_style(t))
+                .wrap(Wrap { trim: false })
+                .block(
+                    Block::default()
+                        .title(" Champ Doctor (F12=Refresh, Esc=Close) ")
+                        .borders(Borders::ALL)
+                        .border_style(Style::default().fg(t.ok()))
+                        .style(modal_surface_style(t)),
+                );
             f.render_widget(p, popup);
         }
         OverlayModal::Audit => {
@@ -636,12 +682,41 @@ fn draw_overlay_modal(f: &mut Frame, state: &TuiState, compact: bool, area: Rect
                 }
                 lines.join("\n")
             };
-            let p = Paragraph::new(body).wrap(Wrap { trim: false }).block(
-                Block::default()
-                    .title(" Audit tail (F9, Esc=Close) ")
-                    .borders(Borders::ALL)
-                    .border_style(Style::default().fg(t.warn())),
-            );
+            let p = Paragraph::new(body)
+                .style(modal_surface_style(t))
+                .wrap(Wrap { trim: false })
+                .block(
+                    Block::default()
+                        .title(" Audit tail (F9, Esc=Close) ")
+                        .borders(Borders::ALL)
+                        .border_style(Style::default().fg(t.warn()))
+                        .style(modal_surface_style(t)),
+                );
+            f.render_widget(p, popup);
+        }
+        OverlayModal::Logs => {
+            let popup = centered_rect(if compact { 92 } else { 78 }, 62, area);
+            f.render_widget(Clear, popup);
+            let path = crate::diag_log::default_log_path();
+            let lines = crate::diag_log::tail_lines(30);
+            let body = if lines.is_empty() {
+                format!(
+                    "No diagnostic log entries yet.\nLog file: {}\nSet CHAMP_LOG_LEVEL=debug for verbose output.",
+                    path.display()
+                )
+            } else {
+                format!("{}\n\n{}", path.display(), lines.join("\n"))
+            };
+            let p = Paragraph::new(body)
+                .style(modal_surface_style(t))
+                .wrap(Wrap { trim: false })
+                .block(
+                    Block::default()
+                        .title(" Diagnostic Logs (/logs, Esc=Close) ")
+                        .borders(Borders::ALL)
+                        .border_style(Style::default().fg(t.accent()))
+                        .style(modal_surface_style(t)),
+                );
             f.render_widget(p, popup);
         }
         OverlayModal::Policy => {
@@ -652,24 +727,32 @@ fn draw_overlay_modal(f: &mut Frame, state: &TuiState, compact: bool, area: Rect
                 "Active permission profile: {}\nPolicy file: {}\n\n{}\n(exit code {})\n",
                 state.mode_label, state.policy_path, text, code
             );
-            let p = Paragraph::new(body).wrap(Wrap { trim: false }).block(
-                Block::default()
-                    .title(" Policy snapshot (F10, Esc=Close) ")
-                    .borders(Borders::ALL)
-                    .border_style(Style::default().fg(t.warn())),
-            );
+            let p = Paragraph::new(body)
+                .style(modal_surface_style(t))
+                .wrap(Wrap { trim: false })
+                .block(
+                    Block::default()
+                        .title(" Policy snapshot (F10, Esc=Close) ")
+                        .borders(Borders::ALL)
+                        .border_style(Style::default().fg(t.warn()))
+                        .style(modal_surface_style(t)),
+                );
             f.render_widget(p, popup);
         }
         OverlayModal::RoutingExplain => {
             let popup = centered_rect(if compact { 92 } else { 70 }, 45, area);
             f.render_widget(Clear, popup);
             let body = crate::routing_state::explain_text();
-            let p = Paragraph::new(body).wrap(Wrap { trim: false }).block(
-                Block::default()
-                    .title(" Routing explain (F8, Esc=Close) ")
-                    .borders(Borders::ALL)
-                    .border_style(Style::default().fg(t.accent())),
-            );
+            let p = Paragraph::new(body)
+                .style(modal_surface_style(t))
+                .wrap(Wrap { trim: false })
+                .block(
+                    Block::default()
+                        .title(" Routing explain (F8, Esc=Close) ")
+                        .borders(Borders::ALL)
+                        .border_style(Style::default().fg(t.accent()))
+                        .style(modal_surface_style(t)),
+                );
             f.render_widget(p, popup);
         }
         OverlayModal::Onboarding(ob) => {
@@ -807,9 +890,178 @@ fn draw_overlay_modal(f: &mut Frame, state: &TuiState, compact: bool, area: Rect
                     Block::default()
                         .title(" Onboard LLM Endpoint ")
                         .borders(Borders::ALL)
-                        .border_style(Style::default().fg(t.accent())),
+                        .border_style(Style::default().fg(t.accent()))
+                        .style(modal_surface_style(t)),
                 );
             f.render_widget(p, popup);
+        }
+        OverlayModal::Endpoints(mode) => {
+            let popup = centered_rect(if compact { 94 } else { 78 }, 62, area);
+            f.render_widget(Clear, popup);
+            match mode.as_ref() {
+                EndpointModalMode::List { cursor } => {
+                    let items: Vec<ListItem> = if state.available_endpoints.is_empty() {
+                        vec![ListItem::new(
+                            "  No endpoints configured. Press n to onboard a new endpoint.",
+                        )]
+                    } else {
+                        state
+                            .available_endpoints
+                            .iter()
+                            .enumerate()
+                            .map(|(i, ep)| {
+                                let prefix = if i == *cursor { "▶ " } else { "  " };
+                                let status = if ep.enabled { "enabled" } else { "disabled" };
+                                let style = if i == *cursor {
+                                    Style::default()
+                                        .fg(t.accent())
+                                        .add_modifier(Modifier::BOLD)
+                                } else {
+                                    Style::default().fg(t.fg())
+                                };
+                                ListItem::new(format!(
+                                    "{prefix}{} ({}) · {} · {} · cred:{} · {} models · {}",
+                                    ep.name,
+                                    ep.id,
+                                    ep.provider,
+                                    status,
+                                    ep.credential_label,
+                                    ep.model_count,
+                                    truncate_chars(&ep.base_url, 36),
+                                ))
+                                .style(style)
+                            })
+                            .collect()
+                    };
+                    let list = List::new(items)
+                        .style(Style::default().bg(t.llm_card_bg()).fg(t.fg()))
+                        .block(
+                            Block::default()
+                                .title(
+                                    " Endpoints (Enter/e=Edit, t=Toggle, d=Delete, n=New, Esc=Close) ",
+                                )
+                                .borders(Borders::ALL)
+                                .border_style(Style::default().fg(t.accent()))
+                                .style(modal_surface_style(t)),
+                        );
+                    f.render_widget(list, popup);
+                }
+                EndpointModalMode::Edit {
+                    id,
+                    field,
+                    name,
+                    base_url,
+                    enabled,
+                    credential_input,
+                    clear_credential,
+                    error,
+                } => {
+                    let field_style = |idx: usize| {
+                        if *field == idx {
+                            Style::default()
+                                .fg(t.accent())
+                                .add_modifier(Modifier::BOLD)
+                        } else {
+                            Style::default().fg(t.fg())
+                        }
+                    };
+                    let marker = |idx: usize| if *field == idx { "▶ " } else { "  " };
+                    let cred_display = if credential_input.is_empty() {
+                        "(unchanged — type key or env:VAR)".to_string()
+                    } else if credential_input.starts_with("env:") {
+                        credential_input.clone()
+                    } else {
+                        "•".repeat(credential_input.chars().count().min(32))
+                    };
+                    let mut lines = vec![
+                        Line::from(Span::styled(
+                            format!("Editing endpoint: {id}"),
+                            Style::default().fg(t.muted()),
+                        )),
+                        Line::from(""),
+                        Line::from(Span::styled(
+                            format!("{}Name:             {name}", marker(0)),
+                            field_style(0),
+                        )),
+                        Line::from(Span::styled(
+                            format!("{}Base URL:         {base_url}", marker(1)),
+                            field_style(1),
+                        )),
+                        Line::from(Span::styled(
+                            format!(
+                                "{}Enabled:          [{}]",
+                                marker(2),
+                                if *enabled { "x" } else { " " }
+                            ),
+                            field_style(2),
+                        )),
+                        Line::from(Span::styled(
+                            format!("{}Credential:       {cred_display}", marker(3)),
+                            field_style(3),
+                        )),
+                        Line::from(Span::styled(
+                            format!(
+                                "{}Clear Credential: [{}]",
+                                marker(4),
+                                if *clear_credential { "x" } else { " " }
+                            ),
+                            field_style(4),
+                        )),
+                        Line::from(""),
+                        Line::from(Span::styled(
+                            "Tab/↑/↓=Field · Space=Toggle · Enter=Save · Esc=Back",
+                            Style::default().fg(t.muted()),
+                        )),
+                    ];
+                    if let Some(err) = error {
+                        lines.push(Line::from(""));
+                        lines.push(Line::from(Span::styled(
+                            format!("Error: {err}"),
+                            Style::default().fg(t.err()),
+                        )));
+                    }
+                    let p = Paragraph::new(lines)
+                        .wrap(Wrap { trim: false })
+                        .style(Style::default().bg(t.llm_card_bg()).fg(t.fg()))
+                        .block(
+                            Block::default()
+                                .title(" Edit Endpoint ")
+                                .borders(Borders::ALL)
+                                .border_style(Style::default().fg(t.accent()))
+                                .style(modal_surface_style(t)),
+                        );
+                    f.render_widget(p, popup);
+                }
+                EndpointModalMode::ConfirmDelete { id, name } => {
+                    let lines = vec![
+                        Line::from(""),
+                        Line::from(Span::styled(
+                            format!("Delete endpoint \"{name}\" ({id})?"),
+                            Style::default().fg(t.fg()).add_modifier(Modifier::BOLD),
+                        )),
+                        Line::from(Span::styled(
+                            "This removes the endpoint from providers.json, clears its assignments/pool refs, and deletes its keyring secret.",
+                            Style::default().fg(t.muted()),
+                        )),
+                        Line::from(""),
+                        Line::from(Span::styled(
+                            "y / Enter = Delete   ·   n / Esc = Cancel",
+                            Style::default().fg(t.warn()).add_modifier(Modifier::BOLD),
+                        )),
+                    ];
+                    let p = Paragraph::new(lines)
+                        .wrap(Wrap { trim: false })
+                        .style(Style::default().bg(t.llm_card_bg()).fg(t.fg()))
+                        .block(
+                            Block::default()
+                                .title(" Confirm Delete Endpoint ")
+                                .borders(Borders::ALL)
+                                .border_style(Style::default().fg(t.err()))
+                                .style(modal_surface_style(t)),
+                        );
+                    f.render_widget(p, popup);
+                }
+            }
         }
         OverlayModal::ActionPalette { cursor, filter } => {
             let popup = centered_rect(if compact { 92 } else { 70 }, 60, area);
@@ -838,7 +1090,10 @@ fn draw_overlay_modal(f: &mut Frame, state: &TuiState, compact: bool, area: Rect
                     Style::default().fg(if filter.is_empty() { t.muted() } else { t.fg() }),
                 ),
             ]);
-            f.render_widget(Paragraph::new(filter_line), ap_chunks[0]);
+            f.render_widget(
+                Paragraph::new(filter_line).style(modal_surface_style(t)),
+                ap_chunks[0],
+            );
 
             let filtered = super::events::filtered_palette_actions(filter);
             let (items, selected): (Vec<ListItem>, Option<usize>) = if filtered.is_empty() {
@@ -852,6 +1107,7 @@ fn draw_overlay_modal(f: &mut Frame, state: &TuiState, compact: bool, area: Rect
                 (rows, Some(sel))
             };
             let list = List::new(items)
+                .style(modal_surface_style(t))
                 .highlight_symbol("▶ ")
                 .highlight_style(Style::default().fg(t.accent()).add_modifier(Modifier::BOLD));
             let mut list_state = ListState::default().with_selected(selected);

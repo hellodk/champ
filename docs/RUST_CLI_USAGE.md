@@ -88,6 +88,20 @@ champ index --rebuild    # embed workspace (Ollama / OpenAI-compatible embedding
 champ index --watch      # rebuild when content hashes change
 ```
 
+## Troubleshooting logs & post-edit verification
+
+```bash
+champ logs --tail 50          # read recent diagnostic log lines (~/.champ/logs/champ.log)
+champ logs --clear            # remove diagnostic log files
+CHAMP_LOG_LEVEL=debug champ   # enable verbose logging (error|warn|info|debug)
+CHAMP_VERIFY_AFTER_EDIT=1 champ  # opt-in automatic post-edit check (cargo/npm/pytest or custom cmd)
+```
+
+In the TUI:
+- `/logs` opens the diagnostic log viewer.
+- `/queue` inspects queued prompts submitted while a turn is busy; `/queue clear` clears them.
+- `/endpoints` opens the endpoint management modal (edit, toggle, clear credential, delete).
+
 **`champ index --clear`**, **`--rebuild`**, and **`--watch`** are native (no Node). Use them after `champ setup` points the **embedding** task at a model such as `nomic-embed-text` on Ollama.
 
 The Rust agent exposes **`codebase_search`** (persisted `.idx` vectors + keyword fallback). Optional: legacy `champ-ts index` when you also install the TypeScript stack (`CHAMP_INSTALL_TS=1`).

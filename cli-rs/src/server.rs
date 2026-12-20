@@ -71,6 +71,9 @@ pub struct ServerState {
     requests_total: AtomicU64,
     turns_total: AtomicU64,
     errors_total: AtomicU64,
+    prompt_tokens_total: AtomicU64,
+    completion_tokens_total: AtomicU64,
+    tokens_total: AtomicU64,
     event_tx: broadcast::Sender<String>,
 }
 
@@ -107,6 +110,9 @@ impl ServerState {
             requests_total: AtomicU64::new(0),
             turns_total: AtomicU64::new(0),
             errors_total: AtomicU64::new(0),
+            prompt_tokens_total: AtomicU64::new(0),
+            completion_tokens_total: AtomicU64::new(0),
+            tokens_total: AtomicU64::new(0),
             event_tx,
         }
     }
@@ -429,11 +435,17 @@ pub async fn handle_http_request(
             "# TYPE champ_http_requests_total counter\nchamp_http_requests_total {}\n\
              # TYPE champ_agent_turns_total counter\nchamp_agent_turns_total {}\n\
              # TYPE champ_agent_errors_total counter\nchamp_agent_errors_total {}\n\
-             # TYPE champ_active_runs gauge\nchamp_active_runs {}\n",
+             # TYPE champ_active_runs gauge\nchamp_active_runs {}\n\
+             # TYPE champ_prompt_tokens_total counter\nchamp_prompt_tokens_total {}\n\
+             # TYPE champ_completion_tokens_total counter\nchamp_completion_tokens_total {}\n\
+             # TYPE champ_tokens_total counter\nchamp_tokens_total {}\n",
             state.requests_total.load(Ordering::Relaxed),
             state.turns_total.load(Ordering::Relaxed),
             state.errors_total.load(Ordering::Relaxed),
-            active_runs
+            active_runs,
+            state.prompt_tokens_total.load(Ordering::Relaxed),
+            state.completion_tokens_total.load(Ordering::Relaxed),
+            state.tokens_total.load(Ordering::Relaxed)
         );
         return Ok(text_response(
             StatusCode::OK,
@@ -867,7 +879,8 @@ async fn run_session_prompt(
     };
     let mut jsonl = None;
     let max_iter = state.flags.max_iterations.unwrap_or(40);
-    match agent::run_loop_with_ctx(
+    let usage_before = ctx.cumulative_usage.clone();
+    let loop_res = agent::run_loop_with_ctx(
         &mut ctx,
         prompt,
         Some(session_id),
@@ -877,8 +890,26 @@ async fn run_session_prompt(
         &mut jsonl,
         Some(false),
     )
-    .await
-    {
+    .await;
+    state.prompt_tokens_total.fetch_add(
+        ctx.cumulative_usage
+            .prompt_tokens
+            .saturating_sub(usage_before.prompt_tokens),
+        Ordering::Relaxed,
+    );
+    state.completion_tokens_total.fetch_add(
+        ctx.cumulative_usage
+            .completion_tokens
+            .saturating_sub(usage_before.completion_tokens),
+        Ordering::Relaxed,
+    );
+    state.tokens_total.fetch_add(
+        ctx.cumulative_usage
+            .total_tokens
+            .saturating_sub(usage_before.total_tokens),
+        Ordering::Relaxed,
+    );
+    match loop_res {
         Ok((text, status)) => {
             let cancelled = status == "cancelled" || slot.abort.load(Ordering::SeqCst);
             if !cancelled {
@@ -1505,6 +1536,9 @@ mod tests {
             .await
             .unwrap();
         assert!(metrics.contains("champ_http_requests_total"));
+        assert!(metrics.contains("champ_prompt_tokens_total"));
+        assert!(metrics.contains("champ_completion_tokens_total"));
+        assert!(metrics.contains("champ_tokens_total"));
 
         task.abort();
         let _ = fs::remove_dir_all(&ws);

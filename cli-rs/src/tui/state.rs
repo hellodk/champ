@@ -1,6 +1,6 @@
 //! TUI state, theme tokens, worker message types, and transcript/autocomplete helpers.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc;
 
@@ -225,6 +225,36 @@ pub struct TuiClickRegions {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EndpointRow {
+    pub id: String,
+    pub name: String,
+    pub provider: String,
+    pub base_url: String,
+    pub enabled: bool,
+    pub credential_label: String,
+    pub model_count: usize,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum EndpointModalMode {
+    List { cursor: usize },
+    Edit {
+        id: String,
+        field: usize,
+        name: String,
+        base_url: String,
+        enabled: bool,
+        credential_input: String,
+        clear_credential: bool,
+        error: Option<String>,
+    },
+    ConfirmDelete {
+        id: String,
+        name: String,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum OverlayModal {
     None,
     ModelPicker { cursor: usize, filter: String },
@@ -236,9 +266,11 @@ pub enum OverlayModal {
     Details,
     Doctor,
     Audit,
+    Logs,
     Policy,
     RoutingExplain,
     Onboarding(Box<OnboardingModalState>),
+    Endpoints(Box<EndpointModalMode>),
     ActionPalette { cursor: usize, filter: String },
     KeybindingsHelp,
 }
@@ -655,6 +687,8 @@ pub struct TuiState {
     pub streaming_buf: String,
     pub reasoning_buf: String,
     pub busy: bool,
+    pub queued_prompts: VecDeque<String>,
+    pub dispatch_next_queued: bool,
     pub tick: usize,
     pub modal: OverlayModal,
     pub show_technical_details: bool,
@@ -671,6 +705,7 @@ pub struct TuiState {
     pub should_quit: bool,
     pub available_models: Vec<String>,
     pub model_infos: Vec<ModelChoiceInfo>,
+    pub available_endpoints: Vec<EndpointRow>,
     pub available_sessions: Vec<SessionRow>,
     pub available_skills: Vec<(String, String)>,
     pub available_files: Vec<String>,
@@ -799,6 +834,8 @@ impl TuiState {
             streaming_buf: String::new(),
             reasoning_buf: String::new(),
             busy: false,
+            queued_prompts: VecDeque::new(),
+            dispatch_next_queued: false,
             tick: 0,
             modal: if needs_onboarding {
                 OverlayModal::Onboarding(Self::fresh_onboarding_state())
@@ -819,6 +856,7 @@ impl TuiState {
             should_quit: false,
             available_models: models,
             model_infos,
+            available_endpoints: Vec::new(),
             available_sessions: sessions,
             available_skills,
             available_files,
@@ -931,6 +969,7 @@ impl TuiState {
             ("/help".into(), "Show commands & keybindings".into()),
             ("/model".into(), "Switch model mid-session".into()),
             ("/onboard".into(), "Onboard a new LLM endpoint".into()),
+            ("/endpoints".into(), "Manage configured LLM endpoints (edit/delete)".into()),
             ("/doctor".into(), "Run connectivity & dependency diagnostics".into()),
             ("/mode".into(), "Set permission profile".into()),
             ("/theme".into(), "Switch theme (/theme light|dark)".into()),
@@ -948,6 +987,8 @@ impl TuiState {
             ("/plugins".into(), "List loaded plugins".into()),
             ("/jobs".into(), "List background jobs".into()),
             ("/tasks".into(), "Inspect active background jobs".into()),
+            ("/logs".into(), "View recent diagnostic log entries".into()),
+            ("/queue".into(), "Inspect or clear queued prompts (/queue clear)".into()),
             ("/clear".into(), "Clear conversation".into()),
             ("/quit".into(), "Exit Champ".into()),
         ];
@@ -1050,6 +1091,83 @@ impl TuiState {
             .collect();
     }
 
+    pub fn refresh_endpoints(&mut self) {
+        let Ok(doc) = crate::config_cmd::read_providers_document() else {
+            self.available_endpoints.clear();
+            return;
+        };
+        let Some(arr) = doc.get("endpoints").and_then(|v| v.as_array()) else {
+            self.available_endpoints.clear();
+            return;
+        };
+        self.available_endpoints = arr
+            .iter()
+            .filter_map(|e| {
+                let id = e.get("id").and_then(|v| v.as_str())?.to_string();
+                let name = e
+                    .get("name")
+                    .and_then(|v| v.as_str())
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or(&id)
+                    .to_string();
+                let provider = e
+                    .get("provider")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("unknown")
+                    .to_string();
+                let base_url = e
+                    .get("baseUrl")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .to_string();
+                let enabled = e.get("enabled").and_then(|v| v.as_bool()).unwrap_or(true);
+                let credential_label = match e.get("credential") {
+                    Some(c) if c.is_object() => match c.get("kind").and_then(|v| v.as_str()) {
+                        Some("env") => {
+                            let name = c.get("name").and_then(|v| v.as_str()).unwrap_or("?");
+                            format!("env:{name}")
+                        }
+                        Some("keyring") => "keyring".to_string(),
+                        Some(other) => other.to_string(),
+                        None => "set".to_string(),
+                    },
+                    _ => "none".to_string(),
+                };
+                let model_count = e
+                    .get("models")
+                    .and_then(|v| v.as_array())
+                    .map(|m| m.len())
+                    .unwrap_or(0);
+                Some(EndpointRow {
+                    id,
+                    name,
+                    provider,
+                    base_url,
+                    enabled,
+                    credential_label,
+                    model_count,
+                })
+            })
+            .collect();
+    }
+
+    pub fn refresh_models(&mut self) {
+        let configured = list_configured_models();
+        self.available_models = configured
+            .iter()
+            .map(|m| format!("{}/{}", m.provider, m.model))
+            .collect();
+        self.model_infos = configured
+            .iter()
+            .map(|m| ModelChoiceInfo {
+                display: format!("{} · {}", m.provider, m.model),
+                provider: m.provider.clone(),
+                model: m.model.clone(),
+                detail_id: m.endpoint_id.clone(),
+            })
+            .collect();
+    }
+
     pub fn clear_conversation(&mut self) {
         self.transcript.clear();
         self.streaming_buf.clear();
@@ -1127,6 +1245,33 @@ impl TuiState {
             inline_error,
         });
         self.scroll_from_bottom = 0;
+    }
+
+    pub fn dispatch_queued_if_ready(
+        &mut self,
+        cmd_tx: &mpsc::Sender<WorkerCmd>,
+        abort_flag: &std::sync::atomic::AtomicBool,
+    ) -> bool {
+        if self.busy || !self.dispatch_next_queued {
+            return false;
+        }
+        self.dispatch_next_queued = false;
+        let Some(next) = self.queued_prompts.pop_front() else {
+            return false;
+        };
+        let remaining = self.queued_prompts.len();
+        let note = if remaining > 0 {
+            format!("Running queued prompt ({remaining} remaining in queue).")
+        } else {
+            "Running queued prompt.".to_string()
+        };
+        self.push_item(TranscriptKind::System, note);
+        self.push_user_prompt(next.clone(), None);
+        self.busy = true;
+        self.streaming_buf.clear();
+        abort_flag.store(false, std::sync::atomic::Ordering::SeqCst);
+        let _ = cmd_tx.send(WorkerCmd::Prompt(next));
+        true
     }
 
     pub fn apply_worker_event(&mut self, ev: WorkerEvent) {
@@ -1272,6 +1417,10 @@ impl TuiState {
                     if cancelled {
                         self.push_item(TranscriptKind::System, message);
                     } else if !ok {
+                        crate::diag_log::log_error(
+                            "tui_turn",
+                            &format!("provider={} model={} error={}", self.provider_label, self.model_label, message),
+                        );
                         self.attention_reason = Some(message.clone());
                         let attached_inline = if !had_streamed {
                             if let Some(last) = self.transcript.last_mut() {
@@ -1311,6 +1460,11 @@ impl TuiState {
                 self.pending_question = None;
                 self.pending_tool_paths.clear();
                 self.busy = false;
+                if !cancelled && !self.queued_prompts.is_empty() {
+                    self.dispatch_next_queued = true;
+                } else {
+                    self.dispatch_next_queued = false;
+                }
                 self.pending_approval = None;
                 self.pending_question = None;
                 self.provider_label = provider;

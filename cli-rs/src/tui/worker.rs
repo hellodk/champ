@@ -1073,6 +1073,7 @@ pub fn run_tui_sync(workspace: &Path, flags: &Flags) -> i32 {
         while let Ok(ev) = ev_rx.try_recv() {
             state.apply_worker_event(ev);
         }
+        state.dispatch_queued_if_ready(&cmd_tx, &abort_flag);
         state.tick = state.tick.wrapping_add(1);
         let _ = terminal.draw(|f| draw_ui(f, &mut state));
 

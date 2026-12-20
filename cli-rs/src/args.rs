@@ -104,6 +104,7 @@ pub enum ParseResult {
     },
     SessionPrune { cwd: String },
     RoutingExplain,
+    Logs { tail: usize, clear: bool },
     ListSkills { cwd: String, no_skills: bool },
     Policy { cwd: String, command: PolicyCommand },
     Config { cwd: String, command: ConfigCommand },
@@ -142,7 +143,7 @@ fn flag_default(cwd: &str) -> Flags {
 const TOP_LEVEL_COMMANDS: &[&str] = &[
     "index", "doctor", "team", "board", "update", "browser", "provider", "models", "model",
     "config", "policy", "review", "setup", "mcp", "lsp", "plugin", "server", "connect",
-    "sessions", "routing",
+    "sessions", "routing", "logs",
 ];
 
 fn take_value(
@@ -421,6 +422,53 @@ fn parse_command(head: &str, positionals: &[String], flags: &Flags) -> ParseResu
                     "expected \"sessions export <id>\" or \"sessions prune\"".to_string(),
                 ),
             }
+        }
+        "logs" => {
+            let mut tail = crate::diag_log::DEFAULT_TAIL_LINES;
+            let mut clear = false;
+            let mut i = 1;
+            while i < positionals.len() {
+                match positionals[i].as_str() {
+                    "--clear" => {
+                        clear = true;
+                        i += 1;
+                    }
+                    "--tail" => {
+                        let Some(val) = positionals.get(i + 1) else {
+                            return ParseResult::Error(
+                                "missing value for \"--tail\"".to_string(),
+                            );
+                        };
+                        match val.parse::<usize>() {
+                            Ok(n) => tail = n,
+                            Err(_) => {
+                                return ParseResult::Error(format!(
+                                    "invalid --tail value \"{val}\" (expected positive integer)"
+                                ));
+                            }
+                        }
+                        i += 2;
+                    }
+                    other if other.starts_with("--tail=") => {
+                        let val = &other["--tail=".len()..];
+                        match val.parse::<usize>() {
+                            Ok(n) => tail = n,
+                            Err(_) => {
+                                return ParseResult::Error(format!(
+                                    "invalid --tail value \"{val}\" (expected positive integer)"
+                                ));
+                            }
+                        }
+                        i += 1;
+                    }
+                    other => {
+                        return ParseResult::Error(format!(
+                            "unknown argument for \"logs\": {other} (expected --tail <N> or --clear)"
+                        ));
+                    }
+                }
+            }
+            ParseResult::Logs { tail, clear }
         }
         "routing" => {
             let sub = positionals.get(1).map(|s| s.as_str());
@@ -1021,7 +1069,7 @@ pub fn parse_args(argv: &[String], stdin_is_tty: bool, cwd: &str) -> ParseResult
                 // Subcommand-specific flags kept as positionals.
                 positionals.push(arg);
             }
-            "--port" | "--host" | "--token" => {
+            "--port" | "--host" | "--token" | "--tail" => {
                 let v = match take_value(argv, &mut i, &name, inline) {
                     Ok(v) => v,
                     Err(e) => return ParseResult::Error(e),

@@ -158,6 +158,8 @@ fn is_reserved_or_builtin_tool(name: &str) -> bool {
 }
 
 pub fn load_custom_tools(workspace: &Path, read_only: bool) -> Vec<CustomToolDef> {
+    // Plugin tools execute arbitrary commands, so self-declared `readOnly: true`
+    // is untrusted; fail closed whenever the agent is read-only (#428).
     if read_only {
         return Vec::new();
     }
@@ -389,27 +391,37 @@ mod tests {
                 "args": ["-NoProfile", "-Command", "[Console]::In.ReadToEnd()"],
                 "readOnly": true
               }"#;
+        let write_tool_spec = r#"{
+                "name": "custom_write",
+                "description": "Write test",
+                "command": "echo",
+                "args": [],
+                "parameters": { "type": "object", "properties": {} },
+                "readOnly": false
+              }"#;
         fs::write(
             ws.join(".champ/plugins/echoer/plugin.json"),
             format!(
                 r#"{{
               "name": "echoer",
               "version": "1.0.0",
-              "tools": [{tool_spec}]
+              "tools": [{tool_spec}, {write_tool_spec}]
             }}"#
             ),
         )
         .unwrap();
 
-        // Untrusted workspaces and read-only mode do not load plugin tools.
+        // Untrusted workspaces do not load plugin tools.
         std::env::remove_var("CHAMP_TRUST_WORKSPACE");
         assert!(load_custom_tools(&ws, false).is_empty());
 
+        // Read-only mode fails closed for all plugin tools (#428), even self-declared readOnly.
         std::env::set_var("CHAMP_TRUST_WORKSPACE", "1");
         assert!(load_custom_tools(&ws, true).is_empty());
+
         let tools = load_custom_tools(&ws, false);
         std::env::remove_var("CHAMP_TRUST_WORKSPACE");
-        assert_eq!(tools.len(), 1);
+        assert_eq!(tools.len(), 2);
         assert_eq!(tools[0].name, "custom_echo");
         let out = execute_custom_tool(&ws, &tools[0], &json!({"msg": "hi"}))
             .await
