@@ -347,6 +347,8 @@ fn composer_top_render(state: &TuiState, compact: bool) -> ComposerTopRender {
     let model_text = format!("{}/{}", state.provider_label, state.model_label);
     let left_prefix = if compact {
         truncate_chars(&format!("{left_ws} | "), 22)
+    } else if !state.queued_prompts.is_empty() {
+        format!("{} | ", truncate_chars(&left_ws, 24))
     } else {
         format!("{left_ws} | ")
     };

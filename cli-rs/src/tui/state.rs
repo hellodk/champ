@@ -510,7 +510,13 @@ pub fn job_rows(workspace: &Path) -> Vec<String> {
     JobManager::global()
         .list(Some(workspace))
         .into_iter()
-        .map(|j| format!("{} [{}] pid={:?} {}", j.id, j.status, j.pid, j.command))
+        .map(|j| {
+            let pid = j
+                .pid
+                .map(|p| p.to_string())
+                .unwrap_or_else(|| "-".to_string());
+            format!("{} [{}] pid={} {}", j.id, j.status, pid, j.command)
+        })
         .collect()
 }
 
