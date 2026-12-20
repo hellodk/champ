@@ -678,13 +678,27 @@ pub async fn finish_hooked_tool(
     pre_ctx: Option<String>,
     res: Result<String, String>,
 ) -> Result<String, String> {
+    finish_hooked_tool_with_duration(workspace, name, args, policy_label, pre_ctx, res, None).await
+}
+
+/// Record tool audit entry with optional elapsed duration, execute PostToolUse hooks, and attach hook context.
+pub async fn finish_hooked_tool_with_duration(
+    workspace: &Path,
+    name: &str,
+    args: &Value,
+    policy_label: &str,
+    pre_ctx: Option<String>,
+    res: Result<String, String>,
+    duration_ms: Option<u64>,
+) -> Result<String, String> {
     let outcome = if res.is_ok() { "ok" } else { "error" };
-    crate::audit_log::record_tool(
+    crate::audit_log::record_tool_with_duration(
         workspace,
         name,
         policy_label,
         outcome,
         res.as_ref().err().map(|s| s.as_str()),
+        duration_ms,
     );
     let post = crate::hooks::run_tool_hooks_with_outcome(
         HookEvent::PostToolUse,
@@ -769,6 +783,7 @@ pub async fn execute_with_session_rules_and_writes(
         approve,
     )
     .await?;
+    let started = std::time::Instant::now();
     let run_result = execute_inner_with_context(
         workspace,
         name,
@@ -781,13 +796,15 @@ pub async fn execute_with_session_rules_and_writes(
         allowed_write_paths,
     )
     .await;
-    finish_hooked_tool(
+    let duration_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+    finish_hooked_tool_with_duration(
         workspace,
         name,
         &effective_args,
         &policy_label,
         pre_ctx,
         run_result,
+        Some(duration_ms),
     )
     .await
 }

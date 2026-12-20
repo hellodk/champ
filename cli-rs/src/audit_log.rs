@@ -32,41 +32,27 @@ fn entry_hash(
     sha256_hex(canonical.to_string().as_bytes())
 }
 
-#[cfg(unix)]
 struct AuditFileLock(File);
 
-#[cfg(unix)]
 impl AuditFileLock {
     fn acquire(workspace: &Path, exclusive: bool) -> Result<Self, String> {
-        use std::os::unix::io::AsRawFd;
         let lock_path = workspace.join(".champ").join(".audit.lock");
         let f = crate::security::open_no_symlink_rw_under(workspace, &lock_path)?;
-        let op = if exclusive {
-            libc::LOCK_EX
+        let res = if exclusive {
+            f.lock()
         } else {
-            libc::LOCK_SH
+            f.lock_shared()
         };
-        loop {
-            let rc = unsafe { libc::flock(f.as_raw_fd(), op) };
-            if rc == 0 {
-                return Ok(Self(f));
-            }
-            let err = std::io::Error::last_os_error();
-            if err.raw_os_error() == Some(libc::EINTR) {
-                continue;
-            }
-            return Err(format!("flock {}: {err}", lock_path.display()));
+        if let Err(err) = res {
+            return Err(format!("lock {}: {err}", lock_path.display()));
         }
+        Ok(Self(f))
     }
 }
 
-#[cfg(unix)]
 impl Drop for AuditFileLock {
     fn drop(&mut self) {
-        use std::os::unix::io::AsRawFd;
-        unsafe {
-            libc::flock(self.0.as_raw_fd(), libc::LOCK_UN);
-        }
+        let _ = self.0.unlock();
     }
 }
 
@@ -129,7 +115,6 @@ pub fn record_tool_with_duration(
         eprintln!("champ: audit dir error: {e}");
         return;
     }
-    #[cfg(unix)]
     let _file_lock = match AuditFileLock::acquire(workspace, true) {
         Ok(lock) => lock,
         Err(e) => {
@@ -193,7 +178,6 @@ fn read_audit_snapshot(workspace: &Path) -> Result<String, &'static str> {
         return Err("no audit log");
     }
     let _guard = AUDIT_WRITE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    #[cfg(unix)]
     let _file_lock = AuditFileLock::acquire(workspace, false).map_err(|_| "audit lock failed")?;
     std::fs::read_to_string(&path).map_err(|_| "no audit log")
 }

@@ -13,8 +13,9 @@ use champ_cli_rs::lsp_manager::LspServerStatus;
 use champ_cli_rs::mcp_client::McpServerStatus;
 use champ_cli_rs::tui::render::{draw_ui, wrapped_line_count};
 use champ_cli_rs::tui::state::{
-    format_lsp_details, format_lsp_summary, format_mcp_summary, tail_chars, ModelChoiceInfo,
-    OverlayModal, SessionRow, TranscriptKind, TuiState, TuiTheme, WorkerCmd, WorkerEvent,
+    format_lsp_details, format_lsp_summary, format_mcp_summary, tail_chars, EndpointModalMode,
+    EndpointRow, ModelChoiceInfo, OverlayModal, SessionRow, TranscriptKind, TuiState, TuiTheme,
+    WorkerCmd, WorkerEvent,
 };
 use champ_cli_rs::tui::worker::{repl_prompt_approval, repl_prompt_ask_user};
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
@@ -679,6 +680,174 @@ async fn windows_key_release_ignored_utf8_cursor_and_jobs_scroll() {
         .transcript
         .iter()
         .any(|it| it.text.contains("failed to persist allow rule")));
+
+    let _ = std::fs::remove_dir_all(&ws);
+}
+
+#[tokio::test]
+async fn endpoints_modal_navigates_and_renders_all_modes() {
+    let ws = temp_ws("endpoints");
+    let mut st = make_state(&ws).await;
+    let (tx, _rx) = mpsc::channel();
+    let abort = Arc::new(AtomicBool::new(false));
+    st.available_endpoints = vec![EndpointRow {
+        id: "ep-1".into(),
+        name: "Local Ollama".into(),
+        provider: "ollama".into(),
+        base_url: "http://127.0.0.1:11434".into(),
+        enabled: true,
+        credential_label: "none".into(),
+        model_count: 2,
+    }];
+    st.modal = OverlayModal::Endpoints(Box::new(EndpointModalMode::List { cursor: 0 }));
+
+    let backend = TestBackend::new(100, 30);
+    let mut term = Terminal::new(backend).unwrap();
+    term.draw(|f| draw_ui(f, &mut st)).unwrap();
+
+    // Enter Edit mode
+    st.handle_key(KeyEvent::from(KeyCode::Enter), &tx, &abort);
+    assert!(matches!(
+        st.modal,
+        OverlayModal::Endpoints(ref m) if matches!(**m, EndpointModalMode::Edit { .. })
+    ));
+    term.draw(|f| draw_ui(f, &mut st)).unwrap();
+
+    // Esc returns to List, 'd' opens ConfirmDelete
+    st.handle_key(KeyEvent::from(KeyCode::Esc), &tx, &abort);
+    assert!(matches!(
+        st.modal,
+        OverlayModal::Endpoints(ref m) if matches!(**m, EndpointModalMode::List { .. })
+    ));
+    st.handle_key(KeyEvent::from(KeyCode::Char('d')), &tx, &abort);
+    assert!(matches!(
+        st.modal,
+        OverlayModal::Endpoints(ref m) if matches!(**m, EndpointModalMode::ConfirmDelete { .. })
+    ));
+    term.draw(|f| draw_ui(f, &mut st)).unwrap();
+
+    // 'n' cancels back to List, Esc closes modal
+    st.handle_key(KeyEvent::from(KeyCode::Char('n')), &tx, &abort);
+    assert!(matches!(
+        st.modal,
+        OverlayModal::Endpoints(ref m) if matches!(**m, EndpointModalMode::List { .. })
+    ));
+    st.handle_key(KeyEvent::from(KeyCode::Esc), &tx, &abort);
+    assert_eq!(st.modal, OverlayModal::None);
+
+    let _ = std::fs::remove_dir_all(&ws);
+}
+
+#[tokio::test]
+async fn modals_render_with_active_light_and_dark_theme_background() {
+    let ws = temp_ws("theme-consistency");
+    let mut st = make_state(&ws).await;
+    let modals = vec![
+        OverlayModal::ModelPicker {
+            cursor: 0,
+            filter: String::new(),
+        },
+        OverlayModal::Settings { cursor: 0 },
+        OverlayModal::Sessions { cursor: 0 },
+        OverlayModal::Integrations,
+        OverlayModal::Plan,
+        OverlayModal::Details,
+        OverlayModal::Jobs { cursor: 0 },
+        OverlayModal::Doctor,
+        OverlayModal::Audit,
+        OverlayModal::Logs,
+        OverlayModal::Policy,
+        OverlayModal::RoutingExplain,
+        OverlayModal::Endpoints(Box::new(EndpointModalMode::List { cursor: 0 })),
+        OverlayModal::ActionPalette {
+            cursor: 0,
+            filter: String::new(),
+        },
+        OverlayModal::KeybindingsHelp,
+    ];
+
+    for theme in [TuiTheme::Light, TuiTheme::Dark] {
+        st.theme = theme;
+        let expected_bg = theme.llm_card_bg();
+        for modal in &modals {
+            st.modal = modal.clone();
+            let mut term = Terminal::new(TestBackend::new(100, 30)).unwrap();
+            term.draw(|f| draw_ui(f, &mut st)).unwrap();
+            let cell = &term.backend().buffer()[(50, 15)];
+            assert_eq!(
+                cell.bg, expected_bg,
+                "modal {modal:?} in theme {theme:?} center bg mismatch"
+            );
+        }
+    }
+
+    let _ = std::fs::remove_dir_all(&ws);
+}
+
+#[tokio::test]
+async fn prompt_queue_dispatches_fifo_and_respects_cancel_and_clear() {
+    let ws = temp_ws("prompt-queue");
+    let mut st = make_state(&ws).await;
+    let (tx, rx) = mpsc::channel();
+    let abort = Arc::new(AtomicBool::new(false));
+
+    // Submit prompt A (dispatches immediately)
+    st.input = "first task".into();
+    st.cursor_pos = st.input.len();
+    st.handle_key(KeyEvent::from(KeyCode::Enter), &tx, &abort);
+    assert!(st.busy);
+    assert!(matches!(rx.try_recv().unwrap(), WorkerCmd::Prompt(p) if p == "first task"));
+
+    // Submit B and C while busy -> queued FIFO
+    st.input = "second task".into();
+    st.cursor_pos = st.input.len();
+    st.handle_key(KeyEvent::from(KeyCode::Enter), &tx, &abort);
+    st.input = "third task".into();
+    st.cursor_pos = st.input.len();
+    st.handle_key(KeyEvent::from(KeyCode::Enter), &tx, &abort);
+    assert_eq!(st.queued_prompts.len(), 2);
+    assert!(rx.try_recv().is_err(), "queued prompts must not dispatch while busy");
+
+    // Cockpit renders queued badge
+    let mut term = Terminal::new(TestBackend::new(110, 30)).unwrap();
+    term.draw(|f| draw_ui(f, &mut st)).unwrap();
+    assert!(buffer_text(&term).contains("queued: 2"));
+
+    // TurnFinished (not cancelled) -> auto-dispatches B
+    st.apply_worker_event(WorkerEvent::TurnFinished {
+        ok: true,
+        cancelled: false,
+        message: String::new(),
+        provider: st.provider_label.clone(),
+        model: st.model_label.clone(),
+        context_window: st.context_window,
+        tokens_est: 0,
+        mode_label: st.mode_label.clone(),
+        route_label: st.route_label.clone(),
+    });
+    assert!(st.dispatch_queued_if_ready(&tx, &abort));
+    assert!(matches!(rx.try_recv().unwrap(), WorkerCmd::Prompt(p) if p == "second task"));
+    assert_eq!(st.queued_prompts.len(), 1);
+
+    // /queue clear empties remaining queued prompt
+    st.input = "/queue clear".into();
+    st.cursor_pos = st.input.len();
+    st.handle_key(KeyEvent::from(KeyCode::Enter), &tx, &abort);
+    assert!(st.queued_prompts.is_empty());
+
+    // Queue another prompt and cancel via Ctrl+C -> clears queue and sets abort
+    st.input = "fourth task".into();
+    st.cursor_pos = st.input.len();
+    st.handle_key(KeyEvent::from(KeyCode::Enter), &tx, &abort);
+    assert_eq!(st.queued_prompts.len(), 1);
+    st.handle_key(
+        KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL),
+        &tx,
+        &abort,
+    );
+    assert!(abort.load(std::sync::atomic::Ordering::SeqCst));
+    assert!(st.queued_prompts.is_empty());
+    assert!(!st.dispatch_next_queued);
 
     let _ = std::fs::remove_dir_all(&ws);
 }

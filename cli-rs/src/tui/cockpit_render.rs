@@ -397,7 +397,7 @@ fn composer_top_render(state: &TuiState, compact: bool) -> ComposerTopRender {
     let health_start = model_start + model_w + sep_mid_w;
     let mode_start = health_start + health_w + sep_pipe_w;
 
-    let line = Line::from(vec![
+    let mut spans = vec![
         Span::styled(left_prefix, Style::default().fg(t.muted())),
         Span::styled(
             model_shown,
@@ -410,7 +410,14 @@ fn composer_top_render(state: &TuiState, compact: bool) -> ComposerTopRender {
         Span::styled(sep_pipe, Style::default().fg(t.muted())),
         Span::styled(mode_text, Style::default().fg(mode_color)),
         Span::styled(ctx_text, Style::default().fg(t.muted())),
-    ]);
+    ];
+    if !state.queued_prompts.is_empty() {
+        spans.push(Span::styled(
+            format!(" | queued: {}", state.queued_prompts.len()),
+            Style::default().fg(t.warn()).add_modifier(Modifier::BOLD),
+        ));
+    }
+    let line = Line::from(spans);
 
     ComposerTopRender {
         line,
@@ -853,7 +860,8 @@ pub fn draw_v8_layout(f: &mut Frame, state: &mut TuiState) {
                     Block::default()
                         .title(" Shortcuts ")
                         .borders(Borders::ALL)
-                        .border_style(Style::default().fg(t.accent())),
+                        .border_style(Style::default().fg(t.accent()))
+                        .style(Style::default().bg(t.llm_card_bg()).fg(t.fg())),
                 ),
             popup,
         );

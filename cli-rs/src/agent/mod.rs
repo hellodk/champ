@@ -8,6 +8,7 @@ mod sandbox;
 pub mod subagents;
 pub mod tool_preview;
 pub mod tools;
+pub mod verify;
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -190,6 +191,14 @@ pub struct AgentRuntimeContext {
     pub last_usage: Option<llm::TokenUsage>,
     pub cumulative_usage: llm::TokenUsage,
     pub token_calibration: compaction::TokenCalibration,
+    pub job_owner_id: String,
+}
+
+static AGENT_JOB_OWNER_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+fn next_job_owner_id() -> String {
+    let seq = AGENT_JOB_OWNER_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+    format!("agent-{}-{seq}", std::process::id())
 }
 
 impl AgentRuntimeContext {
@@ -230,6 +239,7 @@ impl AgentRuntimeContext {
             last_usage: None,
             cumulative_usage: llm::TokenUsage::default(),
             token_calibration: compaction::TokenCalibration::default(),
+            job_owner_id: next_job_owner_id(),
         }
     }
 
@@ -406,7 +416,7 @@ impl AgentRuntimeContext {
     }
 
     pub async fn shutdown(&mut self) {
-        crate::agent::jobs::JobManager::global().kill_workspace(&self.workspace);
+        crate::agent::jobs::JobManager::global().kill_owner(&self.job_owner_id);
         self.mcp.shutdown().await;
         self.lsp.shutdown().await;
     }
@@ -696,6 +706,7 @@ pub async fn run_loop_with_ctx(
         ctx.session_id = Some(sid.to_string());
     }
     ctx.last_turn_edited_paths.clear();
+    let mut auto_verify_attempted = false;
     let prompt_hook = run_lifecycle_hooks(
         HookEvent::UserPromptSubmit,
         ctx.session_id.as_deref(),
@@ -720,7 +731,7 @@ pub async fn run_loop_with_ctx(
     let mut consecutive_failures = 0usize;
     let mut turn_file_cp_id: Option<String> = None;
 
-    for _ in 0..max_iter {
+    for iter in 0..max_iter {
         if hooks
             .abort
             .as_ref()
@@ -818,6 +829,49 @@ pub async fn run_loop_with_ctx(
             for edit in &ctx.pending_edits {
                 if !ctx.last_turn_edited_paths.contains(&edit.path) {
                     ctx.last_turn_edited_paths.push(edit.path.clone());
+                }
+            }
+            if !auto_verify_attempted && !ctx.last_turn_edited_paths.is_empty() {
+                if let Some(verify_cmd) = verify::resolve_verify_command(&ctx.workspace) {
+                    auto_verify_attempted = true;
+                    let vr = verify::run_verify_command(&ctx.workspace, &verify_cmd);
+                    let outcome = if vr.passed { "pass" } else { "fail" };
+                    crate::audit_log::record_tool_with_duration(
+                        &ctx.workspace,
+                        "auto_verify",
+                        "auto",
+                        outcome,
+                        Some(&format!("cmd={} exit={:?}", vr.command, vr.exit_code)),
+                        Some(vr.duration_ms),
+                    );
+                    if vr.passed {
+                        crate::diag_log::log_info(
+                            "auto_verify",
+                            &format!("passed cmd={} ({}ms)", vr.command, vr.duration_ms),
+                        );
+                        if jsonl.is_none() && hooks.on_text.is_none() {
+                            eprintln!(
+                                "champ: verify passed ({}, {}ms)",
+                                vr.command, vr.duration_ms
+                            );
+                        }
+                    } else {
+                        crate::diag_log::log_warn(
+                            "auto_verify",
+                            &format!(
+                                "failed cmd={} exit={:?} ({}ms)",
+                                vr.command, vr.exit_code, vr.duration_ms
+                            ),
+                        );
+                        if iter + 1 < max_iter {
+                            let feedback = format!(
+                                "Automatic post-edit verification failed (`{}` exited {:?}). Fix the issues and verify again.\n\nOutput:\n{}",
+                                vr.command, vr.exit_code, vr.output_tail
+                            );
+                            ctx.messages.push(json!({ "role": "user", "content": feedback }));
+                            continue;
+                        }
+                    }
                 }
             }
             if let Ok(Some(rev_id)) =
@@ -1616,14 +1670,17 @@ async fn execute_one_tool(
             approve_cb,
         )
         .await?;
+        let started = std::time::Instant::now();
         let res = ctx.lsp.execute_tool(name, &effective_args).await;
-        return tools::finish_hooked_tool(
+        let duration_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+        return tools::finish_hooked_tool_with_duration(
             &ctx.workspace,
             name,
             &effective_args,
             &policy_label,
             pre_ctx,
             res,
+            Some(duration_ms),
         )
         .await;
     }
@@ -1667,6 +1724,7 @@ async fn execute_one_tool(
             .get("maxIterations")
             .and_then(|v| v.as_u64())
             .unwrap_or(15) as u32;
+        let started = std::time::Instant::now();
         let res = subagents::run_subagent(
             &ctx.workspace,
             &ctx.endpoint,
@@ -1692,13 +1750,15 @@ async fn execute_one_tool(
                 outcome.role, outcome.model, outcome.output
             )
         });
-        return tools::finish_hooked_tool(
+        let duration_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+        return tools::finish_hooked_tool_with_duration(
             &ctx.workspace,
             name,
             &effective_args,
             &policy_label,
             pre_ctx,
             res,
+            Some(duration_ms),
         )
         .await;
     }
@@ -1888,14 +1948,17 @@ async fn execute_one_tool(
             approve_cb,
         )
         .await?;
+        let started = std::time::Instant::now();
         let res = ctx.mcp.call_tool(name, &effective_args).await;
-        return tools::finish_hooked_tool(
+        let duration_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+        return tools::finish_hooked_tool_with_duration(
             &ctx.workspace,
             name,
             &effective_args,
             &policy_label,
             pre_ctx,
             res,
+            Some(duration_ms),
         )
         .await;
     }
@@ -1919,15 +1982,72 @@ async fn execute_one_tool(
             approve_cb,
         )
         .await?;
+        let started = std::time::Instant::now();
         let res =
             crate::plugins::execute_custom_tool(&ctx.workspace, &plugin_tool, &effective_args).await;
-        return tools::finish_hooked_tool(
+        let duration_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+        return tools::finish_hooked_tool_with_duration(
             &ctx.workspace,
             name,
             &effective_args,
             &policy_label,
             pre_ctx,
             res,
+            Some(duration_ms),
+        )
+        .await;
+    }
+
+    if name == "run_terminal_cmd"
+        && args
+            .get("background")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false)
+    {
+        let approve_cb = hooks
+            .approve
+            .as_mut()
+            .map(|b| b.as_mut() as &mut (dyn FnMut(&tool_preview::ApprovalRequest) -> bool + Send));
+        let (policy_label, effective_args, pre_ctx) = tools::preflight_hooks_and_policy(
+            &ctx.workspace,
+            &ctx.session_policy_rules,
+            name,
+            args,
+            headless,
+            ctx.auto_approve,
+            crate::policy_cmd::tool_requires_approval(name),
+            approve_cb,
+        )
+        .await?;
+        let started = std::time::Instant::now();
+        let res = match effective_args.get("command").and_then(|v| v.as_str()) {
+            Some(command) if !command.is_empty() => {
+                let check = sandbox::check_command(command);
+                if !check.allowed {
+                    Err(check.reason.unwrap_or_else(|| "blocked".into()))
+                } else {
+                    jobs::JobManager::global()
+                        .start_owned(&ctx.workspace, Some(&ctx.job_owner_id), command)
+                        .await
+                        .map(|snap| {
+                            format!(
+                                "Started background job {} (pid={:?}): {}\nUse read_terminal_job or kill_terminal_job with jobId=\"{}\".\n",
+                                snap.id, snap.pid, snap.command, snap.id
+                            )
+                        })
+                }
+            }
+            _ => Err("missing arg command".into()),
+        };
+        let duration_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+        return tools::finish_hooked_tool_with_duration(
+            &ctx.workspace,
+            name,
+            &effective_args,
+            &policy_label,
+            pre_ctx,
+            res,
+            Some(duration_ms),
         )
         .await;
     }

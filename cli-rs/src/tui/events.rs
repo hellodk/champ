@@ -10,13 +10,15 @@ use ratatui::layout::Rect;
 
 use super::state::{
     doctor_dot_label, is_always_allow_approval_input, job_rows, next_char_boundary,
-    prev_char_boundary, ActiveInspector, OnboardingStep, OverlayModal, TranscriptKind, TuiState,
+    prev_char_boundary, ActiveInspector, EndpointModalMode, OnboardingStep, OverlayModal,
+    TranscriptKind, TuiState,
     TuiTheme, WorkerCmd,
 };
 
 pub const ACTION_PALETTE_ITEMS: &[(&str, &str)] = &[
     ("model", "Switch Model (/model)"),
     ("onboard", "Onboard New Endpoint (/onboard)"),
+    ("endpoints", "Manage Endpoints (/endpoints)"),
     ("mode", "Cycle Mode (Shift+Tab)"),
     ("rail", "Toggle Context Rail (^B)"),
     ("jobs", "Inspect Jobs (^J)"),
@@ -359,7 +361,17 @@ impl TuiState {
             }
             if self.busy {
                 abort_flag.store(true, Ordering::SeqCst);
-                self.push_item(TranscriptKind::System, "Aborting active turn…");
+                self.dispatch_next_queued = false;
+                if !self.queued_prompts.is_empty() {
+                    let count = self.queued_prompts.len();
+                    self.queued_prompts.clear();
+                    self.push_item(
+                        TranscriptKind::System,
+                        format!("Aborting active turn and cleared {count} queued prompt(s)."),
+                    );
+                } else {
+                    self.push_item(TranscriptKind::System, "Aborting active turn…");
+                }
             } else if self.input.is_empty() {
                 self.should_quit = true;
                 let _ = cmd_tx.send(WorkerCmd::Quit);
@@ -754,6 +766,10 @@ impl TuiState {
             self.handle_onboarding_key(key, cmd_tx);
             return;
         }
+        if matches!(self.modal, OverlayModal::Endpoints(_)) {
+            self.handle_endpoints_key(key);
+            return;
+        }
         if matches!(self.modal, OverlayModal::ActionPalette { .. }) {
             self.handle_action_palette_key(key, cmd_tx);
             return;
@@ -775,7 +791,7 @@ impl TuiState {
             },
             KeyCode::Down => match &mut self.modal {
                 OverlayModal::Settings { cursor } => {
-                    if *cursor + 1 < 4 {
+                    if *cursor + 1 < 5 {
                         *cursor += 1;
                     }
                 }
@@ -856,6 +872,9 @@ impl TuiState {
                                 format!("Switched theme to {:?}", self.theme),
                             );
                         }
+                        4 => {
+                            self.open_endpoints_modal();
+                        }
                         _ => {}
                     },
                     OverlayModal::Sessions { cursor } => {
@@ -934,6 +953,9 @@ impl TuiState {
                     Some("onboard") => {
                         self.modal = OverlayModal::Onboarding(TuiState::fresh_onboarding_state());
                     }
+                    Some("endpoints") => {
+                        self.open_endpoints_modal();
+                    }
                     Some("mode") => self.cycle_permission_mode(cmd_tx),
                     Some("rail") => self.toggle_context_rail(),
                     Some("jobs") => self.active_inspector = ActiveInspector::Jobs,
@@ -956,6 +978,276 @@ impl TuiState {
                 }
             }
             _ => {}
+        }
+    }
+
+    pub fn open_endpoints_modal(&mut self) {
+        self.refresh_endpoints();
+        self.modal = OverlayModal::Endpoints(Box::new(EndpointModalMode::List { cursor: 0 }));
+    }
+
+    fn handle_endpoints_key(&mut self, key: KeyEvent) {
+        let OverlayModal::Endpoints(mut mode) = self.modal.clone() else {
+            return;
+        };
+        match *mode {
+            EndpointModalMode::List { mut cursor } => match key.code {
+                KeyCode::Esc => {
+                    self.modal = OverlayModal::None;
+                    return;
+                }
+                KeyCode::Up | KeyCode::Char('k') => {
+                    cursor = cursor.saturating_sub(1);
+                    self.modal = OverlayModal::Endpoints(Box::new(EndpointModalMode::List { cursor }));
+                }
+                KeyCode::Down | KeyCode::Char('j') => {
+                    if cursor + 1 < self.available_endpoints.len() {
+                        cursor += 1;
+                    }
+                    self.modal = OverlayModal::Endpoints(Box::new(EndpointModalMode::List { cursor }));
+                }
+                KeyCode::Char('n') | KeyCode::Char('N') if is_plain_char(key) => {
+                    self.modal = OverlayModal::Onboarding(TuiState::fresh_onboarding_state());
+                }
+                KeyCode::Char('e') | KeyCode::Char('E') | KeyCode::Enter => {
+                    if let Some(ep) = self.available_endpoints.get(cursor).cloned() {
+                        self.modal = OverlayModal::Endpoints(Box::new(EndpointModalMode::Edit {
+                            id: ep.id,
+                            field: 0,
+                            name: ep.name,
+                            base_url: ep.base_url,
+                            enabled: ep.enabled,
+                            credential_input: String::new(),
+                            clear_credential: false,
+                            error: None,
+                        }));
+                    }
+                }
+                KeyCode::Char('t') | KeyCode::Char('T') if is_plain_char(key) => {
+                    if let Some(ep) = self.available_endpoints.get(cursor).cloned() {
+                        let flag = if ep.enabled { "--disabled" } else { "--enabled" };
+                        let argv = vec![
+                            "provider".to_string(),
+                            "edit".to_string(),
+                            ep.id.clone(),
+                            flag.to_string(),
+                        ];
+                        let (code, out, err) = crate::provider_cmd::run_provider(&argv);
+                        if code == 0 {
+                            self.refresh_endpoints();
+                            self.refresh_models();
+                            let msg = out.trim();
+                            self.push_item(
+                                TranscriptKind::System,
+                                if msg.is_empty() {
+                                    format!("Toggled endpoint {}.", ep.id)
+                                } else {
+                                    msg.to_string()
+                                },
+                            );
+                        } else {
+                            self.push_item(
+                                TranscriptKind::Error,
+                                format!("Failed to update endpoint {}: {}", ep.id, err.trim()),
+                            );
+                        }
+                    }
+                }
+                KeyCode::Char('d') | KeyCode::Char('D') | KeyCode::Delete => {
+                    if let Some(ep) = self.available_endpoints.get(cursor).cloned() {
+                        self.modal = OverlayModal::Endpoints(Box::new(
+                            EndpointModalMode::ConfirmDelete {
+                                id: ep.id,
+                                name: ep.name,
+                            },
+                        ));
+                    }
+                }
+                _ => {}
+            },
+            EndpointModalMode::Edit {
+                id,
+                mut field,
+                mut name,
+                mut base_url,
+                mut enabled,
+                mut credential_input,
+                mut clear_credential,
+                mut error,
+            } => {
+                let mut should_submit = false;
+                match key.code {
+                    KeyCode::Esc => {
+                        let cur = self
+                            .available_endpoints
+                            .iter()
+                            .position(|e| e.id == id)
+                            .unwrap_or(0);
+                        self.modal =
+                            OverlayModal::Endpoints(Box::new(EndpointModalMode::List { cursor: cur }));
+                        return;
+                    }
+                    KeyCode::Up | KeyCode::BackTab => {
+                        field = field.saturating_sub(1);
+                    }
+                    KeyCode::Down | KeyCode::Tab => {
+                        if field < 4 {
+                            field += 1;
+                        }
+                    }
+                    KeyCode::Char(' ') if field == 2 => {
+                        enabled = !enabled;
+                    }
+                    KeyCode::Left | KeyCode::Right if field == 2 => {
+                        enabled = !enabled;
+                    }
+                    KeyCode::Char(' ') if field == 4 => {
+                        clear_credential = !clear_credential;
+                    }
+                    KeyCode::Left | KeyCode::Right if field == 4 => {
+                        clear_credential = !clear_credential;
+                    }
+                    KeyCode::Backspace => {
+                        error = None;
+                        match field {
+                            0 => {
+                                name.pop();
+                            }
+                            1 => {
+                                base_url.pop();
+                            }
+                            3 => {
+                                credential_input.pop();
+                            }
+                            _ => {}
+                        }
+                    }
+                    KeyCode::Char(c) if is_plain_char(key) => {
+                        error = None;
+                        match field {
+                            0 => name.push(c),
+                            1 => base_url.push(c),
+                            3 => credential_input.push(c),
+                            _ => {}
+                        }
+                    }
+                    KeyCode::Enter => {
+                        should_submit = true;
+                    }
+                    _ => {}
+                }
+                if should_submit {
+                    let trimmed_name = name.trim();
+                    let trimmed_url = base_url.trim();
+                    if trimmed_name.is_empty() {
+                        error = Some("Name cannot be empty.".into());
+                    } else if trimmed_url.is_empty() {
+                        error = Some("Base URL cannot be empty.".into());
+                    } else {
+                        let mut argv = vec![
+                            "provider".to_string(),
+                            "edit".to_string(),
+                            id.clone(),
+                            "--name".to_string(),
+                            trimmed_name.to_string(),
+                            "--base-url".to_string(),
+                            trimmed_url.to_string(),
+                            if enabled { "--enabled" } else { "--disabled" }.to_string(),
+                        ];
+                        let cred = credential_input.trim();
+                        if clear_credential {
+                            argv.push("--clear-credential".to_string());
+                        } else if let Some(var) = cred.strip_prefix("env:") {
+                            let v = var.trim();
+                            if v.is_empty() {
+                                error = Some("Env var after env: cannot be empty.".into());
+                            } else {
+                                argv.push("--api-key-env".to_string());
+                                argv.push(v.to_string());
+                            }
+                        } else if !cred.is_empty() {
+                            argv.push("--api-key".to_string());
+                            argv.push(cred.to_string());
+                        }
+                        if error.is_none() {
+                            let (code, out, err) = crate::provider_cmd::run_provider(&argv);
+                            if code == 0 {
+                                self.refresh_endpoints();
+                                self.refresh_models();
+                                let cur = self
+                                    .available_endpoints
+                                    .iter()
+                                    .position(|e| e.id == id)
+                                    .unwrap_or(0);
+                                let msg = out.trim();
+                                self.push_item(
+                                    TranscriptKind::System,
+                                    if msg.is_empty() {
+                                        format!("Updated endpoint {id}.")
+                                    } else {
+                                        msg.to_string()
+                                    },
+                                );
+                                self.modal = OverlayModal::Endpoints(Box::new(
+                                    EndpointModalMode::List { cursor: cur },
+                                ));
+                                return;
+                            } else {
+                                error = Some(err.trim().to_string());
+                            }
+                        }
+                    }
+                }
+                *mode = EndpointModalMode::Edit {
+                    id,
+                    field,
+                    name,
+                    base_url,
+                    enabled,
+                    credential_input,
+                    clear_credential,
+                    error,
+                };
+                self.modal = OverlayModal::Endpoints(mode);
+            }
+            EndpointModalMode::ConfirmDelete { id, name } => match key.code {
+                KeyCode::Esc | KeyCode::Char('n') | KeyCode::Char('N') => {
+                    let cur = self
+                        .available_endpoints
+                        .iter()
+                        .position(|e| e.id == id)
+                        .unwrap_or(0);
+                    self.modal =
+                        OverlayModal::Endpoints(Box::new(EndpointModalMode::List { cursor: cur }));
+                }
+                KeyCode::Enter | KeyCode::Char('y') | KeyCode::Char('Y') => {
+                    let argv = vec!["provider".to_string(), "remove".to_string(), id.clone()];
+                    let (code, out, err) = crate::provider_cmd::run_provider(&argv);
+                    self.refresh_endpoints();
+                    self.refresh_models();
+                    if code == 0 {
+                        let msg = out.trim();
+                        self.push_item(
+                            TranscriptKind::System,
+                            if msg.is_empty() {
+                                format!("Removed endpoint {id} ({name}).")
+                            } else {
+                                msg.to_string()
+                            },
+                        );
+                    } else {
+                        self.push_item(
+                            TranscriptKind::Error,
+                            format!("Failed to remove endpoint {id}: {}", err.trim()),
+                        );
+                    }
+                    let max_cur = self.available_endpoints.len().saturating_sub(1);
+                    self.modal = OverlayModal::Endpoints(Box::new(EndpointModalMode::List {
+                        cursor: max_cur,
+                    }));
+                }
+                _ => {}
+            },
         }
     }
 
@@ -1209,6 +1501,42 @@ impl TuiState {
             self.modal = OverlayModal::Onboarding(TuiState::fresh_onboarding_state());
             return;
         }
+        if trimmed == "/logs" {
+            self.modal = OverlayModal::Logs;
+            return;
+        }
+        if trimmed == "/queue clear" {
+            let count = self.queued_prompts.len();
+            self.queued_prompts.clear();
+            self.dispatch_next_queued = false;
+            self.push_item(
+                TranscriptKind::System,
+                if count == 0 {
+                    "Prompt queue is already empty.".to_string()
+                } else {
+                    format!("Cleared {count} queued prompt(s).")
+                },
+            );
+            return;
+        }
+        if trimmed == "/queue" {
+            if self.queued_prompts.is_empty() {
+                self.push_item(TranscriptKind::System, "Prompt queue is empty.");
+            } else {
+                let mut msg = format!("Queued prompts ({}):", self.queued_prompts.len());
+                for (i, q) in self.queued_prompts.iter().enumerate() {
+                    let preview: String = q.chars().take(60).collect();
+                    msg.push_str(&format!("\n  {}. {preview}", i + 1));
+                }
+                msg.push_str("\nUse /queue clear to remove all queued prompts.");
+                self.push_item(TranscriptKind::System, msg);
+            }
+            return;
+        }
+        if trimmed == "/endpoints" || trimmed == "/providers" {
+            self.open_endpoints_modal();
+            return;
+        }
         if trimmed == "/doctor" {
             self.open_doctor_modal();
             return;
@@ -1321,6 +1649,8 @@ impl TuiState {
                     | "/doctor"
                     | "/theme"
                     | "/onboard"
+                    | "/endpoints"
+                    | "/providers"
                     | "/clear"
                     | "/quit"
                     | "/exit"
@@ -1351,9 +1681,13 @@ impl TuiState {
             return;
         }
         if self.busy {
+            self.queued_prompts.push_back(trimmed.to_string());
+            let pos = self.queued_prompts.len();
             self.push_item(
                 TranscriptKind::System,
-                "Agent is currently busy — press Ctrl+C to abort first.",
+                format!(
+                    "Queued prompt #{pos} — will run when current turn finishes (/queue clear to clear)."
+                ),
             );
             return;
         }

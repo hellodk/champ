@@ -68,6 +68,10 @@ fn main() {
             let (code, out, err) = champ_cli_rs::routing_cmd::run_routing_explain();
             emit_and_exit(code, out, err);
         }
+        ParseResult::Logs { tail, clear } => {
+            let (code, out, err) = champ_cli_rs::diag_log::run_logs_command(tail, clear);
+            emit_and_exit(code, out, err);
+        }
         ParseResult::ListSkills { cwd, no_skills } => {
             let loaded =
                 champ_cli_rs::skills::load_cli_skills(&PathBuf::from(&cwd), no_skills, None);

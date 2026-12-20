@@ -16,6 +16,8 @@ const MAX_COMPLETED_JOBS: usize = 100;
 pub struct JobSnapshot {
     pub id: String,
     pub workspace: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub owner_id: Option<String>,
     pub command: String,
     pub status: String,
     pub pid: Option<u32>,
@@ -29,6 +31,7 @@ struct JobEntry {
     id: String,
     seq: u64,
     workspace: PathBuf,
+    owner_id: Option<String>,
     command: String,
     status: String,
     pid: Option<u32>,
@@ -45,6 +48,7 @@ impl JobEntry {
         JobSnapshot {
             id: self.id.clone(),
             workspace: self.workspace.display().to_string(),
+            owner_id: self.owner_id.clone(),
             command: self.command.clone(),
             status: self.status.clone(),
             pid: self.pid,
@@ -88,6 +92,15 @@ impl JobManager {
         workspace: &Path,
         command: &str,
     ) -> Result<JobSnapshot, String> {
+        self.start_owned(workspace, None, command).await
+    }
+
+    pub async fn start_owned(
+        self: &Arc<Self>,
+        workspace: &Path,
+        owner_id: Option<&str>,
+        command: &str,
+    ) -> Result<JobSnapshot, String> {
         let canon_ws = canonical_workspace(workspace);
         let mut cmd = build_shell_command(&canon_ws, command)?;
         cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
@@ -106,6 +119,7 @@ impl JobManager {
             id: id.clone(),
             seq: seq_num,
             workspace: canon_ws,
+            owner_id: owner_id.map(str::to_string),
             command: command.to_string(),
             status: "running".into(),
             pid,
@@ -284,6 +298,18 @@ impl JobManager {
         let snap = entry.snapshot();
         prune_completed_locked(&mut map);
         Ok(snap)
+    }
+
+    pub fn kill_owner(&self, owner_id: &str) -> usize {
+        let mut map = self.jobs.lock().expect("jobs lock");
+        let mut count = 0usize;
+        for entry in map.values_mut() {
+            if entry.owner_id.as_deref() == Some(owner_id) && request_kill_entry(entry) {
+                count += 1;
+            }
+        }
+        prune_completed_locked(&mut map);
+        count
     }
 
     pub fn kill_workspace(&self, workspace: &Path) -> usize {
@@ -575,6 +601,28 @@ mod tests {
         assert!(killed >= 1);
         let (after, _) = wait_for_job(&mgr, &snap.id, |j| j.status == "killed").await;
         assert_eq!(after.status, "killed");
+        let _ = std::fs::remove_dir_all(&ws);
+    }
+
+    #[tokio::test]
+    async fn kill_owner_only_terminates_matching_owner_jobs() {
+        let mgr = Arc::new(JobManager::new());
+        let ws = std::env::temp_dir().join(format!("champ-jobs-owner-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&ws);
+        let parent_job = mgr.start_owned(&ws, Some("parent-agent"), "sleep 60").await.unwrap();
+        let child_job = mgr.start_owned(&ws, Some("child-agent"), "sleep 60").await.unwrap();
+        assert_eq!(parent_job.owner_id.as_deref(), Some("parent-agent"));
+        assert_eq!(child_job.owner_id.as_deref(), Some("child-agent"));
+
+        let killed = mgr.kill_owner("child-agent");
+        assert_eq!(killed, 1);
+
+        let (child_after, _) = wait_for_job(&mgr, &child_job.id, |j| j.status == "killed").await;
+        assert_eq!(child_after.status, "killed");
+        let (parent_after, _) = mgr.read_in_workspace(&ws, &parent_job.id, None, None).unwrap();
+        assert_eq!(parent_after.status, "running");
+
+        let _ = mgr.kill_owner("parent-agent");
         let _ = std::fs::remove_dir_all(&ws);
     }
 
