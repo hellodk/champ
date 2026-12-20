@@ -223,43 +223,45 @@ mod tests {
             s
         };
 
-        for (w, h, expect_rail) in [
-            (60u16, 20u16, false),
-            (80, 24, false),
-            (80, 16, false),
-            (100, 30, true),
-            (120, 35, true),
-            (140, 35, true),
-        ] {
+        st.changed_files.clear();
+        st.plan_items.clear();
+        for (w, h) in [(60u16, 20u16), (80, 24), (80, 16), (100, 30), (120, 35), (140, 35)] {
             let mut term = Terminal::new(TestBackend::new(w, h)).unwrap();
-            term.draw(|f| draw_ui(f, &st)).unwrap();
+            term.draw(|f| draw_ui(f, &mut st)).unwrap();
             let text = buffer_text(&term);
-            assert_eq!(
-                text.contains("Workspace Context"),
-                expect_rail,
-                "width={w} height={h} rail mismatch"
+            assert!(
+                !text.contains("CONTEXT"),
+                "idle healthy state should hide adaptive rail at {w}x{h}"
             );
+            assert!(!text.contains(" CHAMP "));
             assert!(!text.contains("internal-ep-999"));
         }
+        st.changed_files.push("src/adaptive.rs".into());
+        let mut term_rail = Terminal::new(TestBackend::new(120, 36)).unwrap();
+        term_rail.draw(|f| draw_ui(f, &mut st)).unwrap();
+        assert!(
+            buffer_text(&term_rail).contains("CONTEXT"),
+            "rail auto-surfaces when diffs are non-empty at >=100 cols"
+        );
 
         st.modal = OverlayModal::ModelPicker {
             cursor: 0,
             filter: String::new(),
         };
         let mut term_mp = Terminal::new(TestBackend::new(100, 30)).unwrap();
-        term_mp.draw(|f| draw_ui(f, &st)).unwrap();
+        term_mp.draw(|f| draw_ui(f, &mut st)).unwrap();
         let shown = buffer_text(&term_mp);
         assert!(shown.contains("[internal-ep-999]"));
         assert!(shown.contains("* [internal-ep-999]"));
         // Typing into ModelPicker filters by endpoint/model/provider
         st.handle_key(KeyEvent::from(KeyCode::Char('z')), &tx, &abort);
         st.handle_key(KeyEvent::from(KeyCode::Char('z')), &tx, &abort);
-        term_mp.draw(|f| draw_ui(f, &st)).unwrap();
+        term_mp.draw(|f| draw_ui(f, &mut st)).unwrap();
         let empty_filter = buffer_text(&term_mp);
         assert!(empty_filter.contains("no models match filter"));
         st.handle_key(KeyEvent::from(KeyCode::Backspace), &tx, &abort);
         st.handle_key(KeyEvent::from(KeyCode::Backspace), &tx, &abort);
-        term_mp.draw(|f| draw_ui(f, &st)).unwrap();
+        term_mp.draw(|f| draw_ui(f, &mut st)).unwrap();
         let restored = buffer_text(&term_mp);
         assert!(restored.contains("[internal-ep-999]"));
 

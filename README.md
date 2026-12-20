@@ -188,32 +188,40 @@ Launch modes:
 | `supervised` _(default)_ | `--permission-profile supervised` | Prompts for approval on writes and shell commands (non-interactive denies unless `-y`) |
 | `autonomous` | `--permission-profile autonomous` or `-y` / `--yes` | Auto-approves allowed tools (never bypasses explicit policy `DENY` or protected security files) |
 
-### TUI Keyboard Shortcuts
+### TUI Keyboard Shortcuts (v8 Adaptive Cockpit)
+
+The native TUI defaults to **Light** theme (`--theme dark`, `Ctrl+T`, or `/theme dark|light` switches anytime), uses a borderless hairline layout with an auto-surfacing Context Rail (hidden at rest, opens automatically on SSH/diffs/plans/jobs or via `Ctrl+B`), and avoids GNOME/macOS `F1`/`F10` dependencies:
 
 | Key | Action |
 |-----|--------|
-| `F1` | Open Setup / Onboarding modal |
-| `F2` / `Ctrl+P` | Open interactive model picker |
-| `F3` / `F4` / `F5` | Open Settings / Integrations / Plan modal |
-| `F6` / `F7` / `F8` | Open Sessions / Jobs / Routing Explain modal |
-| `F9` / `F10` / `F12` | Open Audit / Policy / Doctor modal |
+| `Ctrl+P` | Open searchable Actions palette (models, onboarding, inspectors, doctor, theme) |
+| `Ctrl+B` | Toggle Context Rail (split pane on `>= 100` cols; overlay drawer on narrow screens) |
+| `Shift+Tab` | Cycle permission mode (`supervised` → `read-only` → `autonomous`) |
+| `Ctrl+T` | Toggle Light / Dark theme |
+| `Ctrl+J` | Toggle Background Jobs inspector |
+| `?` | Toggle shortcuts help overlay (when input is empty) |
+| `R` | Retry last failed prompt (when input is empty) |
 | `Ctrl+E` | Expand/collapse latest tool card (navigate with `Left`/`Right`/`Up`/`Down`) |
 | `Ctrl+G` | Open workspace details modal |
 | `Ctrl+L` | Clear transcript |
-| `Tab` | Accept selected `/` command or skill autocomplete |
+| `Tab` | Accept selected `/` command, `@` file, or skill autocomplete |
 | `Shift+Enter` / `Alt+Enter` | Insert newline in multi-line prompt composer |
 | `Up` / `Down` | Navigate autocomplete popup, multi-line input, or prompt history |
 | `PgUp` / `PgDn` / `Ctrl+Up` / `Ctrl+Down` | Scroll transcript |
-| `Esc` | Dismiss modal or expanded tool card |
+| `Esc` | Return to Chat from inspector, or dismiss modal / expanded tool card |
 | `Ctrl+C` | Abort active turn (or clear input; press when empty to quit) |
 | `Ctrl+D` | Exit TUI immediately |
+
+_(Legacy `F2`–`F12` bindings remain available as silent aliases.)_
 
 ### Slash `/` Commands
 
 | Command | Effect |
 |---------|--------|
 | `/help` | List all slash commands |
-| `/model [target]` | Open interactive model picker or switch to `<provider/model>` |
+| `/onboard` | Launch interactive 3-step endpoint-first onboarding modal (URL probe → masked auth / `env:VAR` → Auto Mode / capability picker) |
+| `/model [target]` | Open interactive model picker (with `[+ Add / Onboard Endpoint]`) or switch to `<provider/model>` |
+| `/doctor` | Run connectivity, OpenSSH, and dependency diagnostics modal |
 | `/mode <read-only\|supervised\|autonomous>` | Switch permission profile mid-session |
 | `/compact` | Compact conversation context immediately (works on short and long sessions) |
 | `/session [id]` | List sessions or load/resume `<id>` |
@@ -225,9 +233,9 @@ Launch modes:
 | `/mcp` | Show configured MCP servers and tool counts |
 | `/lsp` | Show LSP server status |
 | `/plugins` | List loaded plugins |
-| `/jobs` / `/kill-job <id>` | Inspect or terminate workspace background shell jobs |
+| `/jobs` / `/tasks` / `/kill-job <id>` | Inspect or terminate workspace background shell jobs |
 | `/allow-session <tool>` | Cache session-level approval for `<tool>` |
-| `/settings` / `/sessions` / `/theme` | Open Settings modal, Sessions modal, or toggle dark/light theme |
+| `/settings` / `/sessions` / `/theme [light\|dark]` | Open Settings modal, Sessions modal, or switch Light/Dark theme |
 | `/clear` / `/quit` / `/exit` | Clear conversation history or exit |
 
 ---
@@ -499,6 +507,15 @@ champ config routing <auto|manual>        # set SmartRouter mode
 ---
 
 ## SSH Remote Development & System Dependencies
+
+Launch Champ directly against an SSH remote workspace (requires OpenSSH `>= 8.4` and key-based / `ssh-agent` auth):
+
+```bash
+champ ssh://ops@prod-01:2222/etc/nginx
+champ --workspace ssh://dev@host/app "check git status and recent nginx errors"
+```
+
+When targeting an `ssh://` workspace, the TUI automatically surfaces the Adaptive Cockpit Context Rail with live SSH RTT latency, remote branch, and OpenSSH client version, and routes file/search/git/shell (`!cmd`) operations over `ssh -T` under your local policy and approval rules.
 
 `champ doctor` checks every local and remote SSH prerequisite and prints exact OS install remediation on failure:
 

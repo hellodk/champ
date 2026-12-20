@@ -7,7 +7,10 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
 use std::time::Duration;
 
-use crossterm::event::{self, DisableBracketedPaste, EnableBracketedPaste, Event};
+use crossterm::event::{
+    self, DisableBracketedPaste, DisableMouseCapture, EnableBracketedPaste, EnableMouseCapture,
+    Event,
+};
 use crossterm::execute;
 use crossterm::terminal::{
     disable_raw_mode, enable_raw_mode, EnterAlternateScreen, LeaveAlternateScreen,
@@ -21,11 +24,12 @@ use crate::agent::tool_preview::ApprovalRequest;
 use crate::agent::{self, AgentRuntimeContext, TurnHooks};
 use crate::args::Flags;
 
+use super::cockpit_render;
 use super::render::draw_ui;
 use super::state::{
     format_lsp_details, format_lsp_summary, format_mcp_details, format_mcp_summary,
-    route_label_from_state, transcript_items_from_messages, TuiState, TuiTheme, WorkerCmd,
-    WorkerEvent,
+    route_label_from_state, transcript_items_from_messages, OnboardModelRow,
+    OnboardProbeSnapshot, OnboardSavedInfo, TuiState, TuiTheme, WorkerCmd, WorkerEvent,
 };
 
 pub fn parse_bang_shell_command(raw: &str) -> Option<Result<&str, &'static str>> {
@@ -49,6 +53,39 @@ pub async fn execute_local_bang_command(
         return Err("Shell execution (!cmd) is disabled in read-only mode.".to_string());
     }
     let args = serde_json::json!({ "command": shell_cmd });
+    if let Some(ssh_target) = ctx.ssh_target.clone() {
+        let (policy_label, effective_args, pre_ctx) =
+            crate::agent::tools::preflight_hooks_and_policy(
+                &ctx.workspace,
+                &ctx.session_policy_rules,
+                "run_terminal_cmd",
+                &args,
+                headless,
+                ctx.auto_approve,
+                true,
+                approve_cb,
+            )
+            .await?;
+        let cmd_str = effective_args
+            .get("command")
+            .and_then(|v| v.as_str())
+            .unwrap_or(shell_cmd)
+            .to_string();
+        let run_res = tokio::task::spawn_blocking(move || {
+            crate::remote_ssh::exec_remote_command(&ssh_target, &cmd_str)
+        })
+        .await
+        .map_err(|e| format!("SSH shell task failed: {e}"))?;
+        return crate::agent::tools::finish_hooked_tool(
+            &ctx.workspace,
+            "run_terminal_cmd",
+            &effective_args,
+            &policy_label,
+            pre_ctx,
+            run_res,
+        )
+        .await;
+    }
     crate::agent::tools::execute_with_session_rules_and_writes(
         &ctx.workspace,
         "run_terminal_cmd",
@@ -320,11 +357,132 @@ impl Drop for TerminalGuard {
         let mut out = io::stdout();
         let _ = execute!(
             out,
+            DisableMouseCapture,
             DisableBracketedPaste,
             LeaveAlternateScreen,
+            crossterm::terminal::SetTitle(""),
             crossterm::cursor::Show
         );
     }
+}
+
+pub fn probe_rows_from_models(models: &[serde_json::Value]) -> Vec<OnboardModelRow> {
+    let mut rows = vec![OnboardModelRow {
+        id: "auto".into(),
+        is_auto: true,
+        caps: vec!["chat".into(), "tools".into()],
+        embed_only: false,
+    }];
+    for m in models {
+        let id = m.get("id").and_then(|v| v.as_str()).unwrap_or("").to_string();
+        if id.is_empty() {
+            continue;
+        }
+        let cs = m.get("capabilitySet");
+        let chat = cs
+            .and_then(|c| c.get("chat"))
+            .and_then(|v| v.as_str())
+            == Some("yes");
+        let tools = cs
+            .and_then(|c| c.get("tools"))
+            .and_then(|v| v.as_str())
+            == Some("yes");
+        let embed = cs
+            .and_then(|c| c.get("embeddings"))
+            .and_then(|v| v.as_str())
+            == Some("yes");
+        let mut caps = Vec::new();
+        if chat {
+            caps.push("chat".into());
+        }
+        if tools {
+            caps.push("tools".into());
+        }
+        if embed {
+            caps.push("embed".into());
+        }
+        rows.push(OnboardModelRow {
+            id: id.clone(),
+            is_auto: false,
+            caps,
+            embed_only: embed && !chat && !tools,
+        });
+    }
+    rows
+}
+
+pub fn execute_onboard_probe(
+    url: &str,
+    api_key: Option<&str>,
+    api_key_env: Option<&str>,
+) -> Result<OnboardProbeSnapshot, String> {
+    let started = std::time::Instant::now();
+    let base = crate::provider_cmd::validate_onboarding_url(url)?;
+    let secret = api_key
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .or_else(|| {
+            api_key_env
+                .and_then(|v| std::env::var(v).ok())
+                .filter(|s| !s.trim().is_empty())
+        });
+    let probe = crate::provider_cmd::probe_endpoint_smart(&base, None, secret.as_deref());
+    if probe.models.is_empty() && probe.auth_required {
+        return Ok(OnboardProbeSnapshot {
+            url: base,
+            protocol: probe.protocol.to_string(),
+            models: Vec::new(),
+            classified_models: Vec::new(),
+            auth_required: true,
+            error: probe.error,
+            latency_ms: started.elapsed().as_millis() as u64,
+        });
+    }
+    if probe.models.is_empty() {
+        return Err(probe
+            .error
+            .unwrap_or_else(|| "no models discovered".into()));
+    }
+    Ok(OnboardProbeSnapshot {
+        url: base,
+        protocol: probe.protocol.to_string(),
+        models: probe_rows_from_models(&probe.models),
+        classified_models: probe.models,
+        auth_required: probe.auth_required,
+        error: None,
+        latency_ms: started.elapsed().as_millis() as u64,
+    })
+}
+
+pub fn execute_onboard_save(
+    url: &str,
+    protocol: &str,
+    name: &str,
+    classified_models: &[serde_json::Value],
+    selected: Option<&str>,
+    api_key: Option<&str>,
+    api_key_env: Option<&str>,
+) -> Result<crate::provider_cmd::SavedOnboardingEndpoint, String> {
+    let ep_id = format!("ep_{}", crate::security::random_hex(4));
+    let credential = if let Some(env_var) = api_key_env.map(str::trim).filter(|s| !s.is_empty()) {
+        serde_json::json!({ "kind": "env", "name": env_var })
+    } else if let Some(secret) = api_key.map(str::trim).filter(|s| !s.is_empty()) {
+        let (cred, _warn) =
+            crate::provider_cmd::store_secret_in_keyring_or_env_ref(&ep_id, secret);
+        cred
+    } else {
+        serde_json::Value::Null
+    };
+    crate::provider_cmd::save_onboarded_endpoint(
+        &ep_id,
+        url,
+        protocol,
+        Some(name),
+        credential,
+        classified_models,
+        selected,
+    )
 }
 
 fn default_session_id() -> String {
@@ -446,6 +604,11 @@ pub fn run_tui_sync(workspace: &Path, flags: &Flags) -> i32 {
         read_only,
         auto_approve,
     ));
+    if let Some(ref ssh_spec) = flags.ssh_workspace {
+        if let Ok(target) = crate::remote_ssh::parse_ssh_workspace_spec(ssh_spec) {
+            ctx.ssh_target = Some(target);
+        }
+    }
     if let Some(ref import_path) = flags.import_session {
         match crate::session::import_session_file(
             workspace,
@@ -470,6 +633,41 @@ pub fn run_tui_sync(workspace: &Path, flags: &Flags) -> i32 {
     }
 
     let mut state = TuiState::new(workspace, &ctx, TuiTheme::from_flag(flags.theme.as_deref()));
+    let ssh_spec_raw = flags
+        .ssh_workspace
+        .clone()
+        .or_else(|| {
+            let s = workspace.to_string_lossy().to_string();
+            if crate::remote_ssh::is_ssh_workspace_spec(&s) {
+                Some(s)
+            } else {
+                None
+            }
+        });
+    if let Some(raw_ssh) = ssh_spec_raw {
+        match crate::remote_ssh::parse_ssh_workspace_spec(&raw_ssh) {
+            Ok(spec) => {
+                ctx.ssh_target = Some(spec.clone());
+                match crate::remote_ssh::probe_ssh_connection(&spec) {
+                    Ok(metrics) => {
+                        if !metrics.connected {
+                            state.attention_reason =
+                                metrics.last_error.clone().or(Some("SSH unreachable".into()));
+                        }
+                        state.ssh_info = Some(metrics);
+                    }
+                    Err(dep) => {
+                        state.attention_reason =
+                            Some(crate::remote_ssh::format_dependency_error_message(&dep));
+                    }
+                }
+            }
+            Err(e) => {
+                state.attention_reason = Some(format!("Invalid SSH workspace: {e}"));
+            }
+        }
+    }
+    state.worker_tx = None;
     let (cmd_tx, cmd_rx) = mpsc::channel::<WorkerCmd>();
     let (ev_tx, ev_rx) = mpsc::channel::<WorkerEvent>();
     let abort_flag = Arc::new(AtomicBool::new(false));
@@ -735,6 +933,86 @@ pub fn run_tui_sync(workspace: &Path, flags: &Flags) -> i32 {
                     }
                     emit_integrations_sync(&ctx, &rt_w, &ev_tx);
                 }
+                WorkerCmd::SetMode {
+                    read_only,
+                    auto_approve,
+                } => {
+                    ctx.read_only = read_only;
+                    ctx.auto_approve = auto_approve;
+                }
+                WorkerCmd::OnboardProbe {
+                    url,
+                    api_key,
+                    api_key_env,
+                } => {
+                    let result = std::thread::spawn(move || {
+                        execute_onboard_probe(
+                            &url,
+                            api_key.as_deref(),
+                            api_key_env.as_deref(),
+                        )
+                    })
+                    .join();
+                    match result {
+                        Ok(Ok(snap)) => {
+                            let _ = ev_tx.send(WorkerEvent::OnboardProbeResult(Ok(snap)));
+                        }
+                        Ok(Err(e)) => {
+                            let _ = ev_tx.send(WorkerEvent::OnboardProbeResult(Err(e)));
+                        }
+                        Err(_) => {
+                            let _ = ev_tx.send(WorkerEvent::OnboardProbeResult(Err(
+                                "probe thread failed".into(),
+                            )));
+                        }
+                    }
+                }
+                WorkerCmd::OnboardSave {
+                    url,
+                    protocol,
+                    name,
+                    classified_models,
+                    selected,
+                    api_key,
+                    api_key_env,
+                } => {
+                    let result = execute_onboard_save(
+                        &url,
+                        &protocol,
+                        &name,
+                        &classified_models,
+                        selected.as_deref(),
+                        api_key.as_deref(),
+                        api_key_env.as_deref(),
+                    );
+                    match result {
+                        Ok(saved) => {
+                            let target = format!("{}/{}", saved.endpoint_id, saved.selected_model);
+                            let _ = ctx.switch_model(&target);
+                            let info = OnboardSavedInfo {
+                                summary: format!(
+                                    "Onboarded {} ({}) — active: {}/{}",
+                                    saved.name,
+                                    saved.base_url,
+                                    ctx.endpoint.kind.as_str(),
+                                    ctx.endpoint.model
+                                ),
+                                provider: ctx.endpoint.kind.as_str().to_string(),
+                                model: ctx.endpoint.model.clone(),
+                                context_window: ctx.endpoint.capabilities.context_window,
+                                route_label: route_label_from_state(),
+                            };
+                            let _ = ev_tx.send(WorkerEvent::OnboardSaved(Ok(info)));
+                        }
+                        Err(err) => {
+                            let _ = ev_tx.send(WorkerEvent::OnboardSaved(Err(err)));
+                        }
+                    }
+                }
+                WorkerCmd::SwitchModel { provider, model } => {
+                    let target = format!("{provider}/{model}");
+                    let _ = ctx.switch_model(&target);
+                }
             }
         }
         rt_w.block_on(ctx.shutdown());
@@ -755,7 +1033,11 @@ pub fn run_tui_sync(workspace: &Path, flags: &Flags) -> i32 {
         let _ = worker.join();
         return run_repl_sync(workspace, flags);
     }
-    let _ = execute!(stdout, EnableBracketedPaste);
+    let _ = execute!(stdout, EnableBracketedPaste, EnableMouseCapture);
+    let _ = execute!(
+        stdout,
+        crossterm::terminal::SetTitle(cockpit_render::format_terminal_title())
+    );
     let term_guard = TerminalGuard;
     let prev_hook = Arc::new(std::panic::take_hook());
     let prev_for_panic = Arc::clone(&prev_hook);
@@ -764,8 +1046,10 @@ pub fn run_tui_sync(workspace: &Path, flags: &Flags) -> i32 {
         let mut out = io::stdout();
         let _ = execute!(
             out,
+            DisableMouseCapture,
             DisableBracketedPaste,
             LeaveAlternateScreen,
+            crossterm::terminal::SetTitle(""),
             crossterm::cursor::Show
         );
         prev_for_panic(info);
@@ -790,13 +1074,14 @@ pub fn run_tui_sync(workspace: &Path, flags: &Flags) -> i32 {
             state.apply_worker_event(ev);
         }
         state.tick = state.tick.wrapping_add(1);
-        let _ = terminal.draw(|f| draw_ui(f, &state));
+        let _ = terminal.draw(|f| draw_ui(f, &mut state));
 
         if event::poll(Duration::from_millis(60)).unwrap_or(false) {
             loop {
                 match event::read() {
                     Ok(Event::Key(key)) => state.handle_key(key, &cmd_tx, &abort_flag),
                     Ok(Event::Paste(text)) => state.handle_paste(&text),
+                    Ok(Event::Mouse(mouse)) => state.handle_mouse(mouse, &cmd_tx, &abort_flag),
                     Ok(_) => {}
                     Err(_) => break,
                 }
@@ -910,6 +1195,11 @@ pub fn run_repl_sync(workspace: &Path, flags: &Flags) -> i32 {
         read_only,
         auto_approve,
     ));
+    if let Some(ref ssh_spec) = flags.ssh_workspace {
+        if let Ok(target) = crate::remote_ssh::parse_ssh_workspace_spec(ssh_spec) {
+            ctx.ssh_target = Some(target);
+        }
+    }
     if let Some(ref import_path) = flags.import_session {
         match crate::session::import_session_file(
             workspace,

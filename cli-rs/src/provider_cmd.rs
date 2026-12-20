@@ -1520,6 +1520,165 @@ pub fn probe_endpoint_smart(
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SavedOnboardingEndpoint {
+    pub endpoint_id: String,
+    pub name: String,
+    pub protocol: String,
+    pub base_url: String,
+    pub selected_model: String,
+    pub selected_desc: String,
+    pub model_ids: Vec<String>,
+}
+
+pub fn pick_best_chat_model(classified_models: &[Value]) -> String {
+    let is_yes = |m: &Value, key: &str| {
+        m.get("capabilitySet")
+            .and_then(|cs| cs.get(key))
+            .and_then(|c| c.as_str())
+            == Some("yes")
+    };
+    classified_models
+        .iter()
+        .find(|m| is_yes(m, "chat") && is_yes(m, "tools"))
+        .or_else(|| classified_models.iter().find(|m| is_yes(m, "chat")))
+        .or_else(|| classified_models.first())
+        .and_then(|m| m.get("id").and_then(|v| v.as_str()))
+        .unwrap_or("")
+        .to_string()
+}
+
+pub fn is_embed_only_model_value(m: &Value) -> bool {
+    let is_yes = |key: &str| {
+        m.get("capabilitySet")
+            .and_then(|cs| cs.get(key))
+            .and_then(|c| c.as_str())
+            == Some("yes")
+    };
+    is_yes("embeddings") && !is_yes("chat") && !is_yes("tools")
+}
+
+/// Persist an already-probed endpoint and model selection to `providers.json`.
+pub fn save_onboarded_endpoint(
+    ep_id: &str,
+    base_url: &str,
+    protocol: &str,
+    endpoint_name: Option<&str>,
+    credential: Value,
+    classified_models: &[Value],
+    selected_model: Option<&str>,
+) -> Result<SavedOnboardingEndpoint, String> {
+    if classified_models.is_empty() {
+        return Err("no models discovered for endpoint".into());
+    }
+    let model_ids: Vec<String> = classified_models
+        .iter()
+        .filter_map(|m| m.get("id").and_then(|v| v.as_str()).map(str::to_string))
+        .collect();
+    let best_chat_model = pick_best_chat_model(classified_models);
+    let best_embed_model = classified_models
+        .iter()
+        .find(|m| {
+            m.get("capabilitySet")
+                .and_then(|cs| cs.get("embeddings"))
+                .and_then(|c| c.as_str())
+                == Some("yes")
+        })
+        .and_then(|m| m.get("id").and_then(|v| v.as_str()))
+        .map(str::to_string);
+
+    let chosen_specific = selected_model
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("auto"));
+
+    if let Some(specific) = chosen_specific {
+        if let Some(meta) = classified_models
+            .iter()
+            .find(|m| m.get("id").and_then(|v| v.as_str()) == Some(specific))
+        {
+            if is_embed_only_model_value(meta) {
+                return Err(format!(
+                    "model '{specific}' is embeddings-only and cannot be selected as the primary chat model"
+                ));
+            }
+        }
+    }
+
+    let mut doc = read_providers_document()?;
+    let name = endpoint_name
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .unwrap_or_else(|| format!("{protocol} endpoint"));
+    let is_first = doc
+        .get("endpoints")
+        .and_then(|v| v.as_array())
+        .is_none_or(|a| a.is_empty());
+
+    let endpoint = json!({
+        "id": ep_id,
+        "name": name,
+        "provider": protocol,
+        "baseUrl": base_url,
+        "credential": credential,
+        "enabled": true,
+        "isDefault": is_first,
+        "models": classified_models,
+    });
+    if let Some(eps) = doc.get_mut("endpoints").and_then(|v| v.as_array_mut()) {
+        eps.push(endpoint);
+    }
+
+    let (active_model, selected_desc) = match chosen_specific {
+        None => {
+            doc["routingMode"] = json!("auto");
+            doc["selection"] = json!({
+                "scope": { "kind": "endpoint", "endpointId": ep_id },
+                "preference": "balanced",
+                "pinned": null
+            });
+            if is_first && !best_chat_model.is_empty() {
+                if let Some(assign) = doc.get_mut("assignments").and_then(|v| v.as_object_mut()) {
+                    assign.insert(
+                        "default".into(),
+                        json!({ "endpointId": ep_id, "model": best_chat_model }),
+                    );
+                }
+            }
+            (best_chat_model.clone(), format!("Auto (best: {best_chat_model})"))
+        }
+        Some(model_id) => {
+            if let Some(assign) = doc.get_mut("assignments").and_then(|v| v.as_object_mut()) {
+                assign.insert(
+                    "default".into(),
+                    json!({ "endpointId": ep_id, "model": model_id }),
+                );
+            }
+            (model_id.to_string(), model_id.to_string())
+        }
+    };
+
+    if let Some(ref em) = best_embed_model {
+        if let Some(assign) = doc.get_mut("assignments").and_then(|v| v.as_object_mut()) {
+            assign
+                .entry("embedding".to_string())
+                .or_insert_with(|| json!({ "endpointId": ep_id, "model": em }));
+        }
+    }
+
+    write_providers_document(&doc)?;
+
+    Ok(SavedOnboardingEndpoint {
+        endpoint_id: ep_id.to_string(),
+        name,
+        protocol: protocol.to_string(),
+        base_url: base_url.to_string(),
+        selected_model: active_model,
+        selected_desc,
+        model_ids,
+    })
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn onboard_endpoint_flow(
     url: &str,
@@ -1628,178 +1787,95 @@ pub fn onboard_endpoint_flow(
         .iter()
         .filter_map(|m| m.get("id").and_then(|v| v.as_str()).map(str::to_string))
         .collect();
-    let best_chat_model = probe
-        .models
-        .iter()
-        .find(|m| {
-            m.get("capabilitySet")
-                .and_then(|cs| cs.get("chat"))
-                .and_then(|c| c.as_str())
-                == Some("yes")
-        })
-        .or_else(|| probe.models.first())
-        .and_then(|m| m.get("id").and_then(|v| v.as_str()))
-        .unwrap_or("")
-        .to_string();
-    let best_embed_model = probe
-        .models
-        .iter()
-        .find(|m| {
-            m.get("capabilitySet")
-                .and_then(|cs| cs.get("embeddings"))
-                .and_then(|c| c.as_str())
-                == Some("yes")
-        })
-        .and_then(|m| m.get("id").and_then(|v| v.as_str()))
-        .map(str::to_string);
+    let best_chat_model = pick_best_chat_model(&probe.models);
 
-    enum ModelPick {
-        Auto,
-        Specific(String),
-    }
-
-    let pick = if let Some(m) = model_choice.filter(|s| !s.trim().is_empty()) {
-        if m.eq_ignore_ascii_case("auto") {
-            ModelPick::Auto
-        } else {
-            ModelPick::Specific(m.trim().to_string())
-        }
-    } else if yes {
-        ModelPick::Auto
-    } else if let Some(rdr) = reader {
-        if let Some(w) = writer {
-            let _ = writeln!(w, "Discovered {} model(s):", model_ids.len());
-            let _ = writeln!(w, "  [0] Auto (SmartRoute)");
-            for (i, m) in probe.models.iter().enumerate() {
-                let id = m.get("id").and_then(|v| v.as_str()).unwrap_or("?");
-                let chat = m
-                    .get("capabilitySet")
-                    .and_then(|c| c.get("chat"))
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("?");
-                let tools = m
-                    .get("capabilitySet")
-                    .and_then(|c| c.get("tools"))
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("?");
-                let emb = m
-                    .get("capabilitySet")
-                    .and_then(|c| c.get("embeddings"))
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("?");
-                let _ = writeln!(
-                    w,
-                    "  [{}] {} (chat={}, tools={}, embed={})",
-                    i + 1,
-                    id,
-                    chat,
-                    tools,
-                    emb
-                );
-            }
-            let _ = write!(w, "Select model [0 for Auto]: ");
-            let _ = w.flush();
-        }
-        let mut choice = String::new();
-        if rdr.read_line(&mut choice).is_ok() {
-            let t = choice.trim();
-            if t.is_empty() || t == "0" || t.eq_ignore_ascii_case("auto") {
-                ModelPick::Auto
-            } else if let Ok(num) = t.parse::<usize>() {
-                if (1..=model_ids.len()).contains(&num) {
-                    ModelPick::Specific(model_ids[num - 1].clone())
-                } else {
-                    ModelPick::Specific(best_chat_model.clone())
-                }
+    let selected_choice: Option<String> =
+        if let Some(m) = model_choice.filter(|s| !s.trim().is_empty()) {
+            if m.eq_ignore_ascii_case("auto") {
+                None
             } else {
-                ModelPick::Specific(t.to_string())
+                Some(m.trim().to_string())
             }
-        } else {
-            ModelPick::Auto
-        }
-    } else {
-        ModelPick::Auto
-    };
-
-    let mut doc = match read_providers_document() {
-        Ok(d) => d,
-        Err(e) => return (1, String::new(), format!("champ: {e}\n")),
-    };
-    let name = endpoint_name
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(str::to_string)
-        .unwrap_or_else(|| format!("{} endpoint", probe.protocol));
-    let is_first = doc
-        .get("endpoints")
-        .and_then(|v| v.as_array())
-        .is_none_or(|a| a.is_empty());
-
-    let endpoint = json!({
-        "id": ep_id,
-        "name": name,
-        "provider": probe.protocol,
-        "baseUrl": base_url,
-        "credential": credential,
-        "enabled": true,
-        "isDefault": is_first,
-        "models": probe.models,
-    });
-    if let Some(eps) = doc.get_mut("endpoints").and_then(|v| v.as_array_mut()) {
-        eps.push(endpoint);
-    }
-
-    let selected_desc = match pick {
-        ModelPick::Auto => {
-            doc["routingMode"] = json!("auto");
-            doc["selection"] = json!({
-                "scope": { "kind": "endpoint", "endpointId": ep_id },
-                "preference": "balanced",
-                "pinned": null
-            });
-            if is_first && !best_chat_model.is_empty() {
-                if let Some(assign) = doc.get_mut("assignments").and_then(|v| v.as_object_mut()) {
-                    assign.insert(
-                        "default".into(),
-                        json!({ "endpointId": ep_id, "model": best_chat_model }),
+        } else if yes {
+            None
+        } else if let Some(rdr) = reader {
+            if let Some(w) = writer {
+                let _ = writeln!(w, "Discovered {} model(s):", model_ids.len());
+                let _ = writeln!(w, "  [0] Auto (SmartRoute)");
+                for (i, m) in probe.models.iter().enumerate() {
+                    let id = m.get("id").and_then(|v| v.as_str()).unwrap_or("?");
+                    let chat = m
+                        .get("capabilitySet")
+                        .and_then(|c| c.get("chat"))
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("?");
+                    let tools = m
+                        .get("capabilitySet")
+                        .and_then(|c| c.get("tools"))
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("?");
+                    let emb = m
+                        .get("capabilitySet")
+                        .and_then(|c| c.get("embeddings"))
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("?");
+                    let _ = writeln!(
+                        w,
+                        "  [{}] {} (chat={}, tools={}, embed={})",
+                        i + 1,
+                        id,
+                        chat,
+                        tools,
+                        emb
                     );
                 }
+                let _ = write!(w, "Select model [0 for Auto]: ");
+                let _ = w.flush();
             }
-            format!("Auto (best: {best_chat_model})")
-        }
-        ModelPick::Specific(ref model_id) => {
-            if let Some(assign) = doc.get_mut("assignments").and_then(|v| v.as_object_mut()) {
-                assign.insert(
-                    "default".into(),
-                    json!({ "endpointId": ep_id, "model": model_id }),
-                );
+            let mut choice = String::new();
+            if rdr.read_line(&mut choice).is_ok() {
+                let t = choice.trim();
+                if t.is_empty() || t == "0" || t.eq_ignore_ascii_case("auto") {
+                    None
+                } else if let Ok(num) = t.parse::<usize>() {
+                    if (1..=model_ids.len()).contains(&num) {
+                        Some(model_ids[num - 1].clone())
+                    } else {
+                        Some(best_chat_model.clone())
+                    }
+                } else {
+                    Some(t.to_string())
+                }
+            } else {
+                None
             }
-            model_id.clone()
-        }
+        } else {
+            None
+        };
+
+    let saved = match save_onboarded_endpoint(
+        &ep_id,
+        &base_url,
+        probe.protocol,
+        endpoint_name,
+        credential,
+        &probe.models,
+        selected_choice.as_deref(),
+    ) {
+        Ok(s) => s,
+        Err(e) => return (1, String::new(), format!("champ: {e}\n")),
     };
-
-    if let Some(ref em) = best_embed_model {
-        if let Some(assign) = doc.get_mut("assignments").and_then(|v| v.as_object_mut()) {
-            assign
-                .entry("embedding".to_string())
-                .or_insert_with(|| json!({ "endpointId": ep_id, "model": em }));
-        }
-    }
-
-    if let Err(e) = write_providers_document(&doc) {
-        return (1, String::new(), format!("champ: {e}\n"));
-    }
 
     let mut out = format!(
         "Detected {}; saved {} ({}) with {} model(s); selected {}.\n",
-        probe.protocol,
-        ep_id,
-        name,
-        model_ids.len(),
-        selected_desc
+        saved.protocol,
+        saved.endpoint_id,
+        saved.name,
+        saved.model_ids.len(),
+        saved.selected_desc
     );
-    for mid in &model_ids {
-        out.push_str(&format!("{ep_id}/{mid}\n"));
+    for mid in &saved.model_ids {
+        out.push_str(&format!("{}/{mid}\n", saved.endpoint_id));
     }
     (0, out, warnings)
 }
