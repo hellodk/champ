@@ -343,10 +343,19 @@ impl AgentRuntimeContext {
     }
 
     pub fn set_permission_profile(&mut self, profile: &str) -> Result<(), String> {
+        self.session_policy_rules
+            .retain(|r| r.reason.as_deref() != Some("edit-only profile blocks shell execution"));
         match profile {
             "read-only" => {
                 self.read_only = true;
                 self.auto_approve = false;
+                Ok(())
+            }
+            "edit-only" | "workspace-write" => {
+                self.read_only = false;
+                self.auto_approve = false;
+                self.session_policy_rules
+                    .extend(crate::policy_cmd::edit_only_profile_rules());
                 Ok(())
             }
             "supervised" => {
@@ -668,11 +677,11 @@ pub async fn run_turn(
                 } else {
                     "completed"
                 };
-                let _ = sink.session_completed(final_status);
+                let _ = sink.session_completed_with_usage(final_status, Some(&ctx.cumulative_usage));
             }
             Err(msg) => {
                 let _ = sink.error(msg);
-                let _ = sink.session_completed("failed");
+                let _ = sink.session_completed_with_usage("failed", Some(&ctx.cumulative_usage));
             }
         }
     }
@@ -818,7 +827,11 @@ pub async fn run_loop_with_ctx(
 
         if resp.tool_calls.is_empty() {
             if let Some(sink) = jsonl.as_mut() {
-                let _ = sink.message_completed(&resp.content, "completed");
+                let _ = sink.message_completed_with_usage(
+                    &resp.content,
+                    "completed",
+                    resp.usage.as_ref(),
+                );
             } else if stream_to_stdout && !resp.content.ends_with('\n') && !resp.content.is_empty()
             {
                 println!();

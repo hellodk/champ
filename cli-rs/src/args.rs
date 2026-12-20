@@ -879,8 +879,13 @@ pub fn parse_args(argv: &[String], stdin_is_tty: bool, cwd: &str) -> ParseResult
                     Ok(v) => v,
                     Err(e) => return ParseResult::Error(e),
                 };
-                if !matches!(v.as_str(), "read-only" | "supervised" | "autonomous") {
-                    return ParseResult::Error(format!("--permission-profile must be one of read-only, supervised, autonomous, got \"{v}\""));
+                if !matches!(
+                    v.as_str(),
+                    "read-only" | "edit-only" | "workspace-write" | "supervised" | "autonomous"
+                ) {
+                    return ParseResult::Error(format!(
+                        "--permission-profile must be one of read-only, edit-only, workspace-write, supervised, autonomous, got \"{v}\""
+                    ));
                 }
                 flags.permission_profile = Some(v);
             }

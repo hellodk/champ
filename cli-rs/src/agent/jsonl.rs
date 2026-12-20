@@ -1,5 +1,6 @@
 //! JSONL agent event protocol (matches `src/cli/jsonl-events.ts`).
 
+use crate::agent::llm::TokenUsage;
 use serde_json::{json, Value};
 use std::io::{self, Write};
 
@@ -53,11 +54,16 @@ impl JsonlEventSink {
     }
 
     pub fn message_completed(&self, text: &str, status: &str) -> io::Result<()> {
-        self.emit(json!({
-            "type": "message.completed",
-            "text": text,
-            "status": status,
-        }))
+        self.message_completed_with_usage(text, status, None)
+    }
+
+    pub fn message_completed_with_usage(
+        &self,
+        text: &str,
+        status: &str,
+        usage: Option<&TokenUsage>,
+    ) -> io::Result<()> {
+        self.emit(build_message_completed_event(text, status, usage))
     }
 
     pub fn tool_started(&self, id: &str, name: &str, arguments: &Value) -> io::Result<()> {
@@ -99,8 +105,44 @@ impl JsonlEventSink {
     }
 
     pub fn session_completed(&self, status: &str) -> io::Result<()> {
-        self.emit(json!({ "type": "session.completed", "status": status }))
+        self.session_completed_with_usage(status, None)
     }
+
+    pub fn session_completed_with_usage(
+        &self,
+        status: &str,
+        usage: Option<&TokenUsage>,
+    ) -> io::Result<()> {
+        self.emit(build_session_completed_event(status, usage))
+    }
+}
+
+fn usage_to_json(usage: &TokenUsage) -> Value {
+    json!({
+        "promptTokens": usage.prompt_tokens,
+        "completionTokens": usage.completion_tokens,
+        "totalTokens": usage.total_tokens,
+    })
+}
+
+fn build_message_completed_event(text: &str, status: &str, usage: Option<&TokenUsage>) -> Value {
+    let mut ev = json!({
+        "type": "message.completed",
+        "text": text,
+        "status": status,
+    });
+    if let (Some(u), Some(obj)) = (usage, ev.as_object_mut()) {
+        obj.insert("usage".into(), usage_to_json(u));
+    }
+    ev
+}
+
+fn build_session_completed_event(status: &str, usage: Option<&TokenUsage>) -> Value {
+    let mut ev = json!({ "type": "session.completed", "status": status });
+    if let (Some(u), Some(obj)) = (usage, ev.as_object_mut()) {
+        obj.insert("usage".into(), usage_to_json(u));
+    }
+    ev
 }
 
 impl Default for JsonlEventSink {
@@ -145,5 +187,24 @@ mod tests {
     #[test]
     fn protocol_version_constant() {
         assert_eq!(JSONL_PROTOCOL_VERSION, 1);
+    }
+
+    #[test]
+    fn message_and_session_completed_include_usage_when_present() {
+        let usage = TokenUsage {
+            prompt_tokens: 120,
+            completion_tokens: 30,
+            total_tokens: 150,
+        };
+        let msg = build_message_completed_event("hello", "completed", Some(&usage));
+        assert_eq!(msg["usage"]["promptTokens"], 120);
+        assert_eq!(msg["usage"]["completionTokens"], 30);
+        assert_eq!(msg["usage"]["totalTokens"], 150);
+
+        let msg_no_usage = build_message_completed_event("hello", "completed", None);
+        assert!(msg_no_usage.get("usage").is_none());
+
+        let sess = build_session_completed_event("completed", Some(&usage));
+        assert_eq!(sess["usage"]["totalTokens"], 150);
     }
 }

@@ -135,4 +135,10 @@ Confluence: `CONFLUENCE_BASE_URL`, `CONFLUENCE_EMAIL`, `CONFLUENCE_API_TOKEN`.
 
 The **extension and legacy Ink TUI** run on the TypeScript build (`champ-ts`). Native `champ` uses the **Ratatui TUI** by default on a TTY (`champ` / `champ --tui`). Set `CHAMP_USE_TS_CLI=1` (or run `champ-ts`) to fall back to the legacy TypeScript CLI.
 
-See also [LOCAL_CHAMP.md](LOCAL_CHAMP.md), [INSTALL.md](INSTALL.md).
+### TUI clipboard & mouse controls
+- `/copy` — copy the last assistant response via OSC 52 (works locally and over SSH).
+- `/copy code` — copy the last fenced code block from the last assistant response.
+- `y` / `c` — copy output inside Expanded Tool details (`Ctrl+E`) or `/logs`.
+- `/mouse on|off` (or `Alt+M`, or `CHAMP_TUI_MOUSE=0` at startup) — toggle mouse capture so native terminal drag-selection works without holding Shift/Option.
+
+See also [LOCAL_CHAMP.md](LOCAL_CHAMP.md), [INSTALL.md](INSTALL.md), [SANDBOX.md](SANDBOX.md).

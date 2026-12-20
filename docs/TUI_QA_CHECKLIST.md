@@ -56,3 +56,9 @@ Run this checklist against a real terminal before releasing native CLI/TUI chang
 ## 6. Opt-In Post-Edit Verification (#485)
 - [ ] Leave `CHAMP_VERIFY_AFTER_EDIT` unset and confirm no automatic check runs after edits.
 - [ ] Set `CHAMP_VERIFY_AFTER_EDIT="echo verify-pass"` and confirm edits trigger the check and record an `auto_verify` audit entry.
+
+## 7. Clipboard (`OSC 52`) & Mouse Controls (#496, #497)
+- [ ] Run `/mouse off` (or press `Alt+M`, or launch with `CHAMP_TUI_MOUSE=0`) and verify native terminal drag-selection works without Shift/Option.
+- [ ] Run `/mouse on` and verify mouse wheel scrolling works inside `ModelPicker`, `Sessions`, `Endpoints`, `Settings`, `ActionPalette`, `Jobs`, and `/logs`.
+- [ ] Run `/copy` and `/copy code` and confirm the pasted clipboard contents match the last assistant response / fenced code block.
+- [ ] Press `y` or `c` inside Expanded Tool details (`Ctrl+E`) and `/logs` to copy output.

@@ -7,7 +7,6 @@
 //! - Any other non-empty string: executed directly as the verification command.
 
 use std::path::Path;
-use std::process::Command;
 use std::time::Instant;
 
 const MAX_OUTPUT_CHARS: usize = 2000;
@@ -56,16 +55,18 @@ pub fn detect_default_verify_command(workspace: &Path) -> Option<String> {
 
 pub fn run_verify_command(workspace: &Path, command: &str) -> VerifyResult {
     let start = Instant::now();
-    let mut cmd = if cfg!(windows) {
-        let mut c = Command::new("cmd");
-        c.args(["/C", command]);
-        c
-    } else {
-        let mut c = Command::new("sh");
-        c.args(["-c", command]);
-        c
+    let mut cmd = match super::jobs::build_shell_command_std(workspace, command) {
+        Ok(c) => c,
+        Err(reason) => {
+            return VerifyResult {
+                command: command.to_string(),
+                passed: false,
+                exit_code: None,
+                output_tail: reason,
+                duration_ms: start.elapsed().as_millis() as u64,
+            };
+        }
     };
-    cmd.current_dir(workspace);
     match cmd.output() {
         Ok(out) => {
             let duration_ms = start.elapsed().as_millis() as u64;
@@ -163,6 +164,26 @@ mod tests {
         assert!(!fail.passed);
         assert_eq!(fail.exit_code, Some(3));
         assert!(fail.output_tail.contains("verify-boom"));
+        let _ = fs::remove_dir_all(&ws);
+    }
+
+    #[test]
+    fn strips_sensitive_env_and_respects_required_isolation() {
+        let ws = temp_ws("env_iso");
+        std::env::set_var("OPENAI_API_KEY", "sk-secret-test-value");
+        let res = run_verify_command(&ws, "printenv OPENAI_API_KEY || echo REDACTED");
+        assert!(res.passed);
+        assert!(res.output_tail.contains("REDACTED"));
+        assert!(!res.output_tail.contains("sk-secret-test-value"));
+        std::env::remove_var("OPENAI_API_KEY");
+
+        std::env::set_var("CHAMP_REQUIRE_OS_ISOLATION", "1");
+        std::env::set_var("CHAMP_BWRAP_BIN", "/nonexistent/bwrap-missing");
+        let blocked = run_verify_command(&ws, "echo should-not-run");
+        std::env::remove_var("CHAMP_REQUIRE_OS_ISOLATION");
+        std::env::remove_var("CHAMP_BWRAP_BIN");
+        assert!(!blocked.passed);
+        assert!(blocked.output_tail.contains("failing closed"));
         let _ = fs::remove_dir_all(&ws);
     }
 }
