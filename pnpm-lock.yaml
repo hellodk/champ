@@ -74,7 +74,7 @@ importers:
         specifier: 18.3.31
         version: 18.3.31
       '@types/vscode':
-        specifier: ^1.150.0
+        specifier: ^1.95.0
         version: 1.150.0
       '@typescript-eslint/eslint-plugin':
         specifier: ^8.76.0

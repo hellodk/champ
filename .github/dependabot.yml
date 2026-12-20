@@ -18,6 +18,10 @@ updates:
       interval: "weekly"
       day: "monday"
     open-pull-requests-limit: 5
+    ignore:
+      # @types/vscode must remain aligned with package.json engines.vscode (^1.95.0)
+      # or `vsce package` fails during release builds.
+      - dependency-name: "@types/vscode"
     groups:
       dev-dependencies-minor-patch:
         dependency-type: "development"
