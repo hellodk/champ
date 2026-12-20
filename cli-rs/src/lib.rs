@@ -16,6 +16,7 @@ pub mod plugins;
 pub mod policy_cmd;
 pub mod provider_cmd;
 pub mod review_cmd;
+pub mod release_signing;
 pub mod routing_cmd;
 pub mod routing_state;
 pub mod rpc;
@@ -28,6 +29,7 @@ pub mod skills;
 pub mod team_cmd;
 pub mod team_runner;
 pub mod ts_delegate;
+pub mod update_cmd;
 #[cfg(feature = "tui")]
 pub mod tui;
 #[cfg(feature = "tui")]
@@ -121,8 +123,8 @@ Options:
       --embedding-model <id>  Override embedding model
       --embedding-provider <name>  Override embedding provider
 
-Note: native Rust binary (no Node at runtime). Set CHAMP_USE_TS_CLI=1 (or run `champ-ts`)
-only for legacy TypeScript-only fallbacks.
+Note: native Rust binary (no Node at runtime). `champ update` installs signed release
+binaries from GitHub. Set CHAMP_USE_TS_CLI=1 (or run `champ-ts`) for legacy npm/Ink fallbacks.
 "#;
 
 pub fn version_string() -> String {

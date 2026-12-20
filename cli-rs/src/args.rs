@@ -110,6 +110,13 @@ pub enum ParseResult {
         yes: bool,
     },
     Run(Box<Flags>),
+    Update {
+        check: bool,
+        force: bool,
+        git_ref: Option<String>,
+        repo: Option<String>,
+        prefix: Option<String>,
+    },
     /// Native parser handled flags; execute via the TypeScript CLI.
     DelegateTs { cwd: String },
     Error(String),
@@ -505,6 +512,21 @@ fn parse_command(head: &str, positionals: &[String], flags: &Flags) -> ParseResu
                 None => ParseResult::Error(
                     "unknown review subcommand \"\" (expected: list, show, diff, accept, reject, dismiss)".to_string(),
                 ),
+            }
+        }
+        "update" => {
+            if positionals.len() > 1 {
+                return ParseResult::Error(format!(
+                    "unexpected arguments for \"update\": {}",
+                    positionals[1..].join(" ")
+                ));
+            }
+            ParseResult::Update {
+                check: flags.check || flags.dry_run,
+                force: flags.force,
+                git_ref: flags.git_ref.clone(),
+                repo: flags.repo.clone(),
+                prefix: flags.prefix.clone(),
             }
         }
         _ => ParseResult::DelegateTs {
@@ -1178,13 +1200,24 @@ mod tests {
 
     #[test]
     fn known_command_delegates_to_ts_cli() {
-        for cmd in ["setup", "doctor", "provider", "models", "model", "board", "update", "browser"]
-        {
+        for cmd in ["setup", "doctor", "provider", "models", "model", "board", "browser"] {
             let r = parse_args(&args(&[cmd]), true, "/ws");
             assert!(
                 matches!(r, ParseResult::DelegateTs { .. }),
                 "expected TS delegate for {cmd}, got {r:?}"
             );
+        }
+    }
+
+    #[test]
+    fn parses_update_as_native_command() {
+        let r = parse_args(&args(&["update", "--check"]), true, "/ws");
+        match r {
+            ParseResult::Update { check, force, .. } => {
+                assert!(check);
+                assert!(!force);
+            }
+            other => panic!("expected Update, got {other:?}"),
         }
     }
 
