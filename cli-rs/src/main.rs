@@ -304,11 +304,14 @@ fn handle_delegate(argv: &[String], cwd: &str) {
             let code = champ_cli_rs::server::run_connect_cli(argv);
             std::process::exit(code);
         }
+        Some("update") => {
+            forward_ts(argv, cwd);
+        }
         _ => {
             eprintln!(
                 "champ: unknown command (native Rust CLI).\n\
                  Legacy Ink stack: install champ-ts (`CHAMP_INSTALL_TS=1` with install.sh) or set CHAMP_USE_TS_CLI=1.\n\
-                 Native: setup, doctor, provider, team, board, index, config, policy, review, mcp, lsp, plugin, server, connect, sessions, RPC, TUI, agent.\n"
+                 Native: setup, doctor, provider, team, board, index, config, policy, review, mcp, lsp, plugin, server, connect, sessions, RPC, TUI, agent, update (via TS CLI).\n"
             );
             std::process::exit(1);
         }
