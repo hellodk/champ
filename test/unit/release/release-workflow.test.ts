@@ -55,6 +55,14 @@ describe("release automation", () => {
     expect(workflow).toContain("release-noop-");
     expect(workflow).toContain("'release-version-master'");
     expect(workflow).toContain("'release-publish-master'");
+    const concurrencyStart = workflow.indexOf("\nconcurrency:");
+    const jobsStart = workflow.indexOf("\njobs:");
+    expect(concurrencyStart).toBeGreaterThan(-1);
+    expect(jobsStart).toBeGreaterThan(concurrencyStart);
+    const concurrencySection = workflow.slice(concurrencyStart, jobsStart);
+    expect(concurrencySection).toContain(
+      "!(github.event.pull_request.merged && startsWith(github.event.pull_request.title, 'chore(release):'))",
+    );
   });
 
   it("checks out with RELEASE_TOKEN so force-pushes to existing release PRs do not stall in action_required", () => {

@@ -21,15 +21,15 @@ permissions:
   pull-requests: write
 
 # Separate concurrency groups so:
-# - Non-release pull_request(closed) no-ops never touch the release queue
+# - Non-release or unmerged pull_request(closed) no-ops never touch the release queue
 # - Non-release master pushes supersede stale version-PR plans (strict: true
 #   branch protection blocks behind-master release PRs anyway)
-# - Actual release publishing (release commit push / PR close / dispatch) is
-#   strictly serialized and never cancelled in-flight.
+# - Actual release publishing (release commit push / merged release PR close /
+#   dispatch) is strictly serialized and never cancelled in-flight.
 concurrency:
   group: >-
     ${{
-      github.event_name == 'pull_request' && !startsWith(github.event.pull_request.title, 'chore(release):')
+      github.event_name == 'pull_request' && !(github.event.pull_request.merged && startsWith(github.event.pull_request.title, 'chore(release):'))
         && format('release-noop-{0}', github.run_id)
         || (github.event_name == 'push' && !startsWith(github.event.head_commit.message, 'chore(release):')
           && 'release-version-master'
