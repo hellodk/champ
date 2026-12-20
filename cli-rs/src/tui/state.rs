@@ -5,9 +5,11 @@ use std::path::{Path, PathBuf};
 use std::sync::mpsc;
 
 use crossterm::event::{KeyCode, KeyEvent};
+use ratatui::layout::Rect;
 use ratatui::style::Color;
 
 use crate::agent::jobs::JobManager;
+use crate::remote_ssh::SshTransportMetrics;
 use crate::agent::llm::list_configured_models;
 use crate::agent::tool_preview::ApprovalRequest;
 use crate::agent::AgentRuntimeContext;
@@ -22,8 +24,9 @@ pub enum TuiTheme {
 impl TuiTheme {
     pub fn from_flag(s: Option<&str>) -> Self {
         match s.map(|x| x.to_ascii_lowercase()).as_deref() {
+            Some("dark") => Self::Dark,
             Some("light") => Self::Light,
-            _ => Self::Dark,
+            _ => Self::Light,
         }
     }
 
@@ -36,21 +39,21 @@ impl TuiTheme {
 
     pub fn bg(&self) -> Color {
         match self {
-            Self::Dark => Color::Rgb(15, 20, 30),
+            Self::Dark => Color::Rgb(11, 15, 25),
             Self::Light => Color::Rgb(249, 250, 251),
         }
     }
 
     pub fn fg(&self) -> Color {
         match self {
-            Self::Dark => Color::Rgb(243, 244, 246),
+            Self::Dark => Color::Rgb(249, 250, 251),
             Self::Light => Color::Rgb(17, 24, 39),
         }
     }
 
     pub fn muted(&self) -> Color {
         match self {
-            Self::Dark => Color::Rgb(156, 163, 175),
+            Self::Dark => Color::Rgb(203, 213, 225),
             Self::Light => Color::Rgb(75, 85, 99),
         }
     }
@@ -65,22 +68,58 @@ impl TuiTheme {
     pub fn ok(&self) -> Color {
         match self {
             Self::Dark => Color::Rgb(74, 222, 128),
-            Self::Light => Color::Rgb(22, 163, 74),
+            Self::Light => Color::Rgb(22, 101, 52),
         }
     }
 
     pub fn warn(&self) -> Color {
         match self {
             Self::Dark => Color::Rgb(251, 191, 36),
-            Self::Light => Color::Rgb(217, 119, 6),
+            Self::Light => Color::Rgb(180, 83, 9),
         }
     }
 
     pub fn err(&self) -> Color {
         match self {
             Self::Dark => Color::Rgb(248, 113, 113),
-            Self::Light => Color::Rgb(220, 38, 38),
+            Self::Light => Color::Rgb(185, 28, 28),
         }
+    }
+
+    pub fn user_card_bg(&self) -> Color {
+        match self {
+            Self::Dark => Color::Rgb(23, 37, 84),
+            Self::Light => Color::Rgb(239, 246, 255),
+        }
+    }
+
+    pub fn llm_card_bg(&self) -> Color {
+        match self {
+            Self::Dark => Color::Rgb(17, 24, 39),
+            Self::Light => Color::Rgb(255, 255, 255),
+        }
+    }
+
+    pub fn elevated_bg(&self) -> Color {
+        match self {
+            Self::Dark => Color::Rgb(23, 32, 51),
+            Self::Light => Color::Rgb(243, 244, 246),
+        }
+    }
+
+    pub fn composer_bg(&self) -> Color {
+        self.llm_card_bg()
+    }
+
+    pub fn hairline(&self) -> Color {
+        match self {
+            Self::Dark => Color::Rgb(55, 65, 81),
+            Self::Light => Color::Rgb(209, 213, 219),
+        }
+    }
+
+    pub fn border(&self) -> Color {
+        self.hairline()
     }
 }
 
@@ -94,9 +133,95 @@ pub enum TranscriptKind {
 }
 
 #[derive(Debug, Clone)]
+pub struct InlineFailureAction {
+    pub title: String,
+    pub code_or_time: String,
+    pub detail: String,
+}
+
+#[derive(Debug, Clone)]
 pub struct TranscriptItem {
     pub kind: TranscriptKind,
+    pub meta_left: Option<String>,
+    pub meta_right: Option<String>,
     pub text: String,
+    pub inline_error: Option<InlineFailureAction>,
+}
+
+impl TranscriptItem {
+    pub fn simple(kind: TranscriptKind, text: impl Into<String>) -> Self {
+        Self {
+            kind,
+            meta_left: None,
+            meta_right: None,
+            text: text.into(),
+            inline_error: None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ActiveInspector {
+    #[default]
+    Chat,
+    Jobs,
+    Diffs,
+    Plan,
+    Mcp,
+    Lsp,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OnboardModelRow {
+    pub id: String,
+    pub is_auto: bool,
+    pub caps: Vec<String>,
+    pub embed_only: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum OnboardingStep {
+    EnterUrl,
+    Probing { url: String },
+    EnterAuth {
+        url: String,
+        protocol: String,
+        error: Option<String>,
+    },
+    SelectModel {
+        url: String,
+        protocol: String,
+        endpoint_name: String,
+        models: Vec<OnboardModelRow>,
+        classified_models: Vec<serde_json::Value>,
+        cursor: usize,
+    },
+    Saving,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OnboardingModalState {
+    pub url_input: String,
+    pub auth_input: String,
+    pub auth_env_hint: String,
+    pub saved_api_key: Option<String>,
+    pub saved_api_key_env: Option<String>,
+    pub error_banner: Option<String>,
+    pub step: OnboardingStep,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct TuiClickRegions {
+    pub composer_model: Option<Rect>,
+    pub composer_health: Option<Rect>,
+    pub composer_mode: Option<Rect>,
+    pub attention_drawer_btn: Option<Rect>,
+    pub attention_doctor_btn: Option<Rect>,
+    pub rail_rows: Vec<(Rect, ActiveInspector)>,
+    pub inspector_back_btn: Option<Rect>,
+    pub retry_last_btn: Option<Rect>,
+    pub switch_endpoint_btn: Option<Rect>,
+    pub diagnose_btn: Option<Rect>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -113,7 +238,9 @@ pub enum OverlayModal {
     Audit,
     Policy,
     RoutingExplain,
-    Onboarding,
+    Onboarding(Box<OnboardingModalState>),
+    ActionPalette { cursor: usize, filter: String },
+    KeybindingsHelp,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -206,6 +333,28 @@ pub enum WorkerEvent {
     },
     ConversationCleared,
     Info(String),
+    OnboardProbeResult(Result<OnboardProbeSnapshot, String>),
+    OnboardSaved(Result<OnboardSavedInfo, String>),
+}
+
+#[derive(Debug, Clone)]
+pub struct OnboardSavedInfo {
+    pub summary: String,
+    pub provider: String,
+    pub model: String,
+    pub context_window: usize,
+    pub route_label: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct OnboardProbeSnapshot {
+    pub url: String,
+    pub protocol: String,
+    pub models: Vec<OnboardModelRow>,
+    pub classified_models: Vec<serde_json::Value>,
+    pub auth_required: bool,
+    pub error: Option<String>,
+    pub latency_ms: u64,
 }
 
 pub enum WorkerCmd {
@@ -214,6 +363,28 @@ pub enum WorkerCmd {
     Shell(String),
     SyncIntegrations,
     RunSetup,
+    SwitchModel {
+        provider: String,
+        model: String,
+    },
+    SetMode {
+        read_only: bool,
+        auto_approve: bool,
+    },
+    OnboardProbe {
+        url: String,
+        api_key: Option<String>,
+        api_key_env: Option<String>,
+    },
+    OnboardSave {
+        url: String,
+        protocol: String,
+        name: String,
+        classified_models: Vec<serde_json::Value>,
+        selected: Option<String>,
+        api_key: Option<String>,
+        api_key_env: Option<String>,
+    },
     Quit,
 }
 
@@ -225,24 +396,24 @@ pub fn transcript_items_from_messages(messages: &[serde_json::Value]) -> Vec<Tra
         match role {
             "system" => {
                 if idx > 0 && !content.trim().is_empty() {
-                    items.push(TranscriptItem {
-                        kind: TranscriptKind::System,
-                        text: content.to_string(),
-                    });
+                    items.push(TranscriptItem::simple(
+                        TranscriptKind::System,
+                        content.to_string(),
+                    ));
                 }
             }
             "user" => {
-                items.push(TranscriptItem {
-                    kind: TranscriptKind::User,
-                    text: content.to_string(),
-                });
+                items.push(TranscriptItem::simple(
+                    TranscriptKind::User,
+                    content.to_string(),
+                ));
             }
             "assistant" => {
                 if !content.is_empty() {
-                    items.push(TranscriptItem {
-                        kind: TranscriptKind::Assistant,
-                        text: content.to_string(),
-                    });
+                    items.push(TranscriptItem::simple(
+                        TranscriptKind::Assistant,
+                        content.to_string(),
+                    ));
                 }
                 if let Some(tcs) = msg.get("tool_calls").and_then(|v| v.as_array()) {
                     for tc in tcs {
@@ -252,19 +423,19 @@ pub fn transcript_items_from_messages(messages: &[serde_json::Value]) -> Vec<Tra
                             .and_then(|n| n.as_str())
                             .or_else(|| tc.get("name").and_then(|n| n.as_str()))
                             .unwrap_or("tool");
-                        items.push(TranscriptItem {
-                            kind: TranscriptKind::Tool,
-                            text: format!("↳ {name}"),
-                        });
+                        items.push(TranscriptItem::simple(
+                            TranscriptKind::Tool,
+                            format!("↳ {name}"),
+                        ));
                     }
                 }
             }
             "tool" => {
                 let compact = content.replace('\n', " ");
-                items.push(TranscriptItem {
-                    kind: TranscriptKind::Tool,
-                    text: truncate_chars(&compact, 120),
-                });
+                items.push(TranscriptItem::simple(
+                    TranscriptKind::Tool,
+                    truncate_chars(&compact, 120),
+                ));
             }
             _ => {}
         }
@@ -506,6 +677,20 @@ pub struct TuiState {
     pub autocomplete_cursor: usize,
     pub plan_items: Vec<crate::agent::tools::TodoItem>,
     pub changed_files: Vec<String>,
+    pub active_inspector: ActiveInspector,
+    pub rail_pinned_override: Option<bool>,
+    pub rail_overlay_open: bool,
+    pub last_term_width: u16,
+    pub input_inner_rect: Option<Rect>,
+    pub click_regions: TuiClickRegions,
+    pub last_failed_prompt: Option<String>,
+    pub health_latency_ms: Option<u64>,
+    pub attention_reason: Option<String>,
+    pub ssh_info: Option<SshTransportMetrics>,
+    pub branch_label: String,
+    pub git_branch: Option<String>,
+    pub show_keybindings: bool,
+    pub worker_tx: Option<mpsc::Sender<WorkerCmd>>,
 }
 
 impl TuiState {
@@ -607,16 +792,16 @@ impl TuiState {
             history_index: None,
             history_draft: String::new(),
             scroll_from_bottom: 0,
-            transcript: vec![TranscriptItem {
-                kind: TranscriptKind::System,
-                text: "Champ native Rust TUI ready. Type a task, or /help, /model, /settings, /mcp, /lsp, /plan, /details, /rewind, /quit.".into(),
-            }],
+            transcript: vec![TranscriptItem::simple(
+                TranscriptKind::System,
+                "Champ native Rust TUI ready. Type a task, or /help, /model, /settings, /mcp, /lsp, /plan, /details, /rewind, /quit.",
+            )],
             streaming_buf: String::new(),
             reasoning_buf: String::new(),
             busy: false,
             tick: 0,
             modal: if needs_onboarding {
-                OverlayModal::Onboarding
+                OverlayModal::Onboarding(Self::fresh_onboarding_state())
             } else {
                 OverlayModal::None
             },
@@ -640,6 +825,20 @@ impl TuiState {
             autocomplete_cursor: 0,
             plan_items: Vec::new(),
             changed_files: Vec::new(),
+            active_inspector: ActiveInspector::Chat,
+            rail_pinned_override: None,
+            rail_overlay_open: false,
+            last_term_width: 120,
+            input_inner_rect: None,
+            click_regions: TuiClickRegions::default(),
+            last_failed_prompt: None,
+            health_latency_ms: None,
+            attention_reason: None,
+            ssh_info: None,
+            branch_label: Self::detect_git_branch(workspace).unwrap_or_else(|| "no git".into()),
+            git_branch: Self::detect_git_branch(workspace),
+            show_keybindings: false,
+            worker_tx: None,
         };
         for tool in crate::allowlist::load_tools(workspace) {
             s.persistent_allowed_tools.insert(tool);
@@ -656,11 +855,85 @@ impl TuiState {
         s
     }
 
+    pub fn fresh_onboarding_state() -> Box<OnboardingModalState> {
+        Box::new(OnboardingModalState {
+            url_input: "http://127.0.0.1:11434".into(),
+            auth_input: String::new(),
+            auth_env_hint: "env:OPENAI_API_KEY or paste key".into(),
+            saved_api_key: None,
+            saved_api_key_env: None,
+            error_banner: None,
+            step: OnboardingStep::EnterUrl,
+        })
+    }
+
+    fn detect_git_branch(workspace: &Path) -> Option<String> {
+        let out = std::process::Command::new("git")
+            .args(["rev-parse", "--abbrev-ref", "HEAD"])
+            .current_dir(workspace)
+            .output()
+            .ok()?;
+        if !out.status.success() {
+            return None;
+        }
+        let branch = String::from_utf8_lossy(&out.stdout).trim().to_string();
+        if branch.is_empty() {
+            None
+        } else {
+            Some(branch)
+        }
+    }
+
+    pub fn active_job_count(&self) -> usize {
+        JobManager::global()
+            .list(Some(&self.workspace))
+            .into_iter()
+            .filter(|j| {
+                !matches!(
+                    j.status.as_str(),
+                    "completed" | "failed" | "killed" | "exited"
+                )
+            })
+            .count()
+    }
+
+    pub fn should_show_context_rail(&self, term_width: u16) -> bool {
+        if term_width < 100 {
+            return false;
+        }
+        if let Some(pinned) = self.rail_pinned_override {
+            return pinned;
+        }
+        self.ssh_info.is_some()
+            || !self.changed_files.is_empty()
+            || !self.plan_items.is_empty()
+            || self.active_job_count() > 0
+    }
+
+    pub fn plan_done_count(&self) -> usize {
+        self.plan_items
+            .iter()
+            .filter(|p| p.status.eq_ignore_ascii_case("completed") || p.status.eq_ignore_ascii_case("done"))
+            .count()
+    }
+
+    pub fn cycle_mode_labels(&self) -> String {
+        match self.mode_label.as_str() {
+            "supervised" => "read-only",
+            "read-only" => "autonomous",
+            _ => "supervised",
+        }
+        .to_string()
+    }
+
     pub fn list_slash_commands(&self, query: &str) -> Vec<(String, String)> {
         let mut cmds: Vec<(String, String)> = vec![
             ("/help".into(), "Show commands & keybindings".into()),
             ("/model".into(), "Switch model mid-session".into()),
+            ("/onboard".into(), "Onboard a new LLM endpoint".into()),
+            ("/doctor".into(), "Run connectivity & dependency diagnostics".into()),
             ("/mode".into(), "Set permission profile".into()),
+            ("/theme".into(), "Switch theme (/theme light|dark)".into()),
             ("/settings".into(), "Open settings & theme".into()),
             ("/compact".into(), "Compact context window".into()),
             ("/session".into(), "Load or list sessions".into()),
@@ -674,6 +947,7 @@ impl TuiState {
             ("/lsp".into(), "Inspect LSP status".into()),
             ("/plugins".into(), "List loaded plugins".into()),
             ("/jobs".into(), "List background jobs".into()),
+            ("/tasks".into(), "Inspect active background jobs".into()),
             ("/clear".into(), "Clear conversation".into()),
             ("/quit".into(), "Exit Champ".into()),
         ];
@@ -830,9 +1104,27 @@ impl TuiState {
     }
 
     pub fn push_item(&mut self, kind: TranscriptKind, text: impl Into<String>) {
+        self.transcript
+            .push(TranscriptItem::simple(kind, text.into()));
+        self.scroll_from_bottom = 0;
+    }
+
+    pub fn push_user_prompt(&mut self, text: String, inline_error: Option<InlineFailureAction>) {
+        let meta_left = if text.trim_start().starts_with('!') {
+            "local shell".to_string()
+        } else {
+            String::new()
+        };
         self.transcript.push(TranscriptItem {
-            kind,
-            text: text.into(),
+            kind: TranscriptKind::User,
+            meta_left: if meta_left.is_empty() {
+                None
+            } else {
+                Some(meta_left)
+            },
+            meta_right: None,
+            text,
+            inline_error,
         });
         self.scroll_from_bottom = 0;
     }
@@ -980,7 +1272,36 @@ impl TuiState {
                     if cancelled {
                         self.push_item(TranscriptKind::System, message);
                     } else if !ok {
-                        self.push_item(TranscriptKind::Error, message);
+                        self.attention_reason = Some(message.clone());
+                        let attached_inline = if !had_streamed {
+                            if let Some(last) = self.transcript.last_mut() {
+                                if last.kind == TranscriptKind::User {
+                                    self.last_failed_prompt = Some(last.text.clone());
+                                    let code_hint = if message.to_ascii_lowercase().contains("refused")
+                                        || message.to_ascii_lowercase().contains("connect")
+                                    {
+                                        "ECONNREFUSED"
+                                    } else {
+                                        "ERROR"
+                                    };
+                                    last.inline_error = Some(InlineFailureAction {
+                                        title: format!("Request Failed · {}", self.provider_label),
+                                        code_or_time: code_hint.to_string(),
+                                        detail: message.clone(),
+                                    });
+                                    true
+                                } else {
+                                    false
+                                }
+                            } else {
+                                false
+                            }
+                        } else {
+                            false
+                        };
+                        if !attached_inline {
+                            self.push_item(TranscriptKind::Error, message);
+                        }
                     } else if !had_streamed {
                         self.push_item(TranscriptKind::Assistant, message);
                     }
@@ -990,6 +1311,8 @@ impl TuiState {
                 self.pending_question = None;
                 self.pending_tool_paths.clear();
                 self.busy = false;
+                self.pending_approval = None;
+                self.pending_question = None;
                 self.provider_label = provider;
                 self.model_label = model;
                 self.context_window = context_window;
@@ -999,8 +1322,12 @@ impl TuiState {
                     self.route_label = route_label;
                 }
                 let (dot, _) = doctor_dot_label(&self.workspace);
-                self.doctor_dot = dot;
+                self.doctor_dot = if !ok && !cancelled { "down".into() } else { dot };
                 self.index_label = index_status_label(&self.workspace);
+                if ok {
+                    self.attention_reason = None;
+                    self.last_failed_prompt = None;
+                }
             }
             WorkerEvent::SlashFinished {
                 provider,
@@ -1029,6 +1356,9 @@ impl TuiState {
                 mcp_details,
                 lsp_details,
             } => {
+                if lsp_summary.contains("err") && self.attention_reason.is_none() {
+                    self.attention_reason = Some(format!("LSP {lsp_summary}"));
+                }
                 self.mcp_summary = mcp_summary;
                 self.lsp_summary = lsp_summary;
                 self.mcp_details = mcp_details;
@@ -1064,6 +1394,76 @@ impl TuiState {
             WorkerEvent::Info(msg) => {
                 self.push_item(TranscriptKind::System, msg);
             }
+            WorkerEvent::OnboardProbeResult(result) => match result {
+                Ok(snap) => {
+                    if let OverlayModal::Onboarding(ref mut st) = self.modal {
+                        if snap.auth_required && snap.models.is_empty() {
+                            st.step = OnboardingStep::EnterAuth {
+                                url: snap.url,
+                                protocol: snap.protocol,
+                                error: snap.error,
+                            };
+                        } else if snap.models.is_empty() {
+                            st.error_banner = snap
+                                .error
+                                .or(Some("No models discovered".into()));
+                            st.step = OnboardingStep::EnterUrl;
+                        } else {
+                            st.step = OnboardingStep::SelectModel {
+                                url: snap.url,
+                                protocol: snap.protocol,
+                                endpoint_name: format!("ep_{}", crate::security::random_hex(4)),
+                                models: snap.models,
+                                classified_models: snap.classified_models,
+                                cursor: 0,
+                            };
+                            st.error_banner = None;
+                        }
+                    }
+                }
+                Err(e) => {
+                    if let OverlayModal::Onboarding(ref mut st) = self.modal {
+                        st.error_banner = Some(e);
+                        st.step = OnboardingStep::EnterUrl;
+                    }
+                }
+            },
+            WorkerEvent::OnboardSaved(result) => match result {
+                Ok(info) => {
+                    self.modal = OverlayModal::None;
+                    self.attention_reason = None;
+                    self.doctor_dot = "ok".into();
+                    self.provider_label = info.provider;
+                    self.model_label = info.model;
+                    self.context_window = info.context_window;
+                    if !info.route_label.is_empty() {
+                        self.route_label = info.route_label;
+                    }
+                    self.push_item(TranscriptKind::System, info.summary);
+                    let configured = list_configured_models();
+                    self.available_models = configured
+                        .iter()
+                        .map(|m| format!("{}/{}", m.provider, m.model))
+                        .collect();
+                    self.model_infos = configured
+                        .iter()
+                        .map(|m| ModelChoiceInfo {
+                            display: format!("{} · {}", m.provider, m.model),
+                            provider: m.provider.clone(),
+                            model: m.model.clone(),
+                            detail_id: m.endpoint_id.clone(),
+                        })
+                        .collect();
+                }
+                Err(e) => {
+                    if let OverlayModal::Onboarding(ref mut st) = self.modal {
+                        st.error_banner = Some(e);
+                        if matches!(st.step, OnboardingStep::Saving) {
+                            st.step = OnboardingStep::EnterUrl;
+                        }
+                    }
+                }
+            },
         }
     }
 }

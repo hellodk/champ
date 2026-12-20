@@ -83,16 +83,17 @@ async fn wrapped_transcript_scroll_and_empty_line_prefixes() {
     assert!(wrapped > lines.len(), "expected wrapped rows ({wrapped}) > logical lines ({})", lines.len());
 
     let mut term = Terminal::new(TestBackend::new(44, 14)).unwrap();
-    term.draw(|f| draw_ui(f, &st)).unwrap();
+    term.draw(|f| draw_ui(f, &mut st)).unwrap();
     let bottom_view = buffer_text(&term);
     assert!(bottom_view.contains("word word"));
 
-    // Scroll up past top should clamp safely and reveal earlier lines with prefixes
+    // Scroll up past top should clamp safely and reveal earlier transcript content (v8: no You:/Champ: prefixes)
     st.scroll_from_bottom = u16::MAX;
-    term.draw(|f| draw_ui(f, &st)).unwrap();
+    term.draw(|f| draw_ui(f, &mut st)).unwrap();
     let top_view = buffer_text(&term);
-    assert!(top_view.contains("You:"), "empty user item must keep speaker prefix");
-    assert!(top_view.contains("Champ: alpha"));
+    assert!(!top_view.contains("You:"));
+    assert!(!top_view.contains("Champ:"));
+    assert!(top_view.contains("alpha"));
     assert!(top_view.contains("omega"), "top_view=\n{top_view}");
 
     let _ = std::fs::remove_dir_all(&ws);
@@ -288,7 +289,7 @@ async fn scrollable_modals_and_searchable_model_picker() {
         st.handle_key(KeyEvent::from(KeyCode::Down), &tx, &abort);
     }
     let mut term = Terminal::new(TestBackend::new(90, 18)).unwrap();
-    term.draw(|f| draw_ui(f, &st)).unwrap();
+    term.draw(|f| draw_ui(f, &mut st)).unwrap();
     let mp_buf = buffer_text(&term);
     assert!(mp_buf.contains("[ep-25] model-25 (anthropic)"), "buf={mp_buf}");
     assert!(mp_buf.contains("▶ "));
@@ -297,7 +298,7 @@ async fn scrollable_modals_and_searchable_model_picker() {
     for c in "ep-25".chars() {
         st.handle_key(KeyEvent::from(KeyCode::Char(c)), &tx, &abort);
     }
-    term.draw(|f| draw_ui(f, &st)).unwrap();
+    term.draw(|f| draw_ui(f, &mut st)).unwrap();
     let filtered_buf = buffer_text(&term);
     assert!(filtered_buf.contains("[ep-25] model-25 (anthropic)"));
     assert!(!filtered_buf.contains("[ep-01]"));
@@ -329,7 +330,7 @@ async fn scrollable_modals_and_searchable_model_picker() {
     for _ in 0..25 {
         st.handle_key(KeyEvent::from(KeyCode::Down), &tx, &abort);
     }
-    term.draw(|f| draw_ui(f, &st)).unwrap();
+    term.draw(|f| draw_ui(f, &mut st)).unwrap();
     let sess_buf = buffer_text(&term);
     assert!(sess_buf.contains("sess-25"));
 
@@ -407,7 +408,7 @@ async fn live_lsp_mcp_sync_and_unshadowed_slash_commands() {
     assert!(matches!(rx.try_recv().unwrap(), WorkerCmd::SyncIntegrations));
 
     let mut term = Terminal::new(TestBackend::new(100, 30)).unwrap();
-    term.draw(|f| draw_ui(f, &st)).unwrap();
+    term.draw(|f| draw_ui(f, &mut st)).unwrap();
     let buf = buffer_text(&term);
     assert!(buf.contains("1/2 running (1 err)"));
     assert!(buf.contains("rust-analyzer"));
@@ -553,7 +554,7 @@ async fn multiline_history_paste_question_autocomplete_and_allowlist_separation(
         reply: qtx,
     });
     let mut term = Terminal::new(TestBackend::new(100, 30)).unwrap();
-    term.draw(|f| draw_ui(f, &st)).unwrap();
+    term.draw(|f| draw_ui(f, &mut st)).unwrap();
     let q_buf = buffer_text(&term);
     assert!(q_buf.contains("Question from Agent"), "Question modal must render above expanded_tool");
 
@@ -561,7 +562,7 @@ async fn multiline_history_paste_question_autocomplete_and_allowlist_separation(
     st.handle_key(KeyEvent::from(KeyCode::Char('r')), &tx, &abort);
     st.handle_key(KeyEvent::from(KeyCode::Char('o')), &tx, &abort);
     st.handle_key(KeyEvent::from(KeyCode::Char('d')), &tx, &abort);
-    term.draw(|f| draw_ui(f, &st)).unwrap();
+    term.draw(|f| draw_ui(f, &mut st)).unwrap();
     let q_cur = term.get_cursor_position().unwrap();
     // Cursor must be positioned inside the centered Question popup (well above the bottom prompt bar at y=27..29)
     assert!(q_cur.y < 25, "cursor must be inside Question modal, got y={}", q_cur.y);
@@ -577,7 +578,7 @@ async fn multiline_history_paste_question_autocomplete_and_allowlist_separation(
         request: ApprovalRequest::new("write_file", &serde_json::json!({}), "test", None),
         reply: atx,
     });
-    term.draw(|f| draw_ui(f, &st)).unwrap();
+    term.draw(|f| draw_ui(f, &mut st)).unwrap();
     let app_buf = buffer_text(&term);
     assert!(app_buf.contains("Approval Required"), "Approval modal must render above expanded_tool");
 
@@ -652,7 +653,7 @@ async fn windows_key_release_ignored_utf8_cursor_and_jobs_scroll() {
         st.handle_key(KeyEvent::from(KeyCode::Down), &tx, &abort);
     }
     let mut term = Terminal::new(TestBackend::new(90, 20)).unwrap();
-    term.draw(|f| draw_ui(f, &st)).unwrap();
+    term.draw(|f| draw_ui(f, &mut st)).unwrap();
     let buf = buffer_text(&term);
     let expected_tag = rows[20]
         .command

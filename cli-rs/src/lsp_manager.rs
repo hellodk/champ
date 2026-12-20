@@ -455,7 +455,7 @@ impl LspSession {
         configure_safe_lsp_env(&mut cmd);
         let mut child = cmd
             .spawn()
-            .map_err(|e| format!("failed to start LSP {}: {e}", def.command))?;
+            .map_err(|e| crate::remote_ssh::format_spawn_error(&def.command, &e))?;
         let stdin_raw = child.stdin.take().ok_or("missing LSP stdin")?;
         let stdout = child.stdout.take().ok_or("missing LSP stdout")?;
         let stdin = Arc::new(Mutex::new(stdin_raw));
