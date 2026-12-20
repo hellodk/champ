@@ -1,5 +1,7 @@
 # Champ Documentation
 
+> **Primary User Guide & Reference:** **[../README.md](../README.md)** consolidates Quickstart, Native Rust TUI & REPL, Models & Providers, Skills, MCP, LSP, Plugins, Teams, Policy & Audit, Board, Index & Search, Config & Env Vars, SSH Remote Development, and Legacy TS fallback into one document.
+
 | Guide | Covers |
 |---|---|
 | [Installation](INSTALL.md) | **Rust-first** release install, `CHAMP_RUST_ONLY` git build, optional `champ-ts`, VS Code `.vsix`, first-run local setup |

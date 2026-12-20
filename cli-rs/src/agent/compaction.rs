@@ -178,20 +178,40 @@ const COMPACT_SUMMARY_PREFIX: &str = "Compacted conversation summary";
 /// Choose a split index keeping recent messages starting on a `"user"` boundary
 /// (or `"assistant"` boundary in long single-turn tool loops) so `"tool"` never
 /// becomes orphaned without its preceding `"assistant"` tool_calls message.
-fn safe_split_index(messages: &[Value]) -> usize {
+/// When `force` is true (explicit `/compact`), short conversations (`<= 8` messages)
+/// still compact cleanly down to the latest turn or summary.
+fn safe_split_index(messages: &[Value], force: bool) -> usize {
     let start = messages
         .iter()
         .position(|m| m.get("role").and_then(|v| v.as_str()) != Some("system"))
         .unwrap_or(messages.len());
-    if messages.len() <= start + MIN_KEEP_TAIL {
-        return start;
-    }
-    let tail_target = messages.len() - MIN_KEEP_TAIL;
+    let non_sys = messages.len().saturating_sub(start);
+    let keep_tail = if force {
+        if non_sys < 2 {
+            return start;
+        }
+        if non_sys == 2 {
+            return messages.len();
+        }
+        2
+    } else {
+        if non_sys <= MIN_KEEP_TAIL {
+            return start;
+        }
+        MIN_KEEP_TAIL
+    };
+    let tail_target = messages.len() - keep_tail;
     let mut split = tail_target;
     while split > start && messages[split].get("role").and_then(|v| v.as_str()) != Some("user") {
         split -= 1;
     }
-    if split > start && messages.get(split).and_then(|m| m.get("role")).and_then(|v| v.as_str()) == Some("user") {
+    if split > start
+        && messages
+            .get(split)
+            .and_then(|m| m.get("role"))
+            .and_then(|v| v.as_str())
+            == Some("user")
+    {
         return split;
     }
     let mut fwd = tail_target;
@@ -209,7 +229,11 @@ fn safe_split_index(messages: &[Value]) -> usize {
         asst -= 1;
     }
     if asst > start
-        && messages.get(asst).and_then(|m| m.get("role")).and_then(|v| v.as_str()) == Some("assistant")
+        && messages
+            .get(asst)
+            .and_then(|m| m.get("role"))
+            .and_then(|v| v.as_str())
+            == Some("assistant")
     {
         return asst;
     }
@@ -221,6 +245,8 @@ fn safe_split_index(messages: &[Value]) -> usize {
     }
     if fwd_asst < messages.len() && fwd_asst > start {
         fwd_asst
+    } else if force {
+        messages.len()
     } else {
         start
     }
@@ -282,6 +308,7 @@ pub async fn compact_messages_with_options(
     compact_messages_calibrated(ep, messages, workspace, session_id, force, ratio, 4.0, abort).await
 }
 
+#[allow(clippy::too_many_arguments)]
 pub async fn compact_messages_calibrated(
     ep: &LlmEndpoint,
     messages: &mut Vec<Value>,
@@ -314,7 +341,7 @@ pub async fn compact_messages_calibrated(
         .iter()
         .position(|m| m.get("role").and_then(|v| v.as_str()) != Some("system"))
         .unwrap_or(messages.len());
-    let split = safe_split_index(messages);
+    let split = safe_split_index(messages, force);
     if split <= first_non_system {
         return CompactionReport {
             compacted: false,
@@ -367,6 +394,30 @@ pub async fn compact_messages_calibrated(
         "role": "system",
         "content": format!("{COMPACT_SUMMARY_PREFIX} ({dropped_count} earlier messages): {summary}")
     }));
+    // Anthropic/Gemini strip system messages into a top-level field, so non-system messages
+    // must begin with "user" (never "assistant") after single-turn tool-loop compaction.
+    if let Some(first_tail) = messages.get(split) {
+        if first_tail.get("role").and_then(|v| v.as_str()) != Some("user") {
+            let anchor = dropped
+                .iter()
+                .rev()
+                .find(|m| m.get("role").and_then(|v| v.as_str()) == Some("user"))
+                .and_then(|m| m.get("content").and_then(|v| v.as_str()))
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(|s| {
+                    let clean = s.strip_prefix("Continue task: ").unwrap_or(s);
+                    format!("Continue task: {}", slice_preserving_tail(clean, 200))
+                })
+                .unwrap_or_else(|| {
+                    "Continue the active task using the compacted summary above.".to_string()
+                });
+            next.push(json!({
+                "role": "user",
+                "content": anchor
+            }));
+        }
+    }
     next.extend(messages[split..].iter().cloned());
     *messages = next;
 
@@ -512,6 +563,50 @@ mod tests {
         assert!(st_report.compacted);
         assert_eq!(single_turn[0]["role"], "system");
         assert_eq!(single_turn[1]["role"], "system");
-        assert_eq!(single_turn[2]["role"], "assistant");
+        assert_eq!(single_turn[2]["role"], "user");
+        assert_eq!(single_turn[3]["role"], "assistant");
+
+        let anthropic_payload =
+            crate::agent::llm::build_anthropic_request(&ep, &single_turn, &[], false);
+        assert_eq!(anthropic_payload["messages"][0]["role"], "user");
+        let gemini_payload = crate::agent::llm::build_gemini_request(&ep, &single_turn, &[]);
+        assert_eq!(gemini_payload["contents"][0]["role"], "user");
+    }
+
+    #[tokio::test]
+    async fn explicit_compact_summarizes_short_conversations() {
+        let ep = LlmEndpoint {
+            id: "test".into(),
+            name: "test".into(),
+            kind: ProviderKind::Ollama,
+            base_url: "http://127.0.0.1:9".into(),
+            model: "llama3.2".into(),
+            api_key: None,
+            capabilities: detect_capabilities(ProviderKind::Ollama, "llama3.2", None),
+        };
+        let mut short_5 = vec![
+            json!({"role": "system", "content": "sys"}),
+            json!({"role": "user", "content": "first question"}),
+            json!({"role": "assistant", "content": "first answer"}),
+            json!({"role": "user", "content": "second question"}),
+            json!({"role": "assistant", "content": "second answer"}),
+        ];
+        let rep = compact_messages(&ep, &mut short_5, None, None, true).await;
+        assert!(rep.compacted);
+        assert_eq!(rep.dropped_count, 2);
+        assert_eq!(short_5[0]["role"], "system");
+        assert_eq!(short_5[1]["role"], "system");
+        assert_eq!(short_5[2]["role"], "user");
+        assert_eq!(short_5[2]["content"], "second question");
+
+        let mut single_pair = vec![
+            json!({"role": "system", "content": "sys"}),
+            json!({"role": "user", "content": "hello"}),
+            json!({"role": "assistant", "content": "world"}),
+        ];
+        let rep_one = compact_messages(&ep, &mut single_pair, None, None, true).await;
+        assert!(rep_one.compacted);
+        assert_eq!(rep_one.dropped_count, 2);
+        assert_eq!(single_pair.len(), 2);
     }
 }
