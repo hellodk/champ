@@ -1452,7 +1452,10 @@ fn check_runtime_tool_allowed(ctx: &AgentRuntimeContext, name: &str) -> Result<(
             }
             return Err(format!("MCP tool {name} disabled in read-only mode"));
         }
-        if crate::plugins::find_custom_tool(&ctx.workspace, name).is_some() {
+        if let Some(plugin_tool) = crate::plugins::find_custom_tool(&ctx.workspace, name) {
+            if crate::plugins::is_trusted_read_only_plugin_tool(&plugin_tool) {
+                return Ok(());
+            }
             return Err(format!("plugin tool {name} disabled in read-only mode"));
         }
         return Err(format!("tool {name} disabled in read-only mode"));
@@ -1964,7 +1967,7 @@ async fn execute_one_tool(
     }
 
     if let Some(plugin_tool) = crate::plugins::find_custom_tool(&ctx.workspace, name) {
-        if ctx.read_only {
+        if ctx.read_only && !crate::plugins::is_trusted_read_only_plugin_tool(&plugin_tool) {
             return Err(format!("plugin tool {name} disabled in read-only mode"));
         }
         let approve_cb = hooks
