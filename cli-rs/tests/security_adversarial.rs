@@ -15,7 +15,9 @@ use champ_cli_rs::audit_log;
 use champ_cli_rs::hooks::{run_tool_hooks, HookEvent};
 use champ_cli_rs::mcp_client::{load_mcp_configs, McpToolSpec};
 use champ_cli_rs::policy_cmd::load_policy_layers_struct;
-use champ_cli_rs::security::{write_atomic_secure, TEST_ENV_LOCK};
+#[cfg(unix)]
+use champ_cli_rs::security::write_atomic_secure;
+use champ_cli_rs::security::TEST_ENV_LOCK;
 use champ_cli_rs::skills::load_cli_skills;
 use http_body_util::{BodyExt, Full};
 use hyper::server::conn::http1;
