@@ -1033,7 +1033,12 @@ pub fn run_tui_sync(workspace: &Path, flags: &Flags) -> i32 {
         let _ = worker.join();
         return run_repl_sync(workspace, flags);
     }
-    let _ = execute!(stdout, EnableBracketedPaste, EnableMouseCapture);
+    if state.mouse_capture_enabled {
+        let _ = execute!(stdout, EnableBracketedPaste, EnableMouseCapture);
+    } else {
+        let _ = execute!(stdout, EnableBracketedPaste, DisableMouseCapture);
+    }
+    let mut last_mouse_capture = state.mouse_capture_enabled;
     let _ = execute!(
         stdout,
         crossterm::terminal::SetTitle(cockpit_render::format_terminal_title())
@@ -1074,6 +1079,14 @@ pub fn run_tui_sync(workspace: &Path, flags: &Flags) -> i32 {
             state.apply_worker_event(ev);
         }
         state.dispatch_queued_if_ready(&cmd_tx, &abort_flag);
+        if state.mouse_capture_enabled != last_mouse_capture {
+            last_mouse_capture = state.mouse_capture_enabled;
+            if last_mouse_capture {
+                let _ = execute!(terminal.backend_mut(), EnableMouseCapture);
+            } else {
+                let _ = execute!(terminal.backend_mut(), DisableMouseCapture);
+            }
+        }
         state.tick = state.tick.wrapping_add(1);
         let _ = terminal.draw(|f| draw_ui(f, &mut state));
 

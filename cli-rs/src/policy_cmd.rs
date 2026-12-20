@@ -14,10 +14,14 @@ pub struct PolicyRule {
 pub struct PolicyLoad {
     pub rules: Vec<PolicyRule>,
     pub invalid: usize,
+    pub warnings: Vec<String>,
 }
 
 fn is_kind(v: &str) -> bool {
-    matches!(v, "tool" | "shell" | "path" | "mcp" | "subagent")
+    matches!(
+        v,
+        "tool" | "shell" | "path" | "mcp" | "subagent" | "network" | "plugin"
+    )
 }
 fn is_decision(v: &str) -> bool {
     matches!(v, "ALLOW" | "ASK" | "DENY")
@@ -38,9 +42,11 @@ fn parse_rules(text: &str, scope: &str, strict: bool) -> Result<PolicyLoad, Stri
     };
 
     let mut out = PolicyLoad::default();
-    for item in raw {
+    for (idx, item) in raw.into_iter().enumerate() {
         let Some(obj) = item.as_object() else {
             out.invalid += 1;
+            out.warnings
+                .push(format!("{scope} policy: rule #{idx} is not an object"));
             continue;
         };
         let kind = obj.get("kind").and_then(|v| v.as_str()).unwrap_or("");
@@ -53,6 +59,9 @@ fn parse_rules(text: &str, scope: &str, strict: bool) -> Result<PolicyLoad, Stri
         let rule_scope = obj.get("scope").and_then(|v| v.as_str()).unwrap_or(scope);
         if rule_scope != scope || !is_kind(kind) || target.is_empty() || !is_decision(decision) {
             out.invalid += 1;
+            out.warnings.push(format!(
+                "{scope} policy: skipped invalid rule #{idx} (scope={rule_scope:?}, kind={kind:?}, target={target:?}, decision={decision:?})"
+            ));
             continue;
         }
         out.rules.push(PolicyRule {
@@ -77,25 +86,41 @@ fn load_file(path: &Path, scope: &str, strict: bool) -> Result<PolicyLoad, Strin
         Ok(t) => t,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(PolicyLoad::default()),
         Err(e) => {
+            let msg = format!("{scope} policy: cannot read {}: {e}", path.display());
+            crate::diag_log::log_warn("policy", &msg);
             if strict {
-                return Err(format!(
-                    "{scope} policy: cannot read {}: {e}",
-                    path.display()
-                ));
+                return Err(msg);
             }
-            return Ok(PolicyLoad::default());
+            return Ok(PolicyLoad {
+                rules: Vec::new(),
+                invalid: 0,
+                warnings: vec![msg],
+            });
         }
     };
     if strict {
-        parse_rules(&text, scope, true)
+        let res = parse_rules(&text, scope, true);
+        if let Err(ref e) = res {
+            crate::diag_log::log_warn("policy", e);
+        }
+        res
     } else {
         match parse_rules(&text, scope, false) {
-            Ok(mut v) => {
-                // TS lenient loader ignores invalid entries without surfacing count.
-                v.invalid = 0;
+            Ok(v) => {
+                for w in &v.warnings {
+                    crate::diag_log::log_warn("policy", w);
+                }
                 Ok(v)
             }
-            Err(_) => Ok(PolicyLoad::default()), // lenient like TS loadPolicyFile
+            Err(e) => {
+                let msg = format!("{e} ({})", path.display());
+                crate::diag_log::log_warn("policy", &msg);
+                Ok(PolicyLoad {
+                    rules: Vec::new(),
+                    invalid: 1,
+                    warnings: vec![msg],
+                })
+            }
         }
     }
 }
@@ -177,6 +202,7 @@ pub struct PolicyLayers {
     pub project: Vec<PolicyRule>,
     pub session: Vec<PolicyRule>,
     pub invalid: usize,
+    pub warnings: Vec<String>,
 }
 
 impl PolicyLayers {
@@ -199,6 +225,71 @@ pub fn allow_tool_for_session_rule(tool: &str) -> PolicyRule {
         decision: "ALLOW".into(),
         reason: Some("session always-allow".into()),
     }
+}
+
+/// Builds a prefix-scoped session `shell` ALLOW rule (e.g. `cargo test *`) for simple commands.
+/// Returns `None` if the command contains chaining, redirection, or substitution operators.
+pub fn allow_shell_prefix_for_session_rule(command: &str) -> Option<PolicyRule> {
+    let trimmed = command.trim();
+    if trimmed.is_empty()
+        || trimmed.contains(';')
+        || trimmed.contains('|')
+        || trimmed.contains('&')
+        || trimmed.contains('`')
+        || trimmed.contains("$(")
+        || trimmed.contains('>')
+        || trimmed.contains('<')
+        || trimmed.contains('\n')
+    {
+        return None;
+    }
+    let parts: Vec<&str> = trimmed.split_whitespace().collect();
+    if parts.is_empty() {
+        return None;
+    }
+    let prefix = if parts.len() >= 2 {
+        format!("{} {} *", parts[0], parts[1])
+    } else {
+        format!("{} *", parts[0])
+    };
+    Some(PolicyRule {
+        scope: "session".into(),
+        kind: "shell".into(),
+        target: prefix,
+        decision: "ALLOW".into(),
+        reason: Some("session prefix-scoped shell allow".into()),
+    })
+}
+
+/// Returns the synthetic session rules for the `edit-only` / `workspace-write` profile:
+/// denies shell execution while allowing workspace editing tools.
+pub fn edit_only_profile_rules() -> Vec<PolicyRule> {
+    vec![PolicyRule {
+        scope: "session".into(),
+        kind: "shell".into(),
+        target: "*".into(),
+        decision: "DENY".into(),
+        reason: Some("edit-only profile blocks shell execution".into()),
+    }]
+}
+
+fn extract_host(url_or_host: &str) -> &str {
+    let after_scheme = url_or_host
+        .split_once("://")
+        .map(|(_, rest)| rest)
+        .unwrap_or(url_or_host);
+    let authority = after_scheme
+        .split(['/', '?', '#'])
+        .next()
+        .unwrap_or(after_scheme);
+    let host_port = authority
+        .rsplit_once('@')
+        .map(|(_, h)| h)
+        .unwrap_or(authority);
+    host_port
+        .split(':')
+        .next()
+        .unwrap_or(host_port)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -225,14 +316,17 @@ pub fn load_policy_layers_struct(
     if let Some(p) = managed_path {
         let loaded = load_file(&p, "managed", true)?;
         layers.invalid += loaded.invalid;
+        layers.warnings.extend(loaded.warnings);
         layers.managed = loaded.rules;
     }
     let user = load_file(&user_path, "user", true)?;
     layers.invalid += user.invalid;
+    layers.warnings.extend(user.warnings);
     layers.user = user.rules;
 
     let project = load_file(&project_path, "project", false)?;
     layers.invalid += project.invalid;
+    layers.warnings.extend(project.warnings);
     let trusted = crate::security::is_workspace_trusted_with_home(cwd, Some(&home));
     for r in project.rules {
         if trusted || r.decision != "ALLOW" {
@@ -283,16 +377,24 @@ pub fn evaluate_one(
     ];
     for (scope, rules) in scoped {
         for rule in rules {
-            if rule.kind != kind || !pattern_matches(&rule.target, id) {
+            let matched = if kind == "network" {
+                pattern_matches(&rule.target, id)
+                    || pattern_matches(&rule.target, extract_host(id))
+            } else {
+                pattern_matches(&rule.target, id)
+            };
+            if rule.kind != kind || !matched {
                 continue;
             }
             // A session ALLOW rule resolves non-managed ASK prompts, never overriding DENY.
             if (scope == "user" || scope == "project")
                 && rule.decision == "ASK"
-                && layers
-                    .session
-                    .iter()
-                    .any(|sr| sr.kind == kind && sr.decision == "ALLOW" && pattern_matches(&sr.target, id))
+                && layers.session.iter().any(|sr| {
+                    sr.kind == kind
+                        && sr.decision == "ALLOW"
+                        && (pattern_matches(&sr.target, id)
+                            || (kind == "network" && pattern_matches(&sr.target, extract_host(id))))
+                })
             {
                 return PolicyEvaluation {
                     decision: "ALLOW".into(),
@@ -728,11 +830,11 @@ mod tests {
             "[{\"kind\":\"tool\",\"target\":\"x\",\"decision\":\"MAYBE\"}]",
         )
         .unwrap();
-        // project policy is lenient like TS: invalid entries are ignored, so validate sees 0 rules.
-        let (code, out, err) = run_policy_with_home(&ws, true, Some(home.as_path()));
-        assert_eq!(code, 0, "err={err}");
-        assert!(out.contains("policy valid: 0 rules"));
-        assert!(err.is_empty());
+        // #494: project policy preserves invalid rule counts and surfaces them instead of dropping them silently.
+        let (code, _out, err) = run_policy_with_home(&ws, true, Some(home.as_path()));
+        assert_eq!(code, 1, "expected invalid rule failure, err={err}");
+        assert!(err.contains("invalid rules: 1"), "err={err}");
+        assert!(err.contains("1 rule(s) rejected"), "err={err}");
         let _ = fs::remove_dir_all(&ws);
     }
 
@@ -843,5 +945,93 @@ mod tests {
         assert_eq!(trusted.project.len(), 1);
         assert_eq!(trusted.project[0].decision, "ALLOW");
         let _ = fs::remove_dir_all(&ws);
+    }
+
+    #[test]
+    fn lenient_project_policy_preserves_invalid_count_and_warnings() {
+        let ws = tmp("lenient-warn");
+        let home = ws.join("home");
+        fs::create_dir_all(home.join(".champ")).unwrap();
+        fs::create_dir_all(ws.join(".champ")).unwrap();
+        fs::write(
+            ws.join(".champ/policy.json"),
+            r#"[{"kind":"tool","target":"read_file","decision":"ALLOW"},{"kind":"bogus","target":"x","decision":"DENY"}]"#,
+        )
+        .unwrap();
+        let layers = load_policy_layers_struct(&ws, Some(&home)).unwrap();
+        assert_eq!(layers.invalid, 1);
+        assert_eq!(layers.warnings.len(), 1);
+        assert!(layers.warnings[0].contains("bogus"));
+
+        fs::write(ws.join(".champ/policy.json"), "{ not valid json").unwrap();
+        let bad = load_policy_layers_struct(&ws, Some(&home)).unwrap();
+        assert_eq!(bad.invalid, 1);
+        assert_eq!(bad.warnings.len(), 1);
+        assert!(bad.warnings[0].contains("invalid JSON"));
+        let _ = fs::remove_dir_all(&ws);
+    }
+
+    #[test]
+    fn user_policy_malformed_json_fails_closed() {
+        let ws = tmp("user-strict");
+        let home = ws.join("home");
+        fs::create_dir_all(home.join(".champ")).unwrap();
+        fs::write(home.join(".champ/policy.json"), "{broken").unwrap();
+        let res = load_policy_layers_struct(&ws, Some(&home));
+        assert!(res.is_err());
+        assert!(res.unwrap_err().contains("invalid JSON"));
+        let _ = fs::remove_dir_all(&ws);
+    }
+
+    #[test]
+    fn network_plugin_prefix_shell_and_edit_only_rules() {
+        let layers = PolicyLayers {
+            user: vec![
+                PolicyRule {
+                    scope: "user".into(),
+                    kind: "network".into(),
+                    target: "*.example.com".into(),
+                    decision: "DENY".into(),
+                    reason: Some("blocked domain".into()),
+                },
+                PolicyRule {
+                    scope: "user".into(),
+                    kind: "plugin".into(),
+                    target: "docs:*".into(),
+                    decision: "ALLOW".into(),
+                    reason: None,
+                },
+            ],
+            project: vec![PolicyRule {
+                scope: "project".into(),
+                kind: "shell".into(),
+                target: "cargo test *".into(),
+                decision: "ASK".into(),
+                reason: None,
+            }],
+            ..Default::default()
+        };
+
+        let net = evaluate_one(&layers, "network", "https://api.example.com/v1/items", false, false);
+        assert_eq!(net.decision, "DENY");
+        assert_eq!(net.source, "user");
+
+        let plugin = evaluate_one(&layers, "plugin", "docs:search", false, false);
+        assert_eq!(plugin.decision, "ALLOW");
+
+        let prefix = allow_shell_prefix_for_session_rule("cargo test --lib").unwrap();
+        assert_eq!(prefix.target, "cargo test *");
+        assert!(allow_shell_prefix_for_session_rule("cargo test && rm -rf /").is_none());
+
+        let with_prefix = layers.with_session_rules(&[prefix]);
+        let shell_ev = evaluate_one(&with_prefix, "shell", "cargo test --all", false, false);
+        assert_eq!(shell_ev.decision, "ALLOW");
+        assert_eq!(shell_ev.source, "session");
+
+        let edit_only = PolicyLayers::default().with_session_rules(&edit_only_profile_rules());
+        assert_eq!(
+            evaluate_one(&edit_only, "shell", "ls", false, false).decision,
+            "DENY"
+        );
     }
 }

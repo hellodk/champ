@@ -222,6 +222,130 @@ impl TuiState {
         });
     }
 
+    pub fn toggle_mouse_capture(&mut self) {
+        self.set_mouse_capture(!self.mouse_capture_enabled);
+    }
+
+    pub fn set_mouse_capture(&mut self, enabled: bool) {
+        self.mouse_capture_enabled = enabled;
+        self.push_item(
+            TranscriptKind::System,
+            if enabled {
+                "Mouse capture ON (click/scroll active; Alt+M or /mouse off for native text selection)."
+            } else {
+                "Mouse capture OFF (native terminal text selection enabled; Alt+M or /mouse on to re-enable)."
+            },
+        );
+    }
+
+    fn scroll_active_modal(&mut self, delta: isize) -> bool {
+        let step_cursor = |cursor: &mut usize, max_len: usize| {
+            if max_len == 0 {
+                *cursor = 0;
+            } else if delta < 0 {
+                *cursor = cursor.saturating_sub(1);
+            } else if *cursor + 1 < max_len {
+                *cursor += 1;
+            }
+        };
+        let model_len = match &self.modal {
+            OverlayModal::ModelPicker { filter, .. } => {
+                // Include the trailing "[+ Add / Onboard Endpoint]" row
+                self.filtered_model_infos(filter).len() + 1
+            }
+            _ => 0,
+        };
+        let palette_len = match &self.modal {
+            OverlayModal::ActionPalette { filter, .. } => filtered_palette_actions(filter).len(),
+            _ => 0,
+        };
+        let sessions_len = self.available_sessions.len();
+        let endpoints_len = self.available_endpoints.len();
+        let jobs_len = match &self.modal {
+            OverlayModal::Jobs { .. } => job_rows(&self.workspace).len(),
+            _ => 0,
+        };
+        match &mut self.modal {
+            OverlayModal::None => false,
+            OverlayModal::ModelPicker { cursor, .. } => {
+                step_cursor(cursor, model_len);
+                true
+            }
+            OverlayModal::Sessions { cursor } => {
+                step_cursor(cursor, sessions_len);
+                true
+            }
+            OverlayModal::Settings { cursor } => {
+                step_cursor(cursor, 5);
+                true
+            }
+            OverlayModal::ActionPalette { cursor, .. } => {
+                step_cursor(cursor, palette_len);
+                true
+            }
+            OverlayModal::Jobs { cursor } => {
+                step_cursor(cursor, jobs_len);
+                true
+            }
+            OverlayModal::Endpoints(mode) => {
+                if let EndpointModalMode::List { cursor } = mode.as_mut() {
+                    step_cursor(cursor, endpoints_len);
+                    true
+                } else {
+                    false
+                }
+            }
+            OverlayModal::Logs => {
+                if delta < 0 {
+                    self.logs_scroll = self.logs_scroll.saturating_sub(3);
+                } else {
+                    self.logs_scroll = self.logs_scroll.saturating_add(3);
+                }
+                true
+            }
+            _ => false,
+        }
+    }
+
+    fn handle_modal_list_click(&mut self, c: u16, r: u16, cmd_tx: &mpsc::Sender<WorkerCmd>) {
+        let Some((_, idx)) = self
+            .click_regions
+            .modal_list_rows
+            .iter()
+            .find(|(rect, _)| rect_contains(Some(*rect), c, r))
+            .copied()
+        else {
+            return;
+        };
+        match &mut self.modal {
+            OverlayModal::ModelPicker { cursor, .. } => {
+                *cursor = idx;
+                self.handle_model_picker_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE), cmd_tx);
+            }
+            OverlayModal::Sessions { cursor } => {
+                *cursor = idx;
+                self.handle_modal_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE), cmd_tx);
+            }
+            OverlayModal::Settings { cursor } => {
+                *cursor = idx;
+                self.handle_modal_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE), cmd_tx);
+            }
+            OverlayModal::ActionPalette { cursor, .. } => {
+                *cursor = idx;
+                self.handle_action_palette_key(
+                    KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+                    cmd_tx,
+                );
+            }
+            OverlayModal::Endpoints(mode) => {
+                if let EndpointModalMode::List { cursor } = mode.as_mut() {
+                    *cursor = idx;
+                }
+            }
+            _ => {}
+        }
+    }
+
     pub fn handle_mouse(
         &mut self,
         mouse: MouseEvent,
@@ -230,19 +354,38 @@ impl TuiState {
     ) {
         match mouse.kind {
             MouseEventKind::ScrollUp => {
-                self.scroll_from_bottom = self.scroll_from_bottom.saturating_add(3);
+                if !self.scroll_active_modal(-1) {
+                    self.scroll_from_bottom = self.scroll_from_bottom.saturating_add(3);
+                }
             }
             MouseEventKind::ScrollDown => {
-                self.scroll_from_bottom = self.scroll_from_bottom.saturating_sub(3);
+                if !self.scroll_active_modal(1) {
+                    self.scroll_from_bottom = self.scroll_from_bottom.saturating_sub(3);
+                }
             }
             MouseEventKind::Down(MouseButton::Left) => {
-                if self.pending_approval.is_some()
-                    || self.pending_question.is_some()
-                    || self.modal != OverlayModal::None
-                {
+                let (c, r) = (mouse.column, mouse.row);
+                if self.pending_approval.is_some() || self.pending_question.is_some() {
                     return;
                 }
-                let (c, r) = (mouse.column, mouse.row);
+                if self.modal != OverlayModal::None {
+                    self.handle_modal_list_click(c, r, cmd_tx);
+                    return;
+                }
+                if let Some((_, tool_idx)) = self
+                    .click_regions
+                    .tool_card_rows
+                    .iter()
+                    .find(|(rect, _)| rect_contains(Some(*rect), c, r))
+                {
+                    let idx = *tool_idx;
+                    self.expanded_tool = if self.expanded_tool == Some(idx) {
+                        None
+                    } else {
+                        Some(idx)
+                    };
+                    return;
+                }
                 if rect_contains(self.click_regions.composer_mode, c, r) {
                     self.cycle_permission_mode(cmd_tx);
                     return;
@@ -549,8 +692,28 @@ impl TuiState {
                     self.expanded_tool = Some((idx + 1).min(last));
                     return;
                 }
+                KeyCode::Char('y') | KeyCode::Char('Y') | KeyCode::Char('c') | KeyCode::Char('C')
+                    if is_plain_char(key) =>
+                {
+                    if let Some(rec) = self.tool_records.get(idx) {
+                        let text = rec.output_tail.clone();
+                        let _ = super::clipboard::copy_osc52(&text);
+                        self.push_item(
+                            TranscriptKind::System,
+                            format!("Copied {} bytes of tool output via OSC 52.", text.len()),
+                        );
+                    }
+                    return;
+                }
                 _ => {}
             }
+        }
+
+        if key.modifiers.contains(KeyModifiers::ALT)
+            && matches!(key.code, KeyCode::Char('m') | KeyCode::Char('M'))
+        {
+            self.toggle_mouse_capture();
+            return;
         }
 
         if key.modifiers.contains(KeyModifiers::CONTROL) {
@@ -781,11 +944,25 @@ impl TuiState {
             KeyCode::Char('d') | KeyCode::Char('D') if is_plain_char(key) => {
                 self.show_technical_details = !self.show_technical_details;
             }
+            KeyCode::Char('y') | KeyCode::Char('Y') | KeyCode::Char('c') | KeyCode::Char('C')
+                if is_plain_char(key) && matches!(self.modal, OverlayModal::Logs) =>
+            {
+                let lines = crate::diag_log::tail_lines(120);
+                let text = lines.join("\n");
+                let _ = super::clipboard::copy_osc52(&text);
+                self.push_item(
+                    TranscriptKind::System,
+                    format!("Copied {} diagnostic log line(s) via OSC 52.", lines.len()),
+                );
+            }
             KeyCode::Up => match &mut self.modal {
                 OverlayModal::Settings { cursor }
                 | OverlayModal::Sessions { cursor }
                 | OverlayModal::Jobs { cursor } => {
                     *cursor = cursor.saturating_sub(1);
+                }
+                OverlayModal::Logs => {
+                    self.logs_scroll = self.logs_scroll.saturating_sub(1);
                 }
                 _ => {}
             },
@@ -805,6 +982,9 @@ impl TuiState {
                     if *cursor + 1 < n {
                         *cursor += 1;
                     }
+                }
+                OverlayModal::Logs => {
+                    self.logs_scroll = self.logs_scroll.saturating_add(1);
                 }
                 _ => {}
             },
@@ -1502,7 +1682,49 @@ impl TuiState {
             return;
         }
         if trimmed == "/logs" {
+            self.logs_scroll = 0;
             self.modal = OverlayModal::Logs;
+            return;
+        }
+        if trimmed == "/mouse" || trimmed == "/mouse toggle" {
+            self.toggle_mouse_capture();
+            return;
+        }
+        if trimmed == "/mouse on" {
+            self.set_mouse_capture(true);
+            return;
+        }
+        if trimmed == "/mouse off" {
+            self.set_mouse_capture(false);
+            return;
+        }
+        if trimmed == "/copy" {
+            if let Some(text) = super::clipboard::last_assistant_text(&self.transcript).map(str::to_string) {
+                let _ = super::clipboard::copy_osc52(&text);
+                self.push_item(
+                    TranscriptKind::System,
+                    format!("Copied last assistant response ({} bytes) via OSC 52.", text.len()),
+                );
+            } else {
+                self.push_item(TranscriptKind::System, "No assistant response to copy.");
+            }
+            return;
+        }
+        if trimmed == "/copy code" {
+            let found = super::clipboard::last_assistant_text(&self.transcript)
+                .and_then(super::clipboard::extract_last_fenced_code_block);
+            if let Some(code) = found {
+                let _ = super::clipboard::copy_osc52(&code);
+                self.push_item(
+                    TranscriptKind::System,
+                    format!("Copied last code block ({} bytes) via OSC 52.", code.len()),
+                );
+            } else {
+                self.push_item(
+                    TranscriptKind::System,
+                    "No fenced code block found in the last assistant response.",
+                );
+            }
             return;
         }
         if trimmed == "/queue clear" {

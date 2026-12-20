@@ -851,3 +851,98 @@ async fn prompt_queue_dispatches_fifo_and_respects_cancel_and_clear() {
 
     let _ = std::fs::remove_dir_all(&ws);
 }
+
+#[tokio::test]
+async fn modal_mouse_scroll_and_row_click_and_copy_mouse_commands() {
+    use crossterm::event::{MouseButton, MouseEvent, MouseEventKind};
+
+    let ws = temp_ws("modal-mouse-copy");
+    let mut st = make_state(&ws).await;
+    let (tx, rx) = mpsc::channel();
+    let abort = Arc::new(AtomicBool::new(false));
+    let mut term = Terminal::new(TestBackend::new(100, 30)).unwrap();
+
+    // Seed enough sessions to verify modal scroll & click
+    st.available_sessions = (0..6)
+        .map(|i| champ_cli_rs::tui::state::SessionRow {
+            id: format!("s-{i}"),
+            label: format!("Session {i}"),
+            messages: i + 1,
+        })
+        .collect();
+    st.modal = OverlayModal::Sessions { cursor: 0 };
+    term.draw(|f| draw_ui(f, &mut st)).unwrap();
+
+    // Mouse wheel down advances cursor inside Sessions modal instead of scrolling transcript
+    let before_transcript_scroll = st.scroll_from_bottom;
+    st.handle_mouse(
+        MouseEvent {
+            kind: MouseEventKind::ScrollDown,
+            column: 50,
+            row: 15,
+            modifiers: KeyModifiers::NONE,
+        },
+        &tx,
+        &abort,
+    );
+    assert_eq!(st.scroll_from_bottom, before_transcript_scroll);
+    assert_eq!(st.modal, OverlayModal::Sessions { cursor: 1 });
+
+    // Clicking a rendered modal row selects it
+    let (row_rect, row_idx) = st.click_regions.modal_list_rows[2];
+    st.handle_mouse(
+        MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: row_rect.x + 1,
+            row: row_rect.y,
+            modifiers: KeyModifiers::NONE,
+        },
+        &tx,
+        &abort,
+    );
+    assert_eq!(st.modal, OverlayModal::None);
+    assert!(matches!(rx.try_recv().unwrap(), WorkerCmd::Slash(s) if s == format!("/session s-{row_idx}")));
+
+    // Clicking a recorded tool card toggles expanded_tool
+    st.tool_records.push(champ_cli_rs::tui::tool_cards::ToolRecord {
+        id: 1,
+        name: "read_file".into(),
+        args_summary: "src/main.rs".into(),
+        target: Some("src/main.rs".into()),
+        family: champ_cli_rs::tui::tool_cards::ToolFamily::File,
+        status: champ_cli_rs::tui::tool_cards::ToolCardStatus::Succeeded,
+        started: std::time::Instant::now(),
+        duration: Some(std::time::Duration::from_millis(5)),
+        output_tail: "fn main() {}".into(),
+    });
+    st.click_regions
+        .tool_card_rows
+        .push((ratatui::layout::Rect::new(2, 5, 40, 1), 0));
+    st.handle_mouse(
+        MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: 5,
+            row: 5,
+            modifiers: KeyModifiers::NONE,
+        },
+        &tx,
+        &abort,
+    );
+    assert_eq!(st.expanded_tool, Some(0));
+
+    // /mouse off and /mouse on toggle mouse_capture_enabled
+    st.submit_text("/mouse off", &tx, &abort);
+    assert!(!st.mouse_capture_enabled);
+    st.submit_text("/mouse on", &tx, &abort);
+    assert!(st.mouse_capture_enabled);
+
+    // Alt+M toggles mouse_capture_enabled
+    st.handle_key(
+        KeyEvent::new(KeyCode::Char('m'), KeyModifiers::ALT),
+        &tx,
+        &abort,
+    );
+    assert!(!st.mouse_capture_enabled);
+
+    let _ = std::fs::remove_dir_all(&ws);
+}

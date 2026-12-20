@@ -222,6 +222,8 @@ pub struct TuiClickRegions {
     pub retry_last_btn: Option<Rect>,
     pub switch_endpoint_btn: Option<Rect>,
     pub diagnose_btn: Option<Rect>,
+    pub modal_list_rows: Vec<(Rect, usize)>,
+    pub tool_card_rows: Vec<(Rect, usize)>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -725,6 +727,8 @@ pub struct TuiState {
     pub branch_label: String,
     pub git_branch: Option<String>,
     pub show_keybindings: bool,
+    pub mouse_capture_enabled: bool,
+    pub logs_scroll: usize,
     pub worker_tx: Option<mpsc::Sender<WorkerCmd>>,
 }
 
@@ -876,6 +880,8 @@ impl TuiState {
             branch_label: Self::detect_git_branch(workspace).unwrap_or_else(|| "no git".into()),
             git_branch: Self::detect_git_branch(workspace),
             show_keybindings: false,
+            mouse_capture_enabled: super::clipboard::mouse_enabled_from_env(),
+            logs_scroll: 0,
             worker_tx: None,
         };
         for tool in crate::allowlist::load_tools(workspace) {
@@ -988,6 +994,9 @@ impl TuiState {
             ("/jobs".into(), "List background jobs".into()),
             ("/tasks".into(), "Inspect active background jobs".into()),
             ("/logs".into(), "View recent diagnostic log entries".into()),
+            ("/copy".into(), "Copy last assistant response via OSC 52".into()),
+            ("/copy code".into(), "Copy last fenced code block via OSC 52".into()),
+            ("/mouse".into(), "Toggle mouse capture (/mouse on|off)".into()),
             ("/queue".into(), "Inspect or clear queued prompts (/queue clear)".into()),
             ("/clear".into(), "Clear conversation".into()),
             ("/quit".into(), "Exit Champ".into()),

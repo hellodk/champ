@@ -820,13 +820,19 @@ fn run_config_edit() -> (i32, String, String) {
         }
     }
     #[cfg(windows)]
-    let status = std::process::Command::new("cmd")
-        .args(["/C", &format!("{editor} \"{}\"", path.display())])
-        .status();
+    let mut cmd = {
+        let mut c = std::process::Command::new("cmd");
+        c.args(["/C", &format!("{editor} \"{}\"", path.display())]);
+        c
+    };
     #[cfg(not(windows))]
-    let status = std::process::Command::new("sh")
-        .args(["-c", &format!("{editor} \"$1\""), "--", &path.to_string_lossy()])
-        .status();
+    let mut cmd = {
+        let mut c = std::process::Command::new("sh");
+        c.args(["-c", &format!("{editor} \"$1\""), "--", &path.to_string_lossy()]);
+        c
+    };
+    crate::security::strip_sensitive_env_std(&mut cmd);
+    let status = cmd.status();
     match status {
         Ok(st) if st.success() => (0, String::new(), String::new()),
         Ok(st) => (

@@ -154,6 +154,16 @@ pub fn context_rail_lines<'a>(state: &TuiState) -> Vec<Line<'a>> {
             Span::styled("Index: ", Style::default().fg(t.muted())),
             Span::styled(state.index_label.clone(), Style::default().fg(t.fg())),
         ]),
+        Line::from(vec![
+            Span::styled("Sandbox: ", Style::default().fg(t.muted())),
+            {
+                let (active, label) = crate::agent::jobs::sandbox_status();
+                Span::styled(
+                    truncate_chars(&label, 28),
+                    Style::default().fg(if active { t.ok() } else { t.warn() }),
+                )
+            },
+        ]),
         Line::from(""),
         Line::from(Span::styled(
             "Plan",
@@ -361,7 +371,7 @@ pub fn draw_ui(f: &mut Frame, state: &mut TuiState) {
                 rec.output_tail
             );
             let title = format!(
-                " Tool details ({}/{}) — Ctrl+E next, ←/→ browse, Esc close ",
+                " Tool details ({}/{}) — Ctrl+E next, ←/→ browse, y/c copy, Esc close ",
                 idx + 1,
                 state.tool_records.len()
             );
@@ -387,8 +397,24 @@ fn modal_surface_style(t: super::state::TuiTheme) -> Style {
     Style::default().bg(t.llm_card_bg()).fg(t.fg())
 }
 
-fn draw_overlay_modal(f: &mut Frame, state: &TuiState, compact: bool, area: Rect) {
+fn record_list_rows(state: &mut TuiState, inner: Rect, total_rows: usize, offset: usize) {
+    state.click_regions.modal_list_rows.clear();
+    let max_vis = inner.height as usize;
+    for vis in 0..max_vis {
+        let idx = offset + vis;
+        if idx >= total_rows {
+            break;
+        }
+        state.click_regions.modal_list_rows.push((
+            Rect::new(inner.x, inner.y + vis as u16, inner.width, 1),
+            idx,
+        ));
+    }
+}
+
+fn draw_overlay_modal(f: &mut Frame, state: &mut TuiState, compact: bool, area: Rect) {
     let t = state.theme;
+    state.click_regions.modal_list_rows.clear();
     match &state.modal {
         OverlayModal::None => {}
         OverlayModal::ModelPicker { cursor, filter } => {
@@ -451,12 +477,17 @@ fn draw_overlay_modal(f: &mut Frame, state: &TuiState, compact: bool, area: Rect
             } else {
                 Some((*cursor).min(list_items.len().saturating_sub(1)))
             };
+            let total_mp = list_items.len();
             let list = List::new(list_items)
                 .style(modal_surface_style(t))
                 .highlight_symbol("▶ ")
                 .highlight_style(Style::default().fg(t.accent()).add_modifier(Modifier::BOLD));
             let mut list_state = ListState::default().with_selected(sel);
             f.render_stateful_widget(list, mp_chunks[1], &mut list_state);
+            let mp_offset = list_state.offset();
+            if total_mp > 0 {
+                record_list_rows(state, mp_chunks[1], total_mp, mp_offset);
+            }
         }
         OverlayModal::Settings { cursor } => {
             let popup = centered_rect(if compact { 90 } else { 60 }, 45, area);
@@ -485,7 +516,14 @@ fn draw_overlay_modal(f: &mut Frame, state: &TuiState, compact: bool, area: Rect
                         .border_style(Style::default().fg(t.accent()))
                         .style(modal_surface_style(t)),
                 );
+            let inner = Rect::new(
+                popup.x.saturating_add(1),
+                popup.y.saturating_add(1),
+                popup.width.saturating_sub(2),
+                popup.height.saturating_sub(2),
+            );
             f.render_widget(list, popup);
+            record_list_rows(state, inner, opts.len(), 0);
         }
         OverlayModal::Sessions { cursor } => {
             let popup = centered_rect(if compact { 90 } else { 65 }, 55, area);
@@ -524,7 +562,18 @@ fn draw_overlay_modal(f: &mut Frame, state: &TuiState, compact: bool, area: Rect
                         .style(modal_surface_style(t)),
                 );
             let mut list_state = ListState::default().with_selected(selected);
+            let inner = Rect::new(
+                popup.x.saturating_add(1),
+                popup.y.saturating_add(1),
+                popup.width.saturating_sub(2),
+                popup.height.saturating_sub(2),
+            );
+            let sess_count = state.available_sessions.len();
             f.render_stateful_widget(list, popup, &mut list_state);
+            let sess_offset = list_state.offset();
+            if sess_count > 0 {
+                record_list_rows(state, inner, sess_count, sess_offset);
+            }
         }
         OverlayModal::Integrations => {
             let popup = centered_rect(if compact { 90 } else { 72 }, 55, area);
@@ -639,7 +688,18 @@ fn draw_overlay_modal(f: &mut Frame, state: &TuiState, compact: bool, area: Rect
                         .style(modal_surface_style(t)),
                 );
             let mut list_state = ListState::default().with_selected(selected);
+            let job_count = job_rows(&state.workspace).len();
+            let inner = Rect::new(
+                popup.x.saturating_add(1),
+                popup.y.saturating_add(1),
+                popup.width.saturating_sub(2),
+                popup.height.saturating_sub(2),
+            );
             f.render_stateful_widget(list, popup, &mut list_state);
+            let job_offset = list_state.offset();
+            if job_count > 0 {
+                record_list_rows(state, inner, job_count, job_offset);
+            }
         }
         OverlayModal::Doctor => {
             let popup = centered_rect(if compact { 92 } else { 75 }, 65, area);
@@ -698,21 +758,22 @@ fn draw_overlay_modal(f: &mut Frame, state: &TuiState, compact: bool, area: Rect
             let popup = centered_rect(if compact { 92 } else { 78 }, 62, area);
             f.render_widget(Clear, popup);
             let path = crate::diag_log::default_log_path();
-            let lines = crate::diag_log::tail_lines(30);
+            let lines = crate::diag_log::tail_lines(120);
             let body = if lines.is_empty() {
                 format!(
                     "No diagnostic log entries yet.\nLog file: {}\nSet CHAMP_LOG_LEVEL=debug for verbose output.",
                     path.display()
                 )
             } else {
-                format!("{}\n\n{}", path.display(), lines.join("\n"))
+                let start = state.logs_scroll.min(lines.len().saturating_sub(1));
+                format!("{}\n\n{}", path.display(), lines[start..].join("\n"))
             };
             let p = Paragraph::new(body)
                 .style(modal_surface_style(t))
                 .wrap(Wrap { trim: false })
                 .block(
                     Block::default()
-                        .title(" Diagnostic Logs (/logs, Esc=Close) ")
+                        .title(" Diagnostic Logs (/logs, ↑/↓ Scroll, y/c=Copy, Esc=Close) ")
                         .borders(Borders::ALL)
                         .border_style(Style::default().fg(t.accent()))
                         .style(modal_surface_style(t)),
@@ -723,9 +784,17 @@ fn draw_overlay_modal(f: &mut Frame, state: &TuiState, compact: bool, area: Rect
             let popup = centered_rect(if compact { 92 } else { 70 }, 55, area);
             f.render_widget(Clear, popup);
             let (code, text, _) = crate::policy_cmd::run_policy(&state.workspace, false);
+            let warn_block = match crate::policy_cmd::load_policy_layers_struct(&state.workspace, None)
+            {
+                Ok(layers) if !layers.warnings.is_empty() => {
+                    format!("Warnings ({}):\n  - {}\n\n", layers.warnings.len(), layers.warnings.join("\n  - "))
+                }
+                Err(e) => format!("Policy error:\n  {e}\n\n"),
+                Ok(_) => String::new(),
+            };
             let body = format!(
-                "Active permission profile: {}\nPolicy file: {}\n\n{}\n(exit code {})\n",
-                state.mode_label, state.policy_path, text, code
+                "Active permission profile: {}\nPolicy file: {}\n\n{}{}\n(exit code {})\n",
+                state.mode_label, state.policy_path, warn_block, text, code
             );
             let p = Paragraph::new(body)
                 .style(modal_surface_style(t))
@@ -944,7 +1013,17 @@ fn draw_overlay_modal(f: &mut Frame, state: &TuiState, compact: bool, area: Rect
                                 .border_style(Style::default().fg(t.accent()))
                                 .style(modal_surface_style(t)),
                         );
+                    let inner = Rect::new(
+                        popup.x.saturating_add(1),
+                        popup.y.saturating_add(1),
+                        popup.width.saturating_sub(2),
+                        popup.height.saturating_sub(2),
+                    );
+                    let ep_count = state.available_endpoints.len();
                     f.render_widget(list, popup);
+                    if ep_count > 0 {
+                        record_list_rows(state, inner, ep_count, 0);
+                    }
                 }
                 EndpointModalMode::Edit {
                     id,
@@ -1111,7 +1190,12 @@ fn draw_overlay_modal(f: &mut Frame, state: &TuiState, compact: bool, area: Rect
                 .highlight_symbol("▶ ")
                 .highlight_style(Style::default().fg(t.accent()).add_modifier(Modifier::BOLD));
             let mut list_state = ListState::default().with_selected(selected);
+            let total_ap = selected.map(|_| filtered.len()).unwrap_or(0);
             f.render_stateful_widget(list, ap_chunks[1], &mut list_state);
+            let ap_offset = list_state.offset();
+            if total_ap > 0 {
+                record_list_rows(state, ap_chunks[1], total_ap, ap_offset);
+            }
         }
         OverlayModal::KeybindingsHelp => {}
     }

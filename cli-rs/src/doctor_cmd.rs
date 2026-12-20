@@ -2,7 +2,7 @@ use std::path::Path;
 use std::process::Command;
 use std::time::{Duration, Instant};
 
-use crate::agent::jobs::{os_isolation_required, probe_bwrap_runtime_sandbox};
+use crate::agent::jobs::{os_isolation_mode, sandbox_status, OsIsolationMode};
 use crate::agent::providers::{LlmEndpoint, ProviderKind};
 use crate::config_cmd::{self, ConfigCommand};
 use crate::index_cmd::{index_cache_path, read_index_manifest};
@@ -80,28 +80,42 @@ pub fn run_doctor(workspace: &Path) -> (i32, String, String) {
         out.push_str("ok\tindex\tno workspace index built (run `champ index --rebuild`)\n");
     }
 
-    // OS isolation (Bubblewrap) check (#440)
-    let iso_required = os_isolation_required();
-    match probe_bwrap_runtime_sandbox() {
-        Ok(ver) => {
-            let note = if iso_required {
-                format!("OS-isolated mode active via {ver}")
+    // OS isolation (Bubblewrap) check (#440, #493)
+    let iso_mode = os_isolation_mode();
+    let (iso_active, iso_note) = sandbox_status();
+    if iso_active {
+        out.push_str(&format!("ok\tisolation\t{iso_note}\n"));
+    } else if iso_mode == OsIsolationMode::Required {
+        ok = false;
+        out.push_str(&format!(
+            "FAIL\tisolation\t{iso_note}\n  fix: Install bubblewrap (`sudo apt install bubblewrap` / `sudo dnf install bubblewrap`) and enable unprivileged user namespaces, or set CHAMP_REQUIRE_OS_ISOLATION=0.\n"
+        ));
+    } else if iso_mode == OsIsolationMode::Disabled {
+        out.push_str(&format!("warn\tisolation\t{iso_note}\n"));
+    } else {
+        out.push_str(&format!(
+            "warn\tisolation\t{iso_note}\n  fix: Install bubblewrap (`sudo apt install bubblewrap` / `sudo dnf install bubblewrap`) for OS-level shell sandboxing.\n"
+        ));
+    }
+
+    // Policy layer validation check (#494)
+    match crate::policy_cmd::load_policy_layers_struct(workspace, None) {
+        Ok(layers) => {
+            if !layers.warnings.is_empty() {
+                for w in &layers.warnings {
+                    out.push_str(&format!("warn\tpolicy\t{w}\n"));
+                }
             } else {
-                format!("{ver} available (set CHAMP_REQUIRE_OS_ISOLATION=1 to enforce)")
-            };
-            out.push_str(&format!("ok\tisolation\t{note}\n"));
-        }
-        Err(reason) => {
-            if iso_required {
-                ok = false;
-                out.push_str(&format!(
-                    "FAIL\tisolation\tOS isolation required (CHAMP_REQUIRE_OS_ISOLATION=1) but unavailable: {reason}\n  fix: Install bubblewrap (`sudo apt install bubblewrap` / `sudo dnf install bubblewrap`) and enable unprivileged user namespaces, or unset CHAMP_REQUIRE_OS_ISOLATION.\n"
-                ));
-            } else {
-                out.push_str(&format!(
-                    "warn\tisolation\tnon-isolated host execution ({reason})\n  fix: Install bubblewrap (`sudo apt install bubblewrap` / `sudo dnf install bubblewrap`) for OS-level shell sandboxing.\n"
-                ));
+                let total = layers.managed.len()
+                    + layers.user.len()
+                    + layers.project.len()
+                    + layers.session.len();
+                out.push_str(&format!("ok\tpolicy\t{total} policy rule(s) loaded\n"));
             }
+        }
+        Err(e) => {
+            ok = false;
+            out.push_str(&format!("FAIL\tpolicy\t{e}\n"));
         }
     }
 

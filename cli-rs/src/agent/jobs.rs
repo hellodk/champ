@@ -396,10 +396,65 @@ fn terminate_process_group(pid: Option<u32>) {
     let _ = pid;
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OsIsolationMode {
+    Auto,
+    Required,
+    Disabled,
+}
+
+pub fn resolve_os_isolation_mode_from_value(raw: Option<&str>) -> OsIsolationMode {
+    match raw.map(|s| s.trim().to_ascii_lowercase()).as_deref() {
+        Some("1") | Some("true") | Some("on") | Some("yes") => OsIsolationMode::Required,
+        Some("0") | Some("false") | Some("off") | Some("no") => OsIsolationMode::Disabled,
+        _ => OsIsolationMode::Auto,
+    }
+}
+
+pub fn os_isolation_mode() -> OsIsolationMode {
+    let raw = std::env::var("CHAMP_REQUIRE_OS_ISOLATION").ok();
+    resolve_os_isolation_mode_from_value(raw.as_deref())
+}
+
 pub fn os_isolation_required() -> bool {
-    std::env::var("CHAMP_REQUIRE_OS_ISOLATION")
+    os_isolation_mode() == OsIsolationMode::Required
+}
+
+/// Returns whether OS isolation is currently active and a short human-readable status label.
+pub fn sandbox_status() -> (bool, String) {
+    match os_isolation_mode() {
+        OsIsolationMode::Disabled => (false, "disabled (CHAMP_REQUIRE_OS_ISOLATION=0)".into()),
+        OsIsolationMode::Required => match probe_bwrap_runtime_sandbox() {
+            Ok(ver) => (true, format!("active ({ver}, required)")),
+            Err(reason) => (false, format!("unavailable (required): {reason}")),
+        },
+        OsIsolationMode::Auto => {
+            if auto_bwrap_available() {
+                (true, "active (bubblewrap, auto)".into())
+            } else {
+                (false, "host shell (bubblewrap unavailable)".into())
+            }
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn auto_bwrap_available() -> bool {
+    // Cache only when using the default `bwrap` binary so tests overriding CHAMP_BWRAP_BIN
+    // observe their override cleanly.
+    if std::env::var("CHAMP_BWRAP_BIN")
         .ok()
-        .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+        .is_some_and(|s| !s.trim().is_empty())
+    {
+        return probe_bwrap_runtime_sandbox().is_ok();
+    }
+    static AUTO_AVAILABLE: OnceLock<bool> = OnceLock::new();
+    *AUTO_AVAILABLE.get_or_init(|| probe_bwrap_runtime_sandbox().is_ok())
+}
+
+#[cfg(not(target_os = "linux"))]
+fn auto_bwrap_available() -> bool {
+    false
 }
 
 #[cfg(target_os = "linux")]
@@ -469,19 +524,27 @@ pub fn probe_bwrap_runtime_sandbox() -> Result<String, String> {
     Ok(ver)
 }
 
-pub fn build_shell_command(
+pub fn build_shell_command_std(
     workspace: &Path,
     command: &str,
-) -> Result<tokio::process::Command, String> {
+) -> Result<std::process::Command, String> {
     let canon_ws = canonical_workspace(workspace);
-    if os_isolation_required() {
-        let _ver = probe_bwrap_isolation().map_err(|reason| {
-            format!("OS isolation required (CHAMP_REQUIRE_OS_ISOLATION=1), failing closed: {reason}")
-        })?;
+    let mode = os_isolation_mode();
+    let use_bwrap = match mode {
+        OsIsolationMode::Disabled => false,
+        OsIsolationMode::Required => {
+            let _ver = probe_bwrap_isolation().map_err(|reason| {
+                format!("OS isolation required (CHAMP_REQUIRE_OS_ISOLATION=1), failing closed: {reason}")
+            })?;
+            true
+        }
+        OsIsolationMode::Auto => auto_bwrap_available(),
+    };
+    if use_bwrap {
         #[cfg(target_os = "linux")]
         {
             let bwrap_bin = configured_bwrap_bin();
-            let mut cmd = tokio::process::Command::new(bwrap_bin);
+            let mut cmd = std::process::Command::new(bwrap_bin);
             cmd.args(["--unshare-all", "--die-with-parent", "--new-session"]);
             if std::env::var("CHAMP_ISOLATION_ALLOW_NETWORK")
                 .ok()
@@ -506,31 +569,36 @@ pub fn build_shell_command(
             let ws_str = canon_ws.to_string_lossy().into_owned();
             cmd.args(["--bind", &ws_str, &ws_str]);
             cmd.args(["--chdir", &ws_str, "--", "sh", "-c", command]);
-            cmd.current_dir(&canon_ws).kill_on_drop(true);
-            unsafe {
-                cmd.pre_exec(|| {
-                    libc::setpgid(0, 0);
-                    Ok(())
-                });
-            }
-            crate::security::strip_sensitive_env_tokio(&mut cmd);
+            cmd.current_dir(&canon_ws);
+            crate::security::strip_sensitive_env_std(&mut cmd);
             return Ok(cmd);
         }
     }
 
     #[cfg(windows)]
     let mut cmd = {
-        let mut c = tokio::process::Command::new("cmd");
+        let mut c = std::process::Command::new("cmd");
         c.arg("/C").arg(command);
         c
     };
     #[cfg(not(windows))]
     let mut cmd = {
-        let mut c = tokio::process::Command::new("sh");
+        let mut c = std::process::Command::new("sh");
         c.arg("-c").arg(command);
         c
     };
-    cmd.current_dir(&canon_ws).kill_on_drop(true);
+    cmd.current_dir(&canon_ws);
+    crate::security::strip_sensitive_env_std(&mut cmd);
+    Ok(cmd)
+}
+
+pub fn build_shell_command(
+    workspace: &Path,
+    command: &str,
+) -> Result<tokio::process::Command, String> {
+    let std_cmd = build_shell_command_std(workspace, command)?;
+    let mut cmd = tokio::process::Command::from(std_cmd);
+    cmd.kill_on_drop(true);
     #[cfg(unix)]
     unsafe {
         cmd.pre_exec(|| {
@@ -538,7 +606,6 @@ pub fn build_shell_command(
             Ok(())
         });
     }
-    crate::security::strip_sensitive_env_tokio(&mut cmd);
     Ok(cmd)
 }
 
@@ -668,5 +735,27 @@ mod tests {
             let (st, _) = wait_for_job(&mgr, &id, |j| j.status == "killed").await;
             assert_eq!(st.status, "killed");
         }
+    }
+
+    #[test]
+    fn os_isolation_mode_resolution() {
+        assert_eq!(resolve_os_isolation_mode_from_value(None), OsIsolationMode::Auto);
+        assert_eq!(resolve_os_isolation_mode_from_value(Some("")), OsIsolationMode::Auto);
+        assert_eq!(
+            resolve_os_isolation_mode_from_value(Some("1")),
+            OsIsolationMode::Required
+        );
+        assert_eq!(
+            resolve_os_isolation_mode_from_value(Some("true")),
+            OsIsolationMode::Required
+        );
+        assert_eq!(
+            resolve_os_isolation_mode_from_value(Some("0")),
+            OsIsolationMode::Disabled
+        );
+        assert_eq!(
+            resolve_os_isolation_mode_from_value(Some("false")),
+            OsIsolationMode::Disabled
+        );
     }
 }
