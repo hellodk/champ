@@ -15,12 +15,16 @@ use champ_cli_rs::agent::providers::{detect_capabilities, ProviderKind};
 use champ_cli_rs::agent::tools::{execute, execute_with_session_rules_and_writes};
 use champ_cli_rs::agent::{run_loop_with_ctx, AgentRuntimeContext, TurnHooks};
 use champ_cli_rs::allowlist;
+#[cfg(unix)]
 use champ_cli_rs::audit_log;
+#[cfg(unix)]
 use champ_cli_rs::hooks::{run_tool_hooks, HookEvent};
 use champ_cli_rs::mcp_server::{handle_mcp_request, handle_mcp_request_with_auto_approve};
 use champ_cli_rs::plugins::{execute_custom_tool, load_custom_tools};
+use champ_cli_rs::security::TEST_ENV_LOCK;
+#[cfg(unix)]
 use champ_cli_rs::security::{
-    append_line_no_symlink, append_line_no_symlink_under, open_no_symlink_rw_under, TEST_ENV_LOCK,
+    append_line_no_symlink, append_line_no_symlink_under, open_no_symlink_rw_under,
 };
 use champ_cli_rs::team_cmd::run_team_command;
 use champ_cli_rs::team_runner::{
@@ -1478,9 +1482,9 @@ fn issue_433_teardown_cleans_temp_worktree_on_unowned_or_symlink_rejection() {
     // test protected `.champ` or symlink edit with `teardown_agent_worktree`!
     assert!(err.is_ok()); // owns was empty above
 
-    let (wt2, br2) = create_agent_worktree(&repo, "agent-sym").unwrap();
     #[cfg(unix)]
     {
+        let (wt2, br2) = create_agent_worktree(&repo, "agent-sym").unwrap();
         std::os::unix::fs::symlink("/etc/hosts", wt2.join("evil_link")).unwrap();
         let sym_err = teardown_agent_worktree(
             &repo,
