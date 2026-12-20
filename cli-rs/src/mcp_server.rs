@@ -7,6 +7,8 @@ use serde_json::{json, Value};
 
 use crate::agent::tools;
 
+pub const MAX_MCP_SERVER_LINE_BYTES: usize = 16 * 1024 * 1024;
+
 pub fn handle_mcp_request(
     workspace: &Path,
     read_only: bool,
@@ -23,13 +25,47 @@ pub fn handle_mcp_request_with_auto_approve(
     request: &Value,
     rt: &tokio::runtime::Runtime,
 ) -> Option<Value> {
+    if !request.is_object() {
+        return Some(json!({
+            "jsonrpc": "2.0",
+            "id": Value::Null,
+            "error": { "code": -32600, "message": "invalid request: expected JSON object" }
+        }));
+    }
     let id = request.get("id").cloned();
     // Ignore ALL JSON-RPC notifications (missing id or null id) cleanly before dispatch.
     if id.is_none() || id.as_ref() == Some(&Value::Null) {
         return None;
     }
-    let method = request.get("method").and_then(|v| v.as_str()).unwrap_or("");
-    let params = request.get("params").cloned().unwrap_or_else(|| json!({}));
+    let Some(req_id) = id.filter(|v| v.is_string() || v.is_number()) else {
+        return Some(json!({
+            "jsonrpc": "2.0",
+            "id": Value::Null,
+            "error": { "code": -32600, "message": "invalid request: id must be string, number, or null" }
+        }));
+    };
+    let Some(method) = request
+        .get("method")
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.is_empty())
+    else {
+        return Some(json!({
+            "jsonrpc": "2.0",
+            "id": req_id,
+            "error": { "code": -32600, "message": "invalid request: missing method" }
+        }));
+    };
+    let params = match request.get("params") {
+        None | Some(Value::Null) => json!({}),
+        Some(v) if v.is_object() => v.clone(),
+        Some(_) => {
+            return Some(json!({
+                "jsonrpc": "2.0",
+                "id": req_id,
+                "error": { "code": -32602, "message": "invalid params: expected object" }
+            }));
+        }
+    };
 
     let result: Result<Value, (i64, String)> = match method {
         "initialize" => Ok(json!({
@@ -68,8 +104,18 @@ pub fn handle_mcp_request_with_auto_approve(
                 .get("name")
                 .and_then(|v| v.as_str())
                 .unwrap_or("");
-            let args = params
-                .get("arguments")
+            let args_opt = params.get("arguments");
+            if let Some(a) = args_opt {
+                if !a.is_null() && !a.is_object() {
+                    return Some(json!({
+                        "jsonrpc": "2.0",
+                        "id": req_id,
+                        "error": { "code": -32602, "message": "tools/call arguments must be an object" }
+                    }));
+                }
+            }
+            let args = args_opt
+                .filter(|v| v.is_object())
                 .cloned()
                 .unwrap_or_else(|| json!({}));
             if name.is_empty() {
@@ -111,7 +157,7 @@ pub fn handle_mcp_request_with_auto_approve(
         other => Err((-32601, format!("method not found: {other}"))),
     };
 
-    id.map(|req_id| match result {
+    Some(match result {
         Ok(res) => json!({
             "jsonrpc": "2.0",
             "id": req_id,
@@ -125,6 +171,50 @@ pub fn handle_mcp_request_with_auto_approve(
     })
 }
 
+pub fn read_bounded_sync_line<R: BufRead>(
+    reader: &mut R,
+    max_bytes: usize,
+) -> Result<Option<String>, String> {
+    let mut buf = Vec::new();
+    let mut oversized = false;
+    loop {
+        let available = reader
+            .fill_buf()
+            .map_err(|e| format!("mcp server stdin read: {e}"))?;
+        if available.is_empty() {
+            if oversized {
+                return Err(format!(
+                    "request line exceeded maximum size of {max_bytes} bytes"
+                ));
+            }
+            if buf.is_empty() {
+                return Ok(None);
+            }
+            return Ok(Some(String::from_utf8_lossy(&buf).into_owned()));
+        }
+        if let Some(pos) = available.iter().position(|&b| b == b'\n') {
+            let take = pos + 1;
+            if oversized || buf.len() + take > max_bytes {
+                reader.consume(take);
+                return Err(format!(
+                    "request line exceeded maximum size of {max_bytes} bytes"
+                ));
+            }
+            buf.extend_from_slice(&available[..take]);
+            reader.consume(take);
+            return Ok(Some(String::from_utf8_lossy(&buf).into_owned()));
+        }
+        let len = available.len();
+        if !oversized && buf.len() + len > max_bytes {
+            oversized = true;
+            buf.clear();
+        } else if !oversized {
+            buf.extend_from_slice(available);
+        }
+        reader.consume(len);
+    }
+}
+
 pub fn run_mcp_server_sync(workspace: &Path, read_only: bool) -> i32 {
     let auto_approve = std::env::args().any(|a| a == "--auto-approve");
     run_mcp_server_sync_with_options(workspace, read_only, auto_approve)
@@ -135,10 +225,44 @@ pub fn run_mcp_server_sync_with_options(
     read_only: bool,
     auto_approve: bool,
 ) -> i32 {
-    let rt = tokio::runtime::Runtime::new().expect("tokio");
     let stdin = io::stdin();
-    let mut stdout = io::stdout().lock();
-    for line in stdin.lock().lines().map_while(Result::ok) {
+    let stdout = io::stdout();
+    run_mcp_server_with_io(
+        workspace,
+        read_only,
+        auto_approve,
+        stdin.lock(),
+        stdout.lock(),
+        MAX_MCP_SERVER_LINE_BYTES,
+    )
+}
+
+pub fn run_mcp_server_with_io<R: BufRead, W: Write>(
+    workspace: &Path,
+    read_only: bool,
+    auto_approve: bool,
+    mut reader: R,
+    mut writer: W,
+    max_line_bytes: usize,
+) -> i32 {
+    let Ok(rt) = tokio::runtime::Runtime::new() else {
+        return 1;
+    };
+    loop {
+        let line = match read_bounded_sync_line(&mut reader, max_line_bytes) {
+            Ok(Some(l)) => l,
+            Ok(None) => break,
+            Err(msg) => {
+                let err = json!({
+                    "jsonrpc": "2.0",
+                    "id": Value::Null,
+                    "error": { "code": -32600, "message": msg }
+                });
+                let _ = writeln!(writer, "{err}");
+                let _ = writer.flush();
+                continue;
+            }
+        };
         let trimmed = line.trim();
         if trimmed.is_empty() {
             continue;
@@ -149,15 +273,15 @@ pub fn run_mcp_server_sync_with_options(
                 "id": Value::Null,
                 "error": { "code": -32700, "message": "parse error" }
             });
-            let _ = writeln!(stdout, "{err}");
-            let _ = stdout.flush();
+            let _ = writeln!(writer, "{err}");
+            let _ = writer.flush();
             continue;
         };
         if let Some(resp) =
             handle_mcp_request_with_auto_approve(workspace, read_only, auto_approve, &req, &rt)
         {
-            let _ = writeln!(stdout, "{resp}");
-            let _ = stdout.flush();
+            let _ = writeln!(writer, "{resp}");
+            let _ = writer.flush();
         }
     }
     0
