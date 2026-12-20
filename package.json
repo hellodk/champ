@@ -453,7 +453,7 @@
     "@anthropic-ai/sdk": "^0.39.0",
     "@google/generative-ai": "^0.21.0",
     "@vscode/codicons": "^0.0.45",
-    "highlight.js": "^11.11.1",
+    "highlight.js": "^11.13.0",
     "ink": "3.2.0",
     "js-yaml": "^4.1.1",
     "marked": "18.3.0",
