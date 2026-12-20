@@ -141,15 +141,41 @@ jobs:
         run: pnpm audit --audit-level=critical
 
   rust-cli-tests:
-    name: Rust CLI
-    runs-on: ubuntu-latest
+    name: Rust CLI (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
     steps:
       - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
       - name: Run cli-rs unit tests
         env:
           RUSTFLAGS: "-D warnings"
         run: cargo test --manifest-path cli-rs/Cargo.toml -- --test-threads=1
+      - name: Run cli-rs unit tests (--no-default-features)
+        env:
+          RUSTFLAGS: "-D warnings"
+        run: cargo test --manifest-path cli-rs/Cargo.toml --no-default-features -- --test-threads=1
+      - name: Run cli-rs clippy lints
+        # -D warnings enabled once pre-existing cli-rs clippy lints are cleared in Wave 2
+        run: cargo clippy --manifest-path cli-rs/Cargo.toml --all-targets
+
+  rust-cli-status:
+    name: Rust CLI
+    needs: rust-cli-tests
+    if: always()
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check matrix result
+        run: |
+          if [[ "${{ needs['rust-cli-tests'].result }}" != "success" ]]; then
+            echo "one or more Rust CLI matrix jobs failed"
+            exit 1
+          fi
 
   terminal-daily-driver:
     name: Terminal daily driver (Rust RPC)
