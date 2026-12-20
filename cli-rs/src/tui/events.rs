@@ -3,12 +3,51 @@
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc};
 
-use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
+use crossterm::event::{
+    KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
+};
+use ratatui::layout::Rect;
 
 use super::state::{
     doctor_dot_label, is_always_allow_approval_input, job_rows, next_char_boundary,
-    prev_char_boundary, OverlayModal, TranscriptKind, TuiState, WorkerCmd,
+    prev_char_boundary, ActiveInspector, OnboardingStep, OverlayModal, TranscriptKind, TuiState,
+    TuiTheme, WorkerCmd,
 };
+
+pub const ACTION_PALETTE_ITEMS: &[(&str, &str)] = &[
+    ("model", "Switch Model (/model)"),
+    ("onboard", "Onboard New Endpoint (/onboard)"),
+    ("mode", "Cycle Mode (Shift+Tab)"),
+    ("rail", "Toggle Context Rail (^B)"),
+    ("jobs", "Inspect Jobs (^J)"),
+    ("diffs", "Inspect Diffs"),
+    ("plan", "Inspect Plan"),
+    ("mcp", "Inspect MCP"),
+    ("lsp", "Inspect LSP"),
+    ("doctor", "Run /doctor"),
+    ("theme", "Toggle Theme (^T)"),
+    ("sessions", "Sessions (/sessions)"),
+    ("help", "Shortcuts Help (?)"),
+];
+
+pub fn filtered_palette_actions(filter: &str) -> Vec<(&'static str, &'static str)> {
+    let q = filter.trim().to_ascii_lowercase();
+    ACTION_PALETTE_ITEMS
+        .iter()
+        .copied()
+        .filter(|(id, label)| {
+            q.is_empty()
+                || label.to_ascii_lowercase().contains(&q)
+                || id.to_ascii_lowercase().contains(&q)
+        })
+        .collect()
+}
+
+fn rect_contains(rect: Option<Rect>, col: u16, row: u16) -> bool {
+    rect.is_some_and(|r| {
+        col >= r.x && col < r.right() && row >= r.y && row < r.bottom()
+    })
+}
 
 fn current_line_bounds(text: &str, cursor_pos: usize) -> (usize, usize) {
     let pos = cursor_pos.min(text.len());
@@ -93,6 +132,37 @@ impl TuiState {
             }
             return;
         }
+        if let OverlayModal::ActionPalette { cursor, filter } = &mut self.modal {
+            let single_line: String = normalized
+                .chars()
+                .filter(|c| *c != '\n' && *c != '\t')
+                .collect();
+            if !single_line.is_empty() {
+                filter.push_str(&single_line);
+                *cursor = 0;
+            }
+            return;
+        }
+        if let OverlayModal::Onboarding(ref mut ob) = self.modal {
+            let single_line: String = normalized
+                .chars()
+                .filter(|c| *c != '\n' && *c != '\t')
+                .collect();
+            if !single_line.is_empty() {
+                match ob.step {
+                    OnboardingStep::EnterUrl => {
+                        ob.url_input.push_str(&single_line);
+                        ob.error_banner = None;
+                    }
+                    OnboardingStep::EnterAuth { .. } => {
+                        ob.auth_input.push_str(&single_line);
+                        ob.error_banner = None;
+                    }
+                    _ => {}
+                }
+            }
+            return;
+        }
         if self.modal != OverlayModal::None || self.expanded_tool.is_some() {
             return;
         }
@@ -104,6 +174,128 @@ impl TuiState {
         self.autocomplete_cursor = 0;
     }
 
+    pub fn open_doctor_modal(&mut self) {
+        let (_, report) = doctor_dot_label(&self.workspace);
+        let (code, full, _) = crate::doctor_cmd::run_doctor(&self.workspace);
+        self.doctor_report = if code == 0 {
+            self.doctor_dot = "ok".into();
+            self.attention_reason = None;
+            full
+        } else {
+            format!("{report}\n{full}")
+        };
+        self.modal = OverlayModal::Doctor;
+    }
+
+    pub fn toggle_context_rail(&mut self) {
+        if self.last_term_width < 100 {
+            self.rail_overlay_open = !self.rail_overlay_open;
+        } else {
+            let auto_show = self.should_show_context_rail(self.last_term_width);
+            let next = !self.rail_pinned_override.unwrap_or(auto_show);
+            self.rail_pinned_override = Some(next);
+        }
+    }
+
+    pub fn cycle_permission_mode(&mut self, cmd_tx: &mpsc::Sender<WorkerCmd>) {
+        if self.busy {
+            self.push_item(
+                TranscriptKind::System,
+                "Cannot switch permission mode while a turn is active — press Ctrl+C to abort first.",
+            );
+            return;
+        }
+        let next = self.cycle_mode_labels();
+        self.mode_label = next.clone();
+        self.session_always_approve = false;
+        self.session_allowed_tools.clear();
+        let (read_only, auto_approve) = match next.as_str() {
+            "read-only" => (true, false),
+            "autonomous" => (false, true),
+            _ => (false, false),
+        };
+        let _ = cmd_tx.send(WorkerCmd::SetMode {
+            read_only,
+            auto_approve,
+        });
+    }
+
+    pub fn handle_mouse(
+        &mut self,
+        mouse: MouseEvent,
+        cmd_tx: &mpsc::Sender<WorkerCmd>,
+        abort_flag: &Arc<AtomicBool>,
+    ) {
+        match mouse.kind {
+            MouseEventKind::ScrollUp => {
+                self.scroll_from_bottom = self.scroll_from_bottom.saturating_add(3);
+            }
+            MouseEventKind::ScrollDown => {
+                self.scroll_from_bottom = self.scroll_from_bottom.saturating_sub(3);
+            }
+            MouseEventKind::Down(MouseButton::Left) => {
+                if self.pending_approval.is_some()
+                    || self.pending_question.is_some()
+                    || self.modal != OverlayModal::None
+                {
+                    return;
+                }
+                let (c, r) = (mouse.column, mouse.row);
+                if rect_contains(self.click_regions.composer_mode, c, r) {
+                    self.cycle_permission_mode(cmd_tx);
+                    return;
+                }
+                if rect_contains(self.click_regions.composer_health, c, r)
+                    || rect_contains(self.click_regions.attention_doctor_btn, c, r)
+                    || rect_contains(self.click_regions.diagnose_btn, c, r)
+                {
+                    self.open_doctor_modal();
+                    return;
+                }
+                if rect_contains(self.click_regions.composer_model, c, r)
+                    || rect_contains(self.click_regions.switch_endpoint_btn, c, r)
+                {
+                    if self.model_infos.is_empty() {
+                        self.modal = OverlayModal::Onboarding(TuiState::fresh_onboarding_state());
+                    } else {
+                        self.modal = OverlayModal::ModelPicker {
+                            cursor: 0,
+                            filter: String::new(),
+                        };
+                    }
+                    return;
+                }
+                if rect_contains(self.click_regions.attention_drawer_btn, c, r) {
+                    self.toggle_context_rail();
+                    return;
+                }
+                if rect_contains(self.click_regions.inspector_back_btn, c, r) {
+                    self.active_inspector = ActiveInspector::Chat;
+                    return;
+                }
+                if rect_contains(self.click_regions.retry_last_btn, c, r) {
+                    if !self.busy {
+                        if let Some(prompt) = self.last_failed_prompt.clone() {
+                            self.submit_text(&prompt, cmd_tx, abort_flag);
+                        }
+                    }
+                    return;
+                }
+                let hit_rail = self
+                    .click_regions
+                    .rail_rows
+                    .iter()
+                    .find(|(rect, _)| rect_contains(Some(*rect), c, r))
+                    .map(|(_, insp)| *insp);
+                if let Some(insp) = hit_rail {
+                    self.active_inspector = insp;
+                    self.rail_overlay_open = false;
+                }
+            }
+            _ => {}
+        }
+    }
+
     pub fn handle_key(
         &mut self,
         key: KeyEvent,
@@ -112,6 +304,43 @@ impl TuiState {
     ) {
         if key.kind == KeyEventKind::Release {
             return;
+        }
+        if self.show_keybindings && matches!(key.code, KeyCode::Esc | KeyCode::Char('?')) {
+            self.show_keybindings = false;
+            return;
+        }
+        if key.code == KeyCode::BackTab && self.modal == OverlayModal::None {
+            self.cycle_permission_mode(cmd_tx);
+            return;
+        }
+        if key.code == KeyCode::Char('?') && self.input.is_empty() && self.modal == OverlayModal::None
+        {
+            self.show_keybindings = !self.show_keybindings;
+            return;
+        }
+        if key.code == KeyCode::Esc
+            && self.modal == OverlayModal::None
+            && self.pending_approval.is_none()
+            && self.pending_question.is_none()
+            && self.expanded_tool.is_none()
+            && self.active_inspector != ActiveInspector::Chat
+        {
+            self.active_inspector = ActiveInspector::Chat;
+            return;
+        }
+        if matches!(key.code, KeyCode::Char('r') | KeyCode::Char('R'))
+            && is_plain_char(key)
+            && !self.busy
+            && self.input.is_empty()
+            && self.modal == OverlayModal::None
+            && self.pending_approval.is_none()
+            && self.pending_question.is_none()
+            && self.last_failed_prompt.is_some()
+        {
+            if let Some(prompt) = self.last_failed_prompt.take() {
+                self.submit_text(&prompt, cmd_tx, abort_flag);
+                return;
+            }
         }
         if key.modifiers.contains(KeyModifiers::CONTROL)
             && matches!(key.code, KeyCode::Char('c') | KeyCode::Char('d'))
@@ -315,9 +544,25 @@ impl TuiState {
         if key.modifiers.contains(KeyModifiers::CONTROL) {
             match key.code {
                 KeyCode::Char('p') | KeyCode::Char('P') => {
-                    self.modal = OverlayModal::ModelPicker {
+                    self.modal = OverlayModal::ActionPalette {
                         cursor: 0,
                         filter: String::new(),
+                    };
+                    return;
+                }
+                KeyCode::Char('b') | KeyCode::Char('B') => {
+                    self.toggle_context_rail();
+                    return;
+                }
+                KeyCode::Char('t') | KeyCode::Char('T') => {
+                    self.theme = self.theme.toggle();
+                    return;
+                }
+                KeyCode::Char('j') | KeyCode::Char('J') => {
+                    self.active_inspector = if self.active_inspector == ActiveInspector::Jobs {
+                        ActiveInspector::Chat
+                    } else {
+                        ActiveInspector::Jobs
                     };
                     return;
                 }
@@ -351,7 +596,9 @@ impl TuiState {
 
         let ac_len = self.active_autocomplete().len();
         match key.code {
-            KeyCode::F(1) => self.modal = OverlayModal::Onboarding,
+            KeyCode::F(1) => {
+                self.modal = OverlayModal::Onboarding(TuiState::fresh_onboarding_state());
+            }
             KeyCode::F(2) => {
                 self.modal = OverlayModal::ModelPicker {
                     cursor: 0,
@@ -373,14 +620,7 @@ impl TuiState {
             KeyCode::F(9) => self.modal = OverlayModal::Audit,
             KeyCode::F(10) => self.modal = OverlayModal::Policy,
             KeyCode::F(12) => {
-                let (_, report) = doctor_dot_label(&self.workspace);
-                let (code, full, _) = crate::doctor_cmd::run_doctor(&self.workspace);
-                self.doctor_report = if code == 0 {
-                    full
-                } else {
-                    format!("{report}\n{full}")
-                };
-                self.modal = OverlayModal::Doctor;
+                self.open_doctor_modal();
             }
             KeyCode::Tab if ac_len > 0 => {
                 self.apply_selected_autocomplete();
@@ -510,6 +750,14 @@ impl TuiState {
             self.handle_model_picker_key(key, cmd_tx);
             return;
         }
+        if matches!(self.modal, OverlayModal::Onboarding(_)) {
+            self.handle_onboarding_key(key, cmd_tx);
+            return;
+        }
+        if matches!(self.modal, OverlayModal::ActionPalette { .. }) {
+            self.handle_action_palette_key(key, cmd_tx);
+            return;
+        }
         match key.code {
             KeyCode::Esc => {
                 self.modal = OverlayModal::None;
@@ -622,14 +870,236 @@ impl TuiState {
                             let _ = cmd_tx.send(WorkerCmd::Slash(format!("/session {}", row.id)));
                         }
                     }
-                    OverlayModal::Onboarding => {
-                        let _ = cmd_tx.send(WorkerCmd::RunSetup);
+                    _ => {}
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn handle_action_palette_key(&mut self, key: KeyEvent, cmd_tx: &mpsc::Sender<WorkerCmd>) {
+        let OverlayModal::ActionPalette { cursor, filter } = &self.modal else {
+            return;
+        };
+        let mut cur = *cursor;
+        let mut next_filter = filter.clone();
+
+        match key.code {
+            KeyCode::Esc => {
+                self.modal = OverlayModal::None;
+            }
+            KeyCode::Up => {
+                cur = cur.saturating_sub(1);
+                self.modal = OverlayModal::ActionPalette {
+                    cursor: cur,
+                    filter: next_filter,
+                };
+            }
+            KeyCode::Down => {
+                let n = filtered_palette_actions(&next_filter).len();
+                if cur + 1 < n {
+                    cur += 1;
+                }
+                self.modal = OverlayModal::ActionPalette {
+                    cursor: cur,
+                    filter: next_filter,
+                };
+            }
+            KeyCode::Backspace => {
+                next_filter.pop();
+                self.modal = OverlayModal::ActionPalette {
+                    cursor: 0,
+                    filter: next_filter,
+                };
+            }
+            KeyCode::Char(c) if is_plain_char(key) => {
+                next_filter.push(c);
+                self.modal = OverlayModal::ActionPalette {
+                    cursor: 0,
+                    filter: next_filter,
+                };
+            }
+            KeyCode::Enter => {
+                let chosen = filtered_palette_actions(&next_filter)
+                    .get(cur)
+                    .map(|(id, _)| *id);
+                self.modal = OverlayModal::None;
+                match chosen {
+                    Some("model") => {
+                        self.modal = OverlayModal::ModelPicker {
+                            cursor: 0,
+                            filter: String::new(),
+                        };
+                    }
+                    Some("onboard") => {
+                        self.modal = OverlayModal::Onboarding(TuiState::fresh_onboarding_state());
+                    }
+                    Some("mode") => self.cycle_permission_mode(cmd_tx),
+                    Some("rail") => self.toggle_context_rail(),
+                    Some("jobs") => self.active_inspector = ActiveInspector::Jobs,
+                    Some("diffs") => self.active_inspector = ActiveInspector::Diffs,
+                    Some("plan") => self.active_inspector = ActiveInspector::Plan,
+                    Some("mcp") => self.active_inspector = ActiveInspector::Mcp,
+                    Some("lsp") => self.active_inspector = ActiveInspector::Lsp,
+                    Some("doctor") => self.open_doctor_modal(),
+                    Some("theme") => {
+                        self.theme = self.theme.toggle();
+                    }
+                    Some("sessions") => {
+                        self.refresh_sessions();
+                        self.modal = OverlayModal::Sessions { cursor: 0 };
+                    }
+                    Some("help") => {
+                        self.show_keybindings = true;
                     }
                     _ => {}
                 }
             }
             _ => {}
         }
+    }
+
+    fn handle_onboarding_key(&mut self, key: KeyEvent, cmd_tx: &mpsc::Sender<WorkerCmd>) {
+        let OverlayModal::Onboarding(mut ob) = self.modal.clone() else {
+            return;
+        };
+        match &mut ob.step {
+            OnboardingStep::EnterUrl => match key.code {
+                KeyCode::Esc => {
+                    self.modal = OverlayModal::None;
+                    return;
+                }
+                KeyCode::Backspace => {
+                    ob.url_input.pop();
+                    ob.error_banner = None;
+                }
+                KeyCode::Char(c) if is_plain_char(key) => {
+                    ob.url_input.push(c);
+                    ob.error_banner = None;
+                }
+                KeyCode::Enter => {
+                    let url = ob.url_input.trim().to_string();
+                    if url.is_empty() {
+                        ob.error_banner = Some("Endpoint URL cannot be empty.".into());
+                    } else {
+                        ob.error_banner = None;
+                        ob.saved_api_key = None;
+                        ob.saved_api_key_env = None;
+                        let _ = cmd_tx.send(WorkerCmd::OnboardProbe {
+                            url: url.clone(),
+                            api_key: None,
+                            api_key_env: None,
+                        });
+                        ob.step = OnboardingStep::Probing { url };
+                    }
+                }
+                _ => {}
+            },
+            OnboardingStep::Probing { .. } | OnboardingStep::Saving => {
+                if key.code == KeyCode::Esc {
+                    self.modal = OverlayModal::None;
+                    return;
+                }
+            }
+            OnboardingStep::EnterAuth { url, .. } => {
+                let target_url = url.clone();
+                match key.code {
+                    KeyCode::Esc => {
+                        ob.error_banner = None;
+                        ob.step = OnboardingStep::EnterUrl;
+                    }
+                    KeyCode::Backspace => {
+                        ob.auth_input.pop();
+                        ob.error_banner = None;
+                    }
+                    KeyCode::Char(c) if is_plain_char(key) => {
+                        ob.auth_input.push(c);
+                        ob.error_banner = None;
+                    }
+                    KeyCode::Enter => {
+                        let trimmed = ob.auth_input.trim().to_string();
+                        if trimmed.is_empty() {
+                            ob.error_banner =
+                                Some("Enter an API key or env:VAR_NAME to authenticate.".into());
+                        } else {
+                            let (api_key, api_key_env) =
+                                if let Some(var) = trimmed.strip_prefix("env:") {
+                                    let v = var.trim().to_string();
+                                    if v.is_empty() {
+                                        ob.error_banner = Some(
+                                            "Environment variable name after env: cannot be empty."
+                                                .into(),
+                                        );
+                                        self.modal = OverlayModal::Onboarding(ob);
+                                        return;
+                                    }
+                                    (None, Some(v))
+                                } else {
+                                    (Some(trimmed), None)
+                                };
+                            ob.saved_api_key = api_key.clone();
+                            ob.saved_api_key_env = api_key_env.clone();
+                            ob.error_banner = None;
+                            let _ = cmd_tx.send(WorkerCmd::OnboardProbe {
+                                url: target_url.clone(),
+                                api_key,
+                                api_key_env,
+                            });
+                            ob.step = OnboardingStep::Probing { url: target_url };
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            OnboardingStep::SelectModel {
+                url,
+                protocol,
+                endpoint_name,
+                models,
+                classified_models,
+                cursor,
+            } => match key.code {
+                KeyCode::Esc => {
+                    self.modal = OverlayModal::None;
+                    return;
+                }
+                KeyCode::Up => {
+                    *cursor = cursor.saturating_sub(1);
+                    ob.error_banner = None;
+                }
+                KeyCode::Down => {
+                    if *cursor + 1 < models.len() {
+                        *cursor += 1;
+                    }
+                    ob.error_banner = None;
+                }
+                KeyCode::Enter => {
+                    if let Some(row) = models.get(*cursor).cloned() {
+                        if row.embed_only {
+                            ob.error_banner = Some(format!(
+                                "'{}' is embeddings-only and cannot be used as the primary chat model. Pick Auto Mode or a [chat] model.",
+                                row.id
+                            ));
+                        } else {
+                            let selected = if row.is_auto { None } else { Some(row.id) };
+                            let _ = cmd_tx.send(WorkerCmd::OnboardSave {
+                                url: url.clone(),
+                                protocol: protocol.clone(),
+                                name: endpoint_name.clone(),
+                                classified_models: classified_models.clone(),
+                                selected,
+                                api_key: ob.saved_api_key.clone(),
+                                api_key_env: ob.saved_api_key_env.clone(),
+                            });
+                            ob.error_banner = None;
+                            ob.step = OnboardingStep::Saving;
+                        }
+                    }
+                }
+                _ => {}
+            },
+        }
+        self.modal = OverlayModal::Onboarding(ob);
     }
 
     fn handle_model_picker_key(&mut self, key: KeyEvent, cmd_tx: &mpsc::Sender<WorkerCmd>) {
@@ -652,7 +1122,7 @@ impl TuiState {
             }
             KeyCode::Down => {
                 let n = self.filtered_model_infos(&next_filter).len();
-                if cur + 1 < n {
+                if cur < n {
                     cur += 1;
                 }
                 self.modal = OverlayModal::ModelPicker {
@@ -675,6 +1145,11 @@ impl TuiState {
                 };
             }
             KeyCode::Enter => {
+                let filtered_len = self.filtered_model_infos(&next_filter).len();
+                if filtered_len == 0 || cur >= filtered_len {
+                    self.modal = OverlayModal::Onboarding(TuiState::fresh_onboarding_state());
+                    return;
+                }
                 let chosen = self
                     .filtered_model_infos(&next_filter)
                     .get(cur)
@@ -730,6 +1205,18 @@ impl TuiState {
             };
             return;
         }
+        if trimmed == "/onboard" {
+            self.modal = OverlayModal::Onboarding(TuiState::fresh_onboarding_state());
+            return;
+        }
+        if trimmed == "/doctor" {
+            self.open_doctor_modal();
+            return;
+        }
+        if trimmed == "/tasks" {
+            self.active_inspector = ActiveInspector::Jobs;
+            return;
+        }
         if trimmed == "/settings" {
             self.modal = OverlayModal::Settings { cursor: 0 };
             return;
@@ -755,6 +1242,22 @@ impl TuiState {
         if trimmed == "/theme" {
             self.theme = self.theme.toggle();
             self.push_item(TranscriptKind::System, format!("Theme: {:?}", self.theme));
+            return;
+        }
+        if let Some(arg) = trimmed.strip_prefix("/theme ") {
+            match arg.trim().to_ascii_lowercase().as_str() {
+                "dark" => {
+                    self.theme = TuiTheme::Dark;
+                    self.push_item(TranscriptKind::System, "Theme: Dark");
+                }
+                "light" => {
+                    self.theme = TuiTheme::Light;
+                    self.push_item(TranscriptKind::System, "Theme: Light");
+                }
+                _ => {
+                    self.push_item(TranscriptKind::System, "Usage: /theme [light|dark]");
+                }
+            }
             return;
         }
         if trimmed == "/clear" {
@@ -783,7 +1286,7 @@ impl TuiState {
                         );
                         return;
                     }
-                    self.push_item(TranscriptKind::User, trimmed.to_string());
+                    self.push_user_prompt(trimmed.to_string(), None);
                     self.busy = true;
                     self.streaming_buf.clear();
                     abort_flag.store(false, Ordering::SeqCst);
@@ -814,6 +1317,10 @@ impl TuiState {
                     | "/plugins"
                     | "/jobs"
                     | "/kill-job"
+                    | "/tasks"
+                    | "/doctor"
+                    | "/theme"
+                    | "/onboard"
                     | "/clear"
                     | "/quit"
                     | "/exit"
@@ -850,7 +1357,7 @@ impl TuiState {
             );
             return;
         }
-        self.push_item(TranscriptKind::User, trimmed.to_string());
+        self.push_user_prompt(trimmed.to_string(), None);
         self.busy = true;
         self.streaming_buf.clear();
         abort_flag.store(false, Ordering::SeqCst);

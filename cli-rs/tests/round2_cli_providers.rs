@@ -904,10 +904,10 @@ fn issue_432_and_448_tui_session_sync_lsp_shadow_and_bang_shell() {
         });
         st.apply_worker_event(WorkerEvent::SessionLoaded {
             session_id: "s-new".into(),
-            items: vec![TranscriptItem {
-                kind: TranscriptKind::User,
-                text: "restored user".into(),
-            }],
+            items: vec![TranscriptItem::simple(
+                TranscriptKind::User,
+                "restored user",
+            )],
         });
         assert!(st.changed_files.is_empty());
         assert!(st.plan_items.is_empty());
