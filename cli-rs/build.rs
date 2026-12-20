@@ -6,6 +6,14 @@ fn main() {
     let manifest_dir = PathBuf::from(std::env::var("CARGO_MANIFEST_DIR").unwrap());
     let pkg = manifest_dir.join("..").join("package.json");
     println!("cargo:rerun-if-changed={}", pkg.display());
+    println!("cargo:rerun-if-env-changed=CHAMP_VERSION");
+    if let Ok(ver) = std::env::var("CHAMP_VERSION") {
+        let trimmed = ver.trim();
+        if !trimmed.is_empty() {
+            println!("cargo:rustc-env=CHAMP_VERSION={trimmed}");
+            return;
+        }
+    }
     if let Ok(raw) = fs::read_to_string(&pkg) {
         // tiny parse: look for "version": "x.y.z"
         if let Some(v) = extract_version(&raw) {

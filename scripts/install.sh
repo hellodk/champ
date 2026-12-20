@@ -83,7 +83,7 @@ verify_signature() {
     return 0
   fi
   if command -v node >/dev/null 2>&1; then
-    if ! CHAMP_RELEASE_PUBLIC_KEY="$CHAMP_RELEASE_PUBLIC_KEY" node <<'NODE' "$checksum_path" "$sig_path"; then
+    if ! CHAMP_RELEASE_PUBLIC_KEY="$CHAMP_RELEASE_PUBLIC_KEY" node - <<'NODE' "$checksum_path" "$sig_path"; then
 const fs = require("node:fs");
 const crypto = require("node:crypto");
 const [,, checksumPath, sigPath] = process.argv;
@@ -447,7 +447,7 @@ fi
 
 rm -rf "$BACKUP_DIR"
 
-node <<'NODE' "$PREFIX" "$CHAMP_BIN"
+node - <<'NODE' "$PREFIX" "$CHAMP_BIN"
 const fs = require("node:fs");
 const path = require("node:path");
 
