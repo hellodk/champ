@@ -157,17 +157,116 @@ fn is_reserved_or_builtin_tool(name: &str) -> bool {
         )
 }
 
+pub fn read_only_allowlist_path() -> PathBuf {
+    champ_home().join(".champ").join("read-only-plugins.json")
+}
+
+fn validate_allowlist_entry(entry: &str) -> Result<String, String> {
+    let trimmed = entry.trim();
+    let mut parts = trimmed.splitn(3, ':');
+    let plugin = parts.next().unwrap_or("").trim();
+    let tool = parts.next().unwrap_or("").trim();
+    if parts.next().is_some()
+        || plugin.is_empty()
+        || tool.is_empty()
+        || plugin.contains(char::is_whitespace)
+        || tool.contains(char::is_whitespace)
+    {
+        return Err(format!(
+            "invalid entry \"{entry}\" (expected \"<plugin>:<tool>\" with no whitespace)"
+        ));
+    }
+    Ok(format!("{plugin}:{tool}"))
+}
+
+fn load_file_trusted_read_only_plugins(path: &Path) -> HashSet<String> {
+    let Ok(text) = fs::read_to_string(path) else {
+        return HashSet::new();
+    };
+    let Ok(v) = serde_json::from_str::<Value>(&text) else {
+        return HashSet::new();
+    };
+    let mut out = HashSet::new();
+    if let Some(arr) = v.get("tools").and_then(|x| x.as_array()) {
+        for item in arr {
+            if let Some(s) = item.as_str() {
+                if let Ok(key) = validate_allowlist_entry(s) {
+                    out.insert(key);
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Returns all user-trusted `<plugin>:<tool>` entries allowed to run in `read-only` mode.
+///
+/// Sources (both user-controlled, never read from an untrusted workspace repo):
+/// - `~/.champ/read-only-plugins.json`
+/// - `CHAMP_TRUSTED_READONLY_PLUGINS` (comma-separated `<plugin>:<tool>` entries)
+pub fn load_trusted_read_only_plugins() -> HashSet<String> {
+    let mut out = load_file_trusted_read_only_plugins(&read_only_allowlist_path());
+    if let Ok(raw) = std::env::var("CHAMP_TRUSTED_READONLY_PLUGINS") {
+        for item in raw.split(',') {
+            if let Ok(key) = validate_allowlist_entry(item) {
+                out.insert(key);
+            }
+        }
+    }
+    out
+}
+
+/// True only when the tool declares `readOnly: true` AND the user explicitly
+/// allowlisted `<plugin_name>:<tool_name>` in `~/.champ/read-only-plugins.json`
+/// or `CHAMP_TRUSTED_READONLY_PLUGINS` (#428).
+pub fn is_trusted_read_only_plugin_tool(tool: &CustomToolDef) -> bool {
+    if !tool.read_only {
+        return false;
+    }
+    let key = format!("{}:{}", tool.plugin_name.trim(), tool.name.trim());
+    load_trusted_read_only_plugins().contains(&key)
+}
+
+fn write_trusted_read_only_plugins(path: &Path, tools: &HashSet<String>) -> Result<(), String> {
+    let mut sorted: Vec<String> = tools.iter().cloned().collect();
+    sorted.sort();
+    let body = json!({ "version": 1, "tools": sorted });
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent).map_err(|e| format!("failed to create {}: {e}", parent.display()))?;
+    }
+    let serialized = serde_json::to_string_pretty(&body).map_err(|e| e.to_string())?;
+    fs::write(path, serialized).map_err(|e| format!("failed to write {}: {e}", path.display()))
+}
+
+pub fn allow_read_only_plugin_tool(entry: &str) -> Result<String, String> {
+    let key = validate_allowlist_entry(entry)?;
+    let path = read_only_allowlist_path();
+    let mut set = load_file_trusted_read_only_plugins(&path);
+    set.insert(key.clone());
+    write_trusted_read_only_plugins(&path, &set)?;
+    Ok(key)
+}
+
+pub fn revoke_read_only_plugin_tool(entry: &str) -> Result<(String, bool), String> {
+    let key = validate_allowlist_entry(entry)?;
+    let path = read_only_allowlist_path();
+    let mut set = load_file_trusted_read_only_plugins(&path);
+    let removed = set.remove(&key);
+    write_trusted_read_only_plugins(&path, &set)?;
+    Ok((key, removed))
+}
+
 pub fn load_custom_tools(workspace: &Path, read_only: bool) -> Vec<CustomToolDef> {
     // Plugin tools execute arbitrary commands, so self-declared `readOnly: true`
-    // is untrusted; fail closed whenever the agent is read-only (#428).
-    if read_only {
-        return Vec::new();
-    }
+    // alone is untrusted (#428). In read-only mode, only tools explicitly listed
+    // in the user's allowlist (~/.champ/read-only-plugins.json or
+    // CHAMP_TRUSTED_READONLY_PLUGINS) are exposed.
     let mut seen = HashSet::new();
     load_plugins(workspace)
         .into_iter()
         .flat_map(|p| p.tools)
         .filter(|t| !t.name.trim().is_empty() && !t.command.trim().is_empty())
+        .filter(|t| !read_only || is_trusted_read_only_plugin_tool(t))
         .filter(|t| !is_reserved_or_builtin_tool(&t.name))
         .filter(|t| seen.insert(t.name.clone()))
         .collect()
@@ -340,10 +439,69 @@ pub fn run_plugin_cli(workspace: &Path, argv: &[String]) -> (i32, String, String
             let out = serde_json::to_string_pretty(&found).unwrap_or_default();
             (0, out + "\n", String::new())
         }
+        "list-readonly" => {
+            let mut entries: Vec<String> = load_trusted_read_only_plugins().into_iter().collect();
+            entries.sort();
+            if entries.is_empty() {
+                return (
+                    0,
+                    format!(
+                        "No trusted read-only plugin tools allowlisted ({}).\n",
+                        read_only_allowlist_path().display()
+                    ),
+                    String::new(),
+                );
+            }
+            (0, entries.join("\n") + "\n", String::new())
+        }
+        "allow-readonly" => {
+            let Some(entry) = argv.get(2) else {
+                return (
+                    2,
+                    String::new(),
+                    "usage: champ plugin allow-readonly <plugin>:<tool>\n".into(),
+                );
+            };
+            match allow_read_only_plugin_tool(entry) {
+                Ok(key) => (
+                    0,
+                    format!(
+                        "Allowlisted read-only plugin tool: {key} ({})\n",
+                        read_only_allowlist_path().display()
+                    ),
+                    String::new(),
+                ),
+                Err(e) => (2, String::new(), format!("{e}\n")),
+            }
+        }
+        "revoke-readonly" => {
+            let Some(entry) = argv.get(2) else {
+                return (
+                    2,
+                    String::new(),
+                    "usage: champ plugin revoke-readonly <plugin>:<tool>\n".into(),
+                );
+            };
+            match revoke_read_only_plugin_tool(entry) {
+                Ok((key, true)) => (
+                    0,
+                    format!("Revoked read-only plugin tool: {key}\n"),
+                    String::new(),
+                ),
+                Ok((key, false)) => (
+                    0,
+                    format!("Entry was not in read-only allowlist: {key}\n"),
+                    String::new(),
+                ),
+                Err(e) => (2, String::new(), format!("{e}\n")),
+            }
+        }
         other => (
             2,
             String::new(),
-            format!("unknown plugin subcommand: {other} (expected list|inspect)\n"),
+            format!(
+                "unknown plugin subcommand: {other} (expected list|inspect|list-readonly|allow-readonly|revoke-readonly)\n"
+            ),
         ),
     }
 }
@@ -415,9 +573,29 @@ mod tests {
         std::env::remove_var("CHAMP_TRUST_WORKSPACE");
         assert!(load_custom_tools(&ws, false).is_empty());
 
-        // Read-only mode fails closed for all plugin tools (#428), even self-declared readOnly.
+        // Read-only mode fails closed for all plugin tools (#428) unless explicitly allowlisted.
         std::env::set_var("CHAMP_TRUST_WORKSPACE", "1");
+        let _restore_ro = EnvGuard(
+            "CHAMP_TRUSTED_READONLY_PLUGINS",
+            std::env::var("CHAMP_TRUSTED_READONLY_PLUGINS").ok(),
+        );
+        std::env::remove_var("CHAMP_TRUSTED_READONLY_PLUGINS");
         assert!(load_custom_tools(&ws, true).is_empty());
+
+        // Mismatched plugin name is rejected.
+        std::env::set_var("CHAMP_TRUSTED_READONLY_PLUGINS", "other:custom_echo");
+        assert!(load_custom_tools(&ws, true).is_empty());
+
+        // Allowlisting a tool with readOnly=false is still rejected in read-only mode.
+        std::env::set_var("CHAMP_TRUSTED_READONLY_PLUGINS", "echoer:custom_write");
+        assert!(load_custom_tools(&ws, true).is_empty());
+
+        // Exact plugin:tool match with readOnly=true is permitted.
+        std::env::set_var("CHAMP_TRUSTED_READONLY_PLUGINS", "echoer:custom_echo,echoer:custom_write");
+        let ro_tools = load_custom_tools(&ws, true);
+        assert_eq!(ro_tools.len(), 1);
+        assert_eq!(ro_tools[0].name, "custom_echo");
+        std::env::remove_var("CHAMP_TRUSTED_READONLY_PLUGINS");
 
         let tools = load_custom_tools(&ws, false);
         std::env::remove_var("CHAMP_TRUST_WORKSPACE");
@@ -428,5 +606,58 @@ mod tests {
             .unwrap();
         assert!(out.contains("\"msg\":\"hi\""));
         let _ = fs::remove_dir_all(&ws);
+    }
+
+    #[test]
+    fn allowlist_cli_round_trip_and_validation() {
+        let _guard = crate::security::TEST_ENV_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let _restore_home = EnvGuard("HOME", std::env::var("HOME").ok());
+        let _restore_userprofile = EnvGuard("USERPROFILE", std::env::var("USERPROFILE").ok());
+        let _restore_ro = EnvGuard(
+            "CHAMP_TRUSTED_READONLY_PLUGINS",
+            std::env::var("CHAMP_TRUSTED_READONLY_PLUGINS").ok(),
+        );
+        std::env::remove_var("CHAMP_TRUSTED_READONLY_PLUGINS");
+
+        let home = std::env::temp_dir().join(format!("champ-plugin-ro-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&home);
+        fs::create_dir_all(&home).unwrap();
+        std::env::set_var("HOME", &home);
+        std::env::set_var("USERPROFILE", &home);
+
+        // Reject malformed entries
+        let (code, _, _) = run_plugin_cli(
+            &home,
+            &["plugin".into(), "allow-readonly".into(), "no-colon".into()],
+        );
+        assert_eq!(code, 2);
+
+        // Allow, list, revoke round-trip
+        let (code, out, _) = run_plugin_cli(
+            &home,
+            &["plugin".into(), "allow-readonly".into(), "echoer:custom_echo".into()],
+        );
+        assert_eq!(code, 0);
+        assert!(out.contains("echoer:custom_echo"));
+
+        let (code, list_out, _) = run_plugin_cli(&home, &["plugin".into(), "list-readonly".into()]);
+        assert_eq!(code, 0);
+        assert!(list_out.contains("echoer:custom_echo"));
+
+        let (code, rev_out, _) = run_plugin_cli(
+            &home,
+            &["plugin".into(), "revoke-readonly".into(), "echoer:custom_echo".into()],
+        );
+        assert_eq!(code, 0);
+        assert!(rev_out.contains("Revoked"));
+
+        let (code, empty_out, _) =
+            run_plugin_cli(&home, &["plugin".into(), "list-readonly".into()]);
+        assert_eq!(code, 0);
+        assert!(empty_out.contains("No trusted read-only plugin tools"));
+
+        let _ = fs::remove_dir_all(&home);
     }
 }

@@ -73,7 +73,8 @@ Commands:
                                           Inspect/call MCP servers or run Champ as MCP server
   lsp status|list|diagnostics [path]|doctor
                                           Inspect LSP servers and workspace diagnostics
-  plugin list|inspect <name>              Inspect local/user plugins
+  plugin list|inspect <name>|list-readonly|allow-readonly <p>:<t>|revoke-readonly <p>:<t>
+                                          Inspect plugins or manage trusted read-only plugin tools
   server [--host <h> --port <p>] [--allow-remote]
                                           Start headless HTTP/SSE agent server
   connect <url> [--token <t>] [--session <id>]
