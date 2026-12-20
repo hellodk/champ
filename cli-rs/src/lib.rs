@@ -15,6 +15,7 @@ pub mod mcp_server;
 pub mod plugins;
 pub mod policy_cmd;
 pub mod provider_cmd;
+pub mod remote_ssh;
 pub mod review_cmd;
 pub mod release_signing;
 pub mod routing_cmd;

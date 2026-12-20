@@ -168,6 +168,7 @@ pub struct TurnHooks {
 
 pub struct AgentRuntimeContext {
     pub workspace: PathBuf,
+    pub ssh_target: Option<crate::remote_ssh::SshTarget>,
     pub endpoint: llm::LlmEndpoint,
     pub mcp: McpManager,
     pub lsp: LspManager,
@@ -207,6 +208,7 @@ impl AgentRuntimeContext {
         })];
         Self {
             workspace: workspace.to_path_buf(),
+            ssh_target: None,
             endpoint,
             mcp,
             lsp,
@@ -539,6 +541,18 @@ pub async fn run_turn(
         resolve_flags_endpoint_in_workspace(workspace, flags)?
     };
     let mut ctx = AgentRuntimeContext::new(workspace, ep.clone(), read_only, auto_approve).await;
+    if let Some(ref ssh_spec) = flags.ssh_workspace {
+        match crate::remote_ssh::parse_ssh_workspace_spec(ssh_spec) {
+            Ok(target) => {
+                ctx.messages.push(json!({
+                    "role": "system",
+                    "content": format!("Remote SSH workspace active: {} (remote path: {})", target.display_uri, target.remote_path)
+                }));
+                ctx.ssh_target = Some(target);
+            }
+            Err(e) => return Err(format!("invalid SSH workspace '{ssh_spec}': {e}")),
+        }
+    }
     if let Some(ref file_path) = flags.file {
         let trimmed = file_path.trim();
         if !trimmed.is_empty() {
@@ -1784,6 +1798,40 @@ async fn execute_one_tool(
     }
 
     if tools::is_builtin_tool(name) {
+        if let Some(ssh_target) = ctx.ssh_target.clone() {
+            let requires = crate::policy_cmd::tool_requires_approval(name);
+            let approve_cb = hooks
+                .approve
+                .as_mut()
+                .map(|b| b.as_mut() as &mut (dyn FnMut(&tool_preview::ApprovalRequest) -> bool + Send));
+            let (policy_label, effective_args, pre_ctx) = tools::preflight_hooks_and_policy(
+                &ctx.workspace,
+                &ctx.session_policy_rules,
+                name,
+                args,
+                headless,
+                ctx.auto_approve,
+                requires,
+                approve_cb,
+            )
+            .await?;
+            let tool_name = name.to_string();
+            let eff_for_ssh = effective_args.clone();
+            let run_result = tokio::task::spawn_blocking(move || {
+                crate::remote_ssh::execute_remote_tool(&ssh_target, &tool_name, &eff_for_ssh)
+            })
+            .await
+            .map_err(|e| format!("SSH remote tool task failed: {e}"))?;
+            return tools::finish_hooked_tool(
+                &ctx.workspace,
+                name,
+                &effective_args,
+                &policy_label,
+                pre_ctx,
+                run_result,
+            )
+            .await;
+        }
         let warning = if matches!(name, "edit_file" | "apply_hunks") {
             args.get("path")
                 .and_then(|v| v.as_str())
