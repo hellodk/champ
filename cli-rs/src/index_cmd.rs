@@ -18,6 +18,15 @@ pub const DEFAULT_IGNORE_PATTERNS: &[&str] = &[
     "node_modules/**",
     "dist/**",
     ".git/**",
+    ".worktrees/**",
+    ".champ/sessions/**",
+    ".champ/checkpoints/**",
+    ".champ/worktrees/**",
+    ".champ/logs/**",
+    ".champ/jobs/**",
+    ".champ/*.json",
+    ".champ/*.jsonl",
+    ".champ/*.lock",
     "target/**",
     "*.min.js",
     "package-lock.json",
@@ -570,6 +579,25 @@ struct FileScanState {
     size: u64,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WatchFileMeta {
+    pub size: u64,
+    pub mtime_ns: u128,
+}
+
+fn metadata_watch_state(meta: &fs::Metadata) -> WatchFileMeta {
+    let mtime_ns = meta
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    WatchFileMeta {
+        size: meta.len(),
+        mtime_ns,
+    }
+}
+
 struct CompiledIgnore {
     file_res: Vec<regex::Regex>,
     dir_res: Vec<regex::Regex>,
@@ -626,12 +654,12 @@ fn compile_ignore_patterns(patterns: &[String]) -> CompiledIgnore {
     CompiledIgnore { file_res, dir_res }
 }
 
-fn scan_workspace_files(
+fn walk_indexable_entries(
     workspace: &Path,
     ignore_patterns: &[String],
-) -> Result<HashMap<String, FileScanState>, String> {
+) -> Result<Vec<(String, PathBuf, fs::Metadata)>, String> {
     let compiled = compile_ignore_patterns(ignore_patterns);
-    let mut out = HashMap::new();
+    let mut entries = Vec::new();
     for entry in WalkDir::new(workspace)
         .follow_links(false)
         .into_iter()
@@ -660,7 +688,34 @@ fn scan_workspace_files(
         if compiled.file_res.iter().any(|re| re.is_match(&rel)) {
             continue;
         }
-        let content = match fs::read(path) {
+        let Ok(meta) = entry.metadata() else {
+            continue;
+        };
+        entries.push((rel, path.to_path_buf(), meta));
+    }
+    Ok(entries)
+}
+
+pub fn scan_workspace_metadata(
+    workspace: &Path,
+    ignore_patterns: &[String],
+) -> Result<HashMap<String, WatchFileMeta>, String> {
+    let entries = walk_indexable_entries(workspace, ignore_patterns)?;
+    let mut out = HashMap::with_capacity(entries.len());
+    for (rel, _path, meta) in entries {
+        out.insert(rel, metadata_watch_state(&meta));
+    }
+    Ok(out)
+}
+
+fn scan_workspace_files(
+    workspace: &Path,
+    ignore_patterns: &[String],
+) -> Result<HashMap<String, FileScanState>, String> {
+    let entries = walk_indexable_entries(workspace, ignore_patterns)?;
+    let mut out = HashMap::with_capacity(entries.len());
+    for (rel, path, _meta) in entries {
+        let content = match fs::read(&path) {
             Ok(c) => c,
             Err(_) => continue,
         };
@@ -687,7 +742,7 @@ fn is_indexable_text_file(path: &Path) -> bool {
         .and_then(|e| e.to_str())
         .map(|e| {
             let lower = e.to_ascii_lowercase();
-            EXTS.iter().any(|ext| *ext == lower.as_str())
+            EXTS.contains(&lower.as_str())
         })
         .unwrap_or(false)
 }
@@ -796,7 +851,7 @@ fn sha1_hex(data: &[u8]) -> String {
             w[i] = (w[i - 3] ^ w[i - 8] ^ w[i - 14] ^ w[i - 16]).rotate_left(1);
         }
         let (mut a, mut b, mut c, mut d, mut e) = (h[0], h[1], h[2], h[3], h[4]);
-        for i in 0..80 {
+        for (i, &wi) in w.iter().enumerate() {
             let (f, k) = if i < 20 {
                 ((b & c) | ((!b) & d), 0x5a827999u32)
             } else if i < 40 {
@@ -811,7 +866,7 @@ fn sha1_hex(data: &[u8]) -> String {
                 .wrapping_add(f)
                 .wrapping_add(e)
                 .wrapping_add(k)
-                .wrapping_add(w[i]);
+                .wrapping_add(wi);
             e = d;
             d = c;
             c = b.rotate_left(30);
@@ -1211,7 +1266,7 @@ pub async fn run_index_rebuild(workspace: &Path) -> Result<String, String> {
                 batch.len()
             ));
         }
-        for (raw, emb) in batch.iter().zip(vectors.into_iter()) {
+        for (raw, emb) in batch.iter().zip(vectors) {
             all_chunks.push(crate::index_search::VectorChunk {
                 file_path: raw.file_path.clone(),
                 chunk_text: raw.chunk_text.clone(),
@@ -1300,11 +1355,60 @@ fn m_model_ok(manifest: &Option<IndexManifest>, model: &str) -> bool {
         .is_some_and(|m| m.embedding_model_id == model)
 }
 
+fn watch_detect_content_changes<F>(
+    workspace: &Path,
+    prev_meta: &mut HashMap<String, WatchFileMeta>,
+    prev_hashes: &HashMap<String, FileScanState>,
+    current_meta: &HashMap<String, WatchFileMeta>,
+    mut read_file_bytes: F,
+) -> bool
+where
+    F: FnMut(&Path) -> std::io::Result<Vec<u8>>,
+{
+    let set_changed = current_meta.len() != prev_meta.len()
+        || current_meta.keys().any(|k| !prev_meta.contains_key(k));
+    if set_changed {
+        return true;
+    }
+
+    let mut metadata_changed = Vec::new();
+    for (rel, cur_m) in current_meta {
+        if prev_meta.get(rel).is_none_or(|pm| pm != cur_m) {
+            metadata_changed.push(rel.clone());
+        }
+    }
+    if metadata_changed.is_empty() {
+        return false;
+    }
+
+    for rel in &metadata_changed {
+        let abs = workspace.join(rel);
+        let Ok(bytes) = read_file_bytes(&abs) else {
+            return true;
+        };
+        if std::str::from_utf8(&bytes).is_err() {
+            continue;
+        }
+        let new_hash = sha256_hex(&bytes);
+        if prev_hashes
+            .get(rel)
+            .is_none_or(|ph| ph.sha256 != new_hash || ph.size != bytes.len() as u64)
+        {
+            return true;
+        }
+        if let Some(m) = current_meta.get(rel) {
+            prev_meta.insert(rel.clone(), m.clone());
+        }
+    }
+    false
+}
+
 pub async fn run_index_watch(workspace: &Path, max_cycles: Option<usize>) -> Result<String, String> {
     let ignore_patterns = indexing_ignore_patterns(workspace)?;
-    let mut prev = scan_workspace_files(workspace, &ignore_patterns)?;
     let initial = run_index_rebuild(workspace).await?;
     eprint!("{initial}");
+    let mut prev_meta = scan_workspace_metadata(workspace, &ignore_patterns)?;
+    let mut prev_hashes = scan_workspace_files(workspace, &ignore_patterns)?;
     let mut cycles = 0usize;
     let mut updates = 0usize;
 
@@ -1321,17 +1425,19 @@ pub async fn run_index_watch(workspace: &Path, max_cycles: Option<usize>) -> Res
             _ = tokio::time::sleep(std::time::Duration::from_millis(500)) => {}
         }
         cycles += 1;
-        let current = scan_workspace_files(workspace, &ignore_patterns)?;
-        let changed = current.len() != prev.len()
-            || current
-                .iter()
-                .any(|(k, v)| prev.get(k).is_none_or(|p| p.sha256 != v.sha256));
-        if changed {
+        let current_meta = scan_workspace_metadata(workspace, &ignore_patterns)?;
+        if watch_detect_content_changes(
+            workspace,
+            &mut prev_meta,
+            &prev_hashes,
+            &current_meta,
+            |p| fs::read(p),
+        ) {
             tokio::time::sleep(std::time::Duration::from_millis(200)).await;
-            let pre_rebuild = scan_workspace_files(workspace, &ignore_patterns)?;
             let report = run_index_rebuild(workspace).await?;
             eprint!("watch: {report}");
-            prev = pre_rebuild;
+            prev_meta = scan_workspace_metadata(workspace, &ignore_patterns)?;
+            prev_hashes = scan_workspace_files(workspace, &ignore_patterns)?;
             updates += 1;
         }
     }
@@ -1499,6 +1605,78 @@ mod tests {
         assert!(matches_ignore("foo.min.js", &patterns));
         assert!(!matches_ignore("fooxminxjs", &patterns));
         assert!(!matches_ignore("src/main.rs", &patterns));
+    }
+
+    #[test]
+    fn watch_fast_path_skips_reads_when_metadata_unchanged() {
+        let ws = tempfile_unique("champ-watch-fast");
+        let _ = fs::remove_dir_all(&ws);
+        fs::create_dir_all(&ws).unwrap();
+        fs::write(ws.join("main.rs"), "fn main() {}\n").unwrap();
+
+        let patterns: Vec<String> = DEFAULT_IGNORE_PATTERNS
+            .iter()
+            .map(|s| (*s).to_string())
+            .collect();
+        let mut prev_meta = scan_workspace_metadata(&ws, &patterns).unwrap();
+        let prev_hashes = scan_workspace_files(&ws, &patterns).unwrap();
+        let cur_meta = scan_workspace_metadata(&ws, &patterns).unwrap();
+
+        let mut read_count = 0usize;
+        let changed = watch_detect_content_changes(
+            &ws,
+            &mut prev_meta,
+            &prev_hashes,
+            &cur_meta,
+            |p| {
+                read_count += 1;
+                fs::read(p)
+            },
+        );
+        assert!(!changed);
+        assert_eq!(read_count, 0);
+
+        // Simulate mtime bump without content change -> reads only once, returns false, updates prev_meta
+        let bumped = cur_meta
+            .iter()
+            .map(|(k, v)| {
+                (
+                    k.clone(),
+                    WatchFileMeta {
+                        size: v.size,
+                        mtime_ns: v.mtime_ns + 1_000_000,
+                    },
+                )
+            })
+            .collect();
+        let changed_touch = watch_detect_content_changes(
+            &ws,
+            &mut prev_meta,
+            &prev_hashes,
+            &bumped,
+            |p| {
+                read_count += 1;
+                fs::read(p)
+            },
+        );
+        assert!(!changed_touch);
+        assert_eq!(read_count, 1);
+
+        // Simulate actual content modification
+        fs::write(ws.join("main.rs"), "fn main() { println!(\"hi\"); }\n").unwrap();
+        let modified_meta = scan_workspace_metadata(&ws, &patterns).unwrap();
+        let changed_edit = watch_detect_content_changes(
+            &ws,
+            &mut prev_meta,
+            &prev_hashes,
+            &modified_meta,
+            |p| {
+                read_count += 1;
+                fs::read(p)
+            },
+        );
+        assert!(changed_edit);
+        let _ = fs::remove_dir_all(&ws);
     }
 
     fn tempfile_unique(prefix: &str) -> PathBuf {
