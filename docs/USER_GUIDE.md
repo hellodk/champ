@@ -50,7 +50,7 @@ curl -fsSL https://raw.githubusercontent.com/hellodk/champ/master/scripts/instal
 
 Add `~/.local/bin` to your shell profile if needed: `export PATH="$HOME/.local/bin:$PATH"`.
 
-**Legacy `champ update` (Node global tarball):** still available when `champ-ts` is installed — `champ update`, `champ update --check`, `champ update --force --ref <branch/tag>`.
+**`champ update`:** native Rust installs update via signed GitHub release binaries — `champ update`, `champ update --check`, `champ update --force`, `champ update --ref <tag>`. Legacy `champ-ts` / `CHAMP_USE_TS_CLI=1` still uses the npm global tarball updater.
 
 From a developer checkout: `pnpm link --global` after `node esbuild.mjs`, or `./scripts/install-from-git.sh` for both `champ` and `champ-ts`.
 

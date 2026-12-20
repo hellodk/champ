@@ -115,6 +115,26 @@ fn main() {
             eprint!("{USAGE}");
             std::process::exit(EXIT_USAGE);
         }
+        ParseResult::Update {
+            check,
+            force,
+            git_ref,
+            repo,
+            prefix,
+        } => {
+            if use_ts_cli() {
+                forward_ts(&argv, &cwd);
+            }
+            let opts = champ_cli_rs::update_cmd::UpdateOptions {
+                check,
+                force,
+                git_ref,
+                repo,
+                prefix,
+            };
+            let (code, out, err) = champ_cli_rs::update_cmd::run_update(&opts);
+            emit_and_exit(code, out, err);
+        }
         ParseResult::DelegateTs { cwd } => handle_delegate(&argv, &cwd),
         ParseResult::Run(f) => {
             if use_ts_cli() {
@@ -304,14 +324,11 @@ fn handle_delegate(argv: &[String], cwd: &str) {
             let code = champ_cli_rs::server::run_connect_cli(argv);
             std::process::exit(code);
         }
-        Some("update") => {
-            forward_ts(argv, cwd);
-        }
         _ => {
             eprintln!(
                 "champ: unknown command (native Rust CLI).\n\
                  Legacy Ink stack: install champ-ts (`CHAMP_INSTALL_TS=1` with install.sh) or set CHAMP_USE_TS_CLI=1.\n\
-                 Native: setup, doctor, provider, team, board, index, config, policy, review, mcp, lsp, plugin, server, connect, sessions, RPC, TUI, agent, update (via TS CLI).\n"
+                 Native: setup, doctor, provider, team, board, index, config, policy, review, mcp, lsp, plugin, server, connect, sessions, update, RPC, TUI, agent.\n"
             );
             std::process::exit(1);
         }
