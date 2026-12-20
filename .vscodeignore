@@ -40,6 +40,7 @@ package-lock.json
 **/*.map
 dist/scripts/**
 # Headless CLI is installed via `bin`, not shipped in the VS Code package.
+cli-rs/**
 dist/cli.js
 !dist/extension.js
 !webview-ui/dist/**

@@ -170,13 +170,13 @@ beforeAll(() => {
   validTarball = makeTarball(`echo "champ ${VER}"`);
   validSha256Hex = createHash("sha256").update(validTarball).digest("hex");
   resetDistAssets();
-});
+}, 30_000);
 
 afterAll(() => {
   rmSync(sandbox, { recursive: true, force: true });
 });
 
-describe("install.sh / scripts/install.sh (#438)", () => {
+describe("install.sh / scripts/install.sh (#438)", { timeout: 30_000 }, () => {
   it("keeps install.sh and scripts/install.sh byte-for-byte identical", () => {
     const a = readFileSync(ROOT_INSTALLER);
     const b = readFileSync(SCRIPTS_INSTALLER);

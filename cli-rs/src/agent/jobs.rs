@@ -370,6 +370,7 @@ pub fn os_isolation_required() -> bool {
         .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"))
 }
 
+#[cfg(target_os = "linux")]
 fn configured_bwrap_bin() -> String {
     std::env::var("CHAMP_BWRAP_BIN")
         .ok()
