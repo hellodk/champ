@@ -27,6 +27,11 @@ export type SseFrame = Record<string, unknown> | string;
 
 /** Build the CLI entry exactly the way `node esbuild.mjs` does. */
 export async function buildCli(): Promise<string> {
+  // E2E globalSetup pre-builds dist/cli.js once before workers start so test
+  // files can run in parallel without racing on the shared bundle.
+  if (process.env.CHAMP_CLI_PREBUILT === "1" && fs.existsSync(CLI_PATH)) {
+    return CLI_PATH;
+  }
   // Vitest runs integration files in parallel workers, all calling buildCli().
   // Build to a worker-specific file and rename atomically so a child CLI can
   // never observe a half-written bundle.

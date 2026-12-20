@@ -29,7 +29,9 @@ jobs:
           cache: pnpm
 
       - name: Install dependencies
-        run: pnpm install --frozen-lockfile
+        env:
+          HUSKY: "0"
+        run: pnpm install --frozen-lockfile --prefer-offline
 
       - name: Build webview bundle
         run: pnpm run build:webview

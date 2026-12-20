@@ -8,26 +8,25 @@ on:
 permissions:
   contents: read
 
+env:
+  HUSKY: "0"
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
 jobs:
   bundle-and-agent-check:
     name: Bundle & Agent Config
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@v7
 
-      - uses: pnpm/action-setup@v6
+      - uses: ./.github/actions/setup-node-pnpm
 
-      - name: Use Node.js
-        uses: actions/setup-node@v7
-        with:
-          node-version-file: .nvmrc
-          cache: pnpm
-
-      - run: pnpm install --frozen-lockfile
-
-      - name: Verify full production compile
-        run: pnpm run compile
-
+      # Full production compile is already gated by `Type Check` in ci.yml;
+      # this check validates workflow YAML syntax and custom agent frontmatter.
       - name: Validate GitHub workflows and custom agent frontmatter
         run: |
           node -e '
@@ -38,6 +37,15 @@ jobs:
             for (const file of fs.readdirSync(".github/workflows")) {
               if (!file.endsWith(".yml") && !file.endsWith(".yaml")) continue;
               yaml.load(fs.readFileSync(path.join(".github/workflows", file), "utf8"));
+            }
+            const actionsDir = ".github/actions";
+            if (fs.existsSync(actionsDir)) {
+              for (const entry of fs.readdirSync(actionsDir)) {
+                const actionFile = path.join(actionsDir, entry, "action.yml");
+                if (fs.existsSync(actionFile)) {
+                  yaml.load(fs.readFileSync(actionFile, "utf8"));
+                }
+              }
             }
             yaml.load(fs.readFileSync(".github/dependabot.yml", "utf8"));
 

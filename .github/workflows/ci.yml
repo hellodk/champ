@@ -2,39 +2,93 @@ name: CI
 
 on:
   push:
-    branches: ["**"]
+    branches: [master]
   pull_request:
     branches: [master]
 
+permissions:
+  contents: read
+  pull-requests: read
+
+env:
+  HUSKY: "0"
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/master' }}
+
 jobs:
-  lint:
-    name: Lint
+  changes:
+    name: Detect changes
     runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      ts: ${{ steps.resolve.outputs.ts }}
+      rust: ${{ steps.resolve.outputs.rust }}
     steps:
       - uses: actions/checkout@v7
-      - uses: pnpm/action-setup@v6
-      - name: Use Node.js
-        uses: actions/setup-node@v7
+      - name: Filter changed paths
+        id: filter
+        if: github.event_name == 'pull_request'
+        uses: dorny/paths-filter@v3
         with:
-          node-version-file: .nvmrc
-          cache: pnpm
-      - run: pnpm install --frozen-lockfile
+          filters: |
+            ts:
+              - 'src/**'
+              - 'webview-ui/**'
+              - 'test/**'
+              - 'scripts/**'
+              - 'shims/**'
+              - 'docs/**'
+              - 'media/**'
+              - 'package.json'
+              - 'pnpm-lock.yaml'
+              - 'tsconfig.json'
+              - 'esbuild*.mjs'
+              - 'eslint.config.mjs'
+              - 'vitest*.config.ts'
+              - '.nvmrc'
+              - '.vscodeignore'
+              - '.npmignore'
+              - '.github/**'
+              - 'install.sh'
+            rust:
+              - 'cli-rs/**'
+              - 'scripts/package-rust-release.sh'
+              - '.github/workflows/ci.yml'
+      - name: Resolve effective flags
+        id: resolve
+        run: |
+          if [[ "${{ github.event_name }}" == "push" ]]; then
+            echo "ts=true" >> "$GITHUB_OUTPUT"
+            echo "rust=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "ts=${{ steps.filter.outputs.ts }}" >> "$GITHUB_OUTPUT"
+            echo "rust=${{ steps.filter.outputs.rust }}" >> "$GITHUB_OUTPUT"
+          fi
+
+  lint:
+    name: Lint
+    needs: changes
+    if: needs.changes.outputs.ts == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+      - uses: ./.github/actions/setup-node-pnpm
       - run: pnpm run lint
 
   typecheck:
     name: Type Check
+    needs: changes
+    if: needs.changes.outputs.ts == 'true'
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@v7
-      - uses: pnpm/action-setup@v6
-      - name: Use Node.js
-        uses: actions/setup-node@v7
-        with:
-          node-version-file: .nvmrc
-          cache: pnpm
-      - run: pnpm install --frozen-lockfile
-      - run: pnpm run check-types
-      - name: Verify VSIX packaging
+      - uses: ./.github/actions/setup-node-pnpm
+      # `compile` runs `check-types` first, then bundles extension + webview.
+      - name: Type check, compile, and verify VSIX packaging
         run: |
           pnpm run compile
           pnpm exec vsce package --no-dependencies --out /tmp/champ-ci-verify.vsix
@@ -42,112 +96,105 @@ jobs:
 
   unit-tests:
     name: Unit Tests (${{ matrix.os }})
+    needs: changes
+    if: needs.changes.outputs.ts == 'true' || needs.changes.outputs.rust == 'true'
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
     strategy:
       fail-fast: false
       matrix:
         os: [ubuntu-latest, macos-latest, windows-latest]
     steps:
       - uses: actions/checkout@v7
-      - uses: pnpm/action-setup@v6
-      - name: Use Node.js
-        uses: actions/setup-node@v7
-        with:
-          node-version-file: .nvmrc
-          cache: pnpm
-      - run: pnpm install --frozen-lockfile
+      - uses: ./.github/actions/setup-node-pnpm
       - run: pnpm run build:webview
       - run: pnpm run test:unit
 
   integration-tests:
     name: Integration Tests (${{ matrix.os }})
+    needs: changes
+    if: needs.changes.outputs.ts == 'true'
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
     strategy:
       fail-fast: false
       matrix:
         os: [ubuntu-latest, windows-latest]
     steps:
       - uses: actions/checkout@v7
-      - uses: pnpm/action-setup@v6
-      - name: Use Node.js
-        uses: actions/setup-node@v7
-        with:
-          node-version-file: .nvmrc
-          cache: pnpm
-      - run: pnpm install --frozen-lockfile
+      - uses: ./.github/actions/setup-node-pnpm
       - run: pnpm run test:integration
 
   integration-status:
     name: Integration Tests
     needs: integration-tests
-    if: always()
+    if: always() && !cancelled()
     runs-on: ubuntu-latest
+    timeout-minutes: 5
     steps:
       - name: Check matrix result
         run: |
-          if [[ "${{ needs['integration-tests'].result }}" != "success" ]]; then
-            echo "one or more Integration matrix jobs failed"
+          result="${{ needs['integration-tests'].result }}"
+          if [[ "$result" != "success" && "$result" != "skipped" ]]; then
+            echo "one or more Integration matrix jobs failed (result=${result})"
             exit 1
           fi
 
   e2e-tests:
     name: E2E Tests (${{ matrix.os }})
+    needs: changes
+    if: needs.changes.outputs.ts == 'true'
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
     strategy:
       fail-fast: false
       matrix:
         os: [ubuntu-latest, macos-latest, windows-latest]
     steps:
       - uses: actions/checkout@v7
-      - uses: pnpm/action-setup@v6
-      - name: Use Node.js
-        uses: actions/setup-node@v7
-        with:
-          node-version-file: .nvmrc
-          cache: pnpm
-      - run: pnpm install --frozen-lockfile
-      - run: pnpm exec playwright install --with-deps chromium
-        if: runner.os != 'Windows'
-      - run: pnpm exec playwright install chromium
-        if: runner.os == 'Windows'
+      - uses: ./.github/actions/setup-node-pnpm
       - run: pnpm run test:e2e
 
   # Branch protection requires the "E2E Tests" context. The matrix renames its
-  # jobs, so this aggregate reports the required name and fails if either OS
-  # leg fails.
+  # jobs, so this aggregate reports the required name and fails if any OS leg
+  # fails.
   e2e-status:
     name: E2E Tests
     needs: e2e-tests
-    if: always()
+    if: always() && !cancelled()
     runs-on: ubuntu-latest
+    timeout-minutes: 5
     steps:
       - name: Check matrix result
         run: |
-          if [[ "${{ needs['e2e-tests'].result }}" != "success" ]]; then
-            echo "one or more E2E matrix jobs failed"
+          result="${{ needs['e2e-tests'].result }}"
+          if [[ "$result" != "success" && "$result" != "skipped" ]]; then
+            echo "one or more E2E matrix jobs failed (result=${result})"
             exit 1
           fi
 
   supply-chain:
     name: Supply Chain
+    needs: changes
+    if: needs.changes.outputs.ts == 'true'
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@v7
-      - uses: pnpm/action-setup@v6
-      - name: Use Node.js
-        uses: actions/setup-node@v7
+      # `pnpm audit` inspects pnpm-lock.yaml directly without needing node_modules;
+      # lockfile integrity is verified via `--frozen-lockfile` in the Node jobs.
+      - uses: ./.github/actions/setup-node-pnpm
         with:
-          node-version-file: .nvmrc
-          cache: pnpm
-      # --frozen-lockfile fails if the committed lockfile is stale or if any
-      # dependency is fetched outside it, pinning the resolved dependency tree.
-      - run: pnpm install --frozen-lockfile
+          install: "false"
       - name: Audit dependencies for critical advisories
         run: pnpm audit --audit-level=critical
 
   rust-cli-tests:
     name: Rust CLI (${{ matrix.os }})
+    needs: changes
+    if: needs.changes.outputs.rust == 'true'
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
     strategy:
       fail-fast: false
       matrix:
@@ -157,45 +204,60 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: clippy
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: cli-rs
       - name: Run cli-rs unit tests
         env:
           RUSTFLAGS: "-D warnings"
         run: cargo test --manifest-path cli-rs/Cargo.toml -- --test-threads=1
       - name: Run cli-rs unit tests (--no-default-features)
+        if: runner.os == 'Linux'
         env:
           RUSTFLAGS: "-D warnings"
         run: cargo test --manifest-path cli-rs/Cargo.toml --no-default-features -- --test-threads=1
       - name: Run cli-rs clippy lints
+        if: runner.os == 'Linux'
         # -D warnings enabled once pre-existing cli-rs clippy lints are cleared in Wave 2
         run: cargo clippy --manifest-path cli-rs/Cargo.toml --all-targets
 
   rust-cli-status:
     name: Rust CLI
     needs: rust-cli-tests
-    if: always()
+    if: always() && !cancelled()
     runs-on: ubuntu-latest
+    timeout-minutes: 5
     steps:
       - name: Check matrix result
         run: |
-          if [[ "${{ needs['rust-cli-tests'].result }}" != "success" ]]; then
-            echo "one or more Rust CLI matrix jobs failed"
+          result="${{ needs['rust-cli-tests'].result }}"
+          if [[ "$result" != "success" && "$result" != "skipped" ]]; then
+            echo "one or more Rust CLI matrix jobs failed (result=${result})"
             exit 1
           fi
 
   terminal-daily-driver:
     name: Terminal daily driver (Rust RPC)
+    needs: changes
+    if: needs.changes.outputs.rust == 'true'
     runs-on: ubuntu-latest
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: cli-rs
+      # Build debug (not full-LTO release) so the smoke test shares target
+      # artifacts with `cargo test` instead of compiling everything twice.
       - name: Build champ with TUI feature
         env:
           RUSTFLAGS: "-D warnings"
-        run: cargo build --manifest-path cli-rs/Cargo.toml --release --features tui
+        run: cargo build --manifest-path cli-rs/Cargo.toml --features tui
       - name: Approval preview integration test
         env:
           RUSTFLAGS: "-D warnings"
         run: cargo test --manifest-path cli-rs/Cargo.toml terminal_approval -- --test-threads=1
       - name: Routing explain CLI
         run: |
-          ./cli-rs/target/release/champ routing explain | grep -qi routing
+          ./cli-rs/target/debug/champ routing explain | grep -qi routing

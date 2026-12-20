@@ -35,11 +35,13 @@ describe("vendor-neutral browser packaging", () => {
     expect(ignore).toContain("no browser runtime");
   });
 
-  it("provisions Chromium only for the E2E tests on both CI platforms", () => {
+  it("runs E2E tests across all CI platforms without provisioning Chromium", () => {
     const ci = fs.readFileSync(".github/workflows/ci.yml", "utf8");
-    const e2e = ci.slice(ci.indexOf("e2e-tests:"));
+    const e2e = ci.slice(ci.indexOf("e2e-tests:"), ci.indexOf("e2e-status:"));
+    expect(e2e).toContain("ubuntu-latest");
     expect(e2e).toContain("macos-latest");
-    expect(e2e).toContain("playwright install --with-deps chromium");
+    expect(e2e).toContain("windows-latest");
+    expect(e2e).not.toContain("playwright install");
   });
 
   it("keeps the required E2E check name while adding macOS coverage", () => {
