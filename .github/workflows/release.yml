@@ -35,6 +35,7 @@ jobs:
       sha: ${{ steps.merge_wait.outputs.sha }}
       version: ${{ steps.merge_wait.outputs.version }}
     runs-on: ubuntu-latest
+    timeout-minutes: 35
     env:
       # The version commit is automated; Husky's test hooks belong in CI.
       HUSKY: "0"
@@ -44,17 +45,10 @@ jobs:
         with:
           fetch-depth: 0
 
-      - name: Setup pnpm
-        uses: pnpm/action-setup@v6
-
-      - name: Setup Node.js
-        uses: actions/setup-node@v7
+      # Only `pnpm version` is needed here; skip installing node_modules.
+      - uses: ./.github/actions/setup-node-pnpm
         with:
-          node-version-file: .nvmrc
-          cache: pnpm
-
-      - name: Install dependencies
-        run: pnpm install --frozen-lockfile
+          install: "false"
 
       - name: Prepare release metadata
         id: meta
@@ -160,18 +154,67 @@ jobs:
           echo "sha=$merged_sha" >> "$GITHUB_OUTPUT"
           echo "version=$NEXT" >> "$GITHUB_OUTPUT"
 
-  rust-binaries:
-    name: Build Rust CLI (${{ matrix.target }})
+  # Pre-flight idempotency check before building 5 LTO Rust targets so a
+  # secondary trigger (e.g. closing release PR) does not recompile everything
+  # only for `publish` to discard the artifacts.
+  check-published:
+    name: Check if release already published
     needs: version
     if: >-
       ${{
-        always() && (
+        always() && !cancelled() && (
         needs.version.outputs.sha != '' ||
         (github.event_name == 'push' && startsWith(github.event.head_commit.message, 'chore(release):')) ||
         (github.event_name == 'pull_request' && github.event.pull_request.merged && startsWith(github.event.pull_request.title, 'chore(release):')) ||
         github.event_name == 'workflow_dispatch'
         )
       }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      skip: ${{ steps.check.outputs.skip }}
+    env:
+      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+        with:
+          ref: ${{ github.event.inputs.ref || needs.version.outputs.sha || github.event.pull_request.merge_commit_sha || github.sha }}
+
+      - name: Check existing GitHub release assets
+        id: check
+        run: |
+          set -euo pipefail
+          version="$(jq -r .version package.json)"
+          tag="v${version}"
+          vsix="champ-${version}.vsix"
+          tgz="champ-cli-${version}.tgz"
+          if release_json="$(gh release view "${tag}" --json isDraft,assets 2>/dev/null)"; then
+            is_draft="$(printf '%s' "$release_json" | jq -r '.isDraft')"
+            has_all="$(printf '%s' "$release_json" | jq -r \
+              --arg ver "$version" --arg vsix "$vsix" --arg tgz "$tgz" --arg sha "${tgz}.sha256" --arg sig "${tgz}.sha256.sig" --arg inst "install.sh" \
+              '["x86_64-unknown-linux-gnu", "aarch64-unknown-linux-gnu", "x86_64-apple-darwin", "aarch64-apple-darwin", "x86_64-pc-windows-msvc"] as $targets |
+              ([$vsix, $tgz, $sha, $sig, $inst] + ($targets | map("champ-" + $ver + "-" + . + ".tar.gz", "champ-" + $ver + "-" + . + ".tar.gz.sha256", "champ-" + $ver + "-" + . + ".tar.gz.sha256.sig"))) as $required |
+              [.assets[].name] as $a |
+              ($required | all(. as $req | ($a | index($req)) != null))')"
+            if [[ "$is_draft" == "false" && "$has_all" == "true" ]]; then
+              echo "skip=true" >> "$GITHUB_OUTPUT"
+              echo "Published release ${tag} already exists with all required assets — skipping Rust builds and publish."
+              exit 0
+            fi
+          fi
+          echo "skip=false" >> "$GITHUB_OUTPUT"
+
+  rust-binaries:
+    name: Build Rust CLI (${{ matrix.target }})
+    needs: [version, check-published]
+    if: >-
+      ${{
+        !cancelled() &&
+        needs.check-published.result == 'success' &&
+        needs.check-published.outputs.skip != 'true'
+      }}
+    timeout-minutes: 25
     strategy:
       fail-fast: false
       matrix:
@@ -195,19 +238,19 @@ jobs:
         with:
           ref: ${{ github.event.inputs.ref || needs.version.outputs.sha || github.event.pull_request.merge_commit_sha || github.sha }}
 
-      - name: Setup Node.js (read package version)
-        uses: actions/setup-node@v7
-        with:
-          node-version-file: .nvmrc
-
       - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: cli-rs
+          key: ${{ matrix.target }}
 
       - name: Package Rust CLI
         shell: bash
         run: |
           set -euo pipefail
           chmod +x scripts/package-rust-release.sh
-          version="$(node -p "require('./package.json').version")"
+          version="$(jq -r .version package.json)"
           bash scripts/package-rust-release.sh "$version" "${{ matrix.target }}"
 
       - name: Upload Rust CLI artifact
@@ -237,6 +280,7 @@ jobs:
         )
       }}
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     env:
       # The version commit is automated; Husky's test hooks belong in CI.
       HUSKY: "0"
@@ -248,17 +292,7 @@ jobs:
           fetch-depth: 0
           ref: ${{ github.event.inputs.ref || needs.version.outputs.sha || github.event.pull_request.merge_commit_sha || github.sha }}
 
-      - name: Setup pnpm
-        uses: pnpm/action-setup@v6
-
-      - name: Setup Node.js
-        uses: actions/setup-node@v7
-        with:
-          node-version-file: .nvmrc
-          cache: pnpm
-
-      - name: Install dependencies
-        run: pnpm install --frozen-lockfile
+      - uses: ./.github/actions/setup-node-pnpm
 
       - name: Resolve release version
         id: version

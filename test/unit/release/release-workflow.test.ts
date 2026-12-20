@@ -182,12 +182,28 @@ describe("release automation", () => {
     const signSection = workflow.slice(signStart, tagStart);
     expect(signSection).toContain('champ-"${NEXT}"-*.tar.gz');
     expect(signSection).toContain('openssl dgst -sha256 -sign "$signing_key"');
-    expect(signSection).toContain('.sha256.sig');
+    expect(signSection).toContain(".sha256.sig");
     expect(signSection).toContain("crypto.verify");
     expect(signSection).toContain('"$TGZ" "${rust_tarballs[@]}"');
 
     const tagSection = workflow.slice(tagStart);
     expect(tagSection).toContain("shopt -s nullglob");
     expect(tagSection).toContain("champ-*-*.tar.gz.sha256.sig");
+  });
+
+  it("checks whether the release is already published before building Rust binaries", () => {
+    const checkStart = workflow.indexOf("\n  check-published:");
+    const rustStart = workflow.indexOf("\n  rust-binaries:");
+    expect(checkStart).toBeGreaterThan(-1);
+    expect(rustStart).toBeGreaterThan(checkStart);
+    const rustSection = workflow.slice(
+      rustStart,
+      workflow.indexOf("\n  publish:"),
+    );
+    expect(rustSection).toContain("needs: [version, check-published]");
+    expect(rustSection).toContain(
+      "needs.check-published.outputs.skip != 'true'",
+    );
+    expect(rustSection).toContain("Swatinem/rust-cache@v2");
   });
 });

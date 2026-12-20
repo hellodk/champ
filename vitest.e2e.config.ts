@@ -9,8 +9,9 @@ export default defineConfig({
     testTimeout: 120_000,
     hookTimeout: 180_000,
     teardownTimeout: 60_000,
-    // Parallel e2e files each call buildCli() → same dist/cli.js; serialize to prevent bundle races.
-    fileParallelism: false,
+    // Pre-build dist/cli.js once in globalSetup so E2E files can safely run in parallel.
+    globalSetup: ["test/e2e/global-setup.ts"],
+    fileParallelism: true,
     reporters: ["verbose", "json", "html"],
     outputFile: {
       json: "test-reports/e2e/results.json",

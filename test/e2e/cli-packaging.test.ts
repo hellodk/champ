@@ -60,7 +60,9 @@ beforeAll(async () => {
     ["pack", "--ignore-scripts", "--json", "--pack-destination", packDir],
     { cwd: ROOT, encoding: "utf8", shell: process.platform === "win32" },
   );
-  const report = JSON.parse(raw) as Array<{
+  // Lifecycle hooks or env notices (e.g. HUSKY=0) can prepend lines before JSON.
+  const jsonStart = raw.indexOf("[");
+  const report = JSON.parse(jsonStart >= 0 ? raw.slice(jsonStart) : raw) as Array<{
     filename: string;
     files: Array<{ path: string }>;
   }>;
