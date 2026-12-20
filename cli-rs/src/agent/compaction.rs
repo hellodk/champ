@@ -12,7 +12,45 @@ const TURN_SLICE_CHARS: usize = 300;
 const MAX_PROMPT_CHARS: usize = 8_000;
 const MIN_KEEP_TAIL: usize = 6;
 
-pub fn estimate_message_tokens(msg: &Value) -> usize {
+#[derive(Debug, Clone, Copy)]
+pub struct TokenCalibration {
+    pub chars_per_token: f64,
+    pub samples: usize,
+}
+
+impl Default for TokenCalibration {
+    fn default() -> Self {
+        Self {
+            chars_per_token: 4.0,
+            samples: 0,
+        }
+    }
+}
+
+impl TokenCalibration {
+    pub fn observe(&mut self, messages: &[Value], actual_prompt_tokens: u64) {
+        if actual_prompt_tokens < 64 {
+            return;
+        }
+        let total_chars: usize = messages.iter().map(estimate_message_chars).sum();
+        if total_chars < 128 {
+            return;
+        }
+        let observed = (total_chars as f64 / actual_prompt_tokens as f64).clamp(2.0, 6.0);
+        self.chars_per_token = if self.samples == 0 {
+            observed
+        } else {
+            (self.chars_per_token * 0.7 + observed * 0.3).clamp(2.0, 6.0)
+        };
+        self.samples += 1;
+    }
+
+    pub fn estimate_messages_tokens(&self, messages: &[Value]) -> usize {
+        estimate_messages_tokens_calibrated(messages, self.chars_per_token)
+    }
+}
+
+fn estimate_message_chars(msg: &Value) -> usize {
     let mut chars = 16usize;
     if let Some(s) = msg.get("content").and_then(|v| v.as_str()) {
         chars += s.len();
@@ -22,7 +60,19 @@ pub fn estimate_message_tokens(msg: &Value) -> usize {
     if let Some(tcs) = msg.get("tool_calls").and_then(|v| v.as_array()) {
         chars += Value::Array(tcs.clone()).to_string().len();
     }
-    (chars / 4).max(1)
+    chars
+}
+
+pub fn estimate_message_tokens(msg: &Value) -> usize {
+    (estimate_message_chars(msg) / 4).max(1)
+}
+
+pub fn estimate_messages_tokens_calibrated(messages: &[Value], chars_per_token: f64) -> usize {
+    let cpt = chars_per_token.clamp(2.0, 6.0);
+    messages
+        .iter()
+        .map(|m| ((estimate_message_chars(m) as f64 / cpt).ceil() as usize).max(1))
+        .sum()
 }
 
 pub fn estimate_messages_tokens(messages: &[Value]) -> usize {
@@ -42,12 +92,21 @@ pub fn needs_compaction_with_ratio(
     context_window: usize,
     ratio: f64,
 ) -> bool {
+    needs_compaction_calibrated(messages, context_window, ratio, 4.0)
+}
+
+pub fn needs_compaction_calibrated(
+    messages: &[Value],
+    context_window: usize,
+    ratio: f64,
+    chars_per_token: f64,
+) -> bool {
     if messages.len() <= MIN_KEEP_TAIL + 2 {
         return false;
     }
     let effective_ratio = ratio.clamp(0.25, 0.98);
     let budget = ((context_window as f64) * effective_ratio) as usize;
-    estimate_messages_tokens(messages) > budget
+    estimate_messages_tokens_calibrated(messages, chars_per_token) > budget
 }
 
 pub fn needs_compaction(messages: &[Value], context_window: usize) -> bool {
@@ -117,29 +176,80 @@ pub fn build_summariser_prompt(dropped: &[Value], max_prompt_chars: usize) -> St
 const COMPACT_SUMMARY_PREFIX: &str = "Compacted conversation summary";
 
 /// Choose a split index keeping recent messages starting on a `"user"` boundary
-/// so neither `"tool"` nor `"assistant"` ever becomes the first non-system message.
-fn safe_split_index(messages: &[Value]) -> usize {
+/// (or `"assistant"` boundary in long single-turn tool loops) so `"tool"` never
+/// becomes orphaned without its preceding `"assistant"` tool_calls message.
+/// When `force` is true (explicit `/compact`), short conversations (`<= 8` messages)
+/// still compact cleanly down to the latest turn or summary.
+fn safe_split_index(messages: &[Value], force: bool) -> usize {
     let start = messages
         .iter()
         .position(|m| m.get("role").and_then(|v| v.as_str()) != Some("system"))
         .unwrap_or(messages.len());
-    if messages.len() <= start + MIN_KEEP_TAIL {
-        return start;
-    }
-    let mut split = messages.len() - MIN_KEEP_TAIL;
+    let non_sys = messages.len().saturating_sub(start);
+    let keep_tail = if force {
+        if non_sys < 2 {
+            return start;
+        }
+        if non_sys == 2 {
+            return messages.len();
+        }
+        2
+    } else {
+        if non_sys <= MIN_KEEP_TAIL {
+            return start;
+        }
+        MIN_KEEP_TAIL
+    };
+    let tail_target = messages.len() - keep_tail;
+    let mut split = tail_target;
     while split > start && messages[split].get("role").and_then(|v| v.as_str()) != Some("user") {
         split -= 1;
     }
-    if messages.get(split).and_then(|m| m.get("role")).and_then(|v| v.as_str()) != Some("user") {
-        let mut fwd = messages.len() - MIN_KEEP_TAIL;
-        while fwd < messages.len()
-            && messages[fwd].get("role").and_then(|v| v.as_str()) != Some("user")
-        {
-            fwd += 1;
-        }
-        return if fwd < messages.len() { fwd } else { start };
+    if split > start
+        && messages
+            .get(split)
+            .and_then(|m| m.get("role"))
+            .and_then(|v| v.as_str())
+            == Some("user")
+    {
+        return split;
     }
-    split
+    let mut fwd = tail_target;
+    while fwd < messages.len()
+        && messages[fwd].get("role").and_then(|v| v.as_str()) != Some("user")
+    {
+        fwd += 1;
+    }
+    if fwd < messages.len() {
+        return fwd;
+    }
+    // Single-turn tool-calling session: split on an assistant boundary strictly after `start`.
+    let mut asst = tail_target;
+    while asst > start && messages[asst].get("role").and_then(|v| v.as_str()) != Some("assistant") {
+        asst -= 1;
+    }
+    if asst > start
+        && messages
+            .get(asst)
+            .and_then(|m| m.get("role"))
+            .and_then(|v| v.as_str())
+            == Some("assistant")
+    {
+        return asst;
+    }
+    let mut fwd_asst = tail_target;
+    while fwd_asst < messages.len()
+        && messages[fwd_asst].get("role").and_then(|v| v.as_str()) != Some("assistant")
+    {
+        fwd_asst += 1;
+    }
+    if fwd_asst < messages.len() && fwd_asst > start {
+        fwd_asst
+    } else if force {
+        messages.len()
+    } else {
+        start
+    }
 }
 
 pub fn deterministic_fallback_summary(dropped: &[Value]) -> String {
@@ -195,8 +305,29 @@ pub async fn compact_messages_with_options(
     ratio: f64,
     abort: Option<&std::sync::atomic::AtomicBool>,
 ) -> CompactionReport {
-    let tokens_before = estimate_messages_tokens(messages);
-    if !force && !needs_compaction_with_ratio(messages, ep.capabilities.context_window, ratio) {
+    compact_messages_calibrated(ep, messages, workspace, session_id, force, ratio, 4.0, abort).await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn compact_messages_calibrated(
+    ep: &LlmEndpoint,
+    messages: &mut Vec<Value>,
+    workspace: Option<&Path>,
+    session_id: Option<&str>,
+    force: bool,
+    ratio: f64,
+    chars_per_token: f64,
+    abort: Option<&std::sync::atomic::AtomicBool>,
+) -> CompactionReport {
+    let tokens_before = estimate_messages_tokens_calibrated(messages, chars_per_token);
+    if !force
+        && !needs_compaction_calibrated(
+            messages,
+            ep.capabilities.context_window,
+            ratio,
+            chars_per_token,
+        )
+    {
         return CompactionReport {
             compacted: false,
             dropped_count: 0,
@@ -210,7 +341,7 @@ pub async fn compact_messages_with_options(
         .iter()
         .position(|m| m.get("role").and_then(|v| v.as_str()) != Some("system"))
         .unwrap_or(messages.len());
-    let split = safe_split_index(messages);
+    let split = safe_split_index(messages, force);
     if split <= first_non_system {
         return CompactionReport {
             compacted: false,
@@ -263,6 +394,30 @@ pub async fn compact_messages_with_options(
         "role": "system",
         "content": format!("{COMPACT_SUMMARY_PREFIX} ({dropped_count} earlier messages): {summary}")
     }));
+    // Anthropic/Gemini strip system messages into a top-level field, so non-system messages
+    // must begin with "user" (never "assistant") after single-turn tool-loop compaction.
+    if let Some(first_tail) = messages.get(split) {
+        if first_tail.get("role").and_then(|v| v.as_str()) != Some("user") {
+            let anchor = dropped
+                .iter()
+                .rev()
+                .find(|m| m.get("role").and_then(|v| v.as_str()) == Some("user"))
+                .and_then(|m| m.get("content").and_then(|v| v.as_str()))
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(|s| {
+                    let clean = s.strip_prefix("Continue task: ").unwrap_or(s);
+                    format!("Continue task: {}", slice_preserving_tail(clean, 200))
+                })
+                .unwrap_or_else(|| {
+                    "Continue the active task using the compacted summary above.".to_string()
+                });
+            next.push(json!({
+                "role": "user",
+                "content": anchor
+            }));
+        }
+    }
     next.extend(messages[split..].iter().cloned());
     *messages = next;
 
@@ -272,7 +427,7 @@ pub async fn compact_messages_with_options(
         }
     }
 
-    let tokens_after = estimate_messages_tokens(messages);
+    let tokens_after = estimate_messages_tokens_calibrated(messages, chars_per_token);
     CompactionReport {
         compacted: true,
         dropped_count,
@@ -343,5 +498,115 @@ mod tests {
         assert!(report.compacted);
         assert!(report.summary.contains("Compacted"));
         assert_eq!(msgs[0]["content"], "sys");
+    }
+
+    #[tokio::test]
+    async fn calibration_adapts_within_bounds_and_compacts_50_turn_session() {
+        let mut cal = TokenCalibration::default();
+        let sample = vec![json!({ "role": "user", "content": "a".repeat(500) })];
+        // Dense tokenization (~2 chars/token -> ~250 prompt tokens for ~516 chars)
+        cal.observe(&sample, 250);
+        assert!(cal.chars_per_token >= 2.0 && cal.chars_per_token < 2.5);
+        // Sparse tokenization clamped at 6.0
+        for _ in 0..10 {
+            cal.observe(&sample, 70);
+        }
+        assert!(cal.chars_per_token <= 6.0);
+
+        let mut ep = LlmEndpoint {
+            id: "test".into(),
+            name: "test".into(),
+            kind: ProviderKind::Ollama,
+            base_url: "http://127.0.0.1:9".into(),
+            model: "llama3.2".into(),
+            api_key: None,
+            capabilities: detect_capabilities(ProviderKind::Ollama, "llama3.2", None),
+        };
+        ep.capabilities.context_window = 4_000;
+        let mut msgs = vec![json!({"role": "system", "content": "sys"})];
+        for i in 0..50 {
+            msgs.push(json!({"role": "user", "content": format!("step {i} {}", "code ".repeat(40))}));
+            msgs.push(json!({
+                "role": "assistant",
+                "content": null,
+                "tool_calls": [{"id": format!("c_{i}"), "type": "function", "function": {"name": "read_file", "arguments": "{}"}}]
+            }));
+            msgs.push(json!({"role": "tool", "tool_call_id": format!("c_{i}"), "content": "ok\n".repeat(40)}));
+        }
+        let report =
+            compact_messages_calibrated(&ep, &mut msgs, None, None, false, 0.85, 2.5, None).await;
+        assert!(report.compacted);
+        assert!(report.tokens_after < report.tokens_before);
+        assert_eq!(msgs[0]["role"], "system");
+        assert!(msgs.len() < 30);
+
+        // Single-turn long tool-calling loop must also compact at an assistant boundary.
+        let mut single_turn = vec![
+            json!({"role": "system", "content": "sys"}),
+            json!({"role": "user", "content": "fix everything"}),
+        ];
+        for i in 0..50 {
+            single_turn.push(json!({
+                "role": "assistant",
+                "content": null,
+                "tool_calls": [{"id": format!("st_{i}"), "type": "function", "function": {"name": "read_file", "arguments": "{}"}}]
+            }));
+            single_turn.push(json!({
+                "role": "tool",
+                "tool_call_id": format!("st_{i}"),
+                "content": "data\n".repeat(80)
+            }));
+        }
+        let st_report =
+            compact_messages_calibrated(&ep, &mut single_turn, None, None, false, 0.85, 4.0, None)
+                .await;
+        assert!(st_report.compacted);
+        assert_eq!(single_turn[0]["role"], "system");
+        assert_eq!(single_turn[1]["role"], "system");
+        assert_eq!(single_turn[2]["role"], "user");
+        assert_eq!(single_turn[3]["role"], "assistant");
+
+        let anthropic_payload =
+            crate::agent::llm::build_anthropic_request(&ep, &single_turn, &[], false);
+        assert_eq!(anthropic_payload["messages"][0]["role"], "user");
+        let gemini_payload = crate::agent::llm::build_gemini_request(&ep, &single_turn, &[]);
+        assert_eq!(gemini_payload["contents"][0]["role"], "user");
+    }
+
+    #[tokio::test]
+    async fn explicit_compact_summarizes_short_conversations() {
+        let ep = LlmEndpoint {
+            id: "test".into(),
+            name: "test".into(),
+            kind: ProviderKind::Ollama,
+            base_url: "http://127.0.0.1:9".into(),
+            model: "llama3.2".into(),
+            api_key: None,
+            capabilities: detect_capabilities(ProviderKind::Ollama, "llama3.2", None),
+        };
+        let mut short_5 = vec![
+            json!({"role": "system", "content": "sys"}),
+            json!({"role": "user", "content": "first question"}),
+            json!({"role": "assistant", "content": "first answer"}),
+            json!({"role": "user", "content": "second question"}),
+            json!({"role": "assistant", "content": "second answer"}),
+        ];
+        let rep = compact_messages(&ep, &mut short_5, None, None, true).await;
+        assert!(rep.compacted);
+        assert_eq!(rep.dropped_count, 2);
+        assert_eq!(short_5[0]["role"], "system");
+        assert_eq!(short_5[1]["role"], "system");
+        assert_eq!(short_5[2]["role"], "user");
+        assert_eq!(short_5[2]["content"], "second question");
+
+        let mut single_pair = vec![
+            json!({"role": "system", "content": "sys"}),
+            json!({"role": "user", "content": "hello"}),
+            json!({"role": "assistant", "content": "world"}),
+        ];
+        let rep_one = compact_messages(&ep, &mut single_pair, None, None, true).await;
+        assert!(rep_one.compacted);
+        assert_eq!(rep_one.dropped_count, 2);
+        assert_eq!(single_pair.len(), 2);
     }
 }

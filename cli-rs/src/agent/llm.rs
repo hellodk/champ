@@ -67,6 +67,8 @@ impl LlmTurnResponse {
     }
 }
 
+const MAX_SSE_BUF_BYTES: usize = 16 * 1024 * 1024;
+
 fn timeout_duration() -> Duration {
     let secs = std::env::var("CHAMP_LLM_TIMEOUT_SECS")
         .ok()
@@ -74,6 +76,81 @@ fn timeout_duration() -> Duration {
         .filter(|&n| n > 0)
         .unwrap_or(120);
     Duration::from_secs(secs)
+}
+
+fn connect_timeout_duration() -> Duration {
+    timeout_duration().min(Duration::from_secs(30))
+}
+
+async fn wait_for_abort(abort: Option<&AtomicBool>) {
+    match abort {
+        Some(flag) => loop {
+            if flag.load(Ordering::SeqCst) {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        },
+        None => std::future::pending::<()>().await,
+    }
+}
+
+async fn send_with_abort(
+    req: reqwest::RequestBuilder,
+    abort: Option<&AtomicBool>,
+    timeout: Duration,
+) -> Result<reqwest::Response, SendErr> {
+    if abort.is_some_and(|a| a.load(Ordering::SeqCst)) {
+        return Err(SendErr::Fatal("aborted".into()));
+    }
+    tokio::select! {
+        biased;
+        _ = wait_for_abort(abort) => Err(SendErr::Fatal("aborted".into())),
+        res = tokio::time::timeout(timeout, req.send()) => match res {
+            Ok(Ok(resp)) => Ok(resp),
+            Ok(Err(e)) => Err(SendErr::Retryable {
+                msg: e.to_string(),
+                retry_after: None,
+            }),
+            Err(_) => Err(SendErr::Retryable {
+                msg: format!("LLM request timed out after {}s", timeout.as_secs()),
+                retry_after: None,
+            }),
+        }
+    }
+}
+
+async fn next_chunk_with_abort<S, E>(
+    stream: &mut S,
+    abort: Option<&AtomicBool>,
+    idle_timeout: Duration,
+) -> Result<Option<bytes::Bytes>, String>
+where
+    S: futures_util::Stream<Item = Result<bytes::Bytes, E>> + Unpin,
+    E: std::fmt::Display,
+{
+    if abort.is_some_and(|a| a.load(Ordering::SeqCst)) {
+        return Err("aborted".into());
+    }
+    tokio::select! {
+        biased;
+        _ = wait_for_abort(abort) => Err("aborted".into()),
+        res = tokio::time::timeout(idle_timeout, stream.next()) => match res {
+            Ok(Some(Ok(chunk))) => Ok(Some(chunk)),
+            Ok(Some(Err(e))) => Err(e.to_string()),
+            Ok(None) => Ok(None),
+            Err(_) => Err(format!("LLM stream idle timed out after {}s", idle_timeout.as_secs())),
+        }
+    }
+}
+
+fn format_sse_error(ev: &Value, prefix: &str) -> Option<String> {
+    let err = ev.get("error").filter(|v| !v.is_null())?;
+    let raw = err
+        .get("message")
+        .and_then(|v| v.as_str())
+        .map(str::to_string)
+        .unwrap_or_else(|| err.to_string());
+    Some(format!("{prefix}: {}", crate::security::scrub_secrets_in_text(&raw)))
 }
 
 fn max_retries() -> u32 {
@@ -132,7 +209,7 @@ pub async fn chat_stream(
     abort: Option<&AtomicBool>,
 ) -> Result<LlmTurnResponse, String> {
     let client = Client::builder()
-        .timeout(timeout_duration())
+        .connect_timeout(connect_timeout_duration())
         .build()
         .map_err(|e| e.to_string())?;
     let retries = max_retries();
@@ -222,10 +299,7 @@ async fn send_openai(
             req = req.bearer_auth(key);
         }
     }
-    let resp = req.send().await.map_err(|e| SendErr::Retryable {
-        msg: e.to_string(),
-        retry_after: None,
-    })?;
+    let resp = send_with_abort(req, abort, timeout_duration()).await?;
     let status = resp.status();
     if !status.is_success() {
         let retry_after = resp
@@ -233,7 +307,11 @@ async fn send_openai(
             .get("retry-after")
             .and_then(|v| v.to_str().ok())
             .map(|s| s.to_string());
-        let body = resp.text().await.unwrap_or_default();
+        let body = tokio::time::timeout(timeout_duration(), resp.text())
+            .await
+            .ok()
+            .and_then(|r| r.ok())
+            .unwrap_or_default();
         let msg = format!(
             "LLM HTTP {status}: {}",
             crate::security::scrub_secrets_in_text(&body)
@@ -253,10 +331,15 @@ async fn send_openai(
         .to_ascii_lowercase();
 
     if !stream || content_type.contains("application/json") {
-        let body: Value = resp
-            .json()
-            .await
-            .map_err(|e| SendErr::Fatal(e.to_string()))?;
+        let body: Value = tokio::select! {
+            biased;
+            _ = wait_for_abort(abort) => return Err(SendErr::Fatal("aborted".into())),
+            res = tokio::time::timeout(timeout_duration(), resp.json()) => match res {
+                Ok(Ok(v)) => v,
+                Ok(Err(e)) => return Err(SendErr::Fatal(e.to_string())),
+                Err(_) => return Err(SendErr::Fatal("LLM response body timed out".into())),
+            }
+        };
         return parse_openai_json(&body, on_delta).map_err(SendErr::Fatal);
     }
 
@@ -326,13 +409,22 @@ pub fn parse_openai_json(
                 .collect()
         })
         .unwrap_or_default();
-    let usage = body.get("usage").map(|u| TokenUsage {
-        prompt_tokens: u.get("prompt_tokens").and_then(|v| v.as_u64()).unwrap_or(0),
-        completion_tokens: u
+    let usage = body.get("usage").map(|u| {
+        let prompt_tokens = u.get("prompt_tokens").and_then(|v| v.as_u64()).unwrap_or(0);
+        let completion_tokens = u
             .get("completion_tokens")
             .and_then(|v| v.as_u64())
-            .unwrap_or(0),
-        total_tokens: u.get("total_tokens").and_then(|v| v.as_u64()).unwrap_or(0),
+            .unwrap_or(0);
+        let raw_total = u.get("total_tokens").and_then(|v| v.as_u64()).unwrap_or(0);
+        TokenUsage {
+            prompt_tokens,
+            completion_tokens,
+            total_tokens: if raw_total > 0 {
+                raw_total
+            } else {
+                prompt_tokens + completion_tokens
+            },
+        }
     });
     Ok(LlmTurnResponse {
         content,
@@ -349,89 +441,157 @@ struct PartialToolCall {
     arguments: String,
 }
 
+fn handle_openai_sse_line(
+    line: &str,
+    content: &mut String,
+    finish_reason: &mut String,
+    calls: &mut BTreeMap<usize, PartialToolCall>,
+    usage: &mut Option<TokenUsage>,
+    on_delta: &mut Option<&mut (dyn FnMut(&str) + Send)>,
+) -> Result<bool, String> {
+    let trimmed = line.trim();
+    if trimmed.is_empty() || trimmed.starts_with(':') {
+        return Ok(false);
+    }
+    let Some(data) = trimmed.strip_prefix("data:") else {
+        return Ok(false);
+    };
+    let data = data.trim();
+    if data == "[DONE]" {
+        return Ok(true);
+    }
+    let Ok(ev) = serde_json::from_str::<Value>(data) else {
+        return Ok(false);
+    };
+    if let Some(err_msg) = format_sse_error(&ev, "LLM stream error") {
+        return Err(err_msg);
+    }
+    if let Some(u) = ev.get("usage").filter(|v| v.is_object()) {
+        let prompt_tokens = u.get("prompt_tokens").and_then(|v| v.as_u64()).unwrap_or(0);
+        let completion_tokens = u
+            .get("completion_tokens")
+            .and_then(|v| v.as_u64())
+            .unwrap_or(0);
+        let raw_total = u.get("total_tokens").and_then(|v| v.as_u64()).unwrap_or(0);
+        *usage = Some(TokenUsage {
+            prompt_tokens,
+            completion_tokens,
+            total_tokens: if raw_total > 0 {
+                raw_total
+            } else {
+                prompt_tokens + completion_tokens
+            },
+        });
+    }
+    let Some(choice) = ev
+        .get("choices")
+        .and_then(|c| c.as_array())
+        .and_then(|a| a.first())
+    else {
+        return Ok(false);
+    };
+    if let Some(fr) = choice.get("finish_reason").and_then(|v| v.as_str()) {
+        *finish_reason = fr.to_string();
+    }
+    let Some(delta) = choice.get("delta") else {
+        return Ok(false);
+    };
+    if let Some(text) = delta.get("content").and_then(|v| v.as_str()) {
+        if !text.is_empty() {
+            content.push_str(text);
+            if let Some(cb) = on_delta.as_mut() {
+                cb(text);
+            }
+        }
+    }
+    if let Some(tc_arr) = delta.get("tool_calls").and_then(|v| v.as_array()) {
+        for (slot, tc) in tc_arr.iter().enumerate() {
+            let id_opt = tc
+                .get("id")
+                .and_then(|v| v.as_str())
+                .filter(|s| !s.is_empty());
+            let idx = if let Some(explicit_idx) = tc.get("index").and_then(|v| v.as_u64()) {
+                explicit_idx as usize
+            } else if let Some(id) = id_opt {
+                calls
+                    .iter()
+                    .find(|(_, c)| c.id == id)
+                    .map(|(&k, _)| k)
+                    .unwrap_or_else(|| {
+                        let mut candidate = slot;
+                        while calls.contains_key(&candidate) {
+                            candidate += 1;
+                        }
+                        candidate
+                    })
+            } else {
+                slot
+            };
+            let entry = calls.entry(idx).or_default();
+            if let Some(id) = id_opt {
+                entry.id = id.to_string();
+            }
+            if let Some(func) = tc.get("function") {
+                if let Some(name) = func.get("name").and_then(|v| v.as_str()) {
+                    entry.name.push_str(name);
+                }
+                if let Some(args) = func.get("arguments").and_then(|v| v.as_str()) {
+                    entry.arguments.push_str(args);
+                }
+            }
+        }
+    }
+    Ok(false)
+}
+
 async fn parse_openai_sse(
     resp: reqwest::Response,
     mut on_delta: Option<&mut (dyn FnMut(&str) + Send)>,
     abort: Option<&AtomicBool>,
 ) -> Result<LlmTurnResponse, String> {
     let mut stream = resp.bytes_stream();
+    let idle_timeout = timeout_duration();
     let mut raw_buf: Vec<u8> = Vec::new();
     let mut content = String::new();
     let mut finish_reason = "stop".to_string();
     let mut calls: BTreeMap<usize, PartialToolCall> = BTreeMap::new();
     let mut usage: Option<TokenUsage> = None;
+    let mut done = false;
 
-    while let Some(chunk_res) = stream.next().await {
-        if abort.is_some_and(|a| a.load(Ordering::SeqCst)) {
-            return Err("aborted".into());
+    while let Some(chunk) = next_chunk_with_abort(&mut stream, abort, idle_timeout).await? {
+        if raw_buf.len() + chunk.len() > MAX_SSE_BUF_BYTES {
+            return Err("LLM SSE line buffer exceeded 16 MiB".into());
         }
-        let chunk = chunk_res.map_err(|e| e.to_string())?;
         raw_buf.extend_from_slice(&chunk);
         while let Some(pos) = raw_buf.iter().position(|&b| b == b'\n') {
             let line_bytes: Vec<u8> = raw_buf.drain(..=pos).collect();
-            let line = String::from_utf8_lossy(&line_bytes).trim().to_string();
-            if line.is_empty() || line.starts_with(':') {
-                continue;
-            }
-            let Some(data) = line.strip_prefix("data:") else {
-                continue;
-            };
-            let data = data.trim();
-            if data == "[DONE]" {
+            let line = String::from_utf8_lossy(&line_bytes);
+            if handle_openai_sse_line(
+                &line,
+                &mut content,
+                &mut finish_reason,
+                &mut calls,
+                &mut usage,
+                &mut on_delta,
+            )? {
+                done = true;
                 break;
             }
-            let Ok(ev) = serde_json::from_str::<Value>(data) else {
-                continue;
-            };
-            if let Some(u) = ev.get("usage").filter(|v| v.is_object()) {
-                usage = Some(TokenUsage {
-                    prompt_tokens: u.get("prompt_tokens").and_then(|v| v.as_u64()).unwrap_or(0),
-                    completion_tokens: u
-                        .get("completion_tokens")
-                        .and_then(|v| v.as_u64())
-                        .unwrap_or(0),
-                    total_tokens: u.get("total_tokens").and_then(|v| v.as_u64()).unwrap_or(0),
-                });
-            }
-            let Some(choice) = ev
-                .get("choices")
-                .and_then(|c| c.as_array())
-                .and_then(|a| a.first())
-            else {
-                continue;
-            };
-            if let Some(fr) = choice.get("finish_reason").and_then(|v| v.as_str()) {
-                finish_reason = fr.to_string();
-            }
-            let Some(delta) = choice.get("delta") else {
-                continue;
-            };
-            if let Some(text) = delta.get("content").and_then(|v| v.as_str()) {
-                if !text.is_empty() {
-                    content.push_str(text);
-                    if let Some(cb) = on_delta.as_mut() {
-                        cb(text);
-                    }
-                }
-            }
-            if let Some(tc_arr) = delta.get("tool_calls").and_then(|v| v.as_array()) {
-                for tc in tc_arr {
-                    let idx = tc.get("index").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
-                    let entry = calls.entry(idx).or_default();
-                    if let Some(id) = tc.get("id").and_then(|v| v.as_str()).filter(|s| !s.is_empty()) {
-                        entry.id = id.to_string();
-                    }
-                    if let Some(func) = tc.get("function") {
-                        if let Some(name) = func.get("name").and_then(|v| v.as_str()) {
-                            entry.name.push_str(name);
-                        }
-                        if let Some(args) = func.get("arguments").and_then(|v| v.as_str()) {
-                            entry.arguments.push_str(args);
-                        }
-                    }
-                }
-            }
         }
+        if done {
+            break;
+        }
+    }
+    if !done && !raw_buf.is_empty() {
+        let trailing = String::from_utf8_lossy(&raw_buf);
+        let _ = handle_openai_sse_line(
+            &trailing,
+            &mut content,
+            &mut finish_reason,
+            &mut calls,
+            &mut usage,
+            &mut on_delta,
+        )?;
     }
 
     let tool_calls = calls
@@ -593,10 +753,7 @@ async fn send_anthropic(
             req = req.header("x-api-key", key);
         }
     }
-    let resp = req.send().await.map_err(|e| SendErr::Retryable {
-        msg: e.to_string(),
-        retry_after: None,
-    })?;
+    let resp = send_with_abort(req, abort, timeout_duration()).await?;
     let status = resp.status();
     if !status.is_success() {
         let retry_after = resp
@@ -604,7 +761,11 @@ async fn send_anthropic(
             .get("retry-after")
             .and_then(|v| v.to_str().ok())
             .map(|s| s.to_string());
-        let body = resp.text().await.unwrap_or_default();
+        let body = tokio::time::timeout(timeout_duration(), resp.text())
+            .await
+            .ok()
+            .and_then(|r| r.ok())
+            .unwrap_or_default();
         let msg = format!(
             "Anthropic HTTP {status}: {}",
             crate::security::scrub_secrets_in_text(&body)
@@ -623,10 +784,15 @@ async fn send_anthropic(
         .unwrap_or("")
         .to_ascii_lowercase();
     if !stream || content_type.contains("application/json") {
-        let body: Value = resp
-            .json()
-            .await
-            .map_err(|e| SendErr::Fatal(e.to_string()))?;
+        let body: Value = tokio::select! {
+            biased;
+            _ = wait_for_abort(abort) => return Err(SendErr::Fatal("aborted".into())),
+            res = tokio::time::timeout(timeout_duration(), resp.json()) => match res {
+                Ok(Ok(v)) => v,
+                Ok(Err(e)) => return Err(SendErr::Fatal(e.to_string())),
+                Err(_) => return Err(SendErr::Fatal("Anthropic response body timed out".into())),
+            }
+        };
         return parse_anthropic_json(&body, on_delta).map_err(SendErr::Fatal);
     }
     parse_anthropic_sse(resp, on_delta, abort)
@@ -697,12 +863,110 @@ pub fn parse_anthropic_json(
     })
 }
 
+fn handle_anthropic_sse_line(
+    line: &str,
+    content: &mut String,
+    finish_reason: &mut String,
+    calls: &mut BTreeMap<usize, PartialToolCall>,
+    input_tokens: &mut u64,
+    output_tokens: &mut u64,
+    on_delta: &mut Option<&mut (dyn FnMut(&str) + Send)>,
+) -> Result<(), String> {
+    let Some(data) = line.trim().strip_prefix("data:") else {
+        return Ok(());
+    };
+    let Ok(ev) = serde_json::from_str::<Value>(data.trim()) else {
+        return Ok(());
+    };
+    if ev.get("type").and_then(|v| v.as_str()) == Some("error")
+        || ev.get("error").is_some_and(|v| !v.is_null())
+    {
+        if let Some(msg) = format_sse_error(&ev, "Anthropic stream error") {
+            return Err(msg);
+        }
+        return Err(format!(
+            "Anthropic stream error: {}",
+            crate::security::scrub_secrets_in_text(&ev.to_string())
+        ));
+    }
+    match ev.get("type").and_then(|v| v.as_str()).unwrap_or("") {
+        "message_start" => {
+            if let Some(pt) = ev
+                .get("message")
+                .and_then(|m| m.get("usage"))
+                .and_then(|u| u.get("input_tokens"))
+                .and_then(|v| v.as_u64())
+            {
+                *input_tokens = pt;
+            }
+        }
+        "content_block_start" => {
+            let idx = ev.get("index").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
+            if let Some(cb) = ev.get("content_block") {
+                if cb.get("type").and_then(|v| v.as_str()) == Some("tool_use") {
+                    let entry = calls.entry(idx).or_default();
+                    entry.id = cb
+                        .get("id")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("")
+                        .to_string();
+                    entry.name = cb
+                        .get("name")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("")
+                        .to_string();
+                }
+            }
+        }
+        "content_block_delta" => {
+            let idx = ev.get("index").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
+            if let Some(delta) = ev.get("delta") {
+                match delta.get("type").and_then(|v| v.as_str()).unwrap_or("") {
+                    "text_delta" => {
+                        if let Some(t) = delta.get("text").and_then(|v| v.as_str()) {
+                            content.push_str(t);
+                            if let Some(cb) = on_delta.as_mut() {
+                                cb(t);
+                            }
+                        }
+                    }
+                    "input_json_delta" => {
+                        if let Some(p) = delta.get("partial_json").and_then(|v| v.as_str()) {
+                            calls.entry(idx).or_default().arguments.push_str(p);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        "message_delta" => {
+            if let Some(sr) = ev
+                .get("delta")
+                .and_then(|d| d.get("stop_reason"))
+                .and_then(|v| v.as_str())
+            {
+                *finish_reason = sr.to_string();
+            }
+            if let Some(ot) = ev
+                .get("usage")
+                .and_then(|u| u.get("output_tokens"))
+                .and_then(|v| v.as_u64())
+            {
+                *output_tokens = ot;
+            }
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
 async fn parse_anthropic_sse(
     resp: reqwest::Response,
     mut on_delta: Option<&mut (dyn FnMut(&str) + Send)>,
     abort: Option<&AtomicBool>,
 ) -> Result<LlmTurnResponse, String> {
     let mut stream = resp.bytes_stream();
+    let idle_timeout = timeout_duration();
     let mut raw_buf: Vec<u8> = Vec::new();
     let mut content = String::new();
     let mut finish_reason = "stop".to_string();
@@ -710,90 +974,36 @@ async fn parse_anthropic_sse(
     let mut input_tokens = 0u64;
     let mut output_tokens = 0u64;
 
-    while let Some(chunk_res) = stream.next().await {
-        if abort.is_some_and(|a| a.load(Ordering::SeqCst)) {
-            return Err("aborted".into());
+    while let Some(chunk) = next_chunk_with_abort(&mut stream, abort, idle_timeout).await? {
+        if raw_buf.len() + chunk.len() > MAX_SSE_BUF_BYTES {
+            return Err("Anthropic SSE line buffer exceeded 16 MiB".into());
         }
-        let chunk = chunk_res.map_err(|e| e.to_string())?;
         raw_buf.extend_from_slice(&chunk);
         while let Some(pos) = raw_buf.iter().position(|&b| b == b'\n') {
             let line_bytes: Vec<u8> = raw_buf.drain(..=pos).collect();
-            let line = String::from_utf8_lossy(&line_bytes).trim().to_string();
-            let Some(data) = line.strip_prefix("data:") else {
-                continue;
-            };
-            let Ok(ev) = serde_json::from_str::<Value>(data.trim()) else {
-                continue;
-            };
-            match ev.get("type").and_then(|v| v.as_str()).unwrap_or("") {
-                "message_start" => {
-                    if let Some(pt) = ev
-                        .get("message")
-                        .and_then(|m| m.get("usage"))
-                        .and_then(|u| u.get("input_tokens"))
-                        .and_then(|v| v.as_u64())
-                    {
-                        input_tokens = pt;
-                    }
-                }
-                "content_block_start" => {
-                    let idx = ev.get("index").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
-                    if let Some(cb) = ev.get("content_block") {
-                        if cb.get("type").and_then(|v| v.as_str()) == Some("tool_use") {
-                            let entry = calls.entry(idx).or_default();
-                            entry.id = cb
-                                .get("id")
-                                .and_then(|v| v.as_str())
-                                .unwrap_or("")
-                                .to_string();
-                            entry.name = cb
-                                .get("name")
-                                .and_then(|v| v.as_str())
-                                .unwrap_or("")
-                                .to_string();
-                        }
-                    }
-                }
-                "content_block_delta" => {
-                    let idx = ev.get("index").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
-                    if let Some(delta) = ev.get("delta") {
-                        match delta.get("type").and_then(|v| v.as_str()).unwrap_or("") {
-                            "text_delta" => {
-                                if let Some(t) = delta.get("text").and_then(|v| v.as_str()) {
-                                    content.push_str(t);
-                                    if let Some(cb) = on_delta.as_mut() {
-                                        cb(t);
-                                    }
-                                }
-                            }
-                            "input_json_delta" => {
-                                if let Some(p) = delta.get("partial_json").and_then(|v| v.as_str()) {
-                                    calls.entry(idx).or_default().arguments.push_str(p);
-                                }
-                            }
-                            _ => {}
-                        }
-                    }
-                }
-                "message_delta" => {
-                    if let Some(sr) = ev
-                        .get("delta")
-                        .and_then(|d| d.get("stop_reason"))
-                        .and_then(|v| v.as_str())
-                    {
-                        finish_reason = sr.to_string();
-                    }
-                    if let Some(ot) = ev
-                        .get("usage")
-                        .and_then(|u| u.get("output_tokens"))
-                        .and_then(|v| v.as_u64())
-                    {
-                        output_tokens = ot;
-                    }
-                }
-                _ => {}
-            }
+            let line = String::from_utf8_lossy(&line_bytes);
+            handle_anthropic_sse_line(
+                &line,
+                &mut content,
+                &mut finish_reason,
+                &mut calls,
+                &mut input_tokens,
+                &mut output_tokens,
+                &mut on_delta,
+            )?;
         }
+    }
+    if !raw_buf.is_empty() {
+        let trailing = String::from_utf8_lossy(&raw_buf);
+        handle_anthropic_sse_line(
+            &trailing,
+            &mut content,
+            &mut finish_reason,
+            &mut calls,
+            &mut input_tokens,
+            &mut output_tokens,
+            &mut on_delta,
+        )?;
     }
 
     let tool_calls = calls
@@ -971,10 +1181,7 @@ async fn send_gemini(
             req = req.header("x-goog-api-key", key);
         }
     }
-    let resp = req.send().await.map_err(|e| SendErr::Retryable {
-        msg: e.to_string(),
-        retry_after: None,
-    })?;
+    let resp = send_with_abort(req, abort, timeout_duration()).await?;
     let status = resp.status();
     if !status.is_success() {
         let retry_after = resp
@@ -982,7 +1189,11 @@ async fn send_gemini(
             .get("retry-after")
             .and_then(|v| v.to_str().ok())
             .map(|s| s.to_string());
-        let body = resp.text().await.unwrap_or_default();
+        let body = tokio::time::timeout(timeout_duration(), resp.text())
+            .await
+            .ok()
+            .and_then(|r| r.ok())
+            .unwrap_or_default();
         let msg = format!(
             "Gemini HTTP {status}: {}",
             crate::security::scrub_secrets_in_text(&body)
@@ -1001,53 +1212,77 @@ async fn send_gemini(
         .unwrap_or("")
         .to_ascii_lowercase();
     if !stream || content_type.contains("application/json") {
-        let body: Value = resp
-            .json()
-            .await
-            .map_err(|e| SendErr::Fatal(e.to_string()))?;
+        let body: Value = tokio::select! {
+            biased;
+            _ = wait_for_abort(abort) => return Err(SendErr::Fatal("aborted".into())),
+            res = tokio::time::timeout(timeout_duration(), resp.json()) => match res {
+                Ok(Ok(v)) => v,
+                Ok(Err(e)) => return Err(SendErr::Fatal(e.to_string())),
+                Err(_) => return Err(SendErr::Fatal("Gemini response body timed out".into())),
+            }
+        };
         return parse_gemini_chunk(&body, on_delta).map_err(SendErr::Fatal);
     }
 
     let mut byte_stream = resp.bytes_stream();
+    let idle_timeout = timeout_duration();
     let mut raw_buf: Vec<u8> = Vec::new();
     let mut content = String::new();
     let mut tool_calls: Vec<NormalizedToolCall> = Vec::new();
+    let mut next_call_idx: usize = 0;
     let mut finish_reason = "stop".to_string();
     let mut usage = None;
 
-    while let Some(chunk_res) = byte_stream.next().await {
-        if abort.is_some_and(|a| a.load(Ordering::SeqCst)) {
-            return Err(SendErr::Fatal("aborted".into()));
+    let mut process_gemini_line = |line: &str| -> Result<(), String> {
+        let Some(data) = line.trim().strip_prefix("data:") else {
+            return Ok(());
+        };
+        let Ok(ev) = serde_json::from_str::<Value>(data.trim()) else {
+            return Ok(());
+        };
+        if let Some(err_msg) = format_sse_error(&ev, "Gemini stream error") {
+            return Err(err_msg);
         }
-        let chunk = chunk_res.map_err(|e| SendErr::Fatal(e.to_string()))?;
+        let cb = match on_delta {
+            Some(ref mut f) => Some(&mut **f as &mut (dyn FnMut(&str) + Send)),
+            None => None,
+        };
+        if let Ok(mut parsed) = parse_gemini_chunk(&ev, cb) {
+            content.push_str(&parsed.content);
+            for tc in &mut parsed.tool_calls {
+                tc.id = format!("gemini_call_{}_{}", next_call_idx, tc.name);
+                next_call_idx += 1;
+            }
+            tool_calls.extend(parsed.tool_calls);
+            if parsed.finish_reason != "stop" {
+                finish_reason = parsed.finish_reason;
+            }
+            if parsed.usage.is_some() {
+                usage = parsed.usage;
+            }
+        }
+        Ok(())
+    };
+
+    while let Some(chunk) = next_chunk_with_abort(&mut byte_stream, abort, idle_timeout)
+        .await
+        .map_err(SendErr::Fatal)?
+    {
+        if raw_buf.len() + chunk.len() > MAX_SSE_BUF_BYTES {
+            return Err(SendErr::Fatal(
+                "Gemini SSE line buffer exceeded 16 MiB".into(),
+            ));
+        }
         raw_buf.extend_from_slice(&chunk);
         while let Some(pos) = raw_buf.iter().position(|&b| b == b'\n') {
             let line_bytes: Vec<u8> = raw_buf.drain(..=pos).collect();
-            let line = String::from_utf8_lossy(&line_bytes).trim().to_string();
-            let Some(data) = line.strip_prefix("data:") else {
-                continue;
-            };
-            let Ok(ev) = serde_json::from_str::<Value>(data.trim()) else {
-                continue;
-            };
-            let cb = match on_delta {
-                Some(ref mut f) => Some(&mut **f as &mut (dyn FnMut(&str) + Send)),
-                None => None,
-            };
-            if let Ok(mut parsed) = parse_gemini_chunk(&ev, cb) {
-                content.push_str(&parsed.content);
-                for tc in &mut parsed.tool_calls {
-                    tc.id = format!("gemini_call_{}_{}", tool_calls.len(), tc.name);
-                }
-                tool_calls.extend(parsed.tool_calls);
-                if parsed.finish_reason != "stop" {
-                    finish_reason = parsed.finish_reason;
-                }
-                if parsed.usage.is_some() {
-                    usage = parsed.usage;
-                }
-            }
+            let line = String::from_utf8_lossy(&line_bytes);
+            process_gemini_line(&line).map_err(SendErr::Fatal)?;
         }
+    }
+    if !raw_buf.is_empty() {
+        let trailing = String::from_utf8_lossy(&raw_buf);
+        process_gemini_line(&trailing).map_err(SendErr::Fatal)?;
     }
 
     Ok(LlmTurnResponse {
@@ -1062,11 +1297,38 @@ pub fn parse_gemini_chunk(
     body: &Value,
     mut on_delta: Option<&mut (dyn FnMut(&str) + Send)>,
 ) -> Result<LlmTurnResponse, String> {
-    let cand = body
+    if let Some(err_msg) = format_sse_error(body, "Gemini error") {
+        return Err(err_msg);
+    }
+    let usage = body.get("usageMetadata").map(|u| TokenUsage {
+        prompt_tokens: u
+            .get("promptTokenCount")
+            .and_then(|v| v.as_u64())
+            .unwrap_or(0),
+        completion_tokens: u
+            .get("candidatesTokenCount")
+            .and_then(|v| v.as_u64())
+            .unwrap_or(0),
+        total_tokens: u
+            .get("totalTokenCount")
+            .and_then(|v| v.as_u64())
+            .unwrap_or(0),
+    });
+    let Some(cand) = body
         .get("candidates")
         .and_then(|c| c.as_array())
         .and_then(|a| a.first())
-        .ok_or_else(|| "Gemini returned no candidates".to_string())?;
+    else {
+        if usage.is_some() {
+            return Ok(LlmTurnResponse {
+                content: String::new(),
+                tool_calls: Vec::new(),
+                finish_reason: "stop".into(),
+                usage,
+            });
+        }
+        return Err("Gemini returned no candidates".to_string());
+    };
     let mut content = String::new();
     let mut tool_calls = Vec::new();
     if let Some(parts) = cand
@@ -1101,20 +1363,6 @@ pub fn parse_gemini_chunk(
         .and_then(|v| v.as_str())
         .unwrap_or("stop")
         .to_string();
-    let usage = body.get("usageMetadata").map(|u| TokenUsage {
-        prompt_tokens: u
-            .get("promptTokenCount")
-            .and_then(|v| v.as_u64())
-            .unwrap_or(0),
-        completion_tokens: u
-            .get("candidatesTokenCount")
-            .and_then(|v| v.as_u64())
-            .unwrap_or(0),
-        total_tokens: u
-            .get("totalTokenCount")
-            .and_then(|v| v.as_u64())
-            .unwrap_or(0),
-    });
     Ok(LlmTurnResponse {
         content,
         tool_calls,

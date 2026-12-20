@@ -1,9 +1,35 @@
-use std::fs;
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 
 use crate::team_runner::{
-    list_teams, run_team, run_team_history, EXIT_OK, EXIT_USAGE,
+    list_teams, resume_team_run, run_team_history, run_team_with_options, TeamRunOptions, EXIT_OK,
+    EXIT_USAGE,
 };
+
+fn spawn_ctrl_c_abort() -> Arc<AtomicBool> {
+    let abort = Arc::new(AtomicBool::new(false));
+    let flag = Arc::clone(&abort);
+    tokio::spawn(async move {
+        if tokio::signal::ctrl_c().await.is_ok() {
+            flag.store(true, Ordering::SeqCst);
+        }
+    });
+    abort
+}
+
+fn parse_team_options(argv: &[String]) -> TeamRunOptions {
+    let no_worktree = argv.iter().any(|a| a == "--no-worktree");
+    TeamRunOptions {
+        apply_worktree_diff: !no_worktree
+            && argv
+                .iter()
+                .any(|a| a == "--apply-worktree-diff" || a == "--worktree"),
+        preserve_worktree: !no_worktree && argv.iter().any(|a| a == "--preserve-worktree"),
+        no_worktree,
+        force_read_only: false,
+    }
+}
 
 pub fn run_team_list(workspace: &Path) -> (i32, String, String) {
     match list_teams(workspace) {
@@ -36,7 +62,12 @@ pub async fn run_team_command(
     argv: &[String],
     yes: bool,
 ) -> (i32, String, String) {
-    let sub = argv.get(1).map(|s| s.as_str());
+    let positionals: Vec<&str> = argv
+        .iter()
+        .map(|s| s.as_str())
+        .filter(|a| !a.starts_with('-'))
+        .collect();
+    let sub = positionals.get(1).copied();
     match sub {
         Some("list") => run_team_list(workspace),
         Some("history") => match run_team_history(workspace) {
@@ -44,7 +75,7 @@ pub async fn run_team_command(
             Err(e) => (1, String::new(), format!("champ: {e}\n")),
         },
         Some("run") => {
-            let team = match argv.get(2).map(|s| s.as_str()) {
+            let team = match positionals.get(2).copied() {
                 Some(t) if !t.is_empty() => t,
                 _ => {
                     return (
@@ -54,7 +85,12 @@ pub async fn run_team_command(
                     );
                 }
             };
-            let task = argv.get(3).cloned().unwrap_or_default();
+            let task = positionals
+                .iter()
+                .skip(3)
+                .copied()
+                .collect::<Vec<_>>()
+                .join(" ");
             if task.trim().is_empty() {
                 return (
                     EXIT_USAGE,
@@ -62,13 +98,15 @@ pub async fn run_team_command(
                     "champ: \"team run\" requires a task description\n".into(),
                 );
             }
-            match run_team(workspace, team, &task, yes).await {
+            let opts = parse_team_options(argv);
+            let abort = spawn_ctrl_c_abort();
+            match run_team_with_options(workspace, team, &task, yes, opts, Some(abort)).await {
                 Ok(tuple) => tuple,
                 Err(e) => (1, String::new(), format!("champ: {e}\n")),
             }
         }
         Some("resume") => {
-            let run_id = argv.get(2).map(|s| s.as_str()).unwrap_or("");
+            let run_id = positionals.get(2).copied().unwrap_or("");
             if !crate::session::is_valid_session_id(run_id) {
                 return (
                     EXIT_USAGE,
@@ -76,42 +114,12 @@ pub async fn run_team_command(
                     "champ: \"team resume\" requires a valid run id\n".into(),
                 );
             }
-            let path = workspace
-                .join(".champ")
-                .join("team-runs")
-                .join(format!("{run_id}.json"));
-            if !path.is_file() {
-                return (
-                    EXIT_USAGE,
-                    String::new(),
-                    format!("champ: no team run \"{run_id}\" found\n"),
-                );
+            let opts = parse_team_options(argv);
+            let abort = spawn_ctrl_c_abort();
+            match resume_team_run(workspace, run_id, yes, opts, Some(abort)).await {
+                Ok(tuple) => tuple,
+                Err(e) => (1, String::new(), format!("champ: {e}\n")),
             }
-            let text = match fs::read_to_string(&path) {
-                Ok(t) => t,
-                Err(e) => return (1, String::new(), format!("champ: {e}\n")),
-            };
-            let record: serde_json::Value = match serde_json::from_str(&text) {
-                Ok(v) => v,
-                Err(e) => return (1, String::new(), format!("champ: {e}\n")),
-            };
-            let team_name = record
-                .pointer("/state/teamName")
-                .and_then(|v| v.as_str())
-                .unwrap_or("");
-            if team_name.is_empty() {
-                return (
-                    EXIT_USAGE,
-                    String::new(),
-                    format!("champ: run \"{run_id}\" has no team name\n"),
-                );
-            }
-            let task = format!("resume team run {run_id}");
-            run_team(workspace, team_name, &task, yes).await.unwrap_or((
-                1,
-                String::new(),
-                "champ: team resume failed\n".into(),
-            ))
         }
         other => (
             EXIT_USAGE,

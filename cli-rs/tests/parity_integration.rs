@@ -95,7 +95,18 @@ async fn streaming_retries_on_503_and_parallel_tools_plus_subagent_and_compactio
                         }
 
                         // Step 1 (after retry): ask for two parallel read_file tool calls.
-                        let has_tool_results = req_json["messages"]
+                        let has_alpha_and_beta = req_json["messages"].as_array().is_some_and(|arr| {
+                            let has_a = arr.iter().any(|m| {
+                                m["role"] == "tool"
+                                    && m["content"].as_str().unwrap_or("").contains("ALPHA_CONTENT")
+                            });
+                            let has_b = arr.iter().any(|m| {
+                                m["role"] == "tool"
+                                    && m["content"].as_str().unwrap_or("").contains("BETA_CONTENT")
+                            });
+                            has_a && has_b
+                        });
+                        let has_any_tool_result = req_json["messages"]
                             .as_array()
                             .is_some_and(|arr| arr.iter().any(|m| m["role"] == "tool"));
                         let has_subagent_result = req_json["messages"].as_array().is_some_and(|arr| {
@@ -108,7 +119,7 @@ async fn streaming_retries_on_503_and_parallel_tools_plus_subagent_and_compactio
                             })
                         });
 
-                        if !has_tool_results {
+                        if !has_any_tool_result {
                             let payload = json!({
                                 "choices": [{
                                     "finish_reason": "tool_calls",
@@ -138,6 +149,11 @@ async fn streaming_retries_on_503_and_parallel_tools_plus_subagent_and_compactio
                         }
 
                         if !has_subagent_result {
+                            assert!(
+                                has_alpha_and_beta,
+                                "parallel read_file results must contain file contents, got: {:?}",
+                                req_json["messages"]
+                            );
                             let payload = json!({
                                 "choices": [{
                                     "finish_reason": "tool_calls",
@@ -216,10 +232,13 @@ async fn streaming_retries_on_503_and_parallel_tools_plus_subagent_and_compactio
     assert!(streamed.lock().unwrap().contains("Final verified."));
     assert!(call_count.load(Ordering::SeqCst) >= 4);
 
-    // Verify audit log recorded read_file + delegate_task.
+    // Verify audit log recorded read_file + delegate_task with ALLOW + ok and valid hash chain.
     let audit = fs::read_to_string(ws.join(".champ/audit.jsonl")).unwrap();
     assert!(audit.contains("\"tool\":\"read_file\""));
+    assert!(audit.contains("\"policy\":\"ALLOW\""));
+    assert!(audit.contains("\"outcome\":\"ok\""));
     assert!(audit.contains("\"tool\":\"delegate_task\""));
+    assert!(champ_cli_rs::audit_log::verify_hash_chain(&ws).is_ok());
 
     // Verify manual compaction persists checkpoint and session replay picks it up.
     for i in 0..8 {
@@ -481,6 +500,36 @@ async fn enterprise_http_server_routes_chat_tools_models_and_audit() {
         .unwrap();
     assert_eq!(chat_resp["ok"], true);
     assert_eq!(chat_resp["text"], "Server chat reply!");
+
+    let unauth_status = client
+        .get(format!("http://{srv_addr}/v1/models"))
+        .send()
+        .await
+        .unwrap()
+        .status();
+    assert_eq!(unauth_status, StatusCode::UNAUTHORIZED);
+
+    let models_resp: Value = client
+        .get(format!("http://{srv_addr}/v1/models"))
+        .bearer_auth("tok-abc")
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(models_resp.get("models").is_some());
+
+    let audit_resp: Value = client
+        .get(format!("http://{srv_addr}/v1/audit"))
+        .bearer_auth("tok-abc")
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(audit_resp["events"].is_array());
 
     let tools_resp: Value = client
         .get(format!("http://{srv_addr}/v1/tools"))

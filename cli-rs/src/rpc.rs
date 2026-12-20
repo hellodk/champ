@@ -4,6 +4,7 @@ use std::io::{self, BufRead, Write};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
+use std::thread::JoinHandle;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use serde_json::{json, Value};
@@ -11,6 +12,7 @@ use serde_json::{json, Value};
 use crate::agent::llm::list_configured_models;
 use crate::agent::{self, llm, AgentRuntimeContext, TurnHooks};
 use crate::args::Flags;
+use crate::config_cmd::read_providers_document;
 use crate::session;
 
 pub const RPC_PROTOCOL_VERSION: u32 = 1;
@@ -49,7 +51,8 @@ struct RpcRuntime {
     mode: Mutex<String>,
     session_id: Mutex<Option<String>>,
     approval: Mutex<Option<PendingApproval>>,
-    write_lock: Mutex<()>,
+    worker: Mutex<Option<JoinHandle<()>>>,
+    writer: Mutex<Box<dyn Write + Send>>,
 }
 
 struct BusyResetGuard {
@@ -58,19 +61,15 @@ struct BusyResetGuard {
 
 impl Drop for BusyResetGuard {
     fn drop(&mut self) {
-        if let Ok(mut b) = self.st.busy.lock() {
-            *b = false;
-        }
-        if let Ok(mut slot) = self.st.approval.lock() {
-            *slot = None;
-        }
+        *self.st.busy.lock().unwrap_or_else(|e| e.into_inner()) = false;
+        *self.st.approval.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        self.st.abort.store(false, Ordering::SeqCst);
     }
 }
 
 impl RpcRuntime {
     fn write_line(&self, value: Value) {
-        let _guard = self.write_lock.lock().expect("write lock");
-        let mut out = io::stdout().lock();
+        let mut out = self.writer.lock().unwrap_or_else(|e| e.into_inner());
         let _ = writeln!(out, "{value}");
         let _ = out.flush();
     }
@@ -106,23 +105,30 @@ impl RpcRuntime {
             .collect();
         let mcp_servers = json!(g.mcp.statuses());
         let lsp_servers = json!(g.lsp.statuses().await);
-        if let Ok(mut snap) = self.snapshot.lock() {
-            snap.model = g.endpoint.model.clone();
-            snap.provider = g.endpoint.kind.as_str().to_string();
-            snap.tools = tools;
-            snap.mcp_servers = mcp_servers;
-            snap.lsp_servers = lsp_servers;
-        }
+        let mut snap = self.snapshot.lock().unwrap_or_else(|e| e.into_inner());
+        snap.model = g.endpoint.model.clone();
+        snap.provider = g.endpoint.kind.as_str().to_string();
+        snap.tools = tools;
+        snap.mcp_servers = mcp_servers;
+        snap.lsp_servers = lsp_servers;
     }
 
     fn get_state(&self, workspace: &Path) -> Value {
-        let snap = self.snapshot.lock().expect("snapshot lock").clone();
+        let snap = self
+            .snapshot
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
         let mode = self
             .mode
             .lock()
-            .map(|m| m.clone())
-            .unwrap_or_else(|_| "agent".into());
-        let session_id = self.session_id.lock().ok().and_then(|s| s.clone());
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        let session_id = self
+            .session_id
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
         let busy = *self.busy.lock().unwrap_or_else(|e| e.into_inner());
         json!({
             "aborting": self.abort.load(Ordering::SeqCst),
@@ -135,6 +141,28 @@ impl RpcRuntime {
             "workspace": workspace.display().to_string(),
         })
     }
+
+    fn spawn_worker<F>(&self, f: F)
+    where
+        F: FnOnce() + Send + 'static,
+    {
+        let prev = {
+            let mut slot = self.worker.lock().unwrap_or_else(|e| e.into_inner());
+            slot.take()
+        };
+        if let Some(handle) = prev {
+            let _ = handle.join();
+        }
+        let handle = std::thread::spawn(f);
+        *self.worker.lock().unwrap_or_else(|e| e.into_inner()) = Some(handle);
+    }
+
+    fn join_worker(&self) {
+        let handle = self.worker.lock().unwrap_or_else(|e| e.into_inner()).take();
+        if let Some(h) = handle {
+            let _ = h.join();
+        }
+    }
 }
 
 fn default_session_id() -> String {
@@ -146,7 +174,20 @@ fn default_session_id() -> String {
 }
 
 pub fn run_rpc_sync(workspace: &Path, flags: &Flags) -> i32 {
-    let rt = Arc::new(tokio::runtime::Runtime::new().expect("tokio"));
+    let stdin = io::stdin();
+    run_rpc_with_io(workspace, flags, stdin.lock(), io::stdout())
+}
+
+pub fn run_rpc_with_io<R: BufRead, W: Write + Send + 'static>(
+    workspace: &Path,
+    flags: &Flags,
+    reader: R,
+    writer: W,
+) -> i32 {
+    let Ok(rt) = tokio::runtime::Runtime::new() else {
+        return 1;
+    };
+    let rt = Arc::new(rt);
     let initial_ep = agent::resolve_flags_endpoint(flags).unwrap_or_else(|_| llm::LlmEndpoint {
         id: "default".into(),
         name: "default".into(),
@@ -205,11 +246,11 @@ pub fn run_rpc_sync(workspace: &Path, flags: &Flags) -> i32 {
         mode: Mutex::new(initial_mode),
         session_id: Mutex::new(session_id),
         approval: Mutex::new(None),
-        write_lock: Mutex::new(()),
+        worker: Mutex::new(None),
+        writer: Mutex::new(Box::new(writer)),
     });
 
-    let stdin = io::stdin();
-    for line in stdin.lock().lines().map_while(Result::ok) {
+    for line in reader.lines().map_while(Result::ok) {
         let trimmed = line.trim();
         if trimmed.is_empty() {
             continue;
@@ -232,42 +273,35 @@ pub fn run_rpc_sync(workspace: &Path, flags: &Flags) -> i32 {
             "get_session" => handle_get_session(workspace, Arc::clone(&runtime), id),
             "set_model" => handle_set_model(Arc::clone(&runtime), id, &params),
             "set_mode" => handle_set_mode(Arc::clone(&runtime), id, &params),
-            "compact" => {
-                let is_busy = *runtime.busy.lock().unwrap_or_else(|e| e.into_inner());
-                if is_busy {
-                    runtime.reply_error(id, "busy", "cannot compact while a prompt is running");
-                    continue;
-                }
-                let report = rt.block_on(async {
-                    let mut g = runtime.ctx.lock().await;
-                    let rep = g.compact(true).await;
-                    runtime.refresh_snapshot_from_ctx(&g).await;
-                    rep
-                });
-                runtime.reply_ok(
-                    id,
-                    json!({
-                        "compacted": report.compacted,
-                        "droppedCount": report.dropped_count,
-                        "tokensBefore": report.tokens_before,
-                        "tokensAfter": report.tokens_after,
-                        "summary": report.summary
-                    }),
-                );
-            }
+            "compact" => handle_compact(Arc::clone(&runtime), id),
             "list_models" => {
                 runtime.reply_ok(id, json!({ "models": list_configured_models() }));
             }
             "list_mcp" => {
-                let servers = runtime.snapshot.lock().expect("snap").mcp_servers.clone();
+                let servers = runtime
+                    .snapshot
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .mcp_servers
+                    .clone();
                 runtime.reply_ok(id, json!({ "servers": servers }));
             }
             "list_lsp" => {
-                let servers = runtime.snapshot.lock().expect("snap").lsp_servers.clone();
+                let servers = runtime
+                    .snapshot
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .lsp_servers
+                    .clone();
                 runtime.reply_ok(id, json!({ "servers": servers }));
             }
             "list_tools" => {
-                let tools = runtime.snapshot.lock().expect("snap").tools.clone();
+                let tools = runtime
+                    .snapshot
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .tools
+                    .clone();
                 runtime.reply_ok(id, json!({ "tools": tools }));
             }
             "approve_tool" => handle_approve_tool(Arc::clone(&runtime), id, &params),
@@ -282,6 +316,15 @@ pub fn run_rpc_sync(workspace: &Path, flags: &Flags) -> i32 {
     }
 
     runtime.abort.store(true, Ordering::SeqCst);
+    if let Some(p) = runtime
+        .approval
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .take()
+    {
+        let _ = p.tx.send(false);
+    }
+    runtime.join_worker();
     rt.block_on(async {
         runtime.ctx.lock().await.shutdown().await;
     });
@@ -291,20 +334,57 @@ pub fn run_rpc_sync(workspace: &Path, flags: &Flags) -> i32 {
 fn handle_abort(runtime: Arc<RpcRuntime>, id: Option<Value>) {
     let was_busy = *runtime.busy.lock().unwrap_or_else(|e| e.into_inner());
     runtime.abort.store(true, Ordering::SeqCst);
-    if let Ok(mut slot) = runtime.approval.lock() {
-        if let Some(p) = slot.take() {
-            let _ = p.tx.send(false);
-        }
+    if let Some(p) = runtime
+        .approval
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .take()
+    {
+        let _ = p.tx.send(false);
     }
     runtime.reply_ok(id, json!({ "aborted": was_busy }));
+}
+
+fn handle_compact(runtime: Arc<RpcRuntime>, id: Option<Value>) {
+    let mut busy = runtime.busy.lock().unwrap_or_else(|e| e.into_inner());
+    if *busy {
+        runtime.reply_error(id, "busy", "cannot compact while a prompt is running");
+        return;
+    }
+    *busy = true;
+    drop(busy);
+
+    runtime.abort.store(false, Ordering::SeqCst);
+    let st = Arc::clone(&runtime);
+    let runner = Arc::clone(&runtime);
+    runner.spawn_worker(move || {
+        let _reset_guard = BusyResetGuard { st: Arc::clone(&st) };
+        let report = st.rt.block_on(async {
+            let mut g = st.ctx.lock().await;
+            let rep = g.compact(true).await;
+            st.refresh_snapshot_from_ctx(&g).await;
+            rep
+        });
+        drop(_reset_guard);
+        st.reply_ok(
+            id,
+            json!({
+                "compacted": report.compacted,
+                "droppedCount": report.dropped_count,
+                "tokensBefore": report.tokens_before,
+                "tokensAfter": report.tokens_after,
+                "summary": report.summary
+            }),
+        );
+    });
 }
 
 fn handle_get_session(workspace: &Path, runtime: Arc<RpcRuntime>, id: Option<Value>) {
     let session_id = runtime
         .session_id
         .lock()
-        .ok()
-        .and_then(|s| s.clone())
+        .unwrap_or_else(|e| e.into_inner())
+        .clone()
         .unwrap_or_default();
     if session_id.is_empty() {
         runtime.reply_ok(
@@ -334,6 +414,196 @@ fn handle_get_session(workspace: &Path, runtime: Arc<RpcRuntime>, id: Option<Val
         }
         Err(e) => runtime.reply_error(id, "internal_error", &e),
     }
+}
+
+fn is_known_provider_kind(raw: &str) -> bool {
+    matches!(
+        raw.trim().to_ascii_lowercase().as_str(),
+        "anthropic"
+            | "claude"
+            | "gemini"
+            | "google"
+            | "openai"
+            | "ollama"
+            | "vllm"
+            | "llamacpp"
+            | "llama.cpp"
+            | "openai-compatible"
+    )
+}
+
+fn find_registry_endpoint_id(endpoints: &[Value], key: &str) -> Option<String> {
+    if let Some(ep) = endpoints
+        .iter()
+        .find(|e| e.get("id").and_then(|v| v.as_str()) == Some(key))
+    {
+        return ep.get("id").and_then(|v| v.as_str()).map(|s| s.to_string());
+    }
+    if let Some(ep) = endpoints.iter().find(|e| {
+        e.get("name")
+            .and_then(|v| v.as_str())
+            .is_some_and(|n| n.eq_ignore_ascii_case(key))
+    }) {
+        return ep.get("id").and_then(|v| v.as_str()).map(|s| s.to_string());
+    }
+    None
+}
+
+fn strip_prefix_if_matches<'a>(model: &'a str, prefix: &str) -> &'a str {
+    if let Some((left, right)) = model.split_once('/') {
+        if left.trim().eq_ignore_ascii_case(prefix.trim()) && !right.trim().is_empty() {
+            return right.trim();
+        }
+    }
+    model
+}
+
+/// Resolve an RPC `set_model` request supporting `endpoint_id`/`endpointId`, `provider`,
+/// and `org/model` identifiers against the loaded `ProviderRegistry`.
+pub fn resolve_model_switch(
+    current: &llm::LlmEndpoint,
+    model: &str,
+    provider: Option<&str>,
+    endpoint_id: Option<&str>,
+) -> Result<llm::LlmEndpoint, String> {
+    let model = model.trim();
+    if model.is_empty() {
+        return Err("set_model requires a model".into());
+    }
+    let reg = read_providers_document().unwrap_or_else(|_| json!({}));
+    let endpoints = reg
+        .get("endpoints")
+        .and_then(|v| v.as_array())
+        .cloned()
+        .unwrap_or_default();
+    let configured = list_configured_models();
+
+    if let Some(eid) = endpoint_id.map(str::trim).filter(|s| !s.is_empty()) {
+        if let Some(matched_id) = find_registry_endpoint_id(&endpoints, eid) {
+            let has_exact_model = configured
+                .iter()
+                .any(|m| m.endpoint_id == matched_id && m.model == model);
+            let eff_model = if has_exact_model {
+                model
+            } else {
+                strip_prefix_if_matches(model, &matched_id)
+            };
+            return llm::resolve_endpoint_with_overrides(
+                Some(&matched_id),
+                Some(eff_model),
+                None,
+                None,
+            );
+        }
+        if eid == current.id || eid.eq_ignore_ascii_case(&current.name) {
+            let eff_model = strip_prefix_if_matches(model, eid);
+            let mut updated = current.clone();
+            updated.model = eff_model.to_string();
+            updated.capabilities = llm::detect_capabilities(updated.kind, eff_model, None);
+            return Ok(updated);
+        }
+        return Err(format!("unknown endpoint_id: {eid}"));
+    }
+
+    if let Some(prov) = provider.map(str::trim).filter(|s| !s.is_empty()) {
+        if let Some(matched_id) = find_registry_endpoint_id(&endpoints, prov) {
+            let has_exact_model = configured
+                .iter()
+                .any(|m| m.endpoint_id == matched_id && m.model == model);
+            let eff_model = if has_exact_model {
+                model
+            } else {
+                strip_prefix_if_matches(model, &matched_id)
+            };
+            return llm::resolve_endpoint_with_overrides(
+                Some(&matched_id),
+                Some(eff_model),
+                None,
+                None,
+            );
+        }
+
+        let parsed_kind = llm::ProviderKind::parse(prov);
+        if let Some(found) = configured.iter().find(|m| {
+            (m.provider.eq_ignore_ascii_case(prov) || m.provider == parsed_kind.as_str())
+                && m.model == model
+        }) {
+            return llm::resolve_endpoint_with_overrides(
+                Some(&found.endpoint_id),
+                Some(&found.model),
+                None,
+                None,
+            );
+        }
+        let eff_model = if is_known_provider_kind(prov) {
+            strip_prefix_if_matches(model, prov)
+        } else {
+            model
+        };
+        if eff_model != model {
+            if let Some(found) = configured.iter().find(|m| {
+                (m.provider.eq_ignore_ascii_case(prov) || m.provider == parsed_kind.as_str())
+                    && m.model == eff_model
+            }) {
+                return llm::resolve_endpoint_with_overrides(
+                    Some(&found.endpoint_id),
+                    Some(&found.model),
+                    None,
+                    None,
+                );
+            }
+        }
+        if is_known_provider_kind(prov) {
+            return llm::resolve_endpoint_with_overrides(Some(prov), Some(eff_model), None, None);
+        }
+        if prov == current.id
+            || prov.eq_ignore_ascii_case(&current.name)
+            || prov.eq_ignore_ascii_case(current.kind.as_str())
+        {
+            let mut updated = current.clone();
+            updated.model = eff_model.to_string();
+            updated.capabilities = llm::detect_capabilities(updated.kind, eff_model, None);
+            return Ok(updated);
+        }
+        return Err(format!("unknown provider or endpoint: {prov}"));
+    }
+
+    if let Some((left, right)) = model.split_once('/') {
+        let left_t = left.trim();
+        let right_t = right.trim();
+        if !left_t.is_empty() && !right_t.is_empty() {
+            if let Some(matched_id) = find_registry_endpoint_id(&endpoints, left_t) {
+                return llm::resolve_endpoint_with_overrides(
+                    Some(&matched_id),
+                    Some(right_t),
+                    None,
+                    None,
+                );
+            }
+            if is_known_provider_kind(left_t) {
+                return llm::resolve_endpoint_with_overrides(
+                    Some(left_t),
+                    Some(right_t),
+                    None,
+                    None,
+                );
+            }
+        }
+    }
+
+    if let Some(found) = configured.iter().find(|m| m.model == model) {
+        return llm::resolve_endpoint_with_overrides(
+            Some(&found.endpoint_id),
+            Some(&found.model),
+            None,
+            None,
+        );
+    }
+
+    let mut updated = current.clone();
+    updated.model = model.to_string();
+    updated.capabilities = llm::detect_capabilities(updated.kind, model, None);
+    Ok(updated)
 }
 
 fn handle_set_model(runtime: Arc<RpcRuntime>, id: Option<Value>, params: &Value) {
@@ -371,23 +641,49 @@ fn handle_set_model(runtime: Arc<RpcRuntime>, id: Option<Value>, params: &Value)
             return;
         }
     };
-    let target = match provider_opt {
-        Some(p) if !model.contains('/') => format!("{p}/{model}"),
-        _ => model,
+    let endpoint_id_opt = match params
+        .get("endpointId")
+        .or_else(|| params.get("endpoint_id"))
+    {
+        None | Some(Value::Null) => None,
+        Some(Value::String(s)) => {
+            let t = s.trim();
+            if t.is_empty() {
+                None
+            } else {
+                Some(t.to_string())
+            }
+        }
+        Some(_) => {
+            runtime.reply_error(id, "invalid_params", "endpointId must be a string");
+            return;
+        }
     };
     let res = runtime.rt.block_on(async {
         let mut g = runtime.ctx.lock().await;
-        let out = g.switch_model(&target);
-        if out.is_ok() {
-            runtime.refresh_snapshot_from_ctx(&g).await;
-        }
-        out
+        let next = resolve_model_switch(
+            &g.endpoint,
+            &model,
+            provider_opt.as_deref(),
+            endpoint_id_opt.as_deref(),
+        )?;
+        g.endpoint = next.clone();
+        crate::audit_log::record_tool(
+            &g.workspace,
+            "model_switch",
+            "ALLOW",
+            "ok",
+            Some(&format!("{}/{}", next.kind.as_str(), next.model)),
+        );
+        runtime.refresh_snapshot_from_ctx(&g).await;
+        Ok::<_, String>(next)
     });
     match res {
         Ok(ep) => {
             runtime.reply_ok(
                 id,
                 json!({
+                    "endpointId": ep.id,
                     "model": ep.model,
                     "provider": ep.kind.as_str(),
                     "capabilities": ep.capabilities
@@ -439,9 +735,7 @@ fn handle_set_mode(runtime: Arc<RpcRuntime>, id: Option<Value>, params: &Value) 
         runtime.reply_error(id, "invalid_params", &e);
         return;
     }
-    if let Ok(mut slot) = runtime.mode.lock() {
-        *slot = mode.clone();
-    }
+    *runtime.mode.lock().unwrap_or_else(|e| e.into_inner()) = mode.clone();
     runtime.reply_ok(id, json!({ "mode": mode }));
 }
 
@@ -458,13 +752,7 @@ fn handle_approve_tool(runtime: Arc<RpcRuntime>, id: Option<Value>, params: &Val
         }
     };
     let token = params.get("token").and_then(|v| v.as_str());
-    let mut slot = match runtime.approval.lock() {
-        Ok(s) => s,
-        Err(_) => {
-            runtime.reply_error(id, "no_pending_approval", "no approval is pending");
-            return;
-        }
-    };
+    let mut slot = runtime.approval.lock().unwrap_or_else(|e| e.into_inner());
     let Some(pending) = slot.take() else {
         runtime.reply_error(id, "no_pending_approval", "no approval is pending");
         return;
@@ -490,7 +778,7 @@ fn handle_prompt(
     id: Option<Value>,
     params: &Value,
 ) {
-    let mut busy = runtime.busy.lock().expect("busy lock");
+    let mut busy = runtime.busy.lock().unwrap_or_else(|e| e.into_inner());
     if *busy {
         runtime.reply_error(id, "busy", "a prompt is already running");
         return;
@@ -510,10 +798,11 @@ fn handle_prompt(
 
     runtime.abort.store(false, Ordering::SeqCst);
     let st = Arc::clone(&runtime);
+    let runner = Arc::clone(&runtime);
     let max_iter = flags.max_iterations.unwrap_or(40);
     let response_id = id;
 
-    std::thread::spawn(move || {
+    runner.spawn_worker(move || {
         let _reset_guard = BusyResetGuard { st: Arc::clone(&st) };
         let mut seq = 0u32;
         let abort_flag = Arc::clone(&st.abort);
@@ -545,31 +834,32 @@ fn handle_prompt(
             })),
             approve: Some(Box::new({
                 let st = Arc::clone(&st);
-                move |description| {
+                move |req| {
                     seq += 1;
                     let token = format!("approval-{seq}");
                     let (tx, rx) = mpsc::channel();
-                    if let Ok(mut slot) = st.approval.lock() {
-                        *slot = Some(PendingApproval {
+                    *st.approval.lock().unwrap_or_else(|e| e.into_inner()) =
+                        Some(PendingApproval {
                             token: token.clone(),
                             tx,
                         });
-                    }
                     if st.abort.load(Ordering::SeqCst) {
-                        if let Ok(mut slot) = st.approval.lock() {
-                            *slot = None;
-                        }
+                        *st.approval.lock().unwrap_or_else(|e| e.into_inner()) = None;
                         return false;
                     }
                     st.notify(
                         "approval.required",
-                        json!({ "token": token, "description": description }),
+                        json!({
+                            "token": token,
+                            "description": req.legacy_prompt(),
+                            "tool": req.tool_name,
+                            "preview": req.preview,
+                            "policyReason": req.policy_reason,
+                        }),
                     );
                     loop {
                         if st.abort.load(Ordering::SeqCst) {
-                            if let Ok(mut slot) = st.approval.lock() {
-                                *slot = None;
-                            }
+                            *st.approval.lock().unwrap_or_else(|e| e.into_inner()) = None;
                             return false;
                         }
                         match rx.recv_timeout(Duration::from_millis(100)) {
@@ -606,7 +896,7 @@ fn handle_prompt(
             )
             .await;
             if let Ok((ref reply, status)) = res {
-                if status != "cancelled" {
+                if status != "cancelled" && !st.abort.load(Ordering::SeqCst) {
                     let _ = crate::session_log::append_agent_turn(
                         &guard.workspace,
                         guard.session_id.as_deref(),
@@ -620,11 +910,12 @@ fn handle_prompt(
             res
         });
 
+        let was_aborted = st.abort.load(Ordering::SeqCst);
         drop(_reset_guard);
 
         match outcome {
             Ok((reply, status)) => {
-                let aborted = status == "cancelled" || st.abort.load(Ordering::SeqCst);
+                let aborted = status == "cancelled" || was_aborted;
                 st.reply_ok(
                     response_id,
                     json!({
@@ -638,7 +929,7 @@ fn handle_prompt(
                 st.notify("error", json!({ "message": e }));
                 st.reply_ok(
                     response_id,
-                    json!({ "text": "", "status": "failed", "aborted": false, "error": e }),
+                    json!({ "text": "", "status": "failed", "aborted": was_aborted, "error": e }),
                 );
             }
         }
@@ -647,10 +938,107 @@ fn handle_prompt(
 
 #[cfg(test)]
 mod tests {
-    use super::RPC_PROTOCOL_VERSION;
+    use super::*;
 
     #[test]
     fn rpc_protocol_version_matches_ts() {
         assert_eq!(RPC_PROTOCOL_VERSION, 1);
+    }
+
+    #[test]
+    fn rpc_recovers_cleanly_from_poisoned_mutexes() {
+        let ws = std::env::temp_dir().join(format!("champ-rpc-poison-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&ws);
+        std::fs::create_dir_all(&ws).unwrap();
+
+        let rt = Arc::new(tokio::runtime::Runtime::new().unwrap());
+        let ep = llm::LlmEndpoint {
+            id: "test".into(),
+            name: "test".into(),
+            kind: llm::ProviderKind::Ollama,
+            base_url: "http://127.0.0.1:11434".into(),
+            model: "llama3.2".into(),
+            api_key: None,
+            capabilities: llm::detect_capabilities(llm::ProviderKind::Ollama, "llama3.2", None),
+        };
+        let ctx = rt.block_on(AgentRuntimeContext::new(&ws, ep, false, false));
+        let runtime = Arc::new(RpcRuntime {
+            rt: Arc::clone(&rt),
+            ctx: Arc::new(tokio::sync::Mutex::new(ctx)),
+            snapshot: Mutex::new(RpcSnapshot {
+                model: "llama3.2".into(),
+                provider: "ollama".into(),
+                tools: Vec::new(),
+                mcp_servers: json!([]),
+                lsp_servers: json!([]),
+            }),
+            abort: Arc::new(AtomicBool::new(true)),
+            busy: Mutex::new(true),
+            mode: Mutex::new("agent".into()),
+            session_id: Mutex::new(Some("s-poison".into())),
+            approval: Mutex::new(None),
+            worker: Mutex::new(None),
+            writer: Mutex::new(Box::new(Vec::<u8>::new())),
+        });
+
+        let r1 = Arc::clone(&runtime);
+        let _ = std::thread::spawn(move || {
+            let _g = r1.busy.lock().unwrap();
+            panic!("poison busy");
+        })
+        .join();
+        let r2 = Arc::clone(&runtime);
+        let _ = std::thread::spawn(move || {
+            let _g = r2.snapshot.lock().unwrap();
+            panic!("poison snapshot");
+        })
+        .join();
+        let r3 = Arc::clone(&runtime);
+        let _ = std::thread::spawn(move || {
+            let _g = r3.mode.lock().unwrap();
+            panic!("poison mode");
+        })
+        .join();
+        let r4 = Arc::clone(&runtime);
+        let _ = std::thread::spawn(move || {
+            let _g = r4.approval.lock().unwrap();
+            panic!("poison approval");
+        })
+        .join();
+        let r5 = Arc::clone(&runtime);
+        let _ = std::thread::spawn(move || {
+            let _g = r5.writer.lock().unwrap();
+            panic!("poison writer");
+        })
+        .join();
+
+        assert!(runtime.busy.is_poisoned());
+        assert!(runtime.snapshot.is_poisoned());
+        assert!(runtime.mode.is_poisoned());
+        assert!(runtime.approval.is_poisoned());
+        assert!(runtime.writer.is_poisoned());
+
+        {
+            let _guard = BusyResetGuard {
+                st: Arc::clone(&runtime),
+            };
+        }
+        assert!(!*runtime.busy.lock().unwrap_or_else(|e| e.into_inner()));
+        assert!(!runtime.abort.load(Ordering::SeqCst));
+
+        let state = runtime.get_state(&ws);
+        assert_eq!(state["busy"], false);
+        assert_eq!(state["aborting"], false);
+        assert_eq!(state["model"], "llama3.2");
+
+        handle_abort(Arc::clone(&runtime), Some(json!(1)));
+        handle_set_mode(Arc::clone(&runtime), Some(json!(2)), &json!({"mode": "autonomous"}));
+        handle_approve_tool(
+            Arc::clone(&runtime),
+            Some(json!(3)),
+            &json!({"approved": true}),
+        );
+
+        let _ = std::fs::remove_dir_all(&ws);
     }
 }

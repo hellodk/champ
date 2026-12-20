@@ -31,6 +31,35 @@ pub const SENSITIVE_ENV_VARS: &[&str] = &[
     "NPM_TOKEN",
 ];
 
+pub const SAFE_SUBPROCESS_ENV_KEYS: &[&str] = &[
+    "PATH",
+    "HOME",
+    "USER",
+    "LOGNAME",
+    "SHELL",
+    "LANG",
+    "LC_ALL",
+    "LC_CTYPE",
+    "TERM",
+    "COLORTERM",
+    "TMPDIR",
+    "TEMP",
+    "TMP",
+    "XDG_CONFIG_HOME",
+    "XDG_CACHE_HOME",
+    "XDG_DATA_HOME",
+    "XDG_RUNTIME_DIR",
+    "NODE_EXTRA_CA_CERTS",
+    "SSL_CERT_FILE",
+    "SSL_CERT_DIR",
+    "SYSTEMROOT",
+    "COMSPEC",
+    "PATHEXT",
+    "USERPROFILE",
+    "APPDATA",
+    "LOCALAPPDATA",
+];
+
 fn trust_store_path_with_home(home_override: Option<&Path>) -> PathBuf {
     home_override
         .map(|p| p.to_path_buf())
@@ -90,8 +119,79 @@ pub fn trust_workspace(workspace: &Path) -> Result<(), String> {
     write_atomic_secure(&path, json.as_bytes(), true)
 }
 
+fn extract_env_refs_from_value(val: &Value, out: &mut HashSet<String>) {
+    match val {
+        Value::String(s) => {
+            let trimmed = s.trim();
+            if let Some(var) = trimmed.strip_prefix("env:") {
+                let name = var.trim();
+                if !name.is_empty() {
+                    out.insert(name.to_string());
+                }
+            }
+            let mut rest = trimmed;
+            while let Some(start) = rest.find("${env:") {
+                let after = &rest[start + 6..];
+                if let Some(end) = after.find('}') {
+                    let name = after[..end].trim();
+                    if !name.is_empty() {
+                        out.insert(name.to_string());
+                    }
+                    rest = &after[end + 1..];
+                } else {
+                    break;
+                }
+            }
+        }
+        Value::Array(arr) => {
+            for item in arr {
+                extract_env_refs_from_value(item, out);
+            }
+        }
+        Value::Object(map) => {
+            if map.get("kind").and_then(|v| v.as_str()) == Some("env") {
+                if let Some(name) = map
+                    .get("envVar")
+                    .or_else(|| map.get("name"))
+                    .and_then(|v| v.as_str())
+                {
+                    let trimmed = name.trim();
+                    if !trimmed.is_empty() {
+                        out.insert(trimmed.to_string());
+                    }
+                }
+            }
+            for v in map.values() {
+                extract_env_refs_from_value(v, out);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn configured_secret_env_vars() -> HashSet<String> {
+    let mut vars = HashSet::new();
+    let home = champ_home().join(".champ");
+    for path in [home.join("providers.json"), home.join("mcp.json")] {
+        if let Ok(raw) = fs::read_to_string(&path) {
+            if let Ok(val) = serde_json::from_str::<Value>(&raw) {
+                extract_env_refs_from_value(&val, &mut vars);
+            }
+        }
+    }
+    if let Ok(raw) = fs::read_to_string(crate::config_cmd::config_path()) {
+        if let Ok(val) = serde_yaml::from_str::<Value>(&raw) {
+            extract_env_refs_from_value(&val, &mut vars);
+        }
+    }
+    vars
+}
+
 pub fn strip_sensitive_env_std(cmd: &mut std::process::Command) {
     for var in SENSITIVE_ENV_VARS {
+        cmd.env_remove(var);
+    }
+    for var in configured_secret_env_vars() {
         cmd.env_remove(var);
     }
 }
@@ -99,6 +199,35 @@ pub fn strip_sensitive_env_std(cmd: &mut std::process::Command) {
 pub fn strip_sensitive_env_tokio(cmd: &mut tokio::process::Command) {
     for var in SENSITIVE_ENV_VARS {
         cmd.env_remove(var);
+    }
+    for var in configured_secret_env_vars() {
+        cmd.env_remove(var);
+    }
+}
+
+/// Apply an explicit safe-environment allowlist (matching MCP stdio isolation) for hook/plugin subprocesses.
+pub fn apply_safe_subprocess_env_std(cmd: &mut std::process::Command) {
+    cmd.env_clear();
+    let blocked = configured_secret_env_vars();
+    for key in SAFE_SUBPROCESS_ENV_KEYS {
+        if !SENSITIVE_ENV_VARS.contains(key) && !blocked.contains(*key) {
+            if let Ok(val) = std::env::var(key) {
+                cmd.env(key, val);
+            }
+        }
+    }
+}
+
+/// Apply an explicit safe-environment allowlist (matching MCP stdio isolation) for hook/plugin subprocesses.
+pub fn apply_safe_subprocess_env_tokio(cmd: &mut tokio::process::Command) {
+    cmd.env_clear();
+    let blocked = configured_secret_env_vars();
+    for key in SAFE_SUBPROCESS_ENV_KEYS {
+        if !SENSITIVE_ENV_VARS.contains(key) && !blocked.contains(*key) {
+            if let Ok(val) = std::env::var(key) {
+                cmd.env(key, val);
+            }
+        }
     }
 }
 
@@ -115,12 +244,88 @@ pub fn random_hex(num_bytes: usize) -> String {
     format!("{nanos:032x}")
 }
 
+fn check_no_symlink_components_under(root: &Path, dest: &Path) -> Result<(), String> {
+    let rel = dest
+        .strip_prefix(root)
+        .map_err(|_| format!("refusing write outside root: {}", dest.display()))?;
+    if root.file_name().and_then(|n| n.to_str()) == Some(".champ") {
+        if let Ok(meta) = fs::symlink_metadata(root) {
+            if meta.file_type().is_symlink() {
+                return Err(format!("refusing to write through symlink: {}", root.display()));
+            }
+        }
+    }
+    let mut cur = root.to_path_buf();
+    for comp in rel.components() {
+        if matches!(comp, std::path::Component::ParentDir) {
+            return Err(format!(
+                "refusing parent-dir traversal under root: {}",
+                dest.display()
+            ));
+        }
+        cur.push(comp);
+        if let Ok(meta) = fs::symlink_metadata(&cur) {
+            if meta.file_type().is_symlink() {
+                return Err(format!("refusing to write through symlink: {}", cur.display()));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn check_champ_ancestors_no_symlink(dest: &Path) -> Result<(), String> {
+    let mut walk = Vec::new();
+    let mut cur = Some(dest);
+    while let Some(p) = cur {
+        walk.push(p);
+        if p.file_name().and_then(|n| n.to_str()) == Some(".champ") {
+            break;
+        }
+        cur = p.parent();
+    }
+    if walk
+        .last()
+        .is_some_and(|p| p.file_name().and_then(|n| n.to_str()) == Some(".champ"))
+    {
+        for p in walk.into_iter().rev() {
+            if let Ok(meta) = fs::symlink_metadata(p) {
+                if meta.file_type().is_symlink() {
+                    return Err(format!("refusing to write through symlink: {}", p.display()));
+                }
+            }
+        }
+    } else if let Some(parent) = dest.parent() {
+        if let Ok(meta) = fs::symlink_metadata(parent) {
+            if meta.file_type().is_symlink() {
+                return Err(format!(
+                    "refusing to write into symlinked directory: {}",
+                    parent.display()
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+pub fn write_atomic_secure_bytes_under(
+    root: &Path,
+    dest: &Path,
+    data: &[u8],
+    secret: bool,
+) -> Result<(), String> {
+    check_no_symlink_components_under(root, dest)?;
+    write_atomic_secure(dest, data, secret)
+}
+
 pub fn write_atomic_secure(dest: &Path, data: &[u8], secret: bool) -> Result<(), String> {
+    #[cfg(not(unix))]
+    let _ = secret;
     if let Ok(meta) = fs::symlink_metadata(dest) {
         if meta.file_type().is_symlink() {
             return Err(format!("refusing to write through symlink: {}", dest.display()));
         }
     }
+    check_champ_ancestors_no_symlink(dest)?;
     if let Some(parent) = dest.parent() {
         fs::create_dir_all(parent).map_err(|e| e.to_string())?;
     }
@@ -156,28 +361,75 @@ pub fn write_atomic_secure(dest: &Path, data: &[u8], secret: bool) -> Result<(),
     Ok(())
 }
 
-pub fn append_line_no_symlink(path: &Path, line: &str) -> Result<(), String> {
-    if let Some(parent) = path.parent() {
-        if let Ok(meta) = fs::symlink_metadata(parent) {
+fn check_all_ancestors_no_symlink(dest: &Path) -> Result<(), String> {
+    let stop_temp = std::env::temp_dir();
+    let stop_home = std::env::var_os("HOME")
+        .or_else(|| std::env::var_os("USERPROFILE"))
+        .map(PathBuf::from);
+    let mut cur = Some(dest);
+    while let Some(p) = cur {
+        if p == stop_temp.as_path()
+            || stop_home.as_deref() == Some(p)
+            || p.parent().is_none()
+        {
+            break;
+        }
+        if let Ok(meta) = fs::symlink_metadata(p) {
             if meta.file_type().is_symlink() {
-                return Err("refusing to write into symlinked directory".into());
+                return Err(format!("refusing to write through symlink: {}", p.display()));
             }
         }
+        cur = p.parent();
+    }
+    Ok(())
+}
+
+fn open_file_no_symlink(path: &Path, opts: &mut OpenOptions) -> Result<fs::File, String> {
+    if let Some(parent) = path.parent() {
         fs::create_dir_all(parent).map_err(|e| e.to_string())?;
     }
     if let Ok(meta) = fs::symlink_metadata(path) {
         if meta.file_type().is_symlink() {
-            return Err("refusing to append to symlink".into());
+            return Err(format!("refusing to open symlink: {}", path.display()));
         }
     }
-    let mut opts = OpenOptions::new();
-    opts.create(true).append(true);
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
         opts.custom_flags(libc_o_nofollow());
     }
-    let mut f = opts.open(path).map_err(|e| e.to_string())?;
+    opts.open(path).map_err(|e| e.to_string())
+}
+
+pub fn open_no_symlink_rw_under(root: &Path, path: &Path) -> Result<fs::File, String> {
+    check_no_symlink_components_under(root, path)?;
+    let mut opts = OpenOptions::new();
+    opts.create(true).read(true).write(true);
+    open_file_no_symlink(path, &mut opts)
+}
+
+pub fn append_line_no_symlink_under(root: &Path, path: &Path, line: &str) -> Result<(), String> {
+    check_no_symlink_components_under(root, path)?;
+    let mut opts = OpenOptions::new();
+    opts.create(true).append(true);
+    let mut f = open_file_no_symlink(path, &mut opts)?;
+    writeln!(f, "{line}").map_err(|e| e.to_string())
+}
+
+pub fn open_no_symlink_rw(path: &Path) -> Result<fs::File, String> {
+    check_champ_ancestors_no_symlink(path)?;
+    check_all_ancestors_no_symlink(path)?;
+    let mut opts = OpenOptions::new();
+    opts.create(true).read(true).write(true);
+    open_file_no_symlink(path, &mut opts)
+}
+
+pub fn append_line_no_symlink(path: &Path, line: &str) -> Result<(), String> {
+    check_champ_ancestors_no_symlink(path)?;
+    check_all_ancestors_no_symlink(path)?;
+    let mut opts = OpenOptions::new();
+    opts.create(true).append(true);
+    let mut f = open_file_no_symlink(path, &mut opts)?;
     writeln!(f, "{line}").map_err(|e| e.to_string())
 }
 
@@ -316,7 +568,7 @@ pub fn constant_time_eq_secret(a: &str, b: &str) -> bool {
     // Compare SHA-256 digests so comparison timing is independent of secret length.
     let da = sha256_bytes(a.as_bytes());
     let db = sha256_bytes(b.as_bytes());
-    let mut diff = (a.len() ^ b.len()) as u8;
+    let mut diff = (a.len() != b.len()) as u8;
     for i in 0..32 {
         diff |= da[i] ^ db[i];
     }

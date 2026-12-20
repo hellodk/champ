@@ -1,0 +1,36 @@
+version: 2
+updates:
+  - package-ecosystem: "github-actions"
+    directory: "/"
+    schedule:
+      interval: "weekly"
+      day: "monday"
+    groups:
+      github-actions:
+        patterns:
+          - "*"
+    commit-message:
+      prefix: "chore(ci)"
+
+  - package-ecosystem: "npm"
+    directory: "/"
+    schedule:
+      interval: "weekly"
+      day: "monday"
+    open-pull-requests-limit: 5
+    ignore:
+      # @types/vscode must remain aligned with package.json engines.vscode (^1.95.0)
+      # or `vsce package` fails during release builds.
+      - dependency-name: "@types/vscode"
+    groups:
+      dev-dependencies-minor-patch:
+        dependency-type: "development"
+        update-types:
+          - "minor"
+          - "patch"
+      prod-dependencies-patch:
+        dependency-type: "production"
+        update-types:
+          - "patch"
+    commit-message:
+      prefix: "chore(deps)"

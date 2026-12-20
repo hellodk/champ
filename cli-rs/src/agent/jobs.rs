@@ -27,6 +27,7 @@ pub struct JobSnapshot {
 
 struct JobEntry {
     id: String,
+    seq: u64,
     workspace: PathBuf,
     command: String,
     status: String,
@@ -35,6 +36,7 @@ struct JobEntry {
     started_at: u64,
     log: Vec<u8>,
     truncated: bool,
+    kill_requested: bool,
     kill_tx: Option<tokio::sync::oneshot::Sender<()>>,
 }
 
@@ -86,21 +88,24 @@ impl JobManager {
         workspace: &Path,
         command: &str,
     ) -> Result<JobSnapshot, String> {
-        let mut cmd = build_shell_command(workspace, command);
+        let canon_ws = canonical_workspace(workspace);
+        let mut cmd = build_shell_command(&canon_ws, command)?;
         cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
         let mut child = cmd.spawn().map_err(|e| format!("failed to spawn job: {e}"))?;
         let pid = child.id();
 
-        let id = {
+        let seq_num = {
             let mut s = self.seq.lock().expect("seq lock");
             *s += 1;
-            format!("job-{}-{}", now_secs(), *s)
+            *s
         };
+        let id = format!("job-{}-{}", now_secs(), seq_num);
         let (kill_tx, mut kill_rx) = tokio::sync::oneshot::channel::<()>();
 
         let entry = JobEntry {
             id: id.clone(),
-            workspace: workspace.to_path_buf(),
+            seq: seq_num,
+            workspace: canon_ws,
             command: command.to_string(),
             status: "running".into(),
             pid,
@@ -108,12 +113,14 @@ impl JobManager {
             started_at: now_secs(),
             log: Vec::new(),
             truncated: false,
+            kill_requested: false,
             kill_tx: Some(kill_tx),
         };
         let snap = entry.snapshot();
         {
             let mut map = self.jobs.lock().expect("jobs lock");
             map.insert(id.clone(), entry);
+            prune_completed_locked(&mut map);
         }
 
         let stdout = child.stdout.take();
@@ -154,18 +161,10 @@ impl JobManager {
         let mgr_wait = Arc::clone(self);
         let id_wait = id.clone();
         tokio::spawn(async move {
-            let killed = tokio::select! {
-                res = child.wait() => {
-                    let code = res.ok().and_then(|s| s.code());
-                    let mut map = mgr_wait.jobs.lock().expect("jobs lock");
-                    if let Some(j) = map.get_mut(&id_wait) {
-                        j.exit_code = code;
-                        j.status = if code == Some(0) { "completed" } else { "failed" }.into();
-                        j.kill_tx = None;
-                    }
-                    false
-                }
+            tokio::select! {
+                biased;
                 _ = &mut kill_rx => {
+                    terminate_process_group(pid);
                     let _ = child.kill().await;
                     let code = child.wait().await.ok().and_then(|s| s.code());
                     let mut map = mgr_wait.jobs.lock().expect("jobs lock");
@@ -174,20 +173,37 @@ impl JobManager {
                         j.status = "killed".into();
                         j.kill_tx = None;
                     }
-                    true
+                    prune_completed_locked(&mut map);
                 }
-            };
-            let _ = killed;
+                res = child.wait() => {
+                    let code = res.ok().and_then(|s| s.code());
+                    let mut map = mgr_wait.jobs.lock().expect("jobs lock");
+                    if let Some(j) = map.get_mut(&id_wait) {
+                        j.exit_code = code;
+                        j.status = if j.kill_requested {
+                            "killed"
+                        } else if code == Some(0) {
+                            "completed"
+                        } else {
+                            "failed"
+                        }
+                        .into();
+                        j.kill_tx = None;
+                    }
+                    prune_completed_locked(&mut map);
+                }
+            }
         });
 
         Ok(snap)
     }
 
     pub fn list(&self, workspace: Option<&Path>) -> Vec<JobSnapshot> {
+        let canon = workspace.map(canonical_workspace);
         let map = self.jobs.lock().expect("jobs lock");
         let mut out: Vec<JobSnapshot> = map
             .values()
-            .filter(|j| workspace.is_none_or(|ws| j.workspace == ws))
+            .filter(|j| canon.as_ref().is_none_or(|ws| j.workspace == *ws))
             .map(|j| j.snapshot())
             .collect();
         out.sort_by(|a, b| a.started_at.cmp(&b.started_at).then(a.id.cmp(&b.id)));
@@ -200,9 +216,31 @@ impl JobManager {
         tail_lines: Option<usize>,
         offset_bytes: Option<usize>,
     ) -> Result<(JobSnapshot, String), String> {
+        self.read_scoped(None, id, tail_lines, offset_bytes)
+    }
+
+    pub fn read_in_workspace(
+        &self,
+        workspace: &Path,
+        id: &str,
+        tail_lines: Option<usize>,
+        offset_bytes: Option<usize>,
+    ) -> Result<(JobSnapshot, String), String> {
+        let canon = canonical_workspace(workspace);
+        self.read_scoped(Some(&canon), id, tail_lines, offset_bytes)
+    }
+
+    fn read_scoped(
+        &self,
+        workspace: Option<&Path>,
+        id: &str,
+        tail_lines: Option<usize>,
+        offset_bytes: Option<usize>,
+    ) -> Result<(JobSnapshot, String), String> {
         let map = self.jobs.lock().expect("jobs lock");
         let entry = map
             .get(id)
+            .filter(|e| workspace.is_none_or(|ws| e.workspace == ws))
             .ok_or_else(|| format!("unknown background job: {id}"))?;
         let slice = match offset_bytes {
             Some(off) if off < entry.log.len() => &entry.log[off..],
@@ -222,29 +260,33 @@ impl JobManager {
     }
 
     pub fn kill(&self, id: &str) -> Result<JobSnapshot, String> {
+        self.kill_scoped(None, id)
+    }
+
+    pub fn kill_in_workspace(&self, workspace: &Path, id: &str) -> Result<JobSnapshot, String> {
+        let canon = canonical_workspace(workspace);
+        self.kill_scoped(Some(&canon), id)
+    }
+
+    fn kill_scoped(&self, workspace: Option<&Path>, id: &str) -> Result<JobSnapshot, String> {
         let mut map = self.jobs.lock().expect("jobs lock");
         let entry = map
             .get_mut(id)
+            .filter(|e| workspace.is_none_or(|ws| e.workspace == ws))
             .ok_or_else(|| format!("unknown background job: {id}"))?;
-        if let Some(tx) = entry.kill_tx.take() {
-            terminate_process_group(entry.pid);
-            let _ = tx.send(());
-            entry.status = "killing".into();
-        }
-        Ok(entry.snapshot())
+        request_kill_entry(entry);
+        let snap = entry.snapshot();
+        prune_completed_locked(&mut map);
+        Ok(snap)
     }
 
     pub fn kill_workspace(&self, workspace: &Path) -> usize {
+        let canon = canonical_workspace(workspace);
         let mut map = self.jobs.lock().expect("jobs lock");
         let mut count = 0usize;
         for entry in map.values_mut() {
-            if entry.workspace == workspace {
-                if let Some(tx) = entry.kill_tx.take() {
-                    terminate_process_group(entry.pid);
-                    let _ = tx.send(());
-                    entry.status = "killing".into();
-                    count += 1;
-                }
+            if entry.workspace == canon && request_kill_entry(entry) {
+                count += 1;
             }
         }
         prune_completed_locked(&mut map);
@@ -255,10 +297,7 @@ impl JobManager {
         let mut map = self.jobs.lock().expect("jobs lock");
         let mut count = 0usize;
         for entry in map.values_mut() {
-            if let Some(tx) = entry.kill_tx.take() {
-                terminate_process_group(entry.pid);
-                let _ = tx.send(());
-                entry.status = "killing".into();
+            if request_kill_entry(entry) {
                 count += 1;
             }
         }
@@ -267,19 +306,45 @@ impl JobManager {
     }
 }
 
+impl Default for JobManager {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+fn request_kill_entry(entry: &mut JobEntry) -> bool {
+    if let Some(tx) = entry.kill_tx.take() {
+        entry.kill_requested = true;
+        entry.status = "killing".into();
+        let _ = tx.send(());
+        terminate_process_group(entry.pid);
+        true
+    } else {
+        false
+    }
+}
+
+fn canonical_workspace(workspace: &Path) -> PathBuf {
+    workspace
+        .canonicalize()
+        .unwrap_or_else(|_| workspace.to_path_buf())
+}
+
 fn prune_completed_locked(map: &mut HashMap<String, JobEntry>) {
-    let completed: Vec<(u64, String)> = map
+    let completed: Vec<(u64, u64, String)> = map
         .iter()
-        .filter(|(_, e)| e.kill_tx.is_none() && e.status != "running")
-        .map(|(k, e)| (e.started_at, k.clone()))
+        .filter(|(_, e)| {
+            e.kill_tx.is_none() && matches!(e.status.as_str(), "completed" | "failed" | "killed")
+        })
+        .map(|(k, e)| (e.started_at, e.seq, k.clone()))
         .collect();
     if completed.len() <= MAX_COMPLETED_JOBS {
         return;
     }
     let mut sorted = completed;
-    sorted.sort_by(|a, b| a.0.cmp(&b.0).then(a.1.cmp(&b.1)));
+    sorted.sort();
     let excess = sorted.len() - MAX_COMPLETED_JOBS;
-    for (_, id) in sorted.into_iter().take(excess) {
+    for (_, _, id) in sorted.into_iter().take(excess) {
         map.remove(&id);
     }
 }
@@ -299,7 +364,128 @@ fn terminate_process_group(pid: Option<u32>) {
     let _ = pid;
 }
 
-pub fn build_shell_command(workspace: &Path, command: &str) -> tokio::process::Command {
+pub fn os_isolation_required() -> bool {
+    std::env::var("CHAMP_REQUIRE_OS_ISOLATION")
+        .ok()
+        .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+}
+
+#[cfg(target_os = "linux")]
+fn configured_bwrap_bin() -> String {
+    std::env::var("CHAMP_BWRAP_BIN")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| "bwrap".to_string())
+}
+
+pub fn probe_bwrap_isolation() -> Result<String, String> {
+    #[cfg(not(target_os = "linux"))]
+    {
+        return Err(format!(
+            "bubblewrap (bwrap) is only supported on Linux (host OS: {}); unset CHAMP_REQUIRE_OS_ISOLATION or run on Linux",
+            std::env::consts::OS
+        ));
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let bwrap_bin = configured_bwrap_bin();
+        let out = std::process::Command::new(&bwrap_bin)
+            .arg("--version")
+            .output()
+            .map_err(|e| {
+                format!(
+                    "`{bwrap_bin}` unavailable ({e}). Install bubblewrap (`sudo apt install bubblewrap` or `sudo dnf install bubblewrap`) or unset CHAMP_REQUIRE_OS_ISOLATION"
+                )
+            })?;
+        if !out.status.success() {
+            return Err(format!(
+                "`{bwrap_bin} --version` failed with status {}. Install bubblewrap (`sudo apt install bubblewrap`)",
+                out.status
+            ));
+        }
+        let ver = String::from_utf8_lossy(&out.stdout).trim().to_string();
+        if !ver.to_ascii_lowercase().contains("bubblewrap") {
+            return Err(format!(
+                "`{bwrap_bin} --version` did not identify bubblewrap (got `{ver}`)"
+            ));
+        }
+        Ok(ver)
+    }
+}
+
+pub fn probe_bwrap_runtime_sandbox() -> Result<String, String> {
+    let ver = probe_bwrap_isolation()?;
+    #[cfg(target_os = "linux")]
+    {
+        let bwrap_bin = configured_bwrap_bin();
+        let mut cmd = std::process::Command::new(&bwrap_bin);
+        cmd.args(["--unshare-all", "--die-with-parent", "--new-session"]);
+        for ro in ["/usr", "/bin", "/lib", "/lib64", "/sbin"] {
+            if Path::new(ro).exists() {
+                cmd.args(["--ro-bind", ro, ro]);
+            }
+        }
+        cmd.args(["--dev", "/dev", "--proc", "/proc", "--tmpfs", "/tmp", "--", "true"]);
+        let out = cmd.output().map_err(|e| format!("{ver}: runtime probe failed ({e})"))?;
+        if !out.status.success() {
+            let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
+            return Err(format!(
+                "{ver} installed, but namespace sandbox failed ({err}). Enable unprivileged user namespaces or configure AppArmor for bwrap"
+            ));
+        }
+    }
+    Ok(ver)
+}
+
+pub fn build_shell_command(
+    workspace: &Path,
+    command: &str,
+) -> Result<tokio::process::Command, String> {
+    let canon_ws = canonical_workspace(workspace);
+    if os_isolation_required() {
+        let _ver = probe_bwrap_isolation().map_err(|reason| {
+            format!("OS isolation required (CHAMP_REQUIRE_OS_ISOLATION=1), failing closed: {reason}")
+        })?;
+        #[cfg(target_os = "linux")]
+        {
+            let bwrap_bin = configured_bwrap_bin();
+            let mut cmd = tokio::process::Command::new(bwrap_bin);
+            cmd.args(["--unshare-all", "--die-with-parent", "--new-session"]);
+            if std::env::var("CHAMP_ISOLATION_ALLOW_NETWORK")
+                .ok()
+                .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+            {
+                cmd.arg("--share-net");
+            }
+            for ro in [
+                "/usr",
+                "/bin",
+                "/lib",
+                "/lib64",
+                "/sbin",
+                "/etc/ssl/certs",
+                "/etc/resolv.conf",
+            ] {
+                if Path::new(ro).exists() {
+                    cmd.args(["--ro-bind", ro, ro]);
+                }
+            }
+            cmd.args(["--dev", "/dev", "--proc", "/proc", "--tmpfs", "/tmp"]);
+            let ws_str = canon_ws.to_string_lossy().into_owned();
+            cmd.args(["--bind", &ws_str, &ws_str]);
+            cmd.args(["--chdir", &ws_str, "--", "sh", "-c", command]);
+            cmd.current_dir(&canon_ws).kill_on_drop(true);
+            unsafe {
+                cmd.pre_exec(|| {
+                    libc::setpgid(0, 0);
+                    Ok(())
+                });
+            }
+            crate::security::strip_sensitive_env_tokio(&mut cmd);
+            return Ok(cmd);
+        }
+    }
+
     #[cfg(windows)]
     let mut cmd = {
         let mut c = tokio::process::Command::new("cmd");
@@ -312,7 +498,7 @@ pub fn build_shell_command(workspace: &Path, command: &str) -> tokio::process::C
         c.arg("-c").arg(command);
         c
     };
-    cmd.current_dir(workspace).kill_on_drop(true);
+    cmd.current_dir(&canon_ws).kill_on_drop(true);
     #[cfg(unix)]
     unsafe {
         cmd.pre_exec(|| {
@@ -321,7 +507,7 @@ pub fn build_shell_command(workspace: &Path, command: &str) -> tokio::process::C
         });
     }
     crate::security::strip_sensitive_env_tokio(&mut cmd);
-    cmd
+    Ok(cmd)
 }
 
 fn now_secs() -> u64 {
@@ -335,14 +521,28 @@ fn now_secs() -> u64 {
 mod tests {
     use super::*;
 
+    async fn wait_for_job(
+        mgr: &JobManager,
+        id: &str,
+        predicate: impl Fn(&JobSnapshot) -> bool,
+    ) -> (JobSnapshot, String) {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        loop {
+            let pair = mgr.read(id, None, None).unwrap();
+            if predicate(&pair.0) || std::time::Instant::now() >= deadline {
+                return pair;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        }
+    }
+
     #[tokio::test]
     async fn runs_reads_and_completes_background_job() {
         let mgr = Arc::new(JobManager::new());
         let ws = std::env::temp_dir();
         let snap = mgr.start(&ws, "echo hello-bg && sleep 0.05").await.unwrap();
         assert!(snap.id.starts_with("job-"));
-        tokio::time::sleep(std::time::Duration::from_millis(250)).await;
-        let (latest, out) = mgr.read(&snap.id, None, None).unwrap();
+        let (latest, out) = wait_for_job(&mgr, &snap.id, |j| j.status != "running").await;
         assert_eq!(latest.status, "completed");
         assert!(out.contains("hello-bg"));
     }
@@ -354,9 +554,22 @@ mod tests {
         let snap = mgr.start(&ws, "sleep 30").await.unwrap();
         let killed = mgr.kill(&snap.id).unwrap();
         assert!(killed.status == "killing" || killed.status == "killed");
-        tokio::time::sleep(std::time::Duration::from_millis(150)).await;
-        let (after, _) = mgr.read(&snap.id, None, None).unwrap();
+        let (after, _) = wait_for_job(&mgr, &snap.id, |j| j.status == "killed").await;
         assert_eq!(after.status, "killed");
+    }
+
+    #[tokio::test]
+    async fn kill_workspace_terminates_active_jobs() {
+        let mgr = Arc::new(JobManager::new());
+        let ws = std::env::temp_dir().join(format!("champ-jobs-ws-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&ws);
+        let snap = mgr.start(&ws, "sleep 60").await.unwrap();
+        assert_eq!(snap.status, "running");
+        let killed = mgr.kill_workspace(&ws);
+        assert!(killed >= 1);
+        let (after, _) = wait_for_job(&mgr, &snap.id, |j| j.status == "killed").await;
+        assert_eq!(after.status, "killed");
+        let _ = std::fs::remove_dir_all(&ws);
     }
 
     #[tokio::test]
@@ -369,8 +582,10 @@ mod tests {
             .start(&ws, "python3 -c 'print(\"x\" * 700000)'")
             .await
             .unwrap();
-        tokio::time::sleep(std::time::Duration::from_millis(400)).await;
-        let (latest, text) = mgr.read(&flood_snap.id, None, None).unwrap();
+        let (latest, text) = wait_for_job(&mgr, &flood_snap.id, |j| {
+            j.truncated && j.status != "running"
+        })
+        .await;
         assert!(latest.truncated);
         assert!(latest.output_bytes <= MAX_LOG_BYTES);
         assert!(text.len() <= MAX_LOG_BYTES + 1);
@@ -383,9 +598,8 @@ mod tests {
         }
         let killed = mgr.kill_all();
         assert!(killed >= 5);
-        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
         for id in ids {
-            let (st, _) = mgr.read(&id, None, None).unwrap();
+            let (st, _) = wait_for_job(&mgr, &id, |j| j.status == "killed").await;
             assert_eq!(st.status, "killed");
         }
     }

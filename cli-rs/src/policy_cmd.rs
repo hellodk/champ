@@ -101,10 +101,7 @@ fn load_file(path: &Path, scope: &str, strict: bool) -> Result<PolicyLoad, Strin
 }
 
 fn home_dir() -> PathBuf {
-    std::env::var_os("HOME")
-        .or_else(|| std::env::var_os("USERPROFILE"))
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from("."))
+    crate::config_cmd::champ_home()
 }
 
 pub fn load_policy_layers_with_home(
@@ -391,8 +388,18 @@ fn lexical_normalize_path(raw: &str) -> String {
 fn normalize_policy_path(cwd: Option<&Path>, raw: &str) -> String {
     let trimmed = raw.trim();
     if let Some(ws) = cwd {
+        let ws_canon = ws.canonicalize().unwrap_or_else(|_| ws.to_path_buf());
         if let Ok(resolved) = crate::agent::tools::resolve_in_workspace_for_write(ws, trimmed) {
-            let ws_canon = ws.canonicalize().unwrap_or_else(|_| ws.to_path_buf());
+            if let Ok(rel) = resolved.strip_prefix(&ws_canon) {
+                let s = rel.to_string_lossy().replace('\\', "/");
+                if !s.is_empty() {
+                    return s;
+                }
+            }
+        }
+        // Fallback to canonical read resolution so `sub/../.env` and workspace symlinks
+        // still match `path` DENY/ASK rules for the underlying canonical workspace file.
+        if let Ok(resolved) = crate::agent::tools::resolve_in_workspace(ws, trimmed) {
             if let Ok(rel) = resolved.strip_prefix(&ws_canon) {
                 let s = rel.to_string_lossy().replace('\\', "/");
                 if !s.is_empty() {
@@ -451,14 +458,115 @@ pub fn evaluate_tool_call_in_workspace(
     worst_evaluation(&evals)
 }
 
+pub fn evaluate_effective_tool_policy(
+    layers: &PolicyLayers,
+    cwd: Option<&Path>,
+    tool_name: &str,
+    args: &serde_json::Value,
+    requires_approval: bool,
+    headless: bool,
+    auto_approve: bool,
+) -> PolicyEvaluation {
+    // Only treat headless as blocking ASK when auto_approve is false; `--yes` / autonomous
+    // may satisfy ASK rules while never overriding explicit DENY rules.
+    let effective_headless = headless && !auto_approve;
+    let eval = evaluate_tool_call_in_workspace(
+        layers,
+        cwd,
+        tool_name,
+        args,
+        requires_approval,
+        effective_headless,
+    );
+    if eval.decision == "ASK" && auto_approve {
+        PolicyEvaluation {
+            decision: "ALLOW".into(),
+            source: eval.source,
+            reason: format!("auto-approved ({})", eval.reason),
+        }
+    } else {
+        eval
+    }
+}
+
+/// Evaluate `path` policy for a candidate entry during `file_search`, `grep_search`, or `list_directory`.
+/// Returns `false` for `DENY` (always) and for `ASK` when not auto-approved.
+pub fn is_path_readable_under_policy(
+    layers: &PolicyLayers,
+    cwd: &Path,
+    rel_path: &str,
+    headless: bool,
+    auto_approve: bool,
+) -> bool {
+    let effective_headless = headless && !auto_approve;
+    let norm = normalize_policy_path(Some(cwd), rel_path);
+    let mut evals = vec![evaluate_one(layers, "path", &norm, false, effective_headless)];
+    if norm != rel_path {
+        evals.push(evaluate_one(
+            layers,
+            "path",
+            rel_path,
+            false,
+            effective_headless,
+        ));
+    }
+    let eval = worst_evaluation(&evals);
+    match eval.decision.as_str() {
+        "ALLOW" => true,
+        "ASK" => auto_approve,
+        _ => false,
+    }
+}
+
 pub fn tool_requires_approval(name: &str) -> bool {
     if name.starts_with("mcp_") || name == "delegate_task" {
         return true;
     }
-    if crate::lsp_manager::LspManager::is_lsp_tool(name)
+    if matches!(name, "todo_write" | "ask_user")
+        || crate::lsp_manager::LspManager::is_lsp_tool(name)
         || crate::agent::tools::is_read_only_tool(name)
     {
         return false;
+    }
+    true
+}
+
+/// Returns true only when an ASK decision can safely be cached per-tool for the session
+/// (never for managed rules or targeted shell/path/mcp rules).
+pub fn is_session_cacheable_ask(
+    layers: &PolicyLayers,
+    cwd: Option<&Path>,
+    tool_name: &str,
+    args: &serde_json::Value,
+    eval: &PolicyEvaluation,
+) -> bool {
+    if eval.source == "managed" {
+        return false;
+    }
+    if tool_name.starts_with("mcp_") {
+        let mcp_eval = evaluate_one(layers, "mcp", tool_name, false, false);
+        if mcp_eval.decision != "ALLOW" {
+            return false;
+        }
+    }
+    if tool_name == "run_terminal_cmd" {
+        if let Some(cmd) = args.get("command").and_then(|v| v.as_str()) {
+            let sh_eval = evaluate_one(layers, "shell", cmd, false, false);
+            if sh_eval.decision != "ALLOW" {
+                return false;
+            }
+        }
+    }
+    if let Some(path) = args.get("path").and_then(|v| v.as_str()) {
+        if !path.is_empty() {
+            let norm = normalize_policy_path(cwd, path);
+            if evaluate_one(layers, "path", &norm, false, false).decision != "ALLOW"
+                || (norm != path
+                    && evaluate_one(layers, "path", path, false, false).decision != "ALLOW")
+            {
+                return false;
+            }
+        }
     }
     true
 }
@@ -469,12 +577,19 @@ pub fn enforce_tool_policy(
     args: &serde_json::Value,
     headless: bool,
     auto_approve: bool,
-    mut approve: Option<&mut (dyn FnMut(&str) -> bool + Send)>,
+    mut approve: Option<&mut (dyn FnMut(&crate::agent::tool_preview::ApprovalRequest) -> bool + Send)>,
 ) -> Result<PolicyEvaluation, String> {
     let layers = load_policy_layers_struct(cwd, None)?;
     let requires = tool_requires_approval(tool_name);
-    let evaluation =
-        evaluate_tool_call_in_workspace(&layers, Some(cwd), tool_name, args, requires, headless);
+    let evaluation = evaluate_effective_tool_policy(
+        &layers,
+        Some(cwd),
+        tool_name,
+        args,
+        requires,
+        headless,
+        auto_approve,
+    );
     match evaluation.decision.as_str() {
         "ALLOW" => Ok(evaluation),
         "DENY" => Err(format!(
@@ -487,8 +602,20 @@ pub fn enforce_tool_policy(
             reason: "auto-approved (--yes)".into(),
         }),
         "ASK" => {
+            if headless {
+                return Err("policy: headless mode cannot request approval".into());
+            }
+            let preview = crate::agent::tool_preview::build_tool_preview(cwd, tool_name, args);
+            let cacheable = is_session_cacheable_ask(&layers, Some(cwd), tool_name, args, &evaluation);
+            let req = crate::agent::tool_preview::ApprovalRequest::new(
+                tool_name,
+                args,
+                &evaluation.reason,
+                preview,
+            )
+            .with_session_cache(cacheable);
             let approved = if let Some(cb) = approve.as_mut() {
-                cb(&format!("tool `{tool_name}` ({})", evaluation.reason))
+                cb(&req)
             } else {
                 eprint!("champ policy: approve tool `{tool_name}`? [y/N] ");
                 let mut line = String::new();

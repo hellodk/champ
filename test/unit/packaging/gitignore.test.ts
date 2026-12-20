@@ -13,7 +13,8 @@ describe("repository-local helper script ignore rule (#361)", () => {
     expect(rules).not.toContain("*.sh");
     expect(rules).toContain(".worktrees/");
     expect(rules).toContain("node_modules/");
-    expect(rules).toContain("/external-implementation/");
-    expect(rules).toContain("/external_implementation/");
+    expect(rules).toContain("deprecated/external-implementation/");
+    expect(rules).toContain("deprecated/external_implementation/");
+    expect(rules).toContain("/champ/");
   });
 });

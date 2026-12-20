@@ -119,6 +119,47 @@ fn cosine_similarity(a: &[f32], b: &[f32]) -> f32 {
     dot / (na.sqrt() * nb.sqrt())
 }
 
+fn should_skip_keyword_dir(path: &Path, workspace: &Path) -> bool {
+    if path == workspace {
+        return false;
+    }
+    if let Ok(rel) = path.strip_prefix(workspace) {
+        let rel_s = rel.to_string_lossy().replace('\\', "/");
+        if matches!(
+            rel_s.as_str(),
+            ".champ/sessions"
+                | ".champ/checkpoints"
+                | ".champ/worktrees"
+                | ".champ/logs"
+                | ".champ/jobs"
+        ) {
+            return true;
+        }
+    }
+    let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+        return false;
+    };
+    matches!(
+        name,
+        ".git" | "node_modules" | ".worktrees" | "target" | "dist" | ".next" | "__pycache__"
+    )
+}
+
+fn should_skip_keyword_file(path: &Path, workspace: &Path) -> bool {
+    let Ok(rel) = path.strip_prefix(workspace) else {
+        return false;
+    };
+    let rel_s = rel.to_string_lossy().replace('\\', "/");
+    if let Some(rest) = rel_s.strip_prefix(".champ/") {
+        if !rest.contains('/')
+            && (rest.ends_with(".json") || rest.ends_with(".jsonl") || rest.ends_with(".lock"))
+        {
+            return true;
+        }
+    }
+    false
+}
+
 fn keyword_hits(workspace: &Path, query: &str, top_k: usize) -> Vec<(String, u32, String, f32)> {
     let q = query.to_lowercase();
     let terms: Vec<&str> = q.split_whitespace().filter(|t| t.len() > 2).collect();
@@ -134,8 +175,9 @@ fn keyword_hits(workspace: &Path, query: &str, top_k: usize) -> Vec<(String, u32
         walkdir::WalkDir::new(workspace)
             .max_depth(8)
             .into_iter()
+            .filter_entry(|e| !e.file_type().is_dir() || !should_skip_keyword_dir(e.path(), workspace))
             .filter_map(|e| e.ok())
-            .filter(|e| e.file_type().is_file())
+            .filter(|e| e.file_type().is_file() && !should_skip_keyword_file(e.path(), workspace))
             .map(|e| e.path().to_path_buf())
             .collect()
     } else {
@@ -502,13 +544,22 @@ mod tests {
     }
 
     #[test]
-    fn keyword_hits_finds_terms() {
+    fn keyword_hits_finds_terms_and_ignores_git_node_modules_worktrees() {
         let dir = std::env::temp_dir().join(format!("champ-kw-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
-        fs::create_dir_all(&dir).unwrap();
+        fs::create_dir_all(dir.join(".git")).unwrap();
+        fs::create_dir_all(dir.join("node_modules/pkg")).unwrap();
+        fs::create_dir_all(dir.join(".worktrees/wt1")).unwrap();
+        fs::create_dir_all(dir.join(".champ/sessions")).unwrap();
         fs::write(dir.join("alpha.rs"), "fn authenticate_user() {}\n").unwrap();
-        let hits = keyword_hits(&dir, "authenticate", 5);
-        assert!(!hits.is_empty());
+        fs::write(dir.join(".git/config"), "authenticate_user\n").unwrap();
+        fs::write(dir.join("node_modules/pkg/index.js"), "authenticate_user\n").unwrap();
+        fs::write(dir.join(".worktrees/wt1/dup.rs"), "fn authenticate_user() {}\n").unwrap();
+        fs::write(dir.join(".champ/state.json"), "authenticate_user\n").unwrap();
+        fs::write(dir.join(".champ/sessions/s1.jsonl"), "authenticate_user\n").unwrap();
+        let hits = keyword_hits(&dir, "authenticate", 10);
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].0, "alpha.rs");
         let _ = fs::remove_dir_all(&dir);
     }
 }

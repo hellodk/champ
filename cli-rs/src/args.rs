@@ -91,6 +91,13 @@ pub enum ParseResult {
     Help,
     Version,
     Sessions { cwd: String },
+    SessionExport {
+        cwd: String,
+        id: String,
+        redact: bool,
+    },
+    SessionPrune { cwd: String },
+    RoutingExplain,
     ListSkills { cwd: String, no_skills: bool },
     Policy { cwd: String, command: PolicyCommand },
     Config { cwd: String, command: ConfigCommand },
@@ -118,6 +125,7 @@ fn flag_default(cwd: &str) -> Flags {
 const TOP_LEVEL_COMMANDS: &[&str] = &[
     "index", "doctor", "team", "board", "update", "browser", "provider", "models", "model",
     "config", "policy", "review", "setup", "mcp", "lsp", "plugin", "server", "connect",
+    "sessions", "routing",
 ];
 
 fn take_value(
@@ -308,10 +316,14 @@ fn parse_command(head: &str, positionals: &[String], flags: &Flags) -> ParseResu
             if flags.repl || flags.tui {
                 return ParseResult::Error("cannot combine team with --tui or --repl".to_string());
             }
-            let sub = positionals.get(1).map(|s| s.as_str());
+            let non_flag: Vec<&String> = positionals
+                .iter()
+                .filter(|a| !a.starts_with('-'))
+                .collect();
+            let sub = non_flag.get(1).map(|s| s.as_str());
             match sub {
                 Some("list") | Some("history") => {
-                    if positionals.len() > 2 {
+                    if non_flag.len() > 2 {
                         return ParseResult::Error(format!(
                             "unexpected arguments for \"team {}\"",
                             sub.unwrap()
@@ -319,14 +331,14 @@ fn parse_command(head: &str, positionals: &[String], flags: &Flags) -> ParseResu
                     }
                 }
                 Some("run") => {
-                    if positionals.len() < 4 {
+                    if non_flag.len() < 4 {
                         return ParseResult::Error(
                             "\"team run\" requires a team name and a task description".to_string(),
                         );
                     }
                 }
                 Some("resume") => {
-                    if positionals.len() != 3 {
+                    if non_flag.len() != 3 {
                         return ParseResult::Error(
                             "\"team resume\" requires a run id".to_string(),
                         );
@@ -348,6 +360,69 @@ fn parse_command(head: &str, positionals: &[String], flags: &Flags) -> ParseResu
                 cwd: flags.cwd.clone(),
                 argv: positionals.to_vec(),
                 yes: flags.yes,
+            }
+        }
+        "sessions" => {
+            let sub = positionals.get(1).map(|s| s.as_str());
+            match sub {
+                None if positionals.len() == 1 => ParseResult::Sessions {
+                    cwd: flags.cwd.clone(),
+                },
+                Some("export") => {
+                    let Some(id) = positionals.get(2) else {
+                        return ParseResult::Error(
+                            "\"sessions export\" requires a session id".to_string(),
+                        );
+                    };
+                    if positionals.len() > 3 {
+                        return ParseResult::Error(format!(
+                            "unexpected arguments for \"sessions export\": {}",
+                            positionals[3..].join(" ")
+                        ));
+                    }
+                    ParseResult::SessionExport {
+                        cwd: flags.cwd.clone(),
+                        id: id.clone(),
+                        redact: flags.redact,
+                    }
+                }
+                Some("prune") => {
+                    if positionals.len() > 2 {
+                        return ParseResult::Error(format!(
+                            "unexpected arguments for \"sessions prune\": {}",
+                            positionals[2..].join(" ")
+                        ));
+                    }
+                    ParseResult::SessionPrune {
+                        cwd: flags.cwd.clone(),
+                    }
+                }
+                Some(other) => ParseResult::Error(format!(
+                    "unknown sessions subcommand \"{other}\" (expected: export, prune)"
+                )),
+                None => ParseResult::Error(
+                    "expected \"sessions export <id>\" or \"sessions prune\"".to_string(),
+                ),
+            }
+        }
+        "routing" => {
+            let sub = positionals.get(1).map(|s| s.as_str());
+            match sub {
+                Some("explain") => {
+                    if positionals.len() > 2 {
+                        return ParseResult::Error(format!(
+                            "unexpected arguments for \"routing explain\": {}",
+                            positionals[2..].join(" ")
+                        ));
+                    }
+                    ParseResult::RoutingExplain
+                }
+                Some(other) => ParseResult::Error(format!(
+                    "unknown routing subcommand \"{other}\" (expected: explain)"
+                )),
+                None => ParseResult::Error(
+                    "unknown routing subcommand \"\" (expected: explain)".to_string(),
+                ),
             }
         }
         "review" => {
@@ -759,7 +834,8 @@ pub fn parse_args(argv: &[String], stdin_is_tty: bool, cwd: &str) -> ParseResult
                 }
             }
             "--status" | "--rebuild" | "--clear" | "--watch" | "--read-only" | "--explain"
-            | "--non-interactive" | "--interactive" => {
+            | "--non-interactive" | "--interactive" | "--apply-worktree-diff" | "--worktree"
+            | "--preserve-worktree" | "--no-worktree" | "--auto-approve" => {
                 // Subcommand-specific flags kept as positionals.
                 positionals.push(arg);
             }
@@ -1323,5 +1399,38 @@ mod tests {
             }
             other => panic!("expected run, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn parses_team_no_worktree_and_mcp_auto_approve() {
+        let r_run = parse_args(
+            &args(&["team", "run", "--no-worktree", "parallel", "fix bug"]),
+            true,
+            "/ws",
+        );
+        match r_run {
+            ParseResult::Team { argv, .. } => {
+                assert!(argv.iter().any(|a| a == "--no-worktree"));
+            }
+            other => panic!("expected team, got {other:?}"),
+        }
+
+        let r_resume = parse_args(
+            &args(&["team", "resume", "--no-worktree", "run_1"]),
+            true,
+            "/ws",
+        );
+        match r_resume {
+            ParseResult::Team { argv, .. } => {
+                assert!(argv.iter().any(|a| a == "--no-worktree"));
+            }
+            other => panic!("expected team, got {other:?}"),
+        }
+
+        let r_mcp = parse_args(&args(&["mcp", "serve", "--auto-approve"]), true, "/ws");
+        assert!(
+            matches!(r_mcp, ParseResult::DelegateTs { .. }),
+            "expected mcp delegate, got {r_mcp:?}"
+        );
     }
 }

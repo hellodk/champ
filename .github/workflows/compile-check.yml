@@ -1,0 +1,57 @@
+name: Bundle & Agent Config Check
+
+on:
+  workflow_dispatch:
+  pull_request:
+    branches: [master]
+
+permissions:
+  contents: read
+
+jobs:
+  bundle-and-agent-check:
+    name: Bundle & Agent Config
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: pnpm/action-setup@v6
+
+      - name: Use Node.js
+        uses: actions/setup-node@v7
+        with:
+          node-version-file: .nvmrc
+          cache: pnpm
+
+      - run: pnpm install --frozen-lockfile
+
+      - name: Verify full production compile
+        run: pnpm run compile
+
+      - name: Validate GitHub workflows and custom agent frontmatter
+        run: |
+          node -e '
+            const fs = require("fs");
+            const path = require("path");
+            const yaml = require("js-yaml");
+
+            for (const file of fs.readdirSync(".github/workflows")) {
+              if (!file.endsWith(".yml") && !file.endsWith(".yaml")) continue;
+              yaml.load(fs.readFileSync(path.join(".github/workflows", file), "utf8"));
+            }
+            yaml.load(fs.readFileSync(".github/dependabot.yml", "utf8"));
+
+            const agentsDir = ".github/agents";
+            if (fs.existsSync(agentsDir)) {
+              for (const file of fs.readdirSync(agentsDir)) {
+                if (!file.endsWith(".md")) continue;
+                const raw = fs.readFileSync(path.join(agentsDir, file), "utf8");
+                const match = raw.match(/^---\r?\n([\s\S]*?)\r?\n---/);
+                if (!match) throw new Error(`Missing YAML frontmatter in ${file}`);
+                const meta = yaml.load(match[1]);
+                if (!meta || !meta.name || !meta.description) {
+                  throw new Error(`Agent ${file} must define name and description`);
+                }
+              }
+            }
+          '

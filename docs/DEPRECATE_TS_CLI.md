@@ -13,7 +13,7 @@
 | config, policy, review, sessions, skills | Yes | Yes |
 | board list/add, team list | Yes | Yes |
 | write_file, edit_file, grep, docs, Jira/Confluence | Yes | Yes |
-| TUI / REPL | Yes (Ratatui TUI with streaming/modals; `CHAMP_DISABLE_RUST_TUI=1` for Ink via `champ-ts`) | Yes (Ink) |
+| TUI / REPL | Yes (Ratatui default on TTY; `CHAMP_USE_INK_TUI=1` or legacy `CHAMP_DISABLE_RUST_TUI=1` for Ink via `champ-ts`) | Yes (Ink) |
 | `champ --rpc` | Yes (prompt, abort, state, session, model/mode, compact, MCP/LSP, tools, approve) | Yes |
 | MCP client & server | Yes (stdio + HTTP + SSE gateway with SSRF guard + `champ mcp serve`) | Yes |
 | LSP tools in agent loop | Yes (native stdio JSON-RPC manager + `champ lsp` CLI) | Yes |
@@ -27,7 +27,7 @@
 ## TUI technology (today)
 
 - **[Ink](https://github.com/vadimdemedes/ink) 3.2** (React 18) in `src/tui/` — `champ-ts` / `--tui` on Node
-- **Rust preview TUI:** **[ratatui](https://ratatui.rs/)** in `cli-rs/src/tui_app.rs` — native `champ` on a TTY (disable with `CHAMP_DISABLE_RUST_TUI=1` to use Ink)
+- **Rust default TUI:** **[ratatui](https://ratatui.rs/)** in `cli-rs/src/tui_app.rs` — native `champ` on a TTY (Ink via `CHAMP_USE_INK_TUI=1` + `champ-ts`)
 
 ## Phases
 

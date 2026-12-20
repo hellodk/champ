@@ -139,3 +139,22 @@ OS isolation constrains **tool** subprocess I/O and network where supported; it 
 ### Observability artifacts
 
 `deploy/prometheus/rules.yml` is the portable alert rule set (Watchdog, `champ_up == 0`, error rate and p99 latency). `deploy/k8s/servicemonitor.yaml` and `deploy/k8s/prometheusrule.yaml` wrap the same rules for Prometheus Operator. All three use the `/metrics` names emitted by `MetricsCollector.toPrometheus()`; standalone and docker-compose deployments can scrape the same endpoint with a static target.
+
+---
+
+## Terminal QA (native Ratatui)
+
+Manual smoke checklist before a terminal milestone release:
+
+| Check | Pass criteria |
+|-------|----------------|
+| Approval diff | `edit_file` / `write_file` show green `+` and red `-` lines; warnings visible on delete |
+| Shell preview | `run_terminal_cmd` shows command, cwd, and isolation hint when bubblewrap is active |
+| Width | Usable at **80** columns (compact header) and **132** columns (context rail visible ≥100 cols) |
+| Tool cards | Collapsed family line in transcript; **Ctrl-E** expands latest card |
+| Sessions | **F6** picker resumes a session (**k** deletes file); `champ sessions export --redact <id>` prints scrubbed JSONL |
+| Jobs | **F7** lists background jobs; **x** kills selected job; exit TUI terminates workspace jobs |
+| Trust modals | **F9** audit tail, **F10** policy snapshot, **F12** doctor |
+| Routing | **F8** shows last routing decision; footer doctor dot matches LLM resolution |
+| First run | No providers → onboarding overlay; **F1** / Enter runs `champ setup --yes --ollama` |
+| Legacy TS fallback | `CHAMP_USE_TS_CLI=1` delegates to legacy `champ-ts` |

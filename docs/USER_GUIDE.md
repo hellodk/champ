@@ -1,5 +1,7 @@
 # Champ User Guide
 
+> **Canonical Guide:** The single consolidated User Guide & Reference now lives in **[../README.md](../README.md)**. This file is retained as a quick cross-reference.
+
 Complete guide for the **Champ VS Code extension** and the **headless `champ` CLI**. The **native Rust `champ` binary does not require Node.js** at runtime (including `champ index --rebuild` / `--watch`). Node.js 20+ is needed only for **`champ-ts`**, extension development, or building the VS Code extension from source. The VS Code extension needs VS Code 1.95+ (embedded Node). No root access is needed.
 
 **Installation (all paths):** [INSTALL.md](INSTALL.md).
@@ -40,7 +42,7 @@ CHAMP_RUST_ONLY=1 ./scripts/install-from-git.sh
 
 ### Optional TypeScript (`champ-ts`)
 
-Legacy Ink TUI only (`champ-ts`; native Rust TUI is `champ tui`):
+Legacy TypeScript / Ink fallback only (`champ-ts` or `CHAMP_USE_TS_CLI=1`; native Rust TUI is `champ --tui`):
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/hellodk/champ/master/scripts/install.sh | CHAMP_INSTALL_TS=1 bash
@@ -215,9 +217,9 @@ champ index --watch                        # rebuild when content hashes change
 
 Key flags: `--cwd <dir>`, `--provider <name>`, `--base-url <url>`, `--model <id>`, `--api-key <key>`, `--permission-profile <read-only|supervised|autonomous>`, `--max-iter <n>`, `--theme <dark|light>`, `--skill <name>`, `--file <path>`, `--list-skills`, `--no-skills`, `--embedding-model <id>`, `--embedding-provider <name>`, `-h`/`--help`, `-v`/`--version`.
 
-The TUI consolidates navigation into 4 primary tabs (`Chat`, `Tasks`, `Models`, `Settings`) with sub-views (`Chat`: Chat · Plan · Context · Usage · Review; `Tasks`: Tasks · Sessions; `Settings`: Models · Settings · MCP · Help). Press `Tab` to cycle primary tabs, `[` / `]` (or `Ctrl+Left` / `Ctrl+Right`, or `Ctrl+P` palette) to switch sub-views, `Esc` to return to Chat or dismiss completion, `Ctrl-C` to abort a turn or exit, and `A` on the Models screen to add an endpoint. On wide terminals (120+ columns, 28+ rows), a live right-side workspace context rail shows workspace, active model/provider, route, permission profile, context %, tasks, MCP health, and changed files; on narrower or shorter terminals it collapses cleanly while keeping details accessible via `Ctrl-E`. In Chat, typing `/` opens a command popup (`↑↓` select, `Tab`/`Enter` accept, `Esc` dismiss); `PgUp`/`PgDn` scroll lists and transcripts, `Ctrl-E` expands typed tool cards or latest activity groups, and `Up`/`Down` recall prompt history when the input is not empty. Settings actions: `Space`/`Enter`/`S` edit inline, `/` search, `A` toggle advanced keys, `I` open the config in `$EDITOR`, `V` validate, `D` diagnostics, `E` redacted export. Sessions: `↑↓`/`PgUp`/`PgDn` select, `Enter` resume. Review: `↑↓`/`PgUp`/`PgDn` select, `A` accept, `R` reject.
+The native Ratatui TUI exposes function-key and `Ctrl` overlays directly from the main chat view: `F1` Setup/Onboarding, `F2` / `Ctrl+P` Model picker, `F3` Settings, `F4` Integrations, `F5` Plan, `F6` Sessions, `F7` Jobs, `F8` Routing Explain, `F9` Audit, `F10` Policy, `F12` Doctor, `Ctrl+G` Workspace details, `Ctrl+E` Expand/collapse tool cards, `Ctrl+L` Clear transcript, `Tab` Accept slash/skill autocomplete, `PgUp`/`PgDn` (or `Ctrl+Up`/`Ctrl+Down`) Scroll transcript, `Esc` Dismiss modal/expanded tool, `Ctrl+C` Abort turn (or clear input; press when empty to quit), and `Ctrl+D` Exit. On wide terminals (`>=100` columns), a live right-side workspace context rail shows workspace, active model/provider, route, permission profile, context %, tasks, MCP health, and changed files; on narrower terminals it collapses cleanly while keeping details accessible via `Ctrl+G`.
 
-Drag inside the Session panel to select transcript text; releasing the drag copies the selection. `Ctrl+Shift+C` copies an active selection in terminals that pass the shortcut through; terminals that consume it can use copy-on-release. Copies go to the local clipboard helper (`pbcopy`, `wl-copy`, `xclip`) when one is available, and over OSC 52 (DCS-wrapped in tmux/screen) for SSH, tmux, screen or other remote sessions. Mouse capture is on by default (wheel scroll, drag-to-select transcript text, click the command popup near the bottom to run the highlighted slash command). Set `CHAMP_TUI_MOUSE=0` to disable it and keep the terminal’s native selection behavior.
+In Settings (`F3`), use `Up`/`Down`, `Enter`/`Space` to edit, `S` save, `R` reload, `Esc` close. In Sessions (`F6`), use `Up`/`Down`, `Enter` resume, `K` delete. In Jobs (`F7`), use `Up`/`Down`, `X` kill selected job.
 
 REPL and TUI commands: `/skills`, `/<skill> [args]`, `/session`, `/sessions`, `/checkpoint [label]`, `/compact`, `/help`, `/exit`. `/models` is an alias for `/model`. `champ review list` (or the TUI Review screen) inspects edits recorded after each turn; `accept` keeps them, `reject` restores the previous file contents.
 

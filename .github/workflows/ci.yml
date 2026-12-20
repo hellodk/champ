@@ -11,10 +11,10 @@ jobs:
     name: Lint
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: pnpm/action-setup@v4
+      - uses: actions/checkout@v7
+      - uses: pnpm/action-setup@v6
       - name: Use Node.js
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@v7
         with:
           node-version-file: .nvmrc
           cache: pnpm
@@ -25,15 +25,20 @@ jobs:
     name: Type Check
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: pnpm/action-setup@v4
+      - uses: actions/checkout@v7
+      - uses: pnpm/action-setup@v6
       - name: Use Node.js
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@v7
         with:
           node-version-file: .nvmrc
           cache: pnpm
       - run: pnpm install --frozen-lockfile
       - run: pnpm run check-types
+      - name: Verify VSIX packaging
+        run: |
+          pnpm run compile
+          pnpm exec vsce package --no-dependencies --out /tmp/champ-ci-verify.vsix
+          rm -f /tmp/champ-ci-verify.vsix
 
   unit-tests:
     name: Unit Tests (${{ matrix.os }})
@@ -43,10 +48,10 @@ jobs:
       matrix:
         os: [ubuntu-latest, macos-latest, windows-latest]
     steps:
-      - uses: actions/checkout@v4
-      - uses: pnpm/action-setup@v4
+      - uses: actions/checkout@v7
+      - uses: pnpm/action-setup@v6
       - name: Use Node.js
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@v7
         with:
           node-version-file: .nvmrc
           cache: pnpm
@@ -62,10 +67,10 @@ jobs:
       matrix:
         os: [ubuntu-latest, windows-latest]
     steps:
-      - uses: actions/checkout@v4
-      - uses: pnpm/action-setup@v4
+      - uses: actions/checkout@v7
+      - uses: pnpm/action-setup@v6
       - name: Use Node.js
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@v7
         with:
           node-version-file: .nvmrc
           cache: pnpm
@@ -93,10 +98,10 @@ jobs:
       matrix:
         os: [ubuntu-latest, macos-latest, windows-latest]
     steps:
-      - uses: actions/checkout@v4
-      - uses: pnpm/action-setup@v4
+      - uses: actions/checkout@v7
+      - uses: pnpm/action-setup@v6
       - name: Use Node.js
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@v7
         with:
           node-version-file: .nvmrc
           cache: pnpm
@@ -127,10 +132,10 @@ jobs:
     name: Supply Chain
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: pnpm/action-setup@v4
+      - uses: actions/checkout@v7
+      - uses: pnpm/action-setup@v6
       - name: Use Node.js
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@v7
         with:
           node-version-file: .nvmrc
           cache: pnpm
@@ -141,10 +146,56 @@ jobs:
         run: pnpm audit --audit-level=critical
 
   rust-cli-tests:
+    name: Rust CLI (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - name: Run cli-rs unit tests
+        env:
+          RUSTFLAGS: "-D warnings"
+        run: cargo test --manifest-path cli-rs/Cargo.toml -- --test-threads=1
+      - name: Run cli-rs unit tests (--no-default-features)
+        env:
+          RUSTFLAGS: "-D warnings"
+        run: cargo test --manifest-path cli-rs/Cargo.toml --no-default-features -- --test-threads=1
+      - name: Run cli-rs clippy lints
+        # -D warnings enabled once pre-existing cli-rs clippy lints are cleared in Wave 2
+        run: cargo clippy --manifest-path cli-rs/Cargo.toml --all-targets
+
+  rust-cli-status:
     name: Rust CLI
+    needs: rust-cli-tests
+    if: always()
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - name: Check matrix result
+        run: |
+          if [[ "${{ needs['rust-cli-tests'].result }}" != "success" ]]; then
+            echo "one or more Rust CLI matrix jobs failed"
+            exit 1
+          fi
+
+  terminal-daily-driver:
+    name: Terminal daily driver (Rust RPC)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
-      - name: Run cli-rs unit tests
-        run: cargo test --manifest-path cli-rs/Cargo.toml -- --test-threads=1
+      - name: Build champ with TUI feature
+        env:
+          RUSTFLAGS: "-D warnings"
+        run: cargo build --manifest-path cli-rs/Cargo.toml --release --features tui
+      - name: Approval preview integration test
+        env:
+          RUSTFLAGS: "-D warnings"
+        run: cargo test --manifest-path cli-rs/Cargo.toml terminal_approval -- --test-threads=1
+      - name: Routing explain CLI
+        run: |
+          ./cli-rs/target/release/champ routing explain | grep -qi routing

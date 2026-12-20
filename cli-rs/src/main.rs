@@ -36,6 +36,38 @@ fn main() {
                 std::process::exit(EXIT_FAILURE);
             }
         },
+        ParseResult::SessionExport { cwd, id, redact } => {
+            if !redact {
+                eprintln!("error: sessions export requires --redact");
+                std::process::exit(EXIT_USAGE);
+            }
+            match champ_cli_rs::session::export_session(&PathBuf::from(cwd), &id, true) {
+                Ok(out) => {
+                    print!("{out}");
+                    std::process::exit(EXIT_OK);
+                }
+                Err(e) => {
+                    eprintln!("error: {e}");
+                    std::process::exit(EXIT_FAILURE);
+                }
+            }
+        }
+        ParseResult::SessionPrune { cwd } => {
+            match champ_cli_rs::session::prune_empty_sessions(&PathBuf::from(cwd)) {
+                Ok(out) => {
+                    print!("{out}");
+                    std::process::exit(EXIT_OK);
+                }
+                Err(e) => {
+                    eprintln!("error: {e}");
+                    std::process::exit(EXIT_FAILURE);
+                }
+            }
+        }
+        ParseResult::RoutingExplain => {
+            let (code, out, err) = champ_cli_rs::routing_cmd::run_routing_explain();
+            emit_and_exit(code, out, err);
+        }
         ParseResult::ListSkills { cwd, no_skills } => {
             let loaded =
                 champ_cli_rs::skills::load_cli_skills(&PathBuf::from(&cwd), no_skills, None);
@@ -103,8 +135,8 @@ fn main() {
                     std::process::exit(code);
                 }
                 eprintln!(
-                    "champ: Ink TUI on champ-ts; Rust preview TUI: build with --features tui or set CHAMP_DISABLE_RUST_TUI=0.\n\
-                     champ-ts for full parity."
+                    "champ: native TUI unavailable (build with --features tui).\n\
+                     Set CHAMP_USE_INK_TUI=1 and use champ-ts for the legacy Ink UI."
                 );
                 std::process::exit(EXIT_FAILURE);
             }
@@ -272,11 +304,14 @@ fn handle_delegate(argv: &[String], cwd: &str) {
             let code = champ_cli_rs::server::run_connect_cli(argv);
             std::process::exit(code);
         }
+        Some("update") => {
+            forward_ts(argv, cwd);
+        }
         _ => {
             eprintln!(
                 "champ: unknown command (native Rust CLI).\n\
                  Legacy Ink stack: install champ-ts (`CHAMP_INSTALL_TS=1` with install.sh) or set CHAMP_USE_TS_CLI=1.\n\
-                 Native: setup, doctor, provider, team, board, index, config, policy, review, mcp, lsp, plugin, server, connect, sessions, RPC, TUI, agent.\n"
+                 Native: setup, doctor, provider, team, board, index, config, policy, review, mcp, lsp, plugin, server, connect, sessions, RPC, TUI, agent, update (via TS CLI).\n"
             );
             std::process::exit(1);
         }

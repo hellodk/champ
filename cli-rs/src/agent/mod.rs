@@ -6,6 +6,7 @@ pub mod llm;
 pub mod providers;
 mod sandbox;
 pub mod subagents;
+pub mod tool_preview;
 pub mod tools;
 
 use std::collections::HashMap;
@@ -17,9 +18,7 @@ use std::time::SystemTime;
 use serde_json::{json, Value};
 
 use crate::args::Flags;
-use crate::hooks::{
-    run_lifecycle_hooks, run_session_hooks, run_tool_hooks, run_tool_hooks_with_outcome, HookEvent,
-};
+use crate::hooks::{run_lifecycle_hooks, run_session_hooks, HookEvent};
 use crate::lsp_manager::LspManager;
 use crate::mcp_client::McpManager;
 
@@ -27,54 +26,57 @@ pub const DEFAULT_SYSTEM_PROMPT: &str = "You are Champ, a security-conscious cod
 const MAX_PARALLEL_READ_TOOLS: usize = 4;
 const DOOM_LOOP_FAILURE_THRESHOLD: usize = 3;
 
+fn read_workspace_rule_file(workspace: &Path, path: &Path) -> Option<String> {
+    if std::fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_symlink()) {
+        return None;
+    }
+    let canon = tools::resolve_in_workspace(workspace, &path.to_string_lossy()).ok()?;
+    let text = std::fs::read_to_string(&canon).ok()?;
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        None
+    } else {
+        Some(trimmed.to_string())
+    }
+}
+
 pub fn build_system_prompt(workspace: &Path, base: Option<&str>) -> String {
     let mut parts = vec![base.unwrap_or(DEFAULT_SYSTEM_PROMPT).to_string()];
     let agents_md = workspace.join("AGENTS.md");
-    if let Ok(text) = std::fs::read_to_string(&agents_md) {
-        let trimmed = text.trim();
-        if !trimmed.is_empty() {
-            let capped: String = trimmed.chars().take(6_000).collect();
-            parts.push(format!("Workspace AGENTS.md instructions:\n{capped}"));
-        }
+    if let Some(trimmed) = read_workspace_rule_file(workspace, &agents_md) {
+        let capped: String = trimmed.chars().take(6_000).collect();
+        parts.push(format!("Workspace AGENTS.md instructions:\n{capped}"));
     }
     let claude_md = workspace.join("CLAUDE.md");
-    if let Ok(text) = std::fs::read_to_string(&claude_md) {
-        let trimmed = text.trim();
-        if !trimmed.is_empty() {
-            let capped: String = trimmed.chars().take(2_500).collect();
-            parts.push(format!("Workspace CLAUDE.md instructions:\n{capped}"));
-        }
+    if let Some(trimmed) = read_workspace_rule_file(workspace, &claude_md) {
+        let capped: String = trimmed.chars().take(2_500).collect();
+        parts.push(format!("Workspace CLAUDE.md instructions:\n{capped}"));
     }
     let cursorrules = workspace.join(".cursorrules");
-    if let Ok(text) = std::fs::read_to_string(&cursorrules) {
-        let trimmed = text.trim();
-        if !trimmed.is_empty() {
-            let capped: String = trimmed.chars().take(2_500).collect();
-            parts.push(format!("Workspace .cursorrules:\n{capped}"));
-        }
+    if let Some(trimmed) = read_workspace_rule_file(workspace, &cursorrules) {
+        let capped: String = trimmed.chars().take(2_500).collect();
+        parts.push(format!("Workspace .cursorrules:\n{capped}"));
     }
     let rules_dir = workspace.join(".champ").join("rules");
-    if let Ok(entries) = std::fs::read_dir(&rules_dir) {
-        let mut paths: Vec<PathBuf> = entries
-            .filter_map(|e| e.ok().map(|x| x.path()))
-            .filter(|p| p.extension().and_then(|s| s.to_str()) == Some("md"))
-            .collect();
-        paths.sort();
-        let mut budget = 4_000usize;
-        for p in paths {
-            if budget == 0 {
-                break;
-            }
-            if let Ok(text) = std::fs::read_to_string(&p) {
-                let trimmed = text.trim();
-                if trimmed.is_empty() {
-                    continue;
+    if std::fs::symlink_metadata(&rules_dir).is_ok_and(|m| !m.file_type().is_symlink()) {
+        if let Ok(entries) = std::fs::read_dir(&rules_dir) {
+            let mut paths: Vec<PathBuf> = entries
+                .filter_map(|e| e.ok().map(|x| x.path()))
+                .filter(|p| p.extension().and_then(|s| s.to_str()) == Some("md"))
+                .collect();
+            paths.sort();
+            let mut budget = 4_000usize;
+            for p in paths {
+                if budget == 0 {
+                    break;
                 }
-                let take = budget.min(trimmed.chars().count());
-                let slice: String = trimmed.chars().take(take).collect();
-                budget = budget.saturating_sub(take);
-                let name = p.file_name().and_then(|s| s.to_str()).unwrap_or("rule.md");
-                parts.push(format!("Rule ({name}):\n{slice}"));
+                if let Some(trimmed) = read_workspace_rule_file(workspace, &p) {
+                    let take = budget.min(trimmed.chars().count());
+                    let slice: String = trimmed.chars().take(take).collect();
+                    budget = budget.saturating_sub(take);
+                    let name = p.file_name().and_then(|s| s.to_str()).unwrap_or("rule.md");
+                    parts.push(format!("Rule ({name}):\n{slice}"));
+                }
             }
         }
     }
@@ -166,7 +168,7 @@ pub struct TurnHooks {
     pub on_tool_result: Option<Box<dyn FnMut(&str, &str, bool, &str) + Send>>,
     pub on_plan: Option<Box<dyn FnMut(&[tools::TodoItem]) + Send>>,
     pub on_ask_user: Option<Box<dyn FnMut(&str, &[String]) -> Option<String> + Send>>,
-    pub approve: Option<Box<dyn FnMut(&str) -> bool + Send>>,
+    pub approve: Option<Box<dyn FnMut(&tool_preview::ApprovalRequest) -> bool + Send>>,
     pub abort: Option<Arc<AtomicBool>>,
 }
 
@@ -195,6 +197,7 @@ pub struct AgentRuntimeContext {
     pub subagent_depth: u8,
     pub system_prompt: String,
     pub allowed_tools: Option<Vec<String>>,
+    pub allowed_write_paths: Option<Vec<String>>,
     pub pending_edits: Vec<crate::review_cmd::PendingEdit>,
     pub session_policy_rules: Vec<crate::policy_cmd::PolicyRule>,
     pub files_read: HashMap<String, Option<SystemTime>>,
@@ -204,6 +207,8 @@ pub struct AgentRuntimeContext {
     pub messages: Vec<Value>,
     pub session_id: Option<String>,
     pub last_usage: Option<llm::TokenUsage>,
+    pub cumulative_usage: llm::TokenUsage,
+    pub token_calibration: compaction::TokenCalibration,
 }
 
 impl AgentRuntimeContext {
@@ -230,6 +235,7 @@ impl AgentRuntimeContext {
             subagent_depth: 0,
             system_prompt: sys_prompt,
             allowed_tools: None,
+            allowed_write_paths: None,
             pending_edits: Vec::new(),
             session_policy_rules: Vec::new(),
             files_read: HashMap::new(),
@@ -239,6 +245,8 @@ impl AgentRuntimeContext {
             messages,
             session_id: None,
             last_usage: None,
+            cumulative_usage: llm::TokenUsage::default(),
+            token_calibration: compaction::TokenCalibration::default(),
         }
     }
 
@@ -281,6 +289,11 @@ impl AgentRuntimeContext {
 
     pub fn with_subagent_depth(mut self, depth: u8) -> Self {
         self.subagent_depth = depth;
+        self
+    }
+
+    pub fn with_allowed_write_paths(mut self, paths: Vec<String>) -> Self {
+        self.allowed_write_paths = Some(paths);
         self
     }
 
@@ -347,13 +360,14 @@ impl AgentRuntimeContext {
     }
 
     pub async fn compact(&mut self, force: bool) -> compaction::CompactionReport {
-        compaction::compact_messages_with_options(
+        compaction::compact_messages_calibrated(
             &self.endpoint,
             &mut self.messages,
             Some(&self.workspace),
             self.session_id.as_deref(),
             force,
             self.proactive_compact_ratio,
+            self.token_calibration.chars_per_token,
             None,
         )
         .await
@@ -569,7 +583,7 @@ pub async fn run_loop_with_ctx(
     )
     .await;
     if let Some(reason) = prompt_hook.blocked {
-        return Err(reason);
+        return Err(format!("Prompt blocked by policy/hooks: {reason}"));
     }
     let effective_task = match prompt_hook.additional_context {
         Some(extra) => format!("{task}\n\n[Hook context]\n{extra}"),
@@ -596,6 +610,12 @@ pub async fn run_loop_with_ctx(
 
         let _compact_report = ctx.compact(false).await;
         let ep = ctx.endpoint.clone();
+        crate::routing_state::record_coding_turn(
+            &ep.id,
+            ep.kind.as_str(),
+            &ep.model,
+            &ep.name,
+        );
         let abort_ref = hooks.abort.as_deref();
         let mut router = ThinkingTagRouter::default();
 
@@ -655,8 +675,12 @@ pub async fn run_loop_with_ctx(
         }
         resp.content = strip_thinking_tags(&resp.content);
 
-        if resp.usage.is_some() {
-            ctx.last_usage = resp.usage.clone();
+        if let Some(ref u) = resp.usage {
+            ctx.token_calibration.observe(&ctx.messages, u.prompt_tokens);
+            ctx.last_usage = Some(u.clone());
+            ctx.cumulative_usage.prompt_tokens += u.prompt_tokens;
+            ctx.cumulative_usage.completion_tokens += u.completion_tokens;
+            ctx.cumulative_usage.total_tokens += u.total_tokens;
         }
         ctx.messages.push(resp.to_assistant_message());
 
@@ -830,25 +854,55 @@ fn is_disk_observing_tool(name: &str) -> bool {
         || LspManager::is_lsp_tool(name)
 }
 
+fn check_runtime_tool_allowed(ctx: &AgentRuntimeContext, name: &str) -> Result<(), String> {
+    if let Some(ref allowed) = ctx.allowed_tools {
+        if !allowed.is_empty() && !allowed.iter().any(|a| a == name) {
+            return Err(format!("tool {name} is not in allowed_tools"));
+        }
+    }
+    if ctx.read_only {
+        if tools::is_read_only_tool(name)
+            || LspManager::is_lsp_tool(name)
+            || matches!(name, "todo_write" | "ask_user" | "delegate_task")
+        {
+            return Ok(());
+        }
+        if ctx.mcp.has_tool(name) {
+            if ctx.mcp.is_read_only_tool(name) {
+                return Ok(());
+            }
+            return Err(format!("MCP tool {name} disabled in read-only mode"));
+        }
+        if crate::plugins::find_custom_tool(&ctx.workspace, name).is_some() {
+            return Err(format!("plugin tool {name} disabled in read-only mode"));
+        }
+        return Err(format!("tool {name} disabled in read-only mode"));
+    }
+    Ok(())
+}
+
 fn can_run_in_parallel(ctx: &AgentRuntimeContext, name: &str, args: &Value) -> bool {
+    if check_runtime_tool_allowed(ctx, name).is_err() {
+        return false;
+    }
     if !tools::is_read_only_tool(name) || LspManager::is_lsp_tool(name) {
         return false;
     }
-    if let Ok(layers) = crate::policy_cmd::load_policy_layers_struct(&ctx.workspace, None) {
-        let merged = layers.with_session_rules(&ctx.session_policy_rules);
-        let eval = crate::policy_cmd::evaluate_tool_call_in_workspace(
-            &merged,
-            Some(&ctx.workspace),
-            name,
-            args,
-            false,
-            true,
-        );
-        if eval.decision != "ALLOW" {
-            return false;
-        }
-    }
-    true
+    let Ok(layers) = crate::policy_cmd::load_policy_layers_struct(&ctx.workspace, None) else {
+        // Fail closed by forcing sequential path where preflight surfaces the policy error.
+        return false;
+    };
+    let merged = layers.with_session_rules(&ctx.session_policy_rules);
+    let eval = crate::policy_cmd::evaluate_effective_tool_policy(
+        &merged,
+        Some(&ctx.workspace),
+        name,
+        args,
+        false,
+        true,
+        ctx.auto_approve,
+    );
+    eval.decision == "ALLOW"
 }
 
 async fn execute_tool_batch(
@@ -858,65 +912,12 @@ async fn execute_tool_batch(
     hooks: &mut TurnHooks,
 ) -> (Vec<(bool, String)>, bool) {
     let mut out: Vec<Option<(bool, String)>> = vec![None; calls.len()];
-    let mut parallel_indices = Vec::new();
-    let mut sequential_indices = Vec::new();
-
-    for (idx, (_, name, arg_res)) in calls.iter().enumerate() {
-        match arg_res {
-            Err(e) => {
-                out[idx] = Some((false, format!("error: {e}")));
-            }
-            Ok(args) => {
-                if can_run_in_parallel(ctx, name, args) {
-                    parallel_indices.push(idx);
-                } else {
-                    sequential_indices.push(idx);
-                }
-            }
-        }
-    }
-
-    for batch in parallel_indices.chunks(MAX_PARALLEL_READ_TOOLS) {
-        let ws = ctx.workspace.clone();
-        let auto_approve = ctx.auto_approve;
-        let session_rules = ctx.session_policy_rules.clone();
-        let futs = batch.iter().filter_map(|&idx| {
-            let (_, name, arg_res) = &calls[idx];
-            let args_c = arg_res.as_ref().ok()?.clone();
-            let ws_c = ws.clone();
-            let name_c = name.clone();
-            let rules_c = session_rules.clone();
-            Some(async move {
-                let mut dummy_pending = Vec::new();
-                let res = tools::execute_with_session_rules(
-                    &ws_c,
-                    &name_c,
-                    &args_c,
-                    auto_approve,
-                    true,
-                    &rules_c,
-                    None,
-                    &mut dummy_pending,
-                    None,
-                )
-                .await;
-                let pair = match res {
-                    Ok(s) => (true, s),
-                    Err(e) => (false, format!("error: {e}")),
-                };
-                (idx, name_c, args_c, pair)
-            })
-        });
-        for (idx, name_c, args_c, pair) in futures_util::future::join_all(futs).await {
-            if pair.0 && name_c == "read_file" {
-                record_file_read(ctx, &args_c);
-            }
-            out[idx] = Some(pair);
-        }
-    }
-
     let mut aborted = false;
-    for idx in sequential_indices {
+    let mut i = 0usize;
+
+    // Execute contiguous parallel-safe runs in bounded chunks while preserving causal
+    // ordering across any sequential/mutating calls.
+    while i < calls.len() {
         if hooks
             .abort
             .as_ref()
@@ -925,10 +926,79 @@ async fn execute_tool_batch(
             aborted = true;
             break;
         }
-        let (_, name, arg_res) = &calls[idx];
+        let (_, name, arg_res) = &calls[i];
         let Ok(args) = arg_res.as_ref() else {
+            let err = arg_res.as_ref().unwrap_err();
+            out[i] = Some((false, format!("error: {err}")));
+            i += 1;
             continue;
         };
+
+        if can_run_in_parallel(ctx, name, args) {
+            let run_start = i;
+            let mut run_end = i + 1;
+            while run_end < calls.len() {
+                let (_, n2, r2) = &calls[run_end];
+                if r2.as_ref().is_ok_and(|a2| can_run_in_parallel(ctx, n2, a2)) {
+                    run_end += 1;
+                } else {
+                    break;
+                }
+            }
+            let indices: Vec<usize> = (run_start..run_end).collect();
+            for chunk in indices.chunks(MAX_PARALLEL_READ_TOOLS) {
+                if hooks
+                    .abort
+                    .as_ref()
+                    .is_some_and(|f| f.load(Ordering::SeqCst))
+                {
+                    aborted = true;
+                    break;
+                }
+                let ws = ctx.workspace.clone();
+                let auto_approve = ctx.auto_approve;
+                let session_rules = ctx.session_policy_rules.clone();
+                let futs = chunk.iter().filter_map(|&idx| {
+                    let (_, name_ref, arg_ref) = &calls[idx];
+                    let args_c = arg_ref.as_ref().ok()?.clone();
+                    let ws_c = ws.clone();
+                    let name_c = name_ref.clone();
+                    let rules_c = session_rules.clone();
+                    Some(async move {
+                        let mut dummy_pending = Vec::new();
+                        let res = tools::execute_with_session_rules(
+                            &ws_c,
+                            &name_c,
+                            &args_c,
+                            auto_approve,
+                            true,
+                            &rules_c,
+                            None,
+                            &mut dummy_pending,
+                            None,
+                        )
+                        .await;
+                        let pair = match res {
+                            Ok(s) => (true, s),
+                            Err(e) => (false, format!("error: {e}")),
+                        };
+                        (idx, name_c, args_c, pair)
+                    })
+                });
+                for (idx, name_c, args_c, pair) in futures_util::future::join_all(futs).await {
+                    if pair.0 && name_c == "read_file" {
+                        record_file_read(ctx, &args_c);
+                    }
+                    out[idx] = Some(pair);
+                }
+            }
+            if aborted {
+                break;
+            }
+            i = run_end;
+            continue;
+        }
+
         if is_disk_observing_tool(name) {
             if let (Some(sid), Some(cp_id)) = (
                 ctx.session_id.as_deref(),
@@ -942,7 +1012,8 @@ async fn execute_tool_batch(
             Ok(s) => (true, s),
             Err(e) => (false, format!("error: {e}")),
         };
-        out[idx] = Some(pair);
+        out[i] = Some(pair);
+        i += 1;
     }
 
     let finalized = out
@@ -995,93 +1066,6 @@ fn read_before_edit_warning(ctx: &AgentRuntimeContext, rel: &str) -> Option<Stri
     }
 }
 
-async fn run_preflight_hooks_and_policy(
-    workspace: &Path,
-    session_rules: &[crate::policy_cmd::PolicyRule],
-    name: &str,
-    args: &Value,
-    headless: bool,
-    auto_approve: bool,
-    approve: Option<&mut (dyn FnMut(&str) -> bool + Send)>,
-) -> Result<(String, Value, Option<String>), String> {
-    let pre = run_tool_hooks(HookEvent::PreToolUse, name, args, workspace).await;
-    if let Some(reason) = pre.blocked {
-        crate::audit_log::record_tool(workspace, name, "HOOK_DENY", "denied", Some(&reason));
-        return Err(reason);
-    }
-    let effective_args = pre.updated_args.unwrap_or_else(|| args.clone());
-    let layers = crate::policy_cmd::load_policy_layers_struct(workspace, None)?
-        .with_session_rules(session_rules);
-    let eval = crate::policy_cmd::evaluate_tool_call_in_workspace(
-        &layers,
-        Some(workspace),
-        name,
-        &effective_args,
-        auto_approve,
-        headless,
-    );
-    if eval.decision == "DENY" {
-        crate::audit_log::record_tool(workspace, name, "DENY", "denied", Some(&eval.reason));
-        return Err(eval.reason);
-    }
-    if eval.decision == "ASK" {
-        let prompt = format!("Allow {name} with args {effective_args}?");
-        let allowed = match approve {
-            Some(cb) if !headless => cb(&prompt),
-            _ => false,
-        };
-        if !allowed {
-            let reason = format!("approval required for {name} ({})", eval.reason);
-            crate::audit_log::record_tool(workspace, name, "ASK", "denied", Some(&reason));
-            return Err(reason);
-        }
-    }
-    Ok((eval.decision, effective_args, pre.additional_context))
-}
-
-async fn finish_hooked_tool(
-    workspace: &Path,
-    name: &str,
-    args: &Value,
-    policy_label: &str,
-    pre_ctx: Option<String>,
-    res: Result<String, String>,
-) -> Result<String, String> {
-    crate::audit_log::record_tool(
-        workspace,
-        name,
-        policy_label,
-        if res.is_ok() { "ok" } else { "error" },
-        res.as_ref().err().map(|s| s.as_str()),
-    );
-    let post = run_tool_hooks_with_outcome(
-        HookEvent::PostToolUse,
-        name,
-        args,
-        workspace,
-        res.as_ref().ok().map(|s| s.as_str()),
-        Some(res.is_ok()),
-    )
-    .await;
-    let extra_ctx = [pre_ctx, post.additional_context]
-        .into_iter()
-        .flatten()
-        .collect::<Vec<_>>()
-        .join("\n");
-    match res {
-        Ok(mut out) => {
-            if !extra_ctx.is_empty() {
-                if !out.ends_with('\n') && !out.is_empty() {
-                    out.push('\n');
-                }
-                out.push_str(&format!("[hook context]\n{extra_ctx}\n"));
-            }
-            Ok(out)
-        }
-        Err(e) => Err(e),
-    }
-}
-
 async fn execute_one_tool(
     ctx: &mut AgentRuntimeContext,
     name: &str,
@@ -1089,94 +1073,76 @@ async fn execute_one_tool(
     headless: bool,
     hooks: &mut TurnHooks,
 ) -> Result<String, String> {
+    check_runtime_tool_allowed(ctx, name)?;
+
     if LspManager::is_lsp_tool(name) {
         let approve_cb = hooks
             .approve
             .as_mut()
-            .map(|b| b.as_mut() as &mut (dyn FnMut(&str) -> bool + Send));
-        let (policy_label, effective_args, pre_ctx) = run_preflight_hooks_and_policy(
+            .map(|b| b.as_mut() as &mut (dyn FnMut(&tool_preview::ApprovalRequest) -> bool + Send));
+        let (policy_label, effective_args, pre_ctx) = tools::preflight_hooks_and_policy(
             &ctx.workspace,
             &ctx.session_policy_rules,
             name,
             args,
             headless,
             ctx.auto_approve,
+            crate::policy_cmd::tool_requires_approval(name),
             approve_cb,
         )
         .await?;
         let res = ctx.lsp.execute_tool(name, &effective_args).await;
-        return finish_hooked_tool(&ctx.workspace, name, &effective_args, &policy_label, pre_ctx, res)
-            .await;
-    }
-
-    if ctx.mcp.has_tool(name) && !ctx.read_only {
-        let approve_cb = hooks
-            .approve
-            .as_mut()
-            .map(|b| b.as_mut() as &mut (dyn FnMut(&str) -> bool + Send));
-        let (policy_label, effective_args, pre_ctx) = run_preflight_hooks_and_policy(
+        return tools::finish_hooked_tool(
             &ctx.workspace,
-            &ctx.session_policy_rules,
             name,
-            args,
-            headless,
-            ctx.auto_approve,
-            approve_cb,
+            &effective_args,
+            &policy_label,
+            pre_ctx,
+            res,
         )
-        .await?;
-        let res = ctx.mcp.call_tool(name, &effective_args).await;
-        return finish_hooked_tool(&ctx.workspace, name, &effective_args, &policy_label, pre_ctx, res)
-            .await;
-    }
-
-    if let Some(plugin_tool) = crate::plugins::find_custom_tool(&ctx.workspace, name) {
-        if ctx.read_only && !plugin_tool.read_only {
-            return Err(format!("plugin tool {name} disabled in read-only mode"));
-        }
-        let approve_cb = hooks
-            .approve
-            .as_mut()
-            .map(|b| b.as_mut() as &mut (dyn FnMut(&str) -> bool + Send));
-        let (policy_label, effective_args, pre_ctx) = run_preflight_hooks_and_policy(
-            &ctx.workspace,
-            &ctx.session_policy_rules,
-            name,
-            args,
-            headless,
-            ctx.auto_approve,
-            approve_cb,
-        )
-        .await?;
-        let res =
-            crate::plugins::execute_custom_tool(&ctx.workspace, &plugin_tool, &effective_args).await;
-        return finish_hooked_tool(&ctx.workspace, name, &effective_args, &policy_label, pre_ctx, res)
-            .await;
+        .await;
     }
 
     if name == "delegate_task" {
-        let role = args
+        let approve_cb = hooks
+            .approve
+            .as_mut()
+            .map(|b| b.as_mut() as &mut (dyn FnMut(&tool_preview::ApprovalRequest) -> bool + Send));
+        let (policy_label, effective_args, pre_ctx) = tools::preflight_hooks_and_policy(
+            &ctx.workspace,
+            &ctx.session_policy_rules,
+            name,
+            args,
+            headless,
+            ctx.auto_approve,
+            crate::policy_cmd::tool_requires_approval(name),
+            approve_cb,
+        )
+        .await?;
+        let role = effective_args
             .get("role")
             .and_then(|v| v.as_str())
             .ok_or_else(|| "missing arg role".to_string())?
             .to_string();
-        let task = args
+        let task = effective_args
             .get("task")
             .and_then(|v| v.as_str())
             .ok_or_else(|| "missing arg task".to_string())?
             .to_string();
-        let ro = args
-            .get("readOnly")
-            .and_then(|v| v.as_bool())
-            .unwrap_or(false);
-        let model = args
+        let ro = ctx.read_only
+            || effective_args
+                .get("readOnly")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+        let model = effective_args
             .get("model")
             .and_then(|v| v.as_str())
             .map(|s| s.to_string());
-        let max_iterations = args
+        let max_iterations = effective_args
             .get("maxIterations")
             .and_then(|v| v.as_u64())
             .unwrap_or(15) as u32;
-        let outcome = subagents::run_subagent(
+        let res = subagents::run_subagent(
             &ctx.workspace,
             &ctx.endpoint,
             subagents::SubagentRequest {
@@ -1186,20 +1152,112 @@ async fn execute_one_tool(
                 max_iterations,
                 model,
                 depth: ctx.subagent_depth,
+                session_policy_rules: ctx.session_policy_rules.clone(),
+                allowed_tools: ctx.allowed_tools.clone(),
+                allowed_write_paths: ctx.allowed_write_paths.clone(),
             },
             ctx.read_only,
             ctx.auto_approve,
             hooks.abort.clone(),
         )
-        .await?;
-        return Ok(format!(
-            "[Subagent {} | model={}]\n{}",
-            outcome.role, outcome.model, outcome.output
-        ));
+        .await
+        .map(|outcome| {
+            format!(
+                "[Subagent {} | model={}]\n{}",
+                outcome.role, outcome.model, outcome.output
+            )
+        });
+        return tools::finish_hooked_tool(
+            &ctx.workspace,
+            name,
+            &effective_args,
+            &policy_label,
+            pre_ctx,
+            res,
+        )
+        .await;
     }
 
     if name == "todo_write" {
-        let res = tools::execute_with_session_rules(
+        let (policy_label, effective_args, pre_ctx) = tools::preflight_hooks_and_policy(
+            &ctx.workspace,
+            &ctx.session_policy_rules,
+            name,
+            args,
+            headless,
+            ctx.auto_approve,
+            crate::policy_cmd::tool_requires_approval(name),
+            None,
+        )
+        .await?;
+        let res = tools::execute_inner(
+            &ctx.workspace,
+            name,
+            &effective_args,
+            ctx.auto_approve,
+            &mut ctx.pending_edits,
+            Some(&ctx.mcp),
+        )
+        .await;
+        let out = tools::finish_hooked_tool(
+            &ctx.workspace,
+            name,
+            &effective_args,
+            &policy_label,
+            pre_ctx,
+            res,
+        )
+        .await?;
+        if let Ok(items) = tools::parse_todo_items(&effective_args) {
+            ctx.plan_items = items.clone();
+            if let Some(cb) = hooks.on_plan.as_mut() {
+                cb(&items);
+            }
+        }
+        return Ok(out);
+    }
+
+    if name == "ask_user" {
+        if !headless {
+            if let Some(cb) = hooks.on_ask_user.as_mut() {
+                let (policy_label, effective_args, pre_ctx) = tools::preflight_hooks_and_policy(
+                    &ctx.workspace,
+                    &ctx.session_policy_rules,
+                    name,
+                    args,
+                    headless,
+                    ctx.auto_approve,
+                    crate::policy_cmd::tool_requires_approval(name),
+                    None,
+                )
+                .await?;
+                let q = effective_args
+                    .get("question")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("");
+                let opts: Vec<String> = effective_args
+                    .get("options")
+                    .and_then(|v| v.as_array())
+                    .map(|a| a.iter().filter_map(|v| v.as_str().map(str::to_string)).collect())
+                    .unwrap_or_default();
+                let res = match cb(q, &opts) {
+                    Some(answer) => Ok(format!("User answer: {answer}\n")),
+                    None => Ok(format!(
+                        "[ask_user: dismissed] User dismissed prompt \"{q}\". Proceed carefully using repository conventions and state assumptions clearly.\n"
+                    )),
+                };
+                return tools::finish_hooked_tool(
+                    &ctx.workspace,
+                    name,
+                    &effective_args,
+                    &policy_label,
+                    pre_ctx,
+                    res,
+                )
+                .await;
+            }
+        }
+        return tools::execute_with_session_rules_and_writes(
             &ctx.workspace,
             name,
             args,
@@ -1209,46 +1267,117 @@ async fn execute_one_tool(
             None,
             &mut ctx.pending_edits,
             Some(&ctx.mcp),
+            ctx.allowed_write_paths.as_deref(),
+        )
+        .await;
+    }
+
+    if tools::is_builtin_tool(name) {
+        let warning = if matches!(name, "edit_file" | "apply_hunks") {
+            args.get("path")
+                .and_then(|v| v.as_str())
+                .and_then(|rel| read_before_edit_warning(ctx, rel))
+        } else {
+            None
+        };
+        let approve_cb = hooks
+            .approve
+            .as_mut()
+            .map(|b| b.as_mut() as &mut (dyn FnMut(&tool_preview::ApprovalRequest) -> bool + Send));
+        let mut res = tools::execute_with_session_rules_and_writes(
+            &ctx.workspace,
+            name,
+            args,
+            ctx.auto_approve,
+            headless,
+            &ctx.session_policy_rules,
+            approve_cb,
+            &mut ctx.pending_edits,
+            Some(&ctx.mcp),
+            ctx.allowed_write_paths.as_deref(),
         )
         .await?;
-        if let Ok(items) = tools::parse_todo_items(args) {
-            ctx.plan_items = items.clone();
-            if let Some(cb) = hooks.on_plan.as_mut() {
-                cb(&items);
-            }
+        if matches!(
+            name,
+            "read_file" | "write_file" | "create_file" | "edit_file" | "apply_hunks"
+        ) {
+            record_file_read(ctx, args);
+        }
+        if let Some(w) = warning {
+            res = format!("{w}{res}");
         }
         return Ok(res);
     }
 
-    if name == "ask_user" {
-        if !headless {
-            if let Some(cb) = hooks.on_ask_user.as_mut() {
-                let q = args.get("question").and_then(|v| v.as_str()).unwrap_or("");
-                let opts: Vec<String> = args
-                    .get("options")
-                    .and_then(|v| v.as_array())
-                    .map(|a| a.iter().filter_map(|v| v.as_str().map(str::to_string)).collect())
-                    .unwrap_or_default();
-                if let Some(answer) = cb(q, &opts) {
-                    return Ok(format!("User answer: {answer}\n"));
-                }
-            }
+    if ctx.mcp.has_tool(name) {
+        let is_ro_mcp = ctx.mcp.is_read_only_tool(name);
+        if ctx.read_only && !is_ro_mcp {
+            return Err(format!("MCP tool {name} disabled in read-only mode"));
         }
+        let approve_cb = hooks
+            .approve
+            .as_mut()
+            .map(|b| b.as_mut() as &mut (dyn FnMut(&tool_preview::ApprovalRequest) -> bool + Send));
+        let (policy_label, effective_args, pre_ctx) = tools::preflight_hooks_and_policy(
+            &ctx.workspace,
+            &ctx.session_policy_rules,
+            name,
+            args,
+            headless,
+            ctx.auto_approve,
+            !is_ro_mcp,
+            approve_cb,
+        )
+        .await?;
+        let res = ctx.mcp.call_tool(name, &effective_args).await;
+        return tools::finish_hooked_tool(
+            &ctx.workspace,
+            name,
+            &effective_args,
+            &policy_label,
+            pre_ctx,
+            res,
+        )
+        .await;
     }
 
-    let warning = if matches!(name, "edit_file" | "apply_hunks") {
-        args.get("path")
-            .and_then(|v| v.as_str())
-            .and_then(|rel| read_before_edit_warning(ctx, rel))
-    } else {
-        None
-    };
+    if let Some(plugin_tool) = crate::plugins::find_custom_tool(&ctx.workspace, name) {
+        if ctx.read_only {
+            return Err(format!("plugin tool {name} disabled in read-only mode"));
+        }
+        let approve_cb = hooks
+            .approve
+            .as_mut()
+            .map(|b| b.as_mut() as &mut (dyn FnMut(&tool_preview::ApprovalRequest) -> bool + Send));
+        let (policy_label, effective_args, pre_ctx) = tools::preflight_hooks_and_policy(
+            &ctx.workspace,
+            &ctx.session_policy_rules,
+            name,
+            args,
+            headless,
+            ctx.auto_approve,
+            crate::policy_cmd::tool_requires_approval(name),
+            approve_cb,
+        )
+        .await?;
+        let res =
+            crate::plugins::execute_custom_tool(&ctx.workspace, &plugin_tool, &effective_args).await;
+        return tools::finish_hooked_tool(
+            &ctx.workspace,
+            name,
+            &effective_args,
+            &policy_label,
+            pre_ctx,
+            res,
+        )
+        .await;
+    }
 
     let approve_cb = hooks
         .approve
         .as_mut()
-        .map(|b| b.as_mut() as &mut (dyn FnMut(&str) -> bool + Send));
-    let mut res = tools::execute_with_session_rules(
+        .map(|b| b.as_mut() as &mut (dyn FnMut(&tool_preview::ApprovalRequest) -> bool + Send));
+    tools::execute_with_session_rules_and_writes(
         &ctx.workspace,
         name,
         args,
@@ -1258,19 +1387,9 @@ async fn execute_one_tool(
         approve_cb,
         &mut ctx.pending_edits,
         Some(&ctx.mcp),
+        ctx.allowed_write_paths.as_deref(),
     )
-    .await?;
-
-    if matches!(
-        name,
-        "read_file" | "write_file" | "create_file" | "edit_file" | "apply_hunks"
-    ) {
-        record_file_read(ctx, args);
-    }
-    if let Some(w) = warning {
-        res = format!("{w}{res}");
-    }
-    Ok(res)
+    .await
 }
 
 #[cfg(test)]
