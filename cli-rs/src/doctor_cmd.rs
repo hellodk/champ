@@ -1,9 +1,14 @@
 use std::path::Path;
-use std::time::Duration;
+use std::process::Command;
+use std::time::{Duration, Instant};
 
+use crate::agent::jobs::{os_isolation_required, probe_bwrap_runtime_sandbox};
+use crate::agent::providers::{LlmEndpoint, ProviderKind};
 use crate::config_cmd::{self, ConfigCommand};
 use crate::index_cmd::{index_cache_path, read_index_manifest};
 use crate::index_search::{embeddings_url, resolve_embedding_endpoint};
+
+const MIN_OPENSSH_VERSION: (u32, u32) = (8, 4);
 
 pub fn run_doctor(workspace: &Path) -> (i32, String, String) {
     let mut out = String::from("Champ Doctor (native)\n===================\n");
@@ -17,10 +22,30 @@ pub fn run_doctor(workspace: &Path) -> (i32, String, String) {
     match ep {
         Ok(e) => {
             out.push_str(&format!("ok\tllm\t{} / {}\n", e.base_url, e.model));
+            match probe_llm_health(&e) {
+                Ok((ms, detail)) => out.push_str(&format!(
+                    "ok\tllm_http\t{} reachable ({ms}ms{})\n",
+                    e.base_url,
+                    if detail.is_empty() {
+                        String::new()
+                    } else {
+                        format!(", {detail}")
+                    }
+                )),
+                Err(reason) => {
+                    ok = false;
+                    out.push_str(&format!(
+                        "FAIL\tllm_http\t{} — {reason}\n  fix: Ensure your LLM server is running and reachable, or verify credentials with `champ provider test {}`.\n",
+                        e.base_url, e.id
+                    ));
+                }
+            }
         }
         Err(msg) => {
             ok = false;
-            out.push_str(&format!("FAIL\tllm\t{msg}\n"));
+            out.push_str(&format!(
+                "FAIL\tllm\t{msg}\n  fix: Run `champ setup --yes --ollama` or `champ provider add <id> --base-url <url>`.\n"
+            ));
         }
     }
     match resolve_embedding_endpoint() {
@@ -32,13 +57,15 @@ pub fn run_doctor(workspace: &Path) -> (i32, String, String) {
                     emb.base_url, emb.model
                 )),
                 Err(reason) => out.push_str(&format!(
-                    "warn\tembeddings\t{} / {} — unreachable ({reason})\n",
-                    emb.base_url, emb.model
+                    "warn\tembeddings\t{} / {} — unreachable ({reason})\n  fix: Start your embedding service or pull `{}` (e.g. `ollama pull {}`).\n",
+                    emb.base_url, emb.model, emb.model, emb.model
                 )),
             }
         }
         Err(msg) => {
-            out.push_str(&format!("warn\tembeddings\tnot configured ({msg})\n"));
+            out.push_str(&format!(
+                "warn\tembeddings\tnot configured ({msg})\n  fix: Run `champ setup` or set CHAMP_EMBEDDING_MODEL.\n"
+            ));
         }
     }
     let idx_path = index_cache_path(workspace);
@@ -52,12 +79,309 @@ pub fn run_doctor(workspace: &Path) -> (i32, String, String) {
     } else {
         out.push_str("ok\tindex\tno workspace index built (run `champ index --rebuild`)\n");
     }
+
+    // OS isolation (Bubblewrap) check (#440)
+    let iso_required = os_isolation_required();
+    match probe_bwrap_runtime_sandbox() {
+        Ok(ver) => {
+            let note = if iso_required {
+                format!("OS-isolated mode active via {ver}")
+            } else {
+                format!("{ver} available (set CHAMP_REQUIRE_OS_ISOLATION=1 to enforce)")
+            };
+            out.push_str(&format!("ok\tisolation\t{note}\n"));
+        }
+        Err(reason) => {
+            if iso_required {
+                ok = false;
+                out.push_str(&format!(
+                    "FAIL\tisolation\tOS isolation required (CHAMP_REQUIRE_OS_ISOLATION=1) but unavailable: {reason}\n  fix: Install bubblewrap (`sudo apt install bubblewrap` / `sudo dnf install bubblewrap`) and enable unprivileged user namespaces, or unset CHAMP_REQUIRE_OS_ISOLATION.\n"
+                ));
+            } else {
+                out.push_str(&format!(
+                    "warn\tisolation\tnon-isolated host execution ({reason})\n  fix: Install bubblewrap (`sudo apt install bubblewrap` / `sudo dnf install bubblewrap`) for OS-level shell sandboxing.\n"
+                ));
+            }
+        }
+    }
+
+    // Local & SSH workflow dependency checks
+    if !check_git_dependency(workspace, &mut out) {
+        ok = false;
+    }
+    check_rg_dependency(&mut out);
+    check_ssh_dependency(&mut out);
+    check_lsp_dependencies(&mut out);
+    check_keyring_availability(&mut out);
+
     if std::env::var("JIRA_API_TOKEN").is_ok() || std::env::var("ATLASSIAN_API_TOKEN").is_ok() {
         out.push_str("ok\tintegrations\tJira credentials present\n");
     } else {
         out.push_str("ok\tintegrations\tJira not configured (optional)\n");
     }
     (if ok { 0 } else { 1 }, out, String::new())
+}
+
+pub fn probe_llm_health(ep: &LlmEndpoint) -> Result<(u64, String), String> {
+    let client = reqwest::blocking::Client::builder()
+        .timeout(Duration::from_secs(3))
+        .build()
+        .map_err(|e| e.to_string())?;
+    let trimmed = ep.base_url.trim().trim_end_matches('/');
+    let started = Instant::now();
+    let req = match ep.kind {
+        ProviderKind::Ollama => {
+            let base = trimmed.trim_end_matches("/v1");
+            client.get(format!("{base}/api/tags"))
+        }
+        ProviderKind::Anthropic => {
+            let mut r = client
+                .get(format!("{trimmed}/v1/models"))
+                .header("anthropic-version", "2023-06-01");
+            if let Some(ref k) = ep.api_key {
+                if !k.is_empty() {
+                    r = r.header("x-api-key", k);
+                }
+            }
+            r
+        }
+        ProviderKind::Gemini => {
+            let mut r = client.get(format!("{trimmed}/v1beta/models"));
+            if let Some(ref k) = ep.api_key {
+                if !k.is_empty() {
+                    r = r.query(&[("key", k.as_str())]);
+                }
+            }
+            r
+        }
+        _ => {
+            let base = trimmed.trim_end_matches("/v1");
+            let mut r = client.get(format!("{base}/v1/models"));
+            if let Some(ref k) = ep.api_key {
+                if !k.is_empty() {
+                    r = r.bearer_auth(k);
+                }
+            }
+            r
+        }
+    };
+    let resp = req.send().map_err(|e| e.to_string())?;
+    let ms = started.elapsed().as_millis() as u64;
+    let status = resp.status();
+    if !status.is_success() {
+        return Err(format!("HTTP {status}"));
+    }
+    let body: serde_json::Value = resp.json().unwrap_or(serde_json::Value::Null);
+    let count = body
+        .get("models")
+        .and_then(|v| v.as_array())
+        .or_else(|| body.get("data").and_then(|v| v.as_array()))
+        .map(|a| a.len());
+    let detail = count
+        .map(|n| format!("{n} model(s)"))
+        .unwrap_or_default();
+    Ok((ms, detail))
+}
+
+fn check_git_dependency(workspace: &Path, out: &mut String) -> bool {
+    match Command::new("git").arg("--version").output() {
+        Ok(res) if res.status.success() => {
+            let ver = String::from_utf8_lossy(&res.stdout).trim().to_string();
+            let in_repo = Command::new("git")
+                .args(["rev-parse", "--is-inside-work-tree"])
+                .current_dir(workspace)
+                .output()
+                .ok()
+                .is_some_and(|o| {
+                    o.status.success() && String::from_utf8_lossy(&o.stdout).trim() == "true"
+                });
+            let repo_note = if in_repo {
+                "git repository detected"
+            } else {
+                "not inside a git repository"
+            };
+            out.push_str(&format!("ok\tdep:git\t{ver} ({repo_note})\n"));
+            true
+        }
+        _ => {
+            out.push_str(
+                "FAIL\tdep:git\tgit binary not found on PATH\n  fix: Install Git — Debian/Ubuntu: `sudo apt install git`, Fedora/RHEL: `sudo dnf install git`, macOS: `xcode-select --install` (or `brew install git`), Windows: `winget install Git.Git`.\n",
+            );
+            false
+        }
+    }
+}
+
+fn check_rg_dependency(out: &mut String) {
+    match Command::new("rg").arg("--version").output() {
+        Ok(res) if res.status.success() => {
+            let line = String::from_utf8_lossy(&res.stdout)
+                .lines()
+                .next()
+                .unwrap_or("ripgrep")
+                .trim()
+                .to_string();
+            out.push_str(&format!("ok\tdep:rg\t{line}\n"));
+        }
+        _ => {
+            out.push_str(
+                "warn\tdep:rg\tripgrep (`rg`) not found on PATH (optional; built-in grep_search uses Rust walkdir/regex)\n  fix: Install ripgrep — Debian/Ubuntu: `sudo apt install ripgrep`, Fedora/RHEL: `sudo dnf install ripgrep`, macOS: `brew install ripgrep`, Windows: `winget install BurntSushi.ripgrep.MSVC`, or `cargo install ripgrep`.\n",
+            );
+        }
+    }
+}
+
+pub fn parse_openssh_version(raw: &str) -> Option<(u32, u32)> {
+    let idx = raw.find("OpenSSH_")?;
+    let rest = &raw[idx + "OpenSSH_".len()..];
+    let rest = rest.strip_prefix("for_Windows_").unwrap_or(rest);
+    let digit_start = rest.find(|c: char| c.is_ascii_digit())?;
+    let mut parts = rest[digit_start..].split('.');
+    let major: u32 = parts
+        .next()?
+        .chars()
+        .take_while(|c| c.is_ascii_digit())
+        .collect::<String>()
+        .parse()
+        .ok()?;
+    let minor: u32 = parts
+        .next()?
+        .chars()
+        .take_while(|c| c.is_ascii_digit())
+        .collect::<String>()
+        .parse()
+        .ok()?;
+    Some((major, minor))
+}
+
+pub fn check_openssh_meets_min(raw: &str) -> Result<(u32, u32), String> {
+    let ver = parse_openssh_version(raw)
+        .ok_or_else(|| format!("unrecognized OpenSSH version string: {}", raw.trim()))?;
+    if ver < MIN_OPENSSH_VERSION {
+        return Err(format!(
+            "OpenSSH {}.{} is below minimum {}.{} (required for modern SSH host keys & socket forwarding)",
+            ver.0, ver.1, MIN_OPENSSH_VERSION.0, MIN_OPENSSH_VERSION.1
+        ));
+    }
+    Ok(ver)
+}
+
+fn check_ssh_dependency(out: &mut String) {
+    match Command::new("ssh").arg("-V").output() {
+        Ok(res) => {
+            let stderr = String::from_utf8_lossy(&res.stderr);
+            let stdout = String::from_utf8_lossy(&res.stdout);
+            let combined = if stderr.trim().is_empty() {
+                stdout.trim()
+            } else {
+                stderr.trim()
+            };
+            match check_openssh_meets_min(combined) {
+                Ok((maj, min)) => {
+                    out.push_str(&format!("ok\tdep:ssh\tOpenSSH {maj}.{min} (>= 8.4 ok)\n"));
+                }
+                Err(reason) => {
+                    out.push_str(&format!(
+                        "warn\tdep:ssh\t{reason}\n  fix: Upgrade OpenSSH >= 8.4 — Debian/Ubuntu: `sudo apt install openssh-client`, Fedora/RHEL: `sudo dnf install openssh-clients`, macOS: `brew install openssh`, Windows: `Add-WindowsCapability -Online -Name OpenSSH.Client~~~~0.0.1.0`.\n"
+                    ));
+                }
+            }
+        }
+        Err(_) => {
+            out.push_str(
+                "warn\tdep:ssh\t`ssh` not found on PATH (needed for SSH remote development & `champ connect`)\n  fix: Install OpenSSH >= 8.4 — Debian/Ubuntu: `sudo apt install openssh-client`, Fedora/RHEL: `sudo dnf install openssh-clients`, macOS: `brew install openssh`, Windows: enable OpenSSH Client optional feature.\n",
+            );
+        }
+    }
+}
+
+fn probe_cmd_version(bin: &str, flag: &str) -> Option<String> {
+    let out = Command::new(bin).arg(flag).output().ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let text = String::from_utf8_lossy(&out.stdout);
+    let line = text.lines().next().unwrap_or("").trim();
+    if line.is_empty() {
+        Some("available".to_string())
+    } else {
+        Some(line.to_string())
+    }
+}
+
+fn check_lsp_dependencies(out: &mut String) {
+    let ra = probe_cmd_version("rust-analyzer", "--version");
+    let mut extras = Vec::new();
+    for (bin, flag) in [
+        ("typescript-language-server", "--version"),
+        ("pyright-langserver", "--version"),
+        ("gopls", "version"),
+    ] {
+        if probe_cmd_version(bin, flag).is_some() {
+            extras.push(bin);
+        }
+    }
+    match ra {
+        Some(ver) => {
+            let extra_note = if extras.is_empty() {
+                String::new()
+            } else {
+                format!("; also found: {}", extras.join(", "))
+            };
+            out.push_str(&format!("ok\tdep:lsp\t{ver}{extra_note}\n"));
+        }
+        None => {
+            let extra_note = if extras.is_empty() {
+                "none".to_string()
+            } else {
+                extras.join(", ")
+            };
+            out.push_str(&format!(
+                "warn\tdep:lsp\trust-analyzer not found on PATH (other LSPs detected: {extra_note})\n  fix: Install LSP servers as needed — Rust: `rustup component add rust-analyzer`, TypeScript: `pnpm add -g typescript-language-server typescript`, Python: `pipx install pyright`, Go: `go install golang.org/x/tools/gopls@latest`.\n"
+            ));
+        }
+    }
+}
+
+fn check_keyring_availability(out: &mut String) {
+    #[cfg(target_os = "macos")]
+    {
+        if Path::new("/usr/bin/security").exists() {
+            out.push_str("ok\tdep:keyring\tmacOS Keychain (`/usr/bin/security`) available (Rust CLI uses env credentials / `providers.json` kind=env)\n");
+        } else {
+            out.push_str("warn\tdep:keyring\tmacOS Keychain CLI unavailable\n  fix: Use env credentials (`--api-key-env` or `CHAMP_API_KEY`).\n");
+        }
+        return;
+    }
+    #[cfg(target_os = "windows")]
+    {
+        out.push_str("ok\tdep:keyring\tWindows Credential Manager available (Rust CLI uses env credentials / `providers.json` kind=env)\n");
+        return;
+    }
+    #[cfg(all(not(target_os = "macos"), not(target_os = "windows")))]
+    {
+        let has_dbus = std::env::var("DBUS_SESSION_BUS_ADDRESS")
+            .ok()
+            .is_some_and(|v| !v.trim().is_empty());
+        let has_secret_tool = Command::new("secret-tool")
+            .arg("--version")
+            .output()
+            .is_ok_and(|o| o.status.success());
+        if has_dbus && has_secret_tool {
+            out.push_str("ok\tdep:keyring\tD-Bus Secret Service (`secret-tool`) available (Rust CLI uses env credentials / `providers.json` kind=env)\n");
+        } else {
+            let reason = if !has_secret_tool && !has_dbus {
+                "neither `secret-tool` nor D-Bus session bus detected"
+            } else if !has_secret_tool {
+                "`secret-tool` not found on PATH"
+            } else {
+                "no D-Bus session bus (`DBUS_SESSION_BUS_ADDRESS` unset, typical in headless/SSH sessions)"
+            };
+            out.push_str(&format!(
+                "warn\tdep:keyring\tOS keyring unavailable ({reason})\n  fix: Install `libsecret-tools` and `gnome-keyring` (`sudo apt install libsecret-tools gnome-keyring`) for desktop keyring, or use `--api-key-env` / `CHAMP_API_KEY` for headless & SSH workflows.\n"
+            ));
+        }
+    }
 }
 
 fn probe_embedding_health(
@@ -93,4 +417,34 @@ fn probe_embedding_health(
         .map(|a| a.len())
         .ok_or_else(|| "missing embedding vector".to_string())?;
     Ok(dim)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_openssh_version_handles_unix_older_and_windows_banners() {
+        assert_eq!(
+            parse_openssh_version("OpenSSH_9.6p1 Ubuntu-3ubuntu13.5, OpenSSL 3.0.13"),
+            Some((9, 6))
+        );
+        assert_eq!(
+            parse_openssh_version("OpenSSH_8.2p1, LibreSSL 3.0.2"),
+            Some((8, 2))
+        );
+        assert_eq!(
+            parse_openssh_version("OpenSSH_for_Windows_8.6p1, LibreSSL 3.4.3"),
+            Some((8, 6))
+        );
+        assert_eq!(
+            check_openssh_meets_min("OpenSSH_9.6p1 Ubuntu-3ubuntu13.5, OpenSSL 3.0.13"),
+            Ok((9, 6))
+        );
+        assert!(check_openssh_meets_min("OpenSSH_8.2p1, LibreSSL 3.0.2").is_err());
+        assert_eq!(
+            check_openssh_meets_min("OpenSSH_for_Windows_8.6p1, LibreSSL 3.4.3"),
+            Ok((8, 6))
+        );
+    }
 }

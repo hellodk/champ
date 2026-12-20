@@ -1,5 +1,7 @@
 # Using the Rust `champ` CLI
 
+> **Consolidated Guide:** See **[../README.md](../README.md)** for the full unified User Guide & Reference.
+
 ## Install
 
 See **[INSTALL.md](INSTALL.md)** for release (`curl | bash`), git (`CHAMP_RUST_ONLY=1`), and optional `champ-ts`.
@@ -117,6 +119,6 @@ Confluence: `CONFLUENCE_BASE_URL`, `CONFLUENCE_EMAIL`, `CONFLUENCE_API_TOKEN`.
 
 ## VS Code + full TUI
 
-The **extension and Ink TUI** run on the TypeScript build (`champ-ts`). Native `champ` uses the **Ratatui TUI** by default on a TTY (`champ` / `champ --tui`). Set `CHAMP_USE_INK_TUI=1` (or legacy `CHAMP_DISABLE_RUST_TUI=1`) to force Ink via `champ-ts`.
+The **extension and legacy Ink TUI** run on the TypeScript build (`champ-ts`). Native `champ` uses the **Ratatui TUI** by default on a TTY (`champ` / `champ --tui`). Set `CHAMP_USE_TS_CLI=1` (or run `champ-ts`) to fall back to the legacy TypeScript CLI.
 
 See also [LOCAL_CHAMP.md](LOCAL_CHAMP.md), [INSTALL.md](INSTALL.md).

@@ -45,32 +45,84 @@ Usage:
   echo "<t>" | champ      Same as above (piped stdin)
   champ --sessions        List stored sessions for the workspace
 
-Commands (partial parity; unported commands return a clear error):
-  config show|get|set|validate|doctor|export --redact|migrate|scrub-secrets|routing
-  policy show|validate
+Commands:
+  setup [--yes --ollama]                  Guided setup or quick Ollama defaults
+  doctor                                  Check config, LLM/embeddings HTTP, bwrap, deps & SSH
+  provider list|add|edit|remove|test|discover|onboard <url>
+                                          Manage provider endpoints
+  models [refresh] [--details]            List or refresh configured models
+  model use|assign|smart|scope|pool|failover
+                                          Select or route models
+  update [--check|--force|--ref <r>]      Update CLI installation
+  team list|run|history|resume [--worktree|--no-worktree]
+                                          Run multi-agent teams
+  board list|add|move|assign|remove       Manage workspace Kanban board
+  index [--status|--rebuild|--clear|--watch]
+                                          Inspect, rebuild, clear, or watch semantic index
+  index search <query> [--explain]        Hybrid vector + keyword codebase search
+  config show|get|set|edit|validate|doctor|export --redact|migrate|scrub-secrets|routing
+                                          Manage ~/.champ/config.yaml & providers.json
+  policy show|validate                    Inspect or validate layered tool policy
   review list|show|diff|accept|reject|dismiss [id] [--force]
+                                          Review pending file edits
+  mcp status|list|tools|call <tool> [json]|serve [--read-only]
+                                          Inspect/call MCP servers or run Champ as MCP server
+  lsp status|list|diagnostics [path]|doctor
+                                          Inspect LSP servers and workspace diagnostics
+  plugin list|inspect <name>              Inspect local/user plugins
+  server [--host <h> --port <p>] [--allow-remote]
+                                          Start headless HTTP/SSE agent server
+  connect <url> [--token <t>] [--session <id>]
+                                          Connect to a remote Champ server
+  sessions [export <id> --redact|prune]   List, export, or prune workspace sessions
+  routing explain                         Explain the last SmartRouter decision
+
+Interactive TUI / REPL:
+  !<cmd> / ! <cmd>        Run a local shell command directly (e.g. `! ls -ltr`)
+  /<skill> [args]         Invoke a skill (`/skills` lists built-in, user & plugin skills)
+  /compact /rewind /model /mode /session /plan /details /mcp /lsp /plugins /jobs /clear /quit
 
 Options:
   -h, --help              Show this help
   -v, --version           Print the version
   -y, --yes               Auto-approve destructive tools
+      --permission-profile <name>  read-only | supervised | autonomous
       --json              Emit structured JSONL events on stdout (one-shot runs)
       --rpc               Newline-delimited JSON RPC on stdin/stdout
       --tui               Force the full-screen TUI
+      --theme <dark|light>  Force TUI palette
   -r, --repl              Force the line REPL instead of the TUI
       --cwd <dir>         Workspace root (default: current directory)
       --session <id>      Resume (or create) a named session in the workspace
+      --import-session <file>  Import a legacy extension session JSON
       --provider <name>   Override the active endpoint (from config.yaml)
       --model <id>        Override the model id
       --base-url <url>    Override the provider base URL
-      --api-key <key>     Override the API key (prefer the config/credential store)
+      --api-key <key>     Override the API key (prefer env/credential store)
       --max-iter <n>      Maximum tool-calling iterations (default: 40)
-      --list-skills       List available skills
+      --skill <name>      Run a skill in one-shot mode
+      --file <path>       Target file context for skills and rules
+      --list-skills       List available skills and exit
       --no-skills         Skip workspace/user skill directories
+      --endpoint <id>     Filter models by endpoint
+      --details           Show detailed model/routing status
+      --preference <p>    SmartRoute preference: quality | balanced | fast
+      --max-attempts <n>  Failover retry limit (1-3)
+      --allow-cloud       Opt in to cloud targets in global routing scope
+      --workspace         Write model selection to workspace .champ/provider.json
+      --dry-run           Preview migrate, scrub-secrets, or update
+      --redact            Required for `config export` and `sessions export`
+      --inference         Run minimal inference probe in `provider test`
+      --check             Check for updates without installing
+      --force             Force update or review accept/reject
+      --ref <ref>         Git ref for `champ update`
+      --repo <url>        Git repository URL for `champ update`
+      --prefix <dir>      Install prefix override
+      --embedding-model <id>  Override embedding model
+      --embedding-provider <name>  Override embedding provider
 
-Note: native Rust binary (no Node at runtime). Agent one-shot, local setup,
-policy, config, Jira/Confluence search tools. Set CHAMP_USE_TS_CLI=1 only to
-fall back to dist/cli.js during migration.
+Note: native Rust binary (no Node at runtime). Set CHAMP_USE_TS_CLI=1 (or run `champ-ts`)
+only for legacy TypeScript-only fallbacks.
 "#;
 
 pub fn version_string() -> String {
@@ -94,9 +146,50 @@ mod tests {
         assert!(v.starts_with("champ "));
         assert!(v.ends_with('\n'));
         assert!(USAGE.contains("champ — headless Champ agent CLI"));
-        assert!(USAGE.contains("--help"));
-        assert!(USAGE.contains("--version"));
-        assert!(USAGE.contains("--sessions"));
-        assert!(USAGE.contains("CHAMP_USE_TS_CLI"));
+        for cmd in [
+            "setup",
+            "doctor",
+            "provider",
+            "models",
+            "model",
+            "update",
+            "team",
+            "board",
+            "index",
+            "index search",
+            "config",
+            "policy",
+            "review",
+            "mcp",
+            "lsp",
+            "plugin",
+            "server",
+            "connect",
+            "sessions",
+            "routing",
+        ] {
+            assert!(USAGE.contains(cmd), "USAGE missing command: {cmd}");
+        }
+        for flag_or_escape in [
+            "--help",
+            "--version",
+            "--tui",
+            "--repl",
+            "--rpc",
+            "--session",
+            "--sessions",
+            "--worktree",
+            "--redact",
+            "--explain",
+            "!<cmd>",
+            "! <cmd>",
+            "CHAMP_USE_TS_CLI=1",
+            "champ-ts",
+        ] {
+            assert!(
+                USAGE.contains(flag_or_escape),
+                "USAGE missing flag/feature: {flag_or_escape}"
+            );
+        }
     }
 }

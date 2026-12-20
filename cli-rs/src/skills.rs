@@ -262,9 +262,11 @@ fn parse_skill(
 
 fn source_rank(source: &str) -> u8 {
     match source {
-        "built-in" => 0,
-        "user" => 1,
-        "workspace" => 2,
+        "plugin" => 0,
+        "user-plugin" => 1,
+        "built-in" => 2,
+        "user" => 3,
+        "workspace" => 4,
         _ => 0,
     }
 }
@@ -275,21 +277,79 @@ fn register_skill(out: &mut LoadedSkills, skill: Skill, warn_reserved: bool) {
         .strip_prefix('/')
         .unwrap_or(&skill.name)
         .to_string();
-    if let Some(pos) = out.skills.iter().position(|s| s.name == skill.name) {
-        let existing_rank = source_rank(out.skills[pos].source);
-        let new_rank = source_rank(skill.source);
-        if new_rank >= existing_rank {
-            out.skills[pos] = skill;
+    let is_plugin = matches!(skill.source, "plugin" | "user-plugin");
+    if warn_reserved && RESERVED.iter().any(|r| r.eq_ignore_ascii_case(&bare)) {
+        if is_plugin {
+            out.problems.push(format!(
+                "skill '{}' from {} cannot shadow the built-in /{} command",
+                bare, skill.source, bare
+            ));
+            return;
         }
-    } else {
-        out.skills.push(skill);
-    }
-    if warn_reserved && RESERVED.contains(&bare.as_str()) {
         out.problems.push(format!(
             "skill '{}' is shadowed by the built-in /{} command",
             bare, bare
         ));
     }
+    if let Some(pos) = out
+        .skills
+        .iter()
+        .position(|s| s.name.eq_ignore_ascii_case(&skill.name))
+    {
+        let existing_rank = source_rank(out.skills[pos].source);
+        let new_rank = source_rank(skill.source);
+        if new_rank > existing_rank {
+            out.skills[pos] = skill;
+        } else if is_plugin && out.skills[pos].source == "built-in" {
+            out.problems.push(format!(
+                "plugin skill '{}' cannot override built-in skill",
+                skill.name
+            ));
+        }
+    } else {
+        out.skills.push(skill);
+    }
+}
+
+fn extract_plugin_skills_dir(manifest_path: &Path) -> Option<PathBuf> {
+    let raw = fs::read_to_string(manifest_path).ok()?;
+    let val: serde_json::Value = serde_json::from_str(&raw).ok()?;
+    let rel = val
+        .get("skillsDir")
+        .or_else(|| val.get("skills_dir"))
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())?;
+    let plugin_root = manifest_path.parent()?;
+    let root_canon = plugin_root.canonicalize().ok()?;
+    let target = plugin_root.join(rel).canonicalize().ok()?;
+    if target.is_dir() && target.starts_with(&root_canon) {
+        Some(target)
+    } else {
+        None
+    }
+}
+
+fn collect_plugin_skill_dirs(plugins_dir: &Path, root_manifest: Option<&Path>) -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    if let Ok(entries) = fs::read_dir(plugins_dir) {
+        let mut dirs: Vec<PathBuf> = entries
+            .filter_map(|e| e.ok().map(|x| x.path()))
+            .filter(|p| p.is_dir())
+            .collect();
+        dirs.sort();
+        for dir in dirs {
+            if let Some(sdir) = extract_plugin_skills_dir(&dir.join("plugin.json")) {
+                out.push(sdir);
+            }
+        }
+    }
+    if let Some(manifest) = root_manifest {
+        if let Some(sdir) = extract_plugin_skills_dir(manifest) {
+            out.push(sdir);
+        }
+    }
+    out
 }
 
 fn load_dir(dir: &Path, source: &'static str, out: &mut LoadedSkills) {
@@ -360,13 +420,19 @@ pub fn load_cli_skills(
                 .unwrap_or_else(|| PathBuf::from("."))
         });
         let user_dir = home.join(".champ").join("skills");
-        if crate::security::is_workspace_trusted(workspace_root) {
-            load_dir(&ws_dir, "workspace", &mut out);
-            for pdir in crate::plugins::load_plugin_skill_dirs(workspace_root) {
-                load_dir(&pdir, "plugin", &mut out);
-            }
+        let user_plugins_dir = home.join(".champ").join("plugins");
+        for pdir in collect_plugin_skill_dirs(&user_plugins_dir, None) {
+            load_dir(&pdir, "user-plugin", &mut out);
         }
         load_dir(&user_dir, "user", &mut out);
+        if crate::security::is_workspace_trusted_with_home(workspace_root, home_override) {
+            let ws_plugins_dir = workspace_root.join(".champ").join("plugins");
+            let ws_plugins_manifest = workspace_root.join(".champ").join("plugins.json");
+            for pdir in collect_plugin_skill_dirs(&ws_plugins_dir, Some(&ws_plugins_manifest)) {
+                load_dir(&pdir, "plugin", &mut out);
+            }
+            load_dir(&ws_dir, "workspace", &mut out);
+        }
     }
 
     out

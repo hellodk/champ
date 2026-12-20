@@ -157,4 +157,4 @@ Manual smoke checklist before a terminal milestone release:
 | Trust modals | **F9** audit tail, **F10** policy snapshot, **F12** doctor |
 | Routing | **F8** shows last routing decision; footer doctor dot matches LLM resolution |
 | First run | No providers → onboarding overlay; **F1** / Enter runs `champ setup --yes --ollama` |
-| Ink escape hatch | `CHAMP_USE_INK_TUI=1` disables native TUI (legacy `champ-ts`) |
+| Legacy TS fallback | `CHAMP_USE_TS_CLI=1` delegates to legacy `champ-ts` |
