@@ -48,6 +48,11 @@ impl ToolPreview {
         cwd: Option<String>,
         category: &str,
     ) -> Self {
+        let (isolation, network_restricted, warning) = if category == "shell" {
+            shell_isolation_preview()
+        } else {
+            (None, None, None)
+        };
         Self {
             preview_type: "command".into(),
             content: command.into(),
@@ -55,9 +60,9 @@ impl ToolPreview {
             category: Some(category.into()),
             target_paths: None,
             cwd,
-            isolation: shell_isolation_label(),
-            network_restricted: None,
-            warning: None,
+            isolation,
+            network_restricted,
+            warning,
         }
     }
 }
@@ -136,10 +141,24 @@ pub fn build_tool_preview(workspace: &Path, name: &str, args: &Value) -> Option<
     }
 }
 
-fn shell_isolation_label() -> Option<String> {
-    match std::env::var("CHAMP_REQUIRE_OS_ISOLATION").ok().as_deref() {
-        Some("1") | Some("true") => Some("os (bubblewrap when available)".into()),
-        _ => None,
+fn shell_isolation_preview() -> (Option<String>, Option<bool>, Option<String>) {
+    if !super::jobs::os_isolation_required() {
+        return (None, None, None);
+    }
+    let allow_net = std::env::var("CHAMP_ISOLATION_ALLOW_NETWORK")
+        .ok()
+        .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
+    match super::jobs::probe_bwrap_isolation() {
+        Ok(ver) => (
+            Some(format!("os ({ver})")),
+            Some(!allow_net),
+            None,
+        ),
+        Err(reason) => (
+            Some("unavailable (fail-closed)".into()),
+            None,
+            Some(reason),
+        ),
     }
 }
 
@@ -148,7 +167,7 @@ fn preview_write(workspace: &Path, args: &Value) -> Option<ToolPreview> {
     let content = arg_str(args, "content").unwrap_or_default();
     let path = workspace.join(rel.strip_prefix('/').unwrap_or(rel));
     let old = fs::read_to_string(&path).unwrap_or_default();
-    let diff = format_line_diff(&old, &content);
+    let diff = format_line_diff(&old, content);
     Some(ToolPreview::diff(
         diff,
         format!("write {}", rel),
@@ -161,6 +180,9 @@ fn preview_edit(workspace: &Path, args: &Value) -> Option<ToolPreview> {
     let old_snip = arg_str(args, "old_string")
         .or_else(|| arg_str(args, "old_content"))
         .unwrap_or_default();
+    if old_snip.is_empty() {
+        return None;
+    }
     let new_snip = arg_str(args, "new_string")
         .or_else(|| arg_str(args, "new_content"))
         .unwrap_or_default();
@@ -171,9 +193,9 @@ fn preview_edit(workspace: &Path, args: &Value) -> Option<ToolPreview> {
     let path = workspace.join(rel.strip_prefix('/').unwrap_or(rel));
     let text = fs::read_to_string(&path).ok()?;
     let updated = if replace_all {
-        text.replace(&old_snip, &new_snip)
+        text.replace(old_snip, new_snip)
     } else {
-        text.replacen(&old_snip, &new_snip, 1)
+        text.replacen(old_snip, new_snip, 1)
     };
     let diff = format_line_diff(&text, &updated);
     Some(ToolPreview::diff(
@@ -191,6 +213,9 @@ fn preview_hunks(workspace: &Path, args: &Value) -> Option<ToolPreview> {
     let hunks = args.get("hunks")?.as_array()?;
     for h in hunks {
         let old = h.get("old_string")?.as_str()?;
+        if old.is_empty() {
+            return None;
+        }
         let new = h.get("new_string")?.as_str()?;
         if updated.contains(old) {
             updated = updated.replacen(old, new, 1);
@@ -241,7 +266,7 @@ fn preview_shell(workspace: &Path, args: &Value) -> Option<ToolPreview> {
 }
 
 fn preview_git(args: &Value) -> Option<ToolPreview> {
-    let action = arg_str(args, "action").unwrap_or_else(|| "git".into());
+    let action = arg_str(args, "action").unwrap_or("git");
     Some(ToolPreview::command(
         args.to_string(),
         None,

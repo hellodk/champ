@@ -231,7 +231,7 @@ pub fn read_providers_document() -> Result<serde_json::Value, String> {
     serde_json::from_str(&text).map_err(|e| e.to_string())
 }
 
-fn config_key_help() -> String {
+pub fn config_key_help() -> String {
     CONFIG_KEYS
         .iter()
         .map(|k| format!("{}\t{}", k.key, k.description))
@@ -461,6 +461,29 @@ mod url {
 
 fn legacy_secret_id(kind: &str) -> String {
     format!("champ.{kind}.apiKey")
+}
+
+fn extract_env_placeholder(raw: &str) -> Option<String> {
+    let t = raw.trim();
+    let inner = t.strip_prefix("${env:")?.strip_suffix('}')?.trim();
+    if !inner.is_empty()
+        && inner
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '_')
+    {
+        Some(inner.to_string())
+    } else {
+        None
+    }
+}
+
+fn default_env_var_for_provider(kind: &str) -> Option<&'static str> {
+    match kind {
+        "claude" | "anthropic" => Some("ANTHROPIC_API_KEY"),
+        "openai" => Some("OPENAI_API_KEY"),
+        "gemini" => Some("GEMINI_API_KEY"),
+        _ => None,
+    }
 }
 
 fn yaml_to_json(v: &YamlValue) -> Value {
@@ -722,7 +745,7 @@ fn default_assignment(registry: &Value) -> Option<(String, String, usize)> {
 
 pub fn run_config(workspace: &Path, cmd: ConfigCommand) -> (i32, String, String) {
     match cmd {
-        ConfigCommand::Show => (0, config_key_help(), String::new()),
+        ConfigCommand::Show => export_config(workspace, true, false),
         ConfigCommand::Get { key } => match get_config_value(workspace, &key) {
             Ok(v) => (0, format!("{v}\n"), String::new()),
             Err(e) => (1, String::new(), format!("champ: {e}\n")),
@@ -766,18 +789,52 @@ pub fn run_config(workspace: &Path, cmd: ConfigCommand) -> (i32, String, String)
                         .into(),
                 );
             }
-            export_config(workspace, true)
+            export_config(workspace, true, true)
         }
         ConfigCommand::Migrate { dry_run } => migrate_from_yaml(dry_run),
         ConfigCommand::ScrubSecrets { dry_run } => scrub_yaml_secrets(dry_run),
         ConfigCommand::Routing { mode } => set_routing_mode(&mode),
-        ConfigCommand::Edit => (
+        ConfigCommand::Edit => run_config_edit(),
+    }
+}
+
+fn run_config_edit() -> (i32, String, String) {
+    let path = config_path();
+    let editor = std::env::var("VISUAL")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| std::env::var("EDITOR").ok().filter(|s| !s.trim().is_empty()));
+    let Some(editor) = editor else {
+        return (
+            0,
+            format!(
+                "No $EDITOR set. Edit {} or run \"champ config set <key> <value>\".\n",
+                path.display()
+            ),
+            String::new(),
+        );
+    };
+    if let Some(parent) = path.parent() {
+        if let Err(e) = fs::create_dir_all(parent) {
+            return (1, String::new(), format!("champ: {e}\n"));
+        }
+    }
+    #[cfg(windows)]
+    let status = std::process::Command::new("cmd")
+        .args(["/C", &format!("{editor} \"{}\"", path.display())])
+        .status();
+    #[cfg(not(windows))]
+    let status = std::process::Command::new("sh")
+        .args(["-c", &format!("{editor} \"$1\""), "--", &path.to_string_lossy()])
+        .status();
+    match status {
+        Ok(st) if st.success() => (0, String::new(), String::new()),
+        Ok(st) => (
             1,
             String::new(),
-            format!(
-                "not yet implemented in rust CLI: config edit (set $EDITOR or use \"champ config set <key> <value>\")\n",
-            ),
+            format!("champ: editor failed: exit {}\n", st.code().unwrap_or(1)),
         ),
+        Err(e) => (1, String::new(), format!("champ: editor failed: {e}\n")),
     }
 }
 
@@ -1078,13 +1135,27 @@ fn doctor_report(workspace: &Path) -> (i32, String, String) {
     )
 }
 
-fn export_config(workspace: &Path, redact: bool) -> (i32, String, String) {
+fn export_config(workspace: &Path, redact: bool, hide_refs: bool) -> (i32, String, String) {
     let settings = load_effective(workspace);
-    let selection = settings
+    let mut selection = settings
         .selection
         .as_ref()
-        .map(|s| redact_value(s, None, redact))
+        .cloned()
         .unwrap_or(Value::Null);
+    if redact {
+        if let Some(ep) = selection.get_mut("endpoint").and_then(|v| v.as_object_mut()) {
+            if let Some(cred) = ep.get("credential").cloned() {
+                if !cred.is_null() {
+                    ep.insert("credential".into(), json!(format_credential_ref(&cred)));
+                }
+            }
+        }
+    }
+    let selection = if selection.is_null() {
+        Value::Null
+    } else {
+        redact_value(&selection, None, hide_refs)
+    };
     let effective = selection
         .get("endpoint")
         .map(|ep| {
@@ -1120,9 +1191,9 @@ fn export_config(workspace: &Path, redact: bool) -> (i32, String, String) {
         "sources": settings.sources,
         "selection": if selection.is_null() { Value::Null } else { selection },
         "effective": effective,
-        "config": redact_value(&yaml_to_json(&settings.config), None, redact),
-        "registry": redact_value(&registry, None, redact),
-        "workspaceRef": settings.workspace_ref.as_ref().map(|v| redact_value(v, None, redact)),
+        "config": redact_value(&yaml_to_json(&settings.config), None, hide_refs),
+        "registry": redact_value(&registry, None, hide_refs),
+        "workspaceRef": settings.workspace_ref.as_ref().map(|v| redact_value(v, None, hide_refs)),
         "diagnostics": settings.diagnostics.iter().map(|d| json!({
             "level": d.level,
             "code": d.code,
@@ -1201,7 +1272,7 @@ fn migrate_from_yaml(dry_run: bool) -> (i32, String, String) {
         }
         let conf = conf_v.as_mapping();
         let base_url = conf
-            .and_then(|m| m.get(&YamlValue::String("baseUrl".into())))
+            .and_then(|m| m.get(YamlValue::String("baseUrl".into())))
             .and_then(|v| v.as_str());
         if endpoints.iter().any(|e| {
             e.get("provider").and_then(|v| v.as_str()) == Some(kind)
@@ -1210,26 +1281,34 @@ fn migrate_from_yaml(dry_run: bool) -> (i32, String, String) {
             continue;
         }
         planned += 1;
-        if CLOUD_PROVIDERS.contains(&kind) {
+        let api_key_raw = conf
+            .and_then(|m| m.get(YamlValue::String("apiKey".into())))
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .trim();
+        let env_ref = extract_env_placeholder(api_key_raw);
+        let std_env = default_env_var_for_provider(kind);
+        let std_env_set = std_env.is_some_and(|v| {
+            std::env::var(v)
+                .ok()
+                .is_some_and(|s| !s.trim().is_empty())
+        });
+        if CLOUD_PROVIDERS.contains(&kind) && env_ref.is_none() && !std_env_set {
+            let hint_var = std_env.unwrap_or("API_KEY");
             warnings.push_str(&format!(
-                "Warning: Cloud provider \"{kind}\" cannot recover keys from YAML; set its key via `champ setup` or environment variables.\n"
+                "Warning: Cloud provider \"{kind}\" cannot store inline keys in OS keyring from Rust CLI; export {hint_var} or use `${{env:{hint_var}}}` in config.yaml.\n"
             ));
         }
         if !dry_run {
             let model = conf
-                .and_then(|m| m.get(&YamlValue::String("model".into())))
+                .and_then(|m| m.get(YamlValue::String("model".into())))
                 .and_then(|v| v.as_str())
                 .unwrap_or("");
             let id = format!("ep_{kind}_{}", endpoints.len());
-            let has_key = conf
-                .and_then(|m| m.get(&YamlValue::String("apiKey".into())))
-                .and_then(|v| v.as_str())
-                .map(|s| !s.is_empty())
-                .unwrap_or(false);
-            let credential = if CLOUD_PROVIDERS.contains(&kind) {
-                json!({"kind": "keyring", "id": legacy_secret_id(kind)})
-            } else if has_key {
-                json!({"kind": "keyring", "id": legacy_secret_id(kind)})
+            let credential = if let Some(var) = env_ref {
+                json!({"kind": "env", "name": var})
+            } else if std_env_set {
+                json!({"kind": "env", "name": std_env.unwrap()})
             } else {
                 Value::Null
             };
@@ -1310,11 +1389,12 @@ fn strip_provider_api_keys(yaml_text: &str, kinds: &HashSet<String>) -> String {
             } else if in_providers {
                 if let Some(key) = trimmed.split(':').next() {
                     let k = key.trim();
-                    if k.chars().all(|c| c.is_ascii_alphanumeric() || c == '-') && trimmed.ends_with(':') {
-                        if current_kind.is_none() || indent <= kind_indent {
-                            current_kind = Some(k.to_string());
-                            kind_indent = indent;
-                        }
+                    if k.chars().all(|c| c.is_ascii_alphanumeric() || c == '-')
+                        && trimmed.ends_with(':')
+                        && (current_kind.is_none() || indent <= kind_indent)
+                    {
+                        current_kind = Some(k.to_string());
+                        kind_indent = indent;
                     }
                 }
                 if let Some(kind) = current_kind.as_deref() {
@@ -1373,7 +1453,7 @@ fn scrub_yaml_secrets(dry_run: bool) -> (i32, String, String) {
         };
         let conf = conf_v.as_mapping();
         let api_key = conf
-            .and_then(|m| m.get(&YamlValue::String("apiKey".into())))
+            .and_then(|m| m.get(YamlValue::String("apiKey".into())))
             .and_then(|v| v.as_str())
             .unwrap_or("")
             .trim();
@@ -1381,7 +1461,7 @@ fn scrub_yaml_secrets(dry_run: bool) -> (i32, String, String) {
             continue;
         }
         let base_url = conf
-            .and_then(|m| m.get(&YamlValue::String("baseUrl".into())))
+            .and_then(|m| m.get(YamlValue::String("baseUrl".into())))
             .and_then(|v| v.as_str());
         let endpoint = endpoints
             .iter()
@@ -1401,38 +1481,88 @@ fn scrub_yaml_secrets(dry_run: bool) -> (i32, String, String) {
             continue;
         };
         match ep.get("credential").and_then(|c| c.get("kind")).and_then(|v| v.as_str()) {
-            Some("env") | Some("keyring") => {
-                scrubbed.push(format!("providers.{kind}.apiKey"));
-                kinds.insert(kind.to_string());
+            Some("env") => {
+                let env_name = ep
+                    .get("credential")
+                    .and_then(|c| c.get("envVar").or_else(|| c.get("name")))
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("");
+                let env_present = !env_name.is_empty()
+                    && std::env::var(env_name)
+                        .ok()
+                        .is_some_and(|v| !v.trim().is_empty());
+                if env_present {
+                    scrubbed.push(format!("providers.{kind}.apiKey"));
+                    kinds.insert(kind.to_string());
+                } else {
+                    skipped.push_str(&format!(
+                        "Skipped: providers.{kind}.apiKey (env var \"{env_name}\" is not set; export it before scrubbing to preserve Rust config loading)\n"
+                    ));
+                }
+            }
+            Some("keyring") => {
+                skipped.push_str(&format!(
+                    "Skipped: providers.{kind}.apiKey (OS keyring cannot be verified from Rust CLI; keep inline or switch to env credential before scrubbing)\n"
+                ));
             }
             _ => {
                 skipped.push_str(&format!(
-                    "Skipped: providers.{kind}.apiKey (no credential on migrated endpoint)\n"
+                    "Skipped: providers.{kind}.apiKey (no env-backed credential on migrated endpoint)\n"
                 ));
             }
         }
     }
 
-    // Also scrub inline integrations apiToken or mcp bearer tokens in config.yaml.
+    // Also scrub inline integrations apiToken or mcp bearer tokens in config.yaml when env-backed.
     let mut parsed_yaml = serde_yaml::from_str::<YamlValue>(&text).ok();
     let mut extra_scrubbed = Vec::new();
     if let Some(YamlValue::Mapping(ref mut root)) = parsed_yaml {
-        if let Some(YamlValue::Mapping(integrations)) = root.get_mut(&YamlValue::String("integrations".into())) {
+        if let Some(YamlValue::Mapping(integrations)) = root.get_mut(YamlValue::String("integrations".into())) {
             for svc in ["jira", "confluence"] {
-                if let Some(YamlValue::Mapping(sec)) = integrations.get_mut(&YamlValue::String(svc.into())) {
-                    if sec.remove(&YamlValue::String("apiToken".into())).is_some() {
+                if let Some(YamlValue::Mapping(sec)) = integrations.get_mut(YamlValue::String(svc.into())) {
+                    let raw_tok = sec
+                        .get(YamlValue::String("apiToken".into()))
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("")
+                        .trim();
+                    if raw_tok.is_empty() || extract_env_placeholder(raw_tok).is_some() {
+                        continue;
+                    }
+                    let env_ok = match svc {
+                        "jira" => ["JIRA_API_TOKEN", "ATLASSIAN_API_TOKEN"]
+                            .iter()
+                            .any(|k| std::env::var(k).ok().is_some_and(|v| !v.trim().is_empty())),
+                        _ => ["CONFLUENCE_API_TOKEN", "ATLASSIAN_API_TOKEN"]
+                            .iter()
+                            .any(|k| std::env::var(k).ok().is_some_and(|v| !v.trim().is_empty())),
+                    };
+                    if env_ok {
+                        sec.remove(YamlValue::String("apiToken".into()));
                         extra_scrubbed.push(format!("integrations.{svc}.apiToken"));
+                    } else {
+                        skipped.push_str(&format!(
+                            "Skipped: integrations.{svc}.apiToken (export {}_API_TOKEN before scrubbing)\n",
+                            svc.to_ascii_uppercase()
+                        ));
                     }
                 }
             }
         }
-        if let Some(YamlValue::Mapping(mcp)) = root.get_mut(&YamlValue::String("mcp".into())) {
-            if let Some(YamlValue::Sequence(servers)) = mcp.get_mut(&YamlValue::String("servers".into())) {
+        if let Some(YamlValue::Mapping(mcp)) = root.get_mut(YamlValue::String("mcp".into())) {
+            if let Some(YamlValue::Sequence(servers)) = mcp.get_mut(YamlValue::String("servers".into())) {
                 for s in servers.iter_mut() {
                     if let YamlValue::Mapping(sm) = s {
-                        if sm.remove(&YamlValue::String("bearerToken".into())).is_some() {
-                            extra_scrubbed.push("mcp.servers[].bearerToken".into());
+                        let raw_tok = sm
+                            .get(YamlValue::String("bearerToken".into()))
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("")
+                            .trim();
+                        if raw_tok.is_empty() || extract_env_placeholder(raw_tok).is_some() {
+                            continue;
                         }
+                        skipped.push_str(
+                            "Skipped: mcp.servers[].bearerToken (replace with ${env:VAR} before scrubbing)\n",
+                        );
                     }
                 }
             }
@@ -1454,10 +1584,10 @@ fn scrub_yaml_secrets(dry_run: bool) -> (i32, String, String) {
         strip_provider_api_keys(&text, &kinds)
     } else if let Some(mut doc) = parsed_yaml {
         if let YamlValue::Mapping(ref mut root) = doc {
-            if let Some(YamlValue::Mapping(provs)) = root.get_mut(&YamlValue::String("providers".into())) {
+            if let Some(YamlValue::Mapping(provs)) = root.get_mut(YamlValue::String("providers".into())) {
                 for k in &kinds {
-                    if let Some(YamlValue::Mapping(pm)) = provs.get_mut(&YamlValue::String(k.clone())) {
-                        pm.remove(&YamlValue::String("apiKey".into()));
+                    if let Some(YamlValue::Mapping(pm)) = provs.get_mut(YamlValue::String(k.clone())) {
+                        pm.remove(YamlValue::String("apiKey".into()));
                     }
                 }
             }
@@ -1511,15 +1641,23 @@ mod tests {
     }
 
     #[test]
-    fn config_show_lists_keys() {
+    fn config_show_outputs_redacted_effective_json_and_key_help_lists_keys() {
         let _guard = crate::security::TEST_ENV_LOCK
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-        let (_, ws) = tmp_ws("show");
+        let (home, ws) = tmp_ws("show");
+        std::env::set_var("CHAMP_HOME", &home);
         let (code, out, _) = run_config(&ws, ConfigCommand::Show);
         assert_eq!(code, 0);
-        assert!(out.contains("provider\t"));
-        assert!(out.contains("agent.defaultMode\t"));
+        let parsed: Value = serde_json::from_str(&out).expect("valid JSON from config show");
+        assert!(parsed.get("effective").is_some());
+        assert!(parsed.get("registry").is_some());
+
+        let help = config_key_help();
+        assert!(help.contains("provider\t"));
+        assert!(help.contains("agent.defaultMode\t"));
+        std::env::remove_var("CHAMP_HOME");
+        let _ = fs::remove_dir_all(home);
     }
 
     #[test]
