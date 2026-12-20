@@ -1,6 +1,7 @@
 //! Multi-provider endpoint resolution, capability detection, and mid-session model switching.
 
 use std::path::Path;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 use std::process::Command;
 
 use serde::{Deserialize, Serialize};

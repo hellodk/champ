@@ -1,5 +1,6 @@
 use std::io::{self, BufRead, IsTerminal, Write};
 use std::path::Path;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 use std::process::{Command, Stdio};
 use std::time::Instant;
 
@@ -202,6 +203,8 @@ pub fn store_secret_in_keyring_or_env_ref(
     id: &str,
     secret: &str,
 ) -> (Value, Option<String>) {
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    let _ = secret;
     #[cfg(target_os = "linux")]
     if std::env::var_os("DBUS_SESSION_BUS_ADDRESS").is_some() {
         if let Ok(mut child) = Command::new("secret-tool")
