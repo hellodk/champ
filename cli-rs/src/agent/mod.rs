@@ -83,18 +83,10 @@ pub fn build_system_prompt(workspace: &Path, base: Option<&str>) -> String {
     parts.join("\n\n")
 }
 
+#[derive(Default)]
 pub struct ThinkingTagRouter {
     in_think: bool,
     pending: String,
-}
-
-impl Default for ThinkingTagRouter {
-    fn default() -> Self {
-        Self {
-            in_think: false,
-            pending: String::new(),
-        }
-    }
 }
 
 impl ThinkingTagRouter {
@@ -161,6 +153,8 @@ pub fn strip_thinking_tags(text: &str) -> String {
     vis.trim().to_string()
 }
 
+#[allow(clippy::type_complexity)]
+#[derive(Default)]
 pub struct TurnHooks {
     pub on_text: Option<Box<dyn FnMut(&str) + Send>>,
     pub on_reasoning: Option<Box<dyn FnMut(&str) + Send>>,
@@ -170,21 +164,6 @@ pub struct TurnHooks {
     pub on_ask_user: Option<Box<dyn FnMut(&str, &[String]) -> Option<String> + Send>>,
     pub approve: Option<Box<dyn FnMut(&tool_preview::ApprovalRequest) -> bool + Send>>,
     pub abort: Option<Arc<AtomicBool>>,
-}
-
-impl Default for TurnHooks {
-    fn default() -> Self {
-        Self {
-            on_text: None,
-            on_reasoning: None,
-            on_tool_start: None,
-            on_tool_result: None,
-            on_plan: None,
-            on_ask_user: None,
-            approve: None,
-            abort: None,
-        }
-    }
 }
 
 pub struct AgentRuntimeContext {
@@ -204,6 +183,7 @@ pub struct AgentRuntimeContext {
     pub proactive_compact_ratio: f64,
     pub plan_items: Vec<tools::TodoItem>,
     pub last_file_checkpoint_id: Option<String>,
+    pub last_turn_edited_paths: Vec<String>,
     pub messages: Vec<Value>,
     pub session_id: Option<String>,
     pub last_usage: Option<llm::TokenUsage>,
@@ -242,6 +222,7 @@ impl AgentRuntimeContext {
             proactive_compact_ratio: compaction::compaction_ratio(),
             plan_items: Vec::new(),
             last_file_checkpoint_id: None,
+            last_turn_edited_paths: Vec::new(),
             messages,
             session_id: None,
             last_usage: None,
@@ -266,23 +247,28 @@ impl AgentRuntimeContext {
             .session_id
             .clone()
             .ok_or_else(|| "no active session id to rewind".to_string())?;
-        let restored = crate::session_log::restore_file_checkpoint(&self.workspace, &sid, cp_id)?;
+        let restored = restore_and_consume_file_checkpoint(&self.workspace, &sid, cp_id)?;
+        let remaining = crate::session_log::load_file_checkpoints(&self.workspace, &sid)
+            .unwrap_or_default();
+        self.last_file_checkpoint_id = remaining.last().map(|r| r.id.clone());
+        self.pending_edits.clear();
+        self.files_read.clear();
         // Roll back the most recent user+assistant+tool turn in memory cleanly.
         if let Some(last_user) = self
             .messages
             .iter()
             .rposition(|m| m.get("role").and_then(|v| v.as_str()) == Some("user"))
         {
-            let non_sys = self.messages[..last_user]
+            let keep_turns = self.messages[..last_user]
                 .iter()
-                .filter(|m| m.get("role").and_then(|v| v.as_str()) != Some("system"))
+                .filter(|m| m.get("role").and_then(|v| v.as_str()) == Some("user"))
                 .count();
             self.messages.truncate(last_user);
-            let _ = crate::session_log::truncate_session_to_turn_count(
+            crate::session_log::truncate_session_to_turn_count(
                 &self.workspace,
                 &sid,
-                non_sys,
-            );
+                keep_turns,
+            )?;
         }
         Ok(restored)
     }
@@ -322,6 +308,12 @@ impl AgentRuntimeContext {
         }
         self.messages.extend(replay.messages);
         self.session_id = Some(session_id.to_string());
+        self.plan_items.clear();
+        self.pending_edits.clear();
+        self.files_read.clear();
+        self.last_file_checkpoint_id = None;
+        self.last_turn_edited_paths.clear();
+        self.allowed_tools = None;
         Ok(count)
     }
 
@@ -378,6 +370,12 @@ impl AgentRuntimeContext {
             "role": "system",
             "content": self.system_prompt
         })];
+        self.plan_items.clear();
+        self.pending_edits.clear();
+        self.files_read.clear();
+        self.last_file_checkpoint_id = None;
+        self.last_turn_edited_paths.clear();
+        self.allowed_tools = None;
     }
 
     pub fn tool_specs(&self) -> Vec<Value> {
@@ -412,9 +410,58 @@ impl AgentRuntimeContext {
     }
 }
 
+fn validate_explicit_endpoint_id(endpoint_id: &str) -> Result<(), String> {
+    let trimmed = endpoint_id.trim();
+    if trimmed.is_empty() {
+        return Err("endpoint cannot be empty".into());
+    }
+    let reg = crate::config_cmd::read_providers_document()
+        .unwrap_or_else(|_| serde_json::json!({}));
+    let exists = reg
+        .get("endpoints")
+        .and_then(|v| v.as_array())
+        .is_some_and(|arr| {
+            arr.iter().any(|e| {
+                e.get("id").and_then(|v| v.as_str()) == Some(trimmed)
+                    || e.get("name")
+                        .and_then(|v| v.as_str())
+                        .is_some_and(|n| n.eq_ignore_ascii_case(trimmed))
+            })
+        });
+    if !exists {
+        return Err(format!("unknown endpoint \"{trimmed}\""));
+    }
+    Ok(())
+}
+
 pub fn resolve_flags_endpoint(flags: &Flags) -> Result<llm::LlmEndpoint, String> {
-    llm::resolve_endpoint_with_overrides(
-        flags.provider.as_deref(),
+    if let Some(ref ep_id) = flags.endpoint {
+        validate_explicit_endpoint_id(ep_id)?;
+    }
+    let ws = (!flags.cwd.trim().is_empty()).then(|| Path::new(&flags.cwd));
+    let provider_or_endpoint = flags.endpoint.as_deref().or(flags.provider.as_deref());
+    providers::resolve_endpoint_with_workspace(
+        ws,
+        "coding",
+        provider_or_endpoint,
+        flags.model.as_deref(),
+        flags.base_url.as_deref(),
+        flags.api_key.as_deref(),
+    )
+}
+
+pub fn resolve_flags_endpoint_in_workspace(
+    workspace: &Path,
+    flags: &Flags,
+) -> Result<llm::LlmEndpoint, String> {
+    if let Some(ref ep_id) = flags.endpoint {
+        validate_explicit_endpoint_id(ep_id)?;
+    }
+    let provider_or_endpoint = flags.endpoint.as_deref().or(flags.provider.as_deref());
+    providers::resolve_endpoint_with_workspace(
+        Some(workspace),
+        "coding",
+        provider_or_endpoint,
         flags.model.as_deref(),
         flags.base_url.as_deref(),
         flags.api_key.as_deref(),
@@ -422,6 +469,10 @@ pub fn resolve_flags_endpoint(flags: &Flags) -> Result<llm::LlmEndpoint, String>
 }
 
 pub async fn run_from_flags(workspace: &Path, flags: &Flags, task: &str) -> i32 {
+    if flags.commit && permission_read_only(flags) {
+        eprintln!("champ: --commit cannot be combined with --permission-profile read-only");
+        return 2;
+    }
     let mut hooks = TurnHooks::default();
     let mut jsonl_sink = if flags.json {
         Some(jsonl::JsonlEventSink::new())
@@ -442,7 +493,7 @@ pub async fn run_from_flags(workspace: &Path, flags: &Flags, task: &str) -> i32 
     .await
     {
         Ok((reply, _status)) => {
-            let model = resolve_flags_endpoint(flags)
+            let model = resolve_flags_endpoint_in_workspace(workspace, flags)
                 .map(|e| e.model)
                 .unwrap_or_else(|_| "unknown".into());
             let _ = crate::session_log::append_agent_turn(
@@ -465,6 +516,7 @@ pub async fn run_from_flags(workspace: &Path, flags: &Flags, task: &str) -> i32 
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 pub async fn run_turn(
     workspace: &Path,
     flags: &Flags,
@@ -476,14 +528,26 @@ pub async fn run_turn(
     _mcp: Option<&crate::mcp_client::McpHub>,
 ) -> Result<(String, &'static str), String> {
     let read_only = permission_read_only(flags);
+    if flags.commit && read_only {
+        return Err("--commit cannot be combined with read-only permission profile".into());
+    }
     let auto_approve = flags.yes || flags.permission_profile.as_deref() == Some("autonomous");
     let max_iter = flags.max_iterations.unwrap_or(40);
     let ep = if let Some(e) = endpoint {
         e.clone()
     } else {
-        resolve_flags_endpoint(flags)?
+        resolve_flags_endpoint_in_workspace(workspace, flags)?
     };
     let mut ctx = AgentRuntimeContext::new(workspace, ep.clone(), read_only, auto_approve).await;
+    if let Some(ref file_path) = flags.file {
+        let trimmed = file_path.trim();
+        if !trimmed.is_empty() {
+            ctx.messages.push(json!({
+                "role": "system",
+                "content": format!("Target file context (--file): {trimmed}")
+            }));
+        }
+    }
     if let Some(skill_name) = &flags.skill {
         if let Some(sk) = crate::skills::resolve_skill(workspace, skill_name, flags.no_skills) {
             if !sk.allowed_tools.is_empty() {
@@ -495,17 +559,31 @@ pub async fn run_turn(
             }));
         }
     }
-    if let Some(id) = flags.session.as_deref() {
+    let effective_session_id = if let Some(ref import_path) = flags.import_session {
+        let imported_id = crate::session::import_session_file(
+            workspace,
+            Path::new(import_path),
+            flags.session.as_deref(),
+        )?;
+        let count = ctx.load_session(&imported_id)?;
+        if count > 0 && jsonl.is_none() {
+            eprintln!("champ: imported session {imported_id} ({count} message(s) in context)");
+        }
+        Some(imported_id)
+    } else if let Some(id) = flags.session.as_deref() {
         let count = ctx.load_session(id)?;
         if count > 0 && jsonl.is_none() {
             eprintln!("champ: resumed session {id} ({count} message(s) in context)");
         }
-    }
+        Some(id.to_string())
+    } else {
+        None
+    };
 
     if let Some(sink) = jsonl.as_mut() {
         let _ = sink.start_session(
             &workspace.display().to_string(),
-            flags.session.as_deref(),
+            effective_session_id.as_deref(),
             Some(&ep.model),
             flags
                 .mode
@@ -516,11 +594,16 @@ pub async fn run_turn(
         );
     }
 
-    run_session_hooks(HookEvent::SessionStart, flags.session.as_deref(), workspace).await;
+    run_session_hooks(
+        HookEvent::SessionStart,
+        effective_session_id.as_deref(),
+        workspace,
+    )
+    .await;
     let result = run_loop_with_ctx(
         &mut ctx,
         task,
-        flags.session.as_deref(),
+        effective_session_id.as_deref(),
         max_iter,
         headless,
         hooks,
@@ -528,7 +611,29 @@ pub async fn run_turn(
         None,
     )
     .await;
-    run_session_hooks(HookEvent::SessionEnd, flags.session.as_deref(), workspace).await;
+    if flags.commit {
+        if let Ok((_, "success")) = &result {
+            let paths: Vec<String> = ctx.last_turn_edited_paths.clone();
+            if !paths.is_empty() {
+                match commit_agent_changes(workspace, &paths, task) {
+                    Ok(hash) => {
+                        if jsonl.is_none() {
+                            eprintln!("champ: committed {hash}");
+                        }
+                    }
+                    Err(reason) => {
+                        eprintln!("champ: --commit skipped: {reason}");
+                    }
+                }
+            }
+        }
+    }
+    run_session_hooks(
+        HookEvent::SessionEnd,
+        effective_session_id.as_deref(),
+        workspace,
+    )
+    .await;
     ctx.shutdown().await;
 
     if let Some(sink) = jsonl.as_mut() {
@@ -562,6 +667,7 @@ fn stdin_is_tty() -> bool {
     std::io::stdin().is_terminal()
 }
 
+#[allow(clippy::too_many_arguments)]
 pub async fn run_loop_with_ctx(
     ctx: &mut AgentRuntimeContext,
     task: &str,
@@ -575,6 +681,7 @@ pub async fn run_loop_with_ctx(
     if let Some(sid) = session_id {
         ctx.session_id = Some(sid.to_string());
     }
+    ctx.last_turn_edited_paths.clear();
     let prompt_hook = run_lifecycle_hooks(
         HookEvent::UserPromptSubmit,
         ctx.session_id.as_deref(),
@@ -694,6 +801,11 @@ pub async fn run_loop_with_ctx(
             if let (Some(sid), Some(cp_id)) = (ctx.session_id.as_deref(), turn_file_cp_id.as_deref()) {
                 let _ = crate::session_log::record_post_checkpoint_hashes(&ctx.workspace, sid, cp_id);
             }
+            for edit in &ctx.pending_edits {
+                if !ctx.last_turn_edited_paths.contains(&edit.path) {
+                    ctx.last_turn_edited_paths.push(edit.path.clone());
+                }
+            }
             if let Ok(Some(rev_id)) =
                 crate::review_cmd::record_agent_edits(&ctx.workspace, &ctx.pending_edits)
             {
@@ -727,21 +839,27 @@ pub async fn run_loop_with_ctx(
             })
             .collect();
 
-        if turn_file_cp_id.is_none() {
-            if let Some(sid) = ctx.session_id.as_deref() {
-                let mutpaths: Vec<String> = parsed_calls
-                    .iter()
-                    .filter(|(_, n, _)| is_mutating_file_tool(n))
-                    .filter_map(|(_, _, r)| {
-                        r.as_ref()
-                            .ok()
-                            .and_then(|v| v.get("path"))
-                            .and_then(|p| p.as_str())
-                            .map(str::to_string)
-                    })
-                    .collect();
-                if !mutpaths.is_empty() {
-                    if let Ok(cp_id) = crate::session_log::create_file_checkpoint(&ctx.workspace, sid, &mutpaths) {
+        if let Some(sid) = ctx.session_id.as_deref() {
+            let mutpaths: Vec<String> = parsed_calls
+                .iter()
+                .filter(|(_, n, _)| is_mutating_file_tool(n))
+                .filter_map(|(_, _, r)| {
+                    r.as_ref()
+                        .ok()
+                        .and_then(|v| v.get("path"))
+                        .and_then(|p| p.as_str())
+                        .map(str::to_string)
+                })
+                .collect();
+            if !mutpaths.is_empty() {
+                let was_none = turn_file_cp_id.is_none();
+                if let Ok(Some(cp_id)) = ensure_turn_file_checkpoint(
+                    &ctx.workspace,
+                    sid,
+                    &mut turn_file_cp_id,
+                    &mutpaths,
+                ) {
+                    if was_none {
                         let _ = crate::session_log::append_checkpoint_with_file_id(
                             &ctx.workspace,
                             sid,
@@ -749,9 +867,8 @@ pub async fn run_loop_with_ctx(
                             "Automatic pre-edit checkpoint",
                             Some(&cp_id),
                         );
-                        ctx.last_file_checkpoint_id = Some(cp_id.clone());
-                        turn_file_cp_id = Some(cp_id);
                     }
+                    ctx.last_file_checkpoint_id = Some(cp_id);
                 }
             }
         }
@@ -770,7 +887,7 @@ pub async fn run_loop_with_ctx(
         let out_budget =
             tools::tool_output_budget_for_context(Some(ctx.endpoint.capabilities.context_window));
 
-        for ((id, name, arg_res), (ok, content)) in parsed_calls.iter().zip(results.into_iter()) {
+        for ((id, name, arg_res), (ok, content)) in parsed_calls.iter().zip(results) {
             let budgeted = tools::budget_tool_output_with_spill(
                 Some(&ctx.workspace),
                 id,
@@ -840,6 +957,400 @@ pub async fn run_loop_with_ctx(
     }
     let _ = run_lifecycle_hooks(HookEvent::Stop, ctx.session_id.as_deref(), None, &ctx.workspace).await;
     Err("max iterations reached".into())
+}
+
+fn now_ms_i64() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(0)
+}
+
+fn is_valid_checkpoint_id(cp_id: &str) -> bool {
+    !cp_id.is_empty()
+        && cp_id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+}
+
+fn is_protected_checkpoint_path(rel_norm: &str) -> bool {
+    let lower = rel_norm.trim_start_matches("./").to_ascii_lowercase();
+    matches!(
+        lower.as_str(),
+        ".champ/audit.jsonl"
+            | ".champ/policy.json"
+            | ".champ/hooks.json"
+            | ".champ/plugins.json"
+            | ".champ/plugins"
+            | ".champ/mcp.json"
+            | "champ.json"
+            | ".champ/lsp.yaml"
+            | ".champ/lsp.yml"
+            | ".champ/lsp.json"
+            | ".champ/allowlist.json"
+            | ".champ/teams"
+            | ".champ/skills"
+            | ".champ/rules"
+            | ".git"
+    ) || lower.starts_with(".champ/policy")
+        || lower.starts_with(".champ/lsp.")
+        || lower.starts_with(".champ/plugins/")
+        || lower.starts_with(".champ/teams/")
+        || lower.starts_with(".champ/skills/")
+        || lower.starts_with(".champ/rules/")
+        || lower.starts_with(".git/")
+}
+
+fn normalize_checkpoint_rel_path(workspace: &Path, rel: &str) -> Result<String, String> {
+    let trimmed = rel.trim();
+    if trimmed.is_empty() {
+        return Err("empty checkpoint path".into());
+    }
+    let abs = tools::resolve_in_workspace_for_write(workspace, trimmed)?;
+    let ws_canon = workspace
+        .canonicalize()
+        .map_err(|e| format!("workspace error: {e}"))?;
+    let stripped = abs
+        .strip_prefix(&ws_canon)
+        .map_err(|_| "path escapes workspace".to_string())?;
+    let norm = stripped
+        .to_string_lossy()
+        .replace('\\', "/")
+        .trim_start_matches("./")
+        .to_string();
+    if norm.is_empty() {
+        return Err("invalid checkpoint path".into());
+    }
+    if is_protected_checkpoint_path(&norm) {
+        return Err(format!(
+            "refusing to checkpoint protected security file: {norm}"
+        ));
+    }
+    Ok(norm)
+}
+
+fn checkpoint_store_path(workspace: &Path, session_id: &str) -> Result<PathBuf, String> {
+    if !crate::session::is_valid_session_id(session_id) {
+        return Err(format!("invalid session id: {session_id}"));
+    }
+    let ws_canon = workspace
+        .canonicalize()
+        .map_err(|e| format!("workspace error: {e}"))?;
+    Ok(ws_canon
+        .join(".champ")
+        .join("checkpoints")
+        .join(format!("{session_id}.json")))
+}
+
+fn binary_blob_path(
+    workspace: &Path,
+    session_id: &str,
+    cp_id: &str,
+    rel_path: &str,
+) -> Result<(PathBuf, PathBuf), String> {
+    if !crate::session::is_valid_session_id(session_id) {
+        return Err(format!("invalid session id: {session_id}"));
+    }
+    if !is_valid_checkpoint_id(cp_id) {
+        return Err(format!("invalid checkpoint id: {cp_id}"));
+    }
+    let ws_canon = workspace
+        .canonicalize()
+        .map_err(|e| format!("workspace error: {e}"))?;
+    let blobs_dir = ws_canon
+        .join(".champ")
+        .join("checkpoints")
+        .join(format!("{session_id}-blobs"));
+    let digest: String = crate::security::sha256_bytes(rel_path.as_bytes())
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect();
+    let file_path = blobs_dir.join(format!("{cp_id}-{digest}.bin"));
+    Ok((blobs_dir, file_path))
+}
+
+fn snapshot_entry_for_path(
+    workspace: &Path,
+    session_id: &str,
+    cp_id: &str,
+    rel_norm: &str,
+) -> Result<crate::session_log::FileSnapshotEntry, String> {
+    if is_protected_checkpoint_path(rel_norm) {
+        return Err(format!(
+            "refusing to checkpoint protected security file: {rel_norm}"
+        ));
+    }
+    let abs = tools::resolve_in_workspace_for_write(workspace, rel_norm)?;
+    let existed = abs.exists();
+    let before_content = if existed {
+        let bytes = std::fs::read(&abs)
+            .map_err(|e| format!("failed reading {rel_norm} for checkpoint: {e}"))?;
+        match String::from_utf8(bytes) {
+            Ok(text) => Some(text),
+            Err(utf8_err) => {
+                let raw_bytes = utf8_err.into_bytes();
+                let (blobs_dir, blob_path) =
+                    binary_blob_path(workspace, session_id, cp_id, rel_norm)?;
+                let ws_canon = workspace
+                    .canonicalize()
+                    .map_err(|e| format!("workspace error: {e}"))?;
+                if !blob_path.starts_with(&blobs_dir) {
+                    return Err("invalid binary blob path".into());
+                }
+                crate::security::write_atomic_secure_bytes_under(
+                    &ws_canon,
+                    &blob_path,
+                    &raw_bytes,
+                    true,
+                )?;
+                None
+            }
+        }
+    } else {
+        None
+    };
+    Ok(crate::session_log::FileSnapshotEntry {
+        path: rel_norm.to_string(),
+        existed,
+        before_content,
+        before_content_b64: None,
+        after_sha256: None,
+    })
+}
+
+pub fn ensure_turn_file_checkpoint(
+    workspace: &Path,
+    session_id: &str,
+    current_cp_id: &mut Option<String>,
+    rel_paths: &[String],
+) -> Result<Option<String>, String> {
+    let mut unique: Vec<String> = Vec::new();
+    for p in rel_paths {
+        if p.trim().is_empty() {
+            continue;
+        }
+        let norm = normalize_checkpoint_rel_path(workspace, p)?;
+        if !unique.contains(&norm) {
+            unique.push(norm);
+        }
+    }
+    if unique.is_empty() {
+        return Ok(current_cp_id.clone());
+    }
+
+    let mut records = crate::session_log::load_file_checkpoints(workspace, session_id)?;
+    let cp_id = if let Some(existing_id) = current_cp_id.as_deref() {
+        if !is_valid_checkpoint_id(existing_id) {
+            return Err(format!("invalid checkpoint id: {existing_id}"));
+        }
+        if let Some(rec) = records.iter_mut().find(|r| r.id == existing_id) {
+            let mut added = false;
+            for rel in &unique {
+                let already = rec.entries.iter().any(|e| {
+                    normalize_checkpoint_rel_path(workspace, &e.path)
+                        .ok()
+                        .as_deref()
+                        == Some(rel.as_str())
+                        || e.path
+                            .trim()
+                            .replace('\\', "/")
+                            .trim_start_matches("./")
+                            == rel.as_str()
+                });
+                if !already {
+                    let entry = snapshot_entry_for_path(workspace, session_id, existing_id, rel)?;
+                    rec.entries.push(entry);
+                    added = true;
+                }
+            }
+            if !added {
+                return Ok(Some(existing_id.to_string()));
+            }
+            existing_id.to_string()
+        } else {
+            let new_id = format!("fcp-{}-{}", now_ms_i64(), crate::security::random_hex(4));
+            let mut entries = Vec::with_capacity(unique.len());
+            for rel in &unique {
+                entries.push(snapshot_entry_for_path(workspace, session_id, &new_id, rel)?);
+            }
+            records.push(crate::session_log::FileCheckpointRecord {
+                id: new_id.clone(),
+                created_at: now_ms_i64(),
+                entries,
+            });
+            *current_cp_id = Some(new_id.clone());
+            new_id
+        }
+    } else {
+        let new_id = format!("fcp-{}-{}", now_ms_i64(), crate::security::random_hex(4));
+        let mut entries = Vec::with_capacity(unique.len());
+        for rel in &unique {
+            entries.push(snapshot_entry_for_path(workspace, session_id, &new_id, rel)?);
+        }
+        records.push(crate::session_log::FileCheckpointRecord {
+            id: new_id.clone(),
+            created_at: now_ms_i64(),
+            entries,
+        });
+        *current_cp_id = Some(new_id.clone());
+        new_id
+    };
+
+    let ws_canon = workspace
+        .canonicalize()
+        .map_err(|e| format!("workspace error: {e}"))?;
+    let path = checkpoint_store_path(workspace, session_id)?;
+    let json = serde_json::to_string_pretty(&records).map_err(|e| e.to_string())?;
+    crate::security::write_atomic_secure_bytes_under(&ws_canon, &path, json.as_bytes(), true)?;
+    Ok(Some(cp_id))
+}
+
+fn restore_and_consume_file_checkpoint(
+    workspace: &Path,
+    session_id: &str,
+    cp_id: Option<&str>,
+) -> Result<Vec<String>, String> {
+    if let Some(id) = cp_id {
+        if !is_valid_checkpoint_id(id) {
+            return Err(format!("invalid checkpoint id: {id}"));
+        }
+    }
+    let mut records = crate::session_log::load_file_checkpoints(workspace, session_id)?;
+    let idx = if let Some(id) = cp_id {
+        records
+            .iter()
+            .position(|r| r.id == id)
+            .ok_or_else(|| format!("checkpoint not found: {id}"))?
+    } else {
+        records
+            .len()
+            .checked_sub(1)
+            .ok_or_else(|| "no checkpoints recorded for this session".to_string())?
+    };
+
+    let ws_canon = workspace
+        .canonicalize()
+        .map_err(|e| format!("workspace error: {e}"))?;
+    let target = records[idx].clone();
+    let mut restored = Vec::new();
+    for entry in &target.entries {
+        let norm_entry = normalize_checkpoint_rel_path(workspace, &entry.path)?;
+        let abs = tools::resolve_in_workspace_for_write(workspace, &norm_entry)?;
+        if entry.existed {
+            if let Some(content) = &entry.before_content {
+                crate::security::write_atomic_secure_bytes_under(
+                    &ws_canon,
+                    &abs,
+                    content.as_bytes(),
+                    false,
+                )?;
+                restored.push(norm_entry);
+            } else {
+                let (blobs_dir, blob_path) =
+                    binary_blob_path(workspace, session_id, &target.id, &norm_entry)?;
+                if !blob_path.exists() {
+                    return Err(format!(
+                        "missing binary checkpoint blob for {}",
+                        entry.path
+                    ));
+                }
+                if std::fs::symlink_metadata(&blob_path)
+                    .map(|m| m.file_type().is_symlink())
+                    .unwrap_or(false)
+                {
+                    return Err(format!(
+                        "refusing to read symlinked checkpoint blob: {}",
+                        blob_path.display()
+                    ));
+                }
+                let blobs_canon = blobs_dir.canonicalize().map_err(|e| e.to_string())?;
+                let blob_canon = blob_path.canonicalize().map_err(|e| e.to_string())?;
+                if !blob_canon.starts_with(&blobs_canon) {
+                    return Err("checkpoint blob escapes blob directory".into());
+                }
+                let bytes = std::fs::read(&blob_canon).map_err(|e| e.to_string())?;
+                crate::security::write_atomic_secure_bytes_under(&ws_canon, &abs, &bytes, false)?;
+                restored.push(norm_entry);
+            }
+        } else if abs.exists() {
+            std::fs::remove_file(&abs).map_err(|e| e.to_string())?;
+            restored.push(norm_entry);
+        }
+    }
+
+    let consumed: Vec<_> = records.drain(idx..).collect();
+    for rec in consumed {
+        for entry in rec.entries {
+            if let Ok(norm) = normalize_checkpoint_rel_path(workspace, &entry.path) {
+                if let Ok((_, blob_path)) = binary_blob_path(workspace, session_id, &rec.id, &norm) {
+                    let _ = std::fs::remove_file(blob_path);
+                }
+            }
+        }
+    }
+    let path = checkpoint_store_path(workspace, session_id)?;
+    let json = serde_json::to_string_pretty(&records).map_err(|e| e.to_string())?;
+    crate::security::write_atomic_secure_bytes_under(&ws_canon, &path, json.as_bytes(), true)?;
+    Ok(restored)
+}
+
+fn commit_agent_changes(
+    workspace: &Path,
+    paths: &[String],
+    user_task: &str,
+) -> Result<String, String> {
+    let mut unique: Vec<String> = Vec::new();
+    for p in paths {
+        let t = p.trim();
+        if !t.is_empty() && !unique.iter().any(|x| x == t) {
+            unique.push(t.to_string());
+        }
+    }
+    if unique.is_empty() {
+        return Err("no agent-modified files to commit".into());
+    }
+    let mut add_cmd = std::process::Command::new("git");
+    add_cmd.arg("add").arg("--").args(&unique).current_dir(workspace);
+    crate::security::strip_sensitive_env_std(&mut add_cmd);
+    let add_out = add_cmd.output().map_err(|e| e.to_string())?;
+    if !add_out.status.success() {
+        return Err(
+            String::from_utf8_lossy(&add_out.stderr)
+                .trim()
+                .to_string(),
+        );
+    }
+    let msg_raw: String = user_task.trim().chars().take(240).collect();
+    let msg = if msg_raw.is_empty() {
+        "champ: automated commit".to_string()
+    } else {
+        msg_raw
+    };
+    let mut commit_cmd = std::process::Command::new("git");
+    commit_cmd
+        .args(["commit", "-m", &msg])
+        .current_dir(workspace);
+    crate::security::strip_sensitive_env_std(&mut commit_cmd);
+    let commit_out = commit_cmd.output().map_err(|e| e.to_string())?;
+    if !commit_out.status.success() {
+        return Err(
+            String::from_utf8_lossy(&commit_out.stderr)
+                .trim()
+                .to_string(),
+        );
+    }
+    let mut rev_cmd = std::process::Command::new("git");
+    rev_cmd
+        .args(["rev-parse", "--short", "HEAD"])
+        .current_dir(workspace);
+    let rev = rev_cmd
+        .output()
+        .ok()
+        .filter(|o| o.status.success())
+        .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "HEAD".into());
+    Ok(rev)
 }
 
 fn is_mutating_file_tool(name: &str) -> bool {

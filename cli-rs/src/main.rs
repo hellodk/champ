@@ -116,23 +116,31 @@ fn main() {
             std::process::exit(EXIT_USAGE);
         }
         ParseResult::Update {
+            cwd: update_cwd,
             check,
+            dry_run,
             force,
+            from_source,
+            allow_unsigned,
             git_ref,
             repo,
             prefix,
         } => {
             if use_ts_cli() {
-                forward_ts(&argv, &cwd);
+                forward_ts(&argv, &update_cwd);
             }
             let opts = champ_cli_rs::update_cmd::UpdateOptions {
                 check,
+                dry_run,
                 force,
+                from_source,
+                allow_unsigned,
                 git_ref,
                 repo,
                 prefix,
             };
-            let (code, out, err) = champ_cli_rs::update_cmd::run_update(&opts);
+            let (code, out, err) =
+                champ_cli_rs::update_cmd::run_update_with_opts(&PathBuf::from(&update_cwd), &opts);
             emit_and_exit(code, out, err);
         }
         ParseResult::DelegateTs { cwd } => handle_delegate(&argv, &cwd),
@@ -174,19 +182,12 @@ fn main() {
 }
 
 fn handle_config(
-    argv: &[String],
+    _argv: &[String],
     cwd: &str,
     command: champ_cli_rs::args::ConfigCommand,
 ) {
     use champ_cli_rs::args::ConfigCommand as A;
     use champ_cli_rs::config_cmd::ConfigCommand as C;
-    if matches!(command, A::Edit) {
-        if use_ts_cli() {
-            forward_ts(argv, cwd);
-        }
-        eprintln!("champ: config edit: set keys via `champ config set` (no $EDITOR in native binary)");
-        std::process::exit(1);
-    }
     let mapped = match command {
         A::Show => C::Show,
         A::Get { key } => C::Get { key },
@@ -197,14 +198,84 @@ fn handle_config(
         A::Migrate { dry_run } => C::Migrate { dry_run },
         A::ScrubSecrets { dry_run } => C::ScrubSecrets { dry_run },
         A::Routing { mode } => C::Routing { mode },
-        A::Edit => unreachable!(),
+        A::Edit => C::Edit,
     };
     let (code, out, err) = champ_cli_rs::config_cmd::run_config(&PathBuf::from(cwd), mapped);
     emit_and_exit(code, out, err);
 }
 
+fn extract_flag_value(argv: &[String], name: &str) -> Option<String> {
+    let mut i = 0;
+    while i < argv.len() {
+        let arg = &argv[i];
+        if arg == name {
+            return argv.get(i + 1).cloned();
+        }
+        if let Some(rest) = arg.strip_prefix(&format!("{name}=")) {
+            return Some(rest.to_string());
+        }
+        i += 1;
+    }
+    None
+}
+
 fn handle_index(argv: &[String], cwd: &str) {
     let ws = PathBuf::from(cwd);
+    if let Some(em) = extract_flag_value(argv, "--embedding-model") {
+        if !em.trim().is_empty() {
+            std::env::set_var("CHAMP_EMBEDDING_MODEL", em.trim());
+        }
+    }
+    if let Some(ep_name) = extract_flag_value(argv, "--embedding-provider") {
+        let trimmed = ep_name.trim();
+        if trimmed.is_empty() {
+            eprintln!("error: --embedding-provider cannot be empty");
+            std::process::exit(EXIT_USAGE);
+        }
+        let known_provider = champ_cli_rs::provider_cmd::normalize_provider(trimmed).is_ok();
+        let configured_ep = champ_cli_rs::config_cmd::read_providers_document()
+            .ok()
+            .and_then(|doc| doc.get("endpoints").and_then(|v| v.as_array()).cloned())
+            .is_some_and(|eps| {
+                eps.iter().any(|e| {
+                    e.get("id").and_then(|v| v.as_str()) == Some(trimmed)
+                        || e.get("name")
+                            .and_then(|v| v.as_str())
+                            .is_some_and(|n| n.eq_ignore_ascii_case(trimmed))
+                })
+            });
+        if !known_provider && !configured_ep {
+            eprintln!("error: unknown embedding provider \"{trimmed}\"");
+            std::process::exit(EXIT_USAGE);
+        }
+        match champ_cli_rs::agent::providers::resolve_endpoint_with_workspace(
+            Some(&ws),
+            "embedding",
+            Some(trimmed),
+            None,
+            None,
+            None,
+        ) {
+            Ok(ep) => {
+                std::env::set_var("CHAMP_BASE_URL", &ep.base_url);
+                if let Some(ref key) = ep.api_key {
+                    std::env::set_var("CHAMP_API_KEY", key);
+                } else {
+                    std::env::remove_var("CHAMP_API_KEY");
+                }
+                let model_unset = std::env::var("CHAMP_EMBEDDING_MODEL")
+                    .ok()
+                    .is_none_or(|v| v.trim().is_empty());
+                if model_unset && !ep.model.trim().is_empty() {
+                    std::env::set_var("CHAMP_EMBEDDING_MODEL", ep.model.trim());
+                }
+            }
+            Err(e) => {
+                eprintln!("error: {e}");
+                std::process::exit(EXIT_FAILURE);
+            }
+        }
+    }
     if argv.iter().any(|a| a == "--clear") {
         match champ_cli_rs::index_cmd::run_index_clear(&ws) {
             Ok(out) => {
@@ -324,14 +395,78 @@ fn handle_delegate(argv: &[String], cwd: &str) {
             let code = champ_cli_rs::server::run_connect_cli(argv);
             std::process::exit(code);
         }
+        Some("models") => {
+            let (code, out, err) = champ_cli_rs::provider_cmd::run_models(argv);
+            emit_and_exit(code, out, err);
+        }
+        Some("model") => {
+            let (code, out, err) = champ_cli_rs::provider_cmd::run_model(&ws, argv);
+            emit_and_exit(code, out, err);
+        }
+        Some("browser") => {
+            let (code, out, err) = handle_browser(argv);
+            emit_and_exit(code, out, err);
+        }
         _ => {
             eprintln!(
                 "champ: unknown command (native Rust CLI).\n\
                  Legacy Ink stack: install champ-ts (`CHAMP_INSTALL_TS=1` with install.sh) or set CHAMP_USE_TS_CLI=1.\n\
-                 Native: setup, doctor, provider, team, board, index, config, policy, review, mcp, lsp, plugin, server, connect, sessions, update, RPC, TUI, agent.\n"
+                 Native: setup, doctor, provider, models, model, update, browser, team, board, index, config, policy, review, mcp, lsp, plugin, server, connect, sessions, RPC, TUI, agent.\n"
             );
             std::process::exit(1);
         }
+    }
+}
+
+fn handle_browser(argv: &[String]) -> (i32, String, String) {
+    let sub = argv.get(1).map(|s| s.as_str()).unwrap_or("");
+    match sub {
+        "install" => (
+            0,
+            "Champ does not bundle browsers or download runtime binaries.\n\
+             Configure a W3C WebDriver server and set CHAMP_WEBDRIVER_URL (or CHAMP_REMOTE_BROWSER_URL),\n\
+             or set CHAMP_USE_TS_CLI=1 with Playwright (`corepack pnpm add -D playwright`).\n"
+                .into(),
+            String::new(),
+        ),
+        "check" => {
+            let url = std::env::var("CHAMP_WEBDRIVER_URL")
+                .ok()
+                .filter(|s| !s.trim().is_empty())
+                .or_else(|| {
+                    std::env::var("CHAMP_REMOTE_BROWSER_URL")
+                        .ok()
+                        .filter(|s| !s.trim().is_empty())
+                });
+            let Some(base) = url else {
+                return (
+                    1,
+                    String::new(),
+                    "champ: browser check: no CHAMP_WEBDRIVER_URL or CHAMP_REMOTE_BROWSER_URL configured (or set CHAMP_USE_TS_CLI=1 for the Playwright TS adapter).\n".into(),
+                );
+            };
+            let status_url = format!("{}/status", base.trim_end_matches('/'));
+            let ok = reqwest::blocking::Client::builder()
+                .timeout(std::time::Duration::from_secs(3))
+                .build()
+                .ok()
+                .and_then(|c| c.get(&status_url).send().ok())
+                .is_some_and(|r| r.status().is_success());
+            if ok {
+                (0, format!("OK browser endpoint reachable: {base}\n"), String::new())
+            } else {
+                (
+                    1,
+                    String::new(),
+                    format!("champ: browser endpoint unreachable at {status_url}\n"),
+                )
+            }
+        }
+        other => (
+            2,
+            String::new(),
+            format!("champ: unknown browser subcommand \"{other}\" (expected: check, install)\n"),
+        ),
     }
 }
 

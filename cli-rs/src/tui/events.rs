@@ -709,54 +709,55 @@ impl TuiState {
         cmd_tx: &mpsc::Sender<WorkerCmd>,
         abort_flag: &Arc<AtomicBool>,
     ) {
-        if !text.is_empty()
-            && text != "/quit"
-            && text != "/exit"
-            && self.prompt_history.last().map(|s| s.as_str()) != Some(text)
+        let trimmed = text.trim();
+        if !trimmed.is_empty()
+            && trimmed != "/quit"
+            && trimmed != "/exit"
+            && self.prompt_history.last().map(|s| s.as_str()) != Some(trimmed)
         {
-            self.prompt_history.push(text.to_string());
+            self.prompt_history.push(trimmed.to_string());
         }
-        if text == "/quit" || text == "/exit" {
+        if trimmed == "/quit" || trimmed == "/exit" {
             abort_flag.store(true, Ordering::SeqCst);
             self.should_quit = true;
             let _ = cmd_tx.send(WorkerCmd::Quit);
             return;
         }
-        if text == "/model" {
+        if trimmed == "/model" {
             self.modal = OverlayModal::ModelPicker {
                 cursor: 0,
                 filter: String::new(),
             };
             return;
         }
-        if text == "/settings" {
+        if trimmed == "/settings" {
             self.modal = OverlayModal::Settings { cursor: 0 };
             return;
         }
-        if text == "/sessions" {
+        if trimmed == "/sessions" {
             self.refresh_sessions();
             self.modal = OverlayModal::Sessions { cursor: 0 };
             return;
         }
-        if text == "/integrations" {
+        if trimmed == "/integrations" {
             self.modal = OverlayModal::Integrations;
             let _ = cmd_tx.send(WorkerCmd::SyncIntegrations);
             return;
         }
-        if text == "/plan" {
+        if trimmed == "/plan" {
             self.modal = OverlayModal::Plan;
             return;
         }
-        if text == "/details" {
+        if trimmed == "/details" {
             self.modal = OverlayModal::Details;
             return;
         }
-        if text == "/theme" {
+        if trimmed == "/theme" {
             self.theme = self.theme.toggle();
             self.push_item(TranscriptKind::System, format!("Theme: {:?}", self.theme));
             return;
         }
-        if text == "/clear" {
+        if trimmed == "/clear" {
             if self.busy {
                 self.push_item(
                     TranscriptKind::System,
@@ -768,12 +769,60 @@ impl TuiState {
             let _ = cmd_tx.send(WorkerCmd::Slash("/clear".into()));
             return;
         }
-        if text.starts_with('/') {
-            let cmd_word = text.split_whitespace().next().unwrap_or("");
-            let is_custom_skill = self
-                .available_skills
-                .iter()
-                .any(|(name, _)| format!("/{}", name.trim_start_matches('/')) == cmd_word);
+        if let Some(parsed_shell) = super::worker::parse_bang_shell_command(trimmed) {
+            match parsed_shell {
+                Err(usage) => {
+                    self.push_item(TranscriptKind::System, usage);
+                    return;
+                }
+                Ok(shell_cmd) => {
+                    if self.busy {
+                        self.push_item(
+                            TranscriptKind::System,
+                            "Cannot run shell command while a turn is active — press Ctrl+C to abort first.",
+                        );
+                        return;
+                    }
+                    self.push_item(TranscriptKind::User, trimmed.to_string());
+                    self.busy = true;
+                    self.streaming_buf.clear();
+                    abort_flag.store(false, Ordering::SeqCst);
+                    let _ = cmd_tx.send(WorkerCmd::Shell(shell_cmd.to_string()));
+                    return;
+                }
+            }
+        }
+        if trimmed.starts_with('/') {
+            let cmd_word = trimmed.split_whitespace().next().unwrap_or("");
+            let is_builtin = matches!(
+                cmd_word,
+                "/help"
+                    | "/allow-session"
+                    | "/model"
+                    | "/mode"
+                    | "/settings"
+                    | "/compact"
+                    | "/session"
+                    | "/sessions"
+                    | "/rewind"
+                    | "/plan"
+                    | "/details"
+                    | "/skill"
+                    | "/skills"
+                    | "/mcp"
+                    | "/lsp"
+                    | "/plugins"
+                    | "/jobs"
+                    | "/kill-job"
+                    | "/clear"
+                    | "/quit"
+                    | "/exit"
+            );
+            let is_custom_skill = !is_builtin
+                && self
+                    .available_skills
+                    .iter()
+                    .any(|(name, _)| format!("/{}", name.trim_start_matches('/')) == cmd_word);
             let is_mutating = matches!(
                 cmd_word,
                 "/compact" | "/rewind" | "/session" | "/model" | "/mode" | "/skill" | "/allow-session"
@@ -791,7 +840,7 @@ impl TuiState {
                 self.session_always_approve = false;
                 self.session_allowed_tools.clear();
             }
-            let _ = cmd_tx.send(WorkerCmd::Slash(text.to_string()));
+            let _ = cmd_tx.send(WorkerCmd::Slash(trimmed.to_string()));
             return;
         }
         if self.busy {
@@ -801,10 +850,10 @@ impl TuiState {
             );
             return;
         }
-        self.push_item(TranscriptKind::User, text.to_string());
+        self.push_item(TranscriptKind::User, trimmed.to_string());
         self.busy = true;
         self.streaming_buf.clear();
         abort_flag.store(false, Ordering::SeqCst);
-        let _ = cmd_tx.send(WorkerCmd::Prompt(text.to_string()));
+        let _ = cmd_tx.send(WorkerCmd::Prompt(trimmed.to_string()));
     }
 }
