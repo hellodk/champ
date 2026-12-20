@@ -190,6 +190,8 @@ Permission profiles are an operator-set security floor: `read-only` denies every
 - **Inline autocomplete**: ghost text after typing pauses (`autocomplete.debounceMs`); `Tab` accepts, `Esc` rejects.
 - **Hunk diff overlay**: CodeLens + gutter markers to accept/reject individual edits.
 - **Checkpoints & Sessions**: `Champ: Save Checkpoint` / `Champ: Restore Checkpoint` snapshot files independently of git; `MemoryBank` (`.champ/memory.json`) tracks pinned and recent session facts; `AgentManager` provides tabbed parallel sessions with status indicators.
+- **Browser setup & diagnostics**: **Champ: Browser Setup** opens operator instructions in the *Champ Browser* output channel; **Champ: Browser Check** probes the configured adapter; **Champ: Browser Verify** navigates to a public page through the real browser tool. Champ never downloads or bundles a browser binary.
+- **Indexing cancellation**: **Champ: Index Workspace** is cancellable from its progress notification. Cancelling stops file scheduling and embedding work at the next checkpoint, and the command reports cancellation instead of a successful index update.
 
 ---
 

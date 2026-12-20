@@ -14,6 +14,8 @@ graphify-out/**
 .champ/**
 .superpowers/**
 .worktrees/**
+deprecated/**
+local-plans/**
 docs/**
 examples/**
 marketplace/**
