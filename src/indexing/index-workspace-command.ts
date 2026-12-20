@@ -5,10 +5,20 @@
  * activating VS Code. The host supplies progress, dialogs, the live indexing
  * service, and a status refresh callback.
  */
-import type { IndexingService, IndexingStats } from "./indexing-service";
+import {
+  IndexingCancelledError,
+  type IndexingService,
+  type IndexingStats,
+} from "./indexing-service";
 
 export interface IndexWorkspaceProgress {
   report(value: { message?: string; increment?: number }): void;
+}
+
+/** VS Code's cancellation token shape, kept structurally typed for tests. */
+export interface IndexWorkspaceCancellationToken {
+  readonly isCancellationRequested: boolean;
+  onCancellationRequested(listener: () => void): { dispose(): void };
 }
 
 export interface IndexWorkspaceCommandDeps {
@@ -16,7 +26,10 @@ export interface IndexWorkspaceCommandDeps {
   ensureService?: () => Promise<IndexingService | undefined>;
   withProgress: (
     options: { title: string; cancellable?: boolean },
-    task: (progress: IndexWorkspaceProgress) => Promise<void>,
+    task: (
+      progress: IndexWorkspaceProgress,
+      token?: IndexWorkspaceCancellationToken,
+    ) => Promise<void>,
   ) => Promise<void>;
   showInformation: (message: string) => Promise<void> | void;
   showWarning: (message: string) => Promise<void> | void;
@@ -49,39 +62,64 @@ export async function executeIndexWorkspaceCommand(
 
     await deps.withProgress(
       { title: "Champ: Indexing workspace", cancellable: true },
-      async (progress) => {
-        progress.report({
-          message: rebuild
-            ? "Rebuilding index from scratch…"
-            : "Initializing embedding model…",
-        });
-        const stats = await service.initialize({ force: rebuild });
-        if (!stats || !service.getEmbeddingModel()) {
-          await deps.showWarning(
-            "Champ: no working embedding model is available. Configure an embedding model before indexing the workspace.",
-          );
-          deps.refreshStatus(null);
-          return;
-        }
-
-        if (stats.persisted === false) {
-          await deps.showError(
-            `Champ: indexing failed: could not persist index: ${stats.persistenceError ?? "unknown error"}`,
-          );
-          deps.refreshStatus(null);
-          return;
-        }
-
-        progress.report({
-          message: `Indexed ${stats.filesIndexed} files, ${stats.chunksIndexed} chunks`,
-        });
-        await deps.showInformation(
-          `Champ: indexed ${stats.filesIndexed} files, ${stats.chunksIndexed} chunks with ${stats.embeddingModel}.`,
+      async (progress, token) => {
+        const controller = new AbortController();
+        const subscription = token?.onCancellationRequested(() =>
+          controller.abort(),
         );
-        deps.refreshStatus(stats);
+        try {
+          if (token?.isCancellationRequested || controller.signal.aborted) {
+            controller.abort();
+            throw new IndexingCancelledError();
+          }
+          progress.report({
+            message: rebuild
+              ? "Rebuilding index from scratch…"
+              : "Initializing embedding model…",
+          });
+          const stats = await service.initialize({
+            force: rebuild,
+            signal: controller.signal,
+          });
+          if (token?.isCancellationRequested || controller.signal.aborted) {
+            throw new IndexingCancelledError();
+          }
+          if (!stats || !service.getEmbeddingModel()) {
+            await deps.showWarning(
+              "Champ: no working embedding model is available. Configure an embedding model before indexing the workspace.",
+            );
+            deps.refreshStatus(null);
+            return;
+          }
+
+          if (stats.persisted === false) {
+            await deps.showError(
+              `Champ: indexing failed: could not persist index: ${stats.persistenceError ?? "unknown error"}`,
+            );
+            deps.refreshStatus(null);
+            return;
+          }
+
+          progress.report({
+            message: `Indexed ${stats.filesIndexed} files, ${stats.chunksIndexed} chunks`,
+          });
+          await deps.showInformation(
+            `Champ: indexed ${stats.filesIndexed} files, ${stats.chunksIndexed} chunks with ${stats.embeddingModel}.`,
+          );
+          deps.refreshStatus(stats);
+        } finally {
+          subscription?.dispose();
+        }
       },
     );
   } catch (err) {
+    if (err instanceof IndexingCancelledError) {
+      await deps.showWarning(
+        "Champ: indexing cancelled. No completed index update was reported.",
+      );
+      deps.refreshStatus(null);
+      return;
+    }
     await deps.showError(`Champ: indexing failed: ${messageOf(err)}`);
     deps.refreshStatus(null);
   }

@@ -89,6 +89,18 @@
         "title": "Champ: Index Workspace"
       },
       {
+        "command": "champ.browserSetup",
+        "title": "Champ: Browser Setup"
+      },
+      {
+        "command": "champ.browserCheck",
+        "title": "Champ: Browser Check"
+      },
+      {
+        "command": "champ.browserVerify",
+        "title": "Champ: Browser Verify"
+      },
+      {
         "command": "champ.restoreCheckpoint",
         "title": "Champ: Restore Checkpoint"
       },

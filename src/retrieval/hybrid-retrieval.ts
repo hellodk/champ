@@ -28,8 +28,12 @@ export interface RetrievalHit {
   snippet: string;
   symbolName?: string;
   chunkType?: string;
-  /** Fused relevance in [0, 1]. */
+  /** Fused relevance in [0, 1] (normalised reciprocal-rank sum). */
   score: number;
+  /** Raw sum of per-channel reciprocal-rank contributions. */
+  rrfScore?: number;
+  /** Per-channel reciprocal-rank contributions, kept for diagnostics. */
+  channelScores?: Partial<Record<RetrievalSource, number>>;
   /** Channels that independently found this location. */
   sources: RetrievalSource[];
 }
@@ -50,9 +54,7 @@ export interface SemanticIndex {
 }
 
 export type SemanticIndexGetter = () =>
-  | SemanticIndex
-  | null
-  | PromiseLike<SemanticIndex | null>;
+  SemanticIndex | null | PromiseLike<SemanticIndex | null>;
 
 export interface KeywordHit {
   filePath: string;
@@ -196,14 +198,14 @@ function clamp(value: number): number {
 /** RRF damping constant; larger values give more weight to top ranks. */
 const RRF_K = 60;
 const RRF_CHANNELS = 3;
-const RRF_NORMALISER = RRF_CHANNELS / (RRF_K + 1);
+const RRF_MAX_CONTRIBUTION = RRF_CHANNELS / (RRF_K + 1);
 
 /**
- * Replace per-channel scores with normalised reciprocal-rank scores. Ranking
- * within a channel is preserved (hits arrive sorted by their native score),
- * while scores become comparable across channels.
+ * Replace per-channel scores with reciprocal-rank contributions. Ranking
+ * within a channel is preserved (hits arrive sorted by their native score);
+ * `deduplicateHits()` later sums the contributions of independent channels.
  */
-function applyReciprocalRankFusion(hits: RetrievalHit[]): void {
+export function applyReciprocalRankFusion(hits: RetrievalHit[]): void {
   const ordered = [...hits].sort(
     (a, b) =>
       b.score - a.score ||
@@ -211,7 +213,11 @@ function applyReciprocalRankFusion(hits: RetrievalHit[]): void {
       a.startLine - b.startLine,
   );
   ordered.forEach((hit, index) => {
-    hit.score = clamp(1 / (RRF_K + index + 1) / RRF_NORMALISER);
+    const contribution = 1 / (RRF_K + index + 1);
+    const source = hit.sources[0];
+    hit.score = contribution;
+    hit.rrfScore = contribution;
+    if (source) hit.channelScores = { [source]: contribution };
   });
 }
 
@@ -427,31 +433,79 @@ function overlaps(
   );
 }
 
-/** Merge overlapping hits, keeping the strongest snippet and all source labels. */
+/**
+ * Merge overlapping hits with reciprocal rank fusion: each channel contributes
+ * its best rank for the location, and the document score is the sum of those
+ * contributions. Channel contributions stay attached for diagnostics.
+ */
 export function deduplicateHits(hits: RetrievalHit[]): RetrievalHit[] {
   const merged: RetrievalHit[] = [];
+  const contributionFor = (
+    hit: RetrievalHit,
+    source: RetrievalSource,
+  ): number => hit.channelScores?.[source] ?? hit.rrfScore ?? hit.score;
+  const scoreFor = (
+    channelScores: Partial<Record<RetrievalSource, number>>,
+  ): { rrfScore: number; score: number } => {
+    const rrfScore = Object.values(channelScores).reduce(
+      (sum, value) => sum + (value ?? 0),
+      0,
+    );
+    return { rrfScore, score: clamp(rrfScore / RRF_MAX_CONTRIBUTION) };
+  };
+  const fuse = (hit: RetrievalHit): RetrievalHit => {
+    const channelScores: Partial<Record<RetrievalSource, number>> = {
+      ...hit.channelScores,
+    };
+    for (const source of hit.sources) {
+      channelScores[source] = Math.max(
+        channelScores[source] ?? 0,
+        contributionFor(hit, source),
+      );
+    }
+    return {
+      ...hit,
+      sources: [...hit.sources],
+      channelScores,
+      ...scoreFor(channelScores),
+    };
+  };
+
   for (const hit of [...hits].sort(
     (a, b) => b.score - a.score || a.filePath.localeCompare(b.filePath),
   )) {
     const existing = merged.find((candidate) => overlaps(candidate, hit));
     if (!existing) {
-      merged.push({ ...hit, sources: [...hit.sources] });
+      merged.push(fuse(hit));
       continue;
     }
-    const sources = [...new Set([...existing.sources, ...hit.sources])];
+    const channelScores: Partial<Record<RetrievalSource, number>> = {
+      ...existing.channelScores,
+    };
+    for (const source of hit.sources) {
+      channelScores[source] = Math.max(
+        channelScores[source] ?? 0,
+        contributionFor(hit, source),
+      );
+    }
+    const combined: RetrievalHit = {
+      ...existing,
+      ...hit,
+      sources: [...new Set([...existing.sources, ...hit.sources])],
+      channelScores,
+      ...scoreFor(channelScores),
+    };
     const stronger = hit.score > existing.score ? hit : existing;
     const wider =
       hit.endLine - hit.startLine > existing.endLine - existing.startLine
         ? hit
         : existing;
-    existing.startLine = Math.min(existing.startLine, hit.startLine);
-    existing.endLine = Math.max(existing.endLine, hit.endLine);
-    existing.snippet = stronger.snippet || wider.snippet || existing.snippet;
-    existing.symbolName ??= hit.symbolName;
-    existing.chunkType ??= hit.chunkType;
-    existing.sources = sources;
-    // Proper RRF aggregation: sum the reciprocal ranks across confirming channels
-    existing.score = clamp(existing.score + hit.score);
+    combined.startLine = Math.min(existing.startLine, hit.startLine);
+    combined.endLine = Math.max(existing.endLine, hit.endLine);
+    combined.snippet = stronger.snippet || wider.snippet || existing.snippet;
+    combined.symbolName ??= hit.symbolName;
+    combined.chunkType ??= hit.chunkType;
+    merged[merged.indexOf(existing)] = combined;
   }
   return merged;
 }

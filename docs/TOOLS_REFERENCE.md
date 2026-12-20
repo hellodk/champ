@@ -53,6 +53,8 @@ Additional settings:
 
 The Playwright adapter is optional and never imported on the default path. Install it separately with `corepack pnpm add -D playwright`; Champ does not bundle it. `champ browser check` reports the configured adapter and endpoint status; `champ browser install` only prints setup instructions.
 
+In VS Code, use the Command Palette commands **Champ: Browser Setup**, **Champ: Browser Check**, and **Champ: Browser Verify**. Setup opens a self-contained guide in the *Champ Browser* output channel; Check reports the configured endpoint; Verify drives the browser tool once against a public page (`CHAMP_BROWSER_VERIFY_URL` overrides the default `https://example.com`). None of these commands download a browser or require a package manager in the extension host.
+
 Examples:
 
 ```bash

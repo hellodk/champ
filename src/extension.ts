@@ -35,6 +35,11 @@ import { fileSearchTool } from "./tools/file-search";
 import { createFetchUrlTool } from "./tools/fetch-url";
 import { runTestsTool } from "./tools/run-tests";
 import { browserTool, closeBrowser } from "./tools/browser";
+import {
+  executeBrowserCheck,
+  executeBrowserSetup,
+  executeBrowserVerify,
+} from "./browser/browser-setup-command";
 import { createWebSearchTool } from "./tools/web-search";
 import { WebSourceRegistry } from "./tools/web-sources";
 import { AgentController, type AgentMode } from "./agent/agent-controller";
@@ -446,6 +451,7 @@ export async function activate(
   context.subscriptions.push(analyticsChannel);
   const routingChannel = vscode.window.createOutputChannel("Champ Routing");
   context.subscriptions.push(routingChannel);
+  let browserOutputChannel: vscode.OutputChannel | undefined;
 
   // ---- Agent controller (created with a placeholder provider) --------
   // We use a stub provider until the real one loads. This way the chat
@@ -1830,14 +1836,7 @@ export async function activate(
               location: vscode.ProgressLocation.Notification,
               cancellable: options.cancellable ?? true,
             },
-            (progress, token) => {
-              void token.onCancellationRequested(() => {
-                vscode.window.showWarningMessage(
-                  "Champ: indexing cancellation requested; the current embed batch will stop at the next checkpoint.",
-                );
-              });
-              return Promise.resolve(task(progress));
-            },
+            (progress, token) => task(progress, token),
           );
         },
         showInformation: async (message) => {
@@ -1873,6 +1872,83 @@ export async function activate(
         },
       });
     }),
+    vscode.commands.registerCommand("champ.browserCheck", async () =>
+      executeBrowserCheck({
+        withProgress: async (options, task) => {
+          await vscode.window.withProgress(
+            {
+              ...options,
+              location: vscode.ProgressLocation.Notification,
+            },
+            (progress) => task(progress),
+          );
+        },
+        showInformation: (message) => {
+          void vscode.window.showInformationMessage(message);
+        },
+        showWarning: (message) => {
+          void vscode.window.showWarningMessage(message);
+        },
+        showError: (message) => {
+          void vscode.window.showErrorMessage(message);
+        },
+      }),
+    ),
+    vscode.commands.registerCommand("champ.browserSetup", async () => {
+      if (!browserOutputChannel) {
+        browserOutputChannel =
+          vscode.window.createOutputChannel("Champ Browser");
+        context.subscriptions.push(browserOutputChannel);
+      }
+      const channel = browserOutputChannel;
+      return executeBrowserSetup({
+        withProgress: async (options, task) => {
+          await vscode.window.withProgress(
+            {
+              ...options,
+              location: vscode.ProgressLocation.Notification,
+            },
+            (progress) => task(progress),
+          );
+        },
+        showInformation: (message) => {
+          void vscode.window.showInformationMessage(message);
+        },
+        showWarning: (message) => {
+          void vscode.window.showWarningMessage(message);
+        },
+        showError: (message) => {
+          void vscode.window.showErrorMessage(message);
+        },
+        showGuide: async (guide) => {
+          channel.clear();
+          channel.appendLine(guide);
+          channel.show();
+        },
+      });
+    }),
+    vscode.commands.registerCommand("champ.browserVerify", async () =>
+      executeBrowserVerify({
+        withProgress: async (options, task) => {
+          await vscode.window.withProgress(
+            {
+              ...options,
+              location: vscode.ProgressLocation.Notification,
+            },
+            (progress) => task(progress),
+          );
+        },
+        showInformation: (message) => {
+          void vscode.window.showInformationMessage(message);
+        },
+        showWarning: (message) => {
+          void vscode.window.showWarningMessage(message);
+        },
+        showError: (message) => {
+          void vscode.window.showErrorMessage(message);
+        },
+      }),
+    ),
     vscode.commands.registerCommand("champ.restoreCheckpoint", async () => {
       if (!checkpointManager) {
         void vscode.window.showWarningMessage("Champ: no workspace open.");
@@ -5014,8 +5090,7 @@ export async function activate(
           return;
         }
         let teamToEdit:
-          | import("./agent/team-definition").TeamDefinition
-          | undefined;
+          import("./agent/team-definition").TeamDefinition | undefined;
         if (teamName && teamLoader) {
           const all = await teamLoader.loadAll();
           teamToEdit = all.find((t) => t.name === teamName);

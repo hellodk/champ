@@ -3,7 +3,10 @@
  * a useful report, explicit missing-embedding handling, and status refresh.
  */
 import { describe, expect, it, vi } from "vitest";
-import type { IndexingStats } from "@/indexing/indexing-service";
+import {
+  IndexingCancelledError,
+  type IndexingStats,
+} from "@/indexing/indexing-service";
 import {
   executeIndexWorkspaceCommand,
   type IndexWorkspaceCommandDeps,
@@ -11,6 +14,10 @@ import {
 } from "@/indexing/index-workspace-command";
 
 const STATS: IndexingStats = {
+  attempted: 48,
+  indexed: 48,
+  failed: 0,
+  failures: [],
   filesIndexed: 12,
   chunksIndexed: 48,
   embeddingModel: "nomic-embed-text",
@@ -18,13 +25,25 @@ const STATS: IndexingStats = {
 
 function harness(overrides: Partial<IndexWorkspaceCommandDeps> = {}) {
   const progress: IndexWorkspaceProgress = { report: vi.fn() };
+  const listeners = new Set<() => void>();
+  const token = {
+    isCancellationRequested: false,
+    onCancellationRequested: (listener: () => void) => {
+      listeners.add(listener);
+      return { dispose: () => listeners.delete(listener) };
+    },
+  };
+  const cancel = (): void => {
+    token.isCancellationRequested = true;
+    for (const listener of [...listeners]) listener();
+  };
   const service = {
     initialize: vi.fn(async () => STATS),
     getEmbeddingModel: vi.fn(() => STATS.embeddingModel),
   };
   const deps: IndexWorkspaceCommandDeps = {
     getService: () => service as never,
-    withProgress: async (_options, task) => task(progress),
+    withProgress: async (_options, task) => task(progress, token as never),
     showInformation: vi.fn(async () => undefined),
     showWarning: vi.fn(async () => undefined),
     showError: vi.fn(async () => undefined),
@@ -32,7 +51,7 @@ function harness(overrides: Partial<IndexWorkspaceCommandDeps> = {}) {
     chooseRebuild: async () => false,
     ...overrides,
   };
-  return { deps, progress, service };
+  return { deps, progress, service, token, cancel };
 }
 
 describe("executeIndexWorkspaceCommand", () => {
@@ -41,7 +60,12 @@ describe("executeIndexWorkspaceCommand", () => {
 
     await executeIndexWorkspaceCommand(deps);
 
-    expect(service.initialize).toHaveBeenCalledWith({ force: false });
+    expect(service.initialize).toHaveBeenCalledWith(
+      expect.objectContaining({
+        force: false,
+        signal: expect.any(AbortSignal),
+      }),
+    );
     expect(progress.report).toHaveBeenCalledWith({
       message: "Initializing embedding model…",
     });
@@ -60,7 +84,9 @@ describe("executeIndexWorkspaceCommand", () => {
 
     await executeIndexWorkspaceCommand(deps);
 
-    expect(service.initialize).toHaveBeenCalledWith({ force: true });
+    expect(service.initialize).toHaveBeenCalledWith(
+      expect.objectContaining({ force: true, signal: expect.any(AbortSignal) }),
+    );
     expect(deps.refreshStatus).toHaveBeenCalledWith(STATS);
   });
 
@@ -134,5 +160,94 @@ describe("executeIndexWorkspaceCommand", () => {
     );
     expect(deps.showInformation).not.toHaveBeenCalled();
     expect(deps.refreshStatus).toHaveBeenCalledWith(null);
+  });
+});
+
+describe("executeIndexWorkspaceCommand cancellation", () => {
+  it("passes an AbortSignal into the indexing service", async () => {
+    const initialize = vi.fn(async () => STATS);
+    const { deps } = harness({
+      getService: () =>
+        ({
+          initialize,
+          getEmbeddingModel: () => STATS.embeddingModel,
+        }) as never,
+    });
+
+    await executeIndexWorkspaceCommand(deps);
+
+    expect(initialize).toHaveBeenCalledWith(
+      expect.objectContaining({
+        force: false,
+        signal: expect.any(AbortSignal),
+      }),
+    );
+  });
+
+  it("stops reporting success when cancellation is requested mid-flight", async () => {
+    let cancelNow = (): void => undefined;
+    const initialize = vi.fn(async ({ signal }: { signal: AbortSignal }) => {
+      cancelNow();
+      await new Promise<void>((resolve) => setImmediate(resolve));
+      expect(signal.aborted).toBe(true);
+      return STATS;
+    });
+    const progress: IndexWorkspaceProgress = { report: vi.fn() };
+    const listeners = new Set<() => void>();
+    const token = {
+      isCancellationRequested: false,
+      onCancellationRequested: (listener: () => void) => {
+        listeners.add(listener);
+        return { dispose: () => listeners.delete(listener) };
+      },
+    };
+    const deps: IndexWorkspaceCommandDeps = {
+      getService: () =>
+        ({
+          initialize,
+          getEmbeddingModel: () => STATS.embeddingModel,
+        }) as never,
+      withProgress: async (_options, task) => {
+        cancelNow = () => {
+          token.isCancellationRequested = true;
+          for (const listener of [...listeners]) listener();
+        };
+        await task(progress, token as never);
+      },
+      showInformation: vi.fn(async () => undefined),
+      showWarning: vi.fn(async () => undefined),
+      showError: vi.fn(async () => undefined),
+      refreshStatus: vi.fn(),
+      chooseRebuild: async () => false,
+    };
+
+    await expect(executeIndexWorkspaceCommand(deps)).resolves.toBeUndefined();
+
+    expect(initialize).toHaveBeenCalled();
+    expect(deps.showInformation).not.toHaveBeenCalled();
+    expect(deps.showWarning).toHaveBeenCalledWith(
+      expect.stringContaining("cancelled"),
+    );
+    expect(deps.showError).not.toHaveBeenCalled();
+  });
+
+  it("reports service cancellation distinctly from success and failure", async () => {
+    const { deps } = harness({
+      getService: () =>
+        ({
+          initialize: async () => {
+            throw new IndexingCancelledError();
+          },
+          getEmbeddingModel: () => null,
+        }) as never,
+    });
+
+    await executeIndexWorkspaceCommand(deps);
+
+    expect(deps.showWarning).toHaveBeenCalledWith(
+      expect.stringContaining("cancelled"),
+    );
+    expect(deps.showInformation).not.toHaveBeenCalled();
+    expect(deps.showError).not.toHaveBeenCalled();
   });
 });

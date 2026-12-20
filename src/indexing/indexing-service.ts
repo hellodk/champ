@@ -47,11 +47,20 @@ export interface IndexingStats extends ReindexResult {
   persistenceError?: string;
 }
 
+/** Distinct outcome so callers can report cancellation without claiming success. */
+export class IndexingCancelledError extends Error {
+  constructor() {
+    super("Indexing cancelled");
+    this.name = "IndexingCancelledError";
+  }
+}
+
+function throwIfAborted(signal?: AbortSignal): void {
+  if (signal?.aborted) throw new IndexingCancelledError();
+}
+
 export type IndexingLifecycleState =
-  | "ready"
-  | "indexing"
-  | "unavailable"
-  | "persistence_failed";
+  "ready" | "indexing" | "unavailable" | "persistence_failed";
 
 export interface IndexingStatusSnapshot {
   state: IndexingLifecycleState;
@@ -170,23 +179,33 @@ export class IndexingService {
    * Returns null silently if no embedding-capable model is available.
    * Safe to call multiple times — subsequent calls return the same promise.
    */
-  initialize(options: { force?: boolean } = {}): Promise<IndexingStats | null> {
+  initialize(
+    options: { force?: boolean; signal?: AbortSignal } = {},
+  ): Promise<IndexingStats | null> {
+    if (options.signal?.aborted) {
+      return Promise.reject(new IndexingCancelledError());
+    }
     if (options.force) this.indexingPromise = null;
     if (this.indexingPromise) return this.indexingPromise;
-    this.indexingPromise = this._initialize(options.force === true).catch(
-      (err: unknown) => {
-        this.indexingPromise = null;
-        this.setStatus({
-          state: "unavailable",
-          detail: failureReason(err),
-        });
-        throw err;
-      },
-    );
+    this.indexingPromise = this._initialize(
+      options.force === true,
+      options.signal,
+    ).catch((err: unknown) => {
+      this.indexingPromise = null;
+      this.setStatus({
+        state: "unavailable",
+        detail: failureReason(err),
+      });
+      throw err;
+    });
     return this.indexingPromise;
   }
 
-  private async _initialize(force = false): Promise<IndexingStats | null> {
+  private async _initialize(
+    force = false,
+    signal?: AbortSignal,
+  ): Promise<IndexingStats | null> {
+    throwIfAborted(signal);
     const embedding = this.resolveEmbedding();
     if (!embedding) {
       this.setStatus({
@@ -216,8 +235,10 @@ export class IndexingService {
     // working store once the persisted store has loaded successfully.
     if (!force && this.config.indexing?.enabled !== false) {
       const loaded = await this.tryLoadIndex();
+      throwIfAborted(signal);
       if (loaded) {
         await this.embeddingService.loadCache();
+        throwIfAborted(signal);
         const filesIndexed = this.vectorStore.filePaths().length;
         this.setStatus({
           state: "ready",
@@ -238,6 +259,7 @@ export class IndexingService {
 
     // Load the content-hash embedding cache to skip redundant API calls.
     await this.embeddingService.loadCache();
+    throwIfAborted(signal);
 
     // Verify the model actually responds before replacing the old index.
     try {
@@ -256,8 +278,9 @@ export class IndexingService {
       return null;
     }
 
+    throwIfAborted(signal);
     console.log(`Champ: indexing workspace with embedding model "${modelId}"…`);
-    return this.indexWorkspace();
+    return this.indexWorkspace(signal);
   }
 
   /** True once an embedding model is confirmed working and index is ready. */
@@ -436,11 +459,13 @@ export class IndexingService {
     };
   }
 
-  private async indexWorkspace(): Promise<IndexingStats> {
+  private async indexWorkspace(signal?: AbortSignal): Promise<IndexingStats> {
+    throwIfAborted(signal);
     const files = await this.collectFiles(
       this.workspaceRoot,
       indexingIgnorePatterns(this.config),
     );
+    throwIfAborted(signal);
     const nextFileStates = new Map<string, IndexFileState>();
     const result = emptyReindexResult();
     // Build into a scratch store: the working index stays untouched until
@@ -456,11 +481,17 @@ export class IndexingService {
     let idx = 0;
     const next = async (): Promise<void> => {
       while (idx < files.length) {
+        if (signal?.aborted) return;
         const i = idx++;
         const filePath = files[i];
         try {
           const content = await fsp.readFile(filePath, "utf8");
-          const fileResult = await this.indexFile(filePath, content, staged);
+          const fileResult = await this.indexFile(
+            filePath,
+            content,
+            staged,
+            signal,
+          );
           result.attempted += fileResult.attempted;
           result.indexed += fileResult.indexed;
           result.failed += fileResult.failed;
@@ -474,6 +505,7 @@ export class IndexingService {
             if (fileResult.indexed > 0) filesIndexed++;
           }
         } catch (err) {
+          if (err instanceof IndexingCancelledError) return;
           result.attempted++;
           result.failed++;
           result.failures.push({
@@ -489,6 +521,7 @@ export class IndexingService {
       () => next(),
     );
     await Promise.all(workers);
+    throwIfAborted(signal);
 
     console.log(
       `Champ: indexed ${filesIndexed} files, ${result.indexed} chunks (${result.failed} failed)`,
@@ -546,6 +579,7 @@ export class IndexingService {
 
     // Await both to prevent races with dispose().
     (await this.embeddingService?.saveCache()) ?? Promise.resolve();
+    throwIfAborted(signal);
 
     if (persisted) {
       this.setStatus({
@@ -948,15 +982,19 @@ export class IndexingService {
     filePath: string,
     content: string,
     store: VectorStore = this.vectorStore,
+    signal?: AbortSignal,
   ): Promise<ReindexResult> {
+    throwIfAborted(signal);
     const result = emptyReindexResult();
     if (!this.embeddingService) return result;
     const chunks = await this.chunkingService.chunkFile(filePath, content);
     result.attempted = chunks.length;
     for (let i = 0; i < chunks.length; i++) {
+      throwIfAborted(signal);
       const chunk = chunks[i];
       try {
         const embedding = await this.embeddingService.embed(chunk.text);
+        throwIfAborted(signal);
         store.upsert({
           filePath: chunk.filePath,
           chunkText: chunk.text,
@@ -968,6 +1006,7 @@ export class IndexingService {
         });
         result.indexed++;
       } catch (err) {
+        if (err instanceof IndexingCancelledError) throw err;
         result.failed++;
         result.failures.push({
           filePath: chunk.filePath ?? filePath,
