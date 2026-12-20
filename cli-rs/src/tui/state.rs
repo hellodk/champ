@@ -196,15 +196,80 @@ pub enum WorkerEvent {
         mcp_details: Vec<String>,
         lsp_details: Vec<String>,
     },
+    SessionLoaded {
+        session_id: String,
+        items: Vec<TranscriptItem>,
+    },
+    Rewound {
+        restored_files: Vec<String>,
+        items: Vec<TranscriptItem>,
+    },
+    ConversationCleared,
     Info(String),
 }
 
 pub enum WorkerCmd {
     Prompt(String),
     Slash(String),
+    Shell(String),
     SyncIntegrations,
     RunSetup,
     Quit,
+}
+
+pub fn transcript_items_from_messages(messages: &[serde_json::Value]) -> Vec<TranscriptItem> {
+    let mut items = Vec::new();
+    for (idx, msg) in messages.iter().enumerate() {
+        let role = msg.get("role").and_then(|v| v.as_str()).unwrap_or("");
+        let content = msg.get("content").and_then(|v| v.as_str()).unwrap_or("");
+        match role {
+            "system" => {
+                if idx > 0 && !content.trim().is_empty() {
+                    items.push(TranscriptItem {
+                        kind: TranscriptKind::System,
+                        text: content.to_string(),
+                    });
+                }
+            }
+            "user" => {
+                items.push(TranscriptItem {
+                    kind: TranscriptKind::User,
+                    text: content.to_string(),
+                });
+            }
+            "assistant" => {
+                if !content.is_empty() {
+                    items.push(TranscriptItem {
+                        kind: TranscriptKind::Assistant,
+                        text: content.to_string(),
+                    });
+                }
+                if let Some(tcs) = msg.get("tool_calls").and_then(|v| v.as_array()) {
+                    for tc in tcs {
+                        let name = tc
+                            .get("function")
+                            .and_then(|f| f.get("name"))
+                            .and_then(|n| n.as_str())
+                            .or_else(|| tc.get("name").and_then(|n| n.as_str()))
+                            .unwrap_or("tool");
+                        items.push(TranscriptItem {
+                            kind: TranscriptKind::Tool,
+                            text: format!("↳ {name}"),
+                        });
+                    }
+                }
+            }
+            "tool" => {
+                let compact = content.replace('\n', " ");
+                items.push(TranscriptItem {
+                    kind: TranscriptKind::Tool,
+                    text: truncate_chars(&compact, 120),
+                });
+            }
+            _ => {}
+        }
+    }
+    items
 }
 
 pub fn terminal_auto_diagnostics(workspace: &Path) -> bool {
@@ -579,6 +644,15 @@ impl TuiState {
         for tool in crate::allowlist::load_tools(workspace) {
             s.persistent_allowed_tools.insert(tool);
         }
+        if ctx.messages.len() > 1 {
+            s.transcript = transcript_items_from_messages(&ctx.messages);
+            if let Some(sid) = ctx.session_id.as_deref() {
+                s.push_item(
+                    TranscriptKind::System,
+                    format!("Loaded session '{sid}'."),
+                );
+            }
+        }
         s
     }
 
@@ -605,7 +679,9 @@ impl TuiState {
         ];
         for (name, desc) in &self.available_skills {
             let cmd_name = format!("/{}", name.trim_start_matches('/'));
-            cmds.push((cmd_name, format!("Skill: {desc}")));
+            if !cmds.iter().any(|(c, _)| c == &cmd_name) {
+                cmds.push((cmd_name, format!("Skill: {desc}")));
+            }
         }
         let q = query.trim().to_ascii_lowercase();
         if q.is_empty() {
@@ -910,6 +986,9 @@ impl TuiState {
                     }
                 }
                 self.reasoning_buf.clear();
+                self.pending_approval = None;
+                self.pending_question = None;
+                self.pending_tool_paths.clear();
                 self.busy = false;
                 self.provider_label = provider;
                 self.model_label = model;
@@ -954,6 +1033,33 @@ impl TuiState {
                 self.lsp_summary = lsp_summary;
                 self.mcp_details = mcp_details;
                 self.lsp_details = lsp_details;
+            }
+            WorkerEvent::SessionLoaded { session_id, items } => {
+                self.clear_conversation();
+                self.transcript.extend(items);
+                self.push_item(
+                    TranscriptKind::System,
+                    format!("Loaded session '{session_id}'."),
+                );
+                self.refresh_sessions();
+            }
+            WorkerEvent::Rewound {
+                restored_files,
+                items,
+            } => {
+                self.clear_conversation();
+                self.transcript.extend(items);
+                let msg = if restored_files.is_empty() {
+                    "Rewound conversation turn cleanly.".to_string()
+                } else {
+                    format!("Rewound turn and restored: {}", restored_files.join(", "))
+                };
+                self.push_item(TranscriptKind::System, msg);
+                self.refresh_sessions();
+            }
+            WorkerEvent::ConversationCleared => {
+                self.clear_conversation();
+                self.push_item(TranscriptKind::System, "Cleared conversation history.");
             }
             WorkerEvent::Info(msg) => {
                 self.push_item(TranscriptKind::System, msg);

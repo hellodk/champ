@@ -1,5 +1,9 @@
 //! Multi-provider endpoint resolution, capability detection, and mid-session model switching.
 
+use std::path::Path;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+use std::process::Command;
+
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -118,9 +122,14 @@ pub fn detect_capabilities(
             supports_reasoning: m.starts_with("o1") || m.starts_with("o3") || m.starts_with("o4"),
         },
         _ => {
-            let context_window = if m.contains("128k") || m.contains("qwen2.5") || m.contains("qwen3") {
-                128_000
-            } else if m.contains("llama3.1") || m.contains("llama3.2") || m.contains("llama3.3") || m.contains("mistral") {
+            let context_window = if m.contains("128k")
+                || m.contains("qwen2.5")
+                || m.contains("qwen3")
+                || m.contains("llama3.1")
+                || m.contains("llama3.2")
+                || m.contains("llama3.3")
+                || m.contains("mistral")
+            {
                 128_000
             } else if m.contains("deepseek") {
                 65_536
@@ -203,6 +212,74 @@ pub struct ConfiguredModel {
     pub capabilities: ModelCapabilities,
 }
 
+pub fn fallback_env_var_for_keyring_id(id: &str) -> String {
+    match id {
+        "champ.claude.apiKey" => "ANTHROPIC_API_KEY".into(),
+        "champ.openai.apiKey" => "OPENAI_API_KEY".into(),
+        "champ.gemini.apiKey" => "GEMINI_API_KEY".into(),
+        "champ.ollama.apiKey" => "OLLAMA_API_KEY".into(),
+        "champ.llamacpp.apiKey" => "LLAMACPP_API_KEY".into(),
+        "champ.vllm.apiKey" => "VLLM_API_KEY".into(),
+        "champ.openaiCompatible.apiKey" => "OPENAI_COMPATIBLE_API_KEY".into(),
+        other => {
+            let mut sanitized = String::new();
+            let mut prev_us = false;
+            for ch in other.chars() {
+                if ch.is_ascii_alphanumeric() {
+                    sanitized.push(ch.to_ascii_uppercase());
+                    prev_us = false;
+                } else if !prev_us && !sanitized.is_empty() {
+                    sanitized.push('_');
+                    prev_us = true;
+                }
+            }
+            let trimmed = sanitized.trim_end_matches('_');
+            format!("CHAMP_SECRET_{trimmed}")
+        }
+    }
+}
+
+pub fn read_os_keyring_secret(id: &str) -> Option<String> {
+    let env_name = fallback_env_var_for_keyring_id(id);
+    if let Ok(v) = std::env::var(&env_name) {
+        if !v.trim().is_empty() {
+            return Some(v);
+        }
+    }
+    #[cfg(target_os = "linux")]
+    {
+        std::env::var_os("DBUS_SESSION_BUS_ADDRESS")?;
+        let out = Command::new("secret-tool")
+            .args(["lookup", "service", "champ", "account", id])
+            .output()
+            .ok()?;
+        if out.status.success() {
+            let s = String::from_utf8_lossy(&out.stdout)
+                .trim_end_matches(['\r', '\n'])
+                .to_string();
+            if !s.is_empty() {
+                return Some(s);
+            }
+        }
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let out = Command::new("security")
+            .args(["find-generic-password", "-a", id, "-s", "champ", "-w"])
+            .output()
+            .ok()?;
+        if out.status.success() {
+            let s = String::from_utf8_lossy(&out.stdout)
+                .trim_end_matches(['\r', '\n'])
+                .to_string();
+            if !s.is_empty() {
+                return Some(s);
+            }
+        }
+    }
+    None
+}
+
 fn resolve_credential(ep: &Value, kind: ProviderKind) -> Option<String> {
     if let Ok(key) = std::env::var("CHAMP_API_KEY") {
         let trimmed = key.trim();
@@ -235,6 +312,12 @@ fn resolve_credential(ep: &Value, kind: ProviderKind) -> Option<String> {
                         }
                     }
                 }
+            } else if kind_str == "keyring" {
+                if let Some(id) = obj.get("id").and_then(|v| v.as_str()) {
+                    if let Some(secret) = read_os_keyring_secret(id) {
+                        return Some(secret);
+                    }
+                }
             } else if let Some(val) = obj
                 .get("value")
                 .or_else(|| obj.get("apiKey"))
@@ -257,7 +340,363 @@ fn resolve_credential(ep: &Value, kind: ProviderKind) -> Option<String> {
     env_fallback.filter(|s| !s.trim().is_empty())
 }
 
-pub fn resolve_endpoint_with_overrides(
+fn is_cloud_provider_str(provider: &str) -> bool {
+    matches!(
+        provider.trim().to_ascii_lowercase().as_str(),
+        "anthropic" | "claude" | "openai" | "gemini" | "google"
+    )
+}
+
+fn is_known_provider_token(token: &str) -> bool {
+    matches!(
+        token.trim().to_ascii_lowercase().as_str(),
+        "anthropic"
+            | "claude"
+            | "gemini"
+            | "google"
+            | "openai"
+            | "ollama"
+            | "vllm"
+            | "llamacpp"
+            | "llama.cpp"
+            | "openai-compatible"
+            | "openai_compatible"
+            | "openaicompatible"
+    )
+}
+
+fn is_endpoint_enabled(ep: &Value) -> bool {
+    ep.get("enabled").and_then(|v| v.as_bool()) != Some(false)
+}
+
+fn first_model_id_on_endpoint(ep: &Value) -> Option<&str> {
+    ep.get("models")
+        .and_then(|m| m.as_array())
+        .and_then(|a| {
+            a.iter()
+                .find(|entry| {
+                    let id = entry
+                        .get("id")
+                        .and_then(|s| s.as_str())
+                        .or_else(|| entry.as_str())
+                        .unwrap_or("");
+                    let is_embed = entry
+                        .get("capabilitySet")
+                        .and_then(|cs| cs.get("embeddings"))
+                        .and_then(|e| e.as_str())
+                        == Some("yes")
+                        && entry
+                            .get("capabilitySet")
+                            .and_then(|cs| cs.get("chat"))
+                            .and_then(|c| c.as_str())
+                            == Some("no");
+                    !id.is_empty() && !is_embed
+                })
+                .or_else(|| a.first())
+        })
+        .and_then(|first| {
+            first
+                .get("id")
+                .and_then(|s| s.as_str())
+                .or_else(|| first.as_str())
+        })
+        .filter(|s| !s.is_empty())
+}
+
+fn read_workspace_provider_ref(workspace: Option<&Path>) -> Option<Value> {
+    let ws = workspace?;
+    let path = ws.join(".champ").join("provider.json");
+    let raw = std::fs::read_to_string(path).ok()?;
+    serde_json::from_str::<Value>(&raw).ok()
+}
+
+fn provider_matches_override(ep: &Value, prov: &str) -> bool {
+    let p_low = prov.trim().to_ascii_lowercase();
+    let ep_id = ep.get("id").and_then(|v| v.as_str()).unwrap_or("");
+    if ep_id == prov {
+        return true;
+    }
+    if ep
+        .get("name")
+        .and_then(|v| v.as_str())
+        .is_some_and(|n| n.eq_ignore_ascii_case(&p_low))
+    {
+        return true;
+    }
+    if let Some(ep_prov) = ep.get("provider").and_then(|v| v.as_str()) {
+        let ep_low = ep_prov.to_ascii_lowercase();
+        if ep_low == p_low {
+            return true;
+        }
+        if matches!(
+            (ep_low.as_str(), p_low.as_str()),
+            ("claude", "anthropic") | ("anthropic", "claude")
+        ) {
+            return true;
+        }
+    }
+    false
+}
+
+fn endpoint_score_for_preference(ep: &Value, preference: &str) -> i64 {
+    let prov = ep.get("provider").and_then(|v| v.as_str()).unwrap_or("");
+    let kind = ProviderKind::parse(prov);
+    let model = first_model_id_on_endpoint(ep).unwrap_or("");
+    let caps = detect_capabilities(kind, model, Some(ep));
+    let is_cloud = is_cloud_provider_str(prov);
+    let is_default = ep.get("isDefault").and_then(|v| v.as_bool()) == Some(true);
+    let mut score: i64 = 0;
+    if first_model_id_on_endpoint(ep).is_some() {
+        score += 1_000;
+    }
+    match preference {
+        "quality" => {
+            score += (caps.context_window as i64) / 1000;
+            if is_cloud {
+                score += 200;
+            }
+        }
+        "fast" => {
+            if !is_cloud {
+                score += 200;
+            }
+            if model.contains("mini") || model.contains("flash") || model.contains("haiku") || model.contains("3b") || model.contains("7b") || model.contains("8b") {
+                score += 100;
+            }
+        }
+        _ => {
+            if is_default {
+                score += 150;
+            }
+        }
+    }
+    score
+}
+
+fn pick_from_candidates<'a>(
+    candidates: &[&'a Value],
+    reg: &Value,
+    task: &str,
+    preference: &str,
+) -> Option<(&'a Value, Option<String>)> {
+    if candidates.is_empty() {
+        return None;
+    }
+    let assignments = reg.get("assignments").and_then(|a| a.as_object());
+    for key in [task, "default"] {
+        if let Some(asn) = assignments.and_then(|a| a.get(key)) {
+            let ep_id = asn.get("endpointId").and_then(|v| v.as_str()).unwrap_or("");
+            if let Some(ep) = candidates
+                .iter()
+                .copied()
+                .find(|e| e.get("id").and_then(|v| v.as_str()) == Some(ep_id))
+            {
+                let m = asn
+                    .get("model")
+                    .and_then(|v| v.as_str())
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string);
+                return Some((ep, m));
+            }
+        }
+    }
+    let best = candidates
+        .iter()
+        .copied()
+        .max_by_key(|ep| endpoint_score_for_preference(ep, preference))?;
+    Some((best, None))
+}
+
+fn resolve_from_registry<'a>(
+    reg: &'a Value,
+    endpoints: &'a [Value],
+    ws_ref: Option<&Value>,
+    task: &str,
+    eff_provider_override: Option<&str>,
+) -> Option<(&'a Value, Option<String>)> {
+    if let Some(prov) = eff_provider_override {
+        let ep = endpoints
+            .iter()
+            .find(|e| e.get("id").and_then(|v| v.as_str()) == Some(prov))
+            .or_else(|| endpoints.iter().find(|e| provider_matches_override(e, prov)))?;
+        return Some((ep, None));
+    }
+
+    // 1. Workspace override: <workspace>/.champ/provider.json
+    if let Some(wr) = ws_ref {
+        let ws_model = wr
+            .get("taskModels")
+            .and_then(|tm| tm.get(task))
+            .or_else(|| wr.get("model"))
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.trim().is_empty())
+            .map(str::to_string);
+        if let Some(ws_ep) = wr
+            .get("endpoint")
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.trim().is_empty())
+        {
+            if let Some(ep) = endpoints
+                .iter()
+                .find(|e| provider_matches_override(e, ws_ep))
+            {
+                return Some((ep, ws_model));
+            }
+        }
+    }
+
+    let enabled: Vec<&Value> = endpoints.iter().filter(|e| is_endpoint_enabled(e)).collect();
+    let pool_source = if enabled.is_empty() {
+        endpoints.iter().collect::<Vec<&Value>>()
+    } else {
+        enabled
+    };
+
+    let routing_mode = reg
+        .get("routingMode")
+        .and_then(|v| v.as_str())
+        .unwrap_or("auto");
+
+    // 2. Selection (pinned target, or auto routing scope/pool)
+    if let Some(sel) = reg.get("selection").and_then(|v| v.as_object()) {
+        if let Some(pinned) = sel.get("pinned").and_then(|v| v.as_object()) {
+            let pin_ep = pinned.get("endpointId").and_then(|v| v.as_str()).unwrap_or("");
+            let pin_model = pinned
+                .get("modelId")
+                .and_then(|v| v.as_str())
+                .filter(|s| !s.is_empty())
+                .map(str::to_string);
+            if let Some(ep) = pool_source
+                .iter()
+                .copied()
+                .find(|e| e.get("id").and_then(|v| v.as_str()) == Some(pin_ep))
+            {
+                return Some((ep, pin_model));
+            }
+        }
+
+        if routing_mode != "manual" {
+            let sel_pref = sel
+                .get("preference")
+                .and_then(|v| v.as_str())
+                .unwrap_or("balanced");
+            if let Some(scope) = sel.get("scope").and_then(|v| v.as_object()) {
+                match scope.get("kind").and_then(|v| v.as_str()).unwrap_or("") {
+                    "endpoint" => {
+                        let target_id = scope
+                            .get("endpointId")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("");
+                        if let Some(ep) = pool_source
+                            .iter()
+                            .copied()
+                            .find(|e| e.get("id").and_then(|v| v.as_str()) == Some(target_id))
+                        {
+                            return pick_from_candidates(&[ep], reg, task, sel_pref);
+                        }
+                    }
+                    "pool" => {
+                        let pool_id = scope.get("poolId").and_then(|v| v.as_str()).unwrap_or("");
+                        if let Some(pool) = reg
+                            .get("pools")
+                            .and_then(|p| p.as_array())
+                            .and_then(|arr| {
+                                arr.iter().find(|p| {
+                                    p.get("id").and_then(|v| v.as_str()) == Some(pool_id)
+                                        || p.get("name").and_then(|v| v.as_str()) == Some(pool_id)
+                                })
+                            })
+                        {
+                            let pool_ids: Vec<&str> = pool
+                                .get("endpointIds")
+                                .and_then(|v| v.as_array())
+                                .map(|arr| arr.iter().filter_map(|v| v.as_str()).collect())
+                                .unwrap_or_default();
+                            let allow_cloud = pool
+                                .get("routing")
+                                .and_then(|r| r.get("allowCloud"))
+                                .and_then(|v| v.as_bool())
+                                .unwrap_or(false);
+                            let pref = pool
+                                .get("routing")
+                                .and_then(|r| r.get("preference"))
+                                .and_then(|v| v.as_str())
+                                .unwrap_or(sel_pref);
+                            let candidates: Vec<&Value> = pool_source
+                                .iter()
+                                .copied()
+                                .filter(|e| {
+                                    let id = e.get("id").and_then(|v| v.as_str()).unwrap_or("");
+                                    let prov = e.get("provider").and_then(|v| v.as_str()).unwrap_or("");
+                                    pool_ids.contains(&id) && (allow_cloud || !is_cloud_provider_str(prov))
+                                })
+                                .collect();
+                            if let Some(picked) = pick_from_candidates(&candidates, reg, task, pref) {
+                                return Some(picked);
+                            }
+                        }
+                    }
+                    "global" => {
+                        let allow_cloud = scope
+                            .get("allowCloud")
+                            .and_then(|v| v.as_bool())
+                            .unwrap_or(false);
+                        let candidates: Vec<&Value> = pool_source
+                            .iter()
+                            .copied()
+                            .filter(|e| {
+                                let prov = e.get("provider").and_then(|v| v.as_str()).unwrap_or("");
+                                allow_cloud || !is_cloud_provider_str(prov)
+                            })
+                            .collect();
+                        if let Some(picked) = pick_from_candidates(&candidates, reg, task, sel_pref) {
+                            return Some(picked);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+
+    // 3. Task assignments: task -> default
+    let assignments = reg.get("assignments").and_then(|a| a.as_object());
+    for key in [task, "default"] {
+        if let Some(asn) = assignments.and_then(|a| a.get(key)) {
+            let ep_id = asn.get("endpointId").and_then(|v| v.as_str()).unwrap_or("");
+            if let Some(ep) = pool_source
+                .iter()
+                .copied()
+                .find(|e| e.get("id").and_then(|v| v.as_str()) == Some(ep_id))
+                .or_else(|| {
+                    endpoints
+                        .iter()
+                        .find(|e| e.get("id").and_then(|v| v.as_str()) == Some(ep_id))
+                })
+            {
+                let m = asn
+                    .get("model")
+                    .and_then(|v| v.as_str())
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string);
+                return Some((ep, m));
+            }
+        }
+    }
+
+    // 4. Endpoint marked isDefault -> first enabled -> first
+    pool_source
+        .iter()
+        .copied()
+        .find(|e| e.get("isDefault").and_then(|v| v.as_bool()) == Some(true))
+        .or_else(|| pool_source.first().copied())
+        .or_else(|| endpoints.first())
+        .map(|ep| (ep, None))
+}
+
+pub fn resolve_endpoint_with_workspace(
+    workspace: Option<&Path>,
+    task: &str,
     provider_override: Option<&str>,
     model_override: Option<&str>,
     base_url_override: Option<&str>,
@@ -273,13 +712,45 @@ pub fn resolve_endpoint_with_overrides(
         .ok()
         .filter(|s| !s.trim().is_empty());
 
-    let eff_provider_override = provider_override.or(env_provider.as_deref());
+    let mut eff_provider_override = provider_override
+        .or(env_provider.as_deref())
+        .map(str::to_string);
     let eff_base_override = base_url_override.or(env_url.as_deref());
-    let eff_model_override = model_override.or(env_model.as_deref());
+    let mut eff_model_override = model_override
+        .or(env_model.as_deref())
+        .map(str::to_string);
+
+    let reg = read_providers_document().unwrap_or_else(|_| serde_json::json!({}));
+    let endpoints = reg
+        .get("endpoints")
+        .and_then(|v| v.as_array())
+        .cloned()
+        .unwrap_or_default();
+
+    // Support `--model <endpoint-id>/<model>` or `--model <provider>/<model>` when `--provider` is absent.
+    if eff_provider_override.is_none() {
+        if let Some(ref m) = eff_model_override {
+            if let Some((left, right)) = m.split_once('/') {
+                let left_t = left.trim();
+                let right_t = right.trim();
+                let is_ep = endpoints.iter().any(|e| {
+                    e.get("id").and_then(|v| v.as_str()) == Some(left_t)
+                        || e.get("name")
+                            .and_then(|v| v.as_str())
+                            .is_some_and(|n| n.eq_ignore_ascii_case(left_t))
+                });
+                if (is_ep || is_known_provider_token(left_t)) && !right_t.is_empty() {
+                    eff_provider_override = Some(left_t.to_string());
+                    eff_model_override = Some(right_t.to_string());
+                }
+            }
+        }
+    }
 
     // Fast path when explicit base URL + model are supplied without needing registry.
-    if let (Some(url), Some(model)) = (eff_base_override, eff_model_override) {
+    if let (Some(url), Some(model)) = (eff_base_override, eff_model_override.as_deref()) {
         let kind = eff_provider_override
+            .as_deref()
             .map(ProviderKind::parse)
             .unwrap_or(ProviderKind::OpenAiCompatible);
         let api_key = api_key_override
@@ -297,40 +768,23 @@ pub fn resolve_endpoint_with_overrides(
         });
     }
 
-    let reg = read_providers_document().unwrap_or_else(|_| serde_json::json!({}));
-    let endpoints = reg
-        .get("endpoints")
-        .and_then(|v| v.as_array())
-        .cloned()
-        .unwrap_or_default();
+    let ws_ref = read_workspace_provider_ref(workspace);
+    let ws_fallback_model = ws_ref.as_ref().and_then(|wr| {
+        wr.get("taskModels")
+            .and_then(|tm| tm.get(task))
+            .or_else(|| wr.get("model"))
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.trim().is_empty())
+            .map(str::to_string)
+    });
 
-    let default_ep_id = reg
-        .get("assignments")
-        .and_then(|a| a.get("default"))
-        .and_then(|d| d.get("endpointId"))
-        .and_then(|id| id.as_str());
-
-    let matched = if let Some(prov) = eff_provider_override {
-        let p_low = prov.trim().to_ascii_lowercase();
-        endpoints.iter().find(|e| {
-            e.get("id").and_then(|v| v.as_str()) == Some(prov)
-                || e.get("name")
-                    .and_then(|v| v.as_str())
-                    .is_some_and(|n| n.eq_ignore_ascii_case(&p_low))
-                || e.get("provider")
-                    .and_then(|v| v.as_str())
-                    .is_some_and(|p| p.eq_ignore_ascii_case(&p_low))
-        })
-    } else if let Some(def_id) = default_ep_id {
-        endpoints
-            .iter()
-            .find(|e| e.get("id").and_then(|v| v.as_str()) == Some(def_id))
-            .or_else(|| endpoints.first())
-    } else {
-        endpoints.first()
-    };
-
-    if let Some(ep) = matched {
+    if let Some((ep, assigned_model)) = resolve_from_registry(
+        &reg,
+        &endpoints,
+        ws_ref.as_ref(),
+        task,
+        eff_provider_override.as_deref(),
+    ) {
         let id = ep
             .get("id")
             .and_then(|v| v.as_str())
@@ -344,7 +798,7 @@ pub fn resolve_endpoint_with_overrides(
         let kind = ep
             .get("provider")
             .and_then(|v| v.as_str())
-            .or(eff_provider_override)
+            .or(eff_provider_override.as_deref())
             .map(ProviderKind::parse)
             .unwrap_or(ProviderKind::OpenAiCompatible);
         let base_url = eff_base_override
@@ -355,24 +809,24 @@ pub fn resolve_endpoint_with_overrides(
                     .map(|s| s.to_string())
             })
             .unwrap_or_else(|| kind.default_base_url().to_string());
-        let default_model = reg
+        let reg_default_model = reg
             .get("assignments")
-            .and_then(|a| a.get("default"))
+            .and_then(|a| a.get(task).or_else(|| a.get("default")))
             .and_then(|d| d.get("model"))
             .and_then(|m| m.as_str())
+            .filter(|s| !s.is_empty());
+        let model = eff_model_override
+            .or(assigned_model)
             .or_else(|| {
-                ep.get("models")
-                    .and_then(|m| m.as_array())
-                    .and_then(|a| a.first())
-                    .and_then(|first| {
-                        first
-                            .get("id")
-                            .and_then(|s| s.as_str())
-                            .or_else(|| first.as_str())
-                    })
+                if eff_provider_override.is_none() {
+                    ws_fallback_model
+                } else {
+                    None
+                }
             })
-            .unwrap_or("llama3.2");
-        let model = eff_model_override.unwrap_or(default_model).to_string();
+            .or_else(|| first_model_id_on_endpoint(ep).map(str::to_string))
+            .or_else(|| reg_default_model.map(str::to_string))
+            .unwrap_or_else(|| "llama3.2".to_string());
         let api_key = api_key_override
             .map(|s| s.to_string())
             .or_else(|| resolve_credential(ep, kind));
@@ -389,9 +843,10 @@ pub fn resolve_endpoint_with_overrides(
     }
 
     // If user specified --provider (e.g. anthropic, gemini, openai) without registry entry.
-    if let Some(prov) = eff_provider_override {
+    if let Some(prov) = eff_provider_override.as_deref() {
         let kind = ProviderKind::parse(prov);
         let model = eff_model_override
+            .as_deref()
             .unwrap_or(match kind {
                 ProviderKind::Anthropic => "claude-3-7-sonnet-latest",
                 ProviderKind::Gemini => "gemini-2.5-pro",
@@ -418,6 +873,22 @@ pub fn resolve_endpoint_with_overrides(
     }
 
     Err("no default endpoint; run `champ setup` or set CHAMP_BASE_URL + CHAMP_MODEL".into())
+}
+
+pub fn resolve_endpoint_with_overrides(
+    provider_override: Option<&str>,
+    model_override: Option<&str>,
+    base_url_override: Option<&str>,
+    api_key_override: Option<&str>,
+) -> Result<LlmEndpoint, String> {
+    resolve_endpoint_with_workspace(
+        None,
+        "coding",
+        provider_override,
+        model_override,
+        base_url_override,
+        api_key_override,
+    )
 }
 
 pub fn resolve_endpoint() -> Result<LlmEndpoint, String> {
@@ -496,36 +967,59 @@ pub fn list_configured_models() -> Vec<ConfiguredModel> {
 }
 
 /// Switch active endpoint/model mid-session.
-/// Accepts either `provider/model` or `model` (matching configured endpoints or preserving current endpoint).
+/// Accepts `endpoint_id/model`, `provider/model`, `org/model`, or `model`.
 pub fn switch_endpoint_model(current: &LlmEndpoint, target: &str) -> Result<LlmEndpoint, String> {
     let trimmed = target.trim();
     if trimmed.is_empty() {
         return Err("model specification cannot be empty".into());
     }
-    let (prov_opt, model_id) = if let Some((left, right)) = trimmed.split_once('/') {
+    let configured = list_configured_models();
+
+    if let Some((left, right)) = trimmed.split_once('/') {
         let left_t = left.trim();
         let right_t = right.trim();
-        // Distinguish provider/model (e.g. anthropic/claude-3-7-sonnet) from org/model (e.g. meta-llama/Llama-3).
-        let is_known_provider = matches!(
-            left_t.to_ascii_lowercase().as_str(),
-            "anthropic" | "claude" | "gemini" | "google" | "openai" | "ollama" | "vllm" | "llamacpp" | "openai-compatible"
-        );
-        if is_known_provider && !right_t.is_empty() {
-            (Some(left_t), right_t)
-        } else {
-            (None, trimmed)
+        if !right_t.is_empty() {
+            // 1. Explicit configured endpoint id/name prefix (supports `ep_1/meta-llama/Llama-3`).
+            let reg = read_providers_document().unwrap_or_else(|_| serde_json::json!({}));
+            let is_configured_ep = reg
+                .get("endpoints")
+                .and_then(|v| v.as_array())
+                .is_some_and(|eps| {
+                    eps.iter().any(|e| {
+                        e.get("id").and_then(|v| v.as_str()) == Some(left_t)
+                            || e.get("name")
+                                .and_then(|v| v.as_str())
+                                .is_some_and(|n| n.eq_ignore_ascii_case(left_t))
+                    })
+                });
+            if is_configured_ep {
+                return resolve_endpoint_with_overrides(Some(left_t), Some(right_t), None, None);
+            }
+
+            // 2. Exact match on a configured org/model (e.g. `meta-llama/Llama-3` on OpenRouter/vLLM).
+            if let Some(found) = configured
+                .iter()
+                .find(|m| m.endpoint_id == current.id && m.model == trimmed)
+                .or_else(|| configured.iter().find(|m| m.model == trimmed))
+            {
+                return resolve_endpoint_with_overrides(
+                    Some(&found.endpoint_id),
+                    Some(&found.model),
+                    None,
+                    None,
+                );
+            }
+
+            // 3. Explicit provider prefix (e.g. `anthropic/claude-3-7-sonnet-latest`).
+            if is_known_provider_token(left_t) {
+                return resolve_endpoint_with_overrides(Some(left_t), Some(right_t), None, None);
+            }
         }
-    } else {
-        (None, trimmed)
-    };
-
-    if let Some(prov) = prov_opt {
-        return resolve_endpoint_with_overrides(Some(prov), Some(model_id), None, None);
-    }
-
-    // Check configured models for an endpoint carrying this model id.
-    let configured = list_configured_models();
-    if let Some(found) = configured.iter().find(|m| m.model == model_id) {
+    } else if let Some(found) = configured
+        .iter()
+        .find(|m| m.endpoint_id == current.id && m.model == trimmed)
+        .or_else(|| configured.iter().find(|m| m.model == trimmed))
+    {
         return resolve_endpoint_with_overrides(
             Some(&found.endpoint_id),
             Some(&found.model),
@@ -534,10 +1028,10 @@ pub fn switch_endpoint_model(current: &LlmEndpoint, target: &str) -> Result<LlmE
         );
     }
 
-    // Otherwise keep current provider/endpoint and switch model id + re-detect capabilities.
+    // Keep current provider/endpoint (preserving explicit provider & base_url) and switch model id.
     let mut updated = current.clone();
-    updated.model = model_id.to_string();
-    updated.capabilities = detect_capabilities(updated.kind, model_id, None);
+    updated.model = trimmed.to_string();
+    updated.capabilities = detect_capabilities(updated.kind, trimmed, None);
     Ok(updated)
 }
 

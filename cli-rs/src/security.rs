@@ -4,7 +4,7 @@ use std::collections::HashSet;
 use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::{Mutex, OnceLock};
 
 use serde_json::Value;
 
@@ -449,34 +449,42 @@ fn libc_o_nofollow() -> i32 {
     }
 }
 
-pub fn scrub_secrets_in_text(input: &str) -> String {
+pub fn scrub_secrets_unbounded(input: &str) -> String {
     use regex::Regex;
+
+    static PATTERNS: OnceLock<Vec<Regex>> = OnceLock::new();
+    let regexes = PATTERNS.get_or_init(|| {
+        [
+            r"(?i)(bearer\s+)[A-Za-z0-9._\-=/+]{8,}",
+            r"(?i)(basic\s+)[A-Za-z0-9._\-=/+]{8,}",
+            // Match non-word boundaries as well as JSON-escaped `\n`/`\t`/`\r` prefixes.
+            r"(^|[^A-Za-z0-9_]|\\[ntr])sk-(?:ant-|proj-)?[A-Za-z0-9_\-]{12,}",
+            r"(^|[^A-Za-z0-9_]|\\[ntr])AIza[0-9A-Za-z_\-]{16,}",
+            r"(^|[^A-Za-z0-9_]|\\[ntr])gh[psou]_[A-Za-z0-9]{16,}",
+            r"(^|[^A-Za-z0-9_]|\\[ntr])xox[baprs]-[A-Za-z0-9\-]{10,}",
+            r"(^|[^A-Za-z0-9_]|\\[ntr])ATATT[A-Za-z0-9_\-=]{16,}",
+        ]
+        .iter()
+        .filter_map(|pat| Regex::new(pat).ok())
+        .collect()
+    });
+
     let mut out = input.to_string();
-    let patterns = [
-        r"(?i)(bearer\s+)[A-Za-z0-9._\-=/+]{8,}",
-        r"(?i)(basic\s+)[A-Za-z0-9._\-=/+]{8,}",
-        r"\b(sk-(?:ant-|proj-)?[A-Za-z0-9_\-]{12,})",
-        r"\b(AIza[0-9A-Za-z_\-]{16,})",
-        r"\b(gh[psou]_[A-Za-z0-9]{16,})",
-        r"\b(xox[baprs]-[A-Za-z0-9\-]{10,})",
-        r"\b(ATATT[A-Za-z0-9_\-=]{16,})",
-    ];
-    for (idx, pat) in patterns.iter().enumerate() {
-        if let Ok(re) = Regex::new(pat) {
-            out = if idx <= 1 {
-                re.replace_all(&out, "${1}[REDACTED]").into_owned()
-            } else {
-                re.replace_all(&out, "[REDACTED]").into_owned()
-            };
-        }
+    for re in regexes {
+        out = re.replace_all(&out, "${1}[REDACTED]").into_owned();
     }
+    out
+}
+
+pub fn scrub_secrets_in_text(input: &str) -> String {
+    let mut out = scrub_secrets_unbounded(input);
     if out.len() > 600 {
         let mut end = 600;
         while end > 0 && !out.is_char_boundary(end) {
             end -= 1;
         }
         out.truncate(end);
-        out.push_str("…");
+        out.push('…');
     }
     out
 }
@@ -569,8 +577,8 @@ pub fn constant_time_eq_secret(a: &str, b: &str) -> bool {
     let da = sha256_bytes(a.as_bytes());
     let db = sha256_bytes(b.as_bytes());
     let mut diff = (a.len() != b.len()) as u8;
-    for i in 0..32 {
-        diff |= da[i] ^ db[i];
+    for (ba, bb) in da.iter().zip(db.iter()) {
+        diff |= ba ^ bb;
     }
     diff == 0
 }

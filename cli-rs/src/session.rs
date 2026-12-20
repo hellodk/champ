@@ -28,8 +28,6 @@ pub fn is_valid_session_id(id: &str) -> bool {
     chars.all(|c| c.is_ascii_alphanumeric() || c == '.' || c == '_' || c == '-')
 }
 
-// Minimal JSON extraction to avoid external deps (offline-friendly).
-// We only need: header {id, createdAt, model}, record kind, messages array len, at timestamps.
 #[derive(Debug, Clone)]
 struct ParsedLog {
     id: Option<String>,
@@ -38,66 +36,6 @@ struct ParsedLog {
     messages: usize,
     checkpoints: usize,
     last_activity_at: i64,
-}
-
-fn extract_string(line: &str, key: &str) -> Option<String> {
-    let needle = format!("\"{}\":\"", key);
-    let start = line.find(&needle)? + needle.len();
-    let rest = &line[start..];
-    let mut out = String::new();
-    let mut chars = rest.chars();
-    while let Some(c) = chars.next() {
-        match c {
-            '\\' => {
-                let n = chars.next()?;
-                match n {
-                    '"' => out.push('"'),
-                    '\\' => out.push('\\'),
-                    'n' => out.push('\n'),
-                    't' => out.push('\t'),
-                    'r' => out.push('\r'),
-                    'u' => {
-                        // skip unicode escape best-effort
-                        for _ in 0..4 {
-                            let _ = chars.next();
-                        }
-                    }
-                    other => out.push(other),
-                }
-            }
-            '"' => return Some(out),
-            _ => out.push(c),
-        }
-    }
-    None
-}
-
-fn extract_i64(line: &str, key: &str) -> Option<i64> {
-    let needle = format!("\"{}\":", key);
-    let start = line.find(&needle)? + needle.len();
-    let rest = line[start..].trim_start();
-    let mut end = 0usize;
-    for (idx, ch) in rest.char_indices() {
-        if ch == '-' || ch.is_ascii_digit() {
-            end = idx + ch.len_utf8();
-        } else {
-            break;
-        }
-    }
-    if end == 0 {
-        return None;
-    }
-    rest[..end].parse::<i64>().ok()
-}
-
-fn extract_kind(line: &str) -> Option<String> {
-    extract_string(line, "kind")
-}
-
-fn count_messages_in_record(line: &str) -> usize {
-    // Count occurrences of `"role":` inside the messages record as a proxy for message objects.
-    // TS pushes the full message objects; this matches for well-formed session logs.
-    line.matches("\"role\":").count()
 }
 
 fn parse_log(raw: &str) -> ParsedLog {
@@ -114,16 +52,24 @@ fn parse_log(raw: &str) -> ParsedLog {
         if trimmed.is_empty() {
             continue;
         }
-        let kind = match extract_kind(trimmed) {
-            Some(k) => k,
-            None => continue,
+        let Ok(record) = serde_json::from_str::<Value>(trimmed) else {
+            continue;
         };
-        match kind.as_str() {
+        let Some(kind) = record.get("kind").and_then(|k| k.as_str()) else {
+            continue;
+        };
+        match kind {
             "header" => {
                 if out.id.is_none() {
-                    out.id = extract_string(trimmed, "id");
-                    out.created_at = extract_i64(trimmed, "createdAt");
-                    out.model = extract_string(trimmed, "model");
+                    out.id = record
+                        .get("id")
+                        .and_then(|v| v.as_str())
+                        .map(str::to_string);
+                    out.created_at = record.get("createdAt").and_then(|v| v.as_i64());
+                    out.model = record
+                        .get("model")
+                        .and_then(|v| v.as_str())
+                        .map(str::to_string);
                     if let Some(ts) = out.created_at {
                         if ts > out.last_activity_at {
                             out.last_activity_at = ts;
@@ -132,8 +78,13 @@ fn parse_log(raw: &str) -> ParsedLog {
                 }
             }
             "messages" => {
-                out.messages += count_messages_in_record(trimmed);
-                if let Some(ts) = extract_i64(trimmed, "at") {
+                let count = record
+                    .get("messages")
+                    .and_then(|m| m.as_array())
+                    .map(|a| a.len())
+                    .unwrap_or(0);
+                out.messages += count;
+                if let Some(ts) = record.get("at").and_then(|v| v.as_i64()) {
                     if ts > out.last_activity_at {
                         out.last_activity_at = ts;
                     }
@@ -141,7 +92,7 @@ fn parse_log(raw: &str) -> ParsedLog {
             }
             "checkpoint" => {
                 out.checkpoints += 1;
-                if let Some(ts) = extract_i64(trimmed, "at") {
+                if let Some(ts) = record.get("at").and_then(|v| v.as_i64()) {
                     if ts > out.last_activity_at {
                         out.last_activity_at = ts;
                     }
@@ -393,10 +344,101 @@ pub fn load_session_messages(
             _ => {}
         }
     }
-    let start = checkpoint_up_to
+    let mut start = checkpoint_up_to
         .map(|up| up.min(all_messages.len()))
         .unwrap_or(0);
-    Ok(all_messages[start..].to_vec())
+    // Preserve assistant tool_calls <-> tool response pairing across checkpoint boundaries.
+    if start < all_messages.len()
+        && all_messages[start].get("role").and_then(|r| r.as_str()) == Some("tool")
+    {
+        let mut back = start;
+        while back > 0
+            && all_messages[back - 1].get("role").and_then(|r| r.as_str()) == Some("tool")
+        {
+            back -= 1;
+        }
+        let has_owning_assistant = back > 0
+            && all_messages[back - 1].get("role").and_then(|r| r.as_str()) == Some("assistant")
+            && all_messages[back - 1]
+                .get("tool_calls")
+                .and_then(|t| t.as_array())
+                .is_some_and(|a| !a.is_empty());
+        if has_owning_assistant {
+            start = back - 1;
+        } else {
+            while start < all_messages.len()
+                && all_messages[start].get("role").and_then(|r| r.as_str()) == Some("tool")
+            {
+                start += 1;
+            }
+        }
+    }
+    Ok(normalize_tool_call_boundaries(&all_messages[start..]))
+}
+
+fn normalize_tool_call_boundaries(msgs: &[Value]) -> Vec<Value> {
+    let mut out = Vec::with_capacity(msgs.len());
+    let mut i = 0;
+    while i < msgs.len() {
+        let msg = &msgs[i];
+        let role = msg.get("role").and_then(|r| r.as_str()).unwrap_or("");
+        if role == "tool" {
+            // Orphan tool response with no preceding active assistant tool_calls block.
+            i += 1;
+            continue;
+        }
+        if role == "assistant" {
+            if let Some(tool_calls) = msg.get("tool_calls").and_then(|t| t.as_array()) {
+                if !tool_calls.is_empty() {
+                    let expected_ids: Vec<&str> = tool_calls
+                        .iter()
+                        .filter_map(|tc| tc.get("id").and_then(|v| v.as_str()))
+                        .filter(|id| !id.is_empty())
+                        .collect();
+                    let mut j = i + 1;
+                    let mut matched_tools = Vec::new();
+                    let mut matched_ids = std::collections::HashSet::new();
+                    while j < msgs.len()
+                        && msgs[j].get("role").and_then(|r| r.as_str()) == Some("tool")
+                    {
+                        let tc_id = msgs[j]
+                            .get("tool_call_id")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("");
+                        if !tc_id.is_empty()
+                            && expected_ids.contains(&tc_id)
+                            && matched_ids.insert(tc_id.to_string())
+                        {
+                            matched_tools.push(msgs[j].clone());
+                        }
+                        j += 1;
+                    }
+                    let all_matched = !expected_ids.is_empty()
+                        && expected_ids.len() == tool_calls.len()
+                        && expected_ids
+                            .iter()
+                            .all(|id| matched_ids.contains(*id));
+                    if all_matched {
+                        out.push(msg.clone());
+                        out.extend(matched_tools);
+                    } else {
+                        let content = msg.get("content").and_then(|c| c.as_str()).unwrap_or("");
+                        if !content.trim().is_empty() {
+                            out.push(json!({
+                                "role": "assistant",
+                                "content": content,
+                            }));
+                        }
+                    }
+                    i = j;
+                    continue;
+                }
+            }
+        }
+        out.push(msg.clone());
+        i += 1;
+    }
+    out
 }
 
 fn flatten_message_content(content: &Value) -> String {
@@ -526,7 +568,89 @@ pub fn export_session(workspace: &Path, session_id: &str, redact: bool) -> Resul
     if !redact {
         return Ok(raw);
     }
-    Ok(crate::security::scrub_secrets_in_text(&raw))
+    let mut out = String::with_capacity(raw.len());
+    for chunk in raw.split_inclusive('\n') {
+        if let Some(line) = chunk.strip_suffix("\r\n") {
+            out.push_str(&crate::security::scrub_secrets_unbounded(line));
+            out.push_str("\r\n");
+        } else if let Some(line) = chunk.strip_suffix('\n') {
+            out.push_str(&crate::security::scrub_secrets_unbounded(line));
+            out.push('\n');
+        } else {
+            out.push_str(&crate::security::scrub_secrets_unbounded(chunk));
+        }
+    }
+    Ok(out)
+}
+
+/// Import a legacy extension session JSON file into `.champ/sessions/<id>.jsonl`.
+pub fn import_session_file(
+    workspace: &Path,
+    import_path: &Path,
+    session_id_override: Option<&str>,
+) -> Result<String, String> {
+    let raw = fs::read_to_string(import_path)
+        .map_err(|e| format!("failed to read import session {}: {e}", import_path.display()))?;
+    let parsed: Value = serde_json::from_str(&raw)
+        .map_err(|e| format!("invalid import session JSON {}: {e}", import_path.display()))?;
+
+    let messages_val = if let Some(arr) = parsed.as_array() {
+        arr.clone()
+    } else if let Some(arr) = parsed.get("messages").and_then(|v| v.as_array()) {
+        arr.clone()
+    } else {
+        return Err("import session JSON must be an array or object with \"messages\"".into());
+    };
+
+    let candidate_id = session_id_override
+        .map(str::to_string)
+        .or_else(|| {
+            parsed
+                .get("id")
+                .and_then(|v| v.as_str())
+                .filter(|s| is_valid_session_id(s))
+                .map(str::to_string)
+        })
+        .unwrap_or_else(|| {
+            let ms = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_millis())
+                .unwrap_or(0);
+            format!("imported_{ms}")
+        });
+    if !is_valid_session_id(&candidate_id) {
+        return Err(format!("invalid session id: {candidate_id}"));
+    }
+
+    let now_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(0);
+    let model = parsed
+        .get("model")
+        .and_then(|v| v.as_str())
+        .unwrap_or("unknown");
+
+    let header = json!({
+        "v": 1,
+        "kind": "header",
+        "id": candidate_id,
+        "createdAt": now_ms,
+        "workspace": workspace.to_string_lossy(),
+        "model": model,
+        "mode": "agent"
+    });
+    let record = json!({
+        "v": 1,
+        "kind": "messages",
+        "seq": 1,
+        "at": now_ms,
+        "messages": messages_val,
+    });
+    let body = format!("{header}\n{record}\n");
+    let dest = sessions_dir(workspace).join(format!("{candidate_id}.jsonl"));
+    crate::security::write_atomic_secure(&dest, body.as_bytes(), true)?;
+    Ok(candidate_id)
 }
 
 pub fn delete_session(workspace: &Path, session_id: &str) -> Result<(), String> {
@@ -759,13 +883,13 @@ mod tests {
             "{corrupt truncated json line without closing brace\n",
             "{\"v\":1,\"kind\":\"messages\",\"seq\":1,\"at\":2,\"messages\":[{\"role\":\"user\",\"content\":\"first\"},{\"role\":\"assistant\",\"content\":\"\",\"toolCalls\":[{\"id\":\"orphan1\",\"name\":\"read_file\",\"arguments\":{\"path\":\"a.rs\"}}]}]}\n",
             "completely invalid line\n",
-            "{\"v\":1,\"kind\":\"messages\",\"seq\":2,\"at\":3,\"messages\":[{\"role\":\"user\",\"content\":\"recovered\"}]}\n",
+            "{\"v\":1,\"kind\":\"messages\",\"seq\":2,\"at\":3,\"messages\":[{\"role\":\"tool\",\"toolCallId\":\"stray\",\"content\":\"orphan-result\"},{\"role\":\"user\",\"content\":\"recovered\"}]}\n",
         );
         fs::write(dir.join("sess-bad.jsonl"), log).unwrap();
         let msgs = load_session_messages(&ws, "sess-bad").unwrap();
-        assert_eq!(msgs.len(), 3);
+        assert_eq!(msgs.len(), 2);
         assert_eq!(msgs[0]["content"], "first");
-        assert_eq!(msgs[2]["content"], "recovered");
+        assert_eq!(msgs[1]["content"], "recovered");
         let _ = fs::remove_dir_all(&ws);
     }
 }
