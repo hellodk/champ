@@ -8,6 +8,8 @@ const read = (rel: string): string =>
 
 describe("release automation", () => {
   const workflow = read(".github/workflows/release.yml");
+  const setupAction = read(".github/actions/setup-node-pnpm/action.yml");
+  const rustPackager = read("scripts/package-rust-release.sh");
   const script = read("scripts/champ");
   const docs = read("docs/RELEASING.md");
 
@@ -31,7 +33,7 @@ describe("release automation", () => {
       /if: \$\{\{ github\.event_name == 'push' && !startsWith\(github\.event\.head_commit\.message, 'chore\(release\):'\) \}\}/,
     );
     expect(workflow).toContain(
-      "ref: ${{ github.event.inputs.ref || needs.version.outputs.sha || github.event.pull_request.merge_commit_sha || github.sha }}",
+      "ref: ${{ github.event.inputs.ref || github.event.pull_request.merge_commit_sha || github.sha }}",
     );
     expect(workflow).toContain("name: Plan next version");
     expect(workflow).toContain("name: Build and publish release");
@@ -46,27 +48,35 @@ describe("release automation", () => {
     expect(workflow).toContain("steps.publish_skip.outputs.skip != 'true'");
   });
 
-  it("merges the version commit through an auto-merge PR", () => {
+  it("merges the version commit through an auto-merge PR with isolated concurrency groups", () => {
     expect(workflow).toContain("gh pr merge --auto --squash");
     expect(workflow).not.toContain("--json number --jq .number");
     expect(workflow).not.toContain("git push origin HEAD:master");
-    expect(workflow).toContain("group: release-master");
-    expect(workflow).toContain("cancel-in-progress: false");
+    expect(workflow).toContain("release-noop-");
+    expect(workflow).toContain("'release-version-master'");
+    expect(workflow).toContain("'release-publish-master'");
   });
 
-  it("waits for the version PR to merge and hands its commit to publishing", () => {
-    expect(workflow).toContain("sha: ${{ steps.merge_wait.outputs.sha }}");
-    expect(workflow).toContain('gh api "repos/$GITHUB_REPOSITORY/pulls/$PR"');
-    expect(workflow).toContain("jq -r .merged");
-    expect(workflow).toContain(
-      'if [[ "$state" == "closed" && "$merged" == "true" ]]; then',
+  it("checks out with RELEASE_TOKEN so force-pushes to existing release PRs do not stall in action_required", () => {
+    const versionStart = workflow.indexOf("\n  version:");
+    const checkStart = workflow.indexOf("\n  check-published:");
+    expect(versionStart).toBeGreaterThan(-1);
+    expect(checkStart).toBeGreaterThan(versionStart);
+    const versionSection = workflow.slice(versionStart, checkStart);
+    expect(versionSection).toContain("token: ${{ secrets.RELEASE_TOKEN }}");
+    expect(versionSection).toContain("GH_TOKEN: ${{ secrets.RELEASE_TOKEN }}");
+    expect(versionSection).toContain("Superseded by");
+  });
+
+  it("only enables pnpm cache in setup-node-pnpm when install is true", () => {
+    expect(setupAction).toContain(
+      "cache: ${{ inputs.install == 'true' && 'pnpm' || '' }}",
     );
-    expect(workflow).toContain("sleep 20");
-    expect(workflow).toContain("needs: version");
-    expect(workflow).toContain("always() &&");
-    expect(workflow).toContain(
-      "needs.version.outputs.sha || github.event.pull_request.merge_commit_sha || github.sha",
-    );
+  });
+
+  it("verifies the built Rust CLI binary reports the expected version before packaging", () => {
+    expect(rustPackager).toContain("--version");
+    expect(rustPackager).toContain("champ ${VER}");
   });
 
   it("does not run Husky hooks for the automated version commit", () => {
@@ -127,7 +137,7 @@ describe("release automation", () => {
     expect(docs).toContain("champ-cli-");
     expect(docs).toContain("workflow_dispatch");
     expect(docs).toContain("pull_request");
-    expect(docs).toContain("waits for the PR to merge");
+    expect(docs).toContain("release-publish-master");
   });
 
   it("uses a trusted token for the bot-authored version PR", () => {
@@ -148,9 +158,6 @@ describe("release automation", () => {
     const publishIf = publishSection.slice(0, runsOnIdx);
     expect(publishIf).toContain("!cancelled()");
     expect(publishIf).toContain("needs.rust-binaries.result == 'success'");
-    expect(publishIf).toContain(
-      "needs.version.result == 'success' || needs.version.result == 'skipped'",
-    );
     expect(publishIf).not.toContain("always()");
   });
 
@@ -200,7 +207,7 @@ describe("release automation", () => {
       rustStart,
       workflow.indexOf("\n  publish:"),
     );
-    expect(rustSection).toContain("needs: [version, check-published]");
+    expect(rustSection).toContain("needs: [check-published]");
     expect(rustSection).toContain(
       "needs.check-published.outputs.skip != 'true'",
     );

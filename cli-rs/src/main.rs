@@ -141,6 +141,18 @@ fn main() {
             };
             let (code, out, err) =
                 champ_cli_rs::update_cmd::run_update_with_opts(&PathBuf::from(&update_cwd), &opts);
+            // On success, print status diagnostics (installed/latest) before the
+            // final result line so terminals don't show the old installed version
+            // *after* "Updated champ X.Y.Z".
+            if code == 0 {
+                if !err.is_empty() {
+                    eprint!("{err}");
+                }
+                if !out.is_empty() {
+                    print!("{out}");
+                }
+                std::process::exit(code);
+            }
             emit_and_exit(code, out, err);
         }
         ParseResult::DelegateTs { cwd } => handle_delegate(&argv, &cwd),

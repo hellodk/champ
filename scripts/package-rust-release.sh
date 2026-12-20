@@ -24,6 +24,18 @@ if [ ! -f "$BIN" ] && [ ! -f "${BIN}.exe" ]; then
   exit 1
 fi
 
+BUILT_BIN="$BIN"
+if [ -f "${BIN}.exe" ]; then
+  BUILT_BIN="${BIN}.exe"
+fi
+if [ "$TARGET" = "$HOST" ]; then
+  ACTUAL_VER="$("$BUILT_BIN" --version | tr -d '\r')"
+  if [ "$ACTUAL_VER" != "champ ${VER}" ]; then
+    echo "package-rust-release: expected binary version 'champ ${VER}', got '${ACTUAL_VER}'" >&2
+    exit 1
+  fi
+fi
+
 TMP="$(mktemp -d)"
 trap 'rm -rf "$TMP"' EXIT
 if [ -f "${BIN}.exe" ]; then
