@@ -1438,7 +1438,12 @@ mod tests {
         .unwrap();
         assert!(res2.applied_diff);
         assert!(res2.preserved_path.is_none());
-        assert_eq!(fs::read_to_string(repo.join("f.txt")).unwrap(), "from-agent-a\n");
+        assert_eq!(
+            fs::read_to_string(repo.join("f.txt"))
+                .unwrap()
+                .replace("\r\n", "\n"),
+            "from-agent-a\n"
+        );
         let _ = fs::remove_dir_all(&repo);
     }
 
@@ -1671,7 +1676,12 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(code, EXIT_OK, "err={err} out={out}");
-        assert_eq!(fs::read_to_string(ws.join("team_out.txt")).unwrap(), "written-by-team\n");
+        assert_eq!(
+            fs::read_to_string(ws.join("team_out.txt"))
+                .unwrap()
+                .replace("\r\n", "\n"),
+            "written-by-team\n"
+        );
 
         // Verify resume skips already-done agents and preserves original task.
         let run_file = fs::read_dir(ws.join(".champ/team-runs"))

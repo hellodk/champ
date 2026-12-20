@@ -56,7 +56,9 @@ mod tests {
 
     #[test]
     fn rust_tui_respects_ink_escape_hatch() {
-        let _guard = crate::security::TEST_ENV_LOCK.lock().unwrap();
+        let _guard = crate::security::TEST_ENV_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         std::env::remove_var("CHAMP_USE_INK_TUI");
         std::env::remove_var("CHAMP_DISABLE_RUST_TUI");
         assert!(rust_tui_enabled());

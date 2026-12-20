@@ -127,7 +127,7 @@ impl JobManager {
         let stderr = child.stderr.take();
         let mgr_out = Arc::clone(self);
         let id_out = id.clone();
-        if let Some(mut out) = stdout {
+        let out_task = stdout.map(|mut out| {
             tokio::spawn(async move {
                 let mut buf = [0u8; 4096];
                 while let Ok(n) = out.read(&mut buf).await {
@@ -139,11 +139,11 @@ impl JobManager {
                         j.append_bytes(&buf[..n]);
                     }
                 }
-            });
-        }
+            })
+        });
         let mgr_err = Arc::clone(self);
         let id_err = id.clone();
-        if let Some(mut err) = stderr {
+        let err_task = stderr.map(|mut err| {
             tokio::spawn(async move {
                 let mut buf = [0u8; 4096];
                 while let Ok(n) = err.read(&mut buf).await {
@@ -155,8 +155,8 @@ impl JobManager {
                         j.append_bytes(&buf[..n]);
                     }
                 }
-            });
-        }
+            })
+        });
 
         let mgr_wait = Arc::clone(self);
         let id_wait = id.clone();
@@ -177,6 +177,12 @@ impl JobManager {
                 }
                 res = child.wait() => {
                     let code = res.ok().and_then(|s| s.code());
+                    if let Some(h) = out_task {
+                        let _ = tokio::time::timeout(std::time::Duration::from_secs(2), h).await;
+                    }
+                    if let Some(h) = err_task {
+                        let _ = tokio::time::timeout(std::time::Duration::from_secs(2), h).await;
+                    }
                     let mut map = mgr_wait.jobs.lock().expect("jobs lock");
                     if let Some(j) = map.get_mut(&id_wait) {
                         j.exit_code = code;
@@ -526,7 +532,7 @@ mod tests {
         id: &str,
         predicate: impl Fn(&JobSnapshot) -> bool,
     ) -> (JobSnapshot, String) {
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
         loop {
             let pair = mgr.read(id, None, None).unwrap();
             if predicate(&pair.0) || std::time::Instant::now() >= deadline {
@@ -578,22 +584,34 @@ mod tests {
         let ws = std::env::temp_dir();
 
         // 1. Log truncation ring (> 512 KiB)
-        let flood_snap = mgr
-            .start(&ws, "python3 -c 'print(\"x\" * 700000)'")
-            .await
-            .unwrap();
+        #[cfg(windows)]
+        let flood_cmd = "powershell -NoProfile -Command 1..150000";
+        #[cfg(not(windows))]
+        let flood_cmd = "python3 -c 'print(\"x\" * 700000)'";
+        let flood_snap = mgr.start(&ws, flood_cmd).await.unwrap();
         let (latest, text) = wait_for_job(&mgr, &flood_snap.id, |j| {
             j.truncated && j.status != "running"
         })
         .await;
-        assert!(latest.truncated);
+        assert!(
+            latest.truncated,
+            "expected truncated log for `{flood_cmd}` (status={}, exit={:?}, bytes={}, sample={:?})",
+            latest.status,
+            latest.exit_code,
+            latest.output_bytes,
+            &text[..text.len().min(300)]
+        );
         assert!(latest.output_bytes <= MAX_LOG_BYTES);
         assert!(text.len() <= MAX_LOG_BYTES + 1);
 
         // 2. Concurrent termination across multiple jobs with child sub-processes
+        #[cfg(windows)]
+        let sleep_cmd = "ping -n 31 127.0.0.1 >nul";
+        #[cfg(not(windows))]
+        let sleep_cmd = "sleep 30 & wait";
         let mut ids = Vec::new();
         for _ in 0..5 {
-            let s = mgr.start(&ws, "sleep 30 & wait").await.unwrap();
+            let s = mgr.start(&ws, sleep_cmd).await.unwrap();
             ids.push(s.id);
         }
         let killed = mgr.kill_all();
