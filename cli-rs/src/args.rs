@@ -38,6 +38,7 @@ pub struct Flags {
     pub index_clear: bool,
     pub index_watch: bool,
     pub cwd: String,
+    pub ssh_workspace: Option<String>,
     pub session: Option<String>,
     pub import_session: Option<String>,
     pub provider: Option<String>,
@@ -668,6 +669,18 @@ pub fn parse_args(argv: &[String], stdin_is_tty: bool, cwd: &str) -> ParseResult
             continue;
         }
         if arg == "--workspace" {
+            if let Some(next) = argv.get(i + 1) {
+                if crate::remote_ssh::is_ssh_workspace_spec(next) {
+                    match crate::remote_ssh::parse_ssh_workspace_spec(next) {
+                        Ok(target) => {
+                            flags.ssh_workspace = Some(target.display_uri);
+                            i += 2;
+                            continue;
+                        }
+                        Err(e) => return ParseResult::Error(format!("invalid --workspace SSH URI: {e}")),
+                    }
+                }
+            }
             flags.workspace = true;
             i += 1;
             continue;
@@ -733,11 +746,43 @@ pub fn parse_args(argv: &[String], stdin_is_tty: bool, cwd: &str) -> ParseResult
         }
 
         match name.as_str() {
-            "--cwd" => {
-                flags.cwd = match take_value(argv, &mut i, &name, inline) {
+            "--workspace" => {
+                let v = match take_value(argv, &mut i, &name, inline) {
                     Ok(v) => v,
                     Err(e) => return ParseResult::Error(e),
                 };
+                if crate::remote_ssh::is_ssh_workspace_spec(&v) {
+                    match crate::remote_ssh::parse_ssh_workspace_spec(&v) {
+                        Ok(target) => flags.ssh_workspace = Some(target.display_uri),
+                        Err(e) => return ParseResult::Error(format!("invalid --workspace SSH URI: {e}")),
+                    }
+                } else {
+                    flags.cwd = v;
+                }
+            }
+            "--ssh" => {
+                let v = match take_value(argv, &mut i, &name, inline) {
+                    Ok(v) => v,
+                    Err(e) => return ParseResult::Error(e),
+                };
+                match crate::remote_ssh::parse_ssh_workspace_spec(&v) {
+                    Ok(target) => flags.ssh_workspace = Some(target.display_uri),
+                    Err(e) => return ParseResult::Error(format!("invalid --ssh target: {e}")),
+                }
+            }
+            "--cwd" => {
+                let v = match take_value(argv, &mut i, &name, inline) {
+                    Ok(v) => v,
+                    Err(e) => return ParseResult::Error(e),
+                };
+                if crate::remote_ssh::is_ssh_workspace_spec(&v) {
+                    match crate::remote_ssh::parse_ssh_workspace_spec(&v) {
+                        Ok(target) => flags.ssh_workspace = Some(target.display_uri),
+                        Err(e) => return ParseResult::Error(format!("invalid --cwd SSH URI: {e}")),
+                    }
+                } else {
+                    flags.cwd = v;
+                }
             }
             "--session" => {
                 let v = match take_value(argv, &mut i, &name, inline) {
@@ -1126,7 +1171,18 @@ pub fn parse_args(argv: &[String], stdin_is_tty: bool, cwd: &str) -> ParseResult
         );
     }
 
-    // Known top-level commands.
+    // Known top-level commands or positional ssh:// workspace URI.
+    if let Some(head) = positionals.first().cloned() {
+        if crate::remote_ssh::is_ssh_workspace_spec(&head) {
+            match crate::remote_ssh::parse_ssh_workspace_spec(&head) {
+                Ok(target) => {
+                    flags.ssh_workspace = Some(target.display_uri);
+                    positionals.remove(0);
+                }
+                Err(e) => return ParseResult::Error(format!("invalid SSH workspace URI: {e}")),
+            }
+        }
+    }
     if let Some(head) = positionals.first().cloned() {
         if is_known_command(&head) {
             return parse_command(&head, &positionals, &flags);

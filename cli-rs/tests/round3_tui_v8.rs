@@ -1,0 +1,324 @@
+#![cfg(feature = "tui")]
+
+use std::path::PathBuf;
+use std::sync::atomic::AtomicBool;
+use std::sync::{mpsc, Arc};
+
+use champ_cli_rs::agent::providers::{detect_capabilities, LlmEndpoint, ProviderKind};
+use champ_cli_rs::agent::tools::TodoItem;
+use champ_cli_rs::agent::AgentRuntimeContext;
+use champ_cli_rs::remote_ssh::{parse_ssh_workspace_spec, SshTransportMetrics};
+use champ_cli_rs::tui::cockpit_render::format_terminal_title;
+use champ_cli_rs::tui::render::draw_ui;
+use champ_cli_rs::tui::state::{
+    ActiveInspector, OverlayModal, TranscriptKind, TuiState, TuiTheme, WorkerCmd, WorkerEvent,
+};
+use champ_cli_rs::tui::worker::parse_bang_shell_command;
+use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
+use ratatui::backend::TestBackend;
+use ratatui::Terminal;
+
+fn temp_ws(tag: &str) -> PathBuf {
+    let ws = std::env::temp_dir().join(format!("champ-r3-{tag}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&ws);
+    std::fs::create_dir_all(&ws).unwrap();
+    ws
+}
+
+fn build_state(ws: &std::path::Path, theme: TuiTheme) -> TuiState {
+    let ep = LlmEndpoint {
+        id: "ep".into(),
+        name: "local".into(),
+        kind: ProviderKind::Ollama,
+        base_url: "http://127.0.0.1:11434".into(),
+        model: "qwen3-coder:30b".into(),
+        api_key: None,
+        capabilities: detect_capabilities(ProviderKind::Ollama, "qwen3-coder:30b", None),
+    };
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let ctx = rt.block_on(AgentRuntimeContext::new(ws, ep, false, false));
+    let mut st = TuiState::new(ws, &ctx, theme);
+    st.modal = OverlayModal::None;
+    st
+}
+
+fn buffer_text(term: &Terminal<TestBackend>) -> String {
+    let buf = term.backend().buffer();
+    let mut text = String::new();
+    for y in 0..buf.area.height {
+        for x in 0..buf.area.width {
+            text.push_str(buf[(x, y)].symbol());
+        }
+        text.push('\n');
+    }
+    text
+}
+
+#[test]
+fn default_theme_is_light_and_toggleable() {
+    assert!(matches!(TuiTheme::from_flag(None), TuiTheme::Light));
+    assert!(matches!(TuiTheme::from_flag(Some("light")), TuiTheme::Light));
+    assert!(matches!(TuiTheme::from_flag(Some("dark")), TuiTheme::Dark));
+    assert_eq!(TuiTheme::Light.toggle(), TuiTheme::Dark);
+    assert_eq!(TuiTheme::Dark.toggle(), TuiTheme::Light);
+
+    let ws = temp_ws("theme-toggle");
+    let mut st = build_state(&ws, TuiTheme::Light);
+    let (tx, _rx) = mpsc::channel::<WorkerCmd>();
+    let abort = Arc::new(AtomicBool::new(false));
+    st.handle_key(
+        KeyEvent::new(KeyCode::Char('t'), KeyModifiers::CONTROL),
+        &tx,
+        &abort,
+    );
+    assert_eq!(st.theme, TuiTheme::Dark);
+    st.submit_text("/theme light", &tx, &abort);
+    assert_eq!(st.theme, TuiTheme::Light);
+    st.submit_text("/theme dark", &tx, &abort);
+    assert_eq!(st.theme, TuiTheme::Dark);
+    let _ = std::fs::remove_dir_all(&ws);
+}
+
+#[test]
+fn v8_layout_no_champ_header_two_card_bgs_and_composer_top() {
+    let ws = temp_ws("v8-layout");
+    let mut st = build_state(&ws, TuiTheme::Light);
+    st.git_branch = Some("main".into());
+    st.transcript.clear();
+    st.push_user_prompt("hello world".into(), None);
+    st.push_item(TranscriptKind::Assistant, "response body");
+
+    let mut term = Terminal::new(TestBackend::new(120, 36)).unwrap();
+    term.draw(|f| draw_ui(f, &mut st)).unwrap();
+    let text = buffer_text(&term);
+    let first_line = text.lines().next().unwrap_or("");
+
+    // Row 0 has no CHAMP header box and no [1]Chat..[5] nav bar; transcript starts at row 0.
+    assert!(!text.contains(" CHAMP "));
+    assert!(!text.contains("[1]Chat"));
+    assert!(!text.contains("F2 "));
+    assert!(first_line.contains("hello world"));
+
+    // No You:/Champ:/Tool: prefixes
+    assert!(!text.contains("You:"));
+    assert!(!text.contains("Champ:"));
+    assert!(!text.contains("Tool:"));
+
+    // Composer-top displays workspace (branch) | provider/model and health | mode | ctx %
+    assert!(text.contains("main"));
+    assert!(text.contains("ollama/qwen3-coder:30b"));
+    assert!(text.contains("supervised"));
+    assert!(text.contains("ctx "));
+
+    // Verify strictly 2 card backgrounds on transcript cells
+    let buf = term.backend().buffer();
+    assert_eq!(buf[(2, 0)].bg, TuiTheme::Light.user_card_bg());
+    assert_eq!(buf[(2, 2)].bg, TuiTheme::Light.llm_card_bg());
+
+    // Terminal title uses package version
+    let title = format_terminal_title();
+    assert!(title.starts_with("Champ v"));
+    assert!(title.contains(&champ_cli_rs::version_string()));
+
+    let _ = std::fs::remove_dir_all(&ws);
+}
+
+#[test]
+fn adaptive_cockpit_rail_overlay_attention_and_inspector() {
+    let ws = temp_ws("adaptive-cockpit");
+    let mut st = build_state(&ws, TuiTheme::Light);
+    let (tx, _rx) = mpsc::channel::<WorkerCmd>();
+    let abort = Arc::new(AtomicBool::new(false));
+
+    // Idle healthy local state hides Context Rail at 120x36
+    assert!(!st.should_show_context_rail(120));
+    let mut term = Terminal::new(TestBackend::new(120, 36)).unwrap();
+    term.draw(|f| draw_ui(f, &mut st)).unwrap();
+    assert!(!buffer_text(&term).contains("CONTEXT"));
+
+    // Attention strip appears at rest when attention_reason is set
+    st.attention_reason = Some("Endpoint unreachable".into());
+    term.draw(|f| draw_ui(f, &mut st)).unwrap();
+    let att_text = buffer_text(&term);
+    assert!(att_text.contains("Attention:"));
+    assert!(att_text.contains("[^B Context]"));
+    assert!(att_text.contains("[/doctor]"));
+    st.attention_reason = None;
+
+    // Adding plan items auto-surfaces Context Rail at >= 100 cols
+    st.plan_items.push(TodoItem {
+        id: "1".into(),
+        content: "Ship Wave 3".into(),
+        status: "in_progress".into(),
+    });
+    assert!(st.should_show_context_rail(120));
+    term.draw(|f| draw_ui(f, &mut st)).unwrap();
+    let with_rail = buffer_text(&term);
+    assert!(with_rail.contains("CONTEXT"));
+    assert!(with_rail.contains("Plan"));
+    assert!(with_rail.contains("Diffs"));
+
+    // Clicking a Context Rail inspector row swaps main pane and Esc returns to Chat
+    let plan_rect = st
+        .click_regions
+        .rail_rows
+        .iter()
+        .find(|(_, insp)| *insp == ActiveInspector::Plan)
+        .map(|(r, _)| *r)
+        .expect("Plan rail click region");
+    st.handle_mouse(
+        MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: plan_rect.x + 1,
+            row: plan_rect.y,
+            modifiers: KeyModifiers::NONE,
+        },
+        &tx,
+        &abort,
+    );
+    assert_eq!(st.active_inspector, ActiveInspector::Plan);
+    term.draw(|f| draw_ui(f, &mut st)).unwrap();
+    let insp_text = buffer_text(&term);
+    assert!(insp_text.contains("Back to Chat"));
+    assert!(insp_text.contains("Ship Wave 3"));
+
+    st.handle_key(KeyEvent::from(KeyCode::Esc), &tx, &abort);
+    assert_eq!(st.active_inspector, ActiveInspector::Chat);
+
+    // Compact terminal (< 100 cols) hides split rail at rest; ^B opens overlay drawer
+    let mut narrow = Terminal::new(TestBackend::new(88, 30)).unwrap();
+    assert!(!st.should_show_context_rail(88));
+    narrow.draw(|f| draw_ui(f, &mut st)).unwrap();
+    assert!(!buffer_text(&narrow).contains("CONTEXT"));
+
+    st.handle_key(
+        KeyEvent::new(KeyCode::Char('b'), KeyModifiers::CONTROL),
+        &tx,
+        &abort,
+    );
+    assert!(st.rail_overlay_open);
+    narrow.draw(|f| draw_ui(f, &mut st)).unwrap();
+    assert!(buffer_text(&narrow).contains("CONTEXT"));
+
+    let _ = std::fs::remove_dir_all(&ws);
+}
+
+#[test]
+fn ssh_metrics_auto_enable_context_rail_and_render_telemetry() {
+    let target = parse_ssh_workspace_spec("ssh://ops@prod-01:2222/etc/nginx").unwrap();
+    let metrics = SshTransportMetrics {
+        target,
+        openssh_version: "OpenSSH_9.6p1".into(),
+        latency_ms: 22,
+        remote_branch: Some("master".into()),
+        connected: true,
+        last_error: None,
+    };
+    let ws = temp_ws("ssh-rail");
+    let mut st = build_state(&ws, TuiTheme::Light);
+    st.ssh_info = Some(metrics);
+    assert!(st.should_show_context_rail(120));
+
+    let mut term = Terminal::new(TestBackend::new(120, 36)).unwrap();
+    term.draw(|f| draw_ui(f, &mut st)).unwrap();
+    let text = buffer_text(&term);
+    assert!(text.contains("CONTEXT"));
+    assert!(text.contains("ops@prod-01"));
+    assert!(text.contains("22ms"));
+    assert!(text.contains("ssh://ops@prod-01:2222"));
+
+    let _ = std::fs::remove_dir_all(&ws);
+}
+
+#[test]
+fn failed_user_card_attaches_inline_error_and_retry_shortcut_resubmits() {
+    let ws = temp_ws("fail-retry");
+    let mut st = build_state(&ws, TuiTheme::Light);
+    let (tx, rx) = mpsc::channel::<WorkerCmd>();
+    let abort = Arc::new(AtomicBool::new(false));
+
+    st.transcript.clear();
+    st.submit_text("ping model", &tx, &abort);
+    assert!(matches!(rx.try_recv(), Ok(WorkerCmd::Prompt(ref p)) if p == "ping model"));
+
+    st.apply_worker_event(WorkerEvent::TurnFinished {
+        ok: false,
+        cancelled: false,
+        message: "Connection refused to http://127.0.0.1:8030".into(),
+        provider: "ollama".into(),
+        model: "qwen3-coder:30b".into(),
+        context_window: 32768,
+        tokens_est: 10,
+        mode_label: "supervised".into(),
+        route_label: String::new(),
+    });
+    assert_eq!(st.last_failed_prompt.as_deref(), Some("ping model"));
+    assert!(st.transcript.last().unwrap().inline_error.is_some());
+
+    let mut term = Terminal::new(TestBackend::new(110, 30)).unwrap();
+    term.draw(|f| draw_ui(f, &mut st)).unwrap();
+    let text = buffer_text(&term);
+    assert!(text.contains("[R] Retry"));
+    assert!(text.contains("[/model Switch Endpoint]"));
+    assert!(text.contains("[/doctor Diagnose]"));
+
+    // Pressing R while input is empty retries last_failed_prompt
+    st.handle_key(KeyEvent::from(KeyCode::Char('r')), &tx, &abort);
+    assert!(matches!(rx.try_recv(), Ok(WorkerCmd::Prompt(ref p)) if p == "ping model"));
+
+    let _ = std::fs::remove_dir_all(&ws);
+}
+
+#[test]
+fn shift_tab_and_mouse_click_cycle_permission_mode_and_bang_shell_parity() {
+    let ws = temp_ws("mode-cycle");
+    let mut st = build_state(&ws, TuiTheme::Light);
+    let (tx, rx) = mpsc::channel::<WorkerCmd>();
+    let abort = Arc::new(AtomicBool::new(false));
+
+    assert_eq!(st.mode_label, "supervised");
+    st.handle_key(KeyEvent::from(KeyCode::BackTab), &tx, &abort);
+    assert_eq!(st.mode_label, "read-only");
+    assert!(matches!(
+        rx.try_recv(),
+        Ok(WorkerCmd::SetMode {
+            read_only: true,
+            auto_approve: false
+        })
+    ));
+
+    // Render to populate click_regions, then click composer_mode
+    let mut term = Terminal::new(TestBackend::new(120, 30)).unwrap();
+    term.draw(|f| draw_ui(f, &mut st)).unwrap();
+    let mode_rect = st
+        .click_regions
+        .composer_mode
+        .expect("composer_mode click rect");
+    st.handle_mouse(
+        MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: mode_rect.x + 1,
+            row: mode_rect.y,
+            modifiers: KeyModifiers::NONE,
+        },
+        &tx,
+        &abort,
+    );
+    assert_eq!(st.mode_label, "autonomous");
+    assert!(matches!(
+        rx.try_recv(),
+        Ok(WorkerCmd::SetMode {
+            read_only: false,
+            auto_approve: true
+        })
+    ));
+
+    // !ls -ltr and ! ls -ltr parse identically
+    assert_eq!(
+        parse_bang_shell_command("!ls -ltr"),
+        parse_bang_shell_command("! ls -ltr")
+    );
+    assert_eq!(parse_bang_shell_command("!ls -ltr"), Some(Ok("ls -ltr")));
+
+    let _ = std::fs::remove_dir_all(&ws);
+}

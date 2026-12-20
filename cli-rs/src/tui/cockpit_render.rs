@@ -1,0 +1,880 @@
+//! v8 Adaptive Cockpit layout helpers (composer-top, context rail, transcript cards).
+
+use ratatui::layout::{Constraint, Direction, Layout, Rect};
+use ratatui::style::{Modifier, Style};
+use ratatui::text::{Line, Span};
+use ratatui::widgets::{Block, Borders, Clear, Paragraph, Wrap};
+use ratatui::Frame;
+
+use super::render::wrapped_line_count;
+use super::state::{
+    job_rows, tail_chars, truncate_chars, ActiveInspector, OverlayModal, TranscriptKind, TuiState,
+};
+
+pub fn format_terminal_title() -> String {
+    format!("Champ v{}", crate::version_string())
+}
+
+/// Build the Adaptive Cockpit Context Rail lines together with interactive row mappings.
+pub fn adaptive_context_rail_rows<'a>(
+    state: &TuiState,
+) -> (Vec<Line<'a>>, Vec<(usize, ActiveInspector)>) {
+    let t = state.theme;
+    let mut lines = vec![Line::from(vec![
+        Span::styled(
+            "CONTEXT ",
+            Style::default()
+                .fg(t.accent())
+                .add_modifier(Modifier::BOLD),
+        ),
+        Span::styled("[^B]", Style::default().fg(t.muted())),
+    ])];
+    let mut row_map = Vec::new();
+
+    if let Some(ssh) = &state.ssh_info {
+        let color = if ssh.connected { t.ok() } else { t.warn() };
+        lines.push(Line::from(vec![
+            Span::styled("SSH    ", Style::default().fg(t.muted())),
+            Span::styled(
+                truncate_chars(
+                    &format!("{}@{} · {}ms", ssh.target.user, ssh.target.host, ssh.latency_ms),
+                    21,
+                ),
+                Style::default().fg(color),
+            ),
+        ]));
+        lines.push(Line::from(vec![
+            Span::styled("Client ", Style::default().fg(t.muted())),
+            Span::styled(
+                truncate_chars(&ssh.openssh_version, 21),
+                Style::default().fg(t.fg()),
+            ),
+        ]));
+    }
+
+    lines.push(Line::from(vec![
+        Span::styled("Route  ", Style::default().fg(t.muted())),
+        Span::styled(
+            truncate_chars(&state.route_label, 21),
+            Style::default().fg(t.fg()),
+        ),
+    ]));
+
+    row_map.push((lines.len(), ActiveInspector::Mcp));
+    lines.push(Line::from(vec![
+        Span::styled("MCP    ", Style::default().fg(t.muted())),
+        Span::styled(
+            truncate_chars(&format!("{} ▸", state.mcp_summary), 21),
+            Style::default().fg(t.fg()),
+        ),
+    ]));
+
+    row_map.push((lines.len(), ActiveInspector::Lsp));
+    lines.push(Line::from(vec![
+        Span::styled("LSP    ", Style::default().fg(t.muted())),
+        Span::styled(
+            truncate_chars(&format!("{} ▸", state.lsp_summary), 21),
+            Style::default().fg(if state.lsp_summary.contains("err") {
+                t.err()
+            } else {
+                t.fg()
+            }),
+        ),
+    ]));
+
+    lines.push(Line::from(vec![
+        Span::styled("Index  ", Style::default().fg(t.muted())),
+        Span::styled(
+            truncate_chars(&state.index_label, 21),
+            Style::default().fg(t.fg()),
+        ),
+    ]));
+
+    lines.push(Line::from(vec![
+        Span::styled("Skills ", Style::default().fg(t.muted())),
+        Span::styled(
+            format!("{} loaded", state.available_skills.len()),
+            Style::default().fg(t.fg()),
+        ),
+    ]));
+
+    let jobs = state.active_job_count();
+    row_map.push((lines.len(), ActiveInspector::Jobs));
+    lines.push(Line::from(vec![
+        Span::styled("Jobs   ", Style::default().fg(t.muted())),
+        Span::styled(
+            format!("{jobs} running ▸"),
+            Style::default().fg(if jobs > 0 { t.accent() } else { t.fg() }),
+        ),
+    ]));
+
+    let plan_total = state.plan_items.len();
+    let plan_done = state.plan_done_count();
+    let plan_label = if plan_total == 0 {
+        "none ▸".to_string()
+    } else {
+        format!("{plan_done}/{plan_total} ▸")
+    };
+    row_map.push((lines.len(), ActiveInspector::Plan));
+    lines.push(Line::from(vec![
+        Span::styled("Plan   ", Style::default().fg(t.muted())),
+        Span::styled(plan_label, Style::default().fg(t.fg())),
+    ]));
+
+    row_map.push((lines.len(), ActiveInspector::Diffs));
+    lines.push(Line::from(vec![
+        Span::styled("Diffs  ", Style::default().fg(t.muted())),
+        Span::styled(
+            format!("{} ▸", state.changed_files.len()),
+            Style::default().fg(if !state.changed_files.is_empty() {
+                t.warn()
+            } else {
+                t.fg()
+            }),
+        ),
+    ]));
+
+    (lines, row_map)
+}
+
+pub fn adaptive_context_rail_lines<'a>(state: &TuiState) -> Vec<Line<'a>> {
+    adaptive_context_rail_rows(state).0
+}
+
+struct TranscriptRenderResult {
+    lines: Vec<Line<'static>>,
+    last_error_action_line_idx: Option<usize>,
+}
+
+fn transcript_lines(state: &TuiState) -> TranscriptRenderResult {
+    let t = state.theme;
+    let mut lines: Vec<Line<'static>> = Vec::new();
+    let mut last_error_action_line_idx = None;
+
+    for item in &state.transcript {
+        let card_bg = match item.kind {
+            TranscriptKind::User => t.user_card_bg(),
+            _ => t.llm_card_bg(),
+        };
+        let bar_color = match item.kind {
+            TranscriptKind::User if item.inline_error.is_some() => t.err(),
+            TranscriptKind::User => t.accent(),
+            _ => t.hairline(),
+        };
+        let text_fg = match item.kind {
+            TranscriptKind::Error => t.err(),
+            TranscriptKind::System => t.muted(),
+            _ => t.fg(),
+        };
+        let row_style = Style::default().bg(card_bg);
+
+        let meta_left = item.meta_left.clone().unwrap_or_default();
+        let meta_right = item.meta_right.clone().unwrap_or_default();
+        if !meta_left.is_empty() || !meta_right.is_empty() {
+            let mut spans = vec![Span::styled(
+                "▎",
+                Style::default().fg(bar_color).bg(card_bg),
+            )];
+            if !meta_left.is_empty() {
+                spans.push(Span::styled(
+                    format!(" {meta_left}"),
+                    Style::default().fg(t.muted()).bg(card_bg),
+                ));
+            }
+            if !meta_right.is_empty() {
+                spans.push(Span::styled(
+                    format!("  {meta_right}"),
+                    Style::default().fg(t.accent()).bg(card_bg),
+                ));
+            }
+            lines.push(Line::from(spans).style(row_style));
+        }
+
+        for raw_l in item.text.split('\n') {
+            let l = raw_l.strip_suffix('\r').unwrap_or(raw_l);
+            lines.push(
+                Line::from(vec![
+                    Span::styled("▎", Style::default().fg(bar_color).bg(card_bg)),
+                    Span::styled(format!(" {l}"), Style::default().fg(text_fg).bg(card_bg)),
+                ])
+                .style(row_style),
+            );
+        }
+
+        if let Some(err) = &item.inline_error {
+            lines.push(
+                Line::from(Span::styled(
+                    "▎ ────────────────────────────────",
+                    Style::default().fg(t.hairline()).bg(card_bg),
+                ))
+                .style(row_style),
+            );
+            lines.push(
+                Line::from(vec![
+                    Span::styled("▎ ", Style::default().fg(t.err()).bg(card_bg)),
+                    Span::styled(
+                        format!("{}  {}", err.title, err.code_or_time),
+                        Style::default()
+                            .fg(t.err())
+                            .add_modifier(Modifier::BOLD)
+                            .bg(card_bg),
+                    ),
+                ])
+                .style(row_style),
+            );
+            lines.push(
+                Line::from(vec![
+                    Span::styled("▎ ", Style::default().fg(t.err()).bg(card_bg)),
+                    Span::styled(err.detail.clone(), Style::default().fg(t.err()).bg(card_bg)),
+                ])
+                .style(row_style),
+            );
+            last_error_action_line_idx = Some(lines.len());
+            lines.push(
+                Line::from(vec![
+                    Span::styled("▎ ", Style::default().fg(t.err()).bg(card_bg)),
+                    Span::styled(
+                        "[R] Retry",
+                        Style::default()
+                            .fg(t.accent())
+                            .add_modifier(Modifier::BOLD)
+                            .bg(card_bg),
+                    ),
+                    Span::styled("   ", row_style),
+                    Span::styled(
+                        "[/model Switch Endpoint]",
+                        Style::default().fg(t.accent()).bg(card_bg),
+                    ),
+                    Span::styled("   ", row_style),
+                    Span::styled(
+                        "[/doctor Diagnose]",
+                        Style::default().fg(t.accent()).bg(card_bg),
+                    ),
+                ])
+                .style(row_style),
+            );
+        }
+
+        lines.push(Line::from(""));
+    }
+
+    if !state.reasoning_buf.is_empty() && state.busy {
+        let single_line: String = state
+            .reasoning_buf
+            .chars()
+            .map(|c| if c == '\n' || c == '\r' || c == '\t' { ' ' } else { c })
+            .collect();
+        lines.push(
+            Line::from(vec![
+                Span::styled("▎ ", Style::default().fg(t.hairline()).bg(t.llm_card_bg())),
+                Span::styled(
+                    tail_chars(&single_line, 120),
+                    Style::default().fg(t.muted()).bg(t.llm_card_bg()),
+                ),
+            ])
+            .style(Style::default().bg(t.llm_card_bg())),
+        );
+    }
+
+    if !state.streaming_buf.is_empty() {
+        let llm_style = Style::default().bg(t.llm_card_bg());
+        for raw_l in state.streaming_buf.split('\n') {
+            let l = raw_l.strip_suffix('\r').unwrap_or(raw_l);
+            lines.push(
+                Line::from(vec![
+                    Span::styled("▎", Style::default().fg(t.hairline()).bg(t.llm_card_bg())),
+                    Span::styled(format!(" {l}"), Style::default().fg(t.fg()).bg(t.llm_card_bg())),
+                ])
+                .style(llm_style),
+            );
+        }
+    }
+
+    TranscriptRenderResult {
+        lines,
+        last_error_action_line_idx,
+    }
+}
+
+fn whisper_footer(state: &TuiState, compact: bool, wide: bool) -> String {
+    let active = state.ssh_info.is_some()
+        || state.active_job_count() > 0
+        || !state.changed_files.is_empty();
+    if compact || !wide {
+        "? shortcuts · ! shell · / cmd · ^P actions  |  ^B context · ^C abort".into()
+    } else if active {
+        format!(
+            "? shortcuts · Shift+Tab mode · ^P actions  |  {} · {} job(s) · {} diff · ^B context · /tasks",
+            state.mode_label,
+            state.active_job_count(),
+            state.changed_files.len()
+        )
+    } else {
+        "? shortcuts · ! shell · / cmd · @ file  |  Shift+Tab mode · ^B context · ^P actions · ^C abort"
+            .into()
+    }
+}
+
+struct ComposerTopRender {
+    line: Line<'static>,
+    model_span: (u16, u16),
+    health_span: (u16, u16),
+    mode_span: (u16, u16),
+}
+
+fn composer_top_render(state: &TuiState, compact: bool) -> ComposerTopRender {
+    let t = state.theme;
+    let ctx_pct = state
+        .tokens_est
+        .saturating_mul(100)
+        .checked_div(state.context_window.max(1))
+        .unwrap_or(0)
+        .min(100);
+    let branch = state
+        .git_branch
+        .clone()
+        .unwrap_or_else(|| state.branch_label.clone());
+    let left_ws = if let Some(ssh) = &state.ssh_info {
+        let br = ssh.remote_branch.clone().unwrap_or_else(|| "remote".into());
+        format!(
+            "{} ({br} · {}ms)",
+            truncate_chars(&ssh.target.display_uri, if compact { 20 } else { 32 }),
+            ssh.latency_ms
+        )
+    } else {
+        format!("{} ({branch})", state.workspace_label)
+    };
+    let model_text = format!("{}/{}", state.provider_label, state.model_label);
+    let left_prefix = if compact {
+        truncate_chars(&format!("{left_ws} | "), 22)
+    } else {
+        format!("{left_ws} | ")
+    };
+    let model_shown = if compact {
+        truncate_chars(&model_text, 18)
+    } else {
+        truncate_chars(&model_text, 34)
+    };
+    let health_label = match state.doctor_dot.as_str() {
+        "ok" => {
+            if let Some(ms) = state.health_latency_ms {
+                format!("● Healthy ({ms}ms)")
+            } else {
+                "● Healthy".to_string()
+            }
+        }
+        "down" | "fail" => "● Down".to_string(),
+        other => format!("● {other}"),
+    };
+    let health_color = match state.doctor_dot.as_str() {
+        "ok" => t.ok(),
+        "down" | "fail" => t.err(),
+        _ => t.warn(),
+    };
+    let mode_text = state.mode_label.clone();
+    let mode_color = match state.mode_label.as_str() {
+        "autonomous" => t.warn(),
+        "read-only" => t.accent(),
+        _ => t.fg(),
+    };
+    let ctx_text = if compact {
+        format!(" | {ctx_pct}%")
+    } else {
+        format!(" | ctx {ctx_pct}% ({}t)", state.tokens_est)
+    };
+
+    let sep_mid = "  ";
+    let sep_pipe = " | ";
+
+    let ws_w = Span::raw(&left_prefix).width() as u16;
+    let model_w = Span::raw(&model_shown).width() as u16;
+    let sep_mid_w = sep_mid.len() as u16;
+    let health_w = Span::raw(&health_label).width() as u16;
+    let sep_pipe_w = sep_pipe.len() as u16;
+    let mode_w = Span::raw(&mode_text).width() as u16;
+
+    let model_start = ws_w;
+    let health_start = model_start + model_w + sep_mid_w;
+    let mode_start = health_start + health_w + sep_pipe_w;
+
+    let line = Line::from(vec![
+        Span::styled(left_prefix, Style::default().fg(t.muted())),
+        Span::styled(
+            model_shown,
+            Style::default()
+                .fg(t.accent())
+                .add_modifier(Modifier::BOLD),
+        ),
+        Span::styled(sep_mid, Style::default().fg(t.muted())),
+        Span::styled(health_label, Style::default().fg(health_color)),
+        Span::styled(sep_pipe, Style::default().fg(t.muted())),
+        Span::styled(mode_text, Style::default().fg(mode_color)),
+        Span::styled(ctx_text, Style::default().fg(t.muted())),
+    ]);
+
+    ComposerTopRender {
+        line,
+        model_span: (model_start, model_w),
+        health_span: (health_start, health_w),
+        mode_span: (mode_start, mode_w),
+    }
+}
+
+fn record_rail_click_regions(
+    state: &mut TuiState,
+    rail_rect: Rect,
+    row_map: &[(usize, ActiveInspector)],
+) {
+    for &(line_idx, inspector) in row_map {
+        let y = rail_rect.y.saturating_add(line_idx as u16);
+        if y < rail_rect.bottom() {
+            state.click_regions.rail_rows.push((
+                Rect {
+                    x: rail_rect.x,
+                    y,
+                    width: rail_rect.width,
+                    height: 1,
+                },
+                inspector,
+            ));
+        }
+    }
+}
+
+pub fn draw_v8_layout(f: &mut Frame, state: &mut TuiState) {
+    let t = state.theme;
+    let area = f.area();
+    f.render_widget(
+        Block::default().style(Style::default().bg(t.bg()).fg(t.fg())),
+        area,
+    );
+
+    state.last_term_width = area.width;
+    state.click_regions = Default::default();
+    state.input_inner_rect = None;
+
+    let compact = area.width < 80;
+    let wide = area.width >= 100;
+    let show_split_rail = state.should_show_context_rail(area.width);
+    let show_overlay_drawer = area.width < 100 && state.rail_overlay_open;
+    let show_attention =
+        state.attention_reason.is_some() && !show_split_rail && !show_overlay_drawer;
+
+    let job_count = state.active_job_count();
+    let tray_rows = if job_count == 0 {
+        0
+    } else {
+        (job_count.min(2) as u16) + if job_count > 2 { 1 } else { 0 } + 1
+    };
+
+    let input_rows = state.input.split('\n').count().clamp(1, 5) as u16;
+    // Composer = 1 top hairline + 1 composer-top + input_rows + 1 bottom hairline = input_rows + 3
+    let composer_height = input_rows + 3;
+
+    let mut constraints = vec![Constraint::Min(4)];
+    if show_attention {
+        constraints.push(Constraint::Length(2));
+    }
+    if tray_rows > 0 {
+        constraints.push(Constraint::Length(tray_rows));
+    }
+    constraints.push(Constraint::Length(composer_height));
+    constraints.push(Constraint::Length(1));
+
+    let chunks = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints(constraints)
+        .split(area);
+
+    let mut idx = 0;
+    let main_area = chunks[idx];
+    idx += 1;
+    let attention_area = if show_attention {
+        let a = chunks[idx];
+        idx += 1;
+        Some(a)
+    } else {
+        None
+    };
+    let tray_area = if tray_rows > 0 {
+        let a = chunks[idx];
+        idx += 1;
+        Some(a)
+    } else {
+        None
+    };
+    let composer_area = chunks[idx];
+    idx += 1;
+    let footer_area = chunks[idx];
+
+    let (chat_area, rail_area) = if show_split_rail {
+        let cols = Layout::default()
+            .direction(Direction::Horizontal)
+            .constraints([Constraint::Min(68), Constraint::Length(30)])
+            .split(main_area);
+        (cols[0], Some(cols[1]))
+    } else {
+        (main_area, None)
+    };
+
+    if state.active_inspector != ActiveInspector::Chat {
+        let title = match state.active_inspector {
+            ActiveInspector::Jobs => "Jobs",
+            ActiveInspector::Diffs => "Diffs",
+            ActiveInspector::Plan => "Plan",
+            ActiveInspector::Mcp => "MCP",
+            ActiveInspector::Lsp => "LSP",
+            ActiveInspector::Chat => "Chat",
+        };
+        let header_h = chat_area.height.min(2);
+        let header_rect = Rect {
+            x: chat_area.x,
+            y: chat_area.y,
+            width: chat_area.width,
+            height: header_h,
+        };
+        state.click_regions.inspector_back_btn = Some(Rect {
+            height: 1,
+            ..header_rect
+        });
+        let bar = Paragraph::new(Line::from(vec![
+            Span::styled("← Esc Back to Chat · ", Style::default().fg(t.muted())),
+            Span::styled(
+                title,
+                Style::default()
+                    .fg(t.accent())
+                    .add_modifier(Modifier::BOLD),
+            ),
+        ]))
+        .block(
+            Block::default()
+                .borders(Borders::BOTTOM)
+                .border_style(Style::default().fg(t.hairline()))
+                .style(Style::default().bg(t.bg()).fg(t.fg())),
+        );
+        f.render_widget(bar, header_rect);
+
+        let body_area = Rect {
+            y: chat_area.y.saturating_add(header_h),
+            height: chat_area.height.saturating_sub(header_h),
+            ..chat_area
+        };
+        let body = match state.active_inspector {
+            ActiveInspector::Jobs => {
+                let rows = job_rows(&state.workspace);
+                if rows.is_empty() {
+                    "(no background jobs)".into()
+                } else {
+                    rows.join("\n")
+                }
+            }
+            ActiveInspector::Diffs => {
+                if state.changed_files.is_empty() {
+                    "(no changed files)".into()
+                } else {
+                    state.changed_files.join("\n")
+                }
+            }
+            ActiveInspector::Plan => {
+                if state.plan_items.is_empty() {
+                    "(no active plan)".into()
+                } else {
+                    state
+                        .plan_items
+                        .iter()
+                        .map(|p| format!("[{}] {}", p.status, p.content))
+                        .collect::<Vec<_>>()
+                        .join("\n")
+                }
+            }
+            ActiveInspector::Mcp => {
+                if state.mcp_details.is_empty() {
+                    format!("MCP: {}", state.mcp_summary)
+                } else {
+                    state.mcp_details.join("\n")
+                }
+            }
+            ActiveInspector::Lsp => {
+                if state.lsp_details.is_empty() {
+                    format!("LSP: {}", state.lsp_summary)
+                } else {
+                    state.lsp_details.join("\n")
+                }
+            }
+            ActiveInspector::Chat => String::new(),
+        };
+        f.render_widget(
+            Paragraph::new(body)
+                .wrap(Wrap { trim: false })
+                .style(Style::default().bg(t.bg()).fg(t.fg())),
+            body_area,
+        );
+    } else {
+        let rendered = transcript_lines(state);
+        let inner_w = chat_area.width;
+        let inner_h = chat_area.height as usize;
+        let total_lines = wrapped_line_count(&rendered.lines, inner_w);
+        let max_scroll = total_lines.saturating_sub(inner_h).min(u16::MAX as usize) as u16;
+        let scroll_top = max_scroll.saturating_sub(state.scroll_from_bottom.min(max_scroll));
+
+        if let Some(action_idx) = rendered.last_error_action_line_idx {
+            let rows_before = wrapped_line_count(&rendered.lines[..action_idx], inner_w) as u16;
+            if rows_before >= scroll_top {
+                let rel_y = rows_before - scroll_top;
+                if rel_y < chat_area.height {
+                    let y = chat_area.y + rel_y;
+                    let x0 = chat_area.x.saturating_add(2);
+                    state.click_regions.retry_last_btn = Some(Rect::new(x0, y, 9, 1));
+                    state.click_regions.switch_endpoint_btn =
+                        Some(Rect::new(x0.saturating_add(12), y, 24, 1));
+                    state.click_regions.diagnose_btn =
+                        Some(Rect::new(x0.saturating_add(39), y, 18, 1));
+                }
+            }
+        }
+
+        let transcript = Paragraph::new(rendered.lines)
+            .wrap(Wrap { trim: false })
+            .scroll((scroll_top, 0))
+            .style(Style::default().bg(t.bg()).fg(t.fg()));
+        f.render_widget(transcript, chat_area);
+    }
+
+    if let Some(ra) = rail_area {
+        let (rail_lines, row_map) = adaptive_context_rail_rows(state);
+        record_rail_click_regions(state, ra, &row_map);
+        let rail = Paragraph::new(rail_lines)
+            .wrap(Wrap { trim: false })
+            .block(
+                Block::default()
+                    .borders(Borders::LEFT)
+                    .border_style(Style::default().fg(t.hairline()))
+                    .style(Style::default().bg(t.bg()).fg(t.fg())),
+            )
+            .style(Style::default().bg(t.bg()).fg(t.fg()));
+        f.render_widget(rail, ra);
+    } else if show_overlay_drawer {
+        let w = area.width.min(34);
+        let drawer = Rect {
+            x: area.x + area.width.saturating_sub(w),
+            y: main_area.y,
+            width: w,
+            height: main_area.height,
+        };
+        f.render_widget(Clear, drawer);
+        let (rail_lines, row_map) = adaptive_context_rail_rows(state);
+        record_rail_click_regions(state, drawer, &row_map);
+        let rail = Paragraph::new(rail_lines)
+            .wrap(Wrap { trim: false })
+            .block(
+                Block::default()
+                    .borders(Borders::LEFT)
+                    .border_style(Style::default().fg(t.hairline()))
+                    .style(Style::default().bg(t.elevated_bg()).fg(t.fg())),
+            )
+            .style(Style::default().bg(t.elevated_bg()).fg(t.fg()));
+        f.render_widget(rail, drawer);
+    }
+
+    if let Some(att) = attention_area {
+        if let Some(reason) = &state.attention_reason {
+            let summary_max = (att.width as usize).saturating_sub(48).max(16);
+            let prefix = format!(
+                "▲ Attention: {} · Skills {} · Index {}   ",
+                truncate_chars(reason, summary_max),
+                state.available_skills.len(),
+                truncate_chars(&state.index_label, 14)
+            );
+            let btn_ctx = "[^B Context]";
+            let btn_doc = "[/doctor]";
+            let prefix_w = Span::raw(&prefix).width() as u16;
+            let ctx_w = btn_ctx.len() as u16;
+            let doc_w = btn_doc.len() as u16;
+            let text_y = att.y.saturating_add(1).min(att.bottom().saturating_sub(1));
+            state.click_regions.attention_drawer_btn =
+                Some(Rect::new(att.x.saturating_add(prefix_w), text_y, ctx_w, 1));
+            state.click_regions.attention_doctor_btn = Some(Rect::new(
+                att.x.saturating_add(prefix_w + ctx_w + 1),
+                text_y,
+                doc_w,
+                1,
+            ));
+
+            let att_line = Line::from(vec![
+                Span::styled(prefix, Style::default().fg(t.warn())),
+                Span::styled(btn_ctx, Style::default().fg(t.accent())),
+                Span::raw(" "),
+                Span::styled(btn_doc, Style::default().fg(t.accent())),
+            ]);
+            f.render_widget(
+                Paragraph::new(att_line).block(
+                    Block::default()
+                        .borders(Borders::TOP)
+                        .border_style(Style::default().fg(t.hairline()))
+                        .style(Style::default().bg(t.composer_bg()).fg(t.fg())),
+                ),
+                att,
+            );
+        }
+    }
+
+    if let Some(tray) = tray_area {
+        let jobs = crate::agent::jobs::JobManager::global()
+            .list(Some(&state.workspace))
+            .into_iter()
+            .filter(|j| {
+                !matches!(
+                    j.status.as_str(),
+                    "completed" | "failed" | "killed" | "exited"
+                )
+            })
+            .collect::<Vec<_>>();
+        let mut tray_lines = Vec::new();
+        for j in jobs.iter().take(2) {
+            tray_lines.push(Line::from(vec![
+                Span::styled("● ", Style::default().fg(t.accent())),
+                Span::styled(
+                    format!("Agent({}) · {}", j.id, truncate_chars(&j.command, 48)),
+                    Style::default().fg(t.fg()),
+                ),
+            ]));
+        }
+        if jobs.len() > 2 {
+            tray_lines.push(Line::from(Span::styled(
+                format!("↓ {} more · ^J inspect   /tasks", jobs.len() - 2),
+                Style::default().fg(t.muted()),
+            )));
+        }
+        f.render_widget(
+            Paragraph::new(tray_lines).block(
+                Block::default()
+                    .borders(Borders::TOP)
+                    .border_style(Style::default().fg(t.hairline()))
+                    .style(Style::default().bg(t.composer_bg()).fg(t.fg())),
+            ),
+            tray,
+        );
+    }
+
+    let comp_chunks = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([Constraint::Length(2), Constraint::Length(input_rows + 1)])
+        .split(composer_area);
+
+    let top = composer_top_render(state, compact);
+    let top_text_y = comp_chunks[0].y.saturating_add(1);
+    state.click_regions.composer_model = Some(Rect::new(
+        comp_chunks[0].x.saturating_add(top.model_span.0),
+        top_text_y,
+        top.model_span.1,
+        1,
+    ));
+    state.click_regions.composer_health = Some(Rect::new(
+        comp_chunks[0].x.saturating_add(top.health_span.0),
+        top_text_y,
+        top.health_span.1,
+        1,
+    ));
+    state.click_regions.composer_mode = Some(Rect::new(
+        comp_chunks[0].x.saturating_add(top.mode_span.0),
+        top_text_y,
+        top.mode_span.1,
+        1,
+    ));
+
+    f.render_widget(
+        Paragraph::new(top.line).block(
+            Block::default()
+                .borders(Borders::TOP)
+                .border_style(Style::default().fg(t.hairline()))
+                .style(Style::default().bg(t.composer_bg()).fg(t.fg())),
+        ),
+        comp_chunks[0],
+    );
+
+    let input_block = Block::default()
+        .borders(Borders::BOTTOM)
+        .border_style(Style::default().fg(t.hairline()))
+        .style(Style::default().bg(t.composer_bg()).fg(t.fg()));
+    state.input_inner_rect = Some(input_block.inner(comp_chunks[1]));
+
+    let input_lines: Vec<Line<'static>> = state
+        .input
+        .split('\n')
+        .enumerate()
+        .map(|(i, line_str)| {
+            let prefix = if i == 0 { "> " } else { "  " };
+            Line::from(vec![
+                Span::styled(
+                    prefix,
+                    Style::default()
+                        .fg(t.accent())
+                        .add_modifier(Modifier::BOLD),
+                ),
+                Span::styled(line_str.to_string(), Style::default().fg(t.fg())),
+            ])
+        })
+        .collect();
+    let input = Paragraph::new(input_lines)
+        .wrap(Wrap { trim: false })
+        .block(input_block);
+    f.render_widget(input, comp_chunks[1]);
+
+    f.render_widget(
+        Paragraph::new(whisper_footer(state, compact, wide))
+            .style(Style::default().bg(t.bg()).fg(t.muted())),
+        footer_area,
+    );
+
+    if state.show_keybindings || matches!(state.modal, OverlayModal::KeybindingsHelp) {
+        let help = [
+            "Keyboard Shortcuts (Esc or ? to close)",
+            "",
+            "  ^P        Actions & quick command palette",
+            "  ^B        Toggle Context Rail / overlay drawer",
+            "  Shift+Tab Cycle mode (supervised → read-only → autonomous)",
+            "  ^T        Toggle Light / Dark theme",
+            "  ^J        Inspect background jobs",
+            "  ^E        Expand / browse tool execution cards",
+            "  ^L        Clear conversation",
+            "  ^C        Abort active turn / clear input / quit",
+            "  !cmd      Run local shell command (!ls or ! ls)",
+            "  /cmd      Slash commands (/model, /onboard, /doctor, /tasks)",
+            "  @file     Attach file or workspace context",
+        ]
+        .join("\n");
+        let popup = centered_rect(if compact { 92 } else { 72 }, 55, area);
+        f.render_widget(Clear, popup);
+        f.render_widget(
+            Paragraph::new(help)
+                .wrap(Wrap { trim: false })
+                .style(Style::default().bg(t.llm_card_bg()).fg(t.fg()))
+                .block(
+                    Block::default()
+                        .title(" Shortcuts ")
+                        .borders(Borders::ALL)
+                        .border_style(Style::default().fg(t.accent())),
+                ),
+            popup,
+        );
+    }
+}
+
+fn centered_rect(percent_x: u16, percent_y: u16, r: Rect) -> Rect {
+    let vert = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([
+            Constraint::Percentage((100 - percent_y) / 2),
+            Constraint::Percentage(percent_y),
+            Constraint::Percentage((100 - percent_y) / 2),
+        ])
+        .split(r);
+    Layout::default()
+        .direction(Direction::Horizontal)
+        .constraints([
+            Constraint::Percentage((100 - percent_x) / 2),
+            Constraint::Percentage(percent_x),
+            Constraint::Percentage((100 - percent_x) / 2),
+        ])
+        .split(vert[1])[1]
+}
