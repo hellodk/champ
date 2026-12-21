@@ -10,10 +10,30 @@ use ratatui::Frame;
 
 use super::approval_ui;
 use super::state::{
-    job_rows, short_host_from_url, truncate_chars, EndpointHealthStatus, EndpointModalMode,
-    ModelPickerRow, OverlayModal, TuiState,
+    format_model_display_name, job_rows, short_host_from_url, truncate_chars,
+    EndpointHealthStatus, EndpointModalMode, ModelPickerRow, OverlayModal, TuiState,
 };
 use super::tool_cards::card_one_line;
+
+/// Replace raw `\t` characters with space-padded columns so terminal tab-stop
+/// expansion can never push Ratatui modal borders out of alignment or leave
+/// unpainted cell debris behind.
+pub fn expand_tabs_for_tui(text: &str) -> String {
+    text.lines()
+        .map(|line| {
+            if !line.contains('\t') {
+                return line.to_string();
+            }
+            let parts: Vec<&str> = line.split('\t').collect();
+            if parts.len() == 3 {
+                format!("{:<5} {:<14} {}", parts[0], parts[1], parts[2])
+            } else {
+                parts.join("    ")
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
 
 fn blink_caret(tick: usize) -> &'static str {
     if (tick / 8) % 2 == 0 {
@@ -641,8 +661,9 @@ fn draw_overlay_modal(f: &mut Frame, state: &mut TuiState, compact: bool, area: 
                                     .join(" ")
                             )
                         };
+                        let display_model = format_model_display_name(&info.model);
                         let model_text =
-                            truncate_chars(&format!("{prefix}{active}{}", info.model), max_w);
+                            truncate_chars(&format!("{prefix}{active}{display_model}"), max_w);
                         let style = if is_sel {
                             Style::default()
                                 .fg(t.accent())
@@ -945,7 +966,7 @@ fn draw_overlay_modal(f: &mut Frame, state: &mut TuiState, compact: bool, area: 
             let body = if state.doctor_report.is_empty() {
                 "Press F12 to refresh doctor report.".into()
             } else {
-                state.doctor_report.clone()
+                expand_tabs_for_tui(&state.doctor_report)
             };
             let p = Paragraph::new(body)
                 .style(modal_surface_style(t))
@@ -980,7 +1001,7 @@ fn draw_overlay_modal(f: &mut Frame, state: &mut TuiState, compact: bool, area: 
                 }
                 lines.join("\n")
             };
-            let p = Paragraph::new(body)
+            let p = Paragraph::new(expand_tabs_for_tui(&body))
                 .style(modal_surface_style(t))
                 .wrap(Wrap { trim: false })
                 .block(
@@ -1006,7 +1027,7 @@ fn draw_overlay_modal(f: &mut Frame, state: &mut TuiState, compact: bool, area: 
                 let start = state.logs_scroll.min(lines.len().saturating_sub(1));
                 format!("{}\n\n{}", path.display(), lines[start..].join("\n"))
             };
-            let p = Paragraph::new(body)
+            let p = Paragraph::new(expand_tabs_for_tui(&body))
                 .style(modal_surface_style(t))
                 .wrap(Wrap { trim: false })
                 .block(
@@ -1034,7 +1055,7 @@ fn draw_overlay_modal(f: &mut Frame, state: &mut TuiState, compact: bool, area: 
                 "Active permission profile: {}\nPolicy file: {}\n\n{}{}\n(exit code {})\n",
                 state.mode_label, state.policy_path, warn_block, text, code
             );
-            let p = Paragraph::new(body)
+            let p = Paragraph::new(expand_tabs_for_tui(&body))
                 .style(modal_surface_style(t))
                 .wrap(Wrap { trim: false })
                 .block(
@@ -1050,7 +1071,7 @@ fn draw_overlay_modal(f: &mut Frame, state: &mut TuiState, compact: bool, area: 
             let popup = centered_rect(if compact { 92 } else { 70 }, 45, area);
             f.render_widget(Clear, popup);
             let body = crate::routing_state::explain_text();
-            let p = Paragraph::new(body)
+            let p = Paragraph::new(expand_tabs_for_tui(&body))
                 .style(modal_surface_style(t))
                 .wrap(Wrap { trim: false })
                 .block(
@@ -1248,9 +1269,9 @@ fn draw_overlay_modal(f: &mut Frame, state: &mut TuiState, compact: bool, area: 
                         .map(|(i, m)| {
                             let sel = if i == *cursor { "▶ " } else { "  " };
                             let label = if m.is_auto {
-                                format!("Auto Mode (recommended — {best_chat})")
+                                format!("Auto Mode (recommended — {})", format_model_display_name(best_chat))
                             } else {
-                                m.id.clone()
+                                format_model_display_name(&m.id)
                             };
                             let badges = m
                                 .caps

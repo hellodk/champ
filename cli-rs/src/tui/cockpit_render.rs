@@ -344,7 +344,14 @@ fn composer_top_render(state: &TuiState, compact: bool) -> ComposerTopRender {
     } else {
         format!("{} ({branch})", state.workspace_label)
     };
-    let model_text = format!("{}/{}", state.provider_label, state.model_label);
+    let clean_model = super::state::format_model_display_name(&state.model_label);
+    let model_text = if state.provider_label == "openai-compatible" && clean_model.contains('/') {
+        clean_model
+    } else if state.provider_label.is_empty() {
+        clean_model
+    } else {
+        format!("{}/{clean_model}", state.provider_label)
+    };
     let left_prefix = if compact {
         truncate_chars(&format!("{left_ws} | "), 22)
     } else if !state.queued_prompts.is_empty() {
@@ -357,7 +364,7 @@ fn composer_top_render(state: &TuiState, compact: bool) -> ComposerTopRender {
     } else if !state.queued_prompts.is_empty() {
         truncate_chars(&model_text, 20)
     } else {
-        truncate_chars(&model_text, 34)
+        truncate_chars(&model_text, 38)
     };
     let health_label = match state.doctor_dot.as_str() {
         "ok" => {
@@ -367,11 +374,13 @@ fn composer_top_render(state: &TuiState, compact: bool) -> ComposerTopRender {
                 "● Healthy".to_string()
             }
         }
+        "checking" => "◌ Checking…".to_string(),
         "down" | "fail" => "● Down".to_string(),
         other => format!("● {other}"),
     };
     let health_color = match state.doctor_dot.as_str() {
         "ok" => t.ok(),
+        "checking" => t.muted(),
         "down" | "fail" => t.err(),
         _ => t.warn(),
     };

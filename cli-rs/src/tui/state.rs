@@ -361,6 +361,17 @@ pub enum ModelPickerRow {
     },
 }
 
+pub fn format_model_display_name(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if let Some(after) = trimmed.split("models--").nth(1) {
+        let repo_part = after.split('/').next().unwrap_or(after);
+        if !repo_part.is_empty() {
+            return repo_part.replace("--", "/");
+        }
+    }
+    trimmed.trim_start_matches('/').to_string()
+}
+
 pub fn short_host_from_url(url: &str) -> String {
     let trimmed = url.trim();
     let without_scheme = trimmed
@@ -497,6 +508,16 @@ pub enum WorkerEvent {
         endpoint_id: String,
         status: EndpointHealthStatus,
     },
+    ActiveEndpointChanged {
+        endpoint_id: String,
+    },
+    DoctorReport {
+        ok: bool,
+        llm_ok: bool,
+        latency_ms: Option<u64>,
+        endpoint_id: String,
+        report: String,
+    },
 }
 
 #[derive(Debug, Clone)]
@@ -548,6 +569,7 @@ pub enum WorkerCmd {
         api_key_env: Option<String>,
     },
     ProbeAllEndpoints,
+    RunDoctor,
     Quit,
 }
 
@@ -941,7 +963,11 @@ impl TuiState {
         .to_string();
 
         let tokens_est = ctx.token_calibration.estimate_messages_tokens(&ctx.messages);
-        let (doctor_dot, _) = doctor_dot_label(workspace);
+        let doctor_dot = if !ctx.endpoint.base_url.is_empty() || !ctx.endpoint.model.is_empty() {
+            "checking".to_string()
+        } else {
+            doctor_dot_label(workspace).0
+        };
         let policy_path = workspace
             .join(".champ")
             .join("policy.json")
@@ -1719,13 +1745,25 @@ impl TuiState {
                 if !route_label.is_empty() {
                     self.route_label = route_label;
                 }
-                let (dot, _) = doctor_dot_label(&self.workspace);
-                self.doctor_dot = if !ok && !cancelled { "down".into() } else { dot };
-                self.index_label = index_status_label(&self.workspace);
-                if ok {
+                if !ok && !cancelled {
+                    self.doctor_dot = "down".into();
+                    self.health_latency_ms = None;
+                    if !self.active_endpoint_id.is_empty() {
+                        let reason = self
+                            .attention_reason
+                            .clone()
+                            .unwrap_or_else(|| "request failed".into());
+                        self.endpoint_health.insert(
+                            self.active_endpoint_id.clone(),
+                            EndpointHealthStatus::Offline(reason),
+                        );
+                    }
+                } else if ok {
+                    self.doctor_dot = "ok".into();
                     self.attention_reason = None;
                     self.last_failed_prompt = None;
                 }
+                self.index_label = index_status_label(&self.workspace);
             }
             WorkerEvent::SlashFinished {
                 provider,
@@ -1743,8 +1781,21 @@ impl TuiState {
                 if !route_label.is_empty() {
                     self.route_label = route_label;
                 }
-                let (dot, _) = doctor_dot_label(&self.workspace);
-                self.doctor_dot = dot;
+                // Sync doctor_dot from verified live endpoint health — never blindly assume "ok"
+                match self.endpoint_health.get(&self.active_endpoint_id) {
+                    Some(EndpointHealthStatus::Online { latency_ms }) => {
+                        self.doctor_dot = "ok".into();
+                        self.health_latency_ms = Some(*latency_ms);
+                    }
+                    Some(EndpointHealthStatus::AuthError(_) | EndpointHealthStatus::Offline(_) | EndpointHealthStatus::Disabled) => {
+                        self.doctor_dot = "down".into();
+                        self.health_latency_ms = None;
+                    }
+                    _ => {
+                        self.doctor_dot = "checking".into();
+                        self.health_latency_ms = None;
+                    }
+                }
                 self.index_label = index_status_label(&self.workspace);
                 self.refresh_sessions();
             }
@@ -1882,10 +1933,56 @@ impl TuiState {
                             self.doctor_dot = "down".into();
                             self.health_latency_ms = None;
                         }
+                        EndpointHealthStatus::Checking => {
+                            self.doctor_dot = "checking".into();
+                            self.health_latency_ms = None;
+                        }
                         _ => {}
                     }
                 }
                 self.endpoint_health.insert(endpoint_id, status);
+            }
+            WorkerEvent::ActiveEndpointChanged { endpoint_id } => {
+                self.active_endpoint_id = endpoint_id.clone();
+                self.doctor_dot = "checking".into();
+                self.health_latency_ms = None;
+                if !endpoint_id.is_empty() {
+                    self.endpoint_health
+                        .insert(endpoint_id, EndpointHealthStatus::Checking);
+                }
+            }
+            WorkerEvent::DoctorReport {
+                ok,
+                llm_ok,
+                latency_ms,
+                endpoint_id,
+                report,
+            } => {
+                self.doctor_report = report;
+                if llm_ok {
+                    self.doctor_dot = "ok".into();
+                    self.health_latency_ms = latency_ms;
+                    if ok {
+                        self.attention_reason = None;
+                    }
+                    if !endpoint_id.is_empty() {
+                        if let Some(ms) = latency_ms {
+                            self.endpoint_health.insert(
+                                endpoint_id,
+                                EndpointHealthStatus::Online { latency_ms: ms },
+                            );
+                        }
+                    }
+                } else {
+                    self.doctor_dot = "down".into();
+                    self.health_latency_ms = None;
+                    if !endpoint_id.is_empty() {
+                        self.endpoint_health.insert(
+                            endpoint_id,
+                            EndpointHealthStatus::Offline("doctor probe failed".into()),
+                        );
+                    }
+                }
             }
         }
     }

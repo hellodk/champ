@@ -183,12 +183,21 @@ async fn handle_slash_command_with_events(
                 }
             } else {
                 match ctx.switch_model(arg) {
-                    Ok(ep) => Some(format!(
-                        "Switched to {}/{} (ctx={} tokens)",
-                        ep.kind.as_str(),
-                        ep.model,
-                        ep.capabilities.context_window
-                    )),
+                    Ok(ep) => {
+                        let clean_model = super::state::format_model_display_name(&ep.model);
+                        if let Some(tx) = ev_tx {
+                            let _ = tx.send(WorkerEvent::ActiveEndpointChanged {
+                                endpoint_id: ep.id.clone(),
+                            });
+                            spawn_probe_single_endpoint(ep.clone(), tx.clone());
+                        }
+                        Some(format!(
+                            "Switched to {}/{} (ctx={} tokens)",
+                            ep.kind.as_str(),
+                            clean_model,
+                            ep.capabilities.context_window
+                        ))
+                    }
                     Err(e) => Some(format!("model switch failed: {e}")),
                 }
             }
@@ -365,6 +374,30 @@ impl Drop for TerminalGuard {
             crossterm::cursor::Show
         );
     }
+}
+
+fn spawn_probe_single_endpoint(
+    llm_ep: crate::agent::providers::LlmEndpoint,
+    ev_tx: mpsc::Sender<WorkerEvent>,
+) {
+    let id = llm_ep.id.clone();
+    std::thread::spawn(move || {
+        let status = match crate::doctor_cmd::probe_llm_health(&llm_ep) {
+            Ok((latency_ms, _)) => super::state::EndpointHealthStatus::Online { latency_ms },
+            Err(reason) => {
+                let lower = reason.to_ascii_lowercase();
+                if lower.contains("401") || lower.contains("403") || lower.contains("unauth") {
+                    super::state::EndpointHealthStatus::AuthError(reason)
+                } else {
+                    super::state::EndpointHealthStatus::Offline(reason)
+                }
+            }
+        };
+        let _ = ev_tx.send(WorkerEvent::EndpointHealthUpdate {
+            endpoint_id: id,
+            status,
+        });
+    });
 }
 
 fn spawn_probe_all_endpoints(ev_tx: mpsc::Sender<WorkerEvent>) {
@@ -1077,6 +1110,22 @@ pub fn run_tui_sync(workspace: &Path, flags: &Flags) -> i32 {
                 }
                 WorkerCmd::ProbeAllEndpoints => {
                     spawn_probe_all_endpoints(ev_tx.clone());
+                }
+                WorkerCmd::RunDoctor => {
+                    let ws = ctx.workspace.clone();
+                    let ep = ctx.endpoint.clone();
+                    let tx = ev_tx.clone();
+                    std::thread::spawn(move || {
+                        let ((code, full, _), llm_ok, latency_ms) =
+                            crate::doctor_cmd::run_doctor_for_endpoint(&ws, Some(&ep));
+                        let _ = tx.send(WorkerEvent::DoctorReport {
+                            ok: code == 0,
+                            llm_ok,
+                            latency_ms,
+                            endpoint_id: ep.id,
+                            report: full,
+                        });
+                    });
                 }
             }
         }

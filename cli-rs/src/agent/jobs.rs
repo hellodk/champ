@@ -700,7 +700,7 @@ mod tests {
 
         // 1. Log truncation ring (> 512 KiB)
         #[cfg(windows)]
-        let flood_cmd = "powershell -NoProfile -Command 1..150000";
+        let flood_cmd = "powershell -NoProfile -InputFormat None -Command 'x'*700000";
         #[cfg(not(windows))]
         let flood_cmd = "python3 -c 'print(\"x\" * 700000)'";
         let flood_snap = mgr.start(&ws, flood_cmd).await.unwrap();

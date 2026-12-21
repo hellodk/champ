@@ -208,15 +208,28 @@ impl TuiState {
     }
 
     pub fn open_doctor_modal(&mut self) {
+        if let Some(tx) = self.worker_tx.clone() {
+            self.doctor_report = "Running Champ Doctor against active endpoint…".into();
+            self.modal = OverlayModal::Doctor;
+            let _ = tx.send(WorkerCmd::RunDoctor);
+            return;
+        }
         let (_, report) = doctor_dot_label(&self.workspace);
-        let (code, full, _) = crate::doctor_cmd::run_doctor(&self.workspace);
+        let ((code, full, _), llm_ok, latency_ms) =
+            crate::doctor_cmd::run_doctor_for_endpoint(&self.workspace, None);
         self.doctor_report = if code == 0 {
-            self.doctor_dot = "ok".into();
             self.attention_reason = None;
             full
         } else {
             format!("{report}\n{full}")
         };
+        if llm_ok {
+            self.doctor_dot = "ok".into();
+            self.health_latency_ms = latency_ms;
+        } else {
+            self.doctor_dot = "down".into();
+            self.health_latency_ms = None;
+        }
         self.modal = OverlayModal::Doctor;
     }
 
@@ -1781,6 +1794,8 @@ impl TuiState {
                             info.model.clone()
                         };
                         self.active_endpoint_id = info.detail_id.clone();
+                        self.doctor_dot = "checking".into();
+                        self.health_latency_ms = None;
                         self.modal = OverlayModal::None;
                         if self.busy {
                             self.push_item(
