@@ -667,6 +667,29 @@ fn run_provider_add(argv: &[String]) -> (i32, String, String) {
     }
 }
 
+fn keyring_credential_id(credential: Option<&Value>) -> Option<String> {
+    let cred = credential?;
+    if cred.get("kind").and_then(|v| v.as_str()) != Some("keyring") {
+        return None;
+    }
+    cred.get("id")
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+}
+
+fn next_credential_id(ep_id: &str, existing_id: Option<&str>) -> String {
+    let Some(old_id) = existing_id else {
+        return ep_id.to_string();
+    };
+    loop {
+        let candidate = format!("{ep_id}-{}", crate::security::random_hex(4));
+        if candidate != old_id {
+            return candidate;
+        }
+    }
+}
+
 fn run_provider_edit(argv: &[String]) -> (i32, String, String) {
     let (positionals, flags) = match split_flags_and_positionals(argv) {
         Ok(v) => v,
@@ -733,6 +756,7 @@ fn run_provider_edit(argv: &[String]) -> (i32, String, String) {
 
     let mut warnings = String::new();
     let mut pending_keyring_delete: Option<String> = None;
+    let mut created_keyring_id: Option<String> = None;
     if let Some(obj) = ep.as_object_mut() {
         if let Some(ref name) = flags.name {
             if !name.trim().is_empty() {
@@ -748,11 +772,7 @@ fn run_provider_edit(argv: &[String]) -> (i32, String, String) {
             obj.insert("enabled".into(), json!(en));
         }
         if flags.clear_credential {
-            pending_keyring_delete = obj
-                .get("credential")
-                .and_then(|c| c.get("id"))
-                .and_then(|v| v.as_str())
-                .map(str::to_string);
+            pending_keyring_delete = keyring_credential_id(obj.get("credential"));
             obj.insert("credential".into(), Value::Null);
         } else if let Some(ref env) = flags.api_key_env {
             if !env.trim().is_empty() {
@@ -760,10 +780,14 @@ fn run_provider_edit(argv: &[String]) -> (i32, String, String) {
             }
         } else if let Some(ref secret) = flags.api_key {
             if !secret.trim().is_empty() {
-                let (cred, warn) = store_secret_in_keyring_or_env_ref(&ep_id, secret.trim());
+                let old_id = keyring_credential_id(obj.get("credential"));
+                let new_id = next_credential_id(&ep_id, old_id.as_deref());
+                let (cred, warn) = store_secret_in_keyring_or_env_ref(&new_id, secret.trim());
                 if let Some(w) = warn {
                     warnings.push_str(&format!("champ: {w}\n"));
                 }
+                created_keyring_id = keyring_credential_id(Some(&cred));
+                pending_keyring_delete = old_id;
                 obj.insert("credential".into(), cred);
             }
         }
@@ -809,11 +833,18 @@ fn run_provider_edit(argv: &[String]) -> (i32, String, String) {
     match write_providers_document(&doc) {
         Ok(()) => {
             if let Some(old_id) = pending_keyring_delete {
-                delete_keyring_secret(&old_id);
+                if created_keyring_id.as_deref() != Some(old_id.as_str()) {
+                    delete_keyring_secret(&old_id);
+                }
             }
             (0, format!("Updated endpoint {ep_id}.\n"), warnings)
         }
-        Err(e) => (1, String::new(), format!("champ: {e}\n")),
+        Err(e) => {
+            if let Some(new_id) = created_keyring_id {
+                delete_keyring_secret(&new_id);
+            }
+            (1, String::new(), format!("champ: {e}\n"))
+        }
     }
 }
 
@@ -2767,5 +2798,102 @@ mod tests {
         assert!(validate_onboarding_url("http://[::1]:11434").is_ok());
         assert!(validate_onboarding_url("http://192.168.1.50:11434").is_ok());
         assert!(validate_onboarding_url("https://api.openai.com/v1").is_ok());
+    }
+
+    #[test]
+    fn keyring_credential_id_only_matches_non_empty_keyring_entries() {
+        assert_eq!(keyring_credential_id(None), None);
+        assert_eq!(
+            keyring_credential_id(Some(&json!({ "kind": "env", "name": "OPENAI_API_KEY" }))),
+            None
+        );
+        assert_eq!(
+            keyring_credential_id(Some(&json!({ "kind": "keyring", "id": "" }))),
+            None
+        );
+        assert_eq!(
+            keyring_credential_id(Some(&json!({ "kind": "keyring", "id": "ep_old" }))),
+            Some("ep_old".to_string())
+        );
+    }
+
+    #[test]
+    fn next_credential_id_rotates_away_from_existing_id() {
+        assert_eq!(next_credential_id("ep_test", None), "ep_test");
+        let rotated = next_credential_id("ep_test", Some("ep_test"));
+        assert_ne!(rotated, "ep_test");
+        assert!(rotated.starts_with("ep_test-"));
+
+        let rotated_again = next_credential_id("ep_test", Some(&rotated));
+        assert_ne!(rotated_again, rotated);
+        assert!(rotated_again.starts_with("ep_test-"));
+    }
+
+    #[test]
+    fn provider_edit_rotates_keyring_credential_under_new_id() {
+        let _guard = crate::security::TEST_ENV_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let home = std::env::temp_dir().join(format!(
+            "champ-rs-provider-rotate-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&home);
+        fs::create_dir_all(home.join(".champ")).unwrap();
+        let _restore = EnvVarsRestore {
+            champ_home: std::env::var("CHAMP_HOME").ok(),
+            champ_config: std::env::var("CHAMP_CONFIG").ok(),
+        };
+        std::env::set_var("CHAMP_HOME", &home);
+        std::env::remove_var("CHAMP_CONFIG");
+
+        let reg = json!({
+            "version": 1,
+            "endpoints": [
+                {
+                    "id": "ep_rot",
+                    "name": "Rotate Test",
+                    "provider": "openai",
+                    "baseUrl": "https://api.openai.com",
+                    "credential": { "kind": "keyring", "id": "ep_rot" },
+                    "enabled": true,
+                    "models": []
+                }
+            ],
+            "assignments": {},
+            "pools": []
+        });
+        fs::write(
+            home.join(".champ/providers.json"),
+            serde_json::to_string_pretty(&reg).unwrap(),
+        )
+        .unwrap();
+
+        let (code, _, err) = run_provider_edit(&[
+            "provider".into(),
+            "edit".into(),
+            "ep_rot".into(),
+            "--api-key".into(),
+            "sk-new-secret-value".into(),
+        ]);
+        assert_eq!(code, 0, "{err}");
+
+        let doc = read_providers_document().unwrap();
+        let cred = &doc["endpoints"][0]["credential"];
+        match cred.get("kind").and_then(|v| v.as_str()) {
+            Some("keyring") => {
+                let new_id = cred.get("id").and_then(|v| v.as_str()).unwrap();
+                assert_ne!(new_id, "ep_rot");
+                assert!(new_id.starts_with("ep_rot-"));
+            }
+            Some("env") => {
+                let name = cred.get("name").and_then(|v| v.as_str()).unwrap();
+                assert_ne!(name, "CHAMP_SECRET_EP_ROT");
+                assert!(name.starts_with("CHAMP_SECRET_EP_ROT_"));
+            }
+            other => panic!("unexpected credential kind: {other:?}"),
+        }
+
+        let _ = fs::remove_dir_all(home);
     }
 }
