@@ -271,6 +271,17 @@ async fn scrollable_modals_and_searchable_model_picker() {
                 format!("model-{i:02}")
             },
             detail_id: format!("ep-{i:02}"),
+            endpoint_name: if i == 25 {
+                "Anthropic Cloud".into()
+            } else {
+                format!("Local Ollama {i:02}")
+            },
+            base_url: if i == 25 {
+                "https://api.anthropic.com".into()
+            } else {
+                "http://localhost:11434".into()
+            },
+            capabilities: vec!["tools".into()],
         })
         .collect();
     st.available_sessions = (0..30)
@@ -292,17 +303,18 @@ async fn scrollable_modals_and_searchable_model_picker() {
     let mut term = Terminal::new(TestBackend::new(90, 18)).unwrap();
     term.draw(|f| draw_ui(f, &mut st)).unwrap();
     let mp_buf = buffer_text(&term);
-    assert!(mp_buf.contains("[ep-25] model-25 (anthropic)"), "buf={mp_buf}");
+    assert!(mp_buf.contains("model-25"), "buf={mp_buf}");
     assert!(mp_buf.contains("▶ "));
 
-    // Filter by endpoint id / provider / model and select
+    // Filter by endpoint id / friendly name / provider / model and select
     for c in "ep-25".chars() {
         st.handle_key(KeyEvent::from(KeyCode::Char(c)), &tx, &abort);
     }
     term.draw(|f| draw_ui(f, &mut st)).unwrap();
     let filtered_buf = buffer_text(&term);
-    assert!(filtered_buf.contains("[ep-25] model-25 (anthropic)"));
-    assert!(!filtered_buf.contains("[ep-01]"));
+    assert!(filtered_buf.contains("Anthropic Cloud"), "buf={filtered_buf}");
+    assert!(filtered_buf.contains("model-25"), "buf={filtered_buf}");
+    assert!(!filtered_buf.contains("model-01"), "buf={filtered_buf}");
 
     st.handle_key(KeyEvent::from(KeyCode::Enter), &tx, &abort);
     assert_eq!(st.modal, OverlayModal::None);
@@ -316,6 +328,9 @@ async fn scrollable_modals_and_searchable_model_picker() {
         provider: "openai".into(),
         model: "gpt-4o".into(),
         detail_id: String::new(),
+        endpoint_name: "OpenAI".into(),
+        base_url: "https://api.openai.com/v1".into(),
+        capabilities: vec!["tools".into(), "vision".into()],
     });
     st.modal = OverlayModal::ModelPicker {
         cursor: 0,
@@ -900,6 +915,16 @@ async fn modal_mouse_scroll_and_row_click_and_copy_mouse_commands() {
         &tx,
         &abort,
     );
+    st.handle_mouse(
+        MouseEvent {
+            kind: MouseEventKind::Up(MouseButton::Left),
+            column: row_rect.x + 1,
+            row: row_rect.y,
+            modifiers: KeyModifiers::NONE,
+        },
+        &tx,
+        &abort,
+    );
     assert_eq!(st.modal, OverlayModal::None);
     assert!(matches!(rx.try_recv().unwrap(), WorkerCmd::Slash(s) if s == format!("/session s-{row_idx}")));
 
@@ -928,6 +953,16 @@ async fn modal_mouse_scroll_and_row_click_and_copy_mouse_commands() {
         &tx,
         &abort,
     );
+    st.handle_mouse(
+        MouseEvent {
+            kind: MouseEventKind::Up(MouseButton::Left),
+            column: 5,
+            row: 5,
+            modifiers: KeyModifiers::NONE,
+        },
+        &tx,
+        &abort,
+    );
     assert_eq!(st.expanded_tool, Some(0));
 
     // /mouse off and /mouse on toggle mouse_capture_enabled
@@ -943,6 +978,165 @@ async fn modal_mouse_scroll_and_row_click_and_copy_mouse_commands() {
         &abort,
     );
     assert!(!st.mouse_capture_enabled);
+
+    let _ = std::fs::remove_dir_all(&ws);
+}
+
+#[tokio::test]
+async fn grouped_model_picker_health_badges_blinking_cursor_hover_and_drag_select() {
+    use champ_cli_rs::tui::state::{
+        EndpointHealthStatus, OnboardModelRow, OnboardingStep, TuiState, WorkerEvent,
+    };
+    use crossterm::event::{MouseButton, MouseEvent, MouseEventKind};
+
+    let ws = temp_ws("tui-ux-4items");
+    let mut st = make_state(&ws).await;
+    let (tx, _rx) = mpsc::channel();
+    let abort = Arc::new(AtomicBool::new(false));
+    let mut term = Terminal::new(TestBackend::new(110, 28)).unwrap();
+
+    // 1. Blinking cursor in Onboarding::EnterUrl
+    st.modal = OverlayModal::Onboarding(TuiState::fresh_onboarding_state());
+    st.tick = 0; // caret visible
+    term.draw(|f| draw_ui(f, &mut st)).unwrap();
+    let ob_buf = buffer_text(&term);
+    assert!(ob_buf.contains("▏"), "expected blinking caret in Onboarding URL input: {ob_buf}");
+
+    // 2. Mouse hover & drag-to-copy in Onboarding::SelectModel ("Add Models")
+    let mut ob_state = TuiState::fresh_onboarding_state();
+    ob_state.step = OnboardingStep::SelectModel {
+        url: "http://localhost:11434".into(),
+        protocol: "ollama".into(),
+        endpoint_name: "Local Ollama (localhost:11434)".into(),
+        models: vec![
+            OnboardModelRow {
+                id: "auto".into(),
+                is_auto: true,
+                caps: vec!["chat".into(), "tools".into()],
+                embed_only: false,
+            },
+            OnboardModelRow {
+                id: "qwen2.5-coder:32b".into(),
+                is_auto: false,
+                caps: vec!["chat".into(), "tools".into()],
+                embed_only: false,
+            },
+        ],
+        classified_models: vec![],
+        cursor: 0,
+    };
+    st.modal = OverlayModal::Onboarding(ob_state);
+    term.draw(|f| draw_ui(f, &mut st)).unwrap();
+    assert_eq!(st.click_regions.modal_list_rows.len(), 2);
+
+    // Hover over row 1 moves cursor to 1
+    let (row1_rect, row1_idx) = st.click_regions.modal_list_rows[1];
+    assert_eq!(row1_idx, 1);
+    st.handle_mouse(
+        MouseEvent {
+            kind: MouseEventKind::Moved,
+            column: row1_rect.x + 2,
+            row: row1_rect.y,
+            modifiers: KeyModifiers::NONE,
+        },
+        &tx,
+        &abort,
+    );
+    match &st.modal {
+        OverlayModal::Onboarding(ob) => match &ob.step {
+            OnboardingStep::SelectModel { cursor, .. } => assert_eq!(*cursor, 1),
+            other => panic!("unexpected step: {other:?}"),
+        },
+        other => panic!("unexpected modal: {other:?}"),
+    }
+
+    // Drag across text in row 1 selects & copies without closing the modal
+    st.handle_mouse(
+        MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: row1_rect.x + 2,
+            row: row1_rect.y,
+            modifiers: KeyModifiers::NONE,
+        },
+        &tx,
+        &abort,
+    );
+    st.handle_mouse(
+        MouseEvent {
+            kind: MouseEventKind::Drag(MouseButton::Left),
+            column: row1_rect.x + 18,
+            row: row1_rect.y,
+            modifiers: KeyModifiers::NONE,
+        },
+        &tx,
+        &abort,
+    );
+    st.handle_mouse(
+        MouseEvent {
+            kind: MouseEventKind::Up(MouseButton::Left),
+            column: row1_rect.x + 18,
+            row: row1_rect.y,
+            modifiers: KeyModifiers::NONE,
+        },
+        &tx,
+        &abort,
+    );
+    assert!(
+        matches!(st.modal, OverlayModal::Onboarding(_)),
+        "drag-select must not close modal"
+    );
+    assert!(st.copy_toast.is_some(), "expected copy toast after drag-select");
+
+    // 3 & 4. Option A grouped ModelPicker + live endpoint health badges + hide raw endpoint_id
+    st.model_infos = vec![
+        ModelChoiceInfo {
+            display: "ollama · qwen2.5-coder:32b".into(),
+            provider: "ollama".into(),
+            model: "qwen2.5-coder:32b".into(),
+            detail_id: "ep_deadbeef".into(),
+            endpoint_name: "Local Ollama".into(),
+            base_url: "http://localhost:11434".into(),
+            capabilities: vec!["tools".into()],
+        },
+        ModelChoiceInfo {
+            display: "vllm · llama-3.3-70b".into(),
+            provider: "vllm".into(),
+            model: "llama-3.3-70b".into(),
+            detail_id: "ep_cafebabe".into(),
+            endpoint_name: "Work vLLM".into(),
+            base_url: "http://10.0.0.5:8000/v1".into(),
+            capabilities: vec!["tools".into()],
+        },
+    ];
+    st.apply_worker_event(WorkerEvent::EndpointHealthUpdate {
+        endpoint_id: "ep_deadbeef".into(),
+        status: EndpointHealthStatus::Online { latency_ms: 18 },
+    });
+    st.apply_worker_event(WorkerEvent::EndpointHealthUpdate {
+        endpoint_id: "ep_cafebabe".into(),
+        status: EndpointHealthStatus::Offline("connection refused".into()),
+    });
+    st.modal = OverlayModal::ModelPicker {
+        cursor: 0,
+        filter: String::new(),
+    };
+    term.draw(|f| draw_ui(f, &mut st)).unwrap();
+    let grouped_buf = buffer_text(&term);
+    assert!(grouped_buf.contains("Local Ollama"), "buf={grouped_buf}");
+    assert!(grouped_buf.contains("Online (18ms)"), "buf={grouped_buf}");
+    assert!(grouped_buf.contains("Work vLLM"), "buf={grouped_buf}");
+    assert!(grouped_buf.contains("Offline"), "buf={grouped_buf}");
+    assert!(
+        !grouped_buf.contains("ep_deadbeef"),
+        "raw endpoint_id should be hidden by default: {grouped_buf}"
+    );
+    assert!(grouped_buf.contains("Manage Endpoints"), "buf={grouped_buf}");
+
+    // Tab reveals raw endpoint IDs
+    st.handle_key(KeyEvent::from(KeyCode::Tab), &tx, &abort);
+    term.draw(|f| draw_ui(f, &mut st)).unwrap();
+    let details_buf = buffer_text(&term);
+    assert!(details_buf.contains("ep_deadbeef"), "buf={details_buf}");
 
     let _ = std::fs::remove_dir_all(&ws);
 }

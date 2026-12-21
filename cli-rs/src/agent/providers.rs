@@ -280,7 +280,7 @@ pub fn read_os_keyring_secret(id: &str) -> Option<String> {
     None
 }
 
-fn resolve_credential(ep: &Value, kind: ProviderKind) -> Option<String> {
+pub(crate) fn resolve_credential(ep: &Value, kind: ProviderKind) -> Option<String> {
     if let Ok(key) = std::env::var("CHAMP_API_KEY") {
         let trimmed = key.trim();
         if !trimmed.is_empty() {
