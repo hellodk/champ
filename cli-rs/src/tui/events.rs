@@ -10,10 +10,41 @@ use ratatui::layout::Rect;
 
 use super::state::{
     doctor_dot_label, is_always_allow_approval_input, job_rows, next_char_boundary,
-    prev_char_boundary, ActiveInspector, EndpointModalMode, OnboardingStep, OverlayModal,
-    TranscriptKind, TuiState,
-    TuiTheme, WorkerCmd,
+    prev_char_boundary, ActiveInspector, EndpointModalMode, ModelPickerRow, OnboardingStep,
+    OverlayModal, TextSelection, TranscriptKind, TuiState, TuiTheme, WorkerCmd,
 };
+
+fn extract_selected_text(lines: &[String], start: (u16, u16), end: (u16, u16)) -> String {
+    let (s, e) = if (start.1, start.0) <= (end.1, end.0) {
+        (start, end)
+    } else {
+        (end, start)
+    };
+    let mut out = Vec::new();
+    for y in s.1..=e.1 {
+        let Some(line) = lines.get(y as usize) else {
+            continue;
+        };
+        let chars: Vec<char> = line.chars().collect();
+        if chars.is_empty() {
+            out.push(String::new());
+            continue;
+        }
+        let x0 = if y == s.1 { (s.0 as usize).min(chars.len()) } else { 0 };
+        let x1 = if y == e.1 {
+            (e.0 as usize).saturating_add(1).min(chars.len())
+        } else {
+            chars.len()
+        };
+        if x0 < x1 {
+            let slice: String = chars[x0..x1].iter().collect();
+            out.push(slice.trim_end().to_string());
+        } else {
+            out.push(String::new());
+        }
+    }
+    out.join("\n").trim().to_string()
+}
 
 pub const ACTION_PALETTE_ITEMS: &[(&str, &str)] = &[
     ("model", "Switch Model (/model)"),
@@ -249,10 +280,7 @@ impl TuiState {
             }
         };
         let model_len = match &self.modal {
-            OverlayModal::ModelPicker { filter, .. } => {
-                // Include the trailing "[+ Add / Onboard Endpoint]" row
-                self.filtered_model_infos(filter).len() + 1
-            }
+            OverlayModal::ModelPicker { filter, .. } => self.model_picker_selectable_count(filter),
             _ => 0,
         };
         let palette_len = match &self.modal {
@@ -270,6 +298,14 @@ impl TuiState {
             OverlayModal::ModelPicker { cursor, .. } => {
                 step_cursor(cursor, model_len);
                 true
+            }
+            OverlayModal::Onboarding(ob) => {
+                if let OnboardingStep::SelectModel { models, cursor, .. } = &mut ob.step {
+                    step_cursor(cursor, models.len());
+                    true
+                } else {
+                    false
+                }
             }
             OverlayModal::Sessions { cursor } => {
                 step_cursor(cursor, sessions_len);
@@ -307,6 +343,36 @@ impl TuiState {
         }
     }
 
+    fn handle_modal_list_hover(&mut self, c: u16, r: u16) {
+        let Some((_, idx)) = self
+            .click_regions
+            .modal_list_rows
+            .iter()
+            .find(|(rect, _)| rect_contains(Some(*rect), c, r))
+            .copied()
+        else {
+            return;
+        };
+        match &mut self.modal {
+            OverlayModal::ModelPicker { cursor, .. } => *cursor = idx,
+            OverlayModal::Onboarding(ob) => {
+                if let OnboardingStep::SelectModel { cursor, .. } = &mut ob.step {
+                    *cursor = idx;
+                }
+            }
+            OverlayModal::Sessions { cursor } => *cursor = idx,
+            OverlayModal::Settings { cursor } => *cursor = idx,
+            OverlayModal::ActionPalette { cursor, .. } => *cursor = idx,
+            OverlayModal::Jobs { cursor } => *cursor = idx,
+            OverlayModal::Endpoints(mode) => {
+                if let EndpointModalMode::List { cursor } = mode.as_mut() {
+                    *cursor = idx;
+                }
+            }
+            _ => {}
+        }
+    }
+
     fn handle_modal_list_click(&mut self, c: u16, r: u16, cmd_tx: &mpsc::Sender<WorkerCmd>) {
         let Some((_, idx)) = self
             .click_regions
@@ -321,6 +387,15 @@ impl TuiState {
             OverlayModal::ModelPicker { cursor, .. } => {
                 *cursor = idx;
                 self.handle_model_picker_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE), cmd_tx);
+            }
+            OverlayModal::Onboarding(ob) => {
+                if let OnboardingStep::SelectModel { cursor, .. } = &mut ob.step {
+                    *cursor = idx;
+                    self.handle_onboarding_key(
+                        KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+                        cmd_tx,
+                    );
+                }
             }
             OverlayModal::Sessions { cursor } => {
                 *cursor = idx;
@@ -346,6 +421,91 @@ impl TuiState {
         }
     }
 
+    fn handle_left_click(
+        &mut self,
+        c: u16,
+        r: u16,
+        cmd_tx: &mpsc::Sender<WorkerCmd>,
+        abort_flag: &Arc<AtomicBool>,
+    ) {
+        if self.pending_approval.is_some() || self.pending_question.is_some() {
+            return;
+        }
+        if self.modal != OverlayModal::None {
+            self.handle_modal_list_click(c, r, cmd_tx);
+            return;
+        }
+        if let Some((_, tool_idx)) = self
+            .click_regions
+            .tool_card_rows
+            .iter()
+            .find(|(rect, _)| rect_contains(Some(*rect), c, r))
+        {
+            let idx = *tool_idx;
+            self.expanded_tool = if self.expanded_tool == Some(idx) {
+                None
+            } else {
+                Some(idx)
+            };
+            return;
+        }
+        if rect_contains(self.click_regions.composer_mode, c, r) {
+            self.cycle_permission_mode(cmd_tx);
+            return;
+        }
+        if rect_contains(self.click_regions.composer_health, c, r)
+            || rect_contains(self.click_regions.attention_doctor_btn, c, r)
+            || rect_contains(self.click_regions.diagnose_btn, c, r)
+        {
+            self.open_doctor_modal();
+            return;
+        }
+        if rect_contains(self.click_regions.composer_model, c, r)
+            || rect_contains(self.click_regions.switch_endpoint_btn, c, r)
+        {
+            if self.model_infos.is_empty() {
+                self.modal = OverlayModal::Onboarding(TuiState::fresh_onboarding_state());
+            } else {
+                self.open_model_picker(Some(cmd_tx));
+            }
+            return;
+        }
+        if rect_contains(self.click_regions.attention_drawer_btn, c, r) {
+            self.toggle_context_rail();
+            return;
+        }
+        if rect_contains(self.click_regions.inspector_back_btn, c, r) {
+            self.active_inspector = ActiveInspector::Chat;
+            return;
+        }
+        if rect_contains(self.click_regions.retry_last_btn, c, r) {
+            if !self.busy {
+                if let Some(prompt) = self.last_failed_prompt.clone() {
+                    self.submit_text(&prompt, cmd_tx, abort_flag);
+                }
+            }
+            return;
+        }
+        let hit_rail = self
+            .click_regions
+            .rail_rows
+            .iter()
+            .find(|(rect, _)| rect_contains(Some(*rect), c, r))
+            .map(|(_, insp)| *insp);
+        if let Some(insp) = hit_rail {
+            self.active_inspector = insp;
+            self.rail_overlay_open = false;
+        }
+    }
+
+    pub fn open_model_picker(&mut self, cmd_tx: Option<&mpsc::Sender<WorkerCmd>>) {
+        self.trigger_endpoint_probes(cmd_tx);
+        self.modal = OverlayModal::ModelPicker {
+            cursor: 0,
+            filter: String::new(),
+        };
+    }
+
     pub fn handle_mouse(
         &mut self,
         mouse: MouseEvent,
@@ -363,79 +523,48 @@ impl TuiState {
                     self.scroll_from_bottom = self.scroll_from_bottom.saturating_sub(3);
                 }
             }
+            MouseEventKind::Moved => {
+                if self.modal != OverlayModal::None {
+                    self.handle_modal_list_hover(mouse.column, mouse.row);
+                }
+            }
             MouseEventKind::Down(MouseButton::Left) => {
                 let (c, r) = (mouse.column, mouse.row);
-                if self.pending_approval.is_some() || self.pending_question.is_some() {
-                    return;
+                self.text_selection = Some(TextSelection {
+                    start: (c, r),
+                    end: (c, r),
+                    dragging: true,
+                });
+            }
+            MouseEventKind::Drag(MouseButton::Left) => {
+                let (c, r) = (mouse.column, mouse.row);
+                if let Some(ref mut sel) = self.text_selection {
+                    sel.end = (c, r);
+                } else {
+                    self.text_selection = Some(TextSelection {
+                        start: (c, r),
+                        end: (c, r),
+                        dragging: true,
+                    });
                 }
-                if self.modal != OverlayModal::None {
-                    self.handle_modal_list_click(c, r, cmd_tx);
-                    return;
-                }
-                if let Some((_, tool_idx)) = self
-                    .click_regions
-                    .tool_card_rows
-                    .iter()
-                    .find(|(rect, _)| rect_contains(Some(*rect), c, r))
-                {
-                    let idx = *tool_idx;
-                    self.expanded_tool = if self.expanded_tool == Some(idx) {
-                        None
-                    } else {
-                        Some(idx)
-                    };
-                    return;
-                }
-                if rect_contains(self.click_regions.composer_mode, c, r) {
-                    self.cycle_permission_mode(cmd_tx);
-                    return;
-                }
-                if rect_contains(self.click_regions.composer_health, c, r)
-                    || rect_contains(self.click_regions.attention_doctor_btn, c, r)
-                    || rect_contains(self.click_regions.diagnose_btn, c, r)
-                {
-                    self.open_doctor_modal();
-                    return;
-                }
-                if rect_contains(self.click_regions.composer_model, c, r)
-                    || rect_contains(self.click_regions.switch_endpoint_btn, c, r)
-                {
-                    if self.model_infos.is_empty() {
-                        self.modal = OverlayModal::Onboarding(TuiState::fresh_onboarding_state());
-                    } else {
-                        self.modal = OverlayModal::ModelPicker {
-                            cursor: 0,
-                            filter: String::new(),
-                        };
-                    }
-                    return;
-                }
-                if rect_contains(self.click_regions.attention_drawer_btn, c, r) {
-                    self.toggle_context_rail();
-                    return;
-                }
-                if rect_contains(self.click_regions.inspector_back_btn, c, r) {
-                    self.active_inspector = ActiveInspector::Chat;
-                    return;
-                }
-                if rect_contains(self.click_regions.retry_last_btn, c, r) {
-                    if !self.busy {
-                        if let Some(prompt) = self.last_failed_prompt.clone() {
-                            self.submit_text(&prompt, cmd_tx, abort_flag);
+            }
+            MouseEventKind::Up(MouseButton::Left) => {
+                let (c, r) = (mouse.column, mouse.row);
+                let sel = self.text_selection.take();
+                if let Some(s) = sel {
+                    if s.start != (c, r) && s.start != s.end {
+                        let text = extract_selected_text(&self.last_frame_lines, s.start, (c, r));
+                        if !text.is_empty() {
+                            let _ = super::clipboard::copy_osc52(&text);
+                            self.copy_toast = Some((
+                                format!("Copied {} chars", text.chars().count()),
+                                self.tick,
+                            ));
                         }
+                        return;
                     }
-                    return;
                 }
-                let hit_rail = self
-                    .click_regions
-                    .rail_rows
-                    .iter()
-                    .find(|(rect, _)| rect_contains(Some(*rect), c, r))
-                    .map(|(_, insp)| *insp);
-                if let Some(insp) = hit_rail {
-                    self.active_inspector = insp;
-                    self.rail_overlay_open = false;
-                }
+                self.handle_left_click(c, r, cmd_tx, abort_flag);
             }
             _ => {}
         }
@@ -775,10 +904,7 @@ impl TuiState {
                 self.modal = OverlayModal::Onboarding(TuiState::fresh_onboarding_state());
             }
             KeyCode::F(2) => {
-                self.modal = OverlayModal::ModelPicker {
-                    cursor: 0,
-                    filter: String::new(),
-                };
+                self.open_model_picker(Some(cmd_tx));
             }
             KeyCode::F(3) => self.modal = OverlayModal::Settings { cursor: 0 },
             KeyCode::F(4) => {
@@ -1125,10 +1251,7 @@ impl TuiState {
                 self.modal = OverlayModal::None;
                 match chosen {
                     Some("model") => {
-                        self.modal = OverlayModal::ModelPicker {
-                            cursor: 0,
-                            filter: String::new(),
-                        };
+                        self.open_model_picker(Some(cmd_tx));
                     }
                     Some("onboard") => {
                         self.modal = OverlayModal::Onboarding(TuiState::fresh_onboarding_state());
@@ -1162,7 +1285,7 @@ impl TuiState {
     }
 
     pub fn open_endpoints_modal(&mut self) {
-        self.refresh_endpoints();
+        self.trigger_endpoint_probes(None);
         self.modal = OverlayModal::Endpoints(Box::new(EndpointModalMode::List { cursor: 0 }));
     }
 
@@ -1188,6 +1311,15 @@ impl TuiState {
                 }
                 KeyCode::Char('n') | KeyCode::Char('N') if is_plain_char(key) => {
                     self.modal = OverlayModal::Onboarding(TuiState::fresh_onboarding_state());
+                }
+                KeyCode::Char('p') | KeyCode::Char('P') if is_plain_char(key) => {
+                    self.trigger_endpoint_probes(None);
+                }
+                KeyCode::Char('y') | KeyCode::Char('c') if is_plain_char(key) => {
+                    if let Some(ep) = self.available_endpoints.get(cursor) {
+                        let _ = super::clipboard::copy_osc52(&ep.base_url);
+                        self.copy_toast = Some((format!("Copied {}", ep.base_url), self.tick));
+                    }
                 }
                 KeyCode::Char('e') | KeyCode::Char('E') | KeyCode::Enter => {
                     if let Some(ep) = self.available_endpoints.get(cursor).cloned() {
@@ -1545,6 +1677,12 @@ impl TuiState {
                     }
                     ob.error_banner = None;
                 }
+                KeyCode::Char('y') | KeyCode::Char('c') if is_plain_char(key) => {
+                    if let Some(row) = models.get(*cursor) {
+                        let _ = super::clipboard::copy_osc52(&row.id);
+                        self.copy_toast = Some((format!("Copied {}", row.id), self.tick));
+                    }
+                }
                 KeyCode::Enter => {
                     if let Some(row) = models.get(*cursor).cloned() {
                         if row.embed_only {
@@ -1593,14 +1731,17 @@ impl TuiState {
                 };
             }
             KeyCode::Down => {
-                let n = self.filtered_model_infos(&next_filter).len();
-                if cur < n {
+                let n = self.model_picker_selectable_count(&next_filter);
+                if cur + 1 < n {
                     cur += 1;
                 }
                 self.modal = OverlayModal::ModelPicker {
                     cursor: cur,
                     filter: next_filter,
                 };
+            }
+            KeyCode::Tab => {
+                self.show_technical_details = !self.show_technical_details;
             }
             KeyCode::Backspace => {
                 next_filter.pop();
@@ -1617,33 +1758,42 @@ impl TuiState {
                 };
             }
             KeyCode::Enter => {
-                let filtered_len = self.filtered_model_infos(&next_filter).len();
-                if filtered_len == 0 || cur >= filtered_len {
-                    self.modal = OverlayModal::Onboarding(TuiState::fresh_onboarding_state());
-                    return;
-                }
-                let chosen = self
-                    .filtered_model_infos(&next_filter)
-                    .get(cur)
-                    .map(|info| {
-                        if !info.detail_id.is_empty() {
+                let rows = self.grouped_model_picker_rows(&next_filter);
+                let matched = rows.into_iter().find(|r| match r {
+                    ModelPickerRow::Model { selectable_idx, .. }
+                    | ModelPickerRow::AddEndpoint { selectable_idx }
+                    | ModelPickerRow::ManageEndpoints { selectable_idx } => *selectable_idx == cur,
+                    _ => false,
+                });
+                match matched {
+                    Some(ModelPickerRow::AddEndpoint { .. }) => {
+                        self.modal = OverlayModal::Onboarding(TuiState::fresh_onboarding_state());
+                    }
+                    Some(ModelPickerRow::ManageEndpoints { .. }) => {
+                        self.open_endpoints_modal();
+                    }
+                    Some(ModelPickerRow::Model { info, .. }) => {
+                        let target = if !info.detail_id.is_empty() {
                             format!("{}/{}", info.detail_id, info.model)
                         } else if !info.provider.is_empty() {
                             format!("{}/{}", info.provider, info.model)
                         } else {
                             info.model.clone()
+                        };
+                        self.active_endpoint_id = info.detail_id.clone();
+                        self.modal = OverlayModal::None;
+                        if self.busy {
+                            self.push_item(
+                                TranscriptKind::System,
+                                "Cannot switch model while a turn is active — press Ctrl+C to abort first.",
+                            );
+                            return;
                         }
-                    });
-                self.modal = OverlayModal::None;
-                if self.busy {
-                    self.push_item(
-                        TranscriptKind::System,
-                        "Cannot switch model while a turn is active — press Ctrl+C to abort first.",
-                    );
-                    return;
-                }
-                if let Some(target) = chosen {
-                    let _ = cmd_tx.send(WorkerCmd::Slash(format!("/model {target}")));
+                        let _ = cmd_tx.send(WorkerCmd::Slash(format!("/model {target}")));
+                    }
+                    _ => {
+                        self.modal = OverlayModal::Onboarding(TuiState::fresh_onboarding_state());
+                    }
                 }
             }
             _ => {}
@@ -1671,10 +1821,7 @@ impl TuiState {
             return;
         }
         if trimmed == "/model" {
-            self.modal = OverlayModal::ModelPicker {
-                cursor: 0,
-                filter: String::new(),
-            };
+            self.open_model_picker(Some(cmd_tx));
             return;
         }
         if trimmed == "/onboard" {

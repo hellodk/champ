@@ -9,8 +9,74 @@ use ratatui::widgets::{Block, Borders, Clear, List, ListItem, ListState, Paragra
 use ratatui::Frame;
 
 use super::approval_ui;
-use super::state::{job_rows, truncate_chars, EndpointModalMode, OverlayModal, TuiState};
+use super::state::{
+    job_rows, short_host_from_url, truncate_chars, EndpointHealthStatus, EndpointModalMode,
+    ModelPickerRow, OverlayModal, TuiState,
+};
 use super::tool_cards::card_one_line;
+
+fn blink_caret(tick: usize) -> &'static str {
+    if (tick / 8) % 2 == 0 {
+        "▏"
+    } else {
+        " "
+    }
+}
+
+fn health_style(t: super::state::TuiTheme, status: &EndpointHealthStatus) -> Style {
+    match status {
+        EndpointHealthStatus::Online { .. } => Style::default().fg(t.ok()),
+        EndpointHealthStatus::AuthError(_) => Style::default().fg(t.warn()),
+        EndpointHealthStatus::Offline(_) => Style::default().fg(t.err()),
+        EndpointHealthStatus::Checking => Style::default().fg(t.accent()),
+        EndpointHealthStatus::Disabled | EndpointHealthStatus::Unknown => {
+            Style::default().fg(t.muted())
+        }
+    }
+}
+
+fn snapshot_buffer_lines(buf: &ratatui::buffer::Buffer) -> Vec<String> {
+    let area = buf.area;
+    let mut lines = Vec::with_capacity(area.height as usize);
+    for y in area.y..area.bottom() {
+        let mut row = String::with_capacity(area.width as usize);
+        for x in area.x..area.right() {
+            if let Some(cell) = buf.cell((x, y)) {
+                row.push_str(cell.symbol());
+            }
+        }
+        lines.push(row);
+    }
+    lines
+}
+
+fn apply_selection_highlight(buf: &mut ratatui::buffer::Buffer, start: (u16, u16), end: (u16, u16)) {
+    let (s, e) = if (start.1, start.0) <= (end.1, end.0) {
+        (start, end)
+    } else {
+        (end, start)
+    };
+    let area = buf.area;
+    for y in s.1..=e.1 {
+        if y < area.y || y >= area.bottom() {
+            continue;
+        }
+        let x0 = if y == s.1 { s.0 } else { area.x };
+        let x1 = if y == e.1 {
+            e.0
+        } else {
+            area.right().saturating_sub(1)
+        };
+        for x in x0..=x1 {
+            if x < area.x || x >= area.right() {
+                continue;
+            }
+            if let Some(cell) = buf.cell_mut((x, y)) {
+                cell.set_style(cell.style().add_modifier(Modifier::REVERSED));
+            }
+        }
+    }
+}
 
 /// Compute the exact number of wrapped visual rows for `lines` inside `width`,
 /// matching Ratatui 0.29 `Paragraph::wrap(Wrap { trim: false })`.
@@ -391,6 +457,34 @@ pub fn draw_ui(f: &mut Frame, state: &mut TuiState) {
     }
 
     draw_overlay_modal(f, state, compact, area);
+
+    // Snapshot rendered cells for drag-to-copy text selection
+    state.last_frame_lines = snapshot_buffer_lines(f.buffer_mut());
+
+    // Highlight active mouse text selection
+    if let Some(sel) = state.text_selection {
+        if sel.start != sel.end {
+            apply_selection_highlight(f.buffer_mut(), sel.start, sel.end);
+        }
+    }
+
+    // Brief copy confirmation toast
+    if let Some((ref msg, created_tick)) = state.copy_toast {
+        if state.tick.saturating_sub(created_tick) < 42 {
+            let label = format!(" ✓ {msg} ");
+            let w = (Span::raw(&label).width() as u16).min(area.width.saturating_sub(2));
+            if w > 2 && area.height > 1 {
+                let toast_rect = Rect::new(area.right().saturating_sub(w + 1), area.y, w, 1);
+                f.render_widget(
+                    Paragraph::new(label)
+                        .style(Style::default().bg(t.ok()).fg(t.bg()).add_modifier(Modifier::BOLD)),
+                    toast_rect,
+                );
+            }
+        } else {
+            state.copy_toast = None;
+        }
+    }
 }
 
 fn modal_surface_style(t: super::state::TuiTheme) -> Style {
@@ -418,10 +512,12 @@ fn draw_overlay_modal(f: &mut Frame, state: &mut TuiState, compact: bool, area: 
     match &state.modal {
         OverlayModal::None => {}
         OverlayModal::ModelPicker { cursor, filter } => {
-            let popup = centered_rect(if compact { 90 } else { 70 }, 60, area);
+            let popup = centered_rect(if compact { 94 } else { 76 }, 68, area);
             f.render_widget(Clear, popup);
             let outer = Block::default()
-                .title(" Select Model (Type to filter, Enter=Switch, Esc=Close) ")
+                .title(
+                    " Select Model (Type to filter, Enter=Switch, Tab=IDs, Drag=Copy, Esc=Close) ",
+                )
                 .borders(Borders::ALL)
                 .border_style(Style::default().fg(t.accent()))
                 .style(modal_surface_style(t));
@@ -430,63 +526,205 @@ fn draw_overlay_modal(f: &mut Frame, state: &mut TuiState, compact: bool, area: 
 
             let mp_chunks = Layout::default()
                 .direction(Direction::Vertical)
-                .constraints([Constraint::Length(1), Constraint::Min(1)])
+                .constraints([
+                    Constraint::Length(1),
+                    Constraint::Length(1),
+                    Constraint::Min(1),
+                ])
                 .split(inner);
 
-            let filter_line = Line::from(vec![
-                Span::styled("Filter: ", Style::default().fg(t.muted())),
-                Span::styled(
-                    if filter.is_empty() {
-                        "(type endpoint, provider, or model)"
-                    } else {
-                        filter.as_str()
-                    },
-                    Style::default().fg(if filter.is_empty() { t.muted() } else { t.fg() }),
-                ),
-            ]);
+            let caret = blink_caret(state.tick);
+            let filter_line = if filter.is_empty() {
+                Line::from(vec![
+                    Span::styled("Filter: ", Style::default().fg(t.muted())),
+                    Span::styled(caret, Style::default().fg(t.accent())),
+                    Span::styled(
+                        "(type model, endpoint name, or provider)",
+                        Style::default().fg(t.muted()),
+                    ),
+                ])
+            } else {
+                Line::from(vec![
+                    Span::styled("Filter: ", Style::default().fg(t.muted())),
+                    Span::styled(filter.as_str(), Style::default().fg(t.fg())),
+                    Span::styled(caret, Style::default().fg(t.accent())),
+                ])
+            };
             f.render_widget(
                 Paragraph::new(filter_line).style(modal_surface_style(t)),
                 mp_chunks[0],
             );
+            if mp_chunks[0].width > 8 && mp_chunks[0].height > 0 {
+                let cx = mp_chunks[0]
+                    .x
+                    .saturating_add(8 + Line::raw(filter.as_str()).width() as u16)
+                    .min(mp_chunks[0].right().saturating_sub(1));
+                f.set_cursor_position((cx, mp_chunks[0].y));
+            }
 
-            let filtered = state.filtered_model_infos(filter);
-            let max_w = (mp_chunks[1].width as usize).saturating_sub(4);
-            let mut list_items: Vec<ListItem> = if filtered.is_empty() {
-                vec![ListItem::new("  (no models match filter)")]
-            } else {
-                filtered
-                    .iter()
-                    .map(|info| {
-                        let active = if state.is_active_model(info) { "* " } else { "  " };
-                        let ep = if info.detail_id.is_empty() {
-                            info.provider.as_str()
+            let rows = state.grouped_model_picker_rows(filter);
+            let total_selectable = state.model_picker_selectable_count(filter);
+            let clamped_cursor = (*cursor).min(total_selectable.saturating_sub(1));
+
+            let mut list_items: Vec<ListItem> = Vec::with_capacity(rows.len());
+            let mut visual_to_selectable: Vec<Option<usize>> = Vec::with_capacity(rows.len());
+            let mut selected_visual_idx: Option<usize> = None;
+            let max_w = (mp_chunks[2].width as usize).saturating_sub(3);
+
+            let has_models = rows
+                .iter()
+                .any(|r| matches!(r, ModelPickerRow::Model { .. }));
+            if !has_models && !filter.is_empty() {
+                list_items.push(ListItem::new(Span::styled(
+                    "  (no models match filter)",
+                    Style::default().fg(t.muted()),
+                )));
+                visual_to_selectable.push(None);
+            }
+
+            for row in &rows {
+                let visual_idx = list_items.len();
+                match row {
+                    ModelPickerRow::GroupHeader {
+                        endpoint_id,
+                        endpoint_name,
+                        base_url,
+                        provider: _,
+                    } => {
+                        let health = state
+                            .endpoint_health
+                            .get(endpoint_id)
+                            .cloned()
+                            .unwrap_or(EndpointHealthStatus::Unknown);
+                        let host = short_host_from_url(base_url);
+                        let id_suffix = if state.show_technical_details && !endpoint_id.is_empty() {
+                            format!(" [id:{endpoint_id}]")
                         } else {
-                            info.detail_id.as_str()
+                            String::new()
                         };
-                        let raw = format!("{active}[{ep}] {} ({})", info.model, info.provider);
-                        ListItem::new(truncate_chars(&raw, max_w))
-                    })
-                    .collect()
-            };
-            list_items.push(ListItem::new(Span::styled(
-                "  [+ Add / Onboard Endpoint]",
-                Style::default().fg(t.accent()),
-            )));
-            let sel = if filtered.is_empty() {
-                Some(list_items.len() - 1)
-            } else {
-                Some((*cursor).min(list_items.len().saturating_sub(1)))
-            };
-            let total_mp = list_items.len();
-            let list = List::new(list_items)
-                .style(modal_surface_style(t))
-                .highlight_symbol("▶ ")
-                .highlight_style(Style::default().fg(t.accent()).add_modifier(Modifier::BOLD));
-            let mut list_state = ListState::default().with_selected(sel);
-            f.render_stateful_widget(list, mp_chunks[1], &mut list_state);
+                        let meta = if host.is_empty() || endpoint_name.contains(&host) {
+                            id_suffix
+                        } else {
+                            format!(" · {host}{id_suffix}")
+                        };
+                        list_items.push(ListItem::new(Line::from(vec![
+                            Span::styled(
+                                format!("── {endpoint_name}  "),
+                                Style::default()
+                                    .fg(t.fg())
+                                    .add_modifier(Modifier::BOLD),
+                            ),
+                            Span::styled(health.badge(), health_style(t, &health)),
+                            Span::styled(meta, Style::default().fg(t.muted())),
+                        ])));
+                        visual_to_selectable.push(None);
+                    }
+                    ModelPickerRow::Model {
+                        selectable_idx,
+                        info,
+                    } => {
+                        let is_sel = *selectable_idx == clamped_cursor;
+                        if is_sel {
+                            selected_visual_idx = Some(visual_idx);
+                        }
+                        let prefix = if is_sel { "▶ " } else { "  " };
+                        let active = if state.is_active_model(info) { "* " } else { "  " };
+                        let caps = if info.capabilities.is_empty() {
+                            String::new()
+                        } else {
+                            format!(
+                                "  {}",
+                                info.capabilities
+                                    .iter()
+                                    .map(|c| format!("[{c}]"))
+                                    .collect::<Vec<_>>()
+                                    .join(" ")
+                            )
+                        };
+                        let model_text =
+                            truncate_chars(&format!("{prefix}{active}{}", info.model), max_w);
+                        let style = if is_sel {
+                            Style::default()
+                                .fg(t.accent())
+                                .add_modifier(Modifier::BOLD)
+                        } else {
+                            Style::default().fg(t.fg())
+                        };
+                        list_items.push(ListItem::new(Line::from(vec![
+                            Span::styled(model_text, style),
+                            Span::styled(caps, Style::default().fg(t.muted())),
+                        ])));
+                        visual_to_selectable.push(Some(*selectable_idx));
+                    }
+                    ModelPickerRow::ActionsHeader => {
+                        list_items.push(ListItem::new(Span::styled(
+                            "── Actions ──",
+                            Style::default().fg(t.muted()),
+                        )));
+                        visual_to_selectable.push(None);
+                    }
+                    ModelPickerRow::AddEndpoint { selectable_idx } => {
+                        let is_sel = *selectable_idx == clamped_cursor;
+                        if is_sel {
+                            selected_visual_idx = Some(visual_idx);
+                        }
+                        let prefix = if is_sel { "▶ " } else { "  " };
+                        let style = if is_sel {
+                            Style::default()
+                                .fg(t.accent())
+                                .add_modifier(Modifier::BOLD)
+                        } else {
+                            Style::default().fg(t.accent())
+                        };
+                        list_items.push(ListItem::new(Span::styled(
+                            format!("{prefix}+ Add / Onboard Endpoint"),
+                            style,
+                        )));
+                        visual_to_selectable.push(Some(*selectable_idx));
+                    }
+                    ModelPickerRow::ManageEndpoints { selectable_idx } => {
+                        let is_sel = *selectable_idx == clamped_cursor;
+                        if is_sel {
+                            selected_visual_idx = Some(visual_idx);
+                        }
+                        let prefix = if is_sel { "▶ " } else { "  " };
+                        let style = if is_sel {
+                            Style::default()
+                                .fg(t.accent())
+                                .add_modifier(Modifier::BOLD)
+                        } else {
+                            Style::default().fg(t.accent())
+                        };
+                        list_items.push(ListItem::new(Span::styled(
+                            format!("{prefix}⚙ Manage Endpoints"),
+                            style,
+                        )));
+                        visual_to_selectable.push(Some(*selectable_idx));
+                    }
+                }
+            }
+
+            let list = List::new(list_items).style(modal_surface_style(t));
+            let mut list_state = ListState::default().with_selected(selected_visual_idx);
+            f.render_stateful_widget(list, mp_chunks[2], &mut list_state);
+
+            // Record click/hover regions only for selectable rows
             let mp_offset = list_state.offset();
-            if total_mp > 0 {
-                record_list_rows(state, mp_chunks[1], total_mp, mp_offset);
+            let max_vis = mp_chunks[2].height as usize;
+            state.click_regions.modal_list_rows.clear();
+            for vis in 0..max_vis {
+                let row_idx = mp_offset + vis;
+                if let Some(Some(sel_idx)) = visual_to_selectable.get(row_idx) {
+                    state.click_regions.modal_list_rows.push((
+                        Rect::new(
+                            mp_chunks[2].x,
+                            mp_chunks[2].y + vis as u16,
+                            mp_chunks[2].width,
+                            1,
+                        ),
+                        *sel_idx,
+                    ));
+                }
             }
         }
         OverlayModal::Settings { cursor } => {
@@ -825,45 +1063,83 @@ fn draw_overlay_modal(f: &mut Frame, state: &mut TuiState, compact: bool, area: 
             f.render_widget(p, popup);
         }
         OverlayModal::Onboarding(ob) => {
-            let popup = centered_rect(if compact { 92 } else { 72 }, 60, area);
+            let popup = centered_rect(if compact { 92 } else { 74 }, 64, area);
             f.render_widget(Clear, popup);
-            let mut lines: Vec<Line> = Vec::new();
+            let outer = Block::default()
+                .title(" Onboard LLM Endpoint ")
+                .borders(Borders::ALL)
+                .border_style(Style::default().fg(t.accent()))
+                .style(modal_surface_style(t));
+            let inner = outer.inner(popup);
+            f.render_widget(outer, popup);
+
+            let caret = blink_caret(state.tick);
             match &ob.step {
                 super::state::OnboardingStep::EnterUrl => {
-                    lines.push(Line::from(Span::styled(
-                        "Step 1/3 — Endpoint URL",
-                        Style::default().fg(t.accent()).add_modifier(Modifier::BOLD),
-                    )));
-                    lines.push(Line::from(Span::styled(
-                        "Enter an Ollama or OpenAI-compatible base URL (Enter=Probe, Esc=Close):",
-                        Style::default().fg(t.muted()),
-                    )));
-                    lines.push(Line::from(""));
-                    lines.push(Line::from(vec![
-                        Span::styled("> ", Style::default().fg(t.accent()).add_modifier(Modifier::BOLD)),
-                        Span::styled(ob.url_input.clone(), Style::default().fg(t.fg())),
-                    ]));
+                    let mut lines = vec![
+                        Line::from(Span::styled(
+                            "Step 1/3 — Endpoint URL",
+                            Style::default().fg(t.accent()).add_modifier(Modifier::BOLD),
+                        )),
+                        Line::from(Span::styled(
+                            "Enter an Ollama or OpenAI-compatible base URL (Enter=Probe, Esc=Close):",
+                            Style::default().fg(t.muted()),
+                        )),
+                        Line::from(""),
+                        Line::from(vec![
+                            Span::styled(
+                                "> ",
+                                Style::default().fg(t.accent()).add_modifier(Modifier::BOLD),
+                            ),
+                            Span::styled(ob.url_input.clone(), Style::default().fg(t.fg())),
+                            Span::styled(caret, Style::default().fg(t.accent())),
+                        ]),
+                    ];
+                    if let Some(banner) = &ob.error_banner {
+                        lines.push(Line::from(""));
+                        lines.push(Line::from(Span::styled(
+                            format!("⚠ {banner}"),
+                            Style::default().fg(t.err()),
+                        )));
+                    }
+                    f.render_widget(
+                        Paragraph::new(lines)
+                            .wrap(Wrap { trim: false })
+                            .style(modal_surface_style(t)),
+                        inner,
+                    );
+                    if inner.width > 2 && inner.height > 3 {
+                        let cx = inner
+                            .x
+                            .saturating_add(2 + Line::raw(ob.url_input.as_str()).width() as u16)
+                            .min(inner.right().saturating_sub(1));
+                        let cy = inner.y.saturating_add(3).min(inner.bottom().saturating_sub(1));
+                        f.set_cursor_position((cx, cy));
+                    }
                 }
                 super::state::OnboardingStep::Probing { url } => {
-                    lines.push(Line::from(Span::styled(
-                        format!("Probing {url} (/v1/models, /api/tags)…"),
-                        Style::default().fg(t.accent()),
-                    )));
-                    lines.push(Line::from(Span::styled(
-                        "Press Esc to cancel.",
-                        Style::default().fg(t.muted()),
-                    )));
+                    let lines = vec![
+                        Line::from(Span::styled(
+                            format!("Probing {url} (/v1/models, /api/tags)…"),
+                            Style::default().fg(t.accent()),
+                        )),
+                        Line::from(Span::styled(
+                            "Press Esc to cancel.",
+                            Style::default().fg(t.muted()),
+                        )),
+                    ];
+                    f.render_widget(
+                        Paragraph::new(lines)
+                            .wrap(Wrap { trim: false })
+                            .style(modal_surface_style(t)),
+                        inner,
+                    );
                 }
-                super::state::OnboardingStep::EnterAuth { url, protocol, error } => {
-                    lines.push(Line::from(Span::styled(
-                        format!("Step 2/3 — Authentication ({protocol} · {url})"),
-                        Style::default().fg(t.accent()).add_modifier(Modifier::BOLD),
-                    )));
-                    lines.push(Line::from(Span::styled(
-                        "Enter raw API key (stored in OS Keyring) or env:VAR_NAME (Enter=Verify, Esc=Back):",
-                        Style::default().fg(t.muted()),
-                    )));
-                    lines.push(Line::from(""));
+                super::state::OnboardingStep::EnterAuth {
+                    url,
+                    protocol,
+                    error,
+                } => {
                     let displayed_auth = if ob.auth_input.trim_start().starts_with("env:") {
                         ob.auth_input.clone()
                     } else if ob.auth_input.is_empty() {
@@ -871,19 +1147,65 @@ fn draw_overlay_modal(f: &mut Frame, state: &mut TuiState, compact: bool, area: 
                     } else {
                         "•".repeat(ob.auth_input.chars().count())
                     };
-                    lines.push(Line::from(vec![
-                        Span::styled("> ", Style::default().fg(t.accent()).add_modifier(Modifier::BOLD)),
-                        Span::styled(
-                            displayed_auth,
-                            Style::default().fg(if ob.auth_input.is_empty() { t.muted() } else { t.fg() }),
-                        ),
-                    ]));
+                    let mut input_spans = vec![Span::styled(
+                        "> ",
+                        Style::default().fg(t.accent()).add_modifier(Modifier::BOLD),
+                    )];
+                    if ob.auth_input.is_empty() {
+                        input_spans.push(Span::styled(caret, Style::default().fg(t.accent())));
+                        input_spans.push(Span::styled(
+                            displayed_auth.clone(),
+                            Style::default().fg(t.muted()),
+                        ));
+                    } else {
+                        input_spans
+                            .push(Span::styled(displayed_auth.clone(), Style::default().fg(t.fg())));
+                        input_spans.push(Span::styled(caret, Style::default().fg(t.accent())));
+                    }
+                    let mut lines = vec![
+                        Line::from(Span::styled(
+                            format!("Step 2/3 — Authentication ({protocol} · {url})"),
+                            Style::default().fg(t.accent()).add_modifier(Modifier::BOLD),
+                        )),
+                        Line::from(Span::styled(
+                            "Enter raw API key (stored in OS Keyring) or env:VAR_NAME (Enter=Verify, Esc=Back):",
+                            Style::default().fg(t.muted()),
+                        )),
+                        Line::from(""),
+                        Line::from(input_spans),
+                    ];
                     if let Some(err_msg) = error {
                         lines.push(Line::from(""));
                         lines.push(Line::from(Span::styled(
                             err_msg.clone(),
                             Style::default().fg(t.warn()),
                         )));
+                    }
+                    if let Some(banner) = &ob.error_banner {
+                        lines.push(Line::from(""));
+                        lines.push(Line::from(Span::styled(
+                            format!("⚠ {banner}"),
+                            Style::default().fg(t.err()),
+                        )));
+                    }
+                    f.render_widget(
+                        Paragraph::new(lines)
+                            .wrap(Wrap { trim: false })
+                            .style(modal_surface_style(t)),
+                        inner,
+                    );
+                    if inner.width > 2 && inner.height > 3 {
+                        let typed_w = if ob.auth_input.is_empty() {
+                            0
+                        } else {
+                            Line::raw(displayed_auth.as_str()).width() as u16
+                        };
+                        let cx = inner
+                            .x
+                            .saturating_add(2 + typed_w)
+                            .min(inner.right().saturating_sub(1));
+                        let cy = inner.y.saturating_add(3).min(inner.bottom().saturating_sub(1));
+                        f.set_cursor_position((cx, cy));
                     }
                 }
                 super::state::OnboardingStep::SelectModel {
@@ -893,82 +1215,127 @@ fn draw_overlay_modal(f: &mut Frame, state: &mut TuiState, compact: bool, area: 
                     cursor,
                     ..
                 } => {
-                    lines.push(Line::from(Span::styled(
-                        format!("Step 3/3 — Select Model ({protocol} · {url})"),
-                        Style::default().fg(t.accent()).add_modifier(Modifier::BOLD),
-                    )));
-                    lines.push(Line::from(Span::styled(
-                        "Use ↑/↓ and Enter to save & switch (Esc=Close):",
-                        Style::default().fg(t.muted()),
-                    )));
-                    lines.push(Line::from(""));
+                    let banner_h = if ob.error_banner.is_some() { 2 } else { 0 };
+                    let ob_chunks = Layout::default()
+                        .direction(Direction::Vertical)
+                        .constraints([
+                            Constraint::Length(3),
+                            Constraint::Min(1),
+                            Constraint::Length(banner_h),
+                        ])
+                        .split(inner);
+                    let header = Paragraph::new(vec![
+                        Line::from(Span::styled(
+                            format!("Step 3/3 — Select Model ({protocol} · {url})"),
+                            Style::default().fg(t.accent()).add_modifier(Modifier::BOLD),
+                        )),
+                        Line::from(Span::styled(
+                            "Hover/↑/↓ + Click/Enter to save & switch · y/c or Drag=Copy · Esc=Close",
+                            Style::default().fg(t.muted()),
+                        )),
+                    ])
+                    .style(modal_surface_style(t));
+                    f.render_widget(header, ob_chunks[0]);
+
                     let best_chat = models
                         .iter()
                         .find(|m| !m.is_auto && !m.embed_only && m.caps.iter().any(|c| c == "chat"))
                         .map(|m| m.id.as_str())
                         .unwrap_or("best");
-                    for (i, m) in models.iter().enumerate() {
-                        let sel = if i == *cursor { "▶ " } else { "  " };
-                        let label = if m.is_auto {
-                            format!("Auto Mode (recommended — {best_chat})")
-                        } else {
-                            m.id.clone()
-                        };
-                        let badges = m
-                            .caps
-                            .iter()
-                            .map(|c| format!("[{c}]"))
-                            .collect::<Vec<_>>()
-                            .join(" ");
-                        let suffix = if m.embed_only {
-                            " (embed-only — not for chat)"
-                        } else {
-                            ""
-                        };
-                        let color = if i == *cursor {
-                            t.accent()
-                        } else if m.embed_only {
-                            t.muted()
-                        } else {
-                            t.fg()
-                        };
-                        lines.push(Line::from(Span::styled(
-                            format!("{sel}{label} {badges}{suffix}"),
-                            Style::default().fg(color),
-                        )));
+                    let items: Vec<ListItem> = models
+                        .iter()
+                        .enumerate()
+                        .map(|(i, m)| {
+                            let sel = if i == *cursor { "▶ " } else { "  " };
+                            let label = if m.is_auto {
+                                format!("Auto Mode (recommended — {best_chat})")
+                            } else {
+                                m.id.clone()
+                            };
+                            let badges = m
+                                .caps
+                                .iter()
+                                .map(|c| format!("[{c}]"))
+                                .collect::<Vec<_>>()
+                                .join(" ");
+                            let suffix = if m.embed_only {
+                                " (embed-only — not for chat)"
+                            } else {
+                                ""
+                            };
+                            let style = if i == *cursor {
+                                Style::default()
+                                    .fg(t.accent())
+                                    .add_modifier(Modifier::BOLD)
+                            } else if m.embed_only {
+                                Style::default().fg(t.muted())
+                            } else {
+                                Style::default().fg(t.fg())
+                            };
+                            ListItem::new(Span::styled(
+                                format!("{sel}{label} {badges}{suffix}"),
+                                style,
+                            ))
+                        })
+                        .collect();
+                    let sel_idx = if models.is_empty() {
+                        None
+                    } else {
+                        Some((*cursor).min(models.len().saturating_sub(1)))
+                    };
+                    let model_count = models.len();
+                    let list = List::new(items).style(modal_surface_style(t));
+                    let mut list_state = ListState::default().with_selected(sel_idx);
+                    f.render_stateful_widget(list, ob_chunks[1], &mut list_state);
+                    let ob_offset = list_state.offset();
+                    if let Some(banner) = &ob.error_banner {
+                        f.render_widget(
+                            Paragraph::new(Line::from(Span::styled(
+                                format!("⚠ {banner}"),
+                                Style::default().fg(t.err()),
+                            )))
+                            .wrap(Wrap { trim: false })
+                            .style(modal_surface_style(t)),
+                            ob_chunks[2],
+                        );
+                    }
+                    if model_count > 0 {
+                        record_list_rows(state, ob_chunks[1], model_count, ob_offset);
                     }
                 }
                 super::state::OnboardingStep::Saving => {
-                    lines.push(Line::from(Span::styled(
+                    let lines = vec![Line::from(Span::styled(
                         "Saving endpoint & switching active model…",
                         Style::default().fg(t.accent()),
-                    )));
+                    ))];
+                    f.render_widget(
+                        Paragraph::new(lines).style(modal_surface_style(t)),
+                        inner,
+                    );
                 }
             }
-            if let Some(banner) = &ob.error_banner {
-                lines.push(Line::from(""));
-                lines.push(Line::from(Span::styled(
-                    format!("⚠ {banner}"),
-                    Style::default().fg(t.err()),
-                )));
-            }
-            let p = Paragraph::new(lines)
-                .wrap(Wrap { trim: false })
-                .style(Style::default().bg(t.llm_card_bg()).fg(t.fg()))
-                .block(
-                    Block::default()
-                        .title(" Onboard LLM Endpoint ")
-                        .borders(Borders::ALL)
-                        .border_style(Style::default().fg(t.accent()))
-                        .style(modal_surface_style(t)),
-                );
-            f.render_widget(p, popup);
         }
         OverlayModal::Endpoints(mode) => {
-            let popup = centered_rect(if compact { 94 } else { 78 }, 62, area);
+            let popup = centered_rect(if compact { 94 } else { 82 }, 64, area);
             f.render_widget(Clear, popup);
+            let caret = blink_caret(state.tick);
             match mode.as_ref() {
                 EndpointModalMode::List { cursor } => {
+                    let outer = Block::default()
+                        .title(
+                            " Endpoints (Enter/e=Edit, p=Test, t=Toggle, d=Delete, n=New, Esc=Close) ",
+                        )
+                        .borders(Borders::ALL)
+                        .border_style(Style::default().fg(t.accent()))
+                        .style(modal_surface_style(t));
+                    let inner = outer.inner(popup);
+                    f.render_widget(outer, popup);
+
+                    let ep_chunks = Layout::default()
+                        .direction(Direction::Vertical)
+                        .constraints([Constraint::Min(1), Constraint::Length(2)])
+                        .split(inner);
+
                     let items: Vec<ListItem> = if state.available_endpoints.is_empty() {
                         vec![ListItem::new(
                             "  No endpoints configured. Press n to onboard a new endpoint.",
@@ -980,50 +1347,93 @@ fn draw_overlay_modal(f: &mut Frame, state: &mut TuiState, compact: bool, area: 
                             .enumerate()
                             .map(|(i, ep)| {
                                 let prefix = if i == *cursor { "▶ " } else { "  " };
-                                let status = if ep.enabled { "enabled" } else { "disabled" };
-                                let style = if i == *cursor {
+                                let health = if !ep.enabled {
+                                    EndpointHealthStatus::Disabled
+                                } else {
+                                    state
+                                        .endpoint_health
+                                        .get(&ep.id)
+                                        .cloned()
+                                        .unwrap_or(EndpointHealthStatus::Unknown)
+                                };
+                                let name_style = if i == *cursor {
                                     Style::default()
                                         .fg(t.accent())
                                         .add_modifier(Modifier::BOLD)
                                 } else {
                                     Style::default().fg(t.fg())
                                 };
-                                ListItem::new(format!(
-                                    "{prefix}{} ({}) · {} · {} · cred:{} · {} models · {}",
-                                    ep.name,
-                                    ep.id,
-                                    ep.provider,
-                                    status,
-                                    ep.credential_label,
-                                    ep.model_count,
-                                    truncate_chars(&ep.base_url, 36),
-                                ))
-                                .style(style)
+                                let id_part = if state.show_technical_details && ep.name != ep.id {
+                                    format!(" ({})", ep.id)
+                                } else {
+                                    String::new()
+                                };
+                                ListItem::new(Line::from(vec![
+                                    Span::styled(format!("{prefix}{}{id_part}  ", ep.name), name_style),
+                                    Span::styled(health.badge(), health_style(t, &health)),
+                                    Span::styled(
+                                        format!(
+                                            " · {} · cred:{} · {} models · {}",
+                                            ep.provider,
+                                            ep.credential_label,
+                                            ep.model_count,
+                                            truncate_chars(&ep.base_url, 32),
+                                        ),
+                                        Style::default().fg(t.muted()),
+                                    ),
+                                ]))
                             })
                             .collect()
                     };
-                    let list = List::new(items)
-                        .style(Style::default().bg(t.llm_card_bg()).fg(t.fg()))
-                        .block(
-                            Block::default()
-                                .title(
-                                    " Endpoints (Enter/e=Edit, t=Toggle, d=Delete, n=New, Esc=Close) ",
-                                )
-                                .borders(Borders::ALL)
-                                .border_style(Style::default().fg(t.accent()))
-                                .style(modal_surface_style(t)),
-                        );
-                    let inner = Rect::new(
-                        popup.x.saturating_add(1),
-                        popup.y.saturating_add(1),
-                        popup.width.saturating_sub(2),
-                        popup.height.saturating_sub(2),
-                    );
+                    let cur = *cursor;
+                    let sel = if state.available_endpoints.is_empty() {
+                        None
+                    } else {
+                        Some(cur.min(state.available_endpoints.len().saturating_sub(1)))
+                    };
+                    let list = List::new(items).style(modal_surface_style(t));
+                    let mut list_state = ListState::default().with_selected(sel);
                     let ep_count = state.available_endpoints.len();
-                    f.render_widget(list, popup);
+                    f.render_stateful_widget(list, ep_chunks[0], &mut list_state);
+                    let ep_offset = list_state.offset();
                     if ep_count > 0 {
-                        record_list_rows(state, inner, ep_count, 0);
+                        record_list_rows(state, ep_chunks[0], ep_count, ep_offset);
                     }
+
+                    // Footer showing live health detail for selected endpoint
+                    let footer_line = if let Some(ep) = state.available_endpoints.get(cur) {
+                        let health = if !ep.enabled {
+                            EndpointHealthStatus::Disabled
+                        } else {
+                            state
+                                .endpoint_health
+                                .get(&ep.id)
+                                .cloned()
+                                .unwrap_or(EndpointHealthStatus::Unknown)
+                        };
+                        if let Some(detail) = health.detail() {
+                            Line::from(Span::styled(
+                                format!("⚠ {}: {} — press p to re-test", ep.name, truncate_chars(detail, 70)),
+                                Style::default().fg(t.err()),
+                            ))
+                        } else {
+                            Line::from(Span::styled(
+                                "Press p to test all endpoints · y/c to copy URL · Enter/e to edit",
+                                Style::default().fg(t.muted()),
+                            ))
+                        }
+                    } else {
+                        Line::from(Span::styled(
+                            "Press n to onboard a new LLM endpoint",
+                            Style::default().fg(t.muted()),
+                        ))
+                    };
+                    f.render_widget(
+                        Paragraph::new(footer_line)
+                            .wrap(Wrap { trim: false })
+                            .style(modal_surface_style(t)),
+                        ep_chunks[1],
+                    );
                 }
                 EndpointModalMode::Edit {
                     id,
@@ -1052,20 +1462,41 @@ fn draw_overlay_modal(f: &mut Frame, state: &mut TuiState, compact: bool, area: 
                     } else {
                         "•".repeat(credential_input.chars().count().min(32))
                     };
+                    let name_caret = if *field == 0 { caret } else { "" };
+                    let url_caret = if *field == 1 { caret } else { "" };
+                    let cred_caret = if *field == 3 { caret } else { "" };
+                    let cred_line = if *field == 3 && credential_input.is_empty() {
+                        Line::from(vec![
+                            Span::styled(format!("{}Credential:       ", marker(3)), field_style(3)),
+                            Span::styled(cred_caret, Style::default().fg(t.accent())),
+                            Span::styled(cred_display.clone(), Style::default().fg(t.muted())),
+                        ])
+                    } else {
+                        Line::from(vec![
+                            Span::styled(
+                                format!("{}Credential:       {cred_display}", marker(3)),
+                                field_style(3),
+                            ),
+                            Span::styled(cred_caret, Style::default().fg(t.accent())),
+                        ])
+                    };
                     let mut lines = vec![
                         Line::from(Span::styled(
                             format!("Editing endpoint: {id}"),
                             Style::default().fg(t.muted()),
                         )),
                         Line::from(""),
-                        Line::from(Span::styled(
-                            format!("{}Name:             {name}", marker(0)),
-                            field_style(0),
-                        )),
-                        Line::from(Span::styled(
-                            format!("{}Base URL:         {base_url}", marker(1)),
-                            field_style(1),
-                        )),
+                        Line::from(vec![
+                            Span::styled(format!("{}Name:             {name}", marker(0)), field_style(0)),
+                            Span::styled(name_caret, Style::default().fg(t.accent())),
+                        ]),
+                        Line::from(vec![
+                            Span::styled(
+                                format!("{}Base URL:         {base_url}", marker(1)),
+                                field_style(1),
+                            ),
+                            Span::styled(url_caret, Style::default().fg(t.accent())),
+                        ]),
                         Line::from(Span::styled(
                             format!(
                                 "{}Enabled:          [{}]",
@@ -1074,10 +1505,7 @@ fn draw_overlay_modal(f: &mut Frame, state: &mut TuiState, compact: bool, area: 
                             ),
                             field_style(2),
                         )),
-                        Line::from(Span::styled(
-                            format!("{}Credential:       {cred_display}", marker(3)),
-                            field_style(3),
-                        )),
+                        cred_line,
                         Line::from(Span::styled(
                             format!(
                                 "{}Clear Credential: [{}]",
@@ -1099,17 +1527,46 @@ fn draw_overlay_modal(f: &mut Frame, state: &mut TuiState, compact: bool, area: 
                             Style::default().fg(t.err()),
                         )));
                     }
-                    let p = Paragraph::new(lines)
-                        .wrap(Wrap { trim: false })
-                        .style(Style::default().bg(t.llm_card_bg()).fg(t.fg()))
-                        .block(
-                            Block::default()
-                                .title(" Edit Endpoint ")
-                                .borders(Borders::ALL)
-                                .border_style(Style::default().fg(t.accent()))
-                                .style(modal_surface_style(t)),
-                        );
-                    f.render_widget(p, popup);
+                    let outer = Block::default()
+                        .title(" Edit Endpoint ")
+                        .borders(Borders::ALL)
+                        .border_style(Style::default().fg(t.accent()))
+                        .style(modal_surface_style(t));
+                    let inner = outer.inner(popup);
+                    f.render_widget(outer, popup);
+                    f.render_widget(
+                        Paragraph::new(lines)
+                            .wrap(Wrap { trim: false })
+                            .style(modal_surface_style(t)),
+                        inner,
+                    );
+                    // Position real blinking terminal cursor on active text field
+                    if inner.width > 20 && inner.height > 6 {
+                        let cursor_pos_opt = match *field {
+                            0 => Some((20 + Line::raw(name.as_str()).width() as u16, 2u16)),
+                            1 => Some((20 + Line::raw(base_url.as_str()).width() as u16, 3u16)),
+                            3 => {
+                                let w = if credential_input.is_empty() {
+                                    0
+                                } else {
+                                    Line::raw(cred_display.as_str()).width() as u16
+                                };
+                                Some((20 + w, 5u16))
+                            }
+                            _ => None,
+                        };
+                        if let Some((col_off, row_off)) = cursor_pos_opt {
+                            let cx = inner
+                                .x
+                                .saturating_add(col_off)
+                                .min(inner.right().saturating_sub(1));
+                            let cy = inner
+                                .y
+                                .saturating_add(row_off)
+                                .min(inner.bottom().saturating_sub(1));
+                            f.set_cursor_position((cx, cy));
+                        }
+                    }
                 }
                 EndpointModalMode::ConfirmDelete { id, name } => {
                     let lines = vec![
@@ -1158,21 +1615,31 @@ fn draw_overlay_modal(f: &mut Frame, state: &mut TuiState, compact: bool, area: 
                 .constraints([Constraint::Length(1), Constraint::Min(1)])
                 .split(inner);
 
-            let filter_line = Line::from(vec![
-                Span::styled("Filter: ", Style::default().fg(t.muted())),
-                Span::styled(
-                    if filter.is_empty() {
-                        "(type action name)"
-                    } else {
-                        filter.as_str()
-                    },
-                    Style::default().fg(if filter.is_empty() { t.muted() } else { t.fg() }),
-                ),
-            ]);
+            let caret = blink_caret(state.tick);
+            let filter_line = if filter.is_empty() {
+                Line::from(vec![
+                    Span::styled("Filter: ", Style::default().fg(t.muted())),
+                    Span::styled(caret, Style::default().fg(t.accent())),
+                    Span::styled("(type action name)", Style::default().fg(t.muted())),
+                ])
+            } else {
+                Line::from(vec![
+                    Span::styled("Filter: ", Style::default().fg(t.muted())),
+                    Span::styled(filter.as_str(), Style::default().fg(t.fg())),
+                    Span::styled(caret, Style::default().fg(t.accent())),
+                ])
+            };
             f.render_widget(
                 Paragraph::new(filter_line).style(modal_surface_style(t)),
                 ap_chunks[0],
             );
+            if ap_chunks[0].width > 8 && ap_chunks[0].height > 0 {
+                let cx = ap_chunks[0]
+                    .x
+                    .saturating_add(8 + Line::raw(filter.as_str()).width() as u16)
+                    .min(ap_chunks[0].right().saturating_sub(1));
+                f.set_cursor_position((cx, ap_chunks[0].y));
+            }
 
             let filtered = super::events::filtered_palette_actions(filter);
             let (items, selected): (Vec<ListItem>, Option<usize>) = if filtered.is_empty() {

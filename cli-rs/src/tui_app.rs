@@ -91,6 +91,7 @@ mod tests {
 
         st.submit_text("/model", &tx, &abort);
         assert!(matches!(st.modal, OverlayModal::ModelPicker { .. }));
+        assert!(matches!(rx.try_recv().unwrap(), WorkerCmd::ProbeAllEndpoints));
         st.handle_key(KeyEvent::from(KeyCode::Esc), &tx, &abort);
         assert_eq!(st.modal, OverlayModal::None);
 
@@ -251,8 +252,9 @@ mod tests {
         let mut term_mp = Terminal::new(TestBackend::new(100, 30)).unwrap();
         term_mp.draw(|f| draw_ui(f, &mut st)).unwrap();
         let shown = buffer_text(&term_mp);
-        assert!(shown.contains("[internal-ep-999]"));
-        assert!(shown.contains("* [internal-ep-999]"));
+        assert!(shown.contains("Local Ollama"), "shown={shown}");
+        assert!(shown.contains("* very-long-qwen2.5-coder-32b"), "shown={shown}");
+        assert!(!shown.contains("internal-ep-999"), "raw endpoint ID should be hidden by default");
         // Typing into ModelPicker filters by endpoint/model/provider
         st.handle_key(KeyEvent::from(KeyCode::Char('z')), &tx, &abort);
         st.handle_key(KeyEvent::from(KeyCode::Char('z')), &tx, &abort);
@@ -261,9 +263,10 @@ mod tests {
         assert!(empty_filter.contains("no models match filter"));
         st.handle_key(KeyEvent::from(KeyCode::Backspace), &tx, &abort);
         st.handle_key(KeyEvent::from(KeyCode::Backspace), &tx, &abort);
+        st.handle_key(KeyEvent::from(KeyCode::Tab), &tx, &abort);
         term_mp.draw(|f| draw_ui(f, &mut st)).unwrap();
         let restored = buffer_text(&term_mp);
-        assert!(restored.contains("[internal-ep-999]"));
+        assert!(restored.contains("[id:internal-ep-999]"), "restored={restored}");
 
         let _ = std::fs::remove_dir_all(&ws);
     }

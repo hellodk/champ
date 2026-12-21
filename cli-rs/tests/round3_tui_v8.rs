@@ -176,6 +176,16 @@ fn adaptive_cockpit_rail_overlay_attention_and_inspector() {
         &tx,
         &abort,
     );
+    st.handle_mouse(
+        MouseEvent {
+            kind: MouseEventKind::Up(MouseButton::Left),
+            column: plan_rect.x + 1,
+            row: plan_rect.y,
+            modifiers: KeyModifiers::NONE,
+        },
+        &tx,
+        &abort,
+    );
     assert_eq!(st.active_inspector, ActiveInspector::Plan);
     term.draw(|f| draw_ui(f, &mut st)).unwrap();
     let insp_text = buffer_text(&term);
@@ -297,6 +307,16 @@ fn shift_tab_and_mouse_click_cycle_permission_mode_and_bang_shell_parity() {
     st.handle_mouse(
         MouseEvent {
             kind: MouseEventKind::Down(MouseButton::Left),
+            column: mode_rect.x + 1,
+            row: mode_rect.y,
+            modifiers: KeyModifiers::NONE,
+        },
+        &tx,
+        &abort,
+    );
+    st.handle_mouse(
+        MouseEvent {
+            kind: MouseEventKind::Up(MouseButton::Left),
             column: mode_rect.x + 1,
             row: mode_rect.y,
             modifiers: KeyModifiers::NONE,

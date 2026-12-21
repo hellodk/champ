@@ -277,12 +277,136 @@ pub enum OverlayModal {
     KeybindingsHelp,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub enum EndpointHealthStatus {
+    #[default]
+    Unknown,
+    Checking,
+    Online { latency_ms: u64 },
+    AuthError(String),
+    Offline(String),
+    Disabled,
+}
+
+impl EndpointHealthStatus {
+    pub fn badge(&self) -> String {
+        match self {
+            EndpointHealthStatus::Unknown => "○ Unchecked".into(),
+            EndpointHealthStatus::Checking => "◌ Checking…".into(),
+            EndpointHealthStatus::Online { latency_ms } => format!("● Online ({latency_ms}ms)"),
+            EndpointHealthStatus::AuthError(_) => "● Auth error".into(),
+            EndpointHealthStatus::Offline(_) => "● Offline".into(),
+            EndpointHealthStatus::Disabled => "○ Disabled".into(),
+        }
+    }
+
+    pub fn detail(&self) -> Option<&str> {
+        match self {
+            EndpointHealthStatus::AuthError(msg) | EndpointHealthStatus::Offline(msg) => {
+                Some(msg.as_str())
+            }
+            _ => None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TextSelection {
+    pub start: (u16, u16),
+    pub end: (u16, u16),
+    pub dragging: bool,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ModelChoiceInfo {
     pub display: String,
     pub provider: String,
     pub model: String,
     pub detail_id: String,
+    pub endpoint_name: String,
+    pub base_url: String,
+    pub capabilities: Vec<String>,
+}
+
+impl ModelChoiceInfo {
+    pub fn friendly_endpoint_name(&self) -> &str {
+        if !self.endpoint_name.is_empty() {
+            &self.endpoint_name
+        } else if !self.detail_id.is_empty() {
+            &self.detail_id
+        } else {
+            &self.provider
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub enum ModelPickerRow {
+    GroupHeader {
+        endpoint_id: String,
+        endpoint_name: String,
+        base_url: String,
+        provider: String,
+    },
+    Model {
+        selectable_idx: usize,
+        info: ModelChoiceInfo,
+    },
+    ActionsHeader,
+    AddEndpoint {
+        selectable_idx: usize,
+    },
+    ManageEndpoints {
+        selectable_idx: usize,
+    },
+}
+
+pub fn short_host_from_url(url: &str) -> String {
+    let trimmed = url.trim();
+    let without_scheme = trimmed
+        .strip_prefix("https://")
+        .or_else(|| trimmed.strip_prefix("http://"))
+        .unwrap_or(trimmed);
+    let host_port = without_scheme.split('/').next().unwrap_or(without_scheme);
+    host_port.to_string()
+}
+
+pub fn derive_friendly_endpoint_name(protocol: &str, url: &str) -> String {
+    let host = short_host_from_url(url);
+    let lower = protocol.to_ascii_lowercase();
+    let proto_label = match lower.as_str() {
+        "ollama" => "Ollama",
+        "openai" => "OpenAI",
+        "anthropic" => "Anthropic",
+        "gemini" => "Gemini",
+        "vllm" => "vLLM",
+        "llamacpp" | "llama.cpp" => "llama.cpp",
+        "openrouter" => "OpenRouter",
+        "openai-compatible" | "openai_compatible" => "OpenAI-Compat",
+        other if !other.is_empty() => other,
+        _ => "Endpoint",
+    };
+    if host.is_empty() {
+        proto_label.to_string()
+    } else if host.starts_with("localhost") || host.starts_with("127.0.0.1") {
+        format!("Local {proto_label} ({host})")
+    } else {
+        format!("{proto_label} ({host})")
+    }
+}
+
+pub fn capability_tags(caps: &crate::agent::providers::ModelCapabilities) -> Vec<String> {
+    let mut tags = Vec::new();
+    if caps.supports_tools {
+        tags.push("tools".into());
+    }
+    if caps.supports_vision {
+        tags.push("vision".into());
+    }
+    if caps.supports_reasoning {
+        tags.push("reason".into());
+    }
+    tags
 }
 
 #[derive(Debug, Clone)]
@@ -369,6 +493,10 @@ pub enum WorkerEvent {
     Info(String),
     OnboardProbeResult(Result<OnboardProbeSnapshot, String>),
     OnboardSaved(Result<OnboardSavedInfo, String>),
+    EndpointHealthUpdate {
+        endpoint_id: String,
+        status: EndpointHealthStatus,
+    },
 }
 
 #[derive(Debug, Clone)]
@@ -419,6 +547,7 @@ pub enum WorkerCmd {
         api_key: Option<String>,
         api_key_env: Option<String>,
     },
+    ProbeAllEndpoints,
     Quit,
 }
 
@@ -736,6 +865,11 @@ pub struct TuiState {
     pub mouse_capture_enabled: bool,
     pub logs_scroll: usize,
     pub worker_tx: Option<mpsc::Sender<WorkerCmd>>,
+    pub active_endpoint_id: String,
+    pub endpoint_health: HashMap<String, EndpointHealthStatus>,
+    pub text_selection: Option<TextSelection>,
+    pub last_frame_lines: Vec<String>,
+    pub copy_toast: Option<(String, usize)>,
 }
 
 impl TuiState {
@@ -752,6 +886,9 @@ impl TuiState {
                 provider: m.provider.clone(),
                 model: m.model.clone(),
                 detail_id: m.endpoint_id.clone(),
+                endpoint_name: m.endpoint_name.clone(),
+                base_url: m.base_url.clone(),
+                capabilities: capability_tags(&m.capabilities),
             })
             .collect();
         let current_full = format!("{}/{}", ctx.endpoint.kind.as_str(), ctx.endpoint.model);
@@ -764,6 +901,12 @@ impl TuiState {
                     provider: ctx.endpoint.kind.as_str().to_string(),
                     model: ctx.endpoint.model.clone(),
                     detail_id: ctx.endpoint.id.clone(),
+                    endpoint_name: derive_friendly_endpoint_name(
+                        ctx.endpoint.kind.as_str(),
+                        &ctx.endpoint.base_url,
+                    ),
+                    base_url: ctx.endpoint.base_url.clone(),
+                    capabilities: capability_tags(&ctx.endpoint.capabilities),
                 },
             );
         }
@@ -889,6 +1032,11 @@ impl TuiState {
             mouse_capture_enabled: super::clipboard::mouse_enabled_from_env(),
             logs_scroll: 0,
             worker_tx: None,
+            active_endpoint_id: ctx.endpoint.id.clone(),
+            endpoint_health: HashMap::new(),
+            text_selection: None,
+            last_frame_lines: Vec::new(),
+            copy_toast: None,
         };
         for tool in crate::allowlist::load_tools(workspace) {
             s.persistent_allowed_tools.insert(tool);
@@ -1083,6 +1231,8 @@ impl TuiState {
             .iter()
             .filter(|info| {
                 info.detail_id.to_ascii_lowercase().contains(&q)
+                    || info.endpoint_name.to_ascii_lowercase().contains(&q)
+                    || info.base_url.to_ascii_lowercase().contains(&q)
                     || info.provider.to_ascii_lowercase().contains(&q)
                     || info.model.to_ascii_lowercase().contains(&q)
                     || info.display.to_ascii_lowercase().contains(&q)
@@ -1090,8 +1240,84 @@ impl TuiState {
             .collect()
     }
 
+    pub fn grouped_model_picker_rows(&self, filter: &str) -> Vec<ModelPickerRow> {
+        let filtered = self.filtered_model_infos(filter);
+        let mut group_order: Vec<String> = Vec::new();
+        let mut groups: HashMap<String, Vec<&ModelChoiceInfo>> = HashMap::new();
+        for info in filtered {
+            let key = if !info.detail_id.is_empty() {
+                info.detail_id.clone()
+            } else {
+                format!("provider:{}", info.provider)
+            };
+            if !groups.contains_key(&key) {
+                group_order.push(key.clone());
+            }
+            groups.entry(key).or_default().push(info);
+        }
+
+        let mut rows = Vec::new();
+        let mut selectable_idx = 0usize;
+        for key in group_order {
+            if let Some(items) = groups.get(&key) {
+                if let Some(first) = items.first() {
+                    let friendly = if !first.endpoint_name.is_empty() {
+                        first.endpoint_name.clone()
+                    } else {
+                        derive_friendly_endpoint_name(&first.provider, &first.base_url)
+                    };
+                    rows.push(ModelPickerRow::GroupHeader {
+                        endpoint_id: first.detail_id.clone(),
+                        endpoint_name: friendly,
+                        base_url: first.base_url.clone(),
+                        provider: first.provider.clone(),
+                    });
+                }
+                for info in items {
+                    rows.push(ModelPickerRow::Model {
+                        selectable_idx,
+                        info: (*info).clone(),
+                    });
+                    selectable_idx += 1;
+                }
+            }
+        }
+        rows.push(ModelPickerRow::ActionsHeader);
+        rows.push(ModelPickerRow::AddEndpoint { selectable_idx });
+        selectable_idx += 1;
+        rows.push(ModelPickerRow::ManageEndpoints { selectable_idx });
+        rows
+    }
+
+    pub fn model_picker_selectable_count(&self, filter: &str) -> usize {
+        self.filtered_model_infos(filter).len() + 2
+    }
+
+    pub fn trigger_endpoint_probes(&mut self, cmd_tx: Option<&mpsc::Sender<WorkerCmd>>) {
+        self.refresh_endpoints();
+        for ep in &self.available_endpoints {
+            if !ep.enabled {
+                self.endpoint_health
+                    .insert(ep.id.clone(), EndpointHealthStatus::Disabled);
+            } else if !matches!(
+                self.endpoint_health.get(&ep.id),
+                Some(EndpointHealthStatus::Checking)
+            ) {
+                self.endpoint_health
+                    .insert(ep.id.clone(), EndpointHealthStatus::Checking);
+            }
+        }
+        if let Some(tx) = cmd_tx.or(self.worker_tx.as_ref()) {
+            let _ = tx.send(WorkerCmd::ProbeAllEndpoints);
+        }
+    }
+
     pub fn is_active_model(&self, info: &ModelChoiceInfo) -> bool {
-        info.model == self.model_label && info.provider == self.provider_label
+        if !self.active_endpoint_id.is_empty() && !info.detail_id.is_empty() {
+            info.model == self.model_label && info.detail_id == self.active_endpoint_id
+        } else {
+            info.model == self.model_label && info.provider == self.provider_label
+        }
     }
 
     pub fn refresh_sessions(&mut self) {
@@ -1179,6 +1405,9 @@ impl TuiState {
                 provider: m.provider.clone(),
                 model: m.model.clone(),
                 detail_id: m.endpoint_id.clone(),
+                endpoint_name: m.endpoint_name.clone(),
+                base_url: m.base_url.clone(),
+                capabilities: capability_tags(&m.capabilities),
             })
             .collect();
     }
@@ -1578,10 +1807,11 @@ impl TuiState {
                                 .or(Some("No models discovered".into()));
                             st.step = OnboardingStep::EnterUrl;
                         } else {
+                            let friendly = derive_friendly_endpoint_name(&snap.protocol, &snap.url);
                             st.step = OnboardingStep::SelectModel {
                                 url: snap.url,
                                 protocol: snap.protocol,
-                                endpoint_name: format!("ep_{}", crate::security::random_hex(4)),
+                                endpoint_name: friendly,
                                 models: snap.models,
                                 classified_models: snap.classified_models,
                                 cursor: 0,
@@ -1621,8 +1851,13 @@ impl TuiState {
                             provider: m.provider.clone(),
                             model: m.model.clone(),
                             detail_id: m.endpoint_id.clone(),
+                            endpoint_name: m.endpoint_name.clone(),
+                            base_url: m.base_url.clone(),
+                            capabilities: capability_tags(&m.capabilities),
                         })
                         .collect();
+                    self.refresh_endpoints();
+                    self.trigger_endpoint_probes(None);
                 }
                 Err(e) => {
                     if let OverlayModal::Onboarding(ref mut st) = self.modal {
@@ -1633,6 +1868,25 @@ impl TuiState {
                     }
                 }
             },
+            WorkerEvent::EndpointHealthUpdate {
+                endpoint_id,
+                status,
+            } => {
+                if endpoint_id == self.active_endpoint_id {
+                    match &status {
+                        EndpointHealthStatus::Online { latency_ms } => {
+                            self.doctor_dot = "ok".into();
+                            self.health_latency_ms = Some(*latency_ms);
+                        }
+                        EndpointHealthStatus::AuthError(_) | EndpointHealthStatus::Offline(_) => {
+                            self.doctor_dot = "down".into();
+                            self.health_latency_ms = None;
+                        }
+                        _ => {}
+                    }
+                }
+                self.endpoint_health.insert(endpoint_id, status);
+            }
         }
     }
 }

@@ -361,8 +361,70 @@ impl Drop for TerminalGuard {
             DisableBracketedPaste,
             LeaveAlternateScreen,
             crossterm::terminal::SetTitle(""),
+            crossterm::cursor::SetCursorStyle::DefaultUserShape,
             crossterm::cursor::Show
         );
+    }
+}
+
+fn spawn_probe_all_endpoints(ev_tx: mpsc::Sender<WorkerEvent>) {
+    let Ok(doc) = crate::config_cmd::read_providers_document() else {
+        return;
+    };
+    let Some(arr) = doc.get("endpoints").and_then(|v| v.as_array()).cloned() else {
+        return;
+    };
+    for ep in arr {
+        let Some(id) = ep.get("id").and_then(|v| v.as_str()).map(|s| s.to_string()) else {
+            continue;
+        };
+        let enabled = ep.get("enabled").and_then(|v| v.as_bool()).unwrap_or(true);
+        if !enabled {
+            let _ = ev_tx.send(WorkerEvent::EndpointHealthUpdate {
+                endpoint_id: id,
+                status: super::state::EndpointHealthStatus::Disabled,
+            });
+            continue;
+        }
+        let provider_str = ep
+            .get("provider")
+            .and_then(|v| v.as_str())
+            .unwrap_or("openai-compatible");
+        let kind = crate::agent::providers::ProviderKind::parse(provider_str);
+        let base_url = ep
+            .get("baseUrl")
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| kind.default_base_url())
+            .to_string();
+        let api_key = crate::agent::providers::resolve_credential(&ep, kind);
+        let llm_ep = crate::agent::providers::LlmEndpoint {
+            id: id.clone(),
+            name: String::new(),
+            kind,
+            base_url,
+            api_key,
+            model: String::new(),
+            capabilities: crate::agent::providers::ModelCapabilities::default(),
+        };
+        let tx = ev_tx.clone();
+        std::thread::spawn(move || {
+            let status = match crate::doctor_cmd::probe_llm_health(&llm_ep) {
+                Ok((latency_ms, _)) => super::state::EndpointHealthStatus::Online { latency_ms },
+                Err(reason) => {
+                    let lower = reason.to_ascii_lowercase();
+                    if lower.contains("401") || lower.contains("403") || lower.contains("unauth") {
+                        super::state::EndpointHealthStatus::AuthError(reason)
+                    } else {
+                        super::state::EndpointHealthStatus::Offline(reason)
+                    }
+                }
+            };
+            let _ = tx.send(WorkerEvent::EndpointHealthUpdate {
+                endpoint_id: id,
+                status,
+            });
+        });
     }
 }
 
@@ -1013,6 +1075,9 @@ pub fn run_tui_sync(workspace: &Path, flags: &Flags) -> i32 {
                     let target = format!("{provider}/{model}");
                     let _ = ctx.switch_model(&target);
                 }
+                WorkerCmd::ProbeAllEndpoints => {
+                    spawn_probe_all_endpoints(ev_tx.clone());
+                }
             }
         }
         rt_w.block_on(ctx.shutdown());
@@ -1041,8 +1106,10 @@ pub fn run_tui_sync(workspace: &Path, flags: &Flags) -> i32 {
     let mut last_mouse_capture = state.mouse_capture_enabled;
     let _ = execute!(
         stdout,
-        crossterm::terminal::SetTitle(cockpit_render::format_terminal_title())
+        crossterm::terminal::SetTitle(cockpit_render::format_terminal_title()),
+        crossterm::cursor::SetCursorStyle::BlinkingBar
     );
+    state.trigger_endpoint_probes(Some(&cmd_tx));
     let term_guard = TerminalGuard;
     let prev_hook = Arc::new(std::panic::take_hook());
     let prev_for_panic = Arc::clone(&prev_hook);
@@ -1055,6 +1122,7 @@ pub fn run_tui_sync(workspace: &Path, flags: &Flags) -> i32 {
             DisableBracketedPaste,
             LeaveAlternateScreen,
             crossterm::terminal::SetTitle(""),
+            crossterm::cursor::SetCursorStyle::DefaultUserShape,
             crossterm::cursor::Show
         );
         prev_for_panic(info);
