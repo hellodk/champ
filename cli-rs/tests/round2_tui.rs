@@ -1140,3 +1140,89 @@ async fn grouped_model_picker_health_badges_blinking_cursor_hover_and_drag_selec
 
     let _ = std::fs::remove_dir_all(&ws);
 }
+
+#[tokio::test]
+async fn doctor_expands_tabs_active_health_never_fakes_healthy_and_hf_paths_clean() {
+    use champ_cli_rs::tui::render::expand_tabs_for_tui;
+    use champ_cli_rs::tui::state::{
+        format_model_display_name, EndpointHealthStatus, WorkerEvent,
+    };
+
+    // 1. HuggingFace snapshot path cleanup & leading slash stripping
+    assert_eq!(
+        format_model_display_name(
+            "/Users/dk/.cache/huggingface/hub/models--mlx-community--Qwen2.5-0.5B-Instruct-4bit/snapshots/a5339a4131f135d0"
+        ),
+        "mlx-community/Qwen2.5-0.5B-Instruct-4bit"
+    );
+    assert_eq!(format_model_display_name("/custom/model"), "custom/model");
+
+    // 2. Tab expansion removes all \t characters for TUI rendering
+    let expanded = expand_tabs_for_tui("ok\tyaml\tconfig.yaml parses cleanly\nFAIL\tllm_http\tdown");
+    assert!(!expanded.contains('\t'), "expanded={expanded}");
+    assert!(expanded.contains("ok    yaml           config.yaml parses cleanly"));
+
+    let ws = temp_ws("tui-doctor-health-fix");
+    let mut st = make_state(&ws).await;
+    let (tx, rx) = mpsc::channel();
+    st.worker_tx = Some(tx.clone());
+
+    // 3. Initial state starts as checking (not falsely Healthy before probe)
+    assert_eq!(st.doctor_dot, "checking");
+
+    // 4. Switching to an unprobed endpoint shows Checking, NOT Healthy
+    st.apply_worker_event(WorkerEvent::ActiveEndpointChanged {
+        endpoint_id: "ep_remote_mlx".into(),
+    });
+    st.apply_worker_event(WorkerEvent::SlashFinished {
+        provider: "openai-compatible".into(),
+        model: "/Users/dk/.cache/huggingface/hub/models--mlx-community--Qwen3.5-4B-MLX-4bit/snapshots/abc123".into(),
+        context_window: 128_000,
+        tokens_est: 50,
+        mode_label: "supervised".into(),
+        route_label: String::new(),
+    });
+    assert_eq!(st.doctor_dot, "checking");
+
+    let mut term = Terminal::new(TestBackend::new(110, 26)).unwrap();
+    term.draw(|f| draw_ui(f, &mut st)).unwrap();
+    let buf = buffer_text(&term);
+    assert!(buf.contains("◌ Checking…"), "buf={buf}");
+    assert!(!buf.contains("● Healthy"), "must not show Healthy before probe: {buf}");
+    assert!(
+        buf.contains("mlx-community/Qwen3.5-4B-MLX-4bit"),
+        "composer should show clean HF model name without openai-compatible/ prefix: {buf}"
+    );
+
+    // 5. Probe failure flips status to Down; probe success flips to Healthy (ms)
+    st.apply_worker_event(WorkerEvent::EndpointHealthUpdate {
+        endpoint_id: "ep_remote_mlx".into(),
+        status: EndpointHealthStatus::Offline("connection refused".into()),
+    });
+    assert_eq!(st.doctor_dot, "down");
+
+    st.apply_worker_event(WorkerEvent::EndpointHealthUpdate {
+        endpoint_id: "ep_remote_mlx".into(),
+        status: EndpointHealthStatus::Online { latency_ms: 22 },
+    });
+    assert_eq!(st.doctor_dot, "ok");
+    assert_eq!(st.health_latency_ms, Some(22));
+
+    // 6. open_doctor_modal dispatches WorkerCmd::RunDoctor and DoctorReport with \t renders cleanly
+    st.open_doctor_modal();
+    assert!(matches!(rx.try_recv().unwrap(), WorkerCmd::RunDoctor));
+    st.apply_worker_event(WorkerEvent::DoctorReport {
+        ok: false,
+        llm_ok: false,
+        latency_ms: None,
+        endpoint_id: "ep_remote_mlx".into(),
+        report: "Champ Doctor (native)\nok\tyaml\tconfig.yaml parses cleanly\nFAIL\tllm_http\thttp://192.168.1.64:8030 — connection refused".into(),
+    });
+    assert_eq!(st.doctor_dot, "down");
+    term.draw(|f| draw_ui(f, &mut st)).unwrap();
+    let doc_buf = buffer_text(&term);
+    assert!(!doc_buf.contains('\t'), "doctor modal must never emit raw tabs");
+    assert!(doc_buf.contains("192.168.1.64:8030"), "buf={doc_buf}");
+
+    let _ = std::fs::remove_dir_all(&ws);
+}

@@ -11,27 +11,51 @@ use crate::index_search::{embeddings_url, resolve_embedding_endpoint};
 const MIN_OPENSSH_VERSION: (u32, u32) = (8, 4);
 
 pub fn run_doctor(workspace: &Path) -> (i32, String, String) {
+    run_doctor_for_endpoint(workspace, None).0
+}
+
+/// Run Champ Doctor, optionally probing the caller's active in-session `LlmEndpoint`
+/// instead of only the saved default assignment. Returns `((exit_code, stdout, stderr), llm_ok, llm_latency_ms)`.
+pub fn run_doctor_for_endpoint(
+    workspace: &Path,
+    active_ep: Option<&LlmEndpoint>,
+) -> ((i32, String, String), bool, Option<u64>) {
     let mut out = String::from("Champ Doctor (native)\n===================\n");
     let mut ok = true;
+    let mut llm_ok = false;
+    let mut llm_latency_ms = None;
     let (_, cfg_out, _) = config_cmd::run_config(workspace, ConfigCommand::Doctor);
     out.push_str(&cfg_out);
     if cfg_out.contains("FAIL") {
         ok = false;
     }
-    let ep = crate::agent::llm::resolve_endpoint();
+    let ep = match active_ep {
+        Some(e) => Ok(e.clone()),
+        None => crate::agent::llm::resolve_endpoint(),
+    };
     match ep {
         Ok(e) => {
-            out.push_str(&format!("ok\tllm\t{} / {}\n", e.base_url, e.model));
+            let source = if active_ep.is_some() { " (active)" } else { "" };
+            let ep_label = if !e.name.is_empty() {
+                format!("{} · {}", e.name, e.base_url)
+            } else {
+                e.base_url.clone()
+            };
+            out.push_str(&format!("ok\tllm\t{ep_label} / {}{source}\n", e.model));
             match probe_llm_health(&e) {
-                Ok((ms, detail)) => out.push_str(&format!(
-                    "ok\tllm_http\t{} reachable ({ms}ms{})\n",
-                    e.base_url,
-                    if detail.is_empty() {
-                        String::new()
-                    } else {
-                        format!(", {detail}")
-                    }
-                )),
+                Ok((ms, detail)) => {
+                    llm_ok = true;
+                    llm_latency_ms = Some(ms);
+                    out.push_str(&format!(
+                        "ok\tllm_http\t{} reachable ({ms}ms{})\n",
+                        e.base_url,
+                        if detail.is_empty() {
+                            String::new()
+                        } else {
+                            format!(", {detail}")
+                        }
+                    ));
+                }
                 Err(reason) => {
                     ok = false;
                     out.push_str(&format!(
@@ -133,7 +157,7 @@ pub fn run_doctor(workspace: &Path) -> (i32, String, String) {
     } else {
         out.push_str("ok\tintegrations\tJira not configured (optional)\n");
     }
-    (if ok { 0 } else { 1 }, out, String::new())
+    ((if ok { 0 } else { 1 }, out, String::new()), llm_ok, llm_latency_ms)
 }
 
 pub fn probe_llm_health(ep: &LlmEndpoint) -> Result<(u64, String), String> {
