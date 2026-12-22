@@ -192,10 +192,14 @@ impl TurnHooks {
     }
 }
 
-fn advance_turn_phase(sm: &mut turn_state::TurnStateMachine, next: turn_state::TurnPhase) {
-    if let Err(err) = sm.transition(next) {
-        crate::diag_log::log_warn("turn_state", &err);
-    }
+fn advance_turn_phase(
+    sm: &mut turn_state::TurnStateMachine,
+    next: turn_state::TurnPhase,
+) -> Result<(), String> {
+    sm.transition(next).map_err(|err| {
+        crate::diag_log::log_error("turn_state", &err);
+        format!("turn-state lifecycle violation: {err}")
+    })
 }
 
 fn find_tool_spec<'a>(specs: &'a [Value], name: &str) -> Option<&'a Value> {
@@ -788,16 +792,16 @@ pub async fn run_loop_with_ctx(
 
     for iter in 0..max_iter {
         if hooks.is_cancelled() {
-            advance_turn_phase(&mut turn_sm, turn_state::TurnPhase::Cancelled);
+            advance_turn_phase(&mut turn_sm, turn_state::TurnPhase::Cancelled)?;
             return Ok(("".into(), "cancelled"));
         }
 
-        advance_turn_phase(&mut turn_sm, turn_state::TurnPhase::CompactingContext);
+        advance_turn_phase(&mut turn_sm, turn_state::TurnPhase::CompactingContext)?;
         let _compact_report = ctx.compact(false).await;
         advance_turn_phase(
             &mut turn_sm,
             turn_state::TurnPhase::StreamingModel { attempt: 1 },
-        );
+        )?;
         let ep = ctx.endpoint.clone();
         crate::routing_state::record_coding_turn(
             &ep.id,
@@ -835,14 +839,14 @@ pub async fn run_loop_with_ctx(
             {
                 Ok(r) => r,
                 Err(e) if e == "aborted" => {
-                    advance_turn_phase(&mut turn_sm, turn_state::TurnPhase::Cancelled);
+                    advance_turn_phase(&mut turn_sm, turn_state::TurnPhase::Cancelled)?;
                     return Ok(("".into(), "cancelled"));
                 }
                 Err(e) => {
                     advance_turn_phase(
                         &mut turn_sm,
                         turn_state::TurnPhase::Failed { reason: e.clone() },
-                    );
+                    )?;
                     if let Some(sink) = jsonl.as_mut() {
                         let _ = sink.error(&e);
                     }
@@ -925,7 +929,7 @@ pub async fn run_loop_with_ctx(
                     turn_state::TurnPhase::Failed {
                         reason: reason.clone(),
                     },
-                );
+                )?;
                 return Err(reason);
             }
             if let Some(sink) = jsonl.as_mut() {
@@ -957,7 +961,7 @@ pub async fn run_loop_with_ctx(
                     )
                     .await;
                     if hooks.is_cancelled() {
-                        advance_turn_phase(&mut turn_sm, turn_state::TurnPhase::Cancelled);
+                        advance_turn_phase(&mut turn_sm, turn_state::TurnPhase::Cancelled)?;
                         return Ok(("".into(), "cancelled"));
                     }
                     let outcome = if vr.passed {
@@ -1035,7 +1039,7 @@ pub async fn run_loop_with_ctx(
                             turn_state::TurnPhase::Failed {
                                 reason: failure_reason.clone(),
                             },
-                        );
+                        )?;
                         return Err(failure_reason);
                     }
                 }
@@ -1051,7 +1055,7 @@ pub async fn run_loop_with_ctx(
                 ctx.pending_edits.clear();
             }
             let _ = run_lifecycle_hooks(HookEvent::Stop, ctx.session_id.as_deref(), None, &ctx.workspace).await;
-            advance_turn_phase(&mut turn_sm, turn_state::TurnPhase::Completed);
+            advance_turn_phase(&mut turn_sm, turn_state::TurnPhase::Completed)?;
             return Ok((resp.content, "success"));
         }
 
@@ -1059,7 +1063,7 @@ pub async fn run_loop_with_ctx(
             println!();
         }
 
-        advance_turn_phase(&mut turn_sm, turn_state::TurnPhase::ValidatingToolCalls);
+        advance_turn_phase(&mut turn_sm, turn_state::TurnPhase::ValidatingToolCalls)?;
         let mut seen_in_batch = std::collections::HashSet::new();
         let parsed_calls: Vec<(String, String, Result<Value, String>)> = resp
             .tool_calls
@@ -1110,7 +1114,7 @@ pub async fn run_loop_with_ctx(
                 turn_state::TurnPhase::AwaitingApproval {
                     pending_ids: pending_approval_ids,
                 },
-            );
+            )?;
         }
 
         if let Some(sid) = ctx.session_id.as_deref() {
@@ -1162,7 +1166,7 @@ pub async fn run_loop_with_ctx(
             turn_state::TurnPhase::ExecutingTools {
                 batch_id: format!("iter-{iter}"),
             },
-        );
+        )?;
         let (results, was_aborted) = execute_tool_batch(ctx, &parsed_calls, headless, hooks).await;
         let out_budget =
             tools::tool_output_budget_for_context(Some(ctx.endpoint.capabilities.context_window));
@@ -1221,7 +1225,7 @@ pub async fn run_loop_with_ctx(
             }));
         }
         if was_aborted {
-            advance_turn_phase(&mut turn_sm, turn_state::TurnPhase::Cancelled);
+            advance_turn_phase(&mut turn_sm, turn_state::TurnPhase::Cancelled)?;
             return Ok(("".into(), "cancelled"));
         }
     }
@@ -1245,7 +1249,7 @@ pub async fn run_loop_with_ctx(
         turn_state::TurnPhase::Failed {
             reason: "max iterations reached".into(),
         },
-    );
+    )?;
     Err("max iterations reached".into())
 }
 
@@ -2783,5 +2787,27 @@ while True:
         ctx.shutdown().await;
         let _ = srv.await;
         let _ = std::fs::remove_dir_all(&ws);
+    }
+
+    #[test]
+    fn invalid_turn_state_transition_fails_runtime() {
+        let mut sm = turn_state::TurnStateMachine::new("turn-strict-1");
+        let err = advance_turn_phase(
+            &mut sm,
+            turn_state::TurnPhase::ExecutingTools {
+                batch_id: "b1".into(),
+            },
+        )
+        .expect_err("jumping from PreparingContext straight to ExecutingTools must fail");
+        assert!(err.contains("turn-state lifecycle violation"), "got: {err}");
+
+        advance_turn_phase(&mut sm, turn_state::TurnPhase::StreamingModel { attempt: 1 }).unwrap();
+        advance_turn_phase(&mut sm, turn_state::TurnPhase::Completed).unwrap();
+        let term_err = advance_turn_phase(
+            &mut sm,
+            turn_state::TurnPhase::StreamingModel { attempt: 2 },
+        )
+        .expect_err("leaving terminal Completed state must fail");
+        assert!(term_err.contains("terminal phase"), "got: {term_err}");
     }
 }
