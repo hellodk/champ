@@ -2291,23 +2291,43 @@ mod tests {
     }
 
     async fn spawn_mock_openai_sse_server(responses: Vec<String>) -> (String, tokio::task::JoinHandle<()>) {
-        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use bytes::Bytes;
+        use http_body_util::{BodyExt, Full};
+        use hyper::server::conn::http1;
+        use hyper::service::service_fn;
+        use hyper::{Request, Response, StatusCode};
+        use hyper_util::rt::TokioIo;
+
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let handle = tokio::spawn(async move {
             for body in responses {
-                let Ok((mut stream, _)) = listener.accept().await else {
+                let Ok((stream, _)) = listener.accept().await else {
                     break;
                 };
-                let mut buf = vec![0u8; 65536];
-                let _ = stream.read(&mut buf).await;
-                let resp = format!(
-                    "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
-                    body.len(),
-                    body
-                );
-                let _ = stream.write_all(resp.as_bytes()).await;
-                let _ = stream.shutdown().await;
+                let io = TokioIo::new(stream);
+                let body_cell = std::sync::Arc::new(std::sync::Mutex::new(Some(body)));
+                let svc = service_fn(move |req: Request<hyper::body::Incoming>| {
+                    let body_cell = std::sync::Arc::clone(&body_cell);
+                    async move {
+                        // Drain the full request body before replying so Windows sockets
+                        // do not send TCP RST on close with unread kernel buffer data.
+                        let _ = req.collect().await;
+                        let payload = body_cell.lock().unwrap().take().unwrap_or_default();
+                        Ok::<_, std::convert::Infallible>(
+                            Response::builder()
+                                .status(StatusCode::OK)
+                                .header("Content-Type", "text/event-stream")
+                                .header("Connection", "close")
+                                .body(Full::new(Bytes::from(payload)))
+                                .unwrap(),
+                        )
+                    }
+                });
+                let _ = http1::Builder::new()
+                    .keep_alive(false)
+                    .serve_connection(io, svc)
+                    .await;
             }
         });
         (format!("http://{addr}/v1"), handle)
@@ -2352,7 +2372,11 @@ mod tests {
     }
 
     #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
     async fn dedup_and_schema_validation_block_invalid_and_duplicate_tool_calls() {
+        let _env_guard = crate::security::TEST_ENV_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         let ws = std::env::temp_dir().join(format!("champ-agent-dedup-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&ws);
         std::fs::create_dir_all(&ws).unwrap();
@@ -2433,6 +2457,23 @@ mod tests {
         let _ = std::fs::remove_dir_all(&ws);
         std::fs::create_dir_all(&ws).unwrap();
 
+        struct EnvRestore {
+            key: &'static str,
+            prev: Option<String>,
+        }
+        impl Drop for EnvRestore {
+            fn drop(&mut self) {
+                if let Some(ref v) = self.prev {
+                    std::env::set_var(self.key, v);
+                } else {
+                    std::env::remove_var(self.key);
+                }
+            }
+        }
+        let _verify_env = EnvRestore {
+            key: "CHAMP_VERIFY_AFTER_EDIT",
+            prev: std::env::var("CHAMP_VERIFY_AFTER_EDIT").ok(),
+        };
         #[cfg(windows)]
         let check_cmd = r#"findstr /C:"GOOD" state.txt >nul"#;
         #[cfg(not(windows))]
@@ -2489,7 +2530,7 @@ mod tests {
         .await;
         ctx_b.shutdown().await;
         let _ = srv_b.await;
-        std::env::remove_var("CHAMP_VERIFY_AFTER_EDIT");
+        drop(_verify_env);
 
         let err_b = res_b.expect_err("failed verification must not produce success");
         assert!(err_b.contains("Automatic post-edit verification failed"), "got: {err_b}");
