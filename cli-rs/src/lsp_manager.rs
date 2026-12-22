@@ -249,7 +249,10 @@ pub fn language_id_for_path(rel_path: &str) -> &'static str {
 
 pub fn find_project_root(workspace: &Path, file_path: &Path, patterns: &[String]) -> PathBuf {
     let ws = workspace.canonicalize().unwrap_or_else(|_| workspace.to_path_buf());
-    let mut cur = file_path.parent().unwrap_or(&ws).to_path_buf();
+    let file_parent = file_path.parent().unwrap_or(&ws);
+    let mut cur = file_parent
+        .canonicalize()
+        .unwrap_or_else(|_| file_parent.to_path_buf());
     while cur.starts_with(&ws) {
         if patterns.iter().any(|pat| cur.join(pat).exists()) {
             return cur;
