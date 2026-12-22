@@ -333,4 +333,64 @@ mod tests {
         assert!(abort.load(Ordering::SeqCst));
         let _ = std::fs::remove_dir_all(&ws);
     }
+
+    #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
+    async fn no_color_suppresses_colors_across_entire_tui_frame() {
+        use ratatui::style::Color;
+
+        let _env_guard = crate::security::TEST_ENV_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        struct EnvRestore(Option<std::ffi::OsString>);
+        impl Drop for EnvRestore {
+            fn drop(&mut self) {
+                if let Some(ref v) = self.0 {
+                    std::env::set_var("NO_COLOR", v);
+                } else {
+                    std::env::remove_var("NO_COLOR");
+                }
+            }
+        }
+        let _nc = EnvRestore(std::env::var_os("NO_COLOR"));
+        std::env::set_var("NO_COLOR", "1");
+
+        let ws = std::env::temp_dir().join(format!("champ-tui-nocolor-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&ws);
+        std::fs::create_dir_all(&ws).unwrap();
+        let ep = crate::agent::llm::LlmEndpoint {
+            id: "ep".into(),
+            name: "Ollama".into(),
+            kind: ProviderKind::Ollama,
+            base_url: "http://127.0.0.1:11434".into(),
+            model: "llama3.2".into(),
+            api_key: None,
+            capabilities: detect_capabilities(ProviderKind::Ollama, "llama3.2", None),
+        };
+        let ctx = AgentRuntimeContext::new(&ws, ep, false, false).await;
+        let mut st = TuiState::new(&ws, &ctx, TuiTheme::Dark);
+        st.changed_files.push("src/lib.rs".into());
+        st.copy_toast = Some(("Copied".into(), st.tick));
+
+        let mut term = Terminal::new(ratatui::backend::TestBackend::new(120, 36)).unwrap();
+        term.draw(|f| draw_ui(f, &mut st)).unwrap();
+        for cell in &term.backend().buffer().content {
+            assert_eq!(cell.fg, Color::Reset, "fg color leaked under NO_COLOR");
+            assert_eq!(cell.bg, Color::Reset, "bg color leaked under NO_COLOR");
+        }
+
+        // Also verify blocking overlays/modals strip all colors.
+        st.show_keybindings = true;
+        term.draw(|f| draw_ui(f, &mut st)).unwrap();
+        for cell in &term.backend().buffer().content {
+            assert_eq!(cell.fg, Color::Reset, "modal fg color leaked under NO_COLOR");
+            assert_eq!(cell.bg, Color::Reset, "modal bg color leaked under NO_COLOR");
+        }
+
+        assert_eq!(
+            crate::tui::theme::ThemeTokens::for_theme(TuiTheme::Dark),
+            crate::tui::theme::ThemeTokens::monochrome()
+        );
+        let _ = std::fs::remove_dir_all(&ws);
+    }
 }

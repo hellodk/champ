@@ -291,7 +291,21 @@ pub fn context_rail_lines<'a>(state: &TuiState) -> Vec<Line<'a>> {
     lines
 }
 
+pub fn strip_buffer_colors(buf: &mut ratatui::buffer::Buffer) {
+    for cell in &mut buf.content {
+        cell.set_fg(ratatui::style::Color::Reset);
+        cell.set_bg(ratatui::style::Color::Reset);
+    }
+}
+
 pub fn draw_ui(f: &mut Frame, state: &mut TuiState) {
+    draw_ui_inner(f, state);
+    if super::animations::no_color_enabled() {
+        strip_buffer_colors(f.buffer_mut());
+    }
+}
+
+fn draw_ui_inner(f: &mut Frame, state: &mut TuiState) {
     super::cockpit_render::draw_v8_layout(f, state);
     let t = state.theme;
     let area = f.area();

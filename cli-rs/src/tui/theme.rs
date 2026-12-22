@@ -55,7 +55,26 @@ impl ThemeTokens {
         }
     }
 
-    pub const fn for_theme(theme: TuiTheme) -> Self {
+    pub const fn monochrome() -> Self {
+        Self {
+            bg: Color::Reset,
+            card_bg: Color::Reset,
+            fg_primary: Color::Reset,
+            fg_secondary: Color::Reset,
+            border: Color::Reset,
+            accent: Color::Reset,
+            success: Color::Reset,
+            warning: Color::Reset,
+            error: Color::Reset,
+            diff_add_bg: Color::Reset,
+            diff_del_bg: Color::Reset,
+        }
+    }
+
+    pub fn for_theme(theme: TuiTheme) -> Self {
+        if super::animations::no_color_enabled() {
+            return Self::monochrome();
+        }
         match theme {
             TuiTheme::Light => Self::light(),
             TuiTheme::Dark => Self::dark(),
