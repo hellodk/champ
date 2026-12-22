@@ -9,6 +9,11 @@ out/
 .champ/team-runs/
 .champ/memory.json
 .champ/tool-outputs/
+.champ/audit.jsonl
+.champ/.audit.lock
+.champ/sessions.db
+.champ/sessions.db-wal
+.champ/sessions.db-shm
 # Config lives only in ~/.champ/config.yaml (#126) — never commit a workspace copy.
 .champ/config.yaml
 .superpowers/
