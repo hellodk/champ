@@ -419,6 +419,7 @@ struct DocSyncState {
     synced_gen: u64,
     pending_publishes: u32,
     sync_in_progress: bool,
+    coalesced_fallback: Option<(String, Vec<Value>, tokio::time::Instant)>,
 }
 
 #[derive(Clone, Default)]
@@ -428,6 +429,8 @@ struct DiagnosticRecord {
     published_seq: u64,
     published_at_gen: u64,
     stale: bool,
+    versionless: bool,
+    received_at: Option<tokio::time::Instant>,
 }
 
 #[derive(Default)]
@@ -454,6 +457,7 @@ struct LspSession {
     diag_state: Arc<Mutex<SessionDocDiagState>>,
     diag_rx: watch::Receiver<u64>,
     sync_lock: Mutex<()>,
+    supports_pull_diagnostics: AtomicBool,
     alive: Arc<AtomicBool>,
     _reader_task: tokio::task::JoinHandle<()>,
 }
@@ -564,6 +568,7 @@ impl LspSession {
                                 let mut state = diag_bg.lock().await;
                                 let mut accept = true;
                                 let mut current_gen = 0u64;
+                                let mut is_versionless = pub_version.is_none();
                                 if let Some(doc) = state.docs.get_mut(&key) {
                                     current_gen = doc.synced_gen;
                                     match pub_version {
@@ -572,6 +577,8 @@ impl LspSession {
                                         }
                                         Some(_) => {
                                             doc.pending_publishes = 0;
+                                            doc.coalesced_fallback = None;
+                                            is_versionless = false;
                                         }
                                         None => {
                                             if doc.sync_in_progress {
@@ -581,9 +588,15 @@ impl LspSession {
                                                 accept = false;
                                             } else if doc.pending_publishes > 1 {
                                                 doc.pending_publishes -= 1;
+                                                doc.coalesced_fallback = Some((
+                                                    uri.to_string(),
+                                                    diags.clone(),
+                                                    tokio::time::Instant::now(),
+                                                ));
                                                 accept = false;
                                             } else {
                                                 doc.pending_publishes = 0;
+                                                doc.coalesced_fallback = None;
                                             }
                                         }
                                     }
@@ -595,6 +608,8 @@ impl LspSession {
                                     entry.published_seq += 1;
                                     entry.published_at_gen = current_gen;
                                     entry.stale = false;
+                                    entry.versionless = is_versionless;
+                                    entry.received_at = Some(tokio::time::Instant::now());
                                     should_notify = true;
                                 }
                             }
@@ -621,12 +636,13 @@ impl LspSession {
             diag_state,
             diag_rx,
             sync_lock: Mutex::new(()),
+            supports_pull_diagnostics: AtomicBool::new(false),
             alive,
             _reader_task: reader_task,
         });
 
         let root_uri = path_to_uri(&root);
-        if let Err(e) = sess
+        let init_res = match sess
             .request_with_cancel(
                 "initialize",
                 json!({
@@ -635,6 +651,7 @@ impl LspSession {
                     "capabilities": {
                         "textDocument": {
                             "publishDiagnostics": {},
+                            "diagnostic": {},
                             "hover": { "contentFormat": ["markdown", "plaintext"] },
                             "definition": {},
                             "references": {},
@@ -647,8 +664,18 @@ impl LspSession {
             )
             .await
         {
-            sess.terminate().await;
-            return Err(e);
+            Ok(v) => v,
+            Err(e) => {
+                sess.terminate().await;
+                return Err(e);
+            }
+        };
+        if init_res
+            .get("capabilities")
+            .and_then(|c| c.get("diagnosticProvider"))
+            .is_some_and(|v| !v.is_null() && *v != Value::Bool(false))
+        {
+            sess.supports_pull_diagnostics.store(true, Ordering::SeqCst);
         }
         if let Err(e) = sess.notify("initialized", json!({})).await {
             sess.terminate().await;
@@ -803,6 +830,7 @@ impl LspSession {
                     synced_gen: gen,
                     pending_publishes: next_pending,
                     sync_in_progress: true,
+                    coalesced_fallback: None,
                 },
             );
             let entry = state.diagnostics.entry(key.clone()).or_default();
@@ -874,6 +902,83 @@ impl LspSession {
         })
     }
 
+    async fn pull_document_diagnostics(
+        &self,
+        key: &str,
+        uri: &str,
+        synced_gen: u64,
+        cancel: Option<&crate::cancel::CancelHandle>,
+    ) -> Result<Option<(String, Vec<Value>)>, String> {
+        if !self.supports_pull_diagnostics.load(Ordering::SeqCst) {
+            return Ok(None);
+        }
+        let resp = match self
+            .request_with_cancel(
+                "textDocument/diagnostic",
+                json!({ "textDocument": { "uri": uri } }),
+                cancel,
+            )
+            .await
+        {
+            Ok(v) => v,
+            Err(e) if cancel.is_some_and(|c| c.is_cancelled()) => return Err(e),
+            Err(_) => return Ok(None),
+        };
+        let Some(items) = resp.get("items").and_then(|v| v.as_array()).cloned() else {
+            return Ok(None);
+        };
+        let mut state = self.diag_state.lock().await;
+        if let Some(doc) = state.docs.get_mut(key) {
+            doc.pending_publishes = 0;
+            doc.coalesced_fallback = None;
+        }
+        let entry = state.diagnostics.entry(key.to_string()).or_default();
+        entry.uri = uri.to_string();
+        entry.diagnostics = items.clone();
+        entry.published_seq += 1;
+        entry.published_at_gen = synced_gen;
+        entry.stale = false;
+        entry.versionless = false;
+        entry.received_at = Some(tokio::time::Instant::now());
+        Ok(Some((uri.to_string(), items)))
+    }
+
+    async fn maybe_promote_coalesced(
+        &self,
+        key: &str,
+        synced_gen: u64,
+        settle: Duration,
+    ) -> bool {
+        let mut state = self.diag_state.lock().await;
+        let promoted = if let Some(doc) = state.docs.get_mut(key) {
+            if let Some((_, _, received_at)) = &doc.coalesced_fallback {
+                if received_at.elapsed() >= settle {
+                    doc.pending_publishes = 0;
+                    doc.coalesced_fallback.take()
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        if let Some((uri, diags, received_at)) = promoted {
+            let entry = state.diagnostics.entry(key.to_string()).or_default();
+            entry.uri = uri;
+            entry.diagnostics = diags;
+            entry.published_seq += 1;
+            entry.published_at_gen = synced_gen;
+            entry.stale = false;
+            entry.versionless = true;
+            entry.received_at = Some(received_at);
+            true
+        } else {
+            false
+        }
+    }
+
     async fn diagnostics_snapshot(
         &self,
         key: &str,
@@ -890,6 +995,25 @@ impl LspSession {
             (fresh, uri, entry.diagnostics.clone())
         } else {
             (false, key.to_string(), Vec::new())
+        }
+    }
+
+    async fn needs_versionless_settle(&self, key: &str, settle: Duration) -> Option<Duration> {
+        let state = self.diag_state.lock().await;
+        let doc = state.docs.get(key)?;
+        if doc.version <= 1 {
+            return None;
+        }
+        let entry = state.diagnostics.get(key)?;
+        if !entry.versionless {
+            return None;
+        }
+        let received = entry.received_at?;
+        let elapsed = received.elapsed();
+        if elapsed < settle {
+            Some(settle - elapsed)
+        } else {
+            None
         }
     }
 }
@@ -1146,9 +1270,6 @@ impl LspManager {
             ".next",
             "coverage",
         ];
-        const MAX_SCAN_ENTRIES: usize = 20_000;
-        const MAX_WORKSPACE_FILES_PER_SERVER: usize = 500;
-        const MAX_SCAN_DEPTH: usize = 16;
 
         let ws_canon = self
             .workspace
@@ -1156,11 +1277,9 @@ impl LspManager {
             .unwrap_or_else(|_| self.workspace.clone());
         let mut grouped: HashMap<SessionKey, WorkspaceTarget> = HashMap::new();
         let mut order: Vec<SessionKey> = Vec::new();
-        let mut seen_entries = 0usize;
-        let mut truncated_files = 0usize;
+        let truncated_files = 0usize;
 
         let walker = WalkDir::new(&ws_canon)
-            .max_depth(MAX_SCAN_DEPTH)
             .into_iter()
             .filter_entry(|entry| {
                 if entry.depth() == 0 {
@@ -1174,11 +1293,6 @@ impl LspManager {
             });
 
         for entry in walker.flatten() {
-            seen_entries += 1;
-            if seen_entries > MAX_SCAN_ENTRIES {
-                truncated_files = truncated_files.saturating_add(1);
-                break;
-            }
             if !entry.file_type().is_file() {
                 continue;
             }
@@ -1198,11 +1312,7 @@ impl LspManager {
                         files: Vec::new(),
                     }
                 });
-                if bucket.files.len() < MAX_WORKSPACE_FILES_PER_SERVER {
-                    bucket.files.push((abs, rel));
-                } else {
-                    truncated_files = truncated_files.saturating_add(1);
-                }
+                bucket.files.push((abs, rel));
             }
         }
 
@@ -1407,17 +1517,65 @@ impl LspManager {
                 if let Some(rel) = path_opt {
                     let (sess, abs, _) = self.session_for_file(rel, cancel).await?;
                     let sync = sess.sync_document(&abs, rel).await?;
+                    if let Some((uri, list)) = sess
+                        .pull_document_diagnostics(&sync.key, &sync.uri, sync.synced_gen, cancel)
+                        .await?
+                    {
+                        return Ok(format_diagnostics(
+                            &self.workspace,
+                            &[(uri, list)],
+                            sev_filter,
+                        ));
+                    }
                     let mut rx = sess.diag_rx.clone();
                     let quick_deadline = tokio::time::Instant::now()
                         + Duration::from_millis(DIAGNOSTICS_QUICK_WAIT_MS);
+                    const VERSIONLESS_SETTLE: Duration = Duration::from_millis(180);
+                    const COALESCED_SETTLE: Duration = Duration::from_millis(400);
                     loop {
                         if cancel.is_some_and(|c| c.is_cancelled()) {
                             return Err("LSP request cancelled".into());
                         }
                         rx.borrow_and_update();
+                        let _ = sess
+                            .maybe_promote_coalesced(&sync.key, sync.synced_gen, COALESCED_SETTLE)
+                            .await;
                         let (fresh, uri, list) =
                             sess.diagnostics_snapshot(&sync.key, sync.synced_gen).await;
                         if fresh {
+                            if let Some(rem) = sess
+                                .needs_versionless_settle(&sync.key, VERSIONLESS_SETTLE)
+                                .await
+                            {
+                                let settle_until =
+                                    (tokio::time::Instant::now() + rem).min(quick_deadline);
+                                if settle_until > tokio::time::Instant::now() {
+                                    tokio::select! {
+                                        biased;
+                                        _ = async {
+                                            match cancel {
+                                                Some(c) => c.cancelled().await,
+                                                None => std::future::pending::<()>().await,
+                                            }
+                                        } => {
+                                            return Err("LSP request cancelled".into());
+                                        }
+                                        _ = rx.changed() => {
+                                            continue;
+                                        }
+                                        _ = tokio::time::sleep_until(settle_until) => {
+                                            let (_, u2, l2) = sess
+                                                .diagnostics_snapshot(&sync.key, sync.synced_gen)
+                                                .await;
+                                            return Ok(format_diagnostics(
+                                                &self.workspace,
+                                                &[(u2, l2)],
+                                                sev_filter,
+                                            ));
+                                        }
+                                    }
+                                }
+                            }
                             return Ok(format_diagnostics(
                                 &self.workspace,
                                 &[(uri, list)],
@@ -1429,6 +1587,8 @@ impl LspManager {
                                 "Diagnostics pending for {rel} (no publishDiagnostics received within {DIAGNOSTICS_QUICK_WAIT_MS}ms; use wait_for_diagnostics).\n"
                             ));
                         }
+                        let next_poll = (tokio::time::Instant::now() + Duration::from_millis(100))
+                            .min(quick_deadline);
                         tokio::select! {
                             biased;
                             _ = async {
@@ -1446,7 +1606,7 @@ impl LspManager {
                                     ));
                                 }
                             }
-                            _ = tokio::time::sleep_until(quick_deadline) => {}
+                            _ = tokio::time::sleep_until(next_poll) => {}
                         }
                     }
                 }
@@ -1508,9 +1668,16 @@ impl LspManager {
                 let stable_ms = args.get("stableMs").and_then(|v| v.as_u64()).unwrap_or(350);
                 let (sess, abs, _) = self.session_for_file(rel, cancel).await?;
                 let sync = sess.sync_document(&abs, rel).await?;
+                if let Some((uri, list)) = sess
+                    .pull_document_diagnostics(&sync.key, &sync.uri, sync.synced_gen, cancel)
+                    .await?
+                {
+                    return Ok(format_diagnostics(&self.workspace, &[(uri, list)], None));
+                }
                 let mut rx = sess.diag_rx.clone();
                 let start = tokio::time::Instant::now();
                 let deadline = start + Duration::from_millis(timeout_ms);
+                const COALESCED_SETTLE: Duration = Duration::from_millis(400);
 
                 // Phase 1: wait until diagnostics have been published at least once since sync_document.
                 let (mut last_uri, mut last_diags) = loop {
@@ -1518,6 +1685,9 @@ impl LspManager {
                         return Err("LSP request cancelled".into());
                     }
                     rx.borrow_and_update();
+                    let _ = sess
+                        .maybe_promote_coalesced(&sync.key, sync.synced_gen, COALESCED_SETTLE)
+                        .await;
                     let (fresh, uri, current) =
                         sess.diagnostics_snapshot(&sync.key, sync.synced_gen).await;
                     if fresh {
@@ -1528,6 +1698,8 @@ impl LspManager {
                             "Timed out waiting for diagnostics for {rel} after {timeout_ms}ms (no publishDiagnostics received since sync).\n"
                         ));
                     }
+                    let next_poll = (tokio::time::Instant::now() + Duration::from_millis(100))
+                        .min(deadline);
                     tokio::select! {
                         biased;
                         _ = async {
@@ -1545,7 +1717,7 @@ impl LspManager {
                                 ));
                             }
                         }
-                        _ = tokio::time::sleep_until(deadline) => {}
+                        _ = tokio::time::sleep_until(next_poll) => {}
                     }
                 };
 
@@ -3332,6 +3504,169 @@ while True:
         assert!(
             cancel_log.contains("cancelled:"),
             "expected $/cancelRequest notification to be sent, log: {cancel_log}"
+        );
+
+        mgr.shutdown().await;
+        let _ = fs::remove_dir_all(&ws);
+    }
+
+    #[test]
+    fn workspace_discovery_has_no_file_count_or_depth_cap() {
+        let ws = std::env::temp_dir().join(format!("champ-lsp-uncapped-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&ws);
+        fs::create_dir_all(ws.join("src")).unwrap();
+        for i in 0..520 {
+            fs::write(ws.join(format!("src/f{i:03}.rs")), "fn f() {}\n").unwrap();
+        }
+        let mut deep = ws.clone();
+        for lvl in 0..18 {
+            deep = deep.join(format!("d{lvl}"));
+        }
+        fs::create_dir_all(&deep).unwrap();
+        fs::write(deep.join("deep.rs"), "fn deep() {}\n").unwrap();
+
+        let mgr = LspManager::new(&ws);
+        let disc = mgr.discover_workspace_targets();
+        assert_eq!(disc.truncated_files, 0, "workspace discovery must not truncate");
+        let total_files: usize = disc.targets.iter().map(|t| t.files.len()).sum();
+        assert_eq!(total_files, 521, "expected all 520 + 1 deep file discovered");
+        let _ = fs::remove_dir_all(&ws);
+    }
+
+    #[tokio::test]
+    async fn pull_diagnostics_and_late_versionless_stale_rejection() {
+        let ws = std::env::temp_dir().join(format!("champ-lsp-pull-stale-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&ws);
+        fs::create_dir_all(ws.join(".champ")).unwrap();
+        fs::write(ws.join("pull.rs"), "PULL_V1\n").unwrap();
+        fs::write(ws.join("late.ts"), "V1\n").unwrap();
+
+        let pull_script = r#"
+import sys, json
+def read_msg():
+    cl = 0
+    while True:
+        line = sys.stdin.buffer.readline()
+        if not line: return None
+        if line in (b"\r\n", b"\n"): break
+        if line.lower().startswith(b"content-length:"):
+            cl = int(line.split(b":",1)[1].strip())
+    return json.loads(sys.stdin.buffer.read(cl).decode())
+def send_msg(obj):
+    data = json.dumps(obj).encode()
+    sys.stdout.buffer.write(f"Content-Length: {len(data)}\r\n\r\n".encode() + data)
+    sys.stdout.buffer.flush()
+latest = {}
+while True:
+    m = read_msg()
+    if m is None: break
+    method = m.get("method", "")
+    mid = m.get("id")
+    if method == "initialize":
+        send_msg({"jsonrpc":"2.0","id":mid,"result":{"capabilities":{"diagnosticProvider":{"interFileDependencies":False,"workspaceDiagnostics":False}}}})
+    elif method == "textDocument/didOpen":
+        latest[m["params"]["textDocument"]["uri"]] = m["params"]["textDocument"]["text"]
+    elif method == "textDocument/didChange":
+        latest[m["params"]["textDocument"]["uri"]] = m["params"]["contentChanges"][0]["text"]
+    elif method == "textDocument/diagnostic":
+        uri = m["params"]["textDocument"]["uri"]
+        txt = latest.get(uri, "")
+        items = [{"range":{"start":{"line":0,"character":0}},"severity":1,"message":"pull:" + txt.strip()}]
+        send_msg({"jsonrpc":"2.0","id":mid,"result":{"kind":"full","items":items}})
+    elif method == "shutdown":
+        send_msg({"jsonrpc":"2.0","id":mid,"result":None})
+"#;
+        let late_script = r#"
+import sys, json, time, threading
+lock = threading.Lock()
+def read_msg():
+    cl = 0
+    while True:
+        line = sys.stdin.buffer.readline()
+        if not line: return None
+        if line in (b"\r\n", b"\n"): break
+        if line.lower().startswith(b"content-length:"):
+            cl = int(line.split(b":",1)[1].strip())
+    return json.loads(sys.stdin.buffer.read(cl).decode())
+def send_msg(obj):
+    data = json.dumps(obj).encode()
+    with lock:
+        sys.stdout.buffer.write(f"Content-Length: {len(data)}\r\n\r\n".encode() + data)
+        sys.stdout.buffer.flush()
+def delayed_pub(delay, uri, msg):
+    time.sleep(delay)
+    send_msg({"jsonrpc":"2.0","method":"textDocument/publishDiagnostics","params":{"uri":uri,"diagnostics":[{"range":{"start":{"line":0,"character":0}},"severity":1,"message":msg}]}})
+while True:
+    m = read_msg()
+    if m is None: break
+    method = m.get("method", "")
+    mid = m.get("id")
+    if method == "initialize":
+        send_msg({"jsonrpc":"2.0","id":mid,"result":{"capabilities":{}}})
+    elif method == "textDocument/didOpen":
+        uri = m["params"]["textDocument"]["uri"]
+        # First immediate v1 publish, PLUS a delayed second v1 publish!
+        send_msg({"jsonrpc":"2.0","method":"textDocument/publishDiagnostics","params":{"uri":uri,"diagnostics":[{"range":{"start":{"line":0,"character":0}},"severity":1,"message":"v1-immediate"}]}})
+        threading.Thread(target=delayed_pub, args=(0.12, uri, "v1-late-stale"), daemon=True).start()
+    elif method == "textDocument/didChange":
+        uri = m["params"]["textDocument"]["uri"]
+        threading.Thread(target=delayed_pub, args=(0.18, uri, "v2-fresh-real"), daemon=True).start()
+    elif method == "shutdown":
+        send_msg({"jsonrpc":"2.0","id":mid,"result":None})
+"#;
+        fs::write(ws.join("pull_lsp.py"), pull_script).unwrap();
+        fs::write(ws.join("late_lsp.py"), late_script).unwrap();
+        fs::write(
+            ws.join(".champ/lsp.json"),
+            json!({
+                "servers": {
+                    "rust": {
+                        "command": "python3",
+                        "args": [ws.join("pull_lsp.py").to_string_lossy()],
+                        "fileExtensions": [".rs"],
+                        "rootPatterns": ["pull.rs"]
+                    },
+                    "ts": {
+                        "command": "python3",
+                        "args": [ws.join("late_lsp.py").to_string_lossy()],
+                        "fileExtensions": [".ts"],
+                        "rootPatterns": ["late.ts"]
+                    }
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        let mgr = trusted_lsp_manager(&ws);
+
+        // 1. Pull diagnostics returns exact version content without relying on push notifications.
+        let p1 = mgr
+            .execute_tool("lsp_diagnostics", &json!({ "path": "pull.rs" }))
+            .await
+            .unwrap();
+        assert!(p1.contains("pull:PULL_V1"), "got: {p1}");
+        fs::write(ws.join("pull.rs"), "PULL_V2\n").unwrap();
+        let p2 = mgr
+            .execute_tool("lsp_diagnostics", &json!({ "path": "pull.rs" }))
+            .await
+            .unwrap();
+        assert!(p2.contains("pull:PULL_V2"), "got: {p2}");
+
+        // 2. Late versionless v1 publish after v1 already published is superseded by v2 during settle window.
+        let l1 = mgr
+            .execute_tool("lsp_diagnostics", &json!({ "path": "late.ts" }))
+            .await
+            .unwrap();
+        assert!(l1.contains("v1-immediate"), "got: {l1}");
+        fs::write(ws.join("late.ts"), "V2\n").unwrap();
+        let l2 = mgr
+            .execute_tool("lsp_diagnostics", &json!({ "path": "late.ts" }))
+            .await
+            .unwrap();
+        assert!(
+            l2.contains("v2-fresh-real") && !l2.contains("v1-late-stale"),
+            "late versionless v1 must be superseded by v2, got: {l2}"
         );
 
         mgr.shutdown().await;
