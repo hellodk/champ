@@ -41,7 +41,11 @@ fn lsp_server_selection_and_project_root_discovery() {
     assert_eq!(rust_srv.id, "rust");
 
     let root = find_project_root(&ws, &rs_file, &rust_srv.root_patterns);
-    assert_eq!(root, ws.join("crates/core"));
+    let expected = ws
+        .join("crates/core")
+        .canonicalize()
+        .unwrap_or_else(|_| ws.join("crates/core"));
+    assert_eq!(root, expected);
 
     let loaded = load_lsp_config(&ws);
     assert!(!loaded.is_empty());
