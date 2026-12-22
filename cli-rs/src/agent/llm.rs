@@ -68,13 +68,14 @@ impl LlmTurnResponse {
 }
 
 const MAX_SSE_BUF_BYTES: usize = 16 * 1024 * 1024;
+const DEFAULT_LLM_TIMEOUT_SECS: u64 = 600;
 
 fn timeout_duration() -> Duration {
     let secs = std::env::var("CHAMP_LLM_TIMEOUT_SECS")
         .ok()
         .and_then(|s| s.parse::<u64>().ok())
         .filter(|&n| n > 0)
-        .unwrap_or(120);
+        .unwrap_or(DEFAULT_LLM_TIMEOUT_SECS);
     Duration::from_secs(secs)
 }
 
@@ -112,7 +113,10 @@ async fn send_with_abort(
                 retry_after: None,
             }),
             Err(_) => Err(SendErr::Retryable {
-                msg: format!("LLM request timed out after {}s", timeout.as_secs()),
+                msg: format!(
+                    "LLM request timed out after {}s (set CHAMP_LLM_TIMEOUT_SECS to increase)",
+                    timeout.as_secs()
+                ),
                 retry_after: None,
             }),
         }
@@ -138,7 +142,10 @@ where
             Ok(Some(Ok(chunk))) => Ok(Some(chunk)),
             Ok(Some(Err(e))) => Err(e.to_string()),
             Ok(None) => Ok(None),
-            Err(_) => Err(format!("LLM stream idle timed out after {}s", idle_timeout.as_secs())),
+            Err(_) => Err(format!(
+                "LLM stream idle timed out after {}s (set CHAMP_LLM_TIMEOUT_SECS to increase)",
+                idle_timeout.as_secs()
+            )),
         }
     }
 }
