@@ -399,6 +399,14 @@ fn handle_delegate(argv: &[String], cwd: &str) {
             let (code, out, err) = champ_cli_rs::plugins::run_plugin_cli(&ws, argv);
             emit_and_exit(code, out, err);
         }
+        Some("audit") => {
+            let (code, out, err) = champ_cli_rs::audit_bundle::run_audit_cli(&ws, argv);
+            emit_and_exit(code, out, err);
+        }
+        Some("session-db") => {
+            let (code, out, err) = champ_cli_rs::storage::run_session_store_cli(&ws, argv);
+            emit_and_exit(code, out, err);
+        }
         Some("server") => {
             let defaults = champ_cli_rs::args::Flags {
                 cwd: cwd.to_string(),

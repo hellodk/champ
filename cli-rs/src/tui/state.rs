@@ -892,6 +892,8 @@ pub struct TuiState {
     pub text_selection: Option<TextSelection>,
     pub last_frame_lines: Vec<String>,
     pub copy_toast: Option<(String, usize)>,
+    pub toasts: super::components::toast::ToastQueue,
+    pub modal_transition: super::animations::TransitionState,
 }
 
 impl TuiState {
@@ -1063,6 +1065,8 @@ impl TuiState {
             text_selection: None,
             last_frame_lines: Vec::new(),
             copy_toast: None,
+            toasts: super::components::toast::ToastQueue::default(),
+            modal_transition: super::animations::TransitionState::completed(),
         };
         for tool in crate::allowlist::load_tools(workspace) {
             s.persistent_allowed_tools.insert(tool);
@@ -1730,11 +1734,7 @@ impl TuiState {
                 self.pending_question = None;
                 self.pending_tool_paths.clear();
                 self.busy = false;
-                if !cancelled && !self.queued_prompts.is_empty() {
-                    self.dispatch_next_queued = true;
-                } else {
-                    self.dispatch_next_queued = false;
-                }
+                self.dispatch_next_queued = !cancelled && !self.queued_prompts.is_empty();
                 self.pending_approval = None;
                 self.pending_question = None;
                 self.provider_label = provider;

@@ -1310,7 +1310,6 @@ impl TuiState {
             EndpointModalMode::List { mut cursor } => match key.code {
                 KeyCode::Esc => {
                     self.modal = OverlayModal::None;
-                    return;
                 }
                 KeyCode::Up | KeyCode::Char('k') => {
                     cursor = cursor.saturating_sub(1);
@@ -1584,7 +1583,6 @@ impl TuiState {
             OnboardingStep::EnterUrl => match key.code {
                 KeyCode::Esc => {
                     self.modal = OverlayModal::None;
-                    return;
                 }
                 KeyCode::Backspace => {
                     ob.url_input.pop();
@@ -1678,7 +1676,6 @@ impl TuiState {
             } => match key.code {
                 KeyCode::Esc => {
                     self.modal = OverlayModal::None;
-                    return;
                 }
                 KeyCode::Up => {
                     *cursor = cursor.saturating_sub(1);

@@ -3,11 +3,15 @@ mod integrations;
 pub mod jobs;
 pub mod jsonl;
 pub mod llm;
+pub mod loop_guard;
+pub mod output_buffer;
 pub mod providers;
+pub mod recovery;
 mod sandbox;
 pub mod subagents;
 pub mod tool_preview;
 pub mod tools;
+pub mod turn_state;
 pub mod verify;
 
 use std::collections::HashMap;
@@ -25,7 +29,6 @@ use crate::mcp_client::McpManager;
 
 pub const DEFAULT_SYSTEM_PROMPT: &str = "You are Champ, a security-conscious coding agent. Use tools to read the repo, search docs/architecture (prefer search_docs, architecture_overview, and codebase_search before guessing), query LSP diagnostics/navigation and MCP tools when configured, and make clean verified changes. Do not exfiltrate secrets.";
 const MAX_PARALLEL_READ_TOOLS: usize = 4;
-const DOOM_LOOP_FAILURE_THRESHOLD: usize = 3;
 
 fn read_workspace_rule_file(workspace: &Path, path: &Path) -> Option<String> {
     if std::fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_symlink()) {
@@ -165,6 +168,17 @@ pub struct TurnHooks {
     pub on_ask_user: Option<Box<dyn FnMut(&str, &[String]) -> Option<String> + Send>>,
     pub approve: Option<Box<dyn FnMut(&tool_preview::ApprovalRequest) -> bool + Send>>,
     pub abort: Option<Arc<AtomicBool>>,
+    pub cancel: Option<crate::cancel::CancelHandle>,
+}
+
+impl TurnHooks {
+    pub fn is_cancelled(&self) -> bool {
+        self.cancel.as_ref().is_some_and(|c| c.is_cancelled())
+            || self
+                .abort
+                .as_ref()
+                .is_some_and(|f| f.load(Ordering::SeqCst))
+    }
 }
 
 pub struct AgentRuntimeContext {
@@ -319,6 +333,7 @@ impl AgentRuntimeContext {
             self.messages.push(json!({ "role": "system", "content": ctx }));
         }
         self.messages.extend(replay.messages);
+        let _recovery = recovery::repair_interrupted_tool_calls(&mut self.messages);
         self.session_id = Some(session_id.to_string());
         self.plan_items.clear();
         self.pending_edits.clear();
@@ -736,20 +751,24 @@ pub async fn run_loop_with_ctx(
     let stream_to_stdout =
         print_stdout_deltas.unwrap_or_else(|| jsonl.is_none() && hooks.on_text.is_none());
 
-    let mut last_failure_sig: Option<(String, String)> = None;
-    let mut consecutive_failures = 0usize;
+    let mut loop_guard = loop_guard::LoopGuard::default();
+    let mut turn_sm = turn_state::TurnStateMachine::new(
+        ctx.session_id
+            .clone()
+            .unwrap_or_else(|| "ephemeral".to_string()),
+    );
+    let mut dedup = recovery::CallDeduplicator::from_messages(&ctx.messages);
     let mut turn_file_cp_id: Option<String> = None;
 
     for iter in 0..max_iter {
-        if hooks
-            .abort
-            .as_ref()
-            .is_some_and(|f| f.load(Ordering::SeqCst))
-        {
+        if hooks.is_cancelled() {
+            let _ = turn_sm.transition(turn_state::TurnPhase::Cancelled);
             return Ok(("".into(), "cancelled"));
         }
 
+        let _ = turn_sm.transition(turn_state::TurnPhase::CompactingContext);
         let _compact_report = ctx.compact(false).await;
+        let _ = turn_sm.transition(turn_state::TurnPhase::StreamingModel { attempt: 1 });
         let ep = ctx.endpoint.clone();
         crate::routing_state::record_coding_turn(
             &ep.id,
@@ -964,11 +983,16 @@ pub async fn run_loop_with_ctx(
             }
         }
 
+        let _ = turn_sm.transition(turn_state::TurnPhase::ExecutingTools {
+            batch_id: format!("iter-{iter}"),
+        });
         let (results, was_aborted) = execute_tool_batch(ctx, &parsed_calls, headless, hooks).await;
         let out_budget =
             tools::tool_output_budget_for_context(Some(ctx.endpoint.capabilities.context_window));
 
+        let mut loop_trigger: Option<loop_guard::LoopGuardTrigger> = None;
         for ((id, name, arg_res), (ok, content)) in parsed_calls.iter().zip(results) {
+            dedup.mark_if_new(id);
             let budgeted = tools::budget_tool_output_with_spill(
                 Some(&ctx.workspace),
                 id,
@@ -987,23 +1011,16 @@ pub async fn run_loop_with_ctx(
             } else if jsonl.is_none() && hooks.on_text.is_none() {
                 eprintln!("[tool] {name}");
             }
-            if !ok {
-                let sig = (
-                    name.clone(),
-                    arg_res
-                        .as_ref()
-                        .map(|v| v.to_string())
-                        .unwrap_or_default(),
-                );
-                if last_failure_sig.as_ref() == Some(&sig) {
-                    consecutive_failures += 1;
-                } else {
-                    last_failure_sig = Some(sig);
-                    consecutive_failures = 1;
-                }
-            } else {
-                last_failure_sig = None;
-                consecutive_failures = 0;
+            let args_str = arg_res
+                .as_ref()
+                .map(|v| v.to_string())
+                .unwrap_or_default();
+            let mutated = matches!(
+                name.as_str(),
+                "write_file" | "edit_file" | "apply_patch" | "delete_file" | "run_command"
+            );
+            if let Some(trigger) = loop_guard.record_call(name, &args_str, ok, mutated) {
+                loop_trigger = Some(trigger);
             }
             ctx.messages.push(json!({
                 "role": "tool",
@@ -1011,14 +1028,14 @@ pub async fn run_loop_with_ctx(
                 "content": budgeted
             }));
         }
-        if consecutive_failures >= DOOM_LOOP_FAILURE_THRESHOLD {
+        if let Some(trigger) = loop_trigger {
             ctx.messages.push(json!({
                 "role": "system",
-                "content": "Doom-loop guard triggered: the exact same tool call failed 3 consecutive times. Stop repeating identical arguments, inspect the error, and try a different approach or explain the blocker."
+                "content": trigger.guidance_message()
             }));
-            consecutive_failures = 0;
         }
         if was_aborted {
+            let _ = turn_sm.transition(turn_state::TurnPhase::Cancelled);
             return Ok(("".into(), "cancelled"));
         }
     }
