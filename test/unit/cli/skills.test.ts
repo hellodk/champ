@@ -6,6 +6,7 @@ import * as fs from "fs";
 import * as os from "os";
 import * as path from "path";
 import { loadCliSkills, RESERVED_COMMANDS } from "@/cli/skills";
+import { BUILT_IN_SKILL_TEXTS } from "@/skills/built-in";
 
 const tempDirs: string[] = [];
 
@@ -48,9 +49,19 @@ describe("loadCliSkills", () => {
         "doc",
         "fix",
         "optimize",
+        "architect",
+        "aws",
+        "gcp",
+        "firebase",
+        "mobile",
+        "code-review",
+        "debug-k8s",
+        "debug-net",
+        "debug-db",
+        "runbook",
       ]),
     );
-    expect(names).toHaveLength(8);
+    expect(names).toHaveLength(BUILT_IN_SKILL_TEXTS.length);
   });
 
   it("workspace skill overrides a built-in of the same name", () => {
@@ -117,7 +128,7 @@ describe("loadCliSkills", () => {
     });
     expect(problems).toHaveLength(1);
     expect(problems[0]).toContain("broken.md");
-    expect(registry.list()).toHaveLength(8);
+    expect(registry.list()).toHaveLength(BUILT_IN_SKILL_TEXTS.length);
   });
 
   it("reports a missing description in problems", () => {
@@ -167,7 +178,7 @@ describe("loadCliSkills", () => {
       homeDir: home,
     });
     expect(problems).toEqual([]);
-    expect(registry.list()).toHaveLength(8);
+    expect(registry.list()).toHaveLength(BUILT_IN_SKILL_TEXTS.length);
   });
 
   it("reports a reserved-name collision (help.md)", () => {
@@ -222,7 +233,7 @@ describe("loadCliSkills", () => {
     });
     expect(problems).toEqual([]);
     expect(registry.get("custom")).toBeUndefined();
-    expect(registry.list()).toHaveLength(8);
+    expect(registry.list()).toHaveLength(BUILT_IN_SKILL_TEXTS.length);
   });
 
   it("uses workspaceSkillsDir when injected without touching real home", () => {

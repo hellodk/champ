@@ -25,7 +25,7 @@ const RESERVED: &[&str] = &[
 
 fn builtin_texts() -> Vec<(&'static str, &'static str)> {
     // Keep in sync with TS built-ins (name -> markdown). Inlined to avoid FS dependency.
-    vec![
+    let mut skills = vec![
         (
             "explain",
             r#"---
@@ -118,7 +118,9 @@ allowedTools: [read_file, grep_search]
 Optimize.
 "#,
         ),
-    ]
+    ];
+    skills.extend(crate::enterprise_skills::enterprise_builtin_texts());
+    skills
 }
 
 #[derive(Debug, Clone, Default)]
@@ -524,7 +526,10 @@ mod tests {
         assert!(names.contains(&"explain".to_string()));
         assert!(names.contains(&"review".to_string()));
         assert!(names.contains(&"test".to_string()));
-        assert_eq!(loaded.skills.len(), 8);
+        assert!(names.contains(&"architect".to_string()));
+        assert!(names.contains(&"aws".to_string()));
+        assert!(names.contains(&"debug-k8s".to_string()));
+        assert_eq!(loaded.skills.len(), builtin_texts().len());
         let _ = fs::remove_dir_all(&ws);
     }
 
@@ -634,7 +639,7 @@ mod tests {
         );
         let loaded = load_cli_skills(&ws, true, Some(ws.join("home").as_path()));
         assert!(!loaded.skills.iter().any(|s| s.name == "myskill"));
-        assert_eq!(loaded.skills.len(), 8);
+        assert_eq!(loaded.skills.len(), builtin_texts().len());
         let _ = fs::remove_dir_all(&ws);
     }
 

@@ -14,6 +14,8 @@
  * .champ/skills/ (workspace) or ~/.champ/skills/ (personal).
  */
 
+import { ENTERPRISE_SKILL_TEXTS } from "./enterprise-skills";
+
 const EXPLAIN = `---
 name: explain
 description: Explain the current code selection in plain English
@@ -247,4 +249,5 @@ export const BUILT_IN_SKILL_TEXTS: ReadonlyArray<{
   { name: "doc", text: DOC },
   { name: "fix", text: FIX },
   { name: "optimize", text: OPTIMIZE },
+  ...ENTERPRISE_SKILL_TEXTS,
 ];

@@ -36,11 +36,7 @@ pub fn expand_tabs_for_tui(text: &str) -> String {
 }
 
 fn blink_caret(tick: usize) -> &'static str {
-    if (tick / 8).is_multiple_of(2) {
-        "▏"
-    } else {
-        " "
-    }
+    super::animations::blinking_caret(tick)
 }
 
 fn health_style(t: super::state::TuiTheme, status: &EndpointHealthStatus) -> Style {
@@ -529,6 +525,7 @@ fn record_list_rows(state: &mut TuiState, inner: Rect, total_rows: usize, offset
 fn draw_overlay_modal(f: &mut Frame, state: &mut TuiState, compact: bool, area: Rect) {
     let t = state.theme;
     state.click_regions.modal_list_rows.clear();
+    let area = state.modal_transition.interpolate_rect(area);
     match &state.modal {
         OverlayModal::None => {}
         OverlayModal::ModelPicker { cursor, filter } => {

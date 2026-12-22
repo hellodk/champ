@@ -21,18 +21,33 @@ const KNOWN_VARIABLES = new Set([
 ]);
 
 describe("Built-in skills", () => {
-  it("ships all 8 skills documented in PLAN_SKILLS.md", () => {
+  it("ships all core and enterprise/SRE built-in skills", () => {
     const names = BUILT_IN_SKILL_TEXTS.map((s) => s.name);
-    expect(names).toEqual([
-      "explain",
-      "test",
-      "refactor",
-      "review",
-      "commit",
-      "doc",
-      "fix",
-      "optimize",
-    ]);
+    expect(names).toEqual(
+      expect.arrayContaining([
+        "explain",
+        "test",
+        "refactor",
+        "review",
+        "commit",
+        "doc",
+        "fix",
+        "optimize",
+        "architect",
+        "aws",
+        "gcp",
+        "firebase",
+        "mobile",
+        "code-review",
+        "security-review",
+        "sre",
+        "debug-k8s",
+        "debug-net",
+        "debug-db",
+        "runbook",
+      ]),
+    );
+    expect(names).toHaveLength(43);
   });
 
   for (const { name, text } of BUILT_IN_SKILL_TEXTS) {
