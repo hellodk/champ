@@ -1,0 +1,68 @@
+name: Release Champ Rust CLI
+
+on:
+  push:
+    tags:
+      - 'cli-rs-v*'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    name: Build (${{ matrix.target }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            target: x86_64-unknown-linux-gnu
+            bin: champ
+          - os: macos-latest
+            target: aarch64-apple-darwin
+            bin: champ
+          - os: macos-13
+            target: x86_64-apple-darwin
+            bin: champ
+          - os: windows-latest
+            target: x86_64-pc-windows-msvc
+            bin: champ.exe
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - name: Run Clippy and Unit Tests
+        working-directory: cli-rs
+        run: |
+          cargo clippy --lib -- -D warnings
+          cargo test --lib -- --test-threads=2
+
+      - name: Build release binary
+        working-directory: cli-rs
+        run: cargo build --release --target ${{ matrix.target }}
+
+      - name: Package artifact and SHA-256 checksum
+        shell: bash
+        run: |
+          mkdir -p release-artifacts
+          SRC="cli-rs/target/${{ matrix.target }}/release/${{ matrix.bin }}"
+          OUT="release-artifacts/champ-${{ matrix.target }}${SRC##*champ}"
+          cp "$SRC" "$OUT"
+          sha256sum "$OUT" > "${OUT}.sha256"
+
+      - name: Smoke test binary
+        if: matrix.os != 'windows-latest'
+        run: ./cli-rs/target/${{ matrix.target }}/release/champ --version
+
+      - name: Upload release artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: champ-${{ matrix.target }}
+          path: release-artifacts/*

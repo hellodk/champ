@@ -1206,9 +1206,9 @@ pub fn find_ownership_conflicts(
     issues
 }
 
-fn compute_execution_groups<'a>(
-    agents: &'a [TeamAgentYaml],
-) -> Result<Vec<Vec<&'a TeamAgentYaml>>, String> {
+fn compute_execution_groups(
+    agents: &[TeamAgentYaml],
+) -> Result<Vec<Vec<&TeamAgentYaml>>, String> {
     let known: HashSet<&str> = agents.iter().map(|a| a.id.as_str()).collect();
     for agent in agents {
         for dep in &agent.depends_on {

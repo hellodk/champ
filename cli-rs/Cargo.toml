@@ -28,6 +28,9 @@ sha2 = { version = "0.10", features = ["oid"] }
 walkdir = "2.5.0"
 reqwest = { version = "0.12.15", default-features = false, features = ["json", "rustls-tls", "blocking", "stream"] }
 tokio = { version = "1.44.1", features = ["rt-multi-thread", "macros", "process", "io-util", "sync", "time", "net", "signal", "fs"] }
+tokio-util = "0.7"
+thiserror = "2.0"
+rusqlite = { version = "0.32", features = ["bundled"] }
 futures-util = "0.3"
 bytes = "1"
 getrandom = "0.2"

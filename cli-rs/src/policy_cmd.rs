@@ -546,14 +546,12 @@ pub fn evaluate_tool_call_in_workspace(
             evals.push(evaluate_one(layers, "shell", cmd, false, headless));
         }
     }
-    for key in ["path"] {
-        if let Some(path) = args.get(key).and_then(|v| v.as_str()) {
-            if !path.is_empty() {
-                let norm = normalize_policy_path(cwd, path);
-                evals.push(evaluate_one(layers, "path", &norm, false, headless));
-                if norm != path {
-                    evals.push(evaluate_one(layers, "path", path, false, headless));
-                }
+    if let Some(path) = args.get("path").and_then(|v| v.as_str()) {
+        if !path.is_empty() {
+            let norm = normalize_policy_path(cwd, path);
+            evals.push(evaluate_one(layers, "path", &norm, false, headless));
+            if norm != path {
+                evals.push(evaluate_one(layers, "path", path, false, headless));
             }
         }
     }
