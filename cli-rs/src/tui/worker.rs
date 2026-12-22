@@ -970,6 +970,7 @@ pub fn run_tui_sync(workspace: &Path, flags: &Flags) -> i32 {
                             }
                         })),
                         abort: Some(Arc::clone(&abort_worker)),
+                        cancel: None,
                     };
                     let mut jsonl = None;
                     let sid = ctx.session_id.clone();

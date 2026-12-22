@@ -75,6 +75,8 @@ pub struct ServerState {
     completion_tokens_total: AtomicU64,
     tokens_total: AtomicU64,
     event_tx: broadcast::Sender<String>,
+    replay_log: Arc<crate::server_sse::SseReplayLog>,
+    leases: Arc<crate::server_sse::SessionLeaseRegistry>,
 }
 
 pub fn is_valid_http_session_id(id: &str) -> bool {
@@ -114,7 +116,17 @@ impl ServerState {
             completion_tokens_total: AtomicU64::new(0),
             tokens_total: AtomicU64::new(0),
             event_tx,
+            replay_log: Arc::new(crate::server_sse::SseReplayLog::new(256)),
+            leases: Arc::new(crate::server_sse::SessionLeaseRegistry::default()),
         }
+    }
+
+    pub fn replay_log(&self) -> &crate::server_sse::SseReplayLog {
+        &self.replay_log
+    }
+
+    pub fn leases(&self) -> &crate::server_sse::SessionLeaseRegistry {
+        &self.leases
     }
 
     pub fn with_limits(mut self, max_sessions: usize, max_active_runs: usize) -> Self {

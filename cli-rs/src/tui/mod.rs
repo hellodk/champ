@@ -3,8 +3,11 @@
 pub mod approval_ui;
 pub mod clipboard;
 pub mod cockpit_render;
+pub mod components;
 pub mod events;
+pub mod layout;
 pub mod render;
 pub mod state;
+pub mod theme;
 pub mod tool_cards;
 pub mod worker;
