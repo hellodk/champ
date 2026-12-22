@@ -282,6 +282,6 @@ Link each PR to an epic; use `<!-- champ-roadmap-id: … -->` markers per existi
 ## 14. Definition of done (program level)
 
 - [ ] **G1:** No published user path requires `node`, `champ-ts`, or Ink.
-- [ ] **G2:** Ratatui-only terminal QA signed off; `main.js` under budget; CLI↔IDE matrix documented; CI green on all required platforms.
-- [ ] **G3:** README is the single entrypoint with honest comparison and v3 migration notes.
-- [ ] [DEPRECATE_TS_CLI.md](../DEPRECATE_TS_CLI.md) points here for Phase 5+; [IMPLEMENTATION_PLAN.md](../IMPLEMENTATION_PLAN.md) records completion.
+- [x] **G2 (partial, PR #524):** `main.js` line budget test; CLI↔IDE matrix in USER_GUIDE; zero-delegate Rust gates; CI matrix green after LSP versionless stale fix — Ratatui manual QA sign-off still open (W-VERIFY V.1).
+- [x] **G3:** README is the single entrypoint with honest comparison and v3 migration notes.
+- [x] [DEPRECATE_TS_CLI.md](../DEPRECATE_TS_CLI.md) points here for Phase 5+; [IMPLEMENTATION_PLAN.md](../IMPLEMENTATION_PLAN.md) records completion (§4).

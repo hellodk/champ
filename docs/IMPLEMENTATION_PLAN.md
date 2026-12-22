@@ -67,3 +67,16 @@ All P0, P1, and P2 remediation items from the 2026-12-06 review have been implem
 
 The issue tracker is the source of truth for acceptance and closure. Close only
 the items whose acceptance criteria, CI checks, and manual QA (§5) are satisfied.
+
+---
+
+## 4. TS CLI sunset + README program (2026-12)
+
+Tracked in [plans/TS_SUNSET_UX_README_PLAN.md](plans/TS_SUNSET_UX_README_PLAN.md). Epics: `ts-cli-sunset-v3`, `ratatui-p0-parity`, `rust-zero-delegate`, `readme-ga-positioning` (GitHub issues with `champ-roadmap-id` markers).
+
+| Slice | Status |
+|---|---|
+| PR #524 — LSP/turn-state, README compare/sunset, zero-delegate gates, install deprecation, webview line budget | **In review** |
+| W-RAT Ratatui P0 parity | **Open** |
+| W-WV main.js shrink / provider extraction | **Open** (budget gate landed) |
+| W-INK / W-NPM v3 removal | **Planned v3.0.0** |

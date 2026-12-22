@@ -569,6 +569,10 @@ impl LspSession {
                                 let mut accept = true;
                                 let mut current_gen = 0u64;
                                 let mut is_versionless = pub_version.is_none();
+                                let entry_stale = state
+                                    .diagnostics
+                                    .get(&key)
+                                    .is_some_and(|e| e.stale);
                                 if let Some(doc) = state.docs.get_mut(&key) {
                                     current_gen = doc.synced_gen;
                                     match pub_version {
@@ -594,6 +598,18 @@ impl LspSession {
                                                     tokio::time::Instant::now(),
                                                 ));
                                                 accept = false;
+                                            } else if entry_stale
+                                                && doc.version > 1
+                                                && doc.pending_publishes == 0
+                                            {
+                                                // Orphan versionless publish from a pre-edit didOpen/delay.
+                                                accept = false;
+                                            } else if entry_stale
+                                                && doc.version > 1
+                                                && doc.pending_publishes > 0
+                                            {
+                                                doc.pending_publishes -= 1;
+                                                doc.coalesced_fallback = None;
                                             } else {
                                                 doc.pending_publishes = 0;
                                                 doc.coalesced_fallback = None;
@@ -950,6 +966,16 @@ impl LspSession {
         settle: Duration,
     ) -> bool {
         let mut state = self.diag_state.lock().await;
+        if state
+            .diagnostics
+            .get(key)
+            .is_some_and(|e| e.stale)
+        {
+            if let Some(doc) = state.docs.get_mut(key) {
+                doc.coalesced_fallback = None;
+            }
+            return false;
+        }
         let promoted = if let Some(doc) = state.docs.get_mut(key) {
             if let Some((_, _, received_at)) = &doc.coalesced_fallback {
                 if received_at.elapsed() >= settle {
