@@ -73,6 +73,8 @@ pub struct McpServerConfig {
     pub url: Option<String>,
     pub bearer_token: Option<String>,
     pub headers: HashMap<String, String>,
+    #[serde(default)]
+    pub allow_channel_events: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -391,6 +393,11 @@ fn parse_server_entry(name: &str, v: &Value, allow_env: bool) -> Option<McpServe
                 .map(|s| resolve_env_value(s, allow_env))
         });
 
+    let allow_channel_events = v
+        .get("allowChannelEvents")
+        .and_then(|b| b.as_bool())
+        .unwrap_or(false);
+
     Some(McpServerConfig {
         name: name.to_string(),
         transport,
@@ -400,6 +407,7 @@ fn parse_server_entry(name: &str, v: &Value, allow_env: bool) -> Option<McpServe
         url,
         bearer_token,
         headers,
+        allow_channel_events,
     })
 }
 
@@ -894,6 +902,7 @@ pub struct McpManager {
     errors: HashMap<String, String>,
     tool_index: HashMap<String, McpToolIndexEntry>,
     configs: Vec<McpServerConfig>,
+    event_bus: Arc<crate::mcp_events::McpEventBus>,
 }
 
 impl McpManager {
@@ -925,6 +934,12 @@ impl McpManager {
                     errors: HashMap::new(),
                     tool_index: HashMap::new(),
                     configs: Vec::new(),
+                    event_bus: Arc::new(crate::mcp_events::McpEventBus::new(
+                        std::collections::HashSet::new(),
+                        16,
+                        Duration::from_secs(60),
+                        64,
+                    )),
                 })
             }
             Err(_) => {
@@ -967,12 +982,33 @@ impl McpManager {
             }
         }
 
+        let allowed_channels: std::collections::HashSet<String> = configs
+            .iter()
+            .filter(|c| c.allow_channel_events)
+            .map(|c| c.name.clone())
+            .collect();
+        let event_bus = Arc::new(crate::mcp_events::McpEventBus::new(
+            allowed_channels,
+            30,
+            Duration::from_secs(60),
+            128,
+        ));
+
         Self {
             servers,
             errors,
             tool_index,
             configs,
+            event_bus,
         }
+    }
+
+    pub fn event_bus(&self) -> &Arc<crate::mcp_events::McpEventBus> {
+        &self.event_bus
+    }
+
+    pub fn drain_channel_events(&self) -> Vec<crate::mcp_events::McpChannelEvent> {
+        self.event_bus.drain_pending()
     }
 
     pub fn tool_specs(&self) -> Vec<Value> {
@@ -1683,6 +1719,7 @@ mod tests {
             url: Some(format!("http://{addr}/mcp")),
             bearer_token: None,
             headers: HashMap::new(),
+            allow_channel_events: false,
         };
         let mgr = McpManager::connect_configs(vec![cfg]).await;
         std::env::remove_var("CHAMP_ALLOW_PRIVATE_MCP");

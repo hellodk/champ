@@ -1,0 +1,258 @@
+//! Typed domain error hierarchy for `champ-cli-rs`.
+//!
+//! Distinguishes expected operational failures, user cancellation, policy denials,
+//! and internal programmer bugs so retries, exit codes, and user-facing messages
+//! remain consistent across CLI, TUI, RPC, and HTTP server surfaces.
+
+use thiserror::Error;
+
+/// High-level classification for error handling, logging, and recovery policy.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ErrorCategory {
+    /// Expected runtime failure (network, provider rate limit, invalid user input).
+    Operational,
+    /// User or parent-scope cooperative cancellation.
+    Cancelled,
+    /// Blocked by explicit security policy, allowlist, or approval denial.
+    PolicyDenied,
+    /// Unexpected invariant violation or internal state corruption.
+    InternalBug,
+}
+
+/// Canonical error type across Champ CLI subsystems.
+#[derive(Debug, Error)]
+pub enum ChampError {
+    #[error("provider '{provider}' error: {message}")]
+    Provider {
+        provider: String,
+        message: String,
+        retryable: bool,
+        status_code: Option<u16>,
+    },
+
+    #[error("tool '{tool}' failed: {message}")]
+    Tool {
+        tool: String,
+        message: String,
+        retryable: bool,
+    },
+
+    #[error("session error: {message}")]
+    Session { message: String },
+
+    #[error("policy denied: {message}")]
+    PolicyDenied {
+        rule: Option<String>,
+        message: String,
+    },
+
+    #[error("mcp server '{server}' error: {message}")]
+    Mcp { server: String, message: String },
+
+    #[error("lsp server '{server}' error: {message}")]
+    Lsp { server: String, message: String },
+
+    #[error("configuration error: {message}")]
+    Config { message: String },
+
+    #[error("invalid input for '{field}': {message}")]
+    Validation { field: String, message: String },
+
+    #[error("operation cancelled")]
+    Cancelled,
+
+    #[error("operation '{operation}' timed out after {elapsed_ms}ms")]
+    Timeout { operation: String, elapsed_ms: u64 },
+
+    #[error("{context}: {source}")]
+    Io {
+        context: String,
+        #[source]
+        source: std::io::Error,
+    },
+
+    #[error("internal error: {message}")]
+    Internal { message: String },
+}
+
+pub type ChampResult<T> = Result<T, ChampError>;
+
+impl ChampError {
+    pub fn provider(
+        provider: impl Into<String>,
+        message: impl Into<String>,
+        retryable: bool,
+        status_code: Option<u16>,
+    ) -> Self {
+        Self::Provider {
+            provider: provider.into(),
+            message: message.into(),
+            retryable,
+            status_code,
+        }
+    }
+
+    pub fn tool(tool: impl Into<String>, message: impl Into<String>, retryable: bool) -> Self {
+        Self::Tool {
+            tool: tool.into(),
+            message: message.into(),
+            retryable,
+        }
+    }
+
+    pub fn session(message: impl Into<String>) -> Self {
+        Self::Session {
+            message: message.into(),
+        }
+    }
+
+    pub fn policy_denied(rule: Option<String>, message: impl Into<String>) -> Self {
+        Self::PolicyDenied {
+            rule,
+            message: message.into(),
+        }
+    }
+
+    pub fn validation(field: impl Into<String>, message: impl Into<String>) -> Self {
+        Self::Validation {
+            field: field.into(),
+            message: message.into(),
+        }
+    }
+
+    pub fn timeout(operation: impl Into<String>, elapsed_ms: u64) -> Self {
+        Self::Timeout {
+            operation: operation.into(),
+            elapsed_ms,
+        }
+    }
+
+    pub fn io(context: impl Into<String>, source: std::io::Error) -> Self {
+        Self::Io {
+            context: context.into(),
+            source,
+        }
+    }
+
+    pub fn internal(message: impl Into<String>) -> Self {
+        Self::Internal {
+            message: message.into(),
+        }
+    }
+
+    /// Classify the error for observability, retry decisions, and UI presentation.
+    pub fn category(&self) -> ErrorCategory {
+        match self {
+            Self::Cancelled => ErrorCategory::Cancelled,
+            Self::PolicyDenied { .. } => ErrorCategory::PolicyDenied,
+            Self::Internal { .. } => ErrorCategory::InternalBug,
+            Self::Provider { .. }
+            | Self::Tool { .. }
+            | Self::Session { .. }
+            | Self::Mcp { .. }
+            | Self::Lsp { .. }
+            | Self::Config { .. }
+            | Self::Validation { .. }
+            | Self::Timeout { .. }
+            | Self::Io { .. } => ErrorCategory::Operational,
+        }
+    }
+
+    /// Whether an automated retry or provider failover is safe to attempt.
+    pub fn is_retryable(&self) -> bool {
+        match self {
+            Self::Provider { retryable, .. } | Self::Tool { retryable, .. } => *retryable,
+            Self::Timeout { .. } => true,
+            Self::Io { source, .. } => matches!(
+                source.kind(),
+                std::io::ErrorKind::Interrupted
+                    | std::io::ErrorKind::TimedOut
+                    | std::io::ErrorKind::WouldBlock
+            ),
+            _ => false,
+        }
+    }
+
+    pub fn is_cancelled(&self) -> bool {
+        matches!(self, Self::Cancelled)
+    }
+
+    /// Deterministic process exit code aligned with POSIX / CLI conventions.
+    pub fn exit_code(&self) -> i32 {
+        match self {
+            Self::Cancelled => 130,
+            Self::Validation { .. } | Self::Config { .. } => 2,
+            Self::PolicyDenied { .. } => 3,
+            Self::Timeout { .. } => 124,
+            _ => 1,
+        }
+    }
+
+    /// User-safe error description suitable for TUI cards and HTTP responses.
+    /// Internal bugs never leak raw internal details to clients.
+    pub fn user_message(&self) -> String {
+        match self {
+            Self::Internal { .. } => {
+                "An unexpected internal error occurred. Check `champ logs` for diagnostics.".into()
+            }
+            Self::PolicyDenied {
+                rule: Some(rule),
+                message,
+            } => format!("Blocked by policy ({rule}): {message}"),
+            other => other.to_string(),
+        }
+    }
+}
+
+impl From<ChampError> for String {
+    fn from(err: ChampError) -> Self {
+        err.to_string()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn classifies_categories_and_exit_codes() {
+        assert_eq!(ChampError::Cancelled.category(), ErrorCategory::Cancelled);
+        assert_eq!(ChampError::Cancelled.exit_code(), 130);
+        assert!(ChampError::Cancelled.is_cancelled());
+
+        let denied = ChampError::policy_denied(Some("deny-shell".into()), "shell disabled");
+        assert_eq!(denied.category(), ErrorCategory::PolicyDenied);
+        assert_eq!(denied.exit_code(), 3);
+        assert_eq!(
+            denied.user_message(),
+            "Blocked by policy (deny-shell): shell disabled"
+        );
+
+        let validation = ChampError::validation("session_id", "contains path separator");
+        assert_eq!(validation.category(), ErrorCategory::Operational);
+        assert_eq!(validation.exit_code(), 2);
+
+        let timeout = ChampError::timeout("llm_stream", 120_000);
+        assert!(timeout.is_retryable());
+        assert_eq!(timeout.exit_code(), 124);
+    }
+
+    #[test]
+    fn internal_bug_hides_raw_details_from_user_message() {
+        let err = ChampError::internal("invariant failed at ptr=0xdeadbeef");
+        assert_eq!(err.category(), ErrorCategory::InternalBug);
+        assert!(!err.is_retryable());
+        let msg = err.user_message();
+        assert!(!msg.contains("0xdeadbeef"));
+        assert!(msg.contains("champ logs"));
+    }
+
+    #[test]
+    fn provider_retryability_respects_flag() {
+        let rate_limited = ChampError::provider("anthropic", "429 rate limit", true, Some(429));
+        assert!(rate_limited.is_retryable());
+
+        let bad_auth = ChampError::provider("openai", "401 invalid key", false, Some(401));
+        assert!(!bad_auth.is_retryable());
+    }
+}

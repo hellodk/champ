@@ -1449,6 +1449,7 @@ async fn mcp_sse_shared_post_url_multiline_data_and_fast_fail_on_dead_stream() {
         url: Some(format!("http://{addr}/sse")),
         bearer_token: None,
         headers: HashMap::new(),
+        allow_channel_events: false,
     };
     let mut mgr = McpManager::connect_configs(vec![cfg]).await;
     assert!(mgr.has_tool("mcp_sse__ping"));
@@ -1551,6 +1552,7 @@ async fn mcp_http_multiline_sse_response_parsing() {
         url: Some(format!("http://{addr}/mcp")),
         bearer_token: None,
         headers: HashMap::new(),
+        allow_channel_events: false,
     };
     let mut mgr = McpManager::connect_configs(vec![cfg]).await;
     assert!(mgr.has_tool("mcp_hsse__multi"));
@@ -1643,6 +1645,7 @@ printf '{"jsonrpc":"2.0","id":4,"result":{"prompts":[]}}\n'
             url: None,
             bearer_token: None,
             headers: HashMap::new(),
+            allow_channel_events: false,
         };
         let mut mgr = McpManager::connect_configs(vec![cfg]).await;
         assert!(
@@ -1816,6 +1819,7 @@ async fn mcp_tool_schema_and_description_bounds() {
         url: Some(format!("http://{addr}/mcp")),
         bearer_token: None,
         headers: HashMap::new(),
+        allow_channel_events: false,
     };
     let mut mgr = McpManager::connect_configs(vec![cfg]).await;
     assert!(mgr.has_tool("mcp_b__safe"));
