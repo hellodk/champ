@@ -881,6 +881,53 @@ pub async fn run_loop_with_ctx(
         ctx.messages.push(resp.to_assistant_message());
 
         if resp.tool_calls.is_empty() {
+            if let Err(reason) = check_completion_finish_reason(&resp.finish_reason) {
+                if let Some(sink) = jsonl.as_mut() {
+                    let _ = sink.message_completed_with_usage(
+                        &resp.content,
+                        "failed",
+                        resp.usage.as_ref(),
+                    );
+                } else if stream_to_stdout
+                    && !resp.content.ends_with('\n')
+                    && !resp.content.is_empty()
+                {
+                    println!();
+                }
+                if let (Some(sid), Some(cp_id)) =
+                    (ctx.session_id.as_deref(), turn_file_cp_id.as_deref())
+                {
+                    let _ = crate::session_log::record_post_checkpoint_hashes(
+                        &ctx.workspace,
+                        sid,
+                        cp_id,
+                    );
+                }
+                if let Ok(Some(rev_id)) =
+                    crate::review_cmd::record_agent_edits(&ctx.workspace, &ctx.pending_edits)
+                {
+                    if jsonl.is_none() && hooks.on_text.is_none() {
+                        eprintln!(
+                            "champ: recorded review {rev_id} — \"champ review list\" to inspect"
+                        );
+                    }
+                    ctx.pending_edits.clear();
+                }
+                let _ = run_lifecycle_hooks(
+                    HookEvent::Stop,
+                    ctx.session_id.as_deref(),
+                    None,
+                    &ctx.workspace,
+                )
+                .await;
+                advance_turn_phase(
+                    &mut turn_sm,
+                    turn_state::TurnPhase::Failed {
+                        reason: reason.clone(),
+                    },
+                );
+                return Err(reason);
+            }
             if let Some(sink) = jsonl.as_mut() {
                 let _ = sink.message_completed_with_usage(
                     &resp.content,
@@ -1200,6 +1247,24 @@ pub async fn run_loop_with_ctx(
         },
     );
     Err("max iterations reached".into())
+}
+
+fn check_completion_finish_reason(finish_reason: &str) -> Result<(), String> {
+    let trimmed = finish_reason.trim();
+    if trimmed.is_empty() {
+        return Ok(());
+    }
+    match trimmed.to_ascii_lowercase().as_str() {
+        "stop" | "end_turn" | "stop_sequence" | "tool_calls" | "tool_use" | "function_call" => {
+            Ok(())
+        }
+        "length" | "max_tokens" => Err(format!(
+            "LLM response truncated before completion (finish_reason: {trimmed})"
+        )),
+        _ => Err(format!(
+            "LLM stopped abnormally before completion (finish_reason: {trimmed})"
+        )),
+    }
 }
 
 fn now_ms_i64() -> i64 {
@@ -2333,11 +2398,15 @@ mod tests {
         (format!("http://{addr}/v1"), handle)
     }
 
-    fn sse_text_reply(text: &str) -> String {
+    fn sse_text_reply_with_reason(text: &str, finish_reason: &str) -> String {
         let chunk = json!({
-            "choices": [{ "delta": { "content": text }, "finish_reason": "stop" }]
+            "choices": [{ "delta": { "content": text }, "finish_reason": finish_reason }]
         });
         format!("data: {chunk}\n\ndata: [DONE]\n\n")
+    }
+
+    fn sse_text_reply(text: &str) -> String {
+        sse_text_reply_with_reason(text, "stop")
     }
 
     fn sse_tool_calls_reply(calls: &[(&str, &str, &str)]) -> String {
@@ -2475,7 +2544,7 @@ mod tests {
             prev: std::env::var("CHAMP_VERIFY_AFTER_EDIT").ok(),
         };
         #[cfg(windows)]
-        let check_cmd = r#"findstr /C:"GOOD" state.txt >nul"#;
+        let check_cmd = "findstr /L GOOD state.txt";
         #[cfg(not(windows))]
         let check_cmd = "grep -q GOOD state.txt";
         std::env::set_var("CHAMP_VERIFY_AFTER_EDIT", check_cmd);
@@ -2640,6 +2709,76 @@ while True:
             elapsed < Duration::from_secs(3),
             "LSP cancellation should be immediate, took {elapsed:?}"
         );
+
+        ctx.shutdown().await;
+        let _ = srv.await;
+        let _ = std::fs::remove_dir_all(&ws);
+    }
+
+    #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
+    async fn abnormal_finish_reason_prevents_false_success() {
+        let _env_guard = crate::security::TEST_ENV_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let ws = std::env::temp_dir().join(format!("champ-agent-finish-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&ws);
+        std::fs::create_dir_all(&ws).unwrap();
+
+        let (url, srv) = spawn_mock_openai_sse_server(vec![
+            sse_text_reply_with_reason("partial output", "length"),
+            sse_text_reply_with_reason("blocked output", "content_filter"),
+            sse_text_reply_with_reason("complete output", "end_turn"),
+        ])
+        .await;
+
+        let mut ctx = AgentRuntimeContext::new(&ws, mock_endpoint(url), false, true).await;
+        let mut hooks = TurnHooks::default();
+
+        let err_len = run_loop_with_ctx(
+            &mut ctx,
+            "write long essay",
+            None,
+            2,
+            true,
+            &mut hooks,
+            &mut None,
+            Some(false),
+        )
+        .await
+        .expect_err("truncated length finish_reason must fail");
+        assert!(err_len.contains("truncated"), "got: {err_len}");
+        assert!(err_len.contains("length"), "got: {err_len}");
+
+        let err_filter = run_loop_with_ctx(
+            &mut ctx,
+            "blocked prompt",
+            None,
+            2,
+            true,
+            &mut hooks,
+            &mut None,
+            Some(false),
+        )
+        .await
+        .expect_err("content_filter finish_reason must fail");
+        assert!(err_filter.contains("abnormally"), "got: {err_filter}");
+        assert!(err_filter.contains("content_filter"), "got: {err_filter}");
+
+        let (reply, status) = run_loop_with_ctx(
+            &mut ctx,
+            "normal prompt",
+            None,
+            2,
+            true,
+            &mut hooks,
+            &mut None,
+            Some(false),
+        )
+        .await
+        .expect("end_turn finish_reason should succeed");
+        assert_eq!(status, "success");
+        assert_eq!(reply, "complete output");
 
         ctx.shutdown().await;
         let _ = srv.await;
