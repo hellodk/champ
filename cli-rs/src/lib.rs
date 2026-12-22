@@ -8,6 +8,7 @@ pub mod cancel;
 pub mod config_cmd;
 pub mod diag_log;
 pub mod doctor_cmd;
+pub mod enterprise_skills;
 pub mod error;
 pub mod hooks;
 pub mod index_builder;
