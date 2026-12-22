@@ -755,6 +755,9 @@ async fn endpoints_modal_navigates_and_renders_all_modes() {
 
 #[tokio::test]
 async fn modals_render_with_active_light_and_dark_theme_background() {
+    // Theme bg assertions require colors; agent hosts often set NO_COLOR globally.
+    let saved_no_color = std::env::var_os("NO_COLOR");
+    std::env::remove_var("NO_COLOR");
     let ws = temp_ws("theme-consistency");
     let mut st = make_state(&ws).await;
     let modals = vec![
@@ -796,6 +799,11 @@ async fn modals_render_with_active_light_and_dark_theme_background() {
         }
     }
 
+    if let Some(v) = saved_no_color {
+        std::env::set_var("NO_COLOR", v);
+    } else {
+        std::env::remove_var("NO_COLOR");
+    }
     let _ = std::fs::remove_dir_all(&ws);
 }
 
