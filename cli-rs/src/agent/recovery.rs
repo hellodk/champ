@@ -70,7 +70,8 @@ pub fn repair_interrupted_tool_calls(messages: &mut Vec<Value>) -> RecoveryRepor
 }
 
 /// Validate a tool call's parsed JSON arguments against its declared OpenAI-style
-/// function parameter schema (`required` fields and top-level `object` type).
+/// function parameter schema (`required` fields, top-level `object` type, and
+/// primitive property types when declared).
 pub fn validate_tool_args(
     tool_name: &str,
     args: &Value,
@@ -87,23 +88,49 @@ pub fn validate_tool_args(
     let Some(params) = spec.get("function").and_then(|f| f.get("parameters")) else {
         return Ok(());
     };
-    let Some(required) = params.get("required").and_then(|r| r.as_array()) else {
-        return Ok(());
-    };
     let obj = args.as_object().expect("checked is_object");
-    let mut missing: Vec<&str> = Vec::new();
-    for req in required {
-        if let Some(field) = req.as_str() {
-            if !obj.contains_key(field) || obj.get(field).is_some_and(|v| v.is_null()) {
-                missing.push(field);
+    if let Some(required) = params.get("required").and_then(|r| r.as_array()) {
+        let mut missing: Vec<&str> = Vec::new();
+        for req in required {
+            if let Some(field) = req.as_str() {
+                if !obj.contains_key(field) || obj.get(field).is_some_and(|v| v.is_null()) {
+                    missing.push(field);
+                }
             }
         }
+        if !missing.is_empty() {
+            return Err(format!(
+                "invalid arguments for tool '{tool_name}': missing required parameter(s): {}",
+                missing.join(", ")
+            ));
+        }
     }
-    if !missing.is_empty() {
-        return Err(format!(
-            "invalid arguments for tool '{tool_name}': missing required parameter(s): {}",
-            missing.join(", ")
-        ));
+    if let Some(props) = params.get("properties").and_then(|p| p.as_object()) {
+        for (key, val) in obj {
+            if val.is_null() {
+                continue;
+            }
+            let Some(prop_schema) = props.get(key) else {
+                continue;
+            };
+            let Some(expected_type) = prop_schema.get("type").and_then(|t| t.as_str()) else {
+                continue;
+            };
+            let type_ok = match expected_type {
+                "string" => val.is_string(),
+                "integer" => val.is_i64() || val.is_u64(),
+                "number" => val.is_number(),
+                "boolean" => val.is_boolean(),
+                "array" => val.is_array(),
+                "object" => val.is_object(),
+                _ => true,
+            };
+            if !type_ok {
+                return Err(format!(
+                    "invalid arguments for tool '{tool_name}': parameter '{key}' expected {expected_type}"
+                ));
+            }
+        }
     }
     Ok(())
 }
@@ -212,5 +239,37 @@ mod tests {
         assert!(!dedup.mark_if_new("c1"));
         assert!(dedup.mark_if_new("c2"));
         assert!(!dedup.mark_if_new("c2"));
+    }
+
+    #[test]
+    fn validates_declared_property_types() {
+        let spec = json!({
+            "type": "function",
+            "function": {
+                "name": "lsp_hover",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "path": { "type": "string" },
+                        "line": { "type": "integer" },
+                        "includeDeclaration": { "type": "boolean" }
+                    },
+                    "required": ["path", "line"]
+                }
+            }
+        });
+        assert!(validate_tool_args(
+            "lsp_hover",
+            &json!({"path": "a.rs", "line": 3, "includeDeclaration": true}),
+            Some(&spec)
+        )
+        .is_ok());
+        let err = validate_tool_args(
+            "lsp_hover",
+            &json!({"path": "a.rs", "line": "three"}),
+            Some(&spec),
+        )
+        .unwrap_err();
+        assert!(err.contains("parameter 'line' expected integer"));
     }
 }

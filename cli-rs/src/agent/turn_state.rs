@@ -102,13 +102,64 @@ impl TurnStateMachine {
         self.iteration
     }
 
-    /// Advance to the next phase. Terminal states cannot transition further.
+    /// Returns whether transitioning from the current phase to `next` is permitted
+    /// by the turn lifecycle state machine.
+    pub fn can_transition_to(&self, next: &TurnPhase) -> bool {
+        if self.phase.is_terminal() {
+            return false;
+        }
+        if matches!(next, TurnPhase::Cancelled | TurnPhase::Failed { .. }) {
+            return true;
+        }
+        matches!(
+            (&self.phase, next),
+            (
+                TurnPhase::PreparingContext,
+                TurnPhase::CompactingContext | TurnPhase::StreamingModel { .. },
+            ) | (
+                TurnPhase::CompactingContext,
+                TurnPhase::StreamingModel { .. } | TurnPhase::CompactingContext,
+            ) | (
+                TurnPhase::StreamingModel { .. },
+                TurnPhase::ValidatingToolCalls
+                    | TurnPhase::ExecutingTools { .. }
+                    | TurnPhase::CompactingContext
+                    | TurnPhase::StreamingModel { .. }
+                    | TurnPhase::Completed,
+            ) | (
+                TurnPhase::ValidatingToolCalls,
+                TurnPhase::AwaitingApproval { .. }
+                    | TurnPhase::ExecutingTools { .. }
+                    | TurnPhase::CompactingContext
+                    | TurnPhase::StreamingModel { .. },
+            ) | (
+                TurnPhase::AwaitingApproval { .. },
+                TurnPhase::ExecutingTools { .. } | TurnPhase::CompactingContext,
+            ) | (
+                TurnPhase::ExecutingTools { .. },
+                TurnPhase::CompactingContext
+                    | TurnPhase::StreamingModel { .. }
+                    | TurnPhase::Completed,
+            )
+        )
+    }
+
+    /// Advance to the next phase. Enforces valid lifecycle transitions and
+    /// prevents leaving terminal states.
     pub fn transition(&mut self, next: TurnPhase) -> Result<(), String> {
         if self.phase.is_terminal() {
             return Err(format!(
                 "cannot transition turn '{}' from terminal phase '{}'",
                 self.turn_id,
                 self.phase.as_status_label()
+            ));
+        }
+        if !self.can_transition_to(&next) {
+            return Err(format!(
+                "invalid transition for turn '{}' from '{}' to '{}'",
+                self.turn_id,
+                self.phase.as_status_label(),
+                next.as_status_label()
             ));
         }
         if matches!(next, TurnPhase::StreamingModel { .. }) {
@@ -152,5 +203,37 @@ mod tests {
         assert!(ToolCallStatus::Succeeded.is_terminal());
         assert!(ToolCallStatus::Failed.is_terminal());
         assert!(ToolCallStatus::Cancelled.is_terminal());
+    }
+
+    #[test]
+    fn enforces_valid_lifecycle_transitions_and_rejects_invalid_jumps() {
+        let mut sm = TurnStateMachine::new("turn-2");
+        assert!(sm.transition(TurnPhase::Completed).is_err());
+        assert!(sm
+            .transition(TurnPhase::ExecutingTools {
+                batch_id: "b0".into()
+            })
+            .is_err());
+
+        sm.transition(TurnPhase::CompactingContext).unwrap();
+        sm.transition(TurnPhase::StreamingModel { attempt: 1 })
+            .unwrap();
+        sm.transition(TurnPhase::ValidatingToolCalls).unwrap();
+        assert!(sm.transition(TurnPhase::Completed).is_err());
+
+        sm.transition(TurnPhase::AwaitingApproval {
+            pending_ids: vec!["call_1".into()],
+        })
+        .unwrap();
+        sm.transition(TurnPhase::ExecutingTools {
+            batch_id: "iter-0".into(),
+        })
+        .unwrap();
+        sm.transition(TurnPhase::CompactingContext).unwrap();
+        sm.transition(TurnPhase::StreamingModel { attempt: 1 })
+            .unwrap();
+        sm.transition(TurnPhase::Completed).unwrap();
+        assert_eq!(sm.iteration(), 2);
+        assert!(sm.phase().is_terminal());
     }
 }
