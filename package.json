@@ -424,7 +424,8 @@
     "test:report-legacy": "node scripts/run-tests-and-report.js",
     "lint": "eslint src/ test/ --ext .ts,.tsx",
     "format": "prettier --write 'src/**/*.ts' 'test/**/*.ts' 'webview-ui/src/**/*.tsx'",
-    "prepare": "husky"
+    "prepare": "husky",
+    "postinstall": "node -e \"const v=require('./package.json').version; console.warn('[champ] champ-ts npm bin is deprecated (removed in v3.0.0). End users should install the native Rust CLI: https://github.com/hellodk/champ#install (v'+v+').');\""
   },
   "devDependencies": {
     "@playwright/test": "^1.66.1",

@@ -103,3 +103,5 @@
 ## After Phase 4
 
 Phases 0–4 above are complete on `feat/rust-phase2`. Remaining north-star work (native index rebuild/watch, headless LSP, release matrix, TUI parity, PR merge/CI) is tracked in **[plans/RUST_CLI_POST_DEPRECATION_PLAN.md](plans/RUST_CLI_POST_DEPRECATION_PLAN.md)**.
+
+**Phase 5+ (removal):** Deprecation warnings, Ink retirement, and `champ-ts` / `ts_delegate` deletion for **v3.0.0** — sequenced in **[plans/TS_SUNSET_UX_README_PLAN.md](plans/TS_SUNSET_UX_README_PLAN.md)** with UX/readme work from the Dec 2026 production review.

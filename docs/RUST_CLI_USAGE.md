@@ -104,7 +104,7 @@ In the TUI:
 
 **`champ index --clear`**, **`--rebuild`**, and **`--watch`** are native (no Node). Use them after `champ setup` points the **embedding** task at a model such as `nomic-embed-text` on Ollama.
 
-The Rust agent exposes **`codebase_search`** (persisted `.idx` vectors + keyword fallback). Optional: legacy `champ-ts index` when you also install the TypeScript stack (`CHAMP_INSTALL_TS=1`).
+The Rust agent exposes **`codebase_search`** (persisted `.idx` vectors + keyword fallback). Use native `champ index --rebuild` / `--watch` — no `champ-ts` required.
 
 ```bash
 champ board move t_1 in_progress

@@ -8,6 +8,19 @@ describe("consolidated README user guide & docs consistency (#441)", () => {
   const readme = readFileSync(path.join(ROOT, "README.md"), "utf8");
   const userGuide = readFileSync(path.join(ROOT, "docs/USER_GUIDE.md"), "utf8");
 
+  it("README includes positioning, comparison, and sunset sections (W-DOCS)", () => {
+    for (const needle of [
+      "## How Champ compares",
+      "## Who should use Champ",
+      "Migration from champ-ts",
+      "v3.0.0",
+      "champ index --rebuild",
+    ]) {
+      expect(readme).toContain(needle);
+    }
+    expect(readme).not.toMatch(/rebuild via champ-ts/i);
+  });
+
   it("README covers all required sections and native commands", () => {
     for (const needle of [
       "champ setup --yes --ollama",

@@ -4,7 +4,19 @@ import path from "node:path";
 
 const ROOT = path.resolve(__dirname, "../../..");
 
+/** champ-mainjs-budget: raise only with explicit waiver in TS_SUNSET plan PR */
+const MAIN_JS_LINE_BUDGET = 2800;
+
 describe("webview source/build parity and ownership", () => {
+  it("keeps webview-ui/static/main.js under line budget (W-VERIFY V.2)", () => {
+    const mainJs = readFileSync(
+      path.join(ROOT, "webview-ui/static/main.js"),
+      "utf8",
+    );
+    const lines = mainJs.split("\n").length;
+    expect(lines).toBeLessThanOrEqual(MAIN_JS_LINE_BUDGET);
+  });
+
   it("keeps static assets byte-identical to webview-ui/dist", () => {
     for (const file of ["main.js", "main.css", "workflow.css"]) {
       const src = readFileSync(

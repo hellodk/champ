@@ -269,7 +269,7 @@ if [ -z "$LOCAL_TARBALL" ] && [ -z "$RUST_BIN" ]; then
     REPORTED_RAW="$("$CHAMP_BIN" --version 2>/dev/null || true)"
     if [ "$CHAMP_INSTALL_TS" != "1" ]; then
       echo "champ install: installed native Rust CLI to $CHAMP_BIN (no Node required)" >&2
-      echo "champ install: Ink/LSP stack: re-run with CHAMP_INSTALL_TS=1 for champ-ts" >&2
+      echo "champ install: champ-ts (legacy Ink CLI) is deprecated — removed in v3.0.0; optional install: CHAMP_INSTALL_TS=1" >&2
       printf '%s\n' "$REPORTED_RAW"
       exit 0
     fi
