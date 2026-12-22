@@ -83,25 +83,70 @@ fn is_local_http_url(url: &str) -> bool {
     })
 }
 
+fn format_error_chain(err: &dyn std::error::Error) -> String {
+    let mut parts = vec![err.to_string()];
+    let mut cur = err.source();
+    while let Some(src) = cur {
+        let msg = src.to_string();
+        if !parts.last().is_some_and(|prev| prev.contains(&msg)) {
+            parts.push(msg);
+        }
+        cur = src.source();
+    }
+    parts.join(": ")
+}
+
+fn github_api_bearer_token(url: &str) -> Option<String> {
+    let parsed = reqwest::Url::parse(url).ok()?;
+    if parsed.scheme() != "https" || parsed.host_str() != Some("api.github.com") {
+        return None;
+    }
+    std::env::var("GITHUB_TOKEN")
+        .or_else(|_| std::env::var("GH_TOKEN"))
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+}
+
 impl UpdateTransport for RealUpdateTransport {
     fn get_bytes(&self, url: &str) -> Result<HttpResponseData, String> {
         let allow_local_http = is_local_http_url(url);
         let mut builder = Client::builder()
+            .connect_timeout(std::time::Duration::from_secs(15))
             .timeout(std::time::Duration::from_secs(120))
             .user_agent("champ-cli")
             .https_only(!allow_local_http);
         if allow_local_http {
             builder = builder.redirect(reqwest::redirect::Policy::none());
         }
-        let client = builder.build().map_err(|e| e.to_string())?;
-        let resp = client
-            .get(url)
-            .header("Accept", "application/vnd.github+json")
-            .send()
-            .map_err(|e| e.to_string())?;
-        let status = resp.status().as_u16();
-        let body = resp.bytes().map_err(|e| e.to_string())?.to_vec();
-        Ok(HttpResponseData { status, body })
+        let client = builder.build().map_err(|e| format_error_chain(&e))?;
+        let token = github_api_bearer_token(url);
+        let max_attempts = if allow_local_http { 1 } else { 3 };
+        let mut last_err = String::new();
+
+        for attempt in 1..=max_attempts {
+            let mut req = client
+                .get(url)
+                .header("Accept", "application/vnd.github+json");
+            if let Some(ref tok) = token {
+                req = req.bearer_auth(tok);
+            }
+            match req.send() {
+                Ok(resp) => {
+                    let status = resp.status().as_u16();
+                    let body = resp.bytes().map_err(|e| format_error_chain(&e))?.to_vec();
+                    return Ok(HttpResponseData { status, body });
+                }
+                Err(e) => {
+                    last_err = format_error_chain(&e);
+                    if attempt < max_attempts {
+                        let backoff_ms = 500u64 * (1u64 << (attempt - 1));
+                        std::thread::sleep(std::time::Duration::from_millis(backoff_ms));
+                    }
+                }
+            }
+        }
+        Err(last_err)
     }
 
     fn run_command(
