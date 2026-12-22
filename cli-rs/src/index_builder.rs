@@ -33,6 +33,79 @@ pub trait EmbeddingBackend {
     fn embed_batch(&self, texts: &[String]) -> ChampResult<Vec<Vec<f32>>>;
 }
 
+/// Native HTTP embedding backend talking directly to any OpenAI/Ollama `/v1/embeddings` endpoint.
+pub struct HttpEmbeddingBackend {
+    pub endpoint: crate::index_search::EmbeddingEndpoint,
+}
+
+impl HttpEmbeddingBackend {
+    pub fn from_config() -> ChampResult<Self> {
+        let endpoint = crate::index_search::resolve_embedding_endpoint()
+            .map_err(|e| ChampError::Config { message: e })?;
+        Ok(Self { endpoint })
+    }
+}
+
+impl EmbeddingBackend for HttpEmbeddingBackend {
+    fn model_id(&self) -> &str {
+        &self.endpoint.model
+    }
+
+    fn embed_batch(&self, texts: &[String]) -> ChampResult<Vec<Vec<f32>>> {
+        let url = crate::index_search::embeddings_url(&self.endpoint.base_url);
+        let client = reqwest::blocking::Client::builder()
+            .timeout(std::time::Duration::from_secs(60))
+            .build()
+            .map_err(|e| ChampError::provider("embeddings", e.to_string(), false, None))?;
+
+        let mut all = Vec::with_capacity(texts.len());
+        for batch in texts.chunks(32) {
+            let mut req = client.post(&url).json(&serde_json::json!({
+                "model": self.endpoint.model,
+                "input": batch,
+            }));
+            if let Some(key) = &self.endpoint.api_key {
+                req = req.bearer_auth(key);
+            }
+            let resp = req
+                .send()
+                .map_err(|e| ChampError::provider("embeddings", e.to_string(), true, None))?;
+            let status = resp.status();
+            if !status.is_success() {
+                let body = resp.text().unwrap_or_default();
+                return Err(ChampError::provider(
+                    "embeddings",
+                    format!("HTTP {status}: {body}"),
+                    status.as_u16() == 429 || status.is_server_error(),
+                    Some(status.as_u16()),
+                ));
+            }
+            let parsed: serde_json::Value = resp
+                .json()
+                .map_err(|e| ChampError::provider("embeddings", e.to_string(), false, None))?;
+            let data = parsed
+                .get("data")
+                .and_then(|d| d.as_array())
+                .ok_or_else(|| {
+                    ChampError::provider("embeddings", "response missing data array", false, None)
+                })?;
+            for item in data {
+                let vec: Vec<f32> = item
+                    .get("embedding")
+                    .and_then(|e| e.as_array())
+                    .ok_or_else(|| {
+                        ChampError::provider("embeddings", "item missing embedding vector", false, None)
+                    })?
+                    .iter()
+                    .filter_map(|n| n.as_f64().map(|f| f as f32))
+                    .collect();
+                all.push(vec);
+            }
+        }
+        Ok(all)
+    }
+}
+
 /// Split source text into overlapping line windows with basic symbol detection.
 pub fn chunk_source_file(rel_path: &str, content: &str) -> Vec<SourceChunk> {
     let lines: Vec<&str> = content.lines().collect();

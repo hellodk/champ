@@ -77,6 +77,109 @@ fn base64url_no_pad(bytes: &[u8]) -> String {
     out
 }
 
+/// Build a standard OAuth 2.0 Authorization Code + PKCE URL.
+pub fn build_authorize_url(
+    authorize_endpoint: &str,
+    client_id: &str,
+    redirect_uri: &str,
+    scope: &str,
+    state: &str,
+    pkce: &PkcePair,
+) -> String {
+    format!(
+        "{}?response_type=code&client_id={}&redirect_uri={}&scope={}&state={}&code_challenge={}&code_challenge_method={}",
+        authorize_endpoint.trim_end_matches('?'),
+        url_encode_param(client_id),
+        url_encode_param(redirect_uri),
+        url_encode_param(scope),
+        url_encode_param(state),
+        url_encode_param(&pkce.challenge),
+        pkce.method,
+    )
+}
+
+/// Extract and validate `code` and `state` from an HTTP GET callback request line.
+pub fn parse_oauth_callback_query(query: &str, expected_state: &str) -> ChampResult<String> {
+    let mut code: Option<String> = None;
+    let mut state: Option<String> = None;
+    let mut error: Option<String> = None;
+
+    for pair in query.split('&') {
+        let Some((k, v)) = pair.split_once('=') else {
+            continue;
+        };
+        match k {
+            "code" => code = Some(v.to_string()),
+            "state" => state = Some(v.to_string()),
+            "error" => error = Some(v.to_string()),
+            _ => {}
+        }
+    }
+
+    if let Some(err) = error {
+        return Err(ChampError::provider("oauth", format!("authorization denied: {err}"), false, None));
+    }
+    if state.as_deref() != Some(expected_state) {
+        return Err(ChampError::validation("state", "OAuth CSRF state mismatch"));
+    }
+    code.filter(|c| !c.is_empty())
+        .ok_or_else(|| ChampError::validation("code", "missing authorization code in callback"))
+}
+
+/// Bind an ephemeral localhost callback listener (`127.0.0.1:0`) and await a single OAuth redirect.
+pub async fn await_loopback_callback(
+    listener: tokio::net::TcpListener,
+    expected_state: String,
+    timeout: std::time::Duration,
+) -> ChampResult<String> {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let (mut stream, _) = tokio::time::timeout(timeout, listener.accept())
+        .await
+        .map_err(|_| ChampError::timeout("oauth_loopback_callback", timeout.as_millis() as u64))?
+        .map_err(|e| ChampError::io("accept oauth loopback", e))?;
+
+    let mut buf = [0u8; 4096];
+    let n = stream
+        .read(&mut buf)
+        .await
+        .map_err(|e| ChampError::io("read oauth callback", e))?;
+    let req_text = String::from_utf8_lossy(&buf[..n]);
+    let first_line = req_text.lines().next().unwrap_or("");
+    let path_and_query = first_line.split_whitespace().nth(1).unwrap_or("");
+    let query = path_and_query.split_once('?').map(|(_, q)| q).unwrap_or("");
+
+    let result = parse_oauth_callback_query(query, &expected_state);
+    let (status_line, body) = match &result {
+        Ok(_) => (
+            "HTTP/1.1 200 OK",
+            "<html><body><h2>Champ authentication complete.</h2><p>You may close this tab.</p></body></html>",
+        ),
+        Err(_) => (
+            "HTTP/1.1 400 Bad Request",
+            "<html><body><h2>Champ authentication failed.</h2><p>Return to your terminal for details.</p></body></html>",
+        ),
+    };
+    let resp = format!(
+        "{status_line}\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    );
+    let _ = stream.write_all(resp.as_bytes()).await;
+    result
+}
+
+fn url_encode_param(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    for b in raw.bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
+            out.push(b as char);
+        } else {
+            out.push_str(&format!("%{b:02X}"));
+        }
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -105,5 +208,32 @@ mod tests {
         assert!(!tok.needs_refresh(900));
         assert!(tok.needs_refresh(940));
         assert!(tok.needs_refresh(1_005));
+    }
+
+    #[tokio::test]
+    async fn loopback_callback_accepts_matching_state_and_rejects_csrf() {
+        use tokio::io::AsyncWriteExt;
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let expected_state = "state-xyz".to_string();
+
+        let srv = tokio::spawn(await_loopback_callback(
+            listener,
+            expected_state.clone(),
+            std::time::Duration::from_secs(5),
+        ));
+
+        let mut client = tokio::net::TcpStream::connect(addr).await.unwrap();
+        client
+            .write_all(b"GET /callback?code=auth-code-123&state=state-xyz HTTP/1.1\r\nHost: localhost\r\n\r\n")
+            .await
+            .unwrap();
+
+        let code = srv.await.unwrap().unwrap();
+        assert_eq!(code, "auth-code-123");
+
+        let csrf_err = parse_oauth_callback_query("code=abc&state=wrong", "state-xyz").unwrap_err();
+        assert!(csrf_err.to_string().contains("state mismatch"));
     }
 }

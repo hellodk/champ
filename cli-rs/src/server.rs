@@ -516,6 +516,27 @@ pub async fn handle_http_request(
         return Ok(json_response(StatusCode::OK, json!({ "tools": tools })));
     }
 
+    if method == Method::GET && path == "/v1/events/replay" {
+        let last_id = req
+            .headers()
+            .get("last-event-id")
+            .and_then(|v| v.to_str().ok())
+            .and_then(|s| s.trim().parse::<u64>().ok())
+            .unwrap_or(0);
+        let frames: String = state
+            .replay_log()
+            .replay_since(last_id)
+            .into_iter()
+            .map(|ev| ev.to_sse_frame())
+            .collect();
+        return Ok(Response::builder()
+            .status(StatusCode::OK)
+            .header("content-type", "text/event-stream")
+            .header("cache-control", "no-cache")
+            .body(Full::new(Bytes::from(frames)).boxed())
+            .unwrap());
+    }
+
     if method == Method::GET && path == "/v1/audit" {
         let audit_path = state.workspace.join(".champ").join("audit.jsonl");
         let lines: Vec<Value> = fs::read_to_string(&audit_path)
@@ -812,8 +833,22 @@ pub async fn handle_http_request(
                             json!({ "error": "text is required" }),
                         ));
                     }
+                    let _lease = match state.leases().try_acquire(sid, "http-prompt") {
+                        Ok(g) => g,
+                        Err(msg) => {
+                            return Ok(json_response(
+                                StatusCode::CONFLICT,
+                                json!({ "error": msg }),
+                            ));
+                        }
+                    };
                     let model = body.get("model").and_then(|v| v.as_str());
-                    return Ok(run_session_prompt(&state, sid, &text, model).await);
+                    let resp = run_session_prompt(&state, sid, &text, model).await;
+                    state.replay_log().push(
+                        "session_turn_completed",
+                        json!({ "sessionId": sid }).to_string(),
+                    );
+                    return Ok(resp);
                 }
                 (Method::POST, "abort") => {
                     if let Some(slot) = state.sessions.lock().await.get(sid).cloned() {

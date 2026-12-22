@@ -892,6 +892,8 @@ pub struct TuiState {
     pub text_selection: Option<TextSelection>,
     pub last_frame_lines: Vec<String>,
     pub copy_toast: Option<(String, usize)>,
+    pub toasts: super::components::toast::ToastQueue,
+    pub modal_transition: super::animations::TransitionState,
 }
 
 impl TuiState {
@@ -1063,6 +1065,8 @@ impl TuiState {
             text_selection: None,
             last_frame_lines: Vec::new(),
             copy_toast: None,
+            toasts: super::components::toast::ToastQueue::default(),
+            modal_transition: super::animations::TransitionState::completed(),
         };
         for tool in crate::allowlist::load_tools(workspace) {
             s.persistent_allowed_tools.insert(tool);

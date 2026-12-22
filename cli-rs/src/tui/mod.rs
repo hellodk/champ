@@ -1,5 +1,6 @@
 //! Ratatui TUI modules (state, rendering, events, worker, approval UI, tool cards).
 
+pub mod animations;
 pub mod approval_ui;
 pub mod clipboard;
 pub mod cockpit_render;

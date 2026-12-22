@@ -135,6 +135,74 @@ pub fn run_policy_test_cases(
         .collect())
 }
 
+/// CLI handler for `champ audit status|export [file]|verify <file>` and `champ policy test <cases.json>`.
+pub fn run_audit_cli(workspace: &Path, argv: &[String]) -> (i32, String, String) {
+    let sub = argv.get(1).map(|s| s.as_str()).unwrap_or("status");
+    match sub {
+        "status" => match verify_hash_chain(workspace) {
+            Ok(count) => (
+                0,
+                format!(
+                    "Audit hash chain: {} ({count} verified entries)\n",
+                    hash_chain_status(workspace)
+                ),
+                String::new(),
+            ),
+            Err(reason) => (3, String::new(), format!("Audit hash chain invalid: {reason}\n")),
+        },
+        "export" => match export_audit_bundle(workspace) {
+            Ok(bundle) => {
+                let json = serde_json::to_string_pretty(&bundle).unwrap_or_default() + "\n";
+                if let Some(out_file) = argv.get(2) {
+                    match fs::write(out_file, &json) {
+                        Ok(()) => (
+                            0,
+                            format!(
+                                "Exported verified audit bundle ({} entries) to {out_file}\n",
+                                bundle.verified_entries
+                            ),
+                            String::new(),
+                        ),
+                        Err(e) => (1, String::new(), format!("failed to write {out_file}: {e}\n")),
+                    }
+                } else {
+                    (0, json, String::new())
+                }
+            }
+            Err(e) => (e.exit_code(), String::new(), format!("{e}\n")),
+        },
+        "verify" => {
+            let Some(path) = argv.get(2) else {
+                return (2, String::new(), "usage: champ audit verify <bundle.json>\n".into());
+            };
+            let raw = match fs::read_to_string(path) {
+                Ok(s) => s,
+                Err(e) => return (1, String::new(), format!("failed to read {path}: {e}\n")),
+            };
+            let bundle: AuditBundle = match serde_json::from_str(&raw) {
+                Ok(b) => b,
+                Err(e) => return (2, String::new(), format!("invalid bundle JSON: {e}\n")),
+            };
+            match verify_audit_bundle(&bundle) {
+                Ok(()) => (
+                    0,
+                    format!(
+                        "Audit bundle verified OK (entries={}, sha256={})\n",
+                        bundle.verified_entries, bundle.bundle_sha256
+                    ),
+                    String::new(),
+                ),
+                Err(e) => (e.exit_code(), String::new(), format!("{e}\n")),
+            }
+        }
+        other => (
+            2,
+            String::new(),
+            format!("unknown audit subcommand: {other} (expected status|export|verify)\n"),
+        ),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

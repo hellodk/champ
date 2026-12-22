@@ -392,7 +392,15 @@ fn terminate_process_group(pid: Option<u32>) {
             }
         }
     }
-    #[cfg(not(unix))]
+    #[cfg(windows)]
+    if let Some(p) = pid {
+        let _ = std::process::Command::new("taskkill")
+            .args(["/PID", &p.to_string(), "/T", "/F"])
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status();
+    }
+    #[cfg(all(not(unix), not(windows)))]
     let _ = pid;
 }
 
