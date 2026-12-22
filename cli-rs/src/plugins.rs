@@ -496,11 +496,81 @@ pub fn run_plugin_cli(workspace: &Path, argv: &[String]) -> (i32, String, String
                 Err(e) => (2, String::new(), format!("{e}\n")),
             }
         }
+        "install" | "upgrade" => {
+            let Some(src) = argv.get(2) else {
+                return (
+                    2,
+                    String::new(),
+                    format!("usage: champ plugin {sub} <source-dir>\n"),
+                );
+            };
+            let plugins_root = crate::config_cmd::champ_home()
+                .join(".champ")
+                .join("plugins");
+            let champ_ver = env!("CARGO_PKG_VERSION");
+            match crate::plugin_lifecycle::install_or_upgrade_plugin(
+                Path::new(src),
+                &plugins_root,
+                champ_ver,
+            ) {
+                Ok(m) => {
+                    crate::audit_log::record_tool(
+                        workspace,
+                        "plugin_install",
+                        "allow",
+                        "ok",
+                        Some(&format!("{}@{}", m.name, m.version)),
+                    );
+                    (
+                        0,
+                        format!(
+                            "Installed plugin {}@{} into {}\n",
+                            m.name,
+                            m.version,
+                            plugins_root.join(&m.name).display()
+                        ),
+                        String::new(),
+                    )
+                }
+                Err(e) => (e.exit_code(), String::new(), format!("{e}\n")),
+            }
+        }
+        "verify" => {
+            let Some(name) = argv.get(2) else {
+                return (2, String::new(), "usage: champ plugin verify <name>\n".into());
+            };
+            let dir = crate::config_cmd::champ_home()
+                .join(".champ")
+                .join("plugins")
+                .join(name);
+            let champ_ver = env!("CARGO_PKG_VERSION");
+            match crate::plugin_lifecycle::verify_plugin_dir(&dir, champ_ver) {
+                Ok(m) => (
+                    0,
+                    format!("Plugin {}@{} verified OK ({} checksum(s)).\n", m.name, m.version, m.checksums.len()),
+                    String::new(),
+                ),
+                Err(e) => (e.exit_code(), String::new(), format!("{e}\n")),
+            }
+        }
+        "remove" => {
+            let Some(name) = argv.get(2) else {
+                return (2, String::new(), "usage: champ plugin remove <name>\n".into());
+            };
+            let plugins_root = crate::config_cmd::champ_home()
+                .join(".champ")
+                .join("plugins");
+            match crate::plugin_lifecycle::remove_plugin(&plugins_root, name) {
+                Ok(true) => (0, format!("Removed plugin: {name}\n"), String::new()),
+                Ok(false) => (1, String::new(), format!("plugin not found: {name}\n")),
+                Err(e) => (e.exit_code(), String::new(), format!("{e}\n")),
+            }
+        }
         other => (
             2,
             String::new(),
             format!(
-                "unknown plugin subcommand: {other} (expected list|inspect|list-readonly|allow-readonly|revoke-readonly)\n"
+                "unknown plugin subcommand: {other} (expected list|inspect|install|upgrade|verify|remove|list-readonly|allow-readonly|revoke-readonly)\n"
             ),
         ),
     }

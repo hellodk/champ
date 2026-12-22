@@ -36,7 +36,7 @@ pub fn expand_tabs_for_tui(text: &str) -> String {
 }
 
 fn blink_caret(tick: usize) -> &'static str {
-    if (tick / 8) % 2 == 0 {
+    if (tick / 8).is_multiple_of(2) {
         "▏"
     } else {
         " "

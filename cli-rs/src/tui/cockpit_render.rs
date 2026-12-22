@@ -258,6 +258,36 @@ fn transcript_lines(state: &TuiState) -> TranscriptRenderResult {
         lines.push(Line::from(""));
     }
 
+    if state.busy {
+        let pulse = super::animations::pulsing_running_dot(state.tick, t.ok(), t.muted());
+        let active_tool = state
+            .tool_records
+            .iter()
+            .rev()
+            .find(|r| r.status == super::tool_cards::ToolCardStatus::Running);
+        let status_text = if let Some(tool) = active_tool {
+            let icon = super::animations::tool_execution_indicator(state.tick);
+            format!(" {icon} Running {}…", tool.name)
+        } else {
+            let label = super::animations::thinking_status_label(state.tick, "Thinking");
+            format!(" {label}")
+        };
+        lines.push(
+            Line::from(vec![
+                Span::styled("▎ ", Style::default().fg(t.accent()).bg(t.llm_card_bg())),
+                pulse,
+                Span::styled(
+                    status_text,
+                    Style::default()
+                        .fg(t.accent())
+                        .bg(t.llm_card_bg())
+                        .add_modifier(Modifier::BOLD),
+                ),
+            ])
+            .style(Style::default().bg(t.llm_card_bg())),
+        );
+    }
+
     if !state.reasoning_buf.is_empty() && state.busy {
         let single_line: String = state
             .reasoning_buf
@@ -345,9 +375,9 @@ fn composer_top_render(state: &TuiState, compact: bool) -> ComposerTopRender {
         format!("{} ({branch})", state.workspace_label)
     };
     let clean_model = super::state::format_model_display_name(&state.model_label);
-    let model_text = if state.provider_label == "openai-compatible" && clean_model.contains('/') {
-        clean_model
-    } else if state.provider_label.is_empty() {
+    let model_text = if (state.provider_label == "openai-compatible" && clean_model.contains('/'))
+        || state.provider_label.is_empty()
+    {
         clean_model
     } else {
         format!("{}/{clean_model}", state.provider_label)
@@ -863,7 +893,9 @@ pub fn draw_v8_layout(f: &mut Frame, state: &mut TuiState) {
             "  @file     Attach file or workspace context",
         ]
         .join("\n");
-        let popup = centered_rect(if compact { 92 } else { 72 }, 55, area);
+        let popup = state
+            .modal_transition
+            .interpolate_rect(centered_rect(if compact { 92 } else { 72 }, 55, area));
         f.render_widget(Clear, popup);
         f.render_widget(
             Paragraph::new(help)
@@ -878,6 +910,12 @@ pub fn draw_v8_layout(f: &mut Frame, state: &mut TuiState) {
                 ),
             popup,
         );
+    }
+
+    if !state.toasts.is_empty() {
+        let layout_rects = super::layout::compute_cockpit_layout(area, 4, false);
+        let tokens = super::theme::ThemeTokens::for_theme(state.theme);
+        state.toasts.render(f, layout_rects.toast_area, &tokens);
     }
 }
 

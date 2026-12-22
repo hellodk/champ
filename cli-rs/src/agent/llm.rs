@@ -219,10 +219,9 @@ pub async fn chat_stream(
         if abort.is_some_and(|a| a.load(Ordering::SeqCst)) {
             return Err("aborted".into());
         }
-        let cb = match on_delta {
-            Some(ref mut f) => Some(&mut **f as &mut (dyn FnMut(&str) + Send)),
-            None => None,
-        };
+        let cb = on_delta
+            .as_mut()
+            .map(|f| &mut **f as &mut (dyn FnMut(&str) + Send));
         let outcome = match ep.kind {
             ProviderKind::Anthropic => send_anthropic(&client, ep, messages, tools, cb, abort).await,
             ProviderKind::Gemini => send_gemini(&client, ep, messages, tools, cb, abort).await,
@@ -1243,10 +1242,9 @@ async fn send_gemini(
         if let Some(err_msg) = format_sse_error(&ev, "Gemini stream error") {
             return Err(err_msg);
         }
-        let cb = match on_delta {
-            Some(ref mut f) => Some(&mut **f as &mut (dyn FnMut(&str) + Send)),
-            None => None,
-        };
+        let cb = on_delta
+            .as_mut()
+            .map(|f| &mut **f as &mut (dyn FnMut(&str) + Send));
         if let Ok(mut parsed) = parse_gemini_chunk(&ev, cb) {
             content.push_str(&parsed.content);
             for tc in &mut parsed.tool_calls {
