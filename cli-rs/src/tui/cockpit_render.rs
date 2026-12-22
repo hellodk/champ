@@ -345,9 +345,9 @@ fn composer_top_render(state: &TuiState, compact: bool) -> ComposerTopRender {
         format!("{} ({branch})", state.workspace_label)
     };
     let clean_model = super::state::format_model_display_name(&state.model_label);
-    let model_text = if state.provider_label == "openai-compatible" && clean_model.contains('/') {
-        clean_model
-    } else if state.provider_label.is_empty() {
+    let model_text = if (state.provider_label == "openai-compatible" && clean_model.contains('/'))
+        || state.provider_label.is_empty()
+    {
         clean_model
     } else {
         format!("{}/{clean_model}", state.provider_label)

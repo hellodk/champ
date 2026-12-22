@@ -17,6 +17,7 @@ fn sha256_hex(data: &[u8]) -> String {
         .collect()
 }
 
+#[allow(clippy::too_many_arguments)]
 fn entry_hash(
     at: &str,
     kind: &str,

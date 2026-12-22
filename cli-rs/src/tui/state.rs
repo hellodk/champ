@@ -1730,11 +1730,7 @@ impl TuiState {
                 self.pending_question = None;
                 self.pending_tool_paths.clear();
                 self.busy = false;
-                if !cancelled && !self.queued_prompts.is_empty() {
-                    self.dispatch_next_queued = true;
-                } else {
-                    self.dispatch_next_queued = false;
-                }
+                self.dispatch_next_queued = !cancelled && !self.queued_prompts.is_empty();
                 self.pending_approval = None;
                 self.pending_question = None;
                 self.provider_label = provider;
