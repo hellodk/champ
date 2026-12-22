@@ -8,7 +8,7 @@
  */
 
 import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
-import { render, cleanup, screen, waitFor } from "@testing-library/preact";
+import { render, cleanup, screen, waitFor, act } from "@testing-library/preact";
 
 type Handler = EventListenerOrEventListenerObject;
 
@@ -61,7 +61,9 @@ describe("RulesEditorPanel message-listener lifecycle", () => {
     expect(listeners).toHaveLength(1);
     const mountedHandler = listeners[0];
 
-    unmount();
+    act(() => {
+      unmount();
+    });
     expect(registered.get("message") ?? []).toHaveLength(0);
 
     // The removed handler must be the same reference that was added
@@ -72,9 +74,13 @@ describe("RulesEditorPanel message-listener lifecycle", () => {
     const { RulesEditorPanel } = await loadPanel();
 
     const first = render(<RulesEditorPanel />);
-    first.unmount();
+    act(() => {
+      first.unmount();
+    });
     const second = render(<RulesEditorPanel />);
-    second.unmount();
+    act(() => {
+      second.unmount();
+    });
 
     expect(registered.get("message") ?? []).toHaveLength(0);
   });
