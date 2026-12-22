@@ -381,7 +381,7 @@ fn prune_completed_locked(map: &mut HashMap<String, JobEntry>) {
     }
 }
 
-fn terminate_process_group(pid: Option<u32>) {
+pub(crate) fn terminate_process_group(pid: Option<u32>) {
     #[cfg(unix)]
     if let Some(p) = pid {
         if let Ok(pgid) = i32::try_from(p) {

@@ -247,15 +247,29 @@ pub fn language_id_for_path(rel_path: &str) -> &'static str {
     }
 }
 
+fn is_within_workspace(cur: &Path, ws: &Path, ws_norm: &str) -> bool {
+    if cur.starts_with(ws) {
+        return true;
+    }
+    let cur_norm = normalize_path_str_key(&cur.to_string_lossy());
+    let cur_trimmed = cur_norm.trim_end_matches('/');
+    let ws_trimmed = ws_norm.trim_end_matches('/');
+    cur_trimmed == ws_trimmed
+        || cur_trimmed
+            .strip_prefix(ws_trimmed)
+            .is_some_and(|rest| rest.starts_with('/'))
+}
+
 pub fn find_project_root(workspace: &Path, file_path: &Path, patterns: &[String]) -> PathBuf {
     let ws = workspace.canonicalize().unwrap_or_else(|_| workspace.to_path_buf());
+    let ws_norm = normalize_path_str_key(&ws.to_string_lossy());
     let file_parent = file_path.parent().unwrap_or(&ws);
     let mut cur = file_parent
         .canonicalize()
         .unwrap_or_else(|_| file_parent.to_path_buf());
-    while cur.starts_with(&ws) {
+    while is_within_workspace(&cur, &ws, &ws_norm) {
         if patterns.iter().any(|pat| cur.join(pat).exists()) {
-            return cur;
+            return cur.canonicalize().unwrap_or(cur);
         }
         let Some(parent) = cur.parent() else {
             break;
@@ -298,6 +312,10 @@ fn percent_encode_uri_path(raw: &str) -> String {
 fn path_to_uri(path: &Path) -> String {
     let canon = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
     let stripped = strip_windows_prefix(&canon.to_string_lossy()).replace('\\', "/");
+    if let Some(unc_rest) = stripped.strip_prefix("//") {
+        let encoded = percent_encode_uri_path(unc_rest);
+        return format!("file://{encoded}");
+    }
     let encoded = percent_encode_uri_path(&stripped);
     if encoded.starts_with('/') {
         format!("file://{encoded}")
@@ -327,13 +345,22 @@ fn percent_decode_uri_path(s: &str) -> String {
 }
 
 fn uri_to_path_str(uri: &str) -> String {
-    let mut stripped = uri.strip_prefix("file://").unwrap_or(uri);
-    if let Some(rest) = stripped.strip_prefix("localhost/") {
-        stripped = &stripped["localhost".len()..];
-        let _ = rest;
-    }
-    let decoded = percent_decode_uri_path(stripped);
+    let (decoded, is_unc_authority) = if let Some(rest) = uri.strip_prefix("file://") {
+        if rest.starts_with("localhost/") {
+            (percent_decode_uri_path(&rest["localhost".len()..]), false)
+        } else if !rest.is_empty() && !rest.starts_with('/') {
+            // RFC 8089 UNC authority form: file://server/share/path
+            (percent_decode_uri_path(rest), true)
+        } else {
+            (percent_decode_uri_path(rest), false)
+        }
+    } else {
+        (percent_decode_uri_path(uri), false)
+    };
     let mut clean = strip_windows_prefix(&decoded).replace('\\', "/");
+    if is_unc_authority && !clean.starts_with("//") {
+        clean = format!("//{clean}");
+    }
     let bytes = clean.as_bytes();
     if bytes.len() >= 3 && bytes[0] == b'/' && bytes[1].is_ascii_alphabetic() && bytes[2] == b':' {
         clean = clean[1..].to_string();
@@ -390,6 +417,8 @@ struct DocSyncState {
     version: i64,
     content_hash: [u8; 32],
     synced_gen: u64,
+    pending_publishes: u32,
+    sync_in_progress: bool,
 }
 
 #[derive(Clone, Default)]
@@ -411,10 +440,11 @@ struct SyncedDocument {
     uri: String,
     key: String,
     synced_gen: u64,
+    changed: bool,
 }
 
 struct LspSession {
-    _def: LspServerDef,
+    def: LspServerDef,
     root: PathBuf,
     child: Mutex<Child>,
     stdin: Arc<Mutex<ChildStdin>>,
@@ -443,6 +473,17 @@ impl LspSession {
     }
 
     async fn start(def: LspServerDef, root: PathBuf) -> Result<Arc<Self>, String> {
+        Self::start_with_cancel(def, root, None).await
+    }
+
+    async fn start_with_cancel(
+        def: LspServerDef,
+        root: PathBuf,
+        cancel: Option<&crate::cancel::CancelHandle>,
+    ) -> Result<Arc<Self>, String> {
+        if cancel.is_some_and(|c| c.is_cancelled()) {
+            return Err("LSP request cancelled".into());
+        }
         let mut cmd = Command::new(&def.command);
         cmd.args(&def.args)
             .current_dir(&root)
@@ -521,16 +562,33 @@ impl LspSession {
                             let mut should_notify = false;
                             {
                                 let mut state = diag_bg.lock().await;
-                                let doc_info = state
-                                    .docs
-                                    .get(&key)
-                                    .map(|d| (d.version, d.synced_gen));
-                                let stale_version = match (pub_version, doc_info) {
-                                    (Some(pv), Some((dv, _))) => pv < dv,
-                                    _ => false,
-                                };
-                                if !stale_version {
-                                    let current_gen = doc_info.map(|(_, g)| g).unwrap_or(0);
+                                let mut accept = true;
+                                let mut current_gen = 0u64;
+                                if let Some(doc) = state.docs.get_mut(&key) {
+                                    current_gen = doc.synced_gen;
+                                    match pub_version {
+                                        Some(pv) if pv < doc.version => {
+                                            accept = false;
+                                        }
+                                        Some(_) => {
+                                            doc.pending_publishes = 0;
+                                        }
+                                        None => {
+                                            if doc.sync_in_progress {
+                                                if doc.pending_publishes > 1 {
+                                                    doc.pending_publishes -= 1;
+                                                }
+                                                accept = false;
+                                            } else if doc.pending_publishes > 1 {
+                                                doc.pending_publishes -= 1;
+                                                accept = false;
+                                            } else {
+                                                doc.pending_publishes = 0;
+                                            }
+                                        }
+                                    }
+                                }
+                                if accept {
                                     let entry = state.diagnostics.entry(key).or_default();
                                     entry.uri = uri.to_string();
                                     entry.diagnostics = diags;
@@ -553,7 +611,7 @@ impl LspSession {
         });
 
         let sess = Arc::new(Self {
-            _def: def,
+            def,
             root: root.clone(),
             child: Mutex::new(child),
             stdin,
@@ -569,7 +627,7 @@ impl LspSession {
 
         let root_uri = path_to_uri(&root);
         if let Err(e) = sess
-            .request(
+            .request_with_cancel(
                 "initialize",
                 json!({
                     "processId": std::process::id(),
@@ -585,6 +643,7 @@ impl LspSession {
                         "workspace": { "symbol": {} }
                     }
                 }),
+                cancel,
             )
             .await
         {
@@ -630,6 +689,18 @@ impl LspSession {
     }
 
     async fn request(&self, method: &str, params: Value) -> Result<Value, String> {
+        self.request_with_cancel(method, params, None).await
+    }
+
+    async fn request_with_cancel(
+        &self,
+        method: &str,
+        params: Value,
+        cancel: Option<&crate::cancel::CancelHandle>,
+    ) -> Result<Value, String> {
+        if cancel.is_some_and(|c| c.is_cancelled()) {
+            return Err("LSP request cancelled".into());
+        }
         let id = self.next_id.fetch_add(1, Ordering::SeqCst);
         let (tx, rx) = tokio::sync::oneshot::channel();
         self.pending.lock().await.insert(id, tx);
@@ -645,14 +716,28 @@ impl LspSession {
             self.pending.lock().await.remove(&id);
             return Err(e);
         }
-        let msg = match tokio::time::timeout(Duration::from_secs(LSP_TIMEOUT_SECS), rx).await {
-            Ok(Ok(m)) => m,
-            Ok(Err(_)) => {
+        let msg = tokio::select! {
+            biased;
+            _ = async {
+                match cancel {
+                    Some(c) => c.cancelled().await,
+                    None => std::future::pending::<()>().await,
+                }
+            } => {
                 self.pending.lock().await.remove(&id);
-                return Err(format!("LSP closed before {method} completed"));
+                let _ = self.notify("$/cancelRequest", json!({ "id": id })).await;
+                return Err("LSP request cancelled".into());
             }
-            Err(_) => {
+            res = rx => match res {
+                Ok(m) => m,
+                Err(_) => {
+                    self.pending.lock().await.remove(&id);
+                    return Err(format!("LSP closed before {method} completed"));
+                }
+            },
+            _ = tokio::time::sleep(Duration::from_secs(LSP_TIMEOUT_SECS)) => {
                 self.pending.lock().await.remove(&id);
+                let _ = self.notify("$/cancelRequest", json!({ "id": id })).await;
                 return Err(format!("LSP request {method} timed out"));
             }
         };
@@ -697,6 +782,7 @@ impl LspSession {
                         uri,
                         key,
                         synced_gen: doc.synced_gen,
+                        changed: false,
                     });
                 }
             }
@@ -704,6 +790,10 @@ impl LspSession {
             let prev_diag = state.diagnostics.get(&key).cloned();
             let is_open = prev_doc.is_some();
             let next_ver = prev_doc.as_ref().map(|d| d.version + 1).unwrap_or(1);
+            let next_pending = prev_doc
+                .as_ref()
+                .map(|d| d.pending_publishes.saturating_add(1))
+                .unwrap_or(1);
             let gen = self.next_sync_gen.fetch_add(1, Ordering::SeqCst) + 1;
             state.docs.insert(
                 key.clone(),
@@ -711,6 +801,8 @@ impl LspSession {
                     version: next_ver,
                     content_hash: hash,
                     synced_gen: gen,
+                    pending_publishes: next_pending,
+                    sync_in_progress: true,
                 },
             );
             let entry = state.diagnostics.entry(key.clone()).or_default();
@@ -767,10 +859,18 @@ impl LspSession {
             return Err(e);
         }
 
+        {
+            let mut state = self.diag_state.lock().await;
+            if let Some(doc) = state.docs.get_mut(&key) {
+                doc.sync_in_progress = false;
+            }
+        }
+
         Ok(SyncedDocument {
             uri,
             key,
             synced_gen: gen,
+            changed: true,
         })
     }
 
@@ -848,7 +948,12 @@ type SlotLockMap = HashMap<SessionKey, Arc<Mutex<()>>>;
 struct WorkspaceTarget {
     def: LspServerDef,
     root: PathBuf,
-    samples: Vec<(PathBuf, String)>,
+    files: Vec<(PathBuf, String)>,
+}
+
+struct WorkspaceDiscovery {
+    targets: Vec<WorkspaceTarget>,
+    truncated_files: usize,
 }
 
 pub struct LspManager {
@@ -951,7 +1056,11 @@ impl LspManager {
         &self,
         def: &LspServerDef,
         root: PathBuf,
+        cancel: Option<&crate::cancel::CancelHandle>,
     ) -> Result<Arc<LspSession>, String> {
+        if cancel.is_some_and(|c| c.is_cancelled()) {
+            return Err("LSP request cancelled".into());
+        }
         let key = (def.id.clone(), root.clone());
         let existing = {
             let guard = self.sessions.lock().await;
@@ -972,6 +1081,9 @@ impl LspManager {
             )
         };
         let _slot_guard = slot_lock.lock().await;
+        if cancel.is_some_and(|c| c.is_cancelled()) {
+            return Err("LSP request cancelled".into());
+        }
 
         let recheck = {
             let guard = self.sessions.lock().await;
@@ -988,7 +1100,7 @@ impl LspManager {
             sess.terminate().await;
         }
 
-        match LspSession::start(def.clone(), root).await {
+        match LspSession::start_with_cancel(def.clone(), root, cancel).await {
             Ok(sess) => {
                 {
                     let mut guard = self.sessions.lock().await;
@@ -1007,17 +1119,21 @@ impl LspManager {
         }
     }
 
-    async fn session_for_file(&self, rel: &str) -> Result<(Arc<LspSession>, PathBuf, String), String> {
+    async fn session_for_file(
+        &self,
+        rel: &str,
+        cancel: Option<&crate::cancel::CancelHandle>,
+    ) -> Result<(Arc<LspSession>, PathBuf, String), String> {
         let abs = crate::agent::tools::resolve_in_workspace(&self.workspace, rel)?;
         let def = pick_server_for_path(&self.defs, rel)
             .cloned()
             .ok_or_else(|| format!("no LSP server configured for {rel}"))?;
         let root = find_project_root(&self.workspace, &abs, &def.root_patterns);
-        let sess = self.ensure_session(&def, root).await?;
+        let sess = self.ensure_session(&def, root, cancel).await?;
         Ok((sess, abs, def.id))
     }
 
-    fn discover_workspace_targets(&self) -> Vec<WorkspaceTarget> {
+    fn discover_workspace_targets(&self) -> WorkspaceDiscovery {
         const SKIP_DIRS: &[&str] = &[
             ".git",
             "node_modules",
@@ -1030,8 +1146,9 @@ impl LspManager {
             ".next",
             "coverage",
         ];
-        const MAX_SCAN_ENTRIES: usize = 2_000;
-        const MAX_SAMPLES_PER_SERVER: usize = 5;
+        const MAX_SCAN_ENTRIES: usize = 20_000;
+        const MAX_WORKSPACE_FILES_PER_SERVER: usize = 500;
+        const MAX_SCAN_DEPTH: usize = 16;
 
         let ws_canon = self
             .workspace
@@ -1040,9 +1157,10 @@ impl LspManager {
         let mut grouped: HashMap<SessionKey, WorkspaceTarget> = HashMap::new();
         let mut order: Vec<SessionKey> = Vec::new();
         let mut seen_entries = 0usize;
+        let mut truncated_files = 0usize;
 
         let walker = WalkDir::new(&ws_canon)
-            .max_depth(6)
+            .max_depth(MAX_SCAN_DEPTH)
             .into_iter()
             .filter_entry(|entry| {
                 if entry.depth() == 0 {
@@ -1058,6 +1176,7 @@ impl LspManager {
         for entry in walker.flatten() {
             seen_entries += 1;
             if seen_entries > MAX_SCAN_ENTRIES {
+                truncated_files = truncated_files.saturating_add(1);
                 break;
             }
             if !entry.file_type().is_file() {
@@ -1076,11 +1195,13 @@ impl LspManager {
                     WorkspaceTarget {
                         def: def.clone(),
                         root,
-                        samples: Vec::new(),
+                        files: Vec::new(),
                     }
                 });
-                if bucket.samples.len() < MAX_SAMPLES_PER_SERVER {
-                    bucket.samples.push((abs, rel));
+                if bucket.files.len() < MAX_WORKSPACE_FILES_PER_SERVER {
+                    bucket.files.push((abs, rel));
+                } else {
+                    truncated_files = truncated_files.saturating_add(1);
                 }
             }
         }
@@ -1095,7 +1216,7 @@ impl LspManager {
                         WorkspaceTarget {
                             def: def.clone(),
                             root,
-                            samples: Vec::new(),
+                            files: Vec::new(),
                         }
                     });
                 }
@@ -1111,24 +1232,98 @@ impl LspManager {
                     WorkspaceTarget {
                         def: def.clone(),
                         root,
-                        samples: Vec::new(),
+                        files: Vec::new(),
                     },
                 );
                 order.push(key);
             }
         }
 
-        order
+        let targets = order
             .into_iter()
             .filter_map(|k| grouped.remove(&k))
-            .collect()
+            .collect();
+        WorkspaceDiscovery {
+            targets,
+            truncated_files,
+        }
+    }
+
+    async fn sync_workspace_files(
+        sess: &Arc<LspSession>,
+        files: &[(PathBuf, String)],
+        cancel: Option<&crate::cancel::CancelHandle>,
+    ) -> Result<(), String> {
+        let mut to_wait = Vec::new();
+        for (abs, rel) in files {
+            if cancel.is_some_and(|c| c.is_cancelled()) {
+                return Err("LSP request cancelled".into());
+            }
+            if let Ok(s) = sess.sync_document(abs, rel).await {
+                if s.changed {
+                    to_wait.push(s);
+                } else {
+                    let (fresh, _, _) = sess.diagnostics_snapshot(&s.key, s.synced_gen).await;
+                    if !fresh {
+                        to_wait.push(s);
+                    }
+                }
+            }
+        }
+        if to_wait.is_empty() {
+            return Ok(());
+        }
+        let mut rx = sess.diag_rx.clone();
+        let deadline =
+            tokio::time::Instant::now() + Duration::from_millis(DIAGNOSTICS_QUICK_WAIT_MS);
+        loop {
+            if cancel.is_some_and(|c| c.is_cancelled()) {
+                return Err("LSP request cancelled".into());
+            }
+            rx.borrow_and_update();
+            let mut all_fresh = true;
+            for s in &to_wait {
+                let (fresh, _, _) = sess.diagnostics_snapshot(&s.key, s.synced_gen).await;
+                if !fresh {
+                    all_fresh = false;
+                    break;
+                }
+            }
+            if all_fresh || tokio::time::Instant::now() >= deadline {
+                break;
+            }
+            tokio::select! {
+                biased;
+                _ = async {
+                    match cancel {
+                        Some(c) => c.cancelled().await,
+                        None => std::future::pending::<()>().await,
+                    }
+                } => {
+                    return Err("LSP request cancelled".into());
+                }
+                res = rx.changed() => {
+                    if res.is_err() {
+                        break;
+                    }
+                }
+                _ = tokio::time::sleep_until(deadline) => {
+                    break;
+                }
+            }
+        }
+        Ok(())
     }
 
     async fn ensure_workspace_sessions(
         &self,
-        sync_samples: bool,
-    ) -> Result<Vec<Arc<LspSession>>, String> {
-        let targets = self.discover_workspace_targets();
+        sync_files: bool,
+        cancel: Option<&crate::cancel::CancelHandle>,
+    ) -> Result<(Vec<Arc<LspSession>>, usize), String> {
+        if cancel.is_some_and(|c| c.is_cancelled()) {
+            return Err("LSP request cancelled".into());
+        }
+        let discovery = self.discover_workspace_targets();
         let existing: Vec<(SessionKey, Arc<LspSession>)> = {
             let guard = self.sessions.lock().await;
             guard.iter().map(|(k, v)| (k.clone(), Arc::clone(v))).collect()
@@ -1139,63 +1334,38 @@ impl LspManager {
                 active_by_key.insert(key, sess);
             }
         }
-        if targets.is_empty() {
-            return Ok(active_by_key.into_values().collect());
+        if discovery.targets.is_empty() {
+            return Ok((
+                active_by_key.into_values().collect(),
+                discovery.truncated_files,
+            ));
         }
 
         let mut sessions_out = Vec::new();
         let mut seen_keys = HashSet::new();
         let mut first_err: Option<String> = None;
-        for WorkspaceTarget { def, root, samples } in targets {
+        for WorkspaceTarget { def, root, files } in discovery.targets {
+            if cancel.is_some_and(|c| c.is_cancelled()) {
+                return Err("LSP request cancelled".into());
+            }
             let key = (def.id.clone(), root.clone());
             seen_keys.insert(key.clone());
-            if let Some(existing_sess) = active_by_key.get(&key) {
-                sessions_out.push(Arc::clone(existing_sess));
-                continue;
-            }
-            match self.ensure_session(&def, root).await {
+            let sess_res = if let Some(existing_sess) = active_by_key.get(&key) {
+                Ok(Arc::clone(existing_sess))
+            } else {
+                self.ensure_session(&def, root, cancel).await
+            };
+            match sess_res {
                 Ok(sess) => {
-                    if sync_samples {
-                        let mut synced = Vec::new();
-                        for (abs, rel) in samples {
-                            if let Ok(s) = sess.sync_document(&abs, &rel).await {
-                                synced.push(s);
-                            }
-                        }
-                        if !synced.is_empty() {
-                            let mut rx = sess.diag_rx.clone();
-                            let deadline = tokio::time::Instant::now()
-                                + Duration::from_millis(DIAGNOSTICS_QUICK_WAIT_MS);
-                            loop {
-                                rx.borrow_and_update();
-                                let mut all_fresh = true;
-                                for s in &synced {
-                                    let (fresh, _, _) =
-                                        sess.diagnostics_snapshot(&s.key, s.synced_gen).await;
-                                    if !fresh {
-                                        all_fresh = false;
-                                        break;
-                                    }
-                                }
-                                if all_fresh || tokio::time::Instant::now() >= deadline {
-                                    break;
-                                }
-                                tokio::select! {
-                                    res = rx.changed() => {
-                                        if res.is_err() {
-                                            break;
-                                        }
-                                    }
-                                    _ = tokio::time::sleep_until(deadline) => {
-                                        break;
-                                    }
-                                }
-                            }
-                        }
+                    if sync_files {
+                        Self::sync_workspace_files(&sess, &files, cancel).await?;
                     }
                     sessions_out.push(sess);
                 }
                 Err(e) => {
+                    if cancel.is_some_and(|c| c.is_cancelled()) {
+                        return Err(e);
+                    }
                     if first_err.is_none() {
                         first_err = Some(e);
                     }
@@ -1214,21 +1384,36 @@ impl LspManager {
                 return Err(err);
             }
         }
-        Ok(sessions_out)
+        Ok((sessions_out, discovery.truncated_files))
     }
 
     pub async fn execute_tool(&self, name: &str, args: &Value) -> Result<String, String> {
+        self.execute_tool_with_cancel(name, args, None).await
+    }
+
+    pub async fn execute_tool_with_cancel(
+        &self,
+        name: &str,
+        args: &Value,
+        cancel: Option<&crate::cancel::CancelHandle>,
+    ) -> Result<String, String> {
+        if cancel.is_some_and(|c| c.is_cancelled()) {
+            return Err("LSP request cancelled".into());
+        }
         match name {
             "lsp_diagnostics" => {
                 let path_opt = args.get("path").and_then(|v| v.as_str());
                 let sev_filter = args.get("severity").and_then(|v| v.as_str());
                 if let Some(rel) = path_opt {
-                    let (sess, abs, _) = self.session_for_file(rel).await?;
+                    let (sess, abs, _) = self.session_for_file(rel, cancel).await?;
                     let sync = sess.sync_document(&abs, rel).await?;
                     let mut rx = sess.diag_rx.clone();
                     let quick_deadline = tokio::time::Instant::now()
                         + Duration::from_millis(DIAGNOSTICS_QUICK_WAIT_MS);
                     loop {
+                        if cancel.is_some_and(|c| c.is_cancelled()) {
+                            return Err("LSP request cancelled".into());
+                        }
                         rx.borrow_and_update();
                         let (fresh, uri, list) =
                             sess.diagnostics_snapshot(&sync.key, sync.synced_gen).await;
@@ -1245,6 +1430,15 @@ impl LspManager {
                             ));
                         }
                         tokio::select! {
+                            biased;
+                            _ = async {
+                                match cancel {
+                                    Some(c) => c.cancelled().await,
+                                    None => std::future::pending::<()>().await,
+                                }
+                            } => {
+                                return Err("LSP request cancelled".into());
+                            }
                             res = rx.changed() => {
                                 if res.is_err() {
                                     return Ok(format!(
@@ -1257,7 +1451,8 @@ impl LspManager {
                     }
                 }
 
-                let sessions = self.ensure_workspace_sessions(true).await?;
+                let (sessions, truncated_files) =
+                    self.ensure_workspace_sessions(true, cancel).await?;
                 let mut pairs = Vec::new();
                 let mut pending_files = Vec::new();
                 for sess in sessions {
@@ -1276,15 +1471,29 @@ impl LspManager {
                         }
                     }
                 }
-                if pairs.is_empty() && !pending_files.is_empty() {
-                    pending_files.sort();
-                    pending_files.dedup();
-                    return Ok(format!(
+                pending_files.sort();
+                pending_files.dedup();
+                let mut out = if pairs.is_empty() && !pending_files.is_empty() {
+                    format!(
                         "Diagnostics pending for {} (no publishDiagnostics received yet; use wait_for_diagnostics).\n",
                         pending_files.join(", ")
+                    )
+                } else {
+                    let mut body = format_diagnostics(&self.workspace, &pairs, sev_filter);
+                    if !pending_files.is_empty() {
+                        body.push_str(&format!(
+                            "Diagnostics pending for {} (partial results; use wait_for_diagnostics for pending files).\n",
+                            pending_files.join(", ")
+                        ));
+                    }
+                    body
+                };
+                if truncated_files > 0 {
+                    out.push_str(&format!(
+                        "Note: workspace scan omitted {truncated_files} additional file(s) due to safety cap; pass path=\"...\" for specific files.\n"
                     ));
                 }
-                Ok(format_diagnostics(&self.workspace, &pairs, sev_filter))
+                Ok(out)
             }
             "wait_for_diagnostics" => {
                 let rel = args
@@ -1297,7 +1506,7 @@ impl LspManager {
                     .unwrap_or(3_000)
                     .min(15_000);
                 let stable_ms = args.get("stableMs").and_then(|v| v.as_u64()).unwrap_or(350);
-                let (sess, abs, _) = self.session_for_file(rel).await?;
+                let (sess, abs, _) = self.session_for_file(rel, cancel).await?;
                 let sync = sess.sync_document(&abs, rel).await?;
                 let mut rx = sess.diag_rx.clone();
                 let start = tokio::time::Instant::now();
@@ -1305,6 +1514,9 @@ impl LspManager {
 
                 // Phase 1: wait until diagnostics have been published at least once since sync_document.
                 let (mut last_uri, mut last_diags) = loop {
+                    if cancel.is_some_and(|c| c.is_cancelled()) {
+                        return Err("LSP request cancelled".into());
+                    }
                     rx.borrow_and_update();
                     let (fresh, uri, current) =
                         sess.diagnostics_snapshot(&sync.key, sync.synced_gen).await;
@@ -1317,6 +1529,15 @@ impl LspManager {
                         ));
                     }
                     tokio::select! {
+                        biased;
+                        _ = async {
+                            match cancel {
+                                Some(c) => c.cancelled().await,
+                                None => std::future::pending::<()>().await,
+                            }
+                        } => {
+                            return Err("LSP request cancelled".into());
+                        }
                         res = rx.changed() => {
                             if res.is_err() {
                                 return Ok(format!(
@@ -1332,6 +1553,9 @@ impl LspManager {
                 let mut last_snap = serde_json::to_string(&last_diags).unwrap_or_default();
                 let mut last_change = tokio::time::Instant::now();
                 loop {
+                    if cancel.is_some_and(|c| c.is_cancelled()) {
+                        return Err("LSP request cancelled".into());
+                    }
                     let settle_at = (last_change + Duration::from_millis(stable_ms)).min(deadline);
                     if tokio::time::Instant::now() >= settle_at {
                         return Ok(format_diagnostics(
@@ -1341,6 +1565,15 @@ impl LspManager {
                         ));
                     }
                     tokio::select! {
+                        biased;
+                        _ = async {
+                            match cancel {
+                                Some(c) => c.cancelled().await,
+                                None => std::future::pending::<()>().await,
+                            }
+                        } => {
+                            return Err("LSP request cancelled".into());
+                        }
                         res = rx.changed() => {
                             if res.is_err() {
                                 return Ok(format_diagnostics(&self.workspace, &[(last_uri, last_diags)], None));
@@ -1376,30 +1609,42 @@ impl LspManager {
                 let rel = args.get("path").and_then(|v| v.as_str()).ok_or("missing path")?;
                 let line1 = args.get("line").and_then(|v| v.as_u64()).ok_or("missing line")?;
                 let ch = args.get("character").and_then(|v| v.as_u64()).ok_or("missing character")?;
-                let (sess, abs, _) = self.session_for_file(rel).await?;
+                let (sess, abs, _) = self.session_for_file(rel, cancel).await?;
                 let sync = sess.sync_document(&abs, rel).await?;
                 let pos = json!({ "line": line1.saturating_sub(1), "character": ch });
                 match name {
                     "lsp_definition" => {
                         let res = sess
-                            .request("textDocument/definition", json!({ "textDocument": { "uri": sync.uri }, "position": pos }))
+                            .request_with_cancel(
+                                "textDocument/definition",
+                                json!({ "textDocument": { "uri": sync.uri }, "position": pos }),
+                                cancel,
+                            )
                             .await?;
                         Ok(format_locations(&self.workspace, &res))
                     }
                     "lsp_references" => {
                         let incl = args.get("includeDeclaration").and_then(|v| v.as_bool()).unwrap_or(true);
                         let res = sess
-                            .request("textDocument/references", json!({
-                                "textDocument": { "uri": sync.uri },
-                                "position": pos,
-                                "context": { "includeDeclaration": incl }
-                            }))
+                            .request_with_cancel(
+                                "textDocument/references",
+                                json!({
+                                    "textDocument": { "uri": sync.uri },
+                                    "position": pos,
+                                    "context": { "includeDeclaration": incl }
+                                }),
+                                cancel,
+                            )
                             .await?;
                         Ok(format_locations(&self.workspace, &res))
                     }
                     _ => {
                         let res = sess
-                            .request("textDocument/hover", json!({ "textDocument": { "uri": sync.uri }, "position": pos }))
+                            .request_with_cancel(
+                                "textDocument/hover",
+                                json!({ "textDocument": { "uri": sync.uri }, "position": pos }),
+                                cancel,
+                            )
                             .await?;
                         Ok(format_hover(&res))
                     }
@@ -1407,33 +1652,64 @@ impl LspManager {
             }
             "lsp_document_symbols" => {
                 let rel = args.get("path").and_then(|v| v.as_str()).ok_or("missing path")?;
-                let (sess, abs, _) = self.session_for_file(rel).await?;
+                let (sess, abs, _) = self.session_for_file(rel, cancel).await?;
                 let sync = sess.sync_document(&abs, rel).await?;
                 let res = sess
-                    .request("textDocument/documentSymbol", json!({ "textDocument": { "uri": sync.uri } }))
+                    .request_with_cancel(
+                        "textDocument/documentSymbol",
+                        json!({ "textDocument": { "uri": sync.uri } }),
+                        cancel,
+                    )
                     .await?;
                 Ok(format_symbols(&res))
             }
             "lsp_workspace_symbols" => {
                 let query = args.get("query").and_then(|v| v.as_str()).ok_or("missing query")?;
                 if let Some(rel) = args.get("path").and_then(|v| v.as_str()) {
-                    let (sess, _, _) = self.session_for_file(rel).await?;
-                    let res = sess.request("workspace/symbol", json!({ "query": query })).await?;
+                    let (sess, _, _) = self.session_for_file(rel, cancel).await?;
+                    let res = sess
+                        .request_with_cancel("workspace/symbol", json!({ "query": query }), cancel)
+                        .await?;
                     return Ok(format_symbols(&res));
                 }
-                let sessions = self.ensure_workspace_sessions(false).await?;
+                let (sessions, _) = self.ensure_workspace_sessions(false, cancel).await?;
                 if sessions.is_empty() {
                     return Ok("No matching language server found for workspace.\n".into());
                 }
                 let mut combined = Vec::new();
+                let mut errors = Vec::new();
                 for sess in sessions {
-                    if let Ok(res) = sess.request("workspace/symbol", json!({ "query": query })).await {
-                        if let Some(arr) = res.as_array() {
-                            combined.extend(arr.iter().cloned());
+                    match sess
+                        .request_with_cancel("workspace/symbol", json!({ "query": query }), cancel)
+                        .await
+                    {
+                        Ok(res) => {
+                            if let Some(arr) = res.as_array() {
+                                combined.extend(arr.iter().cloned());
+                            }
+                        }
+                        Err(e) => {
+                            if cancel.is_some_and(|c| c.is_cancelled()) {
+                                return Err(e);
+                            }
+                            errors.push(format!("{}: {e}", sess.def.id));
                         }
                     }
                 }
-                Ok(format_symbols(&Value::Array(combined)))
+                if combined.is_empty() && !errors.is_empty() {
+                    return Err(format!(
+                        "LSP workspace/symbol failed: {}",
+                        errors.join("; ")
+                    ));
+                }
+                let mut out = format_symbols(&Value::Array(combined));
+                if !errors.is_empty() {
+                    out.push_str(&format!(
+                        "Warning: some LSP servers failed during workspace/symbol: {}\n",
+                        errors.join("; ")
+                    ));
+                }
+                Ok(out)
             }
             other => Err(format!("unknown LSP tool: {other}")),
         }
@@ -2744,6 +3020,321 @@ while True:
         );
         mgr2.shutdown().await;
 
+        let _ = fs::remove_dir_all(&ws);
+    }
+
+    #[test]
+    fn unc_paths_round_trip_rfc8089_uris_and_rel_paths() {
+        assert_eq!(
+            path_to_uri(Path::new(r"\\?\UNC\server\share\my dir\file.rs")),
+            "file://server/share/my%20dir/file.rs"
+        );
+        assert_eq!(
+            path_to_uri(Path::new(r"\\server\share\my dir\file.rs")),
+            "file://server/share/my%20dir/file.rs"
+        );
+        assert_eq!(
+            uri_to_path_str("file://server/share/my%20dir/file.rs"),
+            "//server/share/my dir/file.rs"
+        );
+        assert_eq!(
+            normalize_uri_key("file://server/share/my%20dir/file.rs"),
+            normalize_path_str_key(r"\\?\UNC\server\share\my dir\file.rs")
+        );
+        assert_eq!(
+            uri_to_rel(
+                Path::new(r"\\?\UNC\server\share\repo"),
+                "file://server/share/repo/src/lib.rs"
+            ),
+            "src/lib.rs"
+        );
+    }
+
+    #[tokio::test]
+    async fn workspace_diagnostics_covers_more_than_five_files_and_syncs_new_files_on_reuse() {
+        let ws = std::env::temp_dir().join(format!("champ-lsp-ws-full-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&ws);
+        fs::create_dir_all(ws.join(".champ")).unwrap();
+        fs::create_dir_all(ws.join("src")).unwrap();
+        for i in 1..=8 {
+            let content = if i == 8 {
+                "ERR_FILE_8\n"
+            } else {
+                "fn ok() {}\n"
+            };
+            fs::write(ws.join(format!("src/f{i}.rs")), content).unwrap();
+        }
+
+        let script = r#"
+import sys, json
+def read_msg():
+    cl = 0
+    while True:
+        line = sys.stdin.buffer.readline()
+        if not line: return None
+        if line in (b"\r\n", b"\n"): break
+        if line.lower().startswith(b"content-length:"):
+            cl = int(line.split(b":",1)[1].strip())
+    return json.loads(sys.stdin.buffer.read(cl).decode())
+def send_msg(obj):
+    data = json.dumps(obj).encode()
+    sys.stdout.buffer.write(f"Content-Length: {len(data)}\r\n\r\n".encode() + data)
+    sys.stdout.buffer.flush()
+while True:
+    m = read_msg()
+    if m is None: break
+    method = m.get("method", "")
+    mid = m.get("id")
+    if method == "initialize":
+        send_msg({"jsonrpc":"2.0","id":mid,"result":{"capabilities":{}}})
+    elif method in ("textDocument/didOpen", "textDocument/didChange"):
+        uri = m["params"]["textDocument"]["uri"]
+        text = m["params"]["textDocument"]["text"] if method == "textDocument/didOpen" else m["params"]["contentChanges"][0]["text"]
+        diags = []
+        if "ERR_FILE_8" in text:
+            diags.append({"range":{"start":{"line":0,"character":0}},"severity":1,"message":"err in file 8"})
+        if "ERR_FILE_9" in text:
+            diags.append({"range":{"start":{"line":0,"character":0}},"severity":1,"message":"err in file 9"})
+        send_msg({"jsonrpc":"2.0","method":"textDocument/publishDiagnostics","params":{"uri":uri,"diagnostics":diags}})
+    elif method == "shutdown":
+        send_msg({"jsonrpc":"2.0","id":mid,"result":None})
+"#;
+        fs::write(ws.join("full_ws_lsp.py"), script).unwrap();
+        fs::write(
+            ws.join(".champ/lsp.json"),
+            json!({
+                "servers": {
+                    "rust": {
+                        "command": "python3",
+                        "args": [ws.join("full_ws_lsp.py").to_string_lossy()],
+                        "fileExtensions": [".rs"],
+                        "rootPatterns": ["src"]
+                    }
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        let mgr = trusted_lsp_manager(&ws);
+
+        // Cold workspace diagnostics must discover and sync all 8 files (not just 5 samples).
+        let first = mgr.execute_tool("lsp_diagnostics", &json!({})).await.unwrap();
+        assert!(first.contains("src/f8.rs:1:0 [error] err in file 8"), "got: {first}");
+
+        // Add a brand-new 9th file while session is already warm -> reused session must sync it.
+        fs::write(ws.join("src/f9.rs"), "ERR_FILE_9\n").unwrap();
+        let second = mgr.execute_tool("lsp_diagnostics", &json!({})).await.unwrap();
+        assert!(second.contains("src/f9.rs:1:0 [error] err in file 9"), "got: {second}");
+
+        mgr.shutdown().await;
+        let _ = fs::remove_dir_all(&ws);
+    }
+
+    #[tokio::test]
+    async fn stale_versionless_diagnostics_rejected_and_partial_pending_disclosed() {
+        let ws = std::env::temp_dir().join(format!("champ-lsp-stale-part-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&ws);
+        fs::create_dir_all(ws.join(".champ")).unwrap();
+        fs::write(ws.join("a.rs"), "V1_STALE\n").unwrap();
+        fs::write(ws.join("b.rs"), "SLOW_PENDING\n").unwrap();
+
+        let script = r#"
+import sys, json, time, threading
+lock = threading.Lock()
+def read_msg():
+    cl = 0
+    while True:
+        line = sys.stdin.buffer.readline()
+        if not line: return None
+        if line in (b"\r\n", b"\n"): break
+        if line.lower().startswith(b"content-length:"):
+            cl = int(line.split(b":",1)[1].strip())
+    return json.loads(sys.stdin.buffer.read(cl).decode())
+def send_msg(obj):
+    data = json.dumps(obj).encode()
+    with lock:
+        sys.stdout.buffer.write(f"Content-Length: {len(data)}\r\n\r\n".encode() + data)
+        sys.stdout.buffer.flush()
+def delayed_pub(delay, uri, diags):
+    time.sleep(delay)
+    # Intentionally omit `version` field to test versionless stale rejection!
+    send_msg({"jsonrpc":"2.0","method":"textDocument/publishDiagnostics","params":{"uri":uri,"diagnostics":diags}})
+while True:
+    m = read_msg()
+    if m is None: break
+    method = m.get("method", "")
+    mid = m.get("id")
+    if method == "initialize":
+        send_msg({"jsonrpc":"2.0","id":mid,"result":{"capabilities":{}}})
+    elif method == "textDocument/didOpen":
+        uri = m["params"]["textDocument"]["uri"]
+        text = m["params"]["textDocument"]["text"]
+        if "V1_STALE" in text:
+            threading.Thread(target=delayed_pub, args=(0.35, uri, [{"range":{"start":{"line":0,"character":0}},"severity":1,"message":"stale v1"}]), daemon=True).start()
+        elif "SLOW_PENDING" in text:
+            threading.Thread(target=delayed_pub, args=(1.2, uri, []), daemon=True).start()
+        else:
+            send_msg({"jsonrpc":"2.0","method":"textDocument/publishDiagnostics","params":{"uri":uri,"diagnostics":[{"range":{"start":{"line":0,"character":0}},"severity":1,"message":"fast err"}]}})
+    elif method == "textDocument/didChange":
+        uri = m["params"]["textDocument"]["uri"]
+        text = m["params"]["contentChanges"][0]["text"]
+        if "V2_FRESH" in text:
+            threading.Thread(target=delayed_pub, args=(0.55, uri, [{"range":{"start":{"line":0,"character":0}},"severity":2,"message":"fresh v2"}]), daemon=True).start()
+    elif method == "shutdown":
+        send_msg({"jsonrpc":"2.0","id":mid,"result":None})
+"#;
+        fs::write(ws.join("stale_lsp.py"), script).unwrap();
+        fs::write(
+            ws.join(".champ/lsp.json"),
+            json!({
+                "servers": {
+                    "rust": {
+                        "command": "python3",
+                        "args": [ws.join("stale_lsp.py").to_string_lossy()],
+                        "fileExtensions": [".rs"],
+                        "rootPatterns": ["a.rs"]
+                    }
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        let mgr = trusted_lsp_manager(&ws);
+
+        // 1. Trigger didOpen for a.rs (v1 delayed 350ms -> lsp_diagnostics returns pending at 250ms).
+        let _ = mgr
+            .execute_tool("lsp_diagnostics", &json!({ "path": "a.rs" }))
+            .await
+            .unwrap();
+        // Immediately edit a.rs to V2_FRESH BEFORE v1 publishes (at ~250ms < 350ms).
+        fs::write(ws.join("a.rs"), "V2_FRESH\n").unwrap();
+        let v2 = mgr
+            .execute_tool(
+                "wait_for_diagnostics",
+                &json!({ "path": "a.rs", "timeoutMs": 2500, "stableMs": 80 }),
+            )
+            .await
+            .unwrap();
+        assert!(
+            v2.contains("[warning] fresh v2") && !v2.contains("stale v1"),
+            "expected stale versionless v1 to be rejected, got: {v2}"
+        );
+
+        // 2. Now workspace diagnostics has fresh diagnostic on a.rs AND pending slow b.rs -> must disclose pending b.rs!
+        let partial = mgr.execute_tool("lsp_diagnostics", &json!({})).await.unwrap();
+        assert!(partial.contains("a.rs:1:0 [warning] fresh v2"), "got: {partial}");
+        assert!(
+            partial.contains("Diagnostics pending for b.rs"),
+            "expected partial diagnostics to disclose pending b.rs, got: {partial}"
+        );
+
+        mgr.shutdown().await;
+        let _ = fs::remove_dir_all(&ws);
+    }
+
+    #[tokio::test]
+    async fn workspace_symbols_surfaces_errors_and_lsp_requests_cancel_immediately() {
+        let ws = std::env::temp_dir().join(format!("champ-lsp-err-cancel-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&ws);
+        fs::create_dir_all(ws.join(".champ")).unwrap();
+        fs::write(ws.join("main.rs"), "fn main() {}\n").unwrap();
+
+        let log_file = ws.join("cancel.log");
+        let script = r#"
+import sys, json, time
+def read_msg():
+    cl = 0
+    while True:
+        line = sys.stdin.buffer.readline()
+        if not line: return None
+        if line in (b"\r\n", b"\n"): break
+        if line.lower().startswith(b"content-length:"):
+            cl = int(line.split(b":",1)[1].strip())
+    return json.loads(sys.stdin.buffer.read(cl).decode())
+def send_msg(obj):
+    data = json.dumps(obj).encode()
+    sys.stdout.buffer.write(f"Content-Length: {len(data)}\r\n\r\n".encode() + data)
+    sys.stdout.buffer.flush()
+log_path = sys.argv[1]
+while True:
+    m = read_msg()
+    if m is None: break
+    method = m.get("method", "")
+    mid = m.get("id")
+    if method == "initialize":
+        send_msg({"jsonrpc":"2.0","id":mid,"result":{"capabilities":{}}})
+    elif method == "workspace/symbol":
+        send_msg({"jsonrpc":"2.0","id":mid,"error":{"code":-32603,"message":"symbol index unavailable"}})
+    elif method == "$/cancelRequest":
+        open(log_path, "a").write(f"cancelled:{m['params']['id']}\n")
+    elif method == "textDocument/hover":
+        # Deliberately never respond to hover so cancellation must interrupt it.
+        pass
+    elif method == "shutdown":
+        send_msg({"jsonrpc":"2.0","id":mid,"result":None})
+"#;
+        fs::write(ws.join("err_cancel_lsp.py"), script).unwrap();
+        fs::write(
+            ws.join(".champ/lsp.json"),
+            json!({
+                "servers": {
+                    "rust": {
+                        "command": "python3",
+                        "args": [ws.join("err_cancel_lsp.py").to_string_lossy(), log_file.to_string_lossy()],
+                        "fileExtensions": [".rs"],
+                        "rootPatterns": ["main.rs"]
+                    }
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        let mgr = trusted_lsp_manager(&ws);
+
+        // 1. Workspace symbol server error must be surfaced as Err, not "No symbols found.\n".
+        let ws_err = mgr
+            .execute_tool("lsp_workspace_symbols", &json!({ "query": "main" }))
+            .await
+            .unwrap_err();
+        assert!(
+            ws_err.contains("symbol index unavailable"),
+            "expected workspace/symbol error to surface, got: {ws_err}"
+        );
+
+        // 2. Hanging hover request must cancel immediately when CancelHandle fires and send $/cancelRequest.
+        let cancel = crate::cancel::CancelHandle::new();
+        let trigger = cancel.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(120)).await;
+            trigger.cancel();
+        });
+        let t0 = tokio::time::Instant::now();
+        let hover_err = mgr
+            .execute_tool_with_cancel(
+                "lsp_hover",
+                &json!({ "path": "main.rs", "line": 1, "character": 0 }),
+                Some(&cancel),
+            )
+            .await
+            .unwrap_err();
+        let elapsed = t0.elapsed();
+        assert!(hover_err.contains("cancelled"), "got: {hover_err}");
+        assert!(
+            elapsed < Duration::from_secs(2),
+            "LSP cancellation should be immediate, took {elapsed:?}"
+        );
+
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        let cancel_log = fs::read_to_string(&log_file).unwrap_or_default();
+        assert!(
+            cancel_log.contains("cancelled:"),
+            "expected $/cancelRequest notification to be sent, log: {cancel_log}"
+        );
+
+        mgr.shutdown().await;
         let _ = fs::remove_dir_all(&ws);
     }
 }

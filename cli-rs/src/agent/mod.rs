@@ -29,6 +29,7 @@ use crate::mcp_client::McpManager;
 
 pub const DEFAULT_SYSTEM_PROMPT: &str = "You are Champ, a security-conscious coding agent. Use tools to read the repo, search docs/architecture (prefer search_docs, architecture_overview, and codebase_search before guessing), query LSP diagnostics/navigation and MCP tools when configured, and make clean verified changes. Do not exfiltrate secrets.";
 const MAX_PARALLEL_READ_TOOLS: usize = 4;
+const MAX_AUTO_VERIFY_ATTEMPTS: u32 = 3;
 
 fn read_workspace_rule_file(workspace: &Path, path: &Path) -> Option<String> {
     if std::fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_symlink()) {
@@ -179,6 +180,31 @@ impl TurnHooks {
                 .as_ref()
                 .is_some_and(|f| f.load(Ordering::SeqCst))
     }
+
+    pub fn effective_cancel(&self) -> Option<crate::cancel::CancelHandle> {
+        if let Some(ref c) = self.cancel {
+            Some(c.clone())
+        } else {
+            self.abort
+                .as_ref()
+                .map(|a| crate::cancel::CancelHandle::from_legacy(Some(Arc::clone(a))))
+        }
+    }
+}
+
+fn advance_turn_phase(sm: &mut turn_state::TurnStateMachine, next: turn_state::TurnPhase) {
+    if let Err(err) = sm.transition(next) {
+        crate::diag_log::log_warn("turn_state", &err);
+    }
+}
+
+fn find_tool_spec<'a>(specs: &'a [Value], name: &str) -> Option<&'a Value> {
+    specs.iter().find(|spec| {
+        spec.get("function")
+            .and_then(|f| f.get("name"))
+            .and_then(|n| n.as_str())
+            == Some(name)
+    })
 }
 
 pub struct AgentRuntimeContext {
@@ -730,7 +756,7 @@ pub async fn run_loop_with_ctx(
         ctx.session_id = Some(sid.to_string());
     }
     ctx.last_turn_edited_paths.clear();
-    let mut auto_verify_attempted = false;
+    let mut verify_attempts: u32 = 0;
     let prompt_hook = run_lifecycle_hooks(
         HookEvent::UserPromptSubmit,
         ctx.session_id.as_deref(),
@@ -762,13 +788,16 @@ pub async fn run_loop_with_ctx(
 
     for iter in 0..max_iter {
         if hooks.is_cancelled() {
-            let _ = turn_sm.transition(turn_state::TurnPhase::Cancelled);
+            advance_turn_phase(&mut turn_sm, turn_state::TurnPhase::Cancelled);
             return Ok(("".into(), "cancelled"));
         }
 
-        let _ = turn_sm.transition(turn_state::TurnPhase::CompactingContext);
+        advance_turn_phase(&mut turn_sm, turn_state::TurnPhase::CompactingContext);
         let _compact_report = ctx.compact(false).await;
-        let _ = turn_sm.transition(turn_state::TurnPhase::StreamingModel { attempt: 1 });
+        advance_turn_phase(
+            &mut turn_sm,
+            turn_state::TurnPhase::StreamingModel { attempt: 1 },
+        );
         let ep = ctx.endpoint.clone();
         crate::routing_state::record_coding_turn(
             &ep.id,
@@ -805,8 +834,15 @@ pub async fn run_loop_with_ctx(
                 .await
             {
                 Ok(r) => r,
-                Err(e) if e == "aborted" => return Ok(("".into(), "cancelled")),
+                Err(e) if e == "aborted" => {
+                    advance_turn_phase(&mut turn_sm, turn_state::TurnPhase::Cancelled);
+                    return Ok(("".into(), "cancelled"));
+                }
                 Err(e) => {
+                    advance_turn_phase(
+                        &mut turn_sm,
+                        turn_state::TurnPhase::Failed { reason: e.clone() },
+                    );
                     if let Some(sink) = jsonl.as_mut() {
                         let _ = sink.error(&e);
                     }
@@ -863,11 +899,27 @@ pub async fn run_loop_with_ctx(
                     ctx.last_turn_edited_paths.push(edit.path.clone());
                 }
             }
-            if !auto_verify_attempted && !ctx.last_turn_edited_paths.is_empty() {
+            if !ctx.last_turn_edited_paths.is_empty() {
                 if let Some(verify_cmd) = verify::resolve_verify_command(&ctx.workspace) {
-                    auto_verify_attempted = true;
-                    let vr = verify::run_verify_command(&ctx.workspace, &verify_cmd);
-                    let outcome = if vr.passed { "pass" } else { "fail" };
+                    let cancel_handle = hooks.effective_cancel();
+                    let vr = verify::run_verify_command_async(
+                        &ctx.workspace,
+                        &verify_cmd,
+                        verify::resolve_verify_timeout(),
+                        cancel_handle.as_ref(),
+                    )
+                    .await;
+                    if hooks.is_cancelled() {
+                        advance_turn_phase(&mut turn_sm, turn_state::TurnPhase::Cancelled);
+                        return Ok(("".into(), "cancelled"));
+                    }
+                    let outcome = if vr.passed {
+                        "pass"
+                    } else if vr.timed_out {
+                        "timeout"
+                    } else {
+                        "fail"
+                    };
                     crate::audit_log::record_tool_with_duration(
                         &ctx.workspace,
                         "auto_verify",
@@ -888,21 +940,56 @@ pub async fn run_loop_with_ctx(
                             );
                         }
                     } else {
+                        verify_attempts = verify_attempts.saturating_add(1);
+                        let timeout_note = if vr.timed_out { " (timed out)" } else { "" };
+                        let failure_reason = format!(
+                            "Automatic post-edit verification failed (`{}` exited {:?}{timeout_note}).\n\nOutput:\n{}",
+                            vr.command, vr.exit_code, vr.output_tail
+                        );
                         crate::diag_log::log_warn(
                             "auto_verify",
                             &format!(
-                                "failed cmd={} exit={:?} ({}ms)",
-                                vr.command, vr.exit_code, vr.duration_ms
+                                "failed cmd={} exit={:?} timed_out={} attempt={}/{} ({}ms)",
+                                vr.command,
+                                vr.exit_code,
+                                vr.timed_out,
+                                verify_attempts,
+                                MAX_AUTO_VERIFY_ATTEMPTS,
+                                vr.duration_ms
                             ),
                         );
-                        if iter + 1 < max_iter {
+                        if iter + 1 < max_iter && verify_attempts < MAX_AUTO_VERIFY_ATTEMPTS {
                             let feedback = format!(
-                                "Automatic post-edit verification failed (`{}` exited {:?}). Fix the issues and verify again.\n\nOutput:\n{}",
+                                "Automatic post-edit verification failed (`{}` exited {:?}{timeout_note}). Fix the issues and verify again.\n\nOutput:\n{}",
                                 vr.command, vr.exit_code, vr.output_tail
                             );
                             ctx.messages.push(json!({ "role": "user", "content": feedback }));
                             continue;
                         }
+                        if let Ok(Some(rev_id)) =
+                            crate::review_cmd::record_agent_edits(&ctx.workspace, &ctx.pending_edits)
+                        {
+                            if jsonl.is_none() && hooks.on_text.is_none() {
+                                eprintln!(
+                                    "champ: recorded review {rev_id} — \"champ review list\" to inspect"
+                                );
+                            }
+                            ctx.pending_edits.clear();
+                        }
+                        let _ = run_lifecycle_hooks(
+                            HookEvent::Stop,
+                            ctx.session_id.as_deref(),
+                            None,
+                            &ctx.workspace,
+                        )
+                        .await;
+                        advance_turn_phase(
+                            &mut turn_sm,
+                            turn_state::TurnPhase::Failed {
+                                reason: failure_reason.clone(),
+                            },
+                        );
+                        return Err(failure_reason);
                     }
                 }
             }
@@ -917,6 +1004,7 @@ pub async fn run_loop_with_ctx(
                 ctx.pending_edits.clear();
             }
             let _ = run_lifecycle_hooks(HookEvent::Stop, ctx.session_id.as_deref(), None, &ctx.workspace).await;
+            advance_turn_phase(&mut turn_sm, turn_state::TurnPhase::Completed);
             return Ok((resp.content, "success"));
         }
 
@@ -924,10 +1012,24 @@ pub async fn run_loop_with_ctx(
             println!();
         }
 
+        advance_turn_phase(&mut turn_sm, turn_state::TurnPhase::ValidatingToolCalls);
+        let mut seen_in_batch = std::collections::HashSet::new();
         let parsed_calls: Vec<(String, String, Result<Value, String>)> = resp
             .tool_calls
             .iter()
             .map(|c| {
+                let is_dup = dedup.already_executed(&c.id)
+                    || (!c.id.is_empty() && !seen_in_batch.insert(c.id.clone()));
+                if is_dup {
+                    return (
+                        c.id.clone(),
+                        c.name.clone(),
+                        Err(format!(
+                            "duplicate tool call id '{}' was already executed; skipping re-execution",
+                            c.id
+                        )),
+                    );
+                }
                 let raw = c.arguments.trim();
                 let parsed = if raw.is_empty() {
                     Ok(json!({}))
@@ -935,9 +1037,34 @@ pub async fn run_loop_with_ctx(
                     serde_json::from_str::<Value>(raw)
                         .map_err(|e| format!("invalid tool arguments JSON: {e}"))
                 };
-                (c.id.clone(), c.name.clone(), parsed)
+                let validated = parsed.and_then(|val| {
+                    let spec = find_tool_spec(&tools, &c.name);
+                    recovery::validate_tool_args(&c.name, &val, spec)?;
+                    Ok(val)
+                });
+                (c.id.clone(), c.name.clone(), validated)
             })
             .collect();
+
+        let pending_approval_ids: Vec<String> = if !ctx.auto_approve && !headless {
+            parsed_calls
+                .iter()
+                .filter(|(_, name, res)| {
+                    res.is_ok() && crate::policy_cmd::tool_requires_approval(name)
+                })
+                .map(|(id, _, _)| id.clone())
+                .collect()
+        } else {
+            Vec::new()
+        };
+        if !pending_approval_ids.is_empty() {
+            advance_turn_phase(
+                &mut turn_sm,
+                turn_state::TurnPhase::AwaitingApproval {
+                    pending_ids: pending_approval_ids,
+                },
+            );
+        }
 
         if let Some(sid) = ctx.session_id.as_deref() {
             let mutpaths: Vec<String> = parsed_calls
@@ -983,16 +1110,21 @@ pub async fn run_loop_with_ctx(
             }
         }
 
-        let _ = turn_sm.transition(turn_state::TurnPhase::ExecutingTools {
-            batch_id: format!("iter-{iter}"),
-        });
+        advance_turn_phase(
+            &mut turn_sm,
+            turn_state::TurnPhase::ExecutingTools {
+                batch_id: format!("iter-{iter}"),
+            },
+        );
         let (results, was_aborted) = execute_tool_batch(ctx, &parsed_calls, headless, hooks).await;
         let out_budget =
             tools::tool_output_budget_for_context(Some(ctx.endpoint.capabilities.context_window));
 
         let mut loop_trigger: Option<loop_guard::LoopGuardTrigger> = None;
         for ((id, name, arg_res), (ok, content)) in parsed_calls.iter().zip(results) {
-            dedup.mark_if_new(id);
+            if arg_res.is_ok() && !(was_aborted && content == "error: cancelled") {
+                dedup.mark_if_new(id);
+            }
             let budgeted = tools::budget_tool_output_with_spill(
                 Some(&ctx.workspace),
                 id,
@@ -1017,7 +1149,14 @@ pub async fn run_loop_with_ctx(
                 .unwrap_or_default();
             let mutated = matches!(
                 name.as_str(),
-                "write_file" | "edit_file" | "apply_patch" | "delete_file" | "run_command"
+                "write_file"
+                    | "create_file"
+                    | "edit_file"
+                    | "apply_hunks"
+                    | "apply_patch"
+                    | "delete_file"
+                    | "run_command"
+                    | "run_terminal_cmd"
             );
             if let Some(trigger) = loop_guard.record_call(name, &args_str, ok, mutated) {
                 loop_trigger = Some(trigger);
@@ -1035,7 +1174,7 @@ pub async fn run_loop_with_ctx(
             }));
         }
         if was_aborted {
-            let _ = turn_sm.transition(turn_state::TurnPhase::Cancelled);
+            advance_turn_phase(&mut turn_sm, turn_state::TurnPhase::Cancelled);
             return Ok(("".into(), "cancelled"));
         }
     }
@@ -1054,6 +1193,12 @@ pub async fn run_loop_with_ctx(
         ctx.pending_edits.clear();
     }
     let _ = run_lifecycle_hooks(HookEvent::Stop, ctx.session_id.as_deref(), None, &ctx.workspace).await;
+    advance_turn_phase(
+        &mut turn_sm,
+        turn_state::TurnPhase::Failed {
+            reason: "max iterations reached".into(),
+        },
+    );
     Err("max iterations reached".into())
 }
 
@@ -1530,11 +1675,7 @@ async fn execute_tool_batch(
     // Execute contiguous parallel-safe runs in bounded chunks while preserving causal
     // ordering across any sequential/mutating calls.
     while i < calls.len() {
-        if hooks
-            .abort
-            .as_ref()
-            .is_some_and(|f| f.load(Ordering::SeqCst))
-        {
+        if hooks.is_cancelled() {
             aborted = true;
             break;
         }
@@ -1559,11 +1700,7 @@ async fn execute_tool_batch(
             }
             let indices: Vec<usize> = (run_start..run_end).collect();
             for chunk in indices.chunks(MAX_PARALLEL_READ_TOOLS) {
-                if hooks
-                    .abort
-                    .as_ref()
-                    .is_some_and(|f| f.load(Ordering::SeqCst))
-                {
+                if hooks.is_cancelled() {
                     aborted = true;
                     break;
                 }
@@ -1625,6 +1762,10 @@ async fn execute_tool_batch(
             Err(e) => (false, format!("error: {e}")),
         };
         out[i] = Some(pair);
+        if hooks.is_cancelled() {
+            aborted = true;
+            break;
+        }
         i += 1;
     }
 
@@ -1704,7 +1845,11 @@ async fn execute_one_tool(
         )
         .await?;
         let started = std::time::Instant::now();
-        let res = ctx.lsp.execute_tool(name, &effective_args).await;
+        let cancel_handle = hooks.effective_cancel();
+        let res = ctx
+            .lsp
+            .execute_tool_with_cancel(name, &effective_args, cancel_handle.as_ref())
+            .await;
         let duration_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
         return tools::finish_hooked_tool_with_duration(
             &ctx.workspace,
@@ -2107,6 +2252,7 @@ async fn execute_one_tool(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::time::Duration;
 
     #[test]
     fn thinking_tag_router_splits_reasoning_and_visible_text() {
@@ -2141,6 +2287,362 @@ mod tests {
         assert!(p.contains("Agent rule A"));
         assert!(p.contains("Claude rule B"));
         assert!(p.contains("Cursor rule C"));
+        let _ = std::fs::remove_dir_all(&ws);
+    }
+
+    async fn spawn_mock_openai_sse_server(responses: Vec<String>) -> (String, tokio::task::JoinHandle<()>) {
+        use bytes::Bytes;
+        use http_body_util::{BodyExt, Full};
+        use hyper::server::conn::http1;
+        use hyper::service::service_fn;
+        use hyper::{Request, Response, StatusCode};
+        use hyper_util::rt::TokioIo;
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let handle = tokio::spawn(async move {
+            for body in responses {
+                let Ok((stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let io = TokioIo::new(stream);
+                let body_cell = std::sync::Arc::new(std::sync::Mutex::new(Some(body)));
+                let svc = service_fn(move |req: Request<hyper::body::Incoming>| {
+                    let body_cell = std::sync::Arc::clone(&body_cell);
+                    async move {
+                        // Drain the full request body before replying so Windows sockets
+                        // do not send TCP RST on close with unread kernel buffer data.
+                        let _ = req.collect().await;
+                        let payload = body_cell.lock().unwrap().take().unwrap_or_default();
+                        Ok::<_, std::convert::Infallible>(
+                            Response::builder()
+                                .status(StatusCode::OK)
+                                .header("Content-Type", "text/event-stream")
+                                .header("Connection", "close")
+                                .body(Full::new(Bytes::from(payload)))
+                                .unwrap(),
+                        )
+                    }
+                });
+                let _ = http1::Builder::new()
+                    .keep_alive(false)
+                    .serve_connection(io, svc)
+                    .await;
+            }
+        });
+        (format!("http://{addr}/v1"), handle)
+    }
+
+    fn sse_text_reply(text: &str) -> String {
+        let chunk = json!({
+            "choices": [{ "delta": { "content": text }, "finish_reason": "stop" }]
+        });
+        format!("data: {chunk}\n\ndata: [DONE]\n\n")
+    }
+
+    fn sse_tool_calls_reply(calls: &[(&str, &str, &str)]) -> String {
+        let tc: Vec<Value> = calls
+            .iter()
+            .enumerate()
+            .map(|(idx, (id, name, args))| {
+                json!({
+                    "index": idx,
+                    "id": id,
+                    "type": "function",
+                    "function": { "name": name, "arguments": args }
+                })
+            })
+            .collect();
+        let chunk = json!({
+            "choices": [{ "delta": { "tool_calls": tc }, "finish_reason": "tool_calls" }]
+        });
+        format!("data: {chunk}\n\ndata: [DONE]\n\n")
+    }
+
+    fn mock_endpoint(base_url: String) -> llm::LlmEndpoint {
+        llm::LlmEndpoint {
+            id: "mock".into(),
+            name: "mock".into(),
+            kind: providers::ProviderKind::OpenAiCompatible,
+            base_url,
+            api_key: Some("test-key".into()),
+            model: "mock-model".into(),
+            capabilities: providers::ModelCapabilities::default(),
+        }
+    }
+
+    #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
+    async fn dedup_and_schema_validation_block_invalid_and_duplicate_tool_calls() {
+        let _env_guard = crate::security::TEST_ENV_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let ws = std::env::temp_dir().join(format!("champ-agent-dedup-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&ws);
+        std::fs::create_dir_all(&ws).unwrap();
+        std::fs::write(ws.join("a.txt"), "hello\n").unwrap();
+
+        let (base_url, srv) = spawn_mock_openai_sse_server(vec![
+            sse_tool_calls_reply(&[
+                ("call_schema_bad", "read_file", r#"{}"#),
+                ("call_prev", "write_file", r#"{"path":"should_not_exist.txt","content":"x"}"#),
+                ("call_dup", "write_file", r#"{"path":"once.txt","content":"first"}"#),
+                ("call_dup", "write_file", r#"{"path":"once.txt","content":"second"}"#),
+            ]),
+            sse_text_reply("all checked"),
+        ])
+        .await;
+
+        let mut ctx = AgentRuntimeContext::new(&ws, mock_endpoint(base_url), false, true).await;
+        // Seed history with `call_prev` already executed.
+        ctx.messages.push(json!({
+            "role": "tool",
+            "tool_call_id": "call_prev",
+            "content": "previously executed"
+        }));
+
+        let tool_results: Arc<std::sync::Mutex<Vec<(String, bool, String)>>> =
+            Arc::new(std::sync::Mutex::new(Vec::new()));
+        let results_cb = Arc::clone(&tool_results);
+        let mut hooks = TurnHooks {
+            on_tool_result: Some(Box::new(move |id, _name, ok, out| {
+                results_cb
+                    .lock()
+                    .unwrap()
+                    .push((id.to_string(), ok, out.to_string()));
+            })),
+            ..Default::default()
+        };
+
+        let (reply, status) =
+            run_loop_with_ctx(&mut ctx, "test dedup & schema", None, 4, true, &mut hooks, &mut None, Some(false))
+                .await
+                .unwrap();
+        assert_eq!(status, "success");
+        assert_eq!(reply, "all checked");
+        assert!(
+            !ws.join("should_not_exist.txt").exists(),
+            "previously executed call_prev must not re-run"
+        );
+        assert_eq!(
+            std::fs::read_to_string(ws.join("once.txt")).unwrap(),
+            "first",
+            "duplicate call_dup in same batch must not overwrite"
+        );
+        drop(hooks);
+        let recorded = tool_results.lock().unwrap();
+        assert!(recorded
+            .iter()
+            .any(|(id, ok, out)| id == "call_schema_bad" && !ok && out.contains("missing required parameter(s): path")));
+        assert!(recorded
+            .iter()
+            .any(|(id, ok, out)| id == "call_prev" && !ok && out.contains("duplicate tool call id 'call_prev'")));
+        assert!(recorded
+            .iter()
+            .any(|(id, ok, out)| id == "call_dup" && !ok && out.contains("duplicate tool call id 'call_dup'")));
+        drop(recorded);
+
+        ctx.shutdown().await;
+        let _ = srv.await;
+        let _ = std::fs::remove_dir_all(&ws);
+    }
+
+    #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
+    async fn auto_verify_reruns_after_fix_and_fails_turn_when_verify_never_passes() {
+        let _env_guard = crate::security::TEST_ENV_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let ws = std::env::temp_dir().join(format!("champ-agent-verify-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&ws);
+        std::fs::create_dir_all(&ws).unwrap();
+
+        struct EnvRestore {
+            key: &'static str,
+            prev: Option<String>,
+        }
+        impl Drop for EnvRestore {
+            fn drop(&mut self) {
+                if let Some(ref v) = self.prev {
+                    std::env::set_var(self.key, v);
+                } else {
+                    std::env::remove_var(self.key);
+                }
+            }
+        }
+        let _verify_env = EnvRestore {
+            key: "CHAMP_VERIFY_AFTER_EDIT",
+            prev: std::env::var("CHAMP_VERIFY_AFTER_EDIT").ok(),
+        };
+        #[cfg(windows)]
+        let check_cmd = r#"findstr /C:"GOOD" state.txt >nul"#;
+        #[cfg(not(windows))]
+        let check_cmd = "grep -q GOOD state.txt";
+        std::env::set_var("CHAMP_VERIFY_AFTER_EDIT", check_cmd);
+
+        // Part A: broken edit -> verify fails -> fix edit -> verify reruns and passes.
+        let (url_a, srv_a) = spawn_mock_openai_sse_server(vec![
+            sse_tool_calls_reply(&[("w1", "write_file", r#"{"path":"state.txt","content":"BAD\n"}"#)]),
+            sse_text_reply("first attempt"),
+            sse_tool_calls_reply(&[("w2", "write_file", r#"{"path":"state.txt","content":"GOOD\n"}"#)]),
+            sse_text_reply("fixed"),
+        ])
+        .await;
+        let mut ctx_a = AgentRuntimeContext::new(&ws, mock_endpoint(url_a), false, true).await;
+        let mut hooks_a = TurnHooks::default();
+        let res_a = run_loop_with_ctx(
+            &mut ctx_a,
+            "write state",
+            None,
+            6,
+            true,
+            &mut hooks_a,
+            &mut None,
+            Some(false),
+        )
+        .await;
+        ctx_a.shutdown().await;
+        let _ = srv_a.await;
+        let (reply_a, status_a) = res_a.expect("verify should pass after fix");
+        assert_eq!(status_a, "success");
+        assert_eq!(reply_a, "fixed");
+
+        // Part B: broken edit -> verify fails -> model claims done without fixing -> must return Err, never success.
+        let (url_b, srv_b) = spawn_mock_openai_sse_server(vec![
+            sse_tool_calls_reply(&[("w3", "write_file", r#"{"path":"state.txt","content":"STILL_BAD\n"}"#)]),
+            sse_text_reply("claiming done 1"),
+            sse_text_reply("claiming done 2"),
+            sse_text_reply("claiming done 3"),
+        ])
+        .await;
+        let mut ctx_b = AgentRuntimeContext::new(&ws, mock_endpoint(url_b), false, true).await;
+        let mut hooks_b = TurnHooks::default();
+        let res_b = run_loop_with_ctx(
+            &mut ctx_b,
+            "break state",
+            None,
+            5,
+            true,
+            &mut hooks_b,
+            &mut None,
+            Some(false),
+        )
+        .await;
+        ctx_b.shutdown().await;
+        let _ = srv_b.await;
+        drop(_verify_env);
+
+        let err_b = res_b.expect_err("failed verification must not produce success");
+        assert!(err_b.contains("Automatic post-edit verification failed"), "got: {err_b}");
+        let _ = std::fs::remove_dir_all(&ws);
+    }
+
+    #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
+    async fn lsp_tool_execution_cancels_immediately_via_turn_hooks() {
+        let ws = std::env::temp_dir().join(format!("champ-agent-lsp-cancel-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&ws);
+        std::fs::create_dir_all(ws.join(".champ")).unwrap();
+        std::fs::write(ws.join("main.rs"), "fn main() {}\n").unwrap();
+
+        let script = r#"
+import sys, json, time
+def read_msg():
+    cl = 0
+    while True:
+        line = sys.stdin.buffer.readline()
+        if not line: return None
+        if line in (b"\r\n", b"\n"): break
+        if line.lower().startswith(b"content-length:"):
+            cl = int(line.split(b":",1)[1].strip())
+    return json.loads(sys.stdin.buffer.read(cl).decode())
+def send_msg(obj):
+    data = json.dumps(obj).encode()
+    sys.stdout.buffer.write(f"Content-Length: {len(data)}\r\n\r\n".encode() + data)
+    sys.stdout.buffer.flush()
+while True:
+    m = read_msg()
+    if m is None: break
+    method = m.get("method", "")
+    mid = m.get("id")
+    if method == "initialize":
+        send_msg({"jsonrpc":"2.0","id":mid,"result":{"capabilities":{}}})
+    elif method == "textDocument/hover":
+        time.sleep(10)
+    elif method == "shutdown":
+        send_msg({"jsonrpc":"2.0","id":mid,"result":None})
+"#;
+        std::fs::write(ws.join("hang_lsp.py"), script).unwrap();
+        std::fs::write(
+            ws.join(".champ/lsp.json"),
+            json!({
+                "servers": {
+                    "rust": {
+                        "command": "python3",
+                        "args": [ws.join("hang_lsp.py").to_string_lossy()],
+                        "fileExtensions": [".rs"],
+                        "rootPatterns": ["main.rs"]
+                    }
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        let (url, srv) = spawn_mock_openai_sse_server(vec![sse_tool_calls_reply(&[(
+            "lsp_1",
+            "lsp_hover",
+            r#"{"path":"main.rs","line":1,"character":0}"#,
+        )])])
+        .await;
+
+        let mut ctx = {
+            let _guard = crate::security::TEST_ENV_LOCK
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            let prev = std::env::var("CHAMP_TRUST_WORKSPACE").ok();
+            std::env::set_var("CHAMP_TRUST_WORKSPACE", "1");
+            let c = AgentRuntimeContext::new(&ws, mock_endpoint(url), false, true).await;
+            if let Some(p) = prev {
+                std::env::set_var("CHAMP_TRUST_WORKSPACE", p);
+            } else {
+                std::env::remove_var("CHAMP_TRUST_WORKSPACE");
+            }
+            c
+        };
+
+        let cancel = crate::cancel::CancelHandle::new();
+        let trigger = cancel.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            trigger.cancel();
+        });
+        let mut hooks = TurnHooks {
+            cancel: Some(cancel),
+            ..Default::default()
+        };
+        let started = std::time::Instant::now();
+        let (_, status) = run_loop_with_ctx(
+            &mut ctx,
+            "hover main",
+            None,
+            3,
+            true,
+            &mut hooks,
+            &mut None,
+            Some(false),
+        )
+        .await
+        .unwrap();
+        let elapsed = started.elapsed();
+        assert_eq!(status, "cancelled");
+        assert!(
+            elapsed < Duration::from_secs(3),
+            "LSP cancellation should be immediate, took {elapsed:?}"
+        );
+
+        ctx.shutdown().await;
+        let _ = srv.await;
         let _ = std::fs::remove_dir_all(&ws);
     }
 }
