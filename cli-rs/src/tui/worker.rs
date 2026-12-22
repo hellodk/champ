@@ -1192,6 +1192,8 @@ pub fn run_tui_sync(workspace: &Path, flags: &Flags) -> i32 {
         }
     };
 
+    let mut prev_modal_open =
+        state.modal != super::state::OverlayModal::None || state.show_keybindings;
     while !state.should_quit {
         while let Ok(ev) = ev_rx.try_recv() {
             state.apply_worker_event(ev);
@@ -1205,6 +1207,14 @@ pub fn run_tui_sync(workspace: &Path, flags: &Flags) -> i32 {
                 let _ = execute!(terminal.backend_mut(), DisableMouseCapture);
             }
         }
+        let modal_open =
+            state.modal != super::state::OverlayModal::None || state.show_keybindings;
+        if modal_open && !prev_modal_open {
+            state.modal_transition = super::animations::TransitionState::start();
+        }
+        prev_modal_open = modal_open;
+        state.modal_transition.tick();
+        state.toasts.tick();
         state.tick = state.tick.wrapping_add(1);
         let _ = terminal.draw(|f| draw_ui(f, &mut state));
 
