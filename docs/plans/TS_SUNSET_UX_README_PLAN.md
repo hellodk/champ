@@ -221,7 +221,7 @@ Production UX milestone #364 closed; **line-count and manual QA debt remains**.
 | Order | PR / issue | Closes / advances | Status |
 |-------|------------|-------------------|--------|
 | 1 | #523 — CI + LSP/turn-state fixes | W-GATE | **Merged** |
-| 2 | — Windows + macOS x64 release artifacts | W-GATE G.4 | **Open** |
+| 2 | — Windows + macOS x64 release artifacts | W-GATE G.4 | **In PR** — `release.yml` rust-binaries matrix + skip-check targets |
 | 3 | #524 — Rust no-delegate gates + install deprecation | W-RUST R.1 (partial R.2) | **Merged** |
 | 4 | [#526](https://github.com/hellodk/champ/issues/526) — Ratatui chat + approvals P0 | W-RAT T.2–T.3 | **Open** |
 | 5 | #526 — Ratatui sessions + models | W-RAT T.4 | **Open** |

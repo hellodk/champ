@@ -89,7 +89,7 @@ the items whose acceptance criteria, CI checks, and manual QA (§5) are satisfie
 
 | Workstream | Delivered (merged) | Outstanding |
 |------------|-------------------|-------------|
-| **W-GATE** — CI + release | #523 strict turn-state + LSP stale diagnostics; #524 docs/gates | Release PR [#521](https://github.com/hellodk/champ/pull/521) (`v2.22.1`) blocked until required macOS CI is green; Windows/macOS x64 release matrix per plan §4 G.4 |
+| **W-GATE** — CI + release | #523/#524; **v2.22.1** ([#521](https://github.com/hellodk/champ/pull/521)); macOS-free PR CI ([#532](https://github.com/hellodk/champ/pull/532)); queued-runner skip ([#534](https://github.com/hellodk/champ/pull/534)) | Ship P0 release triples (linux-gnu, darwin arm/x64, windows-msvc) per plan §4 G.4 — matrix re-enabled in `release.yml` |
 | **W-RUST** — zero delegate | `zero_ts_delegate_gate.rs`; `test/integration/rust-no-ts-delegate.integration.test.ts`; `install.sh` Rust-default + deprecation stderr | Delete `ts_delegate` module (#527 / v3); browser/Playwright native path (#525) |
 | **W-RAT** — Ratatui P0 | Native TUI default in docs/README | Screen parity checklist (#526); Ink undocumented in primary flow |
 | **W-WV** — webview shrink | `main.js` line budget in `test/unit/webview/build-sync.test.ts` | Provider/message-routing extraction (plan §8 W-WV) |
@@ -103,5 +103,7 @@ the items whose acceptance criteria, CI checks, and manual QA (§5) are satisfie
 |----|---------|
 | [#523](https://github.com/hellodk/champ/pull/523) | Strict turn-state transitions; workspace LSP limits removed; versionless stale diagnostic hardening |
 | [#524](https://github.com/hellodk/champ/pull/524) | README positioning; TS sunset install path; zero-delegate gates; `main.js` budget; related CLI-rs fixes |
+| [#532](https://github.com/hellodk/champ/pull/532) | PR CI without macOS runner dependency (`full-platform.yml` nightly) |
+| [#534](https://github.com/hellodk/champ/pull/534) | Skip matrix legs queued &gt;3m; release P0 triples; LSP integration test stabilization |
 
 Close epics only when plan §14 definition-of-done boxes are satisfied and required CI is green on `master`.

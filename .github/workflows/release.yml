@@ -196,10 +196,10 @@ jobs:
           tgz="champ-cli-${version}.tgz"
           if release_json="$(gh release view "${tag}" --json isDraft,assets 2>/dev/null)"; then
             is_draft="$(printf '%s' "$release_json" | jq -r '.isDraft')"
-            # Disabled less-common hardware targets: aarch64-unknown-linux-gnu, x86_64-apple-darwin, x86_64-pc-windows-msvc
+            # Disabled less-common hardware targets: aarch64-unknown-linux-gnu
             has_all="$(printf '%s' "$release_json" | jq -r \
               --arg ver "$version" --arg vsix "$vsix" --arg tgz "$tgz" --arg sha "${tgz}.sha256" --arg sig "${tgz}.sha256.sig" --arg inst "install.sh" \
-              '["x86_64-unknown-linux-gnu", "aarch64-apple-darwin"] as $targets |
+              '["x86_64-unknown-linux-gnu", "aarch64-apple-darwin", "x86_64-apple-darwin", "x86_64-pc-windows-msvc"] as $targets |
               ([$vsix, $tgz, $sha, $sig, $inst] + ($targets | map("champ-" + $ver + "-" + . + ".tar.gz", "champ-" + $ver + "-" + . + ".tar.gz.sha256", "champ-" + $ver + "-" + . + ".tar.gz.sha256.sig"))) as $required |
               [.assets[].name] as $a |
               ($required | all(. as $req | ($a | index($req)) != null))')"
@@ -230,13 +230,12 @@ jobs:
           # Disabled: less common hardware (re-enable when needed)
           # - runner: ubuntu-24.04-arm
           #   target: aarch64-unknown-linux-gnu
-          # - runner: macos-latest
-          #   target: x86_64-apple-darwin
           - runner: macos-latest
             target: aarch64-apple-darwin
-          # Disabled: less common hardware (re-enable when needed)
-          # - runner: windows-latest
-          #   target: x86_64-pc-windows-msvc
+          - runner: macos-latest
+            target: x86_64-apple-darwin
+          - runner: windows-latest
+            target: x86_64-pc-windows-msvc
     runs-on: ${{ matrix.runner }}
     env:
       HUSKY: "0"
@@ -325,10 +324,10 @@ jobs:
           set -euo pipefail
           if release_json="$(gh release view "${TAG}" --json isDraft,assets 2>/dev/null)"; then
             is_draft="$(printf '%s' "$release_json" | jq -r '.isDraft')"
-            # Disabled less-common hardware targets: aarch64-unknown-linux-gnu, x86_64-apple-darwin, x86_64-pc-windows-msvc
+            # Disabled less-common hardware targets: aarch64-unknown-linux-gnu
             has_all="$(printf '%s' "$release_json" | jq -r \
               --arg ver "$VERSION" --arg vsix "$VSIX" --arg tgz "$TGZ" --arg sha "${TGZ}.sha256" --arg sig "${TGZ}.sha256.sig" --arg inst "install.sh" \
-              '["x86_64-unknown-linux-gnu", "aarch64-apple-darwin"] as $targets |
+              '["x86_64-unknown-linux-gnu", "aarch64-apple-darwin", "x86_64-apple-darwin", "x86_64-pc-windows-msvc"] as $targets |
               ([$vsix, $tgz, $sha, $sig, $inst] + ($targets | map("champ-" + $ver + "-" + . + ".tar.gz", "champ-" + $ver + "-" + . + ".tar.gz.sha256", "champ-" + $ver + "-" + . + ".tar.gz.sha256.sig"))) as $required |
               [.assets[].name] as $a |
               ($required | all(. as $req | ($a | index($req)) != null))')"
