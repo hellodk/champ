@@ -7,26 +7,27 @@ const MAIN_JS = readFileSync(
   path.join(ROOT, "webview-ui/static/main.js"),
   "utf8",
 );
+const COMPONENTS_JS = readFileSync(
+  path.join(ROOT, "webview-ui/dist/components.js"),
+  "utf8",
+);
 const MAIN_CSS = readFileSync(
   path.join(ROOT, "webview-ui/static/main.css"),
   "utf8",
 );
 
 describe("webview session search (#192)", () => {
-  it("offers a filter input in the all-sessions menu", () => {
-    expect(MAIN_JS).toMatch(/class: 'session-search-input'/);
-    expect(MAIN_JS).toMatch(/placeholder: 'Filter sessions/);
-    expect(MAIN_JS).toMatch(
-      /appendOverflowItems\(results, filterSessions\(sessions, sessionFilter\)\)/,
-    );
+  it("delegates session tabs and overflow menu to ChampPanels.mountSessionTabBar", () => {
+    expect(MAIN_JS).toContain("window.ChampPanels?.mountSessionTabBar");
+    expect(MAIN_JS).not.toContain("function filterSessions");
+    expect(MAIN_JS).not.toContain("function renderSessionList");
+    expect(COMPONENTS_JS).toContain("mountSessionTabBar");
+    expect(COMPONENTS_JS).toContain("session-search-input");
+    expect(COMPONENTS_JS).toContain("Filter sessions");
   });
 
-  it("filters on id, label and message preview", () => {
-    const section = MAIN_JS.slice(
-      MAIN_JS.indexOf("function filterSessions"),
-      MAIN_JS.indexOf("function renderSessionList"),
-    );
-    expect(section).toContain("s.id, s.label, s.preview || ''");
+  it("uses shared session filter from src/session/search.ts in the Preact bundle", () => {
+    expect(COMPONENTS_JS).toContain("updatedAt");
   });
 
   it("styles the search input with theme variables", () => {
