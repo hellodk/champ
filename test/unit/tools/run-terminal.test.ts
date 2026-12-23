@@ -43,15 +43,20 @@ describe("run_terminal_cmd tool", () => {
     expect(runTerminalTool.parameters.required).toContain("command");
   });
 
-  it("should execute a command and return stdout", async () => {
-    const result = await runTerminalTool.execute(
-      { command: 'echo "hello world"' },
-      context,
-    );
+  it(
+    "should execute a command and return stdout",
+    async () => {
+      const result = await runTerminalTool.execute(
+        { command: 'echo "hello world"' },
+        context,
+      );
 
-    expect(result.success).toBe(true);
-    expect(result.output).toContain("hello world");
-  });
+      expect(result.success).toBe(true);
+      expect(result.output).toContain("hello world");
+    },
+    // Windows CI runners can be slow to spawn the first shell in a cold job.
+    process.platform === "win32" ? 15_000 : 5_000,
+  );
 
   it("should capture stderr on failure", async () => {
     const result = await runTerminalTool.execute(
