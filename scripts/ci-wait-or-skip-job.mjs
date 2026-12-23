@@ -1,4 +1,3 @@
-#!/usr/bin/env node
 /**
  * Wait for a peer job in the current GitHub Actions workflow run, or skip it
  * if it sits queued waiting for a runner/device for longer than MAX_QUEUE_SECS
@@ -8,6 +7,7 @@
  *   0 - target job succeeded, was skipped, or exceeded the queue-wait limit (skipped with warning)
  *   1 - target job ran and failed / timed out / was cancelled
  */
+import path from "node:path";
 import { fileURLToPath } from "node:url";
 
 const DEFAULT_MAX_QUEUE_SECS = 180;
@@ -180,7 +180,9 @@ async function main() {
   }
 }
 
-const isMain = process.argv[1] && fileURLToPath(import.meta.url) === process.argv[1];
+const isMain =
+  Boolean(process.argv[1]) &&
+  path.resolve(fileURLToPath(import.meta.url)) === path.resolve(process.argv[1]);
 if (isMain) {
   main().catch((err) => {
     console.error(`[ci-wait-or-skip] Fatal error: ${err.message}`);
