@@ -94,7 +94,7 @@ Champ is converging on **one headless path** (native Rust `champ`) and **one IDE
 | Track | GitHub | Status (Dec 2026) |
 |-------|--------|-------------------|
 | **README & positioning** | [#528](https://github.com/hellodk/champ/issues/528) | **Landed** — comparison table, quickstart, migration timeline (PR #524) |
-| **Rust zero-delegate** | [#527](https://github.com/hellodk/champ/issues/527) | **In progress** — CI gates prove hot paths avoid `champ-ts`; `ts_delegate` removal targets v3 |
+| **Rust zero-delegate** | [#527](https://github.com/hellodk/champ/issues/527) | **Done** — `ts_delegate` removed; use `champ-ts` for legacy TS CLI |
 | **Ratatui P0 parity** | [#526](https://github.com/hellodk/champ/issues/526) | **Open** — terminal-only daily driver without Ink |
 | **TS CLI sunset (v3)** | [#525](https://github.com/hellodk/champ/issues/525) | **Open** — delete `champ-ts`, Ink, and delegate env vars |
 

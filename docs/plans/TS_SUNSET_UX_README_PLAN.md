@@ -104,7 +104,7 @@ Execute [RUST_CLI_POST_DEPRECATION_PLAN.md](RUST_CLI_POST_DEPRECATION_PLAN.md) w
 | R.2 | Port or narrow any remaining `main.rs` messages that reference Ink/`champ-ts` for commands that are already native |
 | R.3 | Headless LSP: complete **B.3–B.5** acceptance in post-deprecation plan (diagnostics in agent loop on current branch) |
 | R.4 | Provider wizard: Rust `champ setup` + `provider add` interactive (**C.1–C.4**) |
-| R.5 | Delete delegate code path: remove `use_ts_cli()`, `forward_ts()`, `ts_delegate` module; keep compile-time stub only in dev `scripts/champ` if needed |
+| R.5 | Delete delegate code path: remove `use_ts_cli()`, `forward_ts()`, `ts_delegate` module; keep compile-time stub only in dev `scripts/champ` if needed — **done** (#527) |
 
 **Gate:** R.5 merges only after R.1 integration test is green in CI without `champ-ts` installed.
 
@@ -175,7 +175,7 @@ Production UX milestone #364 closed; **line-count and manual QA debt remains**.
 | Step | Action |
 |------|--------|
 | W.1 | Audit `main.js` for remaining composer/tool/session DOM — migrate or delete |
-| W.2 | Extract `chat-view-provider.ts` bridges: `webview-settings-bridge.ts`, `webview-tool-stream.ts` (one PR per seam, #341 style) |
+| W.2 | Extract `chat-view-provider.ts` bridges: `webview-settings-bridge.ts`, `webview-tool-stream.ts` (one PR per seam, #341 style) — **started:** `src/ui/webview-settings-bridge.ts` |
 | W.3 | Ensure secrets never cross `postMessage` (regression test already in onboarding/settings tests — extend) |
 
 ### W-PARITY — CLI vs IDE

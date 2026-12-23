@@ -16,14 +16,8 @@ import { execFile } from "child_process";
 import {
   upsertConfigValueInYaml,
   upsertProviderInYaml,
-  readConfigValueFromYaml,
 } from "../config/yaml-writer";
-import {
-  getSettingDefinition,
-  validateSettingInput,
-  SETTINGS_REGISTRY,
-} from "../config/settings-registry";
-import * as nodeFs from "node:fs";
+import { getSettingDefinition } from "../config/settings-registry";
 import {
   detectKnownLocalEndpoints,
   verifyProviderConnection,
@@ -35,6 +29,10 @@ import {
 } from "../agent/agent-controller";
 import { normalizeConfiguredMaxIterations } from "../agent/max-iterations";
 import { executeTerminalCommand } from "./terminal-execution";
+import {
+  collectCurrentSettingValues as collectRegistrySettingValues,
+  persistRegistrySetting as persistRegistrySettingBridge,
+} from "./webview-settings-bridge";
 import { assertComplete } from "../checkpoints/checkpoint-manager";
 import {
   createStreamDelta,
@@ -152,8 +150,7 @@ export interface ChatContextResolver {
   ): Promise<Array<{ type: string; label: string; content: string }>>;
   /** Optional: returns the active editor context for auto-injection. */
   getEditorContext?():
-    | { selection: string; filePath: string; language: string }
-    | undefined;
+    { selection: string; filePath: string; language: string } | undefined;
 }
 
 /**
@@ -222,11 +219,9 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
   private skillContextProvider: SkillContextProvider | undefined;
   private skillVariableResolver: SkillVariableResolver | undefined;
   private apiKeyResolver:
-    | ((providerId: string) => Promise<string | undefined>)
-    | undefined;
+    ((providerId: string) => Promise<string | undefined>) | undefined;
   private apiKeySaver:
-    | ((providerId: string, apiKey: string) => Promise<void>)
-    | undefined;
+    ((providerId: string, apiKey: string) => Promise<void>) | undefined;
   private userMessageCallback: ((text: string) => void) | undefined;
   private webviewReadyCallback: (() => void) | undefined;
   private streamCompletedCallback:
@@ -264,8 +259,7 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
    */
   private thinkingTagRouter = new ThinkingTagRouter();
   private diffOverlayController:
-    | import("./diff-overlay-controller").DiffOverlayController
-    | null = null;
+    import("./diff-overlay-controller").DiffOverlayController | null = null;
   private diffConflictDispose: (() => void) | null = null;
   private memoryBank?: import("../memory/memory-bank").MemoryBank;
   /** Automatic pre-mutation checkpoint hook, supplied by extension.ts. */
@@ -576,123 +570,10 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
     values?: Record<string, string | boolean | number>,
   ): void {
     this.postMessage(
-      createSettingsRegistry(values ?? this.collectCurrentSettingValues()),
+      createSettingsRegistry(
+        values ?? collectRegistrySettingValues(this.operationalStatus),
+      ),
     );
-  }
-
-  private async persistRegistrySetting(
-    key: string,
-    rawValue: string,
-  ): Promise<string | boolean | number> {
-    const definition = getSettingDefinition(key);
-    if (!definition) throw new Error(`Unknown setting: ${key}`);
-    if (definition.sensitive)
-      throw new Error(
-        "Sensitive settings must be changed through the credential flow",
-      );
-    if (definition.store !== "config.yaml")
-      throw new Error(
-        "Provider registry values must be changed through the Provider & Model flow",
-      );
-    if (definition.scope === "session")
-      throw new Error("Session-scoped settings use their dedicated control");
-    const validation = validateSettingInput(definition, rawValue);
-    if (validation) throw new Error(validation);
-    const value: string | boolean | number =
-      definition.type === "boolean"
-        ? rawValue === "true"
-        : definition.type === "number"
-          ? Number(rawValue)
-          : rawValue;
-    const workspace =
-      definition.scope === "workspace"
-        ? vscode.workspace.workspaceFolders?.[0]?.uri.fsPath
-        : undefined;
-    if (definition.scope === "workspace" && !workspace)
-      throw new Error("Open a workspace to edit this setting");
-    const directory = workspace
-      ? path.join(workspace, ".champ")
-      : path.join(os.homedir(), ".champ");
-    const filePath = path.join(directory, "config.yaml");
-    const fileUri = vscode.Uri.file(filePath);
-    let previousText: string | null = null;
-    try {
-      previousText = new TextDecoder().decode(
-        await vscode.workspace.fs.readFile(fileUri),
-      );
-    } catch {
-      previousText = null;
-    }
-    const updated = upsertConfigValueInYaml(previousText, key, value);
-    await vscode.workspace.fs.createDirectory(vscode.Uri.file(directory));
-    await vscode.workspace.fs.writeFile(
-      fileUri,
-      new TextEncoder().encode(updated),
-    );
-    return value;
-  }
-
-  private collectCurrentSettingValues(): Record<
-    string,
-    string | boolean | number
-  > {
-    const values: Record<string, string | boolean | number> = {};
-    const globalPath = path.join(os.homedir(), ".champ", "config.yaml");
-    let globalText: string | null = null;
-    try {
-      globalText = nodeFs.readFileSync(globalPath, "utf-8");
-    } catch {
-      globalText = null;
-    }
-    let workspaceText: string | null = null;
-    const workspaceRoot = vscode.workspace.workspaceFolders?.[0]?.uri.fsPath;
-    if (workspaceRoot) {
-      try {
-        workspaceText = nodeFs.readFileSync(
-          path.join(workspaceRoot, ".champ", "config.yaml"),
-          "utf-8",
-        );
-      } catch {
-        workspaceText = null;
-      }
-    }
-    for (const definition of SETTINGS_REGISTRY) {
-      if (
-        definition.store !== "config.yaml" ||
-        definition.sensitive ||
-        definition.scope === "session"
-      )
-        continue;
-      const globalValue = readConfigValueFromYaml(globalText, definition.key);
-      const workspaceValue =
-        definition.scope === "workspace"
-          ? readConfigValueFromYaml(workspaceText, definition.key)
-          : undefined;
-      const candidate =
-        workspaceValue !== undefined ? workspaceValue : globalValue;
-      if (
-        typeof candidate === "string" ||
-        typeof candidate === "boolean" ||
-        typeof candidate === "number"
-      )
-        values[definition.key] = candidate;
-    }
-    const provider = this.operationalStatus.provider;
-    if (provider?.name) values.provider = provider.name;
-    const model = this.operationalStatus.model;
-    if (model?.id) values["provider.model"] = model.id;
-    const perm = this.operationalStatus.permissions;
-    if (perm?.profile) values["agent.permissionProfile"] = perm.profile;
-    try {
-      const cfg = vscode.workspace.getConfiguration("champ");
-      const yolo = cfg?.get?.<boolean>("yoloMode");
-      if (typeof yolo === "boolean") values["agent.yoloMode"] = yolo;
-      const ac = cfg?.get?.<boolean>("autocomplete.enabled");
-      if (typeof ac === "boolean") values["autocomplete.enabled"] = ac;
-    } catch {
-      // Ignore in minimal test environments where workspace config is stubbed.
-    }
-    return values;
   }
 
   /**
@@ -862,7 +743,7 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
         }
       } else if (isUpdateSettingRequest(msg)) {
         try {
-          const value = await this.persistRegistrySetting(msg.key, msg.value);
+          const value = await persistRegistrySettingBridge(msg.key, msg.value);
           const restartRequired = Boolean(
             getSettingDefinition(msg.key)?.restartRequired,
           );
@@ -874,7 +755,7 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
             restartRequired,
           });
           this.broadcastSettingsRegistry({
-            ...this.collectCurrentSettingValues(),
+            ...collectRegistrySettingValues(this.operationalStatus),
             [msg.key]: value,
           });
         } catch (err) {

@@ -44,12 +44,7 @@ cargo test -- --test-threads=1   # env-isolated tests share CHAMP_HOME
 
 ## Migration from TypeScript CLI
 
-Only if you still need TUI/REPL/MCP from the TS stack:
-
-```bash
-export CHAMP_USE_TS_CLI=1
-export CHAMP_TS_CLI=/path/to/dist/cli.js
-```
+If you still need Ink TUI or Playwright from the TypeScript stack, run **`champ-ts`** (install with `CHAMP_INSTALL_TS=1` via `install.sh`). The native `champ` binary does not re-exec Node.
 
 ## Docs
 

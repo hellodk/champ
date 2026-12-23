@@ -97,3 +97,37 @@ fn index_rebuild_smoke_without_node_on_path() {
     let _ = fs::remove_dir_all(&home);
     let _ = fs::remove_dir_all(&ws);
 }
+
+#[test]
+fn champ_use_ts_cli_env_runs_native_without_node_delegate() {
+    let home = temp_dir("ts-env-home");
+    let ws = temp_dir("ts-env-ws");
+    fs::write(ws.join("sample.rs"), "fn main() {}\n").unwrap();
+
+    let out = Command::new(champ_bin())
+        .args(["--version"])
+        .current_dir(&ws)
+        .env("CHAMP_HOME", &home)
+        .env("CHAMP_USE_TS_CLI", "1")
+        .env("CHAMP_TS_CLI", "/definitely/not/dist/cli.js")
+        .output()
+        .expect("spawn version");
+
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        out.status.success(),
+        "version should succeed natively: stderr={stderr} stdout={stdout}"
+    );
+    assert!(
+        stderr.contains("CHAMP_USE_TS_CLI is no longer supported"),
+        "expected deprecation notice, got stderr={stderr}"
+    );
+    assert!(
+        !stdout.contains("dist/cli.js") && !stderr.contains("dist/cli.js"),
+        "must not spawn TS bundle"
+    );
+
+    let _ = fs::remove_dir_all(&home);
+    let _ = fs::remove_dir_all(&ws);
+}

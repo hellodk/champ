@@ -10,6 +10,7 @@ const EXIT_FAILURE: i32 = 1;
 const EXIT_USAGE: i32 = 2;
 
 fn main() {
+    warn_if_deprecated_ts_cli_env();
     let argv: Vec<String> = std::env::args().skip(1).collect();
     let cwd = std::env::current_dir()
         .unwrap_or_else(|_| PathBuf::from("."))
@@ -103,9 +104,6 @@ fn main() {
         }
         ParseResult::Index { cwd } => handle_index(&argv, &cwd),
         ParseResult::Team { cwd, argv, yes } => {
-            if use_ts_cli() {
-                forward_ts(&argv, &cwd);
-            }
             let ws = PathBuf::from(&cwd);
             let _ = champ_cli_rs::local_profile::ensure_local_defaults();
             let rt = tokio::runtime::Runtime::new().expect("tokio runtime");
@@ -130,9 +128,6 @@ fn main() {
             repo,
             prefix,
         } => {
-            if use_ts_cli() {
-                forward_ts(&argv, &update_cwd);
-            }
             let opts = champ_cli_rs::update_cmd::UpdateOptions {
                 check,
                 dry_run,
@@ -161,9 +156,6 @@ fn main() {
         }
         ParseResult::DelegateTs { cwd } => handle_delegate(&argv, &cwd),
         ParseResult::Run(mut f) => {
-            if use_ts_cli() {
-                forward_ts(&argv, &f.cwd);
-            }
             let mut ws = PathBuf::from(&f.cwd);
             // Establish & authenticate SSH remote workspace BEFORE entering TUI raw mode
             // so OpenSSH can prompt for password, passphrase, 2FA, or host-key confirmation.
@@ -411,9 +403,6 @@ fn handle_index(argv: &[String], cwd: &str) {
 }
 
 fn handle_delegate(argv: &[String], cwd: &str) {
-    if use_ts_cli() {
-        forward_ts(argv, cwd);
-    }
     let ws = PathBuf::from(cwd);
     match argv.first().map(|s| s.as_str()) {
         Some("setup") => {
@@ -479,7 +468,7 @@ fn handle_delegate(argv: &[String], cwd: &str) {
         _ => {
             eprintln!(
                 "champ: unknown command (native Rust CLI).\n\
-                 Legacy Ink stack: install champ-ts (`CHAMP_INSTALL_TS=1` with install.sh) or set CHAMP_USE_TS_CLI=1.\n\
+                 Legacy TypeScript / Ink: install `champ-ts` (`CHAMP_INSTALL_TS=1` with install.sh) and run `champ-ts` directly.\n\
                  Native: setup, doctor, provider, models, model, update, browser, team, board, index, config, policy, review, mcp, lsp, plugin, server, connect, sessions, RPC, TUI, agent.\n"
             );
             std::process::exit(1);
@@ -494,7 +483,7 @@ fn handle_browser(argv: &[String]) -> (i32, String, String) {
             0,
             "Champ does not bundle browsers or download runtime binaries.\n\
              Configure a W3C WebDriver server and set CHAMP_WEBDRIVER_URL (or CHAMP_REMOTE_BROWSER_URL),\n\
-             or set CHAMP_USE_TS_CLI=1 with Playwright (`corepack pnpm add -D playwright`).\n"
+             or use `champ-ts` with Playwright (`corepack pnpm add -D playwright`).\n"
                 .into(),
             String::new(),
         ),
@@ -511,7 +500,7 @@ fn handle_browser(argv: &[String]) -> (i32, String, String) {
                 return (
                     1,
                     String::new(),
-                    "champ: browser check: no CHAMP_WEBDRIVER_URL or CHAMP_REMOTE_BROWSER_URL configured (or set CHAMP_USE_TS_CLI=1 for the Playwright TS adapter).\n".into(),
+                    "champ: browser check: no CHAMP_WEBDRIVER_URL or CHAMP_REMOTE_BROWSER_URL configured (use `champ-ts` for the Playwright adapter).\n".into(),
                 );
             };
             let status_url = format!("{}/status", base.trim_end_matches('/'));
@@ -571,18 +560,15 @@ fn resolve_task(
     }
 }
 
-fn use_ts_cli() -> bool {
-    std::env::var("CHAMP_USE_TS_CLI")
-        .ok()
-        .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"))
-}
-
-fn forward_ts(argv: &[String], cwd: &str) {
-    let (code, err) = champ_cli_rs::ts_delegate::forward(argv, cwd);
-    if !err.is_empty() {
-        eprint!("{err}");
+fn warn_if_deprecated_ts_cli_env() {
+    let deprecated = std::env::var("CHAMP_USE_TS_CLI").ok().is_some_and(|v| {
+        v == "1" || v.eq_ignore_ascii_case("true") || v.eq_ignore_ascii_case("yes")
+    });
+    if deprecated {
+        eprintln!(
+            "champ: CHAMP_USE_TS_CLI is no longer supported on the native binary; run `champ-ts` for the legacy TypeScript CLI.\n"
+        );
     }
-    std::process::exit(code);
 }
 
 fn emit_and_exit(code: i32, out: String, err: String) {

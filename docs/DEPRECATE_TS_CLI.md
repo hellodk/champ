@@ -70,7 +70,7 @@
 |------|--------|
 | Release notes: npm global → `champ-ts`; Rust `champ` primary | done (`CHANGELOG`, `package.json` `bin`) |
 | `install.sh` Rust release first; optional `CHAMP_INSTALL_TS=1` | done (`install_rust_from_github_release`) |
-| No default `ts_delegate` (opt-in `CHAMP_USE_TS_CLI=1` only) | done |
+| No `ts_delegate` in `cli-rs` (`CHAMP_USE_TS_CLI` ignored; use `champ-ts`) | done ([#527](https://github.com/hellodk/champ/issues/527)) |
 | CI release uploads static Rust archives per target | done (`.github/workflows/release.yml` `rust-binaries`) |
 | Keep `src/cli.ts` / extension bundle | done (extension + `champ-ts` only) |
 
@@ -110,7 +110,7 @@ Phases 0–4 above are complete on `feat/rust-phase2`. Remaining north-star work
 |------|--------|--------|
 | 5.1 | `champ-ts` npm bin + `postinstall` deprecation notice | **Done** (v2.22.x) |
 | 5.2 | `install.sh` Rust-first; `CHAMP_INSTALL_TS=1` opt-in | **Done** |
-| 5.3 | Remove `ts_delegate` / `CHAMP_USE_TS_CLI` from `cli-rs` | Open ([#527](https://github.com/hellodk/champ/issues/527)) |
+| 5.3 | Remove `ts_delegate` / `CHAMP_USE_TS_CLI` from `cli-rs` | **Done** ([#527](https://github.com/hellodk/champ/issues/527)) |
 | 5.4 | Retire Ink `src/tui/` from runtime; Ratatui-only default | Open ([#526](https://github.com/hellodk/champ/issues/526)) |
 | 5.5 | npm tarball extension-only or stop publishing global CLI | Open ([#525](https://github.com/hellodk/champ/issues/525)) |
 
