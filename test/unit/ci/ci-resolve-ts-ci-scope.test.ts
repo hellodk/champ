@@ -13,7 +13,11 @@ function resolveScope(
 ): { ts_light: string; ts_matrix: string } {
   const out = execFileSync("node", [SCRIPT], {
     cwd,
-    env: { ...process.env, ...env },
+    env: {
+      PATH: process.env.PATH,
+      HOME: process.env.HOME,
+      ...env,
+    },
     encoding: "utf8",
   });
   const result: Record<string, string> = {};

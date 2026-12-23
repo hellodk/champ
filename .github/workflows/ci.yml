@@ -72,7 +72,7 @@ jobs:
             echo "rust=true" >> "$GITHUB_OUTPUT"
           else
             echo "rust=${{ steps.filter.outputs.rust }}" >> "$GITHUB_OUTPUT"
-            node scripts/ci-resolve-ts-ci-scope.mjs
+            CI_SCOPE_USE_GITHUB_OUTPUT=true node scripts/ci-resolve-ts-ci-scope.mjs
           fi
 
   lint:

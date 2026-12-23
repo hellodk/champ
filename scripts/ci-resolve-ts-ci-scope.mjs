@@ -13,11 +13,12 @@ const baseSha = process.env.BASE_SHA;
 
 function emit(key, value) {
   const line = `${key}=${value}\n`;
-  if (process.env.GITHUB_OUTPUT) {
-    fs.appendFileSync(process.env.GITHUB_OUTPUT, line);
-  } else {
-    process.stdout.write(line);
+  const ghOutput = process.env.GITHUB_OUTPUT;
+  if (process.env.CI_SCOPE_USE_GITHUB_OUTPUT === "true" && ghOutput) {
+    fs.appendFileSync(ghOutput, line);
+    return;
   }
+  process.stdout.write(line);
 }
 
 function isVersionOnlyPackageJsonBump(sha) {
