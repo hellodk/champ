@@ -184,11 +184,15 @@ impl TuiState {
             if !single_line.is_empty() {
                 match ob.step {
                     OnboardingStep::EnterUrl => {
-                        ob.url_input.push_str(&single_line);
+                        let pos = ob.url_cursor.min(ob.url_input.len());
+                        ob.url_input.insert_str(pos, &single_line);
+                        ob.url_cursor = pos + single_line.len();
                         ob.error_banner = None;
                     }
                     OnboardingStep::EnterAuth { .. } => {
-                        ob.auth_input.push_str(&single_line);
+                        let pos = ob.auth_cursor.min(ob.auth_input.len());
+                        ob.auth_input.insert_str(pos, &single_line);
+                        ob.auth_cursor = pos + single_line.len();
                         ob.error_banner = None;
                     }
                     _ => {}
@@ -592,8 +596,13 @@ impl TuiState {
         if key.kind == KeyEventKind::Release {
             return;
         }
-        if self.show_keybindings && matches!(key.code, KeyCode::Esc | KeyCode::Char('?')) {
+        if (self.show_keybindings || matches!(self.modal, OverlayModal::KeybindingsHelp))
+            && matches!(key.code, KeyCode::Esc | KeyCode::Char('?'))
+        {
             self.show_keybindings = false;
+            if matches!(self.modal, OverlayModal::KeybindingsHelp) {
+                self.modal = OverlayModal::None;
+            }
             return;
         }
         if key.code == KeyCode::BackTab && self.modal == OverlayModal::None {
@@ -1583,13 +1592,44 @@ impl TuiState {
             OnboardingStep::EnterUrl => match key.code {
                 KeyCode::Esc => {
                     self.modal = OverlayModal::None;
+                    return;
                 }
                 KeyCode::Backspace => {
-                    ob.url_input.pop();
+                    let cur = ob.url_cursor.min(ob.url_input.len());
+                    if cur > 0 {
+                        let prev = prev_char_boundary(&ob.url_input, cur);
+                        ob.url_input.drain(prev..cur);
+                        ob.url_cursor = prev;
+                    }
                     ob.error_banner = None;
                 }
+                KeyCode::Delete => {
+                    let cur = ob.url_cursor.min(ob.url_input.len());
+                    if cur < ob.url_input.len() {
+                        let next = next_char_boundary(&ob.url_input, cur);
+                        ob.url_input.drain(cur..next);
+                        ob.url_cursor = cur;
+                    }
+                    ob.error_banner = None;
+                }
+                KeyCode::Left => {
+                    let cur = ob.url_cursor.min(ob.url_input.len());
+                    ob.url_cursor = prev_char_boundary(&ob.url_input, cur);
+                }
+                KeyCode::Right => {
+                    let cur = ob.url_cursor.min(ob.url_input.len());
+                    ob.url_cursor = next_char_boundary(&ob.url_input, cur);
+                }
+                KeyCode::Home => {
+                    ob.url_cursor = 0;
+                }
+                KeyCode::End => {
+                    ob.url_cursor = ob.url_input.len();
+                }
                 KeyCode::Char(c) if is_plain_char(key) => {
-                    ob.url_input.push(c);
+                    let pos = ob.url_cursor.min(ob.url_input.len());
+                    ob.url_input.insert(pos, c);
+                    ob.url_cursor = pos + c.len_utf8();
                     ob.error_banner = None;
                 }
                 KeyCode::Enter => {
@@ -1624,11 +1664,41 @@ impl TuiState {
                         ob.step = OnboardingStep::EnterUrl;
                     }
                     KeyCode::Backspace => {
-                        ob.auth_input.pop();
+                        let cur = ob.auth_cursor.min(ob.auth_input.len());
+                        if cur > 0 {
+                            let prev = prev_char_boundary(&ob.auth_input, cur);
+                            ob.auth_input.drain(prev..cur);
+                            ob.auth_cursor = prev;
+                        }
                         ob.error_banner = None;
                     }
+                    KeyCode::Delete => {
+                        let cur = ob.auth_cursor.min(ob.auth_input.len());
+                        if cur < ob.auth_input.len() {
+                            let next = next_char_boundary(&ob.auth_input, cur);
+                            ob.auth_input.drain(cur..next);
+                            ob.auth_cursor = cur;
+                        }
+                        ob.error_banner = None;
+                    }
+                    KeyCode::Left => {
+                        let cur = ob.auth_cursor.min(ob.auth_input.len());
+                        ob.auth_cursor = prev_char_boundary(&ob.auth_input, cur);
+                    }
+                    KeyCode::Right => {
+                        let cur = ob.auth_cursor.min(ob.auth_input.len());
+                        ob.auth_cursor = next_char_boundary(&ob.auth_input, cur);
+                    }
+                    KeyCode::Home => {
+                        ob.auth_cursor = 0;
+                    }
+                    KeyCode::End => {
+                        ob.auth_cursor = ob.auth_input.len();
+                    }
                     KeyCode::Char(c) if is_plain_char(key) => {
-                        ob.auth_input.push(c);
+                        let pos = ob.auth_cursor.min(ob.auth_input.len());
+                        ob.auth_input.insert(pos, c);
+                        ob.auth_cursor = pos + c.len_utf8();
                         ob.error_banner = None;
                     }
                     KeyCode::Enter => {
@@ -1676,6 +1746,7 @@ impl TuiState {
             } => match key.code {
                 KeyCode::Esc => {
                     self.modal = OverlayModal::None;
+                    return;
                 }
                 KeyCode::Up => {
                     *cursor = cursor.saturating_sub(1);

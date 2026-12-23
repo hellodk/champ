@@ -26,19 +26,22 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 5
     outputs:
-      ts: ${{ steps.resolve.outputs.ts }}
+      ts_light: ${{ steps.resolve.outputs.ts_light }}
+      ts_matrix: ${{ steps.resolve.outputs.ts_matrix }}
       rust: ${{ steps.resolve.outputs.rust }}
       matrix_os: ${{ steps.resolve.outputs.matrix_os }}
       full_platform: ${{ steps.resolve.outputs.full_platform }}
     steps:
       - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
       - name: Filter changed paths
         id: filter
         if: github.event_name == 'pull_request'
         uses: dorny/paths-filter@v4
         with:
           filters: |
-            ts:
+            ts_code:
               - 'src/**'
               - 'webview-ui/**'
               - 'test/**'
@@ -46,8 +49,6 @@ jobs:
               - 'shims/**'
               - 'docs/**'
               - 'media/**'
-              - 'package.json'
-              - 'pnpm-lock.yaml'
               - 'tsconfig.json'
               - 'esbuild*.mjs'
               - 'eslint.config.mjs'
@@ -57,6 +58,10 @@ jobs:
               - '.npmignore'
               - '.github/**'
               - 'install.sh'
+            ts_lock:
+              - 'pnpm-lock.yaml'
+            ts_pkg:
+              - 'package.json'
             rust:
               - 'cli-rs/**'
               - 'scripts/package-rust-release.sh'
@@ -68,13 +73,18 @@ jobs:
           HEAD_REF: ${{ github.head_ref }}
           PR_LABELS: ${{ join(github.event.pull_request.labels.*.name, ',') }}
           DISPATCH_FULL: ${{ github.event_name == 'workflow_dispatch' && inputs.full_platform && 'true' || 'false' }}
+          TS_CODE: ${{ github.event_name == 'pull_request' && steps.filter.outputs.ts_code || '' }}
+          TS_LOCK: ${{ github.event_name == 'pull_request' && steps.filter.outputs.ts_lock || '' }}
+          TS_PKG: ${{ github.event_name == 'pull_request' && steps.filter.outputs.ts_pkg || '' }}
+          BASE_SHA: ${{ github.event_name == 'pull_request' && github.event.pull_request.base.sha || '' }}
         run: |
-          if [[ "${{ github.event_name }}" == "push" ]]; then
-            echo "ts=true" >> "$GITHUB_OUTPUT"
+          if [[ "${{ github.event_name }}" == "push" || "${{ github.event_name }}" == "workflow_dispatch" ]]; then
+            echo "ts_light=true" >> "$GITHUB_OUTPUT"
+            echo "ts_matrix=true" >> "$GITHUB_OUTPUT"
             echo "rust=true" >> "$GITHUB_OUTPUT"
           else
-            echo "ts=${{ steps.filter.outputs.ts }}" >> "$GITHUB_OUTPUT"
             echo "rust=${{ steps.filter.outputs.rust }}" >> "$GITHUB_OUTPUT"
+            CI_SCOPE_USE_GITHUB_OUTPUT=true node scripts/ci-resolve-ts-ci-scope.mjs
           fi
 
           # Routine validation is Linux + Windows only. macOS runs in macos-validation
@@ -97,7 +107,7 @@ jobs:
   lint:
     name: Lint
     needs: changes
-    if: needs.changes.outputs.ts == 'true'
+    if: needs.changes.outputs.ts_light == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
@@ -108,7 +118,7 @@ jobs:
   typecheck:
     name: Type Check
     needs: changes
-    if: needs.changes.outputs.ts == 'true'
+    if: needs.changes.outputs.ts_light == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
@@ -124,7 +134,7 @@ jobs:
   unit-tests:
     name: Unit Tests (${{ matrix.os }})
     needs: changes
-    if: needs.changes.outputs.ts == 'true' || needs.changes.outputs.rust == 'true'
+    if: needs.changes.outputs.ts_matrix == 'true' || needs.changes.outputs.rust == 'true'
     runs-on: ${{ matrix.os }}
     timeout-minutes: 15
     strategy:
@@ -140,7 +150,7 @@ jobs:
   integration-tests:
     name: Integration Tests (${{ matrix.os }})
     needs: changes
-    if: needs.changes.outputs.ts == 'true'
+    if: needs.changes.outputs.ts_matrix == 'true'
     runs-on: ${{ matrix.os }}
     timeout-minutes: 15
     strategy:
@@ -170,7 +180,7 @@ jobs:
   e2e-tests:
     name: E2E Tests (${{ matrix.os }})
     needs: changes
-    if: needs.changes.outputs.ts == 'true'
+    if: needs.changes.outputs.ts_matrix == 'true'
     runs-on: ${{ matrix.os }}
     timeout-minutes: 20
     strategy:
@@ -210,7 +220,7 @@ jobs:
   supply-chain:
     name: Supply Chain
     needs: changes
-    if: needs.changes.outputs.ts == 'true'
+    if: needs.changes.outputs.ts_light == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:

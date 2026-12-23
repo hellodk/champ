@@ -202,7 +202,9 @@ pub enum OnboardingStep {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct OnboardingModalState {
     pub url_input: String,
+    pub url_cursor: usize,
     pub auth_input: String,
+    pub auth_cursor: usize,
     pub auth_env_hint: String,
     pub saved_api_key: Option<String>,
     pub saved_api_key_env: Option<String>,
@@ -1084,9 +1086,13 @@ impl TuiState {
     }
 
     pub fn fresh_onboarding_state() -> Box<OnboardingModalState> {
+        let default_url = "http://127.0.0.1:11434".to_string();
+        let url_cursor = default_url.len();
         Box::new(OnboardingModalState {
-            url_input: "http://127.0.0.1:11434".into(),
+            url_input: default_url,
+            url_cursor,
             auth_input: String::new(),
+            auth_cursor: 0,
             auth_env_hint: "env:OPENAI_API_KEY or paste key".into(),
             saved_api_key: None,
             saved_api_key_env: None,

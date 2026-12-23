@@ -1422,7 +1422,36 @@ pub fn validate_onboarding_url(raw: &str) -> Result<String, String> {
     if trimmed.is_empty() {
         return Err("endpoint URL cannot be empty".into());
     }
-    let parsed = reqwest::Url::parse(trimmed).map_err(|_| "invalid endpoint URL".to_string())?;
+    let has_explicit_scheme = trimmed.contains("://")
+        || (!trimmed.starts_with('[') && {
+            let authority = trimmed
+                .split(['/', '?', '#'])
+                .next()
+                .unwrap_or(trimmed);
+            if let Some((_, after_colon)) = authority.split_once(':') {
+                after_colon.is_empty() || !after_colon.chars().all(|c| c.is_ascii_digit())
+            } else {
+                false
+            }
+        });
+    let normalized = if has_explicit_scheme {
+        trimmed.to_string()
+    } else {
+        let candidate = format!("http://{trimmed}");
+        let probe =
+            reqwest::Url::parse(&candidate).map_err(|_| "invalid endpoint URL".to_string())?;
+        let probe_host = probe
+            .host_str()
+            .ok_or_else(|| "endpoint URL missing host".to_string())?
+            .to_ascii_lowercase();
+        let use_https = probe.port() == Some(443) || !is_private_or_loopback_host(&probe_host);
+        if use_https {
+            format!("https://{trimmed}")
+        } else {
+            candidate
+        }
+    };
+    let parsed = reqwest::Url::parse(&normalized).map_err(|_| "invalid endpoint URL".to_string())?;
     let scheme = parsed.scheme();
     if scheme != "http" && scheme != "https" {
         return Err("endpoint URL must use http or https".into());
@@ -1455,7 +1484,7 @@ pub fn validate_onboarding_url(raw: &str) -> Result<String, String> {
     if scheme == "http" && !is_private_or_loopback_host(&host) {
         return Err("plain HTTP is only allowed for localhost, loopback, and LAN hosts".into());
     }
-    Ok(trimmed.to_string())
+    Ok(normalized)
 }
 
 fn is_private_or_loopback_host(host: &str) -> bool {
@@ -2798,6 +2827,38 @@ mod tests {
         assert!(validate_onboarding_url("http://[::1]:11434").is_ok());
         assert!(validate_onboarding_url("http://192.168.1.50:11434").is_ok());
         assert!(validate_onboarding_url("https://api.openai.com/v1").is_ok());
+    }
+
+    #[test]
+    fn validate_onboarding_url_auto_prepends_scheme_when_missing() {
+        assert_eq!(
+            validate_onboarding_url("127.0.0.1:11434").unwrap(),
+            "http://127.0.0.1:11434"
+        );
+        assert_eq!(
+            validate_onboarding_url("localhost:11434").unwrap(),
+            "http://localhost:11434"
+        );
+        assert_eq!(
+            validate_onboarding_url("[::1]:11434").unwrap(),
+            "http://[::1]:11434"
+        );
+        assert_eq!(
+            validate_onboarding_url("192.168.1.50:11434").unwrap(),
+            "http://192.168.1.50:11434"
+        );
+        assert_eq!(
+            validate_onboarding_url("192.168.1.50:443/v1").unwrap(),
+            "https://192.168.1.50:443/v1"
+        );
+        assert_eq!(
+            validate_onboarding_url("api.openai.com/v1").unwrap(),
+            "https://api.openai.com/v1"
+        );
+        assert!(validate_onboarding_url("ftp://127.0.0.1:11434").is_err());
+        assert!(validate_onboarding_url("169.254.169.254/latest").is_err());
+        assert!(validate_onboarding_url("0.0.0.0:11434").is_err());
+        assert!(validate_onboarding_url("file:/etc/passwd").is_err());
     }
 
     #[test]
