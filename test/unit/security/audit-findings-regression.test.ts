@@ -60,6 +60,7 @@ describe("Security audit regression tests", () => {
     const victimDir = makeTempDir("champ-audit-victim-");
     const victimFile = path.join(victimDir, ".bashrc");
     fs.writeFileSync(victimFile, "# original bashrc\n", { mode: 0o644 });
+    const modeBefore = fs.statSync(victimFile).mode & 0o777;
 
     fs.mkdirSync(path.join(ws, ".champ"), { recursive: true });
     fs.symlinkSync(victimFile, path.join(ws, ".champ", "audit.log"));
@@ -68,8 +69,8 @@ describe("Security audit regression tests", () => {
     await expect(audit.initialize()).rejects.toThrow(/symlink/i);
 
     expect(fs.readFileSync(victimFile, "utf-8")).toBe("# original bashrc\n");
-    const mode = fs.statSync(victimFile).mode & 0o777;
-    expect(mode).toBe(0o644);
+    const modeAfter = fs.statSync(victimFile).mode & 0o777;
+    expect(modeAfter).toBe(modeBefore);
   });
 
   it("Finding 8: MemoryBank refuses symlink .champ/memory.json pointing to external file", async () => {
