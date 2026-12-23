@@ -1190,20 +1190,19 @@ fn draw_overlay_modal(f: &mut Frame, state: &mut TuiState, compact: bool, area: 
                         "> ",
                         Style::default().fg(t.accent()).add_modifier(Modifier::BOLD),
                     )];
-                    let typed_w: u16;
-                    if ob.auth_input.is_empty() {
+                    let typed_w: u16 = if ob.auth_input.is_empty() {
                         input_spans.push(Span::styled(caret, Style::default().fg(t.accent())));
                         input_spans.push(Span::styled(
                             format!("({})", ob.auth_env_hint),
                             Style::default().fg(t.muted()),
                         ));
-                        typed_w = 0;
+                        0
                     } else if ob.auth_input.trim_start().starts_with("env:") {
                         let (before, after) = ob.auth_input.split_at(cur);
                         input_spans.push(Span::styled(before.to_string(), Style::default().fg(t.fg())));
                         input_spans.push(Span::styled(caret, Style::default().fg(t.accent())));
                         input_spans.push(Span::styled(after.to_string(), Style::default().fg(t.fg())));
-                        typed_w = Line::raw(before).width() as u16;
+                        Line::raw(before).width() as u16
                     } else {
                         let before_n = ob.auth_input[..cur].chars().count();
                         let after_n = ob.auth_input[cur..].chars().count();
@@ -1216,8 +1215,8 @@ fn draw_overlay_modal(f: &mut Frame, state: &mut TuiState, compact: bool, area: 
                             "•".repeat(after_n),
                             Style::default().fg(t.fg()),
                         ));
-                        typed_w = before_n as u16;
-                    }
+                        before_n as u16
+                    };
                     let mut lines = vec![
                         Line::from(Span::styled(
                             format!("Step 2/3 — Authentication ({protocol} · {url})"),

@@ -27,7 +27,7 @@ use crate::hooks::{run_lifecycle_hooks, run_session_hooks, HookEvent};
 use crate::lsp_manager::LspManager;
 use crate::mcp_client::McpManager;
 
-pub const DEFAULT_SYSTEM_PROMPT: &str = "You are Champ, a security-conscious coding agent. Use tools to read the repo, search docs/architecture (prefer search_docs, architecture_overview, and codebase_search before guessing), query LSP diagnostics/navigation and MCP tools when configured, and make clean verified changes. Do not exfiltrate secrets.";
+pub const DEFAULT_SYSTEM_PROMPT: &str = "You are Champ, a security-conscious coding agent. For repository exploration, start with repo_inventory and read_files (batch reads) rather than reading files one by one. Use codebase_search, grep_search, LSP, and MCP tools when relevant, and make clean verified changes. Do not exfiltrate secrets.";
 const MAX_PARALLEL_READ_TOOLS: usize = 4;
 const MAX_AUTO_VERIFY_ATTEMPTS: u32 = 3;
 
@@ -248,10 +248,15 @@ fn next_job_owner_id() -> String {
 impl AgentRuntimeContext {
     pub async fn new(
         workspace: &Path,
-        endpoint: llm::LlmEndpoint,
+        mut endpoint: llm::LlmEndpoint,
         read_only: bool,
         auto_approve: bool,
     ) -> Self {
+        if endpoint.kind == llm::ProviderKind::Ollama {
+            if let Some(probed_ctx) = providers::probe_effective_context_window(&endpoint).await {
+                endpoint.capabilities.context_window = probed_ctx;
+            }
+        }
         let mcp = McpManager::connect_workspace_async(workspace).await;
         let lsp = LspManager::new(workspace);
         let sys_prompt = build_system_prompt(workspace, None);
@@ -341,12 +346,51 @@ impl AgentRuntimeContext {
 
     pub fn with_system_prompt(mut self, prompt: String) -> Self {
         self.system_prompt = prompt.clone();
+        self.sync_canonical_system_message();
+        self
+    }
+
+    /// Ensure `self.messages[0]` is the single canonical `role: "system"` message
+    /// matching `self.system_prompt`.
+    fn sync_canonical_system_message(&mut self) {
         if let Some(first) = self.messages.first_mut() {
             if first.get("role").and_then(|v| v.as_str()) == Some("system") {
-                first["content"] = Value::String(prompt);
+                first["content"] = Value::String(self.system_prompt.clone());
+                return;
             }
         }
-        self
+        self.messages.insert(
+            0,
+            json!({
+                "role": "system",
+                "content": self.system_prompt
+            }),
+        );
+    }
+
+    /// Append a canonical instruction section into the single leading system message
+    /// at index 0. Never appends a mid-conversation `role: "system"` message.
+    pub fn append_system_instruction(&mut self, section: &str) {
+        let trimmed = section.trim();
+        if trimmed.is_empty() {
+            return;
+        }
+        if !self.system_prompt.contains(trimmed) {
+            if !self.system_prompt.is_empty() {
+                self.system_prompt.push_str("\n\n");
+            }
+            self.system_prompt.push_str(trimmed);
+        }
+        self.sync_canonical_system_message();
+    }
+
+    /// Activate a skill by applying its tool allowlist (if any) and merging its
+    /// instructions into the single canonical leading system message.
+    pub fn activate_skill(&mut self, skill: &crate::skills::Skill) {
+        if !skill.allowed_tools.is_empty() {
+            self.allowed_tools = Some(skill.allowed_tools.clone());
+        }
+        self.append_system_instruction(&format!("Active skill /{}:\n{}", skill.name, skill.body));
     }
 
     pub fn load_session(&mut self, session_id: &str) -> Result<usize, String> {
@@ -360,10 +404,27 @@ impl AgentRuntimeContext {
             "content": self.system_prompt
         })];
         if let Some(ctx) = replay.resume_system {
-            self.messages.push(json!({ "role": "system", "content": ctx }));
+            let trimmed = ctx.trim();
+            if !trimmed.is_empty() {
+                self.messages.push(json!({
+                    "role": "user",
+                    "content": format!("[Session resume context]\n{trimmed}")
+                }));
+            }
         }
         self.messages.extend(replay.messages);
         let _recovery = recovery::repair_interrupted_tool_calls(&mut self.messages);
+        let norm_report = recovery::normalize_transcript_messages_in_place(&mut self.messages);
+        if norm_report.modified() {
+            crate::diag_log::log_warn(
+                "transcript_recovery",
+                &format!(
+                    "repaired resumed session {session_id}: merged={} demoted={}",
+                    norm_report.merged_leading_system_messages,
+                    norm_report.demoted_mid_conversation_system_messages
+                ),
+            );
+        }
         self.session_id = Some(session_id.to_string());
         self.plan_items.clear();
         self.pending_edits.clear();
@@ -374,9 +435,26 @@ impl AgentRuntimeContext {
         Ok(count)
     }
 
+    pub async fn refresh_runtime_context_window(&mut self) -> Option<usize> {
+        let probed = providers::probe_effective_context_window(&self.endpoint).await?;
+        self.endpoint.capabilities.context_window = probed;
+        Some(probed)
+    }
+
     pub fn switch_model(&mut self, target: &str) -> Result<llm::LlmEndpoint, String> {
         let next = llm::switch_endpoint_model(&self.endpoint, target)?;
         self.endpoint = next.clone();
+        let norm_report = recovery::normalize_transcript_messages_in_place(&mut self.messages);
+        if norm_report.modified() {
+            crate::diag_log::log_warn(
+                "transcript_recovery",
+                &format!(
+                    "normalized conversation on model switch: merged={} demoted={}",
+                    norm_report.merged_leading_system_messages,
+                    norm_report.demoted_mid_conversation_system_messages
+                ),
+            );
+        }
         crate::audit_log::record_tool(
             &self.workspace,
             "model_switch",
@@ -446,7 +524,25 @@ impl AgentRuntimeContext {
 
     pub fn tool_specs(&self) -> Vec<Value> {
         let mut specs = tools::tool_specs(self.read_only, Some(&self.mcp));
-        specs.extend(LspManager::tool_specs());
+        let has_jira = integrations::is_jira_configured();
+        let has_confluence = integrations::is_confluence_configured();
+        let has_arch_doc = self.workspace.join("docs/ARCHITECTURE.md").is_file();
+        specs.retain(|t| {
+            let name = t
+                .get("function")
+                .and_then(|f| f.get("name"))
+                .and_then(|n| n.as_str())
+                .unwrap_or("");
+            match name {
+                "jira_search" => has_jira,
+                "confluence_search" => has_confluence,
+                "architecture_overview" => has_arch_doc,
+                _ => true,
+            }
+        });
+        if self.lsp.has_applicable_servers() {
+            specs.extend(LspManager::tool_specs());
+        }
         specs.extend(crate::plugins::custom_tool_specs(
             &self.workspace,
             self.read_only,
@@ -608,10 +704,10 @@ pub async fn run_turn(
     if let Some(ref ssh_spec) = flags.ssh_workspace {
         match crate::remote_ssh::parse_ssh_workspace_spec(ssh_spec) {
             Ok(target) => {
-                ctx.messages.push(json!({
-                    "role": "system",
-                    "content": format!("Remote SSH workspace active: {} (remote path: {})", target.display_uri, target.remote_path)
-                }));
+                ctx.append_system_instruction(&format!(
+                    "Remote SSH workspace active: {} (remote path: {})",
+                    target.display_uri, target.remote_path
+                ));
                 ctx.ssh_target = Some(target);
             }
             Err(e) => return Err(format!("invalid SSH workspace '{ssh_spec}': {e}")),
@@ -620,21 +716,12 @@ pub async fn run_turn(
     if let Some(ref file_path) = flags.file {
         let trimmed = file_path.trim();
         if !trimmed.is_empty() {
-            ctx.messages.push(json!({
-                "role": "system",
-                "content": format!("Target file context (--file): {trimmed}")
-            }));
+            ctx.append_system_instruction(&format!("Target file context (--file): {trimmed}"));
         }
     }
     if let Some(skill_name) = &flags.skill {
         if let Some(sk) = crate::skills::resolve_skill(workspace, skill_name, flags.no_skills) {
-            if !sk.allowed_tools.is_empty() {
-                ctx.allowed_tools = Some(sk.allowed_tools);
-            }
-            ctx.messages.push(json!({
-                "role": "system",
-                "content": format!("Active skill /{}:\n{}", sk.name, sk.body)
-            }));
+            ctx.activate_skill(&sk);
         }
     }
     let effective_session_id = if let Some(ref import_path) = flags.import_session {
@@ -1198,17 +1285,19 @@ pub async fn run_loop_with_ctx(
                 .as_ref()
                 .map(|v| v.to_string())
                 .unwrap_or_default();
-            let mutated = matches!(
-                name.as_str(),
+            let mutated = match name.as_str() {
                 "write_file"
-                    | "create_file"
-                    | "edit_file"
-                    | "apply_hunks"
-                    | "apply_patch"
-                    | "delete_file"
-                    | "run_command"
-                    | "run_terminal_cmd"
-            );
+                | "create_file"
+                | "edit_file"
+                | "apply_hunks"
+                | "apply_patch"
+                | "delete_file" => true,
+                "run_command" | "run_terminal_cmd" => arg_res
+                    .as_ref()
+                    .ok()
+                    .is_some_and(is_potentially_mutating_shell_args),
+                _ => false,
+            };
             if let Some(trigger) = loop_guard.record_call(name, &args_str, ok, mutated) {
                 loop_trigger = Some(trigger);
             }
@@ -1220,8 +1309,8 @@ pub async fn run_loop_with_ctx(
         }
         if let Some(trigger) = loop_trigger {
             ctx.messages.push(json!({
-                "role": "system",
-                "content": trigger.guidance_message()
+                "role": "user",
+                "content": format!("[Runtime notice] {}", trigger.guidance_message())
             }));
         }
         if was_aborted {
@@ -1251,6 +1340,50 @@ pub async fn run_loop_with_ctx(
         },
     )?;
     Err("max iterations reached".into())
+}
+
+fn is_potentially_mutating_shell_args(args: &Value) -> bool {
+    let raw = args
+        .get("command")
+        .or_else(|| args.get("cmd"))
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .trim();
+    if raw.is_empty() {
+        return false;
+    }
+    // Redirections or command chaining may mutate state.
+    if raw.contains('>') || raw.contains("&&") || raw.contains(';') || raw.contains('|') {
+        return true;
+    }
+    let mut parts = raw.split_whitespace();
+    let Some(first) = parts.next() else {
+        return false;
+    };
+    let second = parts.next().unwrap_or("");
+    let is_read_only_cmd = matches!(
+        first,
+        "ls" | "cat"
+            | "head"
+            | "tail"
+            | "find"
+            | "rg"
+            | "grep"
+            | "pwd"
+            | "wc"
+            | "tree"
+            | "stat"
+            | "file"
+            | "which"
+            | "echo"
+    ) || (first == "git"
+        && matches!(
+            second,
+            "status" | "diff" | "log" | "show" | "branch" | "rev-parse" | "ls-files"
+        ))
+        || (first == "terraform"
+            && matches!(second, "validate" | "show" | "output" | "state" | "version"));
+    !is_read_only_cmd
 }
 
 fn check_completion_finish_reason(finish_reason: &str) -> Result<(), String> {
@@ -2809,5 +2942,439 @@ while True:
         )
         .expect_err("leaving terminal Completed state must fail");
         assert!(term_err.contains("terminal phase"), "got: {term_err}");
+    }
+
+    #[tokio::test]
+    async fn transcript_integrity_across_skills_resume_and_model_switch() {
+        let ws = std::env::temp_dir().join(format!(
+            "champ-transcript-integrity-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&ws);
+        std::fs::create_dir_all(&ws).unwrap();
+
+        let mut ctx = AgentRuntimeContext::new(
+            &ws,
+            mock_endpoint("http://127.0.0.1:1".into()),
+            false,
+            true,
+        )
+        .await;
+        ctx.messages.push(json!({"role": "user", "content": "hello"}));
+        ctx.messages.push(json!({"role": "assistant", "content": "hi there"}));
+
+        // 1. Mid-conversation skill activation merges into index 0 system message.
+        let skill1 = crate::skills::Skill {
+            name: "terraform-audit".into(),
+            description: "Audit Terraform".into(),
+            mode: None,
+            source: "workspace",
+            body: "Check IAM and state files.".into(),
+            allowed_tools: vec![],
+        };
+        let skill2 = crate::skills::Skill {
+            name: "cost-check".into(),
+            description: "Check cloud costs".into(),
+            mode: None,
+            source: "workspace",
+            body: "Flag oversized instances.".into(),
+            allowed_tools: vec![],
+        };
+        ctx.activate_skill(&skill1);
+        ctx.activate_skill(&skill2);
+        // Re-activating skill1 should not duplicate content.
+        ctx.activate_skill(&skill1);
+
+        let sys_count = ctx
+            .messages
+            .iter()
+            .filter(|m| m.get("role").and_then(|r| r.as_str()) == Some("system"))
+            .count();
+        assert_eq!(sys_count, 1, "must keep exactly one canonical system message");
+        assert_eq!(ctx.messages[0]["role"], "system");
+        let sys_content = ctx.messages[0]["content"].as_str().unwrap();
+        assert!(sys_content.contains("Active skill /terraform-audit"));
+        assert!(sys_content.contains("Active skill /cost-check"));
+        assert_eq!(
+            sys_content.matches("Active skill /terraform-audit").count(),
+            1
+        );
+
+        // 2. Resuming a checkpointed session with a legacy misplaced system message
+        //    must produce exactly one leading system message at index 0.
+        let sess_dir = ws.join(".champ").join("sessions");
+        std::fs::create_dir_all(&sess_dir).unwrap();
+        let legacy_log = concat!(
+            "{\"v\":1,\"kind\":\"header\",\"id\":\"sess-legacy\",\"createdAt\":1,\"workspace\":\"/ws\"}\n",
+            "{\"v\":1,\"kind\":\"messages\",\"seq\":1,\"at\":2,\"messages\":[{\"role\":\"user\",\"content\":\"old\"}]}\n",
+            "{\"v\":1,\"kind\":\"checkpoint\",\"seq\":2,\"at\":3,\"upTo\":1,\"label\":\"m1\",\"summary\":\"prior work done\"}\n",
+            "{\"v\":1,\"kind\":\"messages\",\"seq\":3,\"at\":4,\"messages\":[{\"role\":\"user\",\"content\":\"scan\"},{\"role\":\"system\",\"content\":\"Loop guard triggered\"}]}\n",
+        );
+        std::fs::write(sess_dir.join("sess-legacy.jsonl"), legacy_log).unwrap();
+        ctx.load_session("sess-legacy").unwrap();
+        let resumed_sys_indices: Vec<usize> = ctx
+            .messages
+            .iter()
+            .enumerate()
+            .filter(|(_, m)| m.get("role").and_then(|r| r.as_str()) == Some("system"))
+            .map(|(i, _)| i)
+            .collect();
+        assert_eq!(resumed_sys_indices, vec![0]);
+        assert!(ctx.messages[1]["role"] == "user");
+        assert!(ctx.messages[1]["content"]
+            .as_str()
+            .unwrap()
+            .contains("prior work done"));
+        assert!(ctx
+            .messages
+            .iter()
+            .any(|m| m["role"] == "user"
+                && m["content"]
+                    .as_str()
+                    .unwrap_or("")
+                    .contains("[Runtime notice] Loop guard triggered")));
+
+        // 3. Strict OpenAI-compatible mock server that returns HTTP 404
+        //    {'error': 'System message must be at the beginning.'} if any system message
+        //    appears at index > 0. Verify legacy poisoned transcript + switch_model + "hi" succeeds.
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            for _ in 0..2 {
+                let (mut sock, _) = match listener.accept().await {
+                    Ok(v) => v,
+                    Err(_) => break,
+                };
+                let mut buf = Vec::new();
+                let mut tmp = [0u8; 4096];
+                let mut content_len = 0usize;
+                let mut header_end = None;
+                loop {
+                    let n = sock.read(&mut tmp).await.unwrap_or(0);
+                    if n == 0 {
+                        break;
+                    }
+                    buf.extend_from_slice(&tmp[..n]);
+                    if header_end.is_none() {
+                        if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                            header_end = Some(pos + 4);
+                            let headers = String::from_utf8_lossy(&buf[..pos]);
+                            for line in headers.lines() {
+                                if let Some((k, v)) = line.split_once(':') {
+                                    if k.eq_ignore_ascii_case("content-length") {
+                                        content_len = v.trim().parse().unwrap_or(0);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if let Some(he) = header_end {
+                        if buf.len() >= he + content_len {
+                            break;
+                        }
+                    }
+                }
+                let body_bytes = header_end.map(|he| &buf[he..]).unwrap_or(&[]);
+                let parsed: Value = serde_json::from_slice(body_bytes).unwrap_or(json!({}));
+                let has_misplaced_system = parsed
+                    .get("messages")
+                    .and_then(|m| m.as_array())
+                    .is_some_and(|arr| {
+                        arr.iter()
+                            .enumerate()
+                            .any(|(i, m)| i > 0 && m.get("role").and_then(|r| r.as_str()) == Some("system"))
+                    });
+                let response = if has_misplaced_system {
+                    let err_body = r#"{"error":{"message":"{'error': 'System message must be at the beginning.'}"}}"#;
+                    format!(
+                        "HTTP/1.1 404 Not Found\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        err_body.len(),
+                        err_body
+                    )
+                } else {
+                    let sse = sse_text_reply("ok after switch");
+                    format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        sse.len(),
+                        sse
+                    )
+                };
+                let _ = sock.write_all(response.as_bytes()).await;
+            }
+        });
+
+        let mut live_ctx = AgentRuntimeContext::new(
+            &ws,
+            mock_endpoint(format!("http://{addr}")),
+            false,
+            true,
+        )
+        .await;
+        // Inject a legacy malformed mid-conversation system message (simulating the pre-fix bug).
+        live_ctx
+            .messages
+            .push(json!({"role": "user", "content": "scan terraform"}));
+        live_ctx.messages.push(json!({
+            "role": "system",
+            "content": "Loop guard triggered: 16 consecutive read-only tool calls."
+        }));
+        // Switch model (qwen-9b -> gemma-12b) and send "hi": must repair & succeed.
+        live_ctx.switch_model("gemma-12b").unwrap();
+        let mut hooks = TurnHooks::default();
+        let (reply, status) = run_loop_with_ctx(
+            &mut live_ctx,
+            "hi",
+            None,
+            2,
+            true,
+            &mut hooks,
+            &mut None,
+            Some(false),
+        )
+        .await
+        .expect("strict OpenAI server must accept normalized transcript after model switch");
+        assert_eq!(status, "success");
+        assert_eq!(reply, "ok after switch");
+
+        live_ctx.shutdown().await;
+        ctx.shutdown().await;
+        srv.abort();
+        let _ = std::fs::remove_dir_all(&ws);
+    }
+
+    #[tokio::test]
+    async fn tool_specs_prune_unavailable_optional_tools_on_terraform_repo() {
+        let ws = std::env::temp_dir().join(format!(
+            "champ-tool-prune-tf-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&ws);
+        std::fs::create_dir_all(&ws).unwrap();
+        std::fs::write(ws.join("main.tf"), "resource \"null_resource\" \"x\" {}\n").unwrap();
+
+        let mut ctx = AgentRuntimeContext::new(
+            &ws,
+            mock_endpoint("http://127.0.0.1:1".into()),
+            false,
+            true,
+        )
+        .await;
+        let names: Vec<String> = ctx
+            .tool_specs()
+            .iter()
+            .filter_map(|t| t["function"]["name"].as_str().map(str::to_string))
+            .collect();
+
+        assert!(names.contains(&"repo_inventory".to_string()));
+        assert!(names.contains(&"read_files".to_string()));
+        assert!(names.contains(&"codebase_search".to_string()));
+        assert!(!names.contains(&"lsp_diagnostics".to_string()));
+        assert!(!names.contains(&"architecture_overview".to_string()));
+        ctx.shutdown().await;
+
+        // Adding a Rust source file makes LSP tools applicable.
+        std::fs::write(ws.join("lib.rs"), "pub fn ok() {}\n").unwrap();
+        let mut rust_ctx = AgentRuntimeContext::new(
+            &ws,
+            mock_endpoint("http://127.0.0.1:1".into()),
+            false,
+            true,
+        )
+        .await;
+        let rust_names: Vec<String> = rust_ctx
+            .tool_specs()
+            .iter()
+            .filter_map(|t| t["function"]["name"].as_str().map(str::to_string))
+            .collect();
+        assert!(rust_names.contains(&"lsp_diagnostics".to_string()));
+        rust_ctx.shutdown().await;
+
+        let _ = std::fs::remove_dir_all(&ws);
+    }
+
+    #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
+    async fn terraform_20_file_repo_scan_completes_in_4_turns_without_loop_or_system_errors() {
+        let _env_guard = crate::security::TEST_ENV_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let ws = std::env::temp_dir().join(format!(
+            "champ-tf-20file-scan-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&ws);
+        std::fs::create_dir_all(ws.join(".terraform/providers")).unwrap();
+        std::fs::create_dir_all(ws.join("modules")).unwrap();
+        std::fs::write(ws.join(".terraform/providers/aws"), "provider-binary").unwrap();
+        std::fs::write(ws.join("terraform.tfstate"), "{\"secret_key\":\"do-not-leak\"}").unwrap();
+
+        let mut tf_paths = Vec::new();
+        for i in 0..20 {
+            let rel = format!("modules/mod_{i:02}.tf");
+            std::fs::write(
+                ws.join(&rel),
+                format!("resource \"aws_s3_bucket\" \"b_{i:02}\" {{\n  bucket = \"bucket-{i:02}\"\n}}\n"),
+            )
+            .unwrap();
+            tf_paths.push(rel);
+        }
+
+        let batch1_args = json!({ "paths": &tf_paths[0..10] }).to_string();
+        let batch2_args = json!({ "paths": &tf_paths[10..20] }).to_string();
+        let replies = vec![
+            sse_tool_calls_reply(&[("tc_inv", "repo_inventory", "{}")]),
+            sse_tool_calls_reply(&[("tc_b1", "read_files", &batch1_args)]),
+            sse_tool_calls_reply(&[("tc_b2", "read_files", &batch2_args)]),
+            sse_text_reply("Scanned all 20 Terraform modules cleanly."),
+        ];
+
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let captured_requests = std::sync::Arc::new(std::sync::Mutex::new(Vec::<Value>::new()));
+        let cap_clone = std::sync::Arc::clone(&captured_requests);
+
+        let srv = tokio::spawn(async move {
+            for reply_sse in replies {
+                let (mut sock, _) = match listener.accept().await {
+                    Ok(v) => v,
+                    Err(_) => break,
+                };
+                let mut buf = Vec::new();
+                let mut tmp = [0u8; 4096];
+                let mut content_len = 0usize;
+                let mut header_end = None;
+                let mut is_models_probe = false;
+                loop {
+                    let n = sock.read(&mut tmp).await.unwrap_or(0);
+                    if n == 0 {
+                        break;
+                    }
+                    buf.extend_from_slice(&tmp[..n]);
+                    if header_end.is_none() {
+                        if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                            header_end = Some(pos + 4);
+                            let headers = String::from_utf8_lossy(&buf[..pos]);
+                            if headers.starts_with("GET /v1/models") {
+                                is_models_probe = true;
+                            }
+                            for line in headers.lines() {
+                                if let Some((k, v)) = line.split_once(':') {
+                                    if k.eq_ignore_ascii_case("content-length") {
+                                        content_len = v.trim().parse().unwrap_or(0);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if let Some(he) = header_end {
+                        if buf.len() >= he + content_len {
+                            break;
+                        }
+                    }
+                }
+                if is_models_probe {
+                    let body = r#"{"data":[{"id":"mock-model","max_model_len":16384}]}"#;
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                    let (mut sock2, _) = listener.accept().await.unwrap();
+                    let mut buf2 = Vec::new();
+                    let mut cl2 = 0usize;
+                    let mut he2 = None;
+                    loop {
+                        let n = sock2.read(&mut tmp).await.unwrap_or(0);
+                        if n == 0 {
+                            break;
+                        }
+                        buf2.extend_from_slice(&tmp[..n]);
+                        if he2.is_none() {
+                            if let Some(pos) = buf2.windows(4).position(|w| w == b"\r\n\r\n") {
+                                he2 = Some(pos + 4);
+                                let headers = String::from_utf8_lossy(&buf2[..pos]);
+                                for line in headers.lines() {
+                                    if let Some((k, v)) = line.split_once(':') {
+                                        if k.eq_ignore_ascii_case("content-length") {
+                                            cl2 = v.trim().parse().unwrap_or(0);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        if let Some(he) = he2 {
+                            if buf2.len() >= he + cl2 {
+                                break;
+                            }
+                        }
+                    }
+                    let parsed: Value =
+                        serde_json::from_slice(&buf2[he2.unwrap()..]).unwrap_or(json!({}));
+                    cap_clone.lock().unwrap().push(parsed);
+                    let resp2 = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        reply_sse.len(),
+                        reply_sse
+                    );
+                    let _ = sock2.write_all(resp2.as_bytes()).await;
+                    continue;
+                }
+                let parsed: Value =
+                    serde_json::from_slice(&buf[header_end.unwrap()..]).unwrap_or(json!({}));
+                cap_clone.lock().unwrap().push(parsed);
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    reply_sse.len(),
+                    reply_sse
+                );
+                let _ = sock.write_all(resp.as_bytes()).await;
+            }
+        });
+
+        let mut ctx = AgentRuntimeContext::new(
+            &ws,
+            mock_endpoint(format!("http://{addr}")),
+            true,
+            true,
+        )
+        .await;
+        assert_eq!(ctx.refresh_runtime_context_window().await, Some(16_384));
+        assert_eq!(ctx.endpoint.capabilities.context_window, 16_384);
+
+        let mut hooks = TurnHooks::default();
+        let (reply, status) = run_loop_with_ctx(
+            &mut ctx,
+            "Scan this Terraform repository",
+            None,
+            10,
+            true,
+            &mut hooks,
+            &mut None,
+            Some(false),
+        )
+        .await
+        .expect("20-file terraform scan must succeed");
+        assert_eq!(status, "success");
+        assert!(reply.contains("20 Terraform modules"));
+
+        let reqs = captured_requests.lock().unwrap().clone();
+        assert_eq!(reqs.len(), 4, "20-file scan should complete in 4 model round-trips");
+        for req in &reqs {
+            let msgs = req["messages"].as_array().unwrap();
+            assert_eq!(msgs[0]["role"], "system");
+            assert!(msgs[1..]
+                .iter()
+                .all(|m| m.get("role").and_then(|r| r.as_str()) != Some("system")));
+            let serialized = req.to_string();
+            assert!(!serialized.contains("do-not-leak"));
+            assert!(!serialized.contains(".terraform/providers"));
+        }
+
+        ctx.shutdown().await;
+        let _ = srv.await;
+        let _ = std::fs::remove_dir_all(&ws);
     }
 }

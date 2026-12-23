@@ -209,7 +209,7 @@ jobs:
             echo "one or more E2E matrix jobs failed (result=${result})"
             exit 1
           fi
-          if [[ "${{ needs.changes.outputs.ts }}" == "true" && "${{ needs.changes.outputs.full_platform }}" == "true" ]]; then
+          if [[ "${{ needs.changes.outputs.ts_matrix }}" == "true" && "${{ needs.changes.outputs.full_platform }}" == "true" ]]; then
             macos_result="${{ needs.macos-validation.result }}"
             if [[ "$macos_result" != "success" ]]; then
               echo "macOS E2E validation failed (macos-validation result=${macos_result})"
@@ -294,19 +294,19 @@ jobs:
     needs: changes
     if: |
       needs.changes.outputs.full_platform == 'true' &&
-      (needs.changes.outputs.ts == 'true' || needs.changes.outputs.rust == 'true')
+      (needs.changes.outputs.ts_matrix == 'true' || needs.changes.outputs.rust == 'true')
     runs-on: macos-latest
     timeout-minutes: 90
     steps:
       - uses: actions/checkout@v7
       - uses: ./.github/actions/setup-node-pnpm
       - name: Unit tests (macOS)
-        if: needs.changes.outputs.ts == 'true' || needs.changes.outputs.rust == 'true'
+        if: needs.changes.outputs.ts_matrix == 'true' || needs.changes.outputs.rust == 'true'
         run: |
           pnpm run build:webview
           pnpm run test:unit
       - name: E2E tests (macOS)
-        if: needs.changes.outputs.ts == 'true'
+        if: needs.changes.outputs.ts_matrix == 'true'
         run: pnpm run test:e2e
       - uses: dtolnay/rust-toolchain@stable
         if: needs.changes.outputs.rust == 'true'
@@ -336,7 +336,7 @@ jobs:
           fi
           run_macos=false
           if [[ "${{ needs.changes.outputs.full_platform }}" == "true" ]]; then
-            if [[ "${{ needs.changes.outputs.ts }}" == "true" || "${{ needs.changes.outputs.rust }}" == "true" ]]; then
+            if [[ "${{ needs.changes.outputs.ts_matrix }}" == "true" || "${{ needs.changes.outputs.rust }}" == "true" ]]; then
               run_macos=true
             fi
           fi

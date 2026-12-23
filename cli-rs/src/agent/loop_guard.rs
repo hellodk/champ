@@ -5,11 +5,12 @@
 //! 2. Oscillation cycles (`A -> B -> A -> B`) without workspace mutation progress.
 //! 3. Extended read-only spin without emitting edits or finishing.
 
-use std::collections::VecDeque;
+use std::collections::{HashSet, VecDeque};
 
 const DEFAULT_IDENTICAL_FAILURE_LIMIT: usize = 3;
 const DEFAULT_OSCILLATION_WINDOW: usize = 8;
-const DEFAULT_READ_ONLY_SPIN_LIMIT: usize = 16;
+const DEFAULT_READ_ONLY_SPIN_LIMIT: usize = 64;
+const DEFAULT_STAGNANT_READ_LIMIT: usize = 6;
 
 /// Why the loop guard fired, used to produce targeted recovery guidance.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -45,7 +46,7 @@ impl LoopGuardTrigger {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 struct CallSignature {
     tool: String,
     normalized_args: String,
@@ -56,9 +57,12 @@ struct CallSignature {
 pub struct LoopGuard {
     identical_failure_limit: usize,
     read_only_spin_limit: usize,
+    stagnant_read_limit: usize,
     last_failure: Option<CallSignature>,
     consecutive_failures: usize,
     recent_calls: VecDeque<CallSignature>,
+    seen_read_calls: HashSet<CallSignature>,
+    stagnant_read_calls: usize,
     consecutive_read_only_calls: usize,
 }
 
@@ -76,9 +80,12 @@ impl LoopGuard {
         Self {
             identical_failure_limit: identical_failure_limit.max(2),
             read_only_spin_limit: read_only_spin_limit.max(4),
+            stagnant_read_limit: DEFAULT_STAGNANT_READ_LIMIT,
             last_failure: None,
             consecutive_failures: 0,
             recent_calls: VecDeque::with_capacity(DEFAULT_OSCILLATION_WINDOW),
+            seen_read_calls: HashSet::new(),
+            stagnant_read_calls: 0,
             consecutive_read_only_calls: 0,
         }
     }
@@ -100,6 +107,9 @@ impl LoopGuard {
             self.reset_progress_counters();
         } else {
             self.consecutive_read_only_calls = self.consecutive_read_only_calls.saturating_add(1);
+            if !self.seen_read_calls.insert(sig.clone()) {
+                self.stagnant_read_calls = self.stagnant_read_calls.saturating_add(1);
+            }
         }
 
         // 1. Repeated identical failures.
@@ -135,10 +145,14 @@ impl LoopGuard {
             return Some(LoopGuardTrigger::OscillationCycle { tools });
         }
 
-        // 3. Read-only spin without making progress.
-        if self.consecutive_read_only_calls >= self.read_only_spin_limit {
+        // 3. Stagnant read-only spin (repeating previously executed reads) or hard ceiling.
+        if self.stagnant_read_calls >= self.stagnant_read_limit
+            || self.consecutive_read_only_calls >= self.read_only_spin_limit
+        {
             let count = self.consecutive_read_only_calls;
             self.consecutive_read_only_calls = 0;
+            self.stagnant_read_calls = 0;
+            self.seen_read_calls.clear();
             return Some(LoopGuardTrigger::ReadOnlySpin {
                 consecutive_reads: count,
             });
@@ -149,6 +163,8 @@ impl LoopGuard {
 
     fn reset_progress_counters(&mut self) {
         self.consecutive_read_only_calls = 0;
+        self.stagnant_read_calls = 0;
+        self.seen_read_calls.clear();
         self.recent_calls.clear();
     }
 
@@ -244,5 +260,45 @@ mod tests {
                 consecutive_reads: 4
             })
         );
+    }
+
+    #[test]
+    fn allows_scanning_25_distinct_files_without_false_positive() {
+        let mut guard = LoopGuard::default();
+        assert!(guard
+            .record_call("file_search", r#"{"pattern":"**/*.tf"}"#, true, false)
+            .is_none());
+        for i in 0..25 {
+            assert!(
+                guard
+                    .record_call(
+                        "read_file",
+                        &format!(r#"{{"path":"mod{i}/main.tf"}}"#),
+                        true,
+                        false
+                    )
+                    .is_none(),
+                "distinct read #{i} should not trigger loop guard"
+            );
+        }
+    }
+
+    #[test]
+    fn detects_stagnant_repeated_reads_without_waiting_for_ceiling() {
+        let mut guard = LoopGuard::default();
+        // First read of main.tf is new; next 6 identical reads are stagnant.
+        assert!(guard
+            .record_call("read_file", r#"{"path":"main.tf"}"#, true, false)
+            .is_none());
+        for _ in 0..5 {
+            assert!(guard
+                .record_call("read_file", r#"{"path":"main.tf"}"#, true, false)
+                .is_none());
+        }
+        let trigger = guard.record_call("read_file", r#"{"path":"main.tf"}"#, true, false);
+        assert!(matches!(
+            trigger,
+            Some(LoopGuardTrigger::ReadOnlySpin { .. })
+        ));
     }
 }

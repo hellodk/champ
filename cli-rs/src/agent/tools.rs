@@ -19,6 +19,8 @@ pub fn is_read_only_tool(name: &str) -> bool {
     matches!(
         name,
         "read_file"
+            | "read_files"
+            | "repo_inventory"
             | "list_directory"
             | "file_search"
             | "grep_search"
@@ -174,6 +176,36 @@ pub fn tool_specs(read_only: bool, mcp: Option<&crate::mcp_client::McpHub>) -> V
                     "end_line": { "type": "integer", "description": "Optional 1-based end line" }
                 },
                 "required": ["path"]
+            }),
+        ),
+        tool(
+            "read_files",
+            "Read multiple UTF-8 text files in a single bounded batch (up to 12 paths per call). Prefer this over repeated single read_file calls when scanning a repository.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "paths": {
+                        "type": "array",
+                        "items": { "type": "string" },
+                        "description": "List of relative file paths to read (max 12)"
+                    },
+                    "max_chars_per_file": {
+                        "type": "integer",
+                        "description": "Optional per-file character cap (default 8000)"
+                    }
+                },
+                "required": ["paths"]
+            }),
+        ),
+        tool(
+            "repo_inventory",
+            "Return a compact deterministic inventory of workspace files (counts by extension, top-level structure, and file paths with sizes), excluding build caches and sensitive state artifacts.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "path": { "type": "string", "description": "Optional subdirectory path (default '.')" },
+                    "max_files": { "type": "integer", "description": "Maximum files to list (default 200)" }
+                }
             }),
         ),
         tool("list_directory", "List entries in a directory", json!({
@@ -992,6 +1024,194 @@ async fn execute_inner_with_context(
             }
             Ok(String::from_utf8_lossy(&buf).into_owned())
         }
+        "read_files" => {
+            use std::io::Read;
+
+            let paths_arr = args
+                .get("paths")
+                .and_then(|v| v.as_array())
+                .ok_or_else(|| "missing arg paths array".to_string())?;
+            if paths_arr.is_empty() {
+                return Err("paths array must not be empty".into());
+            }
+            const MAX_BATCH_FILES: usize = 12;
+            let per_file_cap = args
+                .get("max_chars_per_file")
+                .and_then(|v| v.as_u64())
+                .map(|n| (n as usize).clamp(500, 32_000))
+                .unwrap_or(8_000);
+            let layers = load_search_policy_layers(workspace, session_rules)?;
+            let mut sections: Vec<String> = Vec::new();
+            let mut total_bytes = 0usize;
+            let mut omitted_files = 0usize;
+
+            for (idx, item) in paths_arr.iter().enumerate() {
+                if idx >= MAX_BATCH_FILES {
+                    omitted_files = paths_arr.len() - MAX_BATCH_FILES;
+                    break;
+                }
+                let Some(rel) = item.as_str().map(str::trim).filter(|s| !s.is_empty()) else {
+                    sections.push(format!("=== paths[{idx}] ===\n[error: invalid path]"));
+                    continue;
+                };
+                if total_bytes >= MAX_READ {
+                    omitted_files = paths_arr.len() - idx;
+                    break;
+                }
+                let resolved = match resolve_in_workspace(workspace, rel) {
+                    Ok(p) => p,
+                    Err(e) => {
+                        sections.push(format!("=== {rel} ===\n[error: {e}]"));
+                        continue;
+                    }
+                };
+                if !entry_readable_under_policy(
+                    &layers,
+                    workspace,
+                    &resolved,
+                    false,
+                    headless,
+                    auto_approve,
+                ) {
+                    sections.push(format!("=== {rel} ===\n[error: denied by policy]"));
+                    continue;
+                }
+                let remaining = MAX_READ.saturating_sub(total_bytes);
+                let read_cap = remaining.min(per_file_cap);
+                let Ok(file) = fs::File::open(&resolved) else {
+                    sections.push(format!("=== {rel} ===\n[error: unable to open file]"));
+                    continue;
+                };
+                let mut buf = Vec::with_capacity(read_cap.min(8192));
+                if let Err(e) = file.take((read_cap + 1) as u64).read_to_end(&mut buf) {
+                    sections.push(format!("=== {rel} ===\n[error: {e}]"));
+                    continue;
+                }
+                if buf.iter().take(512).any(|&b| b == 0) {
+                    sections.push(format!(
+                        "=== {rel} ===\n[skipped: binary file cannot be read as UTF-8 text]"
+                    ));
+                    continue;
+                }
+                let truncated = buf.len() > read_cap;
+                if truncated {
+                    let mut end = read_cap;
+                    while end > 0 && (buf[end] & 0b1100_0000) == 0b1000_0000 {
+                        end -= 1;
+                    }
+                    if end == 0 {
+                        end = read_cap;
+                    }
+                    buf.truncate(end);
+                }
+                let body = String::from_utf8_lossy(&buf);
+                let section = if truncated {
+                    format!("=== {rel} (truncated to {read_cap} bytes) ===\n{body}")
+                } else {
+                    format!("=== {rel} ===\n{body}")
+                };
+                total_bytes += section.len();
+                sections.push(section);
+            }
+            if omitted_files > 0 {
+                sections.push(format!(
+                    "... [{omitted_files} additional file(s) omitted due to batch/size cap; call read_files again for the remaining paths]"
+                ));
+            }
+            Ok(sections.join("\n\n") + "\n")
+        }
+        "repo_inventory" => {
+            let sub = arg_str(args, "path").unwrap_or_else(|_| ".".into());
+            let max_files = args
+                .get("max_files")
+                .and_then(|v| v.as_u64())
+                .map(|n| (n as usize).clamp(1, 500))
+                .unwrap_or(200);
+            let root = resolve_in_workspace(workspace, &sub)?;
+            let layers = load_search_policy_layers(workspace, session_rules)?;
+            let mut ext_counts: std::collections::BTreeMap<String, usize> =
+                std::collections::BTreeMap::new();
+            let mut files: Vec<(String, u64)> = Vec::new();
+            let mut total_files = 0usize;
+
+            for entry in WalkDir::new(&root)
+                .into_iter()
+                .filter_entry(|e| {
+                    !should_skip_dir(e.path(), &root)
+                        && (!e.file_type().is_dir()
+                            || e.path() == root.as_path()
+                            || entry_readable_under_policy(
+                                &layers,
+                                workspace,
+                                e.path(),
+                                true,
+                                headless,
+                                auto_approve,
+                            ))
+                })
+                .filter_map(|e| e.ok())
+            {
+                if !entry.file_type().is_file() {
+                    continue;
+                }
+                let fname = entry
+                    .path()
+                    .file_name()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("");
+                if is_ignored_artifact_file_name(fname) {
+                    continue;
+                }
+                if !entry_readable_under_policy(
+                    &layers,
+                    workspace,
+                    entry.path(),
+                    false,
+                    headless,
+                    auto_approve,
+                ) {
+                    continue;
+                }
+                total_files += 1;
+                let ext = entry
+                    .path()
+                    .extension()
+                    .and_then(|s| s.to_str())
+                    .map(|s| format!(".{}", s.to_ascii_lowercase()))
+                    .unwrap_or_else(|| "(no-ext)".into());
+                *ext_counts.entry(ext).or_insert(0) += 1;
+                let rel_p = strip_prefix(workspace, entry.path()).replace('\\', "/");
+                let size = entry.metadata().map(|m| m.len()).unwrap_or(0);
+                files.push((rel_p, size));
+            }
+            files.sort_by(|a, b| a.0.cmp(&b.0));
+
+            let mut ext_vec: Vec<(String, usize)> = ext_counts.into_iter().collect();
+            ext_vec.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+            let ext_summary = ext_vec
+                .iter()
+                .take(12)
+                .map(|(ext, count)| format!("{ext}: {count}"))
+                .collect::<Vec<_>>()
+                .join(", ");
+
+            let mut out = String::new();
+            out.push_str(&format!("Total files: {total_files}\n"));
+            if !ext_summary.is_empty() {
+                out.push_str(&format!("By extension: {ext_summary}\n"));
+            }
+            out.push_str("Files:\n");
+            for (rel_p, size) in files.iter().take(max_files) {
+                out.push_str(&format!("  {rel_p} ({size}B)\n"));
+            }
+            if files.len() > max_files {
+                out.push_str(&format!(
+                    "  ... ({} more files omitted; pass path or higher max_files)\n",
+                    files.len() - max_files
+                ));
+            }
+            Ok(out)
+        }
         "list_directory" => {
             let rel = arg_str(args, "path").unwrap_or_else(|_| ".".into());
             let path = resolve_in_workspace(workspace, &rel)?;
@@ -1069,6 +1289,9 @@ async fn execute_inner_with_context(
                     .file_name()
                     .and_then(|s| s.to_str())
                     .unwrap_or("");
+                if is_ignored_artifact_file_name(fname) {
+                    continue;
+                }
                 if glob_re.is_match(&rel_p) || glob_re.is_match(fname) {
                     matches.push(rel_p);
                     if matches.len() >= limit {
@@ -1135,7 +1358,11 @@ async fn execute_inner_with_context(
                     continue;
                 }
                 let p = entry.path();
-                if is_binary_name(p) {
+                if is_binary_name(p)
+                    || p.file_name()
+                        .and_then(|s| s.to_str())
+                        .is_some_and(is_ignored_artifact_file_name)
+                {
                     continue;
                 }
                 if !entry_readable_under_policy(
@@ -1576,6 +1803,37 @@ async fn execute_inner_with_context(
     }
 }
 
+/// Central directory exclusion list shared by file_search, grep_search,
+/// repo_inventory, LSP workspace discovery, and keyword indexing.
+/// Deliberately does NOT exclude `vendor/` since many repositories keep real source there.
+pub fn is_ignored_dir_name(name: &str) -> bool {
+    matches!(
+        name,
+        ".git"
+            | "node_modules"
+            | "target"
+            | ".next"
+            | "dist"
+            | "__pycache__"
+            | ".terraform"
+            | ".terragrunt-cache"
+            | ".venv"
+            | "venv"
+            | ".worktrees"
+    )
+}
+
+/// Central exclusion list for generated/sensitive infrastructure state and plan artifacts
+/// that should never enter recursive repository scans or keyword indexes.
+pub fn is_ignored_artifact_file_name(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    lower == "tfplan"
+        || lower == "crash.log"
+        || lower.ends_with(".tfstate")
+        || lower.contains(".tfstate.")
+        || lower.ends_with(".tfplan")
+}
+
 fn should_skip_dir(path: &Path, root: &Path) -> bool {
     if path == root {
         return false;
@@ -1583,10 +1841,7 @@ fn should_skip_dir(path: &Path, root: &Path) -> bool {
     let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
         return false;
     };
-    matches!(
-        name,
-        ".git" | "node_modules" | "target" | ".next" | "dist" | "__pycache__"
-    )
+    is_ignored_dir_name(name)
 }
 
 fn glob_to_regex(glob: &str) -> Result<Regex, String> {
@@ -1984,6 +2239,70 @@ mod tests {
         .await
         .unwrap();
         assert!(ask_out.contains("headless fallback"));
+
+        let _ = fs::remove_dir_all(&ws);
+    }
+
+    #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
+    async fn repo_inventory_and_read_files_exclude_terraform_artifacts_and_preserve_vendor() {
+        let _env_guard = crate::security::TEST_ENV_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let ws = std::env::temp_dir().join(format!("champ-tf-explore-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&ws);
+        fs::create_dir_all(ws.join(".terraform/providers")).unwrap();
+        fs::create_dir_all(ws.join(".terragrunt-cache/abc")).unwrap();
+        fs::create_dir_all(ws.join("modules/vpc")).unwrap();
+        fs::create_dir_all(ws.join("vendor/helper")).unwrap();
+
+        fs::write(ws.join("main.tf"), "resource \"aws_s3_bucket\" \"b\" {}\n").unwrap();
+        fs::write(ws.join("variables.tf"), "variable \"env\" {}\n").unwrap();
+        fs::write(ws.join("modules/vpc/main.tf"), "resource \"aws_vpc\" \"v\" {}\n").unwrap();
+        fs::write(ws.join("vendor/helper/lib.go"), "package helper\n").unwrap();
+        fs::write(ws.join(".terraform/providers/bin"), "secret-provider-bin").unwrap();
+        fs::write(ws.join(".terragrunt-cache/abc/main.tf"), "cached").unwrap();
+        fs::write(ws.join("terraform.tfstate"), "{\"secret\":true}").unwrap();
+        fs::write(ws.join("terraform.tfstate.backup"), "{\"secret\":true}").unwrap();
+        fs::write(ws.join("prod.tfplan"), "binary-plan").unwrap();
+
+        let mut pending = Vec::new();
+        let inv = execute_inner(
+            &ws,
+            "repo_inventory",
+            &json!({}),
+            true,
+            &mut pending,
+            None,
+        )
+        .await
+        .unwrap();
+
+        assert!(inv.contains("Total files: 4"), "inv={inv}");
+        assert!(inv.contains(".tf: 3"), "inv={inv}");
+        assert!(inv.contains("main.tf"));
+        assert!(inv.contains("modules/vpc/main.tf"));
+        assert!(inv.contains("vendor/helper/lib.go"));
+        assert!(!inv.contains(".terraform"));
+        assert!(!inv.contains(".terragrunt-cache"));
+        assert!(!inv.contains("tfstate"));
+        assert!(!inv.contains("tfplan"));
+
+        let batch = execute_inner(
+            &ws,
+            "read_files",
+            &json!({ "paths": ["main.tf", "variables.tf", "../escape.txt"] }),
+            true,
+            &mut pending,
+            None,
+        )
+        .await
+        .unwrap();
+        assert!(batch.contains("=== main.tf ==="));
+        assert!(batch.contains("aws_s3_bucket"));
+        assert!(batch.contains("=== variables.tf ==="));
+        assert!(batch.contains("variable \"env\""));
+        assert!(batch.contains("path escapes workspace"));
 
         let _ = fs::remove_dir_all(&ws);
     }

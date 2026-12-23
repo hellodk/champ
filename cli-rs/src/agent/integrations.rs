@@ -89,6 +89,20 @@ fn strip_html_tags(input: &str, limit: usize) -> String {
     out.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
+pub fn is_jira_configured() -> bool {
+    resolve_var(&["JIRA_BASE_URL", "ATLASSIAN_SITE"], "jira", "baseUrl", "").is_ok()
+}
+
+pub fn is_confluence_configured() -> bool {
+    resolve_var(
+        &["CONFLUENCE_BASE_URL", "ATLASSIAN_SITE"],
+        "confluence",
+        "baseUrl",
+        "",
+    )
+    .is_ok()
+}
+
 pub async fn jira_search(jql: &str, max_results: u32) -> Result<String, String> {
     if jql.trim().is_empty() {
         return Err("jql query must not be empty".into());
