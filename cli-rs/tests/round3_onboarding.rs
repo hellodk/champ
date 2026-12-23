@@ -266,6 +266,7 @@ fn tui_onboarding_401_auth_env_ref_never_writes_plaintext_secret() {
     // Step 1: Enter OpenAI-compatible URL with /v1
     if let OverlayModal::Onboarding(ref mut ob) = st.modal {
         ob.url_input = format!("{url}/v1");
+        ob.url_cursor = ob.url_input.len();
     }
     st.handle_key(KeyEvent::from(KeyCode::Enter), &tx, &abort);
     let WorkerCmd::OnboardProbe { url: probe_url, .. } = rx.try_recv().unwrap() else {
@@ -293,6 +294,7 @@ fn tui_onboarding_401_auth_env_ref_never_writes_plaintext_secret() {
     // Clear and enter env:CHAMP_WAVE3_TEST_KEY (env refs stay readable)
     if let OverlayModal::Onboarding(ref mut ob) = st.modal {
         ob.auth_input = "env:CHAMP_WAVE3_TEST_KEY".into();
+        ob.auth_cursor = ob.auth_input.len();
     }
     term.draw(|f| draw_ui(f, &mut st)).unwrap();
     assert!(buffer_text(&term).contains("env:CHAMP_WAVE3_TEST_KEY"));
