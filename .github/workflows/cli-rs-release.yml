@@ -23,13 +23,12 @@ jobs:
           - os: macos-latest
             target: aarch64-apple-darwin
             bin: champ
-          # Disabled: less common hardware (re-enable when needed)
-          # - os: macos-13
-          #   target: x86_64-apple-darwin
-          #   bin: champ
-          # - os: windows-latest
-          #   target: x86_64-pc-windows-msvc
-          #   bin: champ.exe
+          - os: macos-latest
+            target: x86_64-apple-darwin
+            bin: champ
+          - os: windows-latest
+            target: x86_64-pc-windows-msvc
+            bin: champ.exe
 
     steps:
       - uses: actions/checkout@v4
