@@ -1,0 +1,20 @@
+# Ratatui P0 screen inventory (T.1)
+
+**Epic:** [#526](https://github.com/hellodk/champ/issues/526) `ratatui-p0-parity`  
+**Ink reference:** `src/tui/screens/*`  
+**Rust TUI:** `cli-rs/src/tui/`, `cli-rs/src/tui_app.rs`
+
+| P0 screen | Ink reference | Rust surface | Parity status |
+|-----------|---------------|--------------|---------------|
+| Chat + tool cards | `chat.tsx`, `tool-activity-card.tsx`, `transcript-line.tsx` | `tool_cards.rs`, `render.rs`, `worker.rs` | **Partial** — cards + transcript; align with Ink snapshots |
+| Approvals | `approval.tsx` | `approval_ui.rs`, `components/diff_view.rs` | **Partial** — REPL + modal; rich diff/policy per T.3 |
+| Sessions | (chat-controller, secondary) | `state.rs`, `events.rs` | **Partial** — list/resume flows in tests (`round2_*`) |
+| Models / route | `models.tsx` | provider display in TUI state | **Partial** |
+| Settings (behavior) | `settings.tsx` | onboarding/settings panes | **Partial** — see `round3_onboarding.rs` |
+| Onboarding | `onboarding.tsx` | `round3_onboarding.rs`, `tui_app.rs` | **Largely covered** |
+
+**P1 (defer):** `agents.tsx`, `diagnostics.tsx`, `context-rail.tsx`
+
+**Verification:** `cli-rs/tests/round2_tui.rs`, `round3_tui_v8.rs`, manual matrix in [PRODUCTION_UX_IMPLEMENTATION_PLAN.md](../PRODUCTION_UX_IMPLEMENTATION_PLAN.md) §5 (W-VERIFY V.1).
+
+**Done when:** Ink paths undocumented in README primary flow; `champ --tui` never spawns Node ([#526](https://github.com/hellodk/champ/issues/526) acceptance).

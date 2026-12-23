@@ -125,7 +125,7 @@ flowchart LR
 **Recommended order:**
 
 1. **E** (this PR) — immediate credibility for local-first installs.
-2. **A** — closes the largest technical gap vs Crush/OpenCode “single binary” story.
+2. **A** — closes the largest technical gap vs other **native CLI agents** (“single binary” story).
 3. **G.1–G.2** — sales/engineering alignment.
 4. **F** — product UX matches strategy.
 5. **C, D, G.4** — longer horizons (see post-deprecation plan).
