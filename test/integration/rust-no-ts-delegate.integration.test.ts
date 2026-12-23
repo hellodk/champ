@@ -14,7 +14,15 @@ describe("rust-no-ts-delegate gate (#rust-zero-delegate)", () => {
     expect(existsSync(gate)).toBe(true);
     const src = readFileSync(gate, "utf8");
     expect(src).toContain("index_status_and_lsp_list_run_without_ts_delegate");
+    expect(src).toContain(
+      "champ_use_ts_cli_env_runs_native_without_node_delegate",
+    );
     expect(src).toContain("CARGO_BIN_EXE_champ");
+  });
+
+  it("does not ship cli-rs ts_delegate module", () => {
+    const delegate = path.join(ROOT, "cli-rs/src/ts_delegate.rs");
+    expect(existsSync(delegate)).toBe(false);
   });
 
   it("install.sh defaults to Rust-only with deprecation notice for champ-ts", () => {

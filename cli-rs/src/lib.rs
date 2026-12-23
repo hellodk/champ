@@ -41,7 +41,6 @@ pub mod smart_router;
 pub mod storage;
 pub mod team_cmd;
 pub mod team_runner;
-pub mod ts_delegate;
 pub mod update_cmd;
 #[cfg(feature = "tui")]
 pub mod tui;
@@ -139,7 +138,8 @@ Options:
       --embedding-provider <name>  Override embedding provider
 
 Note: native Rust binary (no Node at runtime). `champ update` installs signed release
-binaries from GitHub. Set CHAMP_USE_TS_CLI=1 (or run `champ-ts`) for legacy npm/Ink fallbacks.
+binaries from GitHub. Legacy TypeScript / Ink CLI: run `champ-ts` directly (`CHAMP_USE_TS_CLI`
+no longer re-execs from `champ`).
 "#;
 
 pub fn version_string() -> String {
@@ -200,8 +200,8 @@ mod tests {
             "--explain",
             "!<cmd>",
             "! <cmd>",
-            "CHAMP_USE_TS_CLI=1",
             "champ-ts",
+            "no longer re-execs",
         ] {
             assert!(
                 USAGE.contains(flag_or_escape),

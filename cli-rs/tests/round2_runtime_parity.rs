@@ -698,8 +698,8 @@ fn usage_includes_all_commands_shell_escape_and_ts_fallback() {
         "--tui",
         "--session",
         "!<cmd>",
-        "CHAMP_USE_TS_CLI=1",
         "champ-ts",
+        "no longer re-execs",
     ] {
         assert!(USAGE.contains(needle), "USAGE missing {needle}");
     }
