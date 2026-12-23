@@ -95,18 +95,24 @@ fn push_preview_lines(
             Style::default().fg(p.text).add_modifier(Modifier::BOLD),
         )]));
     }
+    if let Some(ref w) = pv.warning {
+        out.push(Line::from(vec![Span::styled(
+            format!("⚠ {w}"),
+            Style::default().fg(p.warn).add_modifier(Modifier::BOLD),
+        )]));
+    }
     if let Some(ref paths) = pv.target_paths {
         if !paths.is_empty() {
             out.push(Line::from(Span::styled(
                 format!("Target: {}", paths.join(", ")),
-                Style::default().fg(p.text),
+                Style::default().fg(p.muted),
             )));
         }
     }
     if let Some(ref cwd) = pv.cwd {
         out.push(Line::from(Span::styled(
             format!("Working dir: {}", truncate(cwd, width)),
-            Style::default().fg(p.text),
+            Style::default().fg(p.muted),
         )));
     }
     if let Some(ref iso) = pv.isolation {
@@ -114,12 +120,6 @@ fn push_preview_lines(
             Span::styled("Isolation: ", Style::default().fg(p.warn)),
             Span::styled(iso.clone(), Style::default().fg(p.text)),
         ]));
-    }
-    if let Some(ref w) = pv.warning {
-        out.push(Line::from(vec![Span::styled(
-            format!("⚠ {w}"),
-            Style::default().fg(p.warn),
-        )]));
     }
     for line in pv.content.lines().take(36) {
         let style = if line.starts_with('+') {
@@ -151,6 +151,34 @@ impl ApprovalPalette {
 impl Default for ApprovalPalette {
     fn default() -> Self {
         Self::from_theme(TuiTheme::Dark)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::agent::tool_preview::{ApprovalRequest, ToolPreview};
+    use serde_json::json;
+
+    #[test]
+    fn approval_fixture_preview_renders_diff_and_warning() {
+        let mut preview = ToolPreview::diff(
+            "-old\n+new\n ctx",
+            "README.md",
+            vec!["README.md".into()],
+        );
+        preview.warning = Some("overwrites existing file".into());
+        let req = ApprovalRequest::new("write_file", &json!({}), "supervised policy requires confirmation", Some(preview));
+        let lines = approval_lines(&req, "supervised", 100);
+        let text: String = lines
+            .iter()
+            .flat_map(|l| l.spans.iter().map(|s| s.content.clone()))
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(text.contains("write_file"));
+        assert!(text.contains("+new"));
+        assert!(text.contains("overwrites existing file"));
+        assert!(text.contains("README.md"));
     }
 }
 

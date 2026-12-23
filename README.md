@@ -209,6 +209,8 @@ Model replies go to **stdout**; diagnostics, approval prompts, and logs go to **
 
 ## Native Rust TUI & REPL
 
+`champ` / `champ --tui` run the **native Ratatui** terminal UI in the Rust binary. **Node.js is not required** and the CLI does not spawn `champ-ts` for the default TUI path. Legacy Ink remains opt-in via `champ-ts` only ([Migration from champ-ts](#migration-from-champ-ts-pre-v3)).
+
 Launch modes:
 
 | Invocation | Mode |

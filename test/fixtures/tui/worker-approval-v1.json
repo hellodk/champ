@@ -1,0 +1,47 @@
+{
+  "id": "worker-approval-v1",
+  "description": "Supervised write_file approval with diff preview (T.3 parity with Ink approval panel).",
+  "jsonl": [
+    {
+      "type": "session.started",
+      "workspace": "/tmp/champ-fixture-ws",
+      "mode": "agent"
+    },
+    {
+      "type": "approval.required",
+      "description": "write_file README.md"
+    },
+    {
+      "type": "session.completed",
+      "status": "cancelled"
+    }
+  ],
+  "worker": [
+    {
+      "type": "approval_request",
+      "tool_name": "write_file",
+      "args": { "path": "README.md", "content": "new line\n" },
+      "policy_reason": "supervised policy requires confirmation",
+      "preview": {
+        "type": "diff",
+        "content": "-# Old title\n+# New title\n unchanged context",
+        "label": "README.md",
+        "targetPaths": ["README.md"],
+        "warning": "overwrites existing file"
+      }
+    }
+  ],
+  "render_assertions": {
+    "width": 92,
+    "height": 28,
+    "mode_label": "supervised",
+    "contains": [
+      "Approval Required",
+      "write_file",
+      "README.md",
+      "+# New title",
+      "overwrites existing file",
+      "[y] allow once"
+    ]
+  }
+}
