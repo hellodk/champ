@@ -36,5 +36,14 @@ describe("Rust CLI Phase 3 (TS deprecation)", () => {
     expect(wf).toMatch(/rust-binaries/);
     expect(wf).toMatch(/package-rust-release\.sh/);
     expect(wf).toMatch(/x86_64-unknown-linux-gnu/);
+    expect(wf).toMatch(/x86_64-pc-windows-msvc/);
+    expect(wf).toMatch(/x86_64-apple-darwin/);
+  });
+
+  it("install.sh detects Windows MSVC triple for Git Bash / MSYS", () => {
+    const installer = readFileSync(resolve(root, "scripts/install.sh"), "utf8");
+    expect(installer).toMatch(/x86_64-pc-windows-msvc/);
+    expect(installer).toMatch(/MINGW\* \| MSYS\* \| CYGWIN\*/);
+    expect(installer).toMatch(/champ\.exe/);
   });
 });

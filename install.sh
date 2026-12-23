@@ -55,6 +55,12 @@ champ_detect_target() {
   local os arch
   os="$(uname -s 2>/dev/null || true)"
   arch="$(uname -m 2>/dev/null || true)"
+  case "$os" in
+    MINGW* | MSYS* | CYGWIN*)
+      printf '%s' "x86_64-pc-windows-msvc"
+      return 0
+      ;;
+  esac
   case "$os-$arch" in
     Linux-x86_64) printf '%s' "x86_64-unknown-linux-gnu" ;;
     Linux-aarch64 | Linux-arm64) printf '%s' "aarch64-unknown-linux-gnu" ;;
@@ -201,11 +207,14 @@ install_rust_from_github_release() {
     echo "champ install: failed to extract $asset" >&2
     return 2
   fi
-  if [ ! -f "$tmpdir/champ" ]; then
+  local rust_bin="$tmpdir/champ"
+  if [ -f "$tmpdir/champ.exe" ]; then
+    rust_bin="$tmpdir/champ.exe"
+  elif [ ! -f "$rust_bin" ]; then
     echo "champ install: archive missing champ binary" >&2
     return 2
   fi
-  if ! install_rust_cli "$tmpdir/champ"; then
+  if ! install_rust_cli "$rust_bin"; then
     return 2
   fi
   ver_raw="$("$CHAMP_BIN" --version 2>/dev/null || true)"

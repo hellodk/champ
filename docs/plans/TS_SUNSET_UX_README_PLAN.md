@@ -221,14 +221,14 @@ Production UX milestone #364 closed; **line-count and manual QA debt remains**.
 | Order | PR / issue | Closes / advances | Status |
 |-------|------------|-------------------|--------|
 | 1 | #523 — CI + LSP/turn-state fixes | W-GATE | **Merged** |
-| 2 | — Windows + macOS x64 release artifacts | W-GATE G.4 | **In PR** — `release.yml` rust-binaries matrix + skip-check targets |
+| 2 | — Windows + macOS x64 release artifacts | W-GATE G.4 | **Merged** ([#534](https://github.com/hellodk/champ/pull/534) + [#533](https://github.com/hellodk/champ/pull/533)); `install.sh` detects `x86_64-pc-windows-msvc` on Git Bash |
 | 3 | #524 — Rust no-delegate gates + install deprecation | W-RUST R.1 (partial R.2) | **Merged** |
 | 4 | [#526](https://github.com/hellodk/champ/issues/526) — Ratatui chat + approvals P0 | W-RAT T.2–T.3 | **Open** |
 | 5 | #526 — Ratatui sessions + models | W-RAT T.4 | **Open** |
 | 6 | #524 — README comparison + quickstart + tests | W-DOCS · [#528](https://github.com/hellodk/champ/issues/528) | **Merged** |
 | 7 | [#526](https://github.com/hellodk/champ/issues/526) / W-WV — `main.js` shrink + provider extraction | W-WV W.1–W.2 | **Open** (budget gate merged) |
 | 8 | W-VERIFY V.1 manual QA sign-off | W-VERIFY | **Open** |
-| 9 | `v2.23.x` — deprecation warnings | W-NPM Phase A | **Planned** |
+| 9 | `v2.23.x` — deprecation warnings | W-NPM Phase A | **Partial** — `postinstall` + `install.sh` notices shipped in v2.22.x; CHANGELOG sweep in v2.23 PR |
 | 10 | [#525](https://github.com/hellodk/champ/issues/525) — remove `ts_delegate`, Ink, npm CLI (`v3.0`) | W-INK + W-NPM Phase B | **Planned** |
 
 Keep PRs &lt; ~400 lines of meaningful diff where possible ([IMPLEMENTATION_PLAN.md](../IMPLEMENTATION_PLAN.md) policy).
@@ -239,7 +239,7 @@ Keep PRs &lt; ~400 lines of meaningful diff where possible ([IMPLEMENTATION_PLAN
 
 | Tag | Milestone | User-visible |
 |-----|-----------|--------------|
-| **v2.22.x** | W-GATE green | Trust CI badge again |
+| **v2.22.x** | W-GATE green | **Shipped** — v2.22.2 + P0 release triples |
 | **v2.23.x** | Deprecation | `champ-ts` warns; Ratatui default solid |
 | **v3.0.0** | TS CLI removed | Single binary + VSIX; README v3 |
 

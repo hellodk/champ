@@ -2,6 +2,8 @@
 
 How Champ’s controls compare to common open-source and IDE coding agents, aligned with a **security-first, local LLM** strategy.
 
+**Note:** Named products in the tables below are **benchmark labels for security buyers**, not marketing comparisons. User-facing [README](../README.md) copy uses generic categories only.
+
 This is not a certification or penetration-test report. For operational hardening and release checks, see [OPERATIONS.md](OPERATIONS.md) and [POLICY.md](POLICY.md).
 
 ---
