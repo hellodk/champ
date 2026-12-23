@@ -89,14 +89,11 @@ jobs:
           fi
 
           # Routine validation is Linux + Windows only. macOS runs in macos-validation
-          # when full_platform is enabled (release PRs, label, or manual dispatch).
+          # only when explicitly requested via the ci:full-platform label or manual dispatch.
           echo 'matrix_os=["ubuntu-latest","windows-latest"]' >> "$GITHUB_OUTPUT"
 
           full_platform=false
           if [[ "${{ github.event_name }}" == "pull_request" ]]; then
-            if [[ "$HEAD_REF" == release/v* ]]; then
-              full_platform=true
-            fi
             if [[ ",${PR_LABELS}," == *",ci:full-platform,"* ]]; then
               full_platform=true
             fi

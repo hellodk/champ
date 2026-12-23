@@ -212,7 +212,7 @@ jobs:
           echo "skip=false" >> "$GITHUB_OUTPUT"
 
   rust-binaries:
-    name: Build Rust CLI (${{ matrix.target }})
+    name: Build Rust CLI (${{ matrix.artifact }})
     needs: [check-published]
     if: >-
       ${{
@@ -226,16 +226,20 @@ jobs:
       matrix:
         include:
           - runner: ubuntu-latest
-            target: x86_64-unknown-linux-gnu
+            artifact: x86_64-unknown-linux-gnu
+            targets: x86_64-unknown-linux-gnu
           # Disabled: less common hardware (re-enable when needed)
           # - runner: ubuntu-24.04-arm
-          #   target: aarch64-unknown-linux-gnu
+          #   artifact: aarch64-unknown-linux-gnu
+          #   targets: aarch64-unknown-linux-gnu
+          # Build both Apple Silicon and Intel macOS binaries on a single macos-latest
+          # runner to minimize macOS runner allocation and avoid partial-queue failures.
           - runner: macos-latest
-            target: aarch64-apple-darwin
-          - runner: macos-latest
-            target: x86_64-apple-darwin
+            artifact: apple-darwin
+            targets: aarch64-apple-darwin x86_64-apple-darwin
           - runner: windows-latest
-            target: x86_64-pc-windows-msvc
+            artifact: x86_64-pc-windows-msvc
+            targets: x86_64-pc-windows-msvc
     runs-on: ${{ matrix.runner }}
     env:
       HUSKY: "0"
@@ -250,7 +254,7 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: cli-rs
-          key: ${{ matrix.target }}
+          key: ${{ matrix.artifact }}
 
       - name: Package Rust CLI
         shell: bash
@@ -258,15 +262,17 @@ jobs:
           set -euo pipefail
           chmod +x scripts/package-rust-release.sh
           version="$(jq -r .version package.json)"
-          bash scripts/package-rust-release.sh "$version" "${{ matrix.target }}"
+          for target in ${{ matrix.targets }}; do
+            bash scripts/package-rust-release.sh "$version" "$target"
+          done
 
       - name: Upload Rust CLI artifact
         uses: actions/upload-artifact@v7
         with:
-          name: rust-${{ matrix.target }}
+          name: rust-${{ matrix.artifact }}
           path: |
-            champ-*-${{ matrix.target }}.tar.gz
-            champ-*-${{ matrix.target }}.tar.gz.sha256
+            champ-*.tar.gz
+            champ-*.tar.gz.sha256
 
   # Publishing runs from the version commit that auto-merged into master. A
   # merge performed with GITHUB_TOKEN does not emit a push event, so the closing
