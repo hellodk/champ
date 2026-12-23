@@ -1,0 +1,37 @@
+{
+  "id": "worker-sessions-v1",
+  "description": "Sessions overlay lists saved session rows (P0 #526).",
+  "jsonl": [
+    {
+      "type": "session.started",
+      "workspace": "/tmp/champ-fixture-ws",
+      "mode": "agent"
+    },
+    {
+      "type": "session.completed",
+      "status": "success"
+    }
+  ],
+  "worker": [],
+  "ui_setup": {
+    "overlay": "sessions",
+    "sessions_cursor": 0,
+    "sessions": [
+      {
+        "id": "sess-auth-1",
+        "label": "Auth refactor thread",
+        "messages": 14
+      },
+      {
+        "id": "sess-docs-2",
+        "label": "README pass",
+        "messages": 3
+      }
+    ]
+  },
+  "render_assertions": {
+    "width": 90,
+    "height": 28,
+    "contains": ["Sessions", "Auth refactor thread", "README pass"]
+  }
+}

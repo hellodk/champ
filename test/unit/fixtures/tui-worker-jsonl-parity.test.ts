@@ -37,10 +37,12 @@ function loadFixtures(): Fixture[] {
 describe("TUI worker shared fixtures (T.2 / T.3)", () => {
   const fixtures = loadFixtures();
 
-  it("discovers worker-turn and worker-approval fixtures", () => {
+  it("discovers worker-turn, approval, toolcards, and sessions fixtures", () => {
     const ids = fixtures.map((f) => f.id);
     expect(ids).toContain("worker-turn-v1");
     expect(ids).toContain("worker-approval-v1");
+    expect(ids).toContain("worker-toolcards-v1");
+    expect(ids).toContain("worker-sessions-v1");
   });
 
   it.each(fixtures.map((f) => [f.id, f] as const))(

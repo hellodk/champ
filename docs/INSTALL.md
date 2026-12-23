@@ -50,7 +50,7 @@ champ --version
 curl -fsSL https://raw.githubusercontent.com/hellodk/champ/master/scripts/install.sh | CHAMP_INSTALL_TS=1 bash
 ```
 
-Use `champ-ts` only when you want the legacy Ink TUI. Indexing is native: `champ index --rebuild` and `champ index --watch`.
+**Default terminal UI:** `champ` / `champ --tui` use the **native Ratatui** UI in the Rust binary (no Node). Use `champ-ts` with `CHAMP_USE_INK_TUI=1` only for the **legacy Ink** path ([DEPRECATE_TS_CLI.md](DEPRECATE_TS_CLI.md)). Indexing is native: `champ index --rebuild` and `champ index --watch`.
 
 ---
 
