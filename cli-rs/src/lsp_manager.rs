@@ -977,6 +977,51 @@ impl LspManager {
         }
     }
 
+    /// Returns true if a custom LSP config exists or if the workspace contains
+    /// project root markers or source files matching any configured LSP server.
+    pub fn has_applicable_servers(&self) -> bool {
+        if self.has_custom_config {
+            return true;
+        }
+        if self.defs.is_empty() {
+            return false;
+        }
+        for def in &self.defs {
+            for pat in &def.root_patterns {
+                if self.workspace.join(pat).exists() {
+                    return true;
+                }
+            }
+        }
+        let mut checked = 0usize;
+        for entry in walkdir::WalkDir::new(&self.workspace)
+            .max_depth(3)
+            .into_iter()
+            .filter_entry(|e| {
+                e.path() == self.workspace.as_path()
+                    || !e.file_type().is_dir()
+                    || !e
+                        .file_name()
+                        .to_str()
+                        .is_some_and(crate::agent::tools::is_ignored_dir_name)
+            })
+            .filter_map(|e| e.ok())
+        {
+            if !entry.file_type().is_file() {
+                continue;
+            }
+            checked += 1;
+            if checked > 200 {
+                break;
+            }
+            let rel = entry.path().to_string_lossy();
+            if pick_server_for_path(&self.defs, &rel).is_some() {
+                return true;
+            }
+        }
+        false
+    }
+
     pub fn tool_specs() -> Vec<Value> {
         vec![
             lsp_tool("lsp_diagnostics", "Return current language-server diagnostics for a file or workspace.", json!({

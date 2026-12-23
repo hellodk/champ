@@ -2,6 +2,7 @@
 
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::OnceLock;
 use std::time::Duration;
 
 use futures_util::StreamExt;
@@ -81,6 +82,25 @@ fn timeout_duration() -> Duration {
 
 fn connect_timeout_duration() -> Duration {
     timeout_duration().min(Duration::from_secs(30))
+}
+
+fn shared_http_client() -> Result<Client, String> {
+    static SHARED: OnceLock<Client> = OnceLock::new();
+    let ct = connect_timeout_duration();
+    if ct == Duration::from_secs(30) {
+        if let Some(c) = SHARED.get() {
+            return Ok(c.clone());
+        }
+        let built = Client::builder()
+            .connect_timeout(ct)
+            .build()
+            .map_err(|e| e.to_string())?;
+        return Ok(SHARED.get_or_init(|| built).clone());
+    }
+    Client::builder()
+        .connect_timeout(ct)
+        .build()
+        .map_err(|e| e.to_string())
 }
 
 async fn wait_for_abort(abort: Option<&AtomicBool>) {
@@ -215,10 +235,7 @@ pub async fn chat_stream(
     mut on_delta: Option<&mut (dyn FnMut(&str) + Send)>,
     abort: Option<&AtomicBool>,
 ) -> Result<LlmTurnResponse, String> {
-    let client = Client::builder()
-        .connect_timeout(connect_timeout_duration())
-        .build()
-        .map_err(|e| e.to_string())?;
+    let client = shared_http_client()?;
     let retries = max_retries();
     let mut attempt = 0u32;
 
@@ -269,9 +286,10 @@ pub fn build_openai_request(
     tools: &[Value],
     stream: bool,
 ) -> Value {
+    let (normalized_messages, _) = super::recovery::normalize_transcript_messages(messages);
     let mut payload = json!({
         "model": ep.model,
-        "messages": messages,
+        "messages": normalized_messages,
         "stream": stream
     });
     if stream {
@@ -502,6 +520,17 @@ fn handle_openai_sse_line(
     let Some(delta) = choice.get("delta") else {
         return Ok(false);
     };
+    if let Some(reasoning) = delta
+        .get("reasoning_content")
+        .or_else(|| delta.get("reasoning"))
+        .and_then(|v| v.as_str())
+    {
+        if !reasoning.is_empty() {
+            if let Some(cb) = on_delta.as_mut() {
+                cb(&format!("<think>{reasoning}</think>"));
+            }
+        }
+    }
     if let Some(text) = delta.get("content").and_then(|v| v.as_str()) {
         if !text.is_empty() {
             content.push_str(text);
@@ -632,10 +661,11 @@ pub fn build_anthropic_request(
     tools: &[Value],
     stream: bool,
 ) -> Value {
+    let (normalized_messages, _) = super::recovery::normalize_transcript_messages(messages);
     let mut system_parts = Vec::new();
-    let mut out_msgs = Vec::new();
+    let mut out_msgs: Vec<Value> = Vec::new();
 
-    for m in messages {
+    for m in &normalized_messages {
         let role = m.get("role").and_then(|v| v.as_str()).unwrap_or("");
         match role {
             "system" => {
@@ -647,6 +677,27 @@ pub fn build_anthropic_request(
             }
             "user" => {
                 let text = m.get("content").and_then(|v| v.as_str()).unwrap_or("");
+                // Coalesce consecutive user turns (including text notices following tool_result
+                // blocks) so Anthropic always receives strict user/assistant alternation.
+                if let Some(last) = out_msgs.last_mut() {
+                    if last.get("role").and_then(|v| v.as_str()) == Some("user") {
+                        if let Some(arr) = last.get_mut("content").and_then(|v| v.as_array_mut()) {
+                            arr.push(json!({ "type": "text", "text": text }));
+                            continue;
+                        }
+                        if let Some(prev) = last.get("content").and_then(|v| v.as_str()) {
+                            let merged = if prev.is_empty() {
+                                text.to_string()
+                            } else if text.is_empty() {
+                                prev.to_string()
+                            } else {
+                                format!("{prev}\n\n{text}")
+                            };
+                            last["content"] = Value::String(merged);
+                            continue;
+                        }
+                    }
+                }
                 out_msgs.push(json!({ "role": "user", "content": text }));
             }
             "assistant" => {
@@ -1042,11 +1093,12 @@ async fn parse_anthropic_sse(
 }
 
 pub fn build_gemini_request(ep: &LlmEndpoint, messages: &[Value], tools: &[Value]) -> Value {
+    let (normalized_messages, _) = super::recovery::normalize_transcript_messages(messages);
     let mut system_parts = Vec::new();
-    let mut contents = Vec::new();
+    let mut contents: Vec<Value> = Vec::new();
     let mut call_names: BTreeMap<String, String> = BTreeMap::new();
 
-    for m in messages {
+    for m in &normalized_messages {
         let role = m.get("role").and_then(|v| v.as_str()).unwrap_or("");
         match role {
             "system" => {
@@ -1058,6 +1110,14 @@ pub fn build_gemini_request(ep: &LlmEndpoint, messages: &[Value], tools: &[Value
             }
             "user" => {
                 let text = m.get("content").and_then(|v| v.as_str()).unwrap_or("");
+                if let Some(last) = contents.last_mut() {
+                    if last.get("role").and_then(|v| v.as_str()) == Some("user") {
+                        if let Some(parts) = last.get_mut("parts").and_then(|v| v.as_array_mut()) {
+                            parts.push(json!({ "text": text }));
+                            continue;
+                        }
+                    }
+                }
                 contents.push(json!({
                     "role": "user",
                     "parts": [{ "text": text }]
@@ -1504,5 +1564,112 @@ mod tests {
         )
         .unwrap();
         assert_eq!(gem_resp.content, "Hello");
+    }
+
+    #[test]
+    fn provider_request_builders_enforce_single_leading_system_and_coalesce_user_turns() {
+        let ep = LlmEndpoint {
+            id: "local".into(),
+            name: "Local".into(),
+            kind: ProviderKind::OpenAiCompatible,
+            base_url: "http://127.0.0.1:4000".into(),
+            model: "qwen-9b".into(),
+            api_key: None,
+            capabilities: detect_capabilities(ProviderKind::OpenAiCompatible, "qwen-9b", None),
+        };
+        let malformed = vec![
+            json!({"role": "system", "content": "base"}),
+            json!({"role": "system", "content": "skill"}),
+            json!({"role": "user", "content": "scan"}),
+            json!({
+                "role": "assistant",
+                "content": null,
+                "tool_calls": [{"id": "c1", "type": "function", "function": {"name": "read_file", "arguments": "{\"path\":\"a.tf\"}"}}]
+            }),
+            json!({"role": "tool", "tool_call_id": "c1", "content": "body"}),
+            json!({"role": "system", "content": "Loop guard triggered"}),
+            json!({"role": "user", "content": "hi"}),
+        ];
+
+        // 1. OpenAI-compatible: single system message at index 0, none after.
+        let oai = build_openai_request(&ep, &malformed, &[], true);
+        let oai_msgs = oai["messages"].as_array().unwrap();
+        assert_eq!(oai_msgs[0]["role"], "system");
+        assert!(oai_msgs[0]["content"].as_str().unwrap().contains("base"));
+        assert!(oai_msgs[0]["content"].as_str().unwrap().contains("skill"));
+        assert!(!oai_msgs[0]["content"]
+            .as_str()
+            .unwrap()
+            .contains("Loop guard"));
+        assert!(oai_msgs[1..]
+            .iter()
+            .all(|m| m.get("role").and_then(|r| r.as_str()) != Some("system")));
+
+        // 2. Anthropic: single system block without demoted notice, strict user/assistant alternation.
+        let anth = build_anthropic_request(&ep, &malformed, &[], false);
+        assert!(!anth["system"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("Loop guard"));
+        let anth_msgs = anth["messages"].as_array().unwrap();
+        // Expect: [user("scan"), assistant(tool_use), user([tool_result, text(notice), text("hi")])]
+        assert_eq!(anth_msgs.len(), 3);
+        assert_eq!(anth_msgs[0]["role"], "user");
+        assert_eq!(anth_msgs[1]["role"], "assistant");
+        assert_eq!(anth_msgs[2]["role"], "user");
+        let last_blocks = anth_msgs[2]["content"].as_array().unwrap();
+        assert_eq!(last_blocks.len(), 3);
+        assert_eq!(last_blocks[0]["type"], "tool_result");
+        assert_eq!(last_blocks[1]["type"], "text");
+        assert!(last_blocks[1]["text"]
+            .as_str()
+            .unwrap()
+            .contains("Loop guard"));
+        assert_eq!(last_blocks[2]["text"], "hi");
+
+        // 3. Gemini: single systemInstruction without demoted notice, adjacent user turns coalesced.
+        let gem = build_gemini_request(&ep, &malformed, &[]);
+        let gem_sys = gem["systemInstruction"]["parts"][0]["text"].as_str().unwrap();
+        assert!(!gem_sys.contains("Loop guard"));
+        let gem_contents = gem["contents"].as_array().unwrap();
+        assert_eq!(gem_contents.len(), 3);
+        assert_eq!(gem_contents[0]["role"], "user");
+        assert_eq!(gem_contents[1]["role"], "model");
+        assert_eq!(gem_contents[2]["role"], "user");
+        assert_eq!(gem_contents[2]["parts"].as_array().unwrap().len(), 3);
+    }
+
+    #[test]
+    fn openai_sse_streams_reasoning_without_polluting_content() {
+        let mut content = String::new();
+        let mut finish_reason = "stop".to_string();
+        let mut calls = BTreeMap::new();
+        let mut usage = None;
+        let mut streamed = String::new();
+        let mut cb = |chunk: &str| streamed.push_str(chunk);
+        let mut on_delta: Option<&mut (dyn FnMut(&str) + Send)> = Some(&mut cb);
+
+        handle_openai_sse_line(
+            r#"data: {"choices":[{"delta":{"reasoning_content":"checking terraform modules"}}]}"#,
+            &mut content,
+            &mut finish_reason,
+            &mut calls,
+            &mut usage,
+            &mut on_delta,
+        )
+        .unwrap();
+        handle_openai_sse_line(
+            r#"data: {"choices":[{"delta":{"content":"Found 20 files."},"finish_reason":"stop"}]}"#,
+            &mut content,
+            &mut finish_reason,
+            &mut calls,
+            &mut usage,
+            &mut on_delta,
+        )
+        .unwrap();
+
+        assert_eq!(content, "Found 20 files.");
+        assert!(streamed.contains("<think>checking terraform modules</think>"));
+        assert!(streamed.contains("Found 20 files."));
     }
 }

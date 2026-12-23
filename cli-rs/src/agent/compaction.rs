@@ -381,27 +381,42 @@ pub async fn compact_messages_calibrated(
         _ => deterministic_fallback_summary(&dropped),
     };
 
-    let mut next: Vec<Value> = messages[..first_non_system]
+    let leading_system_parts: Vec<String> = messages[..first_non_system]
         .iter()
         .filter(|m| {
             !m.get("content")
                 .and_then(|c| c.as_str())
                 .is_some_and(|s| s.starts_with(COMPACT_SUMMARY_PREFIX))
         })
-        .cloned()
+        .filter_map(|m| m.get("content").and_then(|c| c.as_str()))
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
         .collect();
-    next.push(json!({
-        "role": "system",
-        "content": format!("{COMPACT_SUMMARY_PREFIX} ({dropped_count} earlier messages): {summary}")
-    }));
-    // Anthropic/Gemini strip system messages into a top-level field, so non-system messages
-    // must begin with "user" (never "assistant") after single-turn tool-loop compaction.
+    let mut next: Vec<Value> = Vec::new();
+    if !leading_system_parts.is_empty() {
+        next.push(json!({
+            "role": "system",
+            "content": leading_system_parts.join("\n\n")
+        }));
+    }
+    // Emit compaction summary as a labeled user context message so model-generated
+    // summaries are never elevated to system-prompt authority and outbound transcripts
+    // keep exactly one canonical leading system message.
+    let mut summary_content =
+        format!("{COMPACT_SUMMARY_PREFIX} ({dropped_count} earlier messages): {summary}");
     if let Some(first_tail) = messages.get(split) {
         if first_tail.get("role").and_then(|v| v.as_str()) != Some("user") {
             let anchor = dropped
                 .iter()
                 .rev()
-                .find(|m| m.get("role").and_then(|v| v.as_str()) == Some("user"))
+                .find(|m| {
+                    m.get("role").and_then(|v| v.as_str()) == Some("user")
+                        && !m
+                            .get("content")
+                            .and_then(|c| c.as_str())
+                            .is_some_and(|s| s.starts_with(COMPACT_SUMMARY_PREFIX))
+                })
                 .and_then(|m| m.get("content").and_then(|v| v.as_str()))
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
@@ -412,12 +427,14 @@ pub async fn compact_messages_calibrated(
                 .unwrap_or_else(|| {
                     "Continue the active task using the compacted summary above.".to_string()
                 });
-            next.push(json!({
-                "role": "user",
-                "content": anchor
-            }));
+            summary_content.push_str("\n\n");
+            summary_content.push_str(&anchor);
         }
     }
+    next.push(json!({
+        "role": "user",
+        "content": summary_content
+    }));
     next.extend(messages[split..].iter().cloned());
     *messages = next;
 
@@ -470,8 +487,14 @@ mod tests {
         assert!(report.compacted);
         assert!(report.dropped_count > 0);
         assert_eq!(msgs[0]["role"], "system");
-        assert_eq!(msgs[1]["role"], "system");
+        assert_eq!(msgs[1]["role"], "user");
         assert!(msgs[1]["content"].as_str().unwrap().contains("Compacted conversation summary"));
+        assert_eq!(
+            msgs.iter()
+                .filter(|m| m.get("role").and_then(|r| r.as_str()) == Some("system"))
+                .count(),
+            1
+        );
         assert_eq!(msgs.last().unwrap()["role"], "tool");
     }
 
@@ -562,9 +585,19 @@ mod tests {
                 .await;
         assert!(st_report.compacted);
         assert_eq!(single_turn[0]["role"], "system");
-        assert_eq!(single_turn[1]["role"], "system");
-        assert_eq!(single_turn[2]["role"], "user");
-        assert_eq!(single_turn[3]["role"], "assistant");
+        assert_eq!(single_turn[1]["role"], "user");
+        assert!(single_turn[1]["content"]
+            .as_str()
+            .unwrap()
+            .contains("Compacted conversation summary"));
+        assert_eq!(single_turn[2]["role"], "assistant");
+        assert_eq!(
+            single_turn
+                .iter()
+                .filter(|m| m.get("role").and_then(|r| r.as_str()) == Some("system"))
+                .count(),
+            1
+        );
 
         let anthropic_payload =
             crate::agent::llm::build_anthropic_request(&ep, &single_turn, &[], false);
@@ -595,9 +628,20 @@ mod tests {
         assert!(rep.compacted);
         assert_eq!(rep.dropped_count, 2);
         assert_eq!(short_5[0]["role"], "system");
-        assert_eq!(short_5[1]["role"], "system");
+        assert_eq!(short_5[1]["role"], "user");
+        assert!(short_5[1]["content"]
+            .as_str()
+            .unwrap()
+            .contains("Compacted conversation summary"));
         assert_eq!(short_5[2]["role"], "user");
         assert_eq!(short_5[2]["content"], "second question");
+        assert_eq!(
+            short_5
+                .iter()
+                .filter(|m| m.get("role").and_then(|r| r.as_str()) == Some("system"))
+                .count(),
+            1
+        );
 
         let mut single_pair = vec![
             json!({"role": "system", "content": "sys"}),

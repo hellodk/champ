@@ -246,13 +246,7 @@ async fn handle_slash_command_with_events(
             if arg.is_empty() {
                 Some("usage: /skill <name>".into())
             } else if let Some(sk) = crate::skills::resolve_skill(&ctx.workspace, arg, false) {
-                if !sk.allowed_tools.is_empty() {
-                    ctx.allowed_tools = Some(sk.allowed_tools);
-                }
-                ctx.messages.push(serde_json::json!({
-                    "role": "system",
-                    "content": format!("Active skill /{}:\n{}", sk.name, sk.body)
-                }));
+                ctx.activate_skill(&sk);
                 Some(format!("Activated skill /{}", sk.name))
             } else {
                 Some(format!("Skill not found: {arg}"))
@@ -317,13 +311,7 @@ async fn handle_slash_command_with_events(
         other => {
             let skill_name = other.trim_start_matches('/');
             if let Some(sk) = crate::skills::resolve_skill(&ctx.workspace, skill_name, false) {
-                if !sk.allowed_tools.is_empty() {
-                    ctx.allowed_tools = Some(sk.allowed_tools);
-                }
-                ctx.messages.push(serde_json::json!({
-                    "role": "system",
-                    "content": format!("Active skill /{}:\n{}", sk.name, sk.body)
-                }));
+                ctx.activate_skill(&sk);
                 Some(format!("Activated skill /{}", sk.name))
             } else {
                 Some(format!("Unknown command: {other} (try /help)"))

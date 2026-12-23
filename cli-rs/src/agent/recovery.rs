@@ -170,6 +170,95 @@ impl CallDeduplicator {
     }
 }
 
+/// Summary of transcript normalization repairs performed on a message history.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct TranscriptNormalizationReport {
+    pub merged_leading_system_messages: usize,
+    pub demoted_mid_conversation_system_messages: usize,
+}
+
+impl TranscriptNormalizationReport {
+    pub fn modified(&self) -> bool {
+        self.merged_leading_system_messages > 0 || self.demoted_mid_conversation_system_messages > 0
+    }
+}
+
+/// Normalize a conversation transcript so that:
+/// 1. All contiguous leading `role: "system"` messages are merged into at most one
+///    canonical `role: "system"` message at index 0.
+/// 2. Any `role: "system"` message appearing after the first non-system message is
+///    demoted in-place to a labeled `role: "user"` runtime notice rather than being
+///    elevated to system-prompt authority.
+pub fn normalize_transcript_messages(messages: &[Value]) -> (Vec<Value>, TranscriptNormalizationReport) {
+    let mut report = TranscriptNormalizationReport::default();
+    let mut leading_system_parts: Vec<String> = Vec::new();
+    let mut leading_system_count = 0usize;
+    let mut idx = 0usize;
+
+    while idx < messages.len()
+        && messages[idx].get("role").and_then(|v| v.as_str()) == Some("system")
+    {
+        leading_system_count += 1;
+        if let Some(text) = messages[idx].get("content").and_then(|v| v.as_str()) {
+            let trimmed = text.trim();
+            if !trimmed.is_empty() {
+                leading_system_parts.push(trimmed.to_string());
+            }
+        }
+        idx += 1;
+    }
+
+    if leading_system_count > 1 {
+        report.merged_leading_system_messages = leading_system_count - 1;
+    }
+
+    let mut out = Vec::with_capacity(messages.len());
+    if !leading_system_parts.is_empty() {
+        out.push(json!({
+            "role": "system",
+            "content": leading_system_parts.join("\n\n")
+        }));
+    }
+
+    for msg in &messages[idx..] {
+        if msg.get("role").and_then(|v| v.as_str()) == Some("system") {
+            report.demoted_mid_conversation_system_messages += 1;
+            let raw = msg
+                .get("content")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .trim();
+            if raw.is_empty() {
+                continue;
+            }
+            let content = if raw.starts_with("[Runtime notice]") {
+                raw.to_string()
+            } else {
+                format!("[Runtime notice] {raw}")
+            };
+            out.push(json!({
+                "role": "user",
+                "content": content
+            }));
+        } else {
+            out.push(msg.clone());
+        }
+    }
+
+    (out, report)
+}
+
+/// Normalize `messages` in place and return a report of any repairs performed.
+pub fn normalize_transcript_messages_in_place(
+    messages: &mut Vec<Value>,
+) -> TranscriptNormalizationReport {
+    let (normalized, report) = normalize_transcript_messages(messages);
+    if report.modified() {
+        *messages = normalized;
+    }
+    report
+}
+
 fn extract_tool_call_ids(assistant_msg: &Value) -> Vec<String> {
     assistant_msg
         .get("tool_calls")
@@ -271,5 +360,50 @@ mod tests {
         )
         .unwrap_err();
         assert!(err.contains("parameter 'line' expected integer"));
+    }
+
+    #[test]
+    fn normalizes_leading_system_messages_and_demotes_mid_conversation_system_messages() {
+        let msgs = vec![
+            json!({"role": "system", "content": "base instructions"}),
+            json!({"role": "system", "content": "Active skill /sec:\nCheck IAM"}),
+            json!({"role": "user", "content": "scan repo"}),
+            json!({
+                "role": "assistant",
+                "content": null,
+                "tool_calls": [{"id": "c1", "type": "function", "function": {"name": "read_file", "arguments": "{\"path\":\"main.tf\"}"}}]
+            }),
+            json!({"role": "tool", "tool_call_id": "c1", "content": "resource \"aws_s3_bucket\" {}"}),
+            json!({"role": "system", "content": "Loop guard triggered: 16 consecutive read-only tool calls."}),
+            json!({"role": "user", "content": "hi"}),
+        ];
+
+        let (normalized, report) = normalize_transcript_messages(&msgs);
+        assert_eq!(report.merged_leading_system_messages, 1);
+        assert_eq!(report.demoted_mid_conversation_system_messages, 1);
+
+        // Exactly one system message, at index 0.
+        let system_indices: Vec<usize> = normalized
+            .iter()
+            .enumerate()
+            .filter(|(_, m)| m.get("role").and_then(|r| r.as_str()) == Some("system"))
+            .map(|(i, _)| i)
+            .collect();
+        assert_eq!(system_indices, vec![0]);
+
+        let sys_text = normalized[0]["content"].as_str().unwrap();
+        assert!(sys_text.contains("base instructions"));
+        assert!(sys_text.contains("Active skill /sec"));
+        // Mid-conversation notice must NOT be promoted into index 0 system prompt.
+        assert!(!sys_text.contains("Loop guard triggered"));
+
+        // Demoted in-place right after tool result as a labeled user notice.
+        assert_eq!(normalized[4]["role"], "user");
+        assert!(normalized[4]["content"]
+            .as_str()
+            .unwrap()
+            .starts_with("[Runtime notice] Loop guard triggered"));
+        assert_eq!(normalized[5]["role"], "user");
+        assert_eq!(normalized[5]["content"], "hi");
     }
 }
