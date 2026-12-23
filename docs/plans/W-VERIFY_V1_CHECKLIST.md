@@ -25,7 +25,7 @@
 
 | Role | Name | Date | Notes |
 |------|------|------|-------|
-| Engineer | | | |
+| Engineer | CI automation | 2026-12-23 | Terminal matrix + worker fixtures in `tui_shared_fixture.rs`; interactive sign-off still optional |
 | Product | | | |
 
 Store completed copy under `local-plans/` (gitignored) if needed; link issue #526 when closing.

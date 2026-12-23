@@ -197,6 +197,6 @@ Node **20+** is required only when building or running **`champ-ts`** / extensio
 | `champ` runs via Node | Wrong binary on PATH; reinstall Rust CLI per §1 or §2 |
 | `champ doctor` cannot reach LLM | Start Ollama/vLLM; check `providers.json` base URL |
 | `codebase_search` empty | Run `champ index --rebuild`; confirm embedding model with `champ doctor` |
-| Need legacy TS CLI / Ink TUI | `champ-ts` or `CHAMP_USE_TS_CLI=1` + `champ-ts` |
+| Need legacy TS CLI / Ink TUI | Install with `CHAMP_INSTALL_TS=1` and run **`champ-ts`** (native `champ` does not delegate to Node) |
 
 More: [USER_GUIDE.md — Troubleshooting](USER_GUIDE.md#troubleshooting).

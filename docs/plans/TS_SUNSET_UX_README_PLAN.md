@@ -175,7 +175,7 @@ Production UX milestone #364 closed; **line-count and manual QA debt remains**.
 | Step | Action |
 |------|--------|
 | W.1 | Audit `main.js` for remaining composer/tool/session DOM — migrate or delete |
-| W.2 | Extract `chat-view-provider.ts` bridges: `webview-settings-bridge.ts`, `webview-tool-stream.ts` (one PR per seam, #341 style) — **started:** `src/ui/webview-settings-bridge.ts` |
+| W.2 | Extract `chat-view-provider.ts` bridges: `webview-settings-bridge.ts`, `webview-tool-stream.ts` (one PR per seam, #341 style) — **done:** `src/ui/webview-settings-bridge.ts`, `src/ui/webview-tool-stream.ts` |
 | W.3 | Ensure secrets never cross `postMessage` (regression test already in onboarding/settings tests — extend) |
 
 ### W-PARITY — CLI vs IDE
