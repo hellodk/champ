@@ -1,7 +1,8 @@
 # W-VERIFY V.1 — Ratatui terminal QA (manual)
 
 **Gate:** Sign off before closing [#526](https://github.com/hellodk/champ/issues/526).  
-**Install:** Rust-only — `CHAMP_INSTALL_TS=0` curl `install.sh` or release asset; no `champ-ts` on PATH.
+**Install:** Rust-only — `CHAMP_INSTALL_TS=0` curl `install.sh` or release asset; no `champ-ts` on PATH.  
+**CI automation:** `cargo test --test tui_shared_fixture worker_turn_v1_survives_wverify_terminal_matrix --features tui` covers cols/rows **60×20, 80×28, 100×40, 140×40** for `worker-turn-v1.json`.
 
 ## Matrix (mark pass/fail/date)
 

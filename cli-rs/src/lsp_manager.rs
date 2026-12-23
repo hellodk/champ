@@ -3577,8 +3577,15 @@ while True:
             "LSP cancellation should be immediate, took {elapsed:?}"
         );
 
-        tokio::time::sleep(Duration::from_millis(80)).await;
-        let cancel_log = fs::read_to_string(&log_file).unwrap_or_default();
+        let mut cancel_log = String::new();
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+        while tokio::time::Instant::now() < deadline {
+            cancel_log = fs::read_to_string(&log_file).unwrap_or_default();
+            if cancel_log.contains("cancelled:") {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
         assert!(
             cancel_log.contains("cancelled:"),
             "expected $/cancelRequest notification to be sent, log: {cancel_log}"

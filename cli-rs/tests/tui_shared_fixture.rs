@@ -10,7 +10,7 @@ use champ_cli_rs::agent::providers::{detect_capabilities, ProviderKind};
 use champ_cli_rs::agent::tool_preview::{ApprovalRequest, ToolPreview};
 use champ_cli_rs::agent::AgentRuntimeContext;
 use champ_cli_rs::tui::render::draw_ui;
-use champ_cli_rs::tui::state::{OverlayModal, TuiState, TuiTheme, WorkerEvent};
+use champ_cli_rs::tui::state::{OverlayModal, SessionRow, TuiState, TuiTheme, WorkerEvent};
 use ratatui::backend::TestBackend;
 use ratatui::Terminal;
 use serde::Deserialize;
@@ -30,11 +30,32 @@ struct RenderAssertions {
 }
 
 #[derive(Debug, Deserialize)]
+struct SessionRowFixture {
+    id: String,
+    label: String,
+    messages: usize,
+}
+
+#[derive(Debug, Deserialize)]
+struct UiSetup {
+    overlay: String,
+    #[serde(default)]
+    sessions_cursor: usize,
+    #[serde(default)]
+    sessions: Vec<SessionRowFixture>,
+}
+
+#[derive(Debug, Deserialize)]
 struct WorkerTurnFixture {
     id: String,
     worker: Vec<Value>,
+    #[serde(default)]
+    ui_setup: Option<UiSetup>,
     render_assertions: RenderAssertions,
 }
+
+/// W-VERIFY V.1 terminal size matrix (cols × rows).
+const TERMINAL_MATRIX: &[(u16, u16)] = &[(60, 20), (80, 28), (100, 40), (140, 40)];
 
 fn temp_ws(name: &str) -> PathBuf {
     let ws = std::env::temp_dir().join(format!("champ-tui-fixture-{name}-{}", std::process::id()));
@@ -133,6 +154,9 @@ async fn replay_fixture_file(path: &Path) {
     for ev in &fx.worker {
         st.apply_worker_event(worker_event_from_value(ev));
     }
+    if let Some(ref setup) = fx.ui_setup {
+        apply_ui_setup(&mut st, setup);
+    }
 
     let mut term = Terminal::new(TestBackend::new(
         fx.render_assertions.width,
@@ -151,6 +175,26 @@ async fn replay_fixture_file(path: &Path) {
     }
 
     let _ = std::fs::remove_dir_all(&ws);
+}
+
+fn apply_ui_setup(st: &mut TuiState, setup: &UiSetup) {
+    match setup.overlay.as_str() {
+        "sessions" => {
+            st.available_sessions = setup
+                .sessions
+                .iter()
+                .map(|r| SessionRow {
+                    id: r.id.clone(),
+                    label: r.label.clone(),
+                    messages: r.messages,
+                })
+                .collect();
+            st.modal = OverlayModal::Sessions {
+                cursor: setup.sessions_cursor,
+            };
+        }
+        other => panic!("unsupported ui_setup.overlay: {other}"),
+    }
 }
 
 #[test]
@@ -181,8 +225,33 @@ async fn replays_all_worker_fixtures_on_ratatui() {
         .filter(|n| n.to_string_lossy().starts_with("worker-") && n.to_string_lossy().ends_with(".json"))
         .collect();
     names.sort();
-    assert!(names.len() >= 3, "expected worker-*.json fixtures");
+    assert!(names.len() >= 4, "expected worker-*.json fixtures");
     for name in names {
         replay_fixture_file(&dir.join(name)).await;
     }
+}
+
+#[tokio::test]
+async fn worker_turn_v1_survives_wverify_terminal_matrix() {
+    let raw =
+        std::fs::read_to_string(fixtures_dir().join("worker-turn-v1.json")).expect("fixture");
+    let fx: WorkerTurnFixture = serde_json::from_str(&raw).expect("parse");
+    let needles = ["Checking README", "FILE", "Done reviewing"];
+    let ws = temp_ws("matrix");
+    let mut st = make_state(&ws).await;
+    for ev in &fx.worker {
+        st.apply_worker_event(worker_event_from_value(ev));
+    }
+    for &(w, h) in TERMINAL_MATRIX {
+        let mut term = Terminal::new(TestBackend::new(w, h)).unwrap();
+        term.draw(|f| draw_ui(f, &mut st)).unwrap();
+        let frame = buffer_text(&term);
+        for needle in needles {
+            assert!(
+                frame.contains(needle),
+                "{w}x{h}: expected {needle:?}\n{frame}"
+            );
+        }
+    }
+    let _ = std::fs::remove_dir_all(&ws);
 }

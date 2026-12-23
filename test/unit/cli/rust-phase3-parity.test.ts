@@ -40,6 +40,16 @@ describe("Rust CLI Phase 3 (TS deprecation)", () => {
     expect(wf).toMatch(/x86_64-apple-darwin/);
   });
 
+  it("ships G.5 release-install-smoke script", () => {
+    const smoke = readFileSync(
+      resolve(root, "scripts/release-install-smoke.sh"),
+      "utf8",
+    );
+    expect(smoke).toMatch(/doctor/);
+    expect(smoke).toMatch(/index status/);
+    expect(smoke).not.toMatch(/champ-ts/);
+  });
+
   it("install.sh detects Windows MSVC triple for Git Bash / MSYS", () => {
     const installer = readFileSync(resolve(root, "scripts/install.sh"), "utf8");
     expect(installer).toMatch(/x86_64-pc-windows-msvc/);
