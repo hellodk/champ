@@ -6,7 +6,7 @@
 
 | P0 screen | Ink reference | Rust surface | Parity status |
 |-----------|---------------|--------------|---------------|
-| Chat + tool cards | `chat.tsx`, `tool-activity-card.tsx`, `transcript-line.tsx` | `tool_cards.rs`, `render.rs`, `worker.rs` | **Partial** — cards + transcript; align with Ink snapshots |
+| Chat + tool cards | `chat.tsx`, `tool-activity-card.tsx`, `transcript-line.tsx` | `tool_cards.rs`, `render.rs`, `worker.rs` | **Partial** — shared `worker-toolcards-v1.json` + `tool-family-labels-v1.json` (T.4) |
 | Approvals | `approval.tsx` | `approval_ui.rs`, `components/diff_view.rs` | **Partial** — REPL + modal; rich diff/policy per T.3 |
 | Sessions | (chat-controller, secondary) | `state.rs`, `events.rs` | **Partial** — list/resume flows in tests (`round2_*`) |
 | Models / route | `models.tsx` | provider display in TUI state | **Partial** |

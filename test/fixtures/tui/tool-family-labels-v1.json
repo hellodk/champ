@@ -1,0 +1,16 @@
+{
+  "id": "tool-family-labels-v1",
+  "description": "Ratatui family_label parity with Ink categorizeTool → ActivityCategory (T.4).",
+  "tools": [
+    { "name": "read_file", "inkCategory": "read", "ratatuiFamily": "FILE" },
+    { "name": "edit_file", "inkCategory": "edit", "ratatuiFamily": "FILE" },
+    { "name": "grep_search", "inkCategory": "search", "ratatuiFamily": "SEARCH" },
+    { "name": "codebase_search", "inkCategory": "search", "ratatuiFamily": "SEARCH" },
+    { "name": "run_terminal_cmd", "inkCategory": "command", "ratatuiFamily": "SHELL" },
+    { "name": "run_tests", "inkCategory": "test", "ratatuiFamily": "TEST" },
+    { "name": "git", "inkCategory": "git", "ratatuiFamily": "GIT" },
+    { "name": "web_search", "inkCategory": "web", "ratatuiFamily": "WEB" },
+    { "name": "mcp_list_tools", "inkCategory": "mcp", "ratatuiFamily": "MCP" },
+    { "name": "lsp_diagnostics", "inkCategory": "other", "ratatuiFamily": "LSP" }
+  ]
+}

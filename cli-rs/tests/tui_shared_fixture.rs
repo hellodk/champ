@@ -153,12 +153,36 @@ async fn replay_fixture_file(path: &Path) {
     let _ = std::fs::remove_dir_all(&ws);
 }
 
-#[tokio::test]
-async fn replays_worker_turn_v1_fixture_on_ratatui() {
-    replay_fixture_file(&fixtures_dir().join("worker-turn-v1.json")).await;
+#[test]
+fn tool_family_labels_match_shared_fixture() {
+    let raw = std::fs::read_to_string(fixtures_dir().join("tool-family-labels-v1.json"))
+        .expect("tool-family-labels-v1.json");
+    let v: serde_json::Value = serde_json::from_str(&raw).expect("parse");
+    for row in v["tools"].as_array().expect("tools array") {
+        let name = row["name"].as_str().expect("name");
+        let expected = row["ratatuiFamily"].as_str().expect("ratatuiFamily");
+        use champ_cli_rs::tui::tool_cards::{family_label, tool_family};
+        let family = tool_family(name);
+        assert_eq!(
+            family_label(family),
+            expected,
+            "tool {name}"
+        );
+    }
 }
 
 #[tokio::test]
-async fn replays_worker_approval_v1_fixture_on_ratatui() {
-    replay_fixture_file(&fixtures_dir().join("worker-approval-v1.json")).await;
+async fn replays_all_worker_fixtures_on_ratatui() {
+    let dir = fixtures_dir();
+    let mut names: Vec<_> = std::fs::read_dir(&dir)
+        .expect("fixtures dir")
+        .filter_map(|e| e.ok())
+        .map(|e| e.file_name())
+        .filter(|n| n.to_string_lossy().starts_with("worker-") && n.to_string_lossy().ends_with(".json"))
+        .collect();
+    names.sort();
+    assert!(names.len() >= 3, "expected worker-*.json fixtures");
+    for name in names {
+        replay_fixture_file(&dir.join(name)).await;
+    }
 }

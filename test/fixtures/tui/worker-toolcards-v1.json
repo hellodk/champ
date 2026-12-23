@@ -1,0 +1,100 @@
+{
+  "id": "worker-toolcards-v1",
+  "description": "Typed tool card families: SEARCH, SHELL, GIT (T.4).",
+  "jsonl": [
+    {
+      "type": "session.started",
+      "workspace": "/tmp/champ-fixture-ws",
+      "mode": "agent"
+    },
+    {
+      "type": "tool.started",
+      "id": "t-search",
+      "name": "grep_search",
+      "arguments": { "query": "fn main" }
+    },
+    {
+      "type": "tool.completed",
+      "id": "t-search",
+      "name": "grep_search",
+      "output": "2 matches"
+    },
+    {
+      "type": "tool.started",
+      "id": "t-shell",
+      "name": "run_terminal_cmd",
+      "arguments": { "command": "cargo test -q" }
+    },
+    {
+      "type": "tool.completed",
+      "id": "t-shell",
+      "name": "run_terminal_cmd",
+      "output": "ok"
+    },
+    {
+      "type": "tool.started",
+      "id": "t-git",
+      "name": "git",
+      "arguments": {}
+    },
+    {
+      "type": "tool.completed",
+      "id": "t-git",
+      "name": "git",
+      "output": "clean"
+    },
+    {
+      "type": "session.completed",
+      "status": "success"
+    }
+  ],
+  "worker": [
+    {
+      "type": "tool_start",
+      "id": "t-search",
+      "name": "grep_search",
+      "summary": "{\"query\":\"fn main\"}",
+      "path": null
+    },
+    {
+      "type": "tool_result",
+      "id": "t-search",
+      "name": "grep_search",
+      "ok": true,
+      "summary": "2 matches"
+    },
+    {
+      "type": "tool_start",
+      "id": "t-shell",
+      "name": "run_terminal_cmd",
+      "summary": "{\"command\":\"cargo test -q\"}",
+      "path": null
+    },
+    {
+      "type": "tool_result",
+      "id": "t-shell",
+      "name": "run_terminal_cmd",
+      "ok": true,
+      "summary": "ok"
+    },
+    {
+      "type": "tool_start",
+      "id": "t-git",
+      "name": "git",
+      "summary": "{}",
+      "path": null
+    },
+    {
+      "type": "tool_result",
+      "id": "t-git",
+      "name": "git",
+      "ok": true,
+      "summary": "clean"
+    }
+  ],
+  "render_assertions": {
+    "width": 100,
+    "height": 30,
+    "contains": ["SEARCH", "grep_search", "SHELL", "run_terminal_cmd", "GIT", "git"]
+  }
+}
