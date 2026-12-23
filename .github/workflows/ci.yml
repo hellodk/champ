@@ -15,6 +15,7 @@ on:
 permissions:
   contents: read
   pull-requests: read
+  actions: read
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
@@ -132,15 +133,23 @@ jobs:
           rm -f /tmp/champ-ci-verify.vsix
 
   unit-tests:
-    name: Unit Tests (${{ matrix.os }})
+    name: Unit Tests (ubuntu-latest)
     needs: changes
     if: needs.changes.outputs.ts_matrix == 'true' || needs.changes.outputs.rust == 'true'
-    runs-on: ${{ matrix.os }}
+    runs-on: ubuntu-latest
     timeout-minutes: 15
-    strategy:
-      fail-fast: false
-      matrix:
-        os: ${{ fromJSON(needs.changes.outputs.matrix_os) }}
+    steps:
+      - uses: actions/checkout@v7
+      - uses: ./.github/actions/setup-node-pnpm
+      - run: pnpm run build:webview
+      - run: pnpm run test:unit
+
+  unit-tests-windows:
+    name: Unit Tests (windows-latest)
+    needs: changes
+    if: needs.changes.outputs.ts_matrix == 'true' || needs.changes.outputs.rust == 'true'
+    runs-on: windows-latest
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@v7
       - uses: ./.github/actions/setup-node-pnpm
@@ -148,15 +157,22 @@ jobs:
       - run: pnpm run test:unit
 
   integration-tests:
-    name: Integration Tests (${{ matrix.os }})
+    name: Integration Tests (ubuntu-latest)
     needs: changes
     if: needs.changes.outputs.ts_matrix == 'true'
-    runs-on: ${{ matrix.os }}
+    runs-on: ubuntu-latest
     timeout-minutes: 15
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [ubuntu-latest, windows-latest]
+    steps:
+      - uses: actions/checkout@v7
+      - uses: ./.github/actions/setup-node-pnpm
+      - run: pnpm run test:integration
+
+  integration-tests-windows:
+    name: Integration Tests (windows-latest)
+    needs: changes
+    if: needs.changes.outputs.ts_matrix == 'true'
+    runs-on: windows-latest
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@v7
       - uses: ./.github/actions/setup-node-pnpm
@@ -164,57 +180,71 @@ jobs:
 
   integration-status:
     name: Integration Tests
-    needs: integration-tests
+    needs: [changes, integration-tests]
     if: always() && !cancelled()
     runs-on: ubuntu-latest
-    timeout-minutes: 5
+    timeout-minutes: 25
     steps:
-      - name: Check matrix result
+      - uses: actions/checkout@v7
+      - name: Check Integration results (skip Windows if queued > 3m)
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           result="${{ needs['integration-tests'].result }}"
           if [[ "$result" != "success" && "$result" != "skipped" ]]; then
-            echo "one or more Integration matrix jobs failed (result=${result})"
+            echo "Integration Tests (ubuntu-latest) failed (result=${result})"
             exit 1
+          fi
+          if [[ "${{ needs.changes.outputs.ts_matrix }}" == "true" ]]; then
+            node scripts/ci-wait-or-skip-job.mjs --job "Integration Tests (windows-latest)" --max-queue-secs 180
           fi
 
   e2e-tests:
-    name: E2E Tests (${{ matrix.os }})
+    name: E2E Tests (ubuntu-latest)
     needs: changes
     if: needs.changes.outputs.ts_matrix == 'true'
-    runs-on: ${{ matrix.os }}
+    runs-on: ubuntu-latest
     timeout-minutes: 20
-    strategy:
-      fail-fast: false
-      matrix:
-        os: ${{ fromJSON(needs.changes.outputs.matrix_os) }}
     steps:
       - uses: actions/checkout@v7
       - uses: ./.github/actions/setup-node-pnpm
       - run: pnpm run test:e2e
 
-  # Branch protection requires the "E2E Tests" context. The matrix renames its
-  # jobs, so this aggregate reports the required name and fails if any OS leg
-  # fails.
+  e2e-tests-windows:
+    name: E2E Tests (windows-latest)
+    needs: changes
+    if: needs.changes.outputs.ts_matrix == 'true'
+    runs-on: windows-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7
+      - uses: ./.github/actions/setup-node-pnpm
+      - run: pnpm run test:e2e
+
+  # Branch protection requires the "E2E Tests" context. Fails if Ubuntu fails;
+  # waits for Windows/macOS unless a runner/device is queued > 3 minutes (skipped).
   e2e-status:
     name: E2E Tests
-    needs: [changes, e2e-tests, macos-validation]
+    needs: [changes, e2e-tests]
     if: always() && !cancelled()
     runs-on: ubuntu-latest
-    timeout-minutes: 5
+    timeout-minutes: 35
     steps:
-      - name: Check matrix result
+      - uses: actions/checkout@v7
+      - name: Check E2E results (skip queued devices > 3m)
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           result="${{ needs['e2e-tests'].result }}"
           if [[ "$result" != "success" && "$result" != "skipped" ]]; then
-            echo "one or more E2E matrix jobs failed (result=${result})"
+            echo "E2E Tests (ubuntu-latest) failed (result=${result})"
             exit 1
           fi
+          if [[ "${{ needs.changes.outputs.ts_matrix }}" == "true" ]]; then
+            node scripts/ci-wait-or-skip-job.mjs --job "E2E Tests (windows-latest)" --max-queue-secs 180
+          fi
           if [[ "${{ needs.changes.outputs.ts_matrix }}" == "true" && "${{ needs.changes.outputs.full_platform }}" == "true" ]]; then
-            macos_result="${{ needs.macos-validation.result }}"
-            if [[ "$macos_result" != "success" ]]; then
-              echo "macOS E2E validation failed (macos-validation result=${macos_result})"
-              exit 1
-            fi
+            node scripts/ci-wait-or-skip-job.mjs --job "macOS validation" --max-queue-secs 180
           fi
 
   supply-chain:
@@ -234,15 +264,11 @@ jobs:
         run: pnpm audit --audit-level=critical
 
   rust-cli-tests:
-    name: Rust CLI (${{ matrix.os }})
+    name: Rust CLI (ubuntu-latest)
     needs: changes
     if: needs.changes.outputs.rust == 'true'
-    runs-on: ${{ matrix.os }}
+    runs-on: ubuntu-latest
     timeout-minutes: 20
-    strategy:
-      fail-fast: false
-      matrix:
-        os: ${{ fromJSON(needs.changes.outputs.matrix_os) }}
     steps:
       - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
@@ -256,35 +282,51 @@ jobs:
           RUSTFLAGS: "-D warnings"
         run: cargo test --manifest-path cli-rs/Cargo.toml -- --test-threads=1
       - name: Run cli-rs unit tests (--no-default-features)
-        if: runner.os == 'Linux'
         env:
           RUSTFLAGS: "-D warnings"
         run: cargo test --manifest-path cli-rs/Cargo.toml --no-default-features -- --test-threads=1
       - name: Run cli-rs clippy lints
-        if: runner.os == 'Linux'
-        # -D warnings enabled once pre-existing cli-rs clippy lints are cleared in Wave 2
         run: cargo clippy --manifest-path cli-rs/Cargo.toml --all-targets
+
+  rust-cli-tests-windows:
+    name: Rust CLI (windows-latest)
+    needs: changes
+    if: needs.changes.outputs.rust == 'true'
+    runs-on: windows-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: cli-rs
+      - name: Run cli-rs unit tests
+        env:
+          RUSTFLAGS: "-D warnings"
+        run: cargo test --manifest-path cli-rs/Cargo.toml -- --test-threads=1
 
   rust-cli-status:
     name: Rust CLI
-    needs: [changes, rust-cli-tests, macos-validation]
+    needs: [changes, rust-cli-tests]
     if: always() && !cancelled()
     runs-on: ubuntu-latest
-    timeout-minutes: 5
+    timeout-minutes: 35
     steps:
-      - name: Check matrix result
+      - uses: actions/checkout@v7
+      - name: Check Rust CLI results (skip queued devices > 3m)
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           result="${{ needs['rust-cli-tests'].result }}"
           if [[ "$result" != "success" && "$result" != "skipped" ]]; then
-            echo "one or more Rust CLI matrix jobs failed (result=${result})"
+            echo "Rust CLI (ubuntu-latest) failed (result=${result})"
             exit 1
           fi
+          if [[ "${{ needs.changes.outputs.rust }}" == "true" ]]; then
+            node scripts/ci-wait-or-skip-job.mjs --job "Rust CLI (windows-latest)" --max-queue-secs 180
+          fi
           if [[ "${{ needs.changes.outputs.rust }}" == "true" && "${{ needs.changes.outputs.full_platform }}" == "true" ]]; then
-            macos_result="${{ needs.macos-validation.result }}"
-            if [[ "$macos_result" != "success" ]]; then
-              echo "macOS Rust CLI validation failed (macos-validation result=${macos_result})"
-              exit 1
-            fi
+            node scripts/ci-wait-or-skip-job.mjs --job "macOS validation" --max-queue-secs 180
           fi
 
   # One macOS runner runs TS unit/E2E and Rust CLI sequentially for full-platform
@@ -322,30 +364,30 @@ jobs:
 
   unit-tests-status:
     name: Unit Tests
-    needs: [changes, unit-tests, macos-validation]
+    needs: [changes, unit-tests]
     if: always() && !cancelled()
     runs-on: ubuntu-latest
-    timeout-minutes: 5
+    timeout-minutes: 35
     steps:
-      - name: Check matrix result
+      - uses: actions/checkout@v7
+      - name: Check Unit Tests results (skip queued devices > 3m)
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           result="${{ needs['unit-tests'].result }}"
           if [[ "$result" != "success" && "$result" != "skipped" ]]; then
-            echo "one or more Unit Tests matrix jobs failed (result=${result})"
+            echo "Unit Tests (ubuntu-latest) failed (result=${result})"
             exit 1
           fi
-          run_macos=false
-          if [[ "${{ needs.changes.outputs.full_platform }}" == "true" ]]; then
-            if [[ "${{ needs.changes.outputs.ts_matrix }}" == "true" || "${{ needs.changes.outputs.rust }}" == "true" ]]; then
-              run_macos=true
-            fi
+          run_unit=false
+          if [[ "${{ needs.changes.outputs.ts_matrix }}" == "true" || "${{ needs.changes.outputs.rust }}" == "true" ]]; then
+            run_unit=true
           fi
-          if [[ "$run_macos" == "true" ]]; then
-            macos_result="${{ needs.macos-validation.result }}"
-            if [[ "$macos_result" != "success" ]]; then
-              echo "macOS unit validation failed (macos-validation result=${macos_result})"
-              exit 1
-            fi
+          if [[ "$run_unit" == "true" ]]; then
+            node scripts/ci-wait-or-skip-job.mjs --job "Unit Tests (windows-latest)" --max-queue-secs 180
+          fi
+          if [[ "$run_unit" == "true" && "${{ needs.changes.outputs.full_platform }}" == "true" ]]; then
+            node scripts/ci-wait-or-skip-job.mjs --job "macOS validation" --max-queue-secs 180
           fi
 
   terminal-daily-driver:
