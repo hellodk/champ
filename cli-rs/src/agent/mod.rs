@@ -703,9 +703,19 @@ pub async fn run_turn(
     let mut ctx = AgentRuntimeContext::new(workspace, ep.clone(), read_only, auto_approve).await;
     if let Some(ref ssh_spec) = flags.ssh_workspace {
         match crate::remote_ssh::parse_ssh_workspace_spec(ssh_spec) {
-            Ok(target) => {
+            Ok(mut target) => {
+                target.control_path = flags.ssh_control_path.as_ref().map(PathBuf::from);
+                target.mount_point = flags.ssh_mount_point.as_ref().map(PathBuf::from);
+                let mode_note = if let Some(ref mp) = target.mount_point {
+                    format!(
+                        "mounted locally via sshfs at {} (file tools operate directly on the mount; run_terminal_cmd executes on the remote server)",
+                        mp.display()
+                    )
+                } else {
+                    "connected over SSH transport".to_string()
+                };
                 ctx.append_system_instruction(&format!(
-                    "Remote SSH workspace active: {} (remote path: {})",
+                    "Remote SSH workspace active: {} (remote path: {}; {mode_note})",
                     target.display_uri, target.remote_path
                 ));
                 ctx.ssh_target = Some(target);
@@ -2239,38 +2249,42 @@ async fn execute_one_tool(
 
     if tools::is_builtin_tool(name) {
         if let Some(ssh_target) = ctx.ssh_target.clone() {
-            let requires = crate::policy_cmd::tool_requires_approval(name);
-            let approve_cb = hooks
-                .approve
-                .as_mut()
-                .map(|b| b.as_mut() as &mut (dyn FnMut(&tool_preview::ApprovalRequest) -> bool + Send));
-            let (policy_label, effective_args, pre_ctx) = tools::preflight_hooks_and_policy(
-                &ctx.workspace,
-                &ctx.session_policy_rules,
-                name,
-                args,
-                headless,
-                ctx.auto_approve,
-                requires,
-                approve_cb,
-            )
-            .await?;
-            let tool_name = name.to_string();
-            let eff_for_ssh = effective_args.clone();
-            let run_result = tokio::task::spawn_blocking(move || {
-                crate::remote_ssh::execute_remote_tool(&ssh_target, &tool_name, &eff_for_ssh)
-            })
-            .await
-            .map_err(|e| format!("SSH remote tool task failed: {e}"))?;
-            return tools::finish_hooked_tool(
-                &ctx.workspace,
-                name,
-                &effective_args,
-                &policy_label,
-                pre_ctx,
-                run_result,
-            )
-            .await;
+            // When mounted via sshfs, all file/search/edit/inventory/git tools operate
+            // natively against the mounted workspace; only run_terminal_cmd executes remotely.
+            if !ssh_target.is_mounted() || name == "run_terminal_cmd" {
+                let requires = crate::policy_cmd::tool_requires_approval(name);
+                let approve_cb = hooks
+                    .approve
+                    .as_mut()
+                    .map(|b| b.as_mut() as &mut (dyn FnMut(&tool_preview::ApprovalRequest) -> bool + Send));
+                let (policy_label, effective_args, pre_ctx) = tools::preflight_hooks_and_policy(
+                    &ctx.workspace,
+                    &ctx.session_policy_rules,
+                    name,
+                    args,
+                    headless,
+                    ctx.auto_approve,
+                    requires,
+                    approve_cb,
+                )
+                .await?;
+                let tool_name = name.to_string();
+                let eff_for_ssh = effective_args.clone();
+                let run_result = tokio::task::spawn_blocking(move || {
+                    crate::remote_ssh::execute_remote_tool(&ssh_target, &tool_name, &eff_for_ssh)
+                })
+                .await
+                .map_err(|e| format!("SSH remote tool task failed: {e}"))?;
+                return tools::finish_hooked_tool(
+                    &ctx.workspace,
+                    name,
+                    &effective_args,
+                    &policy_label,
+                    pre_ctx,
+                    run_result,
+                )
+                .await;
+            }
         }
         let warning = if matches!(name, "edit_file" | "apply_hunks") {
             args.get("path")
