@@ -33,12 +33,10 @@ import {
   collectCurrentSettingValues as collectRegistrySettingValues,
   persistRegistrySetting as persistRegistrySettingBridge,
 } from "./webview-settings-bridge";
+import { forwardStreamDeltaToWebview } from "./webview-tool-stream";
 import { assertComplete } from "../checkpoints/checkpoint-manager";
 import {
-  createStreamDelta,
   createStreamEnd,
-  createThinkingDelta,
-  createToolCallStart,
   createToolCallResult,
   createError,
   createTerminalOutputChunk,
@@ -1413,7 +1411,20 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
     this.streamListenerDispose = this.agent.onStreamDelta(
       (delta: StreamDelta) => {
         if (generation !== this.sessionGeneration) return;
-        this.forwardStreamDelta(delta);
+        forwardStreamDeltaToWebview(
+          {
+            thinkingTagRouter: this.thinkingTagRouter,
+            editTracker: this.editTracker,
+            diffOverlayController: this.diffOverlayController,
+            postMessage: (m) => this.postMessage(m),
+            onStreamError: (err) => this.streamErrorCallback?.(err),
+            onStreamDone: (usage) => {
+              this._pendingStreamUsage = usage;
+            },
+            emitEditSummary: (edits) => this.emitEditSummary(edits),
+          },
+          delta,
+        );
       },
     );
     this.statusListenerDispose =
@@ -1835,121 +1846,6 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
     }
     this.pendingAttachments = [];
     return blocks;
-  }
-
-  /**
-   * Translate an internal StreamDelta into one or more webview messages.
-   * Text deltas become streamDelta; tool call starts/results become
-   * their own events so the UI can render tool cards.
-   */
-  private forwardStreamDelta(delta: StreamDelta): void {
-    switch (delta.type) {
-      case "text":
-        if (delta.text) {
-          // Some reasoning models stream `<thinking>...</thinking>` tags inline
-          // inside normal content rather than via a dedicated reasoning field.
-          // Route those tags into the Thinking UI instead of the answer body.
-          const routed = this.thinkingTagRouter.push(delta.text);
-          if (routed.reasoning) {
-            this.postMessage(createThinkingDelta(routed.reasoning));
-          }
-          if (routed.answer) {
-            // Strip any Qwen/DeepSeek special tokens that leaked through.
-            const cleaned = routed.answer
-              .replace(/<｜[^｜]*｜>/g, "")
-              .replace(/```json\s*\{[\s\S]*?\}\s*```/g, "");
-            // Preserve every character: streamed chunks may split a line, and
-            // leading/trailing spaces or newlines are part of the answer.
-            if (cleaned) this.postMessage(createStreamDelta(cleaned));
-          }
-        }
-        break;
-      case "reasoning":
-        if (delta.text) {
-          this.postMessage(createThinkingDelta(delta.text));
-        }
-        break;
-      case "tool_call_start":
-        if (delta.toolCall) {
-          this.postMessage(
-            createToolCallStart(delta.toolCall.name, delta.toolCall.arguments),
-          );
-        }
-        break;
-      case "tool_call_end":
-        if (delta.toolName) {
-          this.postMessage(
-            createToolCallResult(
-              delta.toolName,
-              delta.toolResult ?? "",
-              delta.toolSuccess ?? true,
-            ),
-          );
-        }
-        if (delta.fileEditDiff) {
-          this.postMessage({
-            type: "fileEditDiff",
-            path: delta.fileEditDiff.path,
-            oldContent: delta.fileEditDiff.oldContent,
-            newContent: delta.fileEditDiff.newContent,
-          });
-        }
-        break;
-      case "terminal_chunk":
-        this.postMessage(
-          createTerminalOutputChunk(delta.executionId, delta.chunk, delta.done),
-        );
-        break;
-      case "done": {
-        console.log("[champ] stream end (done)");
-        // Flush any trailing in-progress <thinking> block at end of stream.
-        const flushed = this.thinkingTagRouter.end();
-        if (flushed.reasoning) {
-          this.postMessage(createThinkingDelta(flushed.reasoning));
-        }
-        if (flushed.answer) {
-          const cleaned = flushed.answer
-            .replace(/<｜[^｜]*｜>/g, "")
-            .replace(/```json\s*\{[\s\S]*?\}\s*```/g, "");
-          if (cleaned) this.postMessage(createStreamDelta(cleaned));
-        }
-        this.postMessage(createStreamEnd(delta.usage));
-        // flush() collects accumulated edit records without clearing them;
-        // call it once here and pass the result through. Use reset() to clear.
-        const editRecords = this.editTracker.flush();
-        this.emitEditSummary(editRecords);
-        this.editTracker.reset();
-        // Stash usage for handleUserMessage to forward to the callback.
-        // The callback itself is fired exactly once there, not here, to
-        // avoid double-firing (processMessage emits "done" and then returns,
-        // and handleUserMessage would fire a second time).
-        this._pendingStreamUsage = delta.usage;
-        // Register edits with DiffOverlayController for inline gutter decorations
-        if (this.diffOverlayController && editRecords.length > 0) {
-          for (const record of editRecords) {
-            this.diffOverlayController.registerEdit({
-              path: record.path,
-              oldContent: record.oldContent,
-              newContent: record.newContent,
-            });
-          }
-        }
-        break;
-      }
-      case "error":
-        if (delta.error) {
-          console.log(`[champ] stream end (error=${delta.error})`);
-          this.postMessage(createError(delta.error));
-          this.streamErrorCallback?.(delta.error);
-          // A mid-stream error must still end the stream on the webview:
-          // otherwise it stays in "streaming" mode and the cursor blinks
-          // forever (#132).
-          this.postMessage(createStreamEnd());
-        }
-        break;
-      default:
-        break;
-    }
   }
 
   /** Public entry point for forwarding tool results from the registry. */

@@ -92,7 +92,7 @@ the items whose acceptance criteria, CI checks, and manual QA (§5) are satisfie
 | **W-GATE** — CI + release | **Done** — #523/#524/#521; #532 PR CI; #534 queued-runner skip + LSP; **G.4** P0 triples in `release.yml` + `install.sh` Windows/Git Bash detect; **v2.22.2** ([#533](https://github.com/hellodk/champ/pull/533)) | Post-release smoke (G.5): `install.sh` → `champ doctor` on each triple |
 | **W-RUST** — zero delegate | `zero_ts_delegate_gate.rs`; `test/integration/rust-no-ts-delegate.integration.test.ts`; `ts_delegate` removed (#527) | Browser/Playwright native path (#525) |
 | **W-RAT** — Ratatui P0 | Native TUI default in docs/README | Screen parity checklist (#526); Ink undocumented in primary flow |
-| **W-WV** — webview shrink | `main.js` line budget in `test/unit/webview/build-sync.test.ts` | Provider/message-routing extraction (plan §8 W-WV) |
+| **W-WV** — webview shrink | `main.js` line budget; `webview-settings-bridge.ts` + `webview-tool-stream.ts` (#544) | W.1 `main.js` DOM audit / further shrink |
 | **W-DOCS** — README | #524: category comparison table, 3-step quickstart, migration table, `USER_GUIDE` CLI↔IDE matrix | `docs/INSTALL.md` lockstep when v2.23 deprecation ships |
 | **W-INK / W-NPM** | Install warns; `CHAMP_INSTALL_TS=1` opt-in | Phase A **v2.23.x** warnings; Phase B **v3.0.0** removal (#525) |
 | **W-VERIFY** | Automated gates above | Manual terminal QA matrix (plan §8 V.1) before closing #526 |
