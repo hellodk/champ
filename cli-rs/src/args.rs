@@ -39,6 +39,9 @@ pub struct Flags {
     pub index_watch: bool,
     pub cwd: String,
     pub ssh_workspace: Option<String>,
+    pub ssh_mount: bool,
+    pub ssh_control_path: Option<String>,
+    pub ssh_mount_point: Option<String>,
     pub session: Option<String>,
     pub import_session: Option<String>,
     pub provider: Option<String>,
@@ -733,6 +736,25 @@ pub fn parse_args(argv: &[String], stdin_is_tty: bool, cwd: &str) -> ParseResult
             i += 1;
             continue;
         }
+        if arg == "--mount" {
+            flags.ssh_mount = true;
+            if let Some(next) = argv.get(i + 1) {
+                if !next.starts_with('-')
+                    && (crate::remote_ssh::is_ssh_workspace_spec(next) || next.contains('@'))
+                {
+                    match crate::remote_ssh::parse_ssh_workspace_spec(next) {
+                        Ok(target) => {
+                            flags.ssh_workspace = Some(target.display_uri);
+                            i += 2;
+                            continue;
+                        }
+                        Err(e) => return ParseResult::Error(format!("invalid --mount SSH target: {e}")),
+                    }
+                }
+            }
+            i += 1;
+            continue;
+        }
         if arg == "--dry-run" {
             flags.dry_run = true;
             i += 1;
@@ -806,6 +828,17 @@ pub fn parse_args(argv: &[String], stdin_is_tty: bool, cwd: &str) -> ParseResult
                     }
                 } else {
                     flags.cwd = v;
+                }
+            }
+            "--mount" => {
+                let v = match take_value(argv, &mut i, &name, inline) {
+                    Ok(v) => v,
+                    Err(e) => return ParseResult::Error(e),
+                };
+                flags.ssh_mount = true;
+                match crate::remote_ssh::parse_ssh_workspace_spec(&v) {
+                    Ok(target) => flags.ssh_workspace = Some(target.display_uri),
+                    Err(e) => return ParseResult::Error(format!("invalid --mount SSH target: {e}")),
                 }
             }
             "--ssh" => {
@@ -1816,5 +1849,30 @@ mod tests {
             matches!(r_mcp, ParseResult::DelegateTs { .. }),
             "expected mcp delegate, got {r_mcp:?}"
         );
+    }
+
+    #[test]
+    fn parses_ssh_mount_and_scp_targets() {
+        match parse_args(&args(&["--mount", "ops@prod-01:/etc/nginx"]), true, "/ws") {
+            ParseResult::Run(f) => {
+                assert!(f.ssh_mount);
+                assert_eq!(
+                    f.ssh_workspace.as_deref(),
+                    Some("ssh://ops@prod-01/etc/nginx")
+                );
+            }
+            other => panic!("expected Run, got {other:?}"),
+        }
+
+        match parse_args(&args(&["--ssh", "ssh://prod-alias/srv/app", "--mount"]), true, "/ws") {
+            ParseResult::Run(f) => {
+                assert!(f.ssh_mount);
+                assert_eq!(
+                    f.ssh_workspace.as_deref(),
+                    Some("ssh://prod-alias/srv/app")
+                );
+            }
+            other => panic!("expected Run, got {other:?}"),
+        }
     }
 }

@@ -688,7 +688,21 @@ pub fn run_tui_sync(workspace: &Path, flags: &Flags) -> i32 {
         auto_approve,
     ));
     if let Some(ref ssh_spec) = flags.ssh_workspace {
-        if let Ok(target) = crate::remote_ssh::parse_ssh_workspace_spec(ssh_spec) {
+        if let Ok(mut target) = crate::remote_ssh::parse_ssh_workspace_spec(ssh_spec) {
+            target.control_path = flags.ssh_control_path.as_ref().map(PathBuf::from);
+            target.mount_point = flags.ssh_mount_point.as_ref().map(PathBuf::from);
+            let mode_note = if let Some(ref mp) = target.mount_point {
+                format!(
+                    "mounted locally via sshfs at {} (file tools operate directly on the mount; run_terminal_cmd executes on the remote server)",
+                    mp.display()
+                )
+            } else {
+                "connected over SSH transport".to_string()
+            };
+            ctx.append_system_instruction(&format!(
+                "Remote SSH workspace active: {} (remote path: {}; {mode_note})",
+                target.display_uri, target.remote_path
+            ));
             ctx.ssh_target = Some(target);
         }
     }
@@ -729,23 +743,30 @@ pub fn run_tui_sync(workspace: &Path, flags: &Flags) -> i32 {
         });
     if let Some(raw_ssh) = ssh_spec_raw {
         match crate::remote_ssh::parse_ssh_workspace_spec(&raw_ssh) {
-            Ok(spec) => {
-                ctx.ssh_target = Some(spec.clone());
+            Ok(mut spec) => {
+                spec.control_path = flags.ssh_control_path.as_ref().map(PathBuf::from);
+                spec.mount_point = flags.ssh_mount_point.as_ref().map(PathBuf::from);
                 match crate::remote_ssh::probe_ssh_connection(&spec) {
                     Ok(metrics) => {
-                        if !metrics.connected {
+                        if metrics.connected {
+                            ctx.ssh_target = Some(spec.clone());
+                        } else {
+                            // Never pretend to be connected when SSH probe fails.
+                            ctx.ssh_target = None;
                             state.attention_reason =
                                 metrics.last_error.clone().or(Some("SSH unreachable".into()));
                         }
                         state.ssh_info = Some(metrics);
                     }
                     Err(dep) => {
+                        ctx.ssh_target = None;
                         state.attention_reason =
                             Some(crate::remote_ssh::format_dependency_error_message(&dep));
                     }
                 }
             }
             Err(e) => {
+                ctx.ssh_target = None;
                 state.attention_reason = Some(format!("Invalid SSH workspace: {e}"));
             }
         }
@@ -1326,7 +1347,21 @@ pub fn run_repl_sync(workspace: &Path, flags: &Flags) -> i32 {
         auto_approve,
     ));
     if let Some(ref ssh_spec) = flags.ssh_workspace {
-        if let Ok(target) = crate::remote_ssh::parse_ssh_workspace_spec(ssh_spec) {
+        if let Ok(mut target) = crate::remote_ssh::parse_ssh_workspace_spec(ssh_spec) {
+            target.control_path = flags.ssh_control_path.as_ref().map(PathBuf::from);
+            target.mount_point = flags.ssh_mount_point.as_ref().map(PathBuf::from);
+            let mode_note = if let Some(ref mp) = target.mount_point {
+                format!(
+                    "mounted locally via sshfs at {} (file tools operate directly on the mount; run_terminal_cmd executes on the remote server)",
+                    mp.display()
+                )
+            } else {
+                "connected over SSH transport".to_string()
+            };
+            ctx.append_system_instruction(&format!(
+                "Remote SSH workspace active: {} (remote path: {}; {mode_note})",
+                target.display_uri, target.remote_path
+            ));
             ctx.ssh_target = Some(target);
         }
     }
