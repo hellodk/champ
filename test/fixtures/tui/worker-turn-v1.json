@@ -1,0 +1,66 @@
+{
+  "id": "worker-turn-v1",
+  "description": "Minimal supervised turn: streaming delta, read_file tool card, success completion. Shared by Ratatui harness and JSONL contract tests (TS sunset plan T.2).",
+  "jsonl": [
+    {
+      "type": "session.started",
+      "workspace": "/tmp/champ-fixture-ws",
+      "sessionId": "sess-fixture-1",
+      "model": "llama3.2",
+      "mode": "agent"
+    },
+    {
+      "type": "message.delta",
+      "text": "Checking README"
+    },
+    {
+      "type": "tool.started",
+      "id": "tool-read-1",
+      "name": "read_file",
+      "arguments": { "path": "README.md" }
+    },
+    {
+      "type": "tool.completed",
+      "id": "tool-read-1",
+      "name": "read_file",
+      "output": "ok"
+    },
+    {
+      "type": "message.completed",
+      "text": "Done reviewing README.",
+      "status": "success"
+    },
+    {
+      "type": "session.completed",
+      "status": "success"
+    }
+  ],
+  "worker": [
+    { "type": "delta", "text": "Checking README" },
+    {
+      "type": "tool_start",
+      "id": "tool-read-1",
+      "name": "read_file",
+      "summary": "README.md",
+      "path": null
+    },
+    {
+      "type": "tool_result",
+      "id": "tool-read-1",
+      "name": "read_file",
+      "ok": true,
+      "summary": "ok"
+    },
+    {
+      "type": "turn_finished",
+      "ok": true,
+      "cancelled": false,
+      "message": "Done reviewing README."
+    }
+  ],
+  "render_assertions": {
+    "width": 88,
+    "height": 26,
+    "contains": ["Checking README", "read_file", "Done reviewing README."]
+  }
+}
