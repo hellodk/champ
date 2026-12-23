@@ -139,13 +139,17 @@ fn should_skip_keyword_dir(path: &Path, workspace: &Path) -> bool {
     let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
         return false;
     };
-    matches!(
-        name,
-        ".git" | "node_modules" | ".worktrees" | "target" | "dist" | ".next" | "__pycache__"
-    )
+    crate::agent::tools::is_ignored_dir_name(name)
 }
 
 fn should_skip_keyword_file(path: &Path, workspace: &Path) -> bool {
+    if path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .is_some_and(crate::agent::tools::is_ignored_artifact_file_name)
+    {
+        return true;
+    }
     let Ok(rel) = path.strip_prefix(workspace) else {
         return false;
     };

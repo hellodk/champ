@@ -1108,6 +1108,13 @@ fn draw_overlay_modal(f: &mut Frame, state: &mut TuiState, compact: bool, area: 
             let caret = blink_caret(state.tick);
             match &ob.step {
                 super::state::OnboardingStep::EnterUrl => {
+                    let cur = ob.url_cursor.min(ob.url_input.len());
+                    let cur = if ob.url_input.is_char_boundary(cur) {
+                        cur
+                    } else {
+                        ob.url_input.len()
+                    };
+                    let (before, after) = ob.url_input.split_at(cur);
                     let mut lines = vec![
                         Line::from(Span::styled(
                             "Step 1/3 — Endpoint URL",
@@ -1123,8 +1130,9 @@ fn draw_overlay_modal(f: &mut Frame, state: &mut TuiState, compact: bool, area: 
                                 "> ",
                                 Style::default().fg(t.accent()).add_modifier(Modifier::BOLD),
                             ),
-                            Span::styled(ob.url_input.clone(), Style::default().fg(t.fg())),
+                            Span::styled(before.to_string(), Style::default().fg(t.fg())),
                             Span::styled(caret, Style::default().fg(t.accent())),
+                            Span::styled(after.to_string(), Style::default().fg(t.fg())),
                         ]),
                     ];
                     if let Some(banner) = &ob.error_banner {
@@ -1143,7 +1151,7 @@ fn draw_overlay_modal(f: &mut Frame, state: &mut TuiState, compact: bool, area: 
                     if inner.width > 2 && inner.height > 3 {
                         let cx = inner
                             .x
-                            .saturating_add(2 + Line::raw(ob.url_input.as_str()).width() as u16)
+                            .saturating_add(2 + Line::raw(before).width() as u16)
                             .min(inner.right().saturating_sub(1));
                         let cy = inner.y.saturating_add(3).min(inner.bottom().saturating_sub(1));
                         f.set_cursor_position((cx, cy));
@@ -1172,28 +1180,43 @@ fn draw_overlay_modal(f: &mut Frame, state: &mut TuiState, compact: bool, area: 
                     protocol,
                     error,
                 } => {
-                    let displayed_auth = if ob.auth_input.trim_start().starts_with("env:") {
-                        ob.auth_input.clone()
-                    } else if ob.auth_input.is_empty() {
-                        format!("({})", ob.auth_env_hint)
+                    let cur = ob.auth_cursor.min(ob.auth_input.len());
+                    let cur = if ob.auth_input.is_char_boundary(cur) {
+                        cur
                     } else {
-                        "•".repeat(ob.auth_input.chars().count())
+                        ob.auth_input.len()
                     };
                     let mut input_spans = vec![Span::styled(
                         "> ",
                         Style::default().fg(t.accent()).add_modifier(Modifier::BOLD),
                     )];
-                    if ob.auth_input.is_empty() {
+                    let typed_w: u16 = if ob.auth_input.is_empty() {
                         input_spans.push(Span::styled(caret, Style::default().fg(t.accent())));
                         input_spans.push(Span::styled(
-                            displayed_auth.clone(),
+                            format!("({})", ob.auth_env_hint),
                             Style::default().fg(t.muted()),
                         ));
-                    } else {
-                        input_spans
-                            .push(Span::styled(displayed_auth.clone(), Style::default().fg(t.fg())));
+                        0
+                    } else if ob.auth_input.trim_start().starts_with("env:") {
+                        let (before, after) = ob.auth_input.split_at(cur);
+                        input_spans.push(Span::styled(before.to_string(), Style::default().fg(t.fg())));
                         input_spans.push(Span::styled(caret, Style::default().fg(t.accent())));
-                    }
+                        input_spans.push(Span::styled(after.to_string(), Style::default().fg(t.fg())));
+                        Line::raw(before).width() as u16
+                    } else {
+                        let before_n = ob.auth_input[..cur].chars().count();
+                        let after_n = ob.auth_input[cur..].chars().count();
+                        input_spans.push(Span::styled(
+                            "•".repeat(before_n),
+                            Style::default().fg(t.fg()),
+                        ));
+                        input_spans.push(Span::styled(caret, Style::default().fg(t.accent())));
+                        input_spans.push(Span::styled(
+                            "•".repeat(after_n),
+                            Style::default().fg(t.fg()),
+                        ));
+                        before_n as u16
+                    };
                     let mut lines = vec![
                         Line::from(Span::styled(
                             format!("Step 2/3 — Authentication ({protocol} · {url})"),
@@ -1227,11 +1250,6 @@ fn draw_overlay_modal(f: &mut Frame, state: &mut TuiState, compact: bool, area: 
                         inner,
                     );
                     if inner.width > 2 && inner.height > 3 {
-                        let typed_w = if ob.auth_input.is_empty() {
-                            0
-                        } else {
-                            Line::raw(displayed_auth.as_str()).width() as u16
-                        };
                         let cx = inner
                             .x
                             .saturating_add(2 + typed_w)

@@ -12,13 +12,19 @@ describe("consolidated README user guide & docs consistency (#441)", () => {
     for (const needle of [
       "## How Champ compares",
       "## Who should use Champ",
+      "## Engineering roadmap",
       "Migration from champ-ts",
       "v3.0.0",
       "champ index --rebuild",
+      "github.com/hellodk/champ/issues/525",
+      "github.com/hellodk/champ/issues/528",
+      "docs/IMPLEMENTATION_PLAN.md",
+      "create-ts-sunset-roadmap-github-issues.sh",
     ]) {
       expect(readme).toContain(needle);
     }
     expect(readme).not.toMatch(/rebuild via champ-ts/i);
+    expect(readme).not.toMatch(/\b(Claude Code|Cline|Aider|OpenCode)\b/);
   });
 
   it("README covers all required sections and native commands", () => {

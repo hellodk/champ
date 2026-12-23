@@ -393,4 +393,196 @@ mod tests {
         );
         let _ = std::fs::remove_dir_all(&ws);
     }
+
+    #[tokio::test]
+    async fn onboarding_url_and_auth_support_arrow_key_cursor_editing_and_paste() {
+        use crate::tui::state::OnboardingStep;
+
+        let ws = std::env::temp_dir().join(format!("champ-tui-ob-cursor-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&ws);
+        std::fs::create_dir_all(&ws).unwrap();
+        let ep = crate::agent::llm::LlmEndpoint {
+            id: "ep".into(),
+            name: "Ollama".into(),
+            kind: ProviderKind::Ollama,
+            base_url: "http://127.0.0.1:11434".into(),
+            model: "llama3.2".into(),
+            api_key: None,
+            capabilities: detect_capabilities(ProviderKind::Ollama, "llama3.2", None),
+        };
+        let ctx = AgentRuntimeContext::new(&ws, ep, false, false).await;
+        let mut st = TuiState::new(&ws, &ctx, TuiTheme::Dark);
+        let (tx, _rx) = mpsc::channel();
+        let abort = Arc::new(AtomicBool::new(false));
+
+        // Start with "http://127.0.0.1:11434" (cursor at end = 22)
+        st.modal = OverlayModal::Onboarding(TuiState::fresh_onboarding_state());
+
+        // Move left 7 chars to land right after '1' in "127.0.0.1" (before ":11434" -> 6 chars + 1 = 7)
+        for _ in 0..6 {
+            st.handle_key(KeyEvent::from(KeyCode::Left), &tx, &abort);
+        }
+        // Backspace '1' and type '2' -> "http://127.0.0.2:11434"
+        st.handle_key(KeyEvent::from(KeyCode::Backspace), &tx, &abort);
+        st.handle_key(KeyEvent::from(KeyCode::Char('2')), &tx, &abort);
+        if let OverlayModal::Onboarding(ref ob) = st.modal {
+            assert_eq!(ob.url_input, "http://127.0.0.2:11434");
+        } else {
+            panic!("expected onboarding modal");
+        }
+
+        // Home + Delete removes 'h', then paste "h" restores it
+        st.handle_key(KeyEvent::from(KeyCode::Home), &tx, &abort);
+        st.handle_key(KeyEvent::from(KeyCode::Delete), &tx, &abort);
+        if let OverlayModal::Onboarding(ref ob) = st.modal {
+            assert_eq!(ob.url_input, "ttp://127.0.0.2:11434");
+            assert_eq!(ob.url_cursor, 0);
+        }
+        st.handle_paste("h");
+        st.handle_key(KeyEvent::from(KeyCode::End), &tx, &abort);
+        if let OverlayModal::Onboarding(ref ob) = st.modal {
+            assert_eq!(ob.url_input, "http://127.0.0.2:11434");
+            assert_eq!(ob.url_cursor, ob.url_input.len());
+        }
+
+        // Verify EnterAuth cursor editing too
+        let mut ob = TuiState::fresh_onboarding_state();
+        ob.step = OnboardingStep::EnterAuth {
+            url: "https://api.openai.com/v1".into(),
+            protocol: "openai-compatible".into(),
+            error: None,
+        };
+        st.modal = OverlayModal::Onboarding(ob);
+        st.handle_paste("env:OPENAI_KY");
+        st.handle_key(KeyEvent::from(KeyCode::Left), &tx, &abort);
+        st.handle_key(KeyEvent::from(KeyCode::Char('E')), &tx, &abort);
+        if let OverlayModal::Onboarding(ref ob) = st.modal {
+            assert_eq!(ob.auth_input, "env:OPENAI_KEY");
+        } else {
+            panic!("expected onboarding modal");
+        }
+
+        let _ = std::fs::remove_dir_all(&ws);
+    }
+
+    #[tokio::test]
+    async fn esc_closes_all_modals_and_onboarding_steps() {
+        use crate::tui::state::{EndpointModalMode, OnboardingStep};
+
+        let ws = std::env::temp_dir().join(format!("champ-tui-esc-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&ws);
+        std::fs::create_dir_all(&ws).unwrap();
+        let ep = crate::agent::llm::LlmEndpoint {
+            id: "ep".into(),
+            name: "Ollama".into(),
+            kind: ProviderKind::Ollama,
+            base_url: "http://127.0.0.1:11434".into(),
+            model: "llama3.2".into(),
+            api_key: None,
+            capabilities: detect_capabilities(ProviderKind::Ollama, "llama3.2", None),
+        };
+        let ctx = AgentRuntimeContext::new(&ws, ep, false, false).await;
+        let mut st = TuiState::new(&ws, &ctx, TuiTheme::Dark);
+        let (tx, _rx) = mpsc::channel();
+        let abort = Arc::new(AtomicBool::new(false));
+        let esc = KeyEvent::from(KeyCode::Esc);
+
+        // Onboarding: EnterUrl -> Esc closes
+        st.modal = OverlayModal::Onboarding(TuiState::fresh_onboarding_state());
+        st.handle_key(esc, &tx, &abort);
+        assert_eq!(st.modal, OverlayModal::None, "Esc must close Onboarding EnterUrl");
+
+        // Onboarding: Probing -> Esc closes
+        let mut ob = TuiState::fresh_onboarding_state();
+        ob.step = OnboardingStep::Probing {
+            url: "http://127.0.0.1:11434".into(),
+        };
+        st.modal = OverlayModal::Onboarding(ob);
+        st.handle_key(esc, &tx, &abort);
+        assert_eq!(st.modal, OverlayModal::None, "Esc must close Onboarding Probing");
+
+        // Onboarding: SelectModel -> Esc closes
+        let mut ob = TuiState::fresh_onboarding_state();
+        ob.step = OnboardingStep::SelectModel {
+            url: "http://127.0.0.1:11434".into(),
+            protocol: "ollama".into(),
+            endpoint_name: "Ollama".into(),
+            models: Vec::new(),
+            classified_models: Vec::new(),
+            cursor: 0,
+        };
+        st.modal = OverlayModal::Onboarding(ob);
+        st.handle_key(esc, &tx, &abort);
+        assert_eq!(st.modal, OverlayModal::None, "Esc must close Onboarding SelectModel");
+
+        // Onboarding: Saving -> Esc closes
+        let mut ob = TuiState::fresh_onboarding_state();
+        ob.step = OnboardingStep::Saving;
+        st.modal = OverlayModal::Onboarding(ob);
+        st.handle_key(esc, &tx, &abort);
+        assert_eq!(st.modal, OverlayModal::None, "Esc must close Onboarding Saving");
+
+        // Onboarding: EnterAuth -> first Esc goes back to EnterUrl, second Esc closes
+        let mut ob = TuiState::fresh_onboarding_state();
+        ob.step = OnboardingStep::EnterAuth {
+            url: "https://api.openai.com/v1".into(),
+            protocol: "openai-compatible".into(),
+            error: None,
+        };
+        st.modal = OverlayModal::Onboarding(ob);
+        st.handle_key(esc, &tx, &abort);
+        assert!(
+            matches!(
+                st.modal,
+                OverlayModal::Onboarding(ref s) if matches!(s.step, OnboardingStep::EnterUrl)
+            ),
+            "Esc in EnterAuth should return to EnterUrl"
+        );
+        st.handle_key(esc, &tx, &abort);
+        assert_eq!(st.modal, OverlayModal::None, "Second Esc should close Onboarding");
+
+        // All single-step OverlayModal variants
+        let single_step_modals = vec![
+            OverlayModal::ModelPicker {
+                cursor: 0,
+                filter: String::new(),
+            },
+            OverlayModal::ActionPalette {
+                cursor: 0,
+                filter: String::new(),
+            },
+            OverlayModal::Endpoints(Box::new(EndpointModalMode::List { cursor: 0 })),
+            OverlayModal::Settings { cursor: 0 },
+            OverlayModal::Sessions { cursor: 0 },
+            OverlayModal::Jobs { cursor: 0 },
+            OverlayModal::Doctor,
+            OverlayModal::Audit,
+            OverlayModal::Logs,
+            OverlayModal::Policy,
+            OverlayModal::RoutingExplain,
+            OverlayModal::Integrations,
+            OverlayModal::Plan,
+            OverlayModal::Details,
+            OverlayModal::KeybindingsHelp,
+        ];
+        for modal in single_step_modals {
+            st.modal = modal.clone();
+            st.handle_key(esc, &tx, &abort);
+            assert_eq!(st.modal, OverlayModal::None, "Esc must close {modal:?}");
+        }
+
+        // KeybindingsHelp + show_keybindings together
+        st.show_keybindings = true;
+        st.modal = OverlayModal::KeybindingsHelp;
+        st.handle_key(esc, &tx, &abort);
+        assert!(!st.show_keybindings);
+        assert_eq!(st.modal, OverlayModal::None);
+
+        // KeybindingsHelp closed via '?'
+        st.modal = OverlayModal::KeybindingsHelp;
+        st.handle_key(KeyEvent::from(KeyCode::Char('?')), &tx, &abort);
+        assert_eq!(st.modal, OverlayModal::None);
+
+        let _ = std::fs::remove_dir_all(&ws);
+    }
 }

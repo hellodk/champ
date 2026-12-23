@@ -35,22 +35,24 @@ describe("vendor-neutral browser packaging", () => {
     expect(ignore).toContain("no browser runtime");
   });
 
-  it("runs E2E tests across all CI platforms without provisioning Chromium", () => {
+  it("runs E2E tests on routine CI platforms without provisioning Chromium", () => {
     const ci = fs.readFileSync(".github/workflows/ci.yml", "utf8");
     const e2e = ci.slice(ci.indexOf("e2e-tests:"), ci.indexOf("e2e-status:"));
-    expect(e2e).toContain("ubuntu-latest");
-    expect(e2e).toContain("macos-latest");
-    expect(e2e).toContain("windows-latest");
+    expect(e2e).toContain("fromJSON(needs.changes.outputs.matrix_os)");
+    expect(ci).toContain('matrix_os=["ubuntu-latest","windows-latest"]');
     expect(e2e).not.toContain("playwright install");
+    expect(ci).toContain("name: E2E tests (macOS)");
+    const nightly = fs.readFileSync(".github/workflows/full-platform.yml", "utf8");
+    expect(nightly).toContain("macos-latest");
   });
 
-  it("keeps the required E2E check name while adding macOS coverage", () => {
+  it("keeps the required E2E check name while routing macOS through validation", () => {
     const ci = fs
       .readFileSync(".github/workflows/ci.yml", "utf8")
       .replace(/\r\n/g, "\n");
     expect(ci).toContain("name: E2E Tests\n");
     expect(ci).toMatch(
-      /e2e-status:\s*\n\s*name: E2E Tests\s*\n\s*needs: e2e-tests/,
+      /e2e-status:\s*\n\s*name: E2E Tests\s*\n\s*needs: \[changes, e2e-tests, macos-validation\]/,
     );
   });
 });

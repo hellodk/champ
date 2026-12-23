@@ -187,7 +187,198 @@ pub fn detect_capabilities(
         }
     }
 
+    if let Ok(env_cw) = std::env::var("CHAMP_CONTEXT_WINDOW") {
+        if let Ok(parsed) = env_cw.trim().parse::<usize>() {
+            if parsed >= 1_024 {
+                caps.context_window = parsed;
+            }
+        }
+    }
+
     caps
+}
+
+/// Returns true if the user explicitly configured `contextWindow` for this endpoint/model
+/// in `providers.json` or via `CHAMP_CONTEXT_WINDOW`.
+pub fn has_explicit_context_window(endpoint_id: &str, model: &str) -> bool {
+    if std::env::var("CHAMP_CONTEXT_WINDOW")
+        .ok()
+        .and_then(|s| s.trim().parse::<usize>().ok())
+        .is_some_and(|n| n >= 1_024)
+    {
+        return true;
+    }
+    let Ok(reg) = read_providers_document() else {
+        return false;
+    };
+    let Some(eps) = reg.get("endpoints").and_then(|v| v.as_array()) else {
+        return false;
+    };
+    let Some(ep) = eps
+        .iter()
+        .find(|e| e.get("id").and_then(|v| v.as_str()) == Some(endpoint_id))
+    else {
+        return false;
+    };
+    if ep.get("contextWindow").and_then(|v| v.as_u64()).is_some() {
+        return true;
+    }
+    ep.get("models")
+        .and_then(|v| v.as_array())
+        .and_then(|arr| arr.iter().find(|m| m.get("id").and_then(|s| s.as_str()) == Some(model)))
+        .and_then(|entry| entry.get("contextWindow"))
+        .and_then(|v| v.as_u64())
+        .is_some()
+}
+
+pub(crate) fn parse_ollama_num_ctx_param(parameters: &str) -> Option<usize> {
+    for line in parameters.lines() {
+        let mut parts = line.split_whitespace();
+        if parts.next() == Some("num_ctx") {
+            if let Some(val) = parts.next().and_then(|s| s.parse::<usize>().ok()) {
+                if val >= 1_024 {
+                    return Some(val);
+                }
+            }
+        }
+    }
+    None
+}
+
+pub(crate) fn parse_ollama_ps_context(body: &Value, model: &str) -> Option<usize> {
+    let models = body.get("models").and_then(|v| v.as_array())?;
+    let target = model.trim().to_ascii_lowercase();
+    for entry in models {
+        let name = entry
+            .get("name")
+            .or_else(|| entry.get("model"))
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .trim()
+            .to_ascii_lowercase();
+        if name == target || name.starts_with(&format!("{target}:")) {
+            if let Some(ctx) = entry.get("context_length").and_then(|v| v.as_u64()) {
+                if ctx >= 1_024 {
+                    return Some(ctx as usize);
+                }
+            }
+        }
+    }
+    None
+}
+
+pub(crate) fn parse_ollama_show_context(body: &Value) -> Option<usize> {
+    if let Some(params) = body.get("parameters").and_then(|v| v.as_str()) {
+        if let Some(num_ctx) = parse_ollama_num_ctx_param(params) {
+            return Some(num_ctx);
+        }
+    }
+    if let Some(info) = body.get("model_info").and_then(|v| v.as_object()) {
+        for (k, v) in info {
+            if k.ends_with(".context_length") || k == "context_length" {
+                if let Some(ctx) = v.as_u64() {
+                    if ctx >= 1_024 {
+                        return Some(ctx as usize);
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
+pub(crate) fn parse_openai_models_context(body: &Value, model: &str) -> Option<usize> {
+    let data = body.get("data").and_then(|v| v.as_array())?;
+    let target = model.trim().to_ascii_lowercase();
+    for entry in data {
+        let id = entry
+            .get("id")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .trim()
+            .to_ascii_lowercase();
+        if id != target {
+            continue;
+        }
+        for key in ["max_model_len", "context_length", "context_window", "max_input_tokens"] {
+            if let Some(ctx) = entry.get(key).and_then(|v| v.as_u64()) {
+                if ctx >= 1_024 {
+                    return Some(ctx as usize);
+                }
+            }
+        }
+    }
+    None
+}
+
+/// Best-effort, fast-timeout runtime probe for the active context window on local /
+/// OpenAI-compatible servers. Explicit configuration (`CHAMP_CONTEXT_WINDOW` or
+/// `providers.json` `contextWindow`) always takes precedence.
+pub async fn probe_effective_context_window(ep: &LlmEndpoint) -> Option<usize> {
+    if has_explicit_context_window(&ep.id, &ep.model) {
+        return None;
+    }
+    if !matches!(
+        ep.kind,
+        ProviderKind::Ollama
+            | ProviderKind::LlamaCpp
+            | ProviderKind::Vllm
+            | ProviderKind::OpenAiCompatible
+    ) {
+        return None;
+    }
+    let client = reqwest::Client::builder()
+        .connect_timeout(std::time::Duration::from_millis(800))
+        .timeout(std::time::Duration::from_millis(1500))
+        .build()
+        .ok()?;
+    let base = ep.base_url.trim_end_matches('/');
+    match ep.kind {
+        ProviderKind::Ollama => {
+            if let Ok(resp) = client.get(format!("{base}/api/ps")).send().await {
+                if resp.status().is_success() {
+                    if let Ok(body) = resp.json::<Value>().await {
+                        if let Some(ctx) = parse_ollama_ps_context(&body, &ep.model) {
+                            return Some(ctx);
+                        }
+                    }
+                }
+            }
+            if let Ok(resp) = client
+                .post(format!("{base}/api/show"))
+                .json(&serde_json::json!({ "name": ep.model }))
+                .send()
+                .await
+            {
+                if resp.status().is_success() {
+                    if let Ok(body) = resp.json::<Value>().await {
+                        return parse_ollama_show_context(&body);
+                    }
+                }
+            }
+            None
+        }
+        ProviderKind::LlamaCpp | ProviderKind::Vllm | ProviderKind::OpenAiCompatible => {
+            let url = if base.ends_with("/v1") {
+                format!("{base}/models")
+            } else {
+                format!("{base}/v1/models")
+            };
+            let mut req = client.get(&url);
+            if let Some(key) = &ep.api_key {
+                if !key.is_empty() {
+                    req = req.bearer_auth(key);
+                }
+            }
+            let resp = req.send().await.ok()?;
+            if !resp.status().is_success() {
+                return None;
+            }
+            let body = resp.json::<Value>().await.ok()?;
+            parse_openai_models_context(&body, &ep.model)
+        }
+        _ => None,
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -1082,5 +1273,35 @@ mod tests {
         assert_eq!(switched.kind, ProviderKind::Anthropic);
         assert_eq!(switched.model, "claude-3-7-sonnet-latest");
         assert_eq!(switched.base_url, "https://api.anthropic.com");
+    }
+
+    #[test]
+    fn runtime_context_parsers_extract_ollama_and_openai_limits() {
+        let ps = serde_json::json!({
+            "models": [
+                { "name": "qwen3:9b", "context_length": 16384 }
+            ]
+        });
+        assert_eq!(parse_ollama_ps_context(&ps, "qwen3:9b"), Some(16_384));
+        assert_eq!(parse_ollama_ps_context(&ps, "other"), None);
+
+        let show_with_param = serde_json::json!({
+            "parameters": "temperature 0.7\nnum_ctx 8192\n",
+            "model_info": { "qwen2.context_length": 131072 }
+        });
+        // Explicit num_ctx parameter takes precedence over nominal model_info context_length.
+        assert_eq!(parse_ollama_show_context(&show_with_param), Some(8_192));
+
+        let show_model_info_only = serde_json::json!({
+            "model_info": { "llama.context_length": 32768 }
+        });
+        assert_eq!(parse_ollama_show_context(&show_model_info_only), Some(32_768));
+
+        let oai_models = serde_json::json!({
+            "data": [
+                { "id": "qwen-9b", "max_model_len": 24576 }
+            ]
+        });
+        assert_eq!(parse_openai_models_context(&oai_models, "qwen-9b"), Some(24_576));
     }
 }
