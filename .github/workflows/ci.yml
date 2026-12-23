@@ -5,6 +5,12 @@ on:
     branches: [master]
   pull_request:
     branches: [master]
+  workflow_dispatch:
+    inputs:
+      full_platform:
+        description: Run macOS validation on this workflow run
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -22,6 +28,8 @@ jobs:
     outputs:
       ts: ${{ steps.resolve.outputs.ts }}
       rust: ${{ steps.resolve.outputs.rust }}
+      matrix_os: ${{ steps.resolve.outputs.matrix_os }}
+      full_platform: ${{ steps.resolve.outputs.full_platform }}
     steps:
       - uses: actions/checkout@v7
       - name: Filter changed paths
@@ -53,8 +61,13 @@ jobs:
               - 'cli-rs/**'
               - 'scripts/package-rust-release.sh'
               - '.github/workflows/ci.yml'
+              - '.github/workflows/full-platform.yml'
       - name: Resolve effective flags
         id: resolve
+        env:
+          HEAD_REF: ${{ github.head_ref }}
+          PR_LABELS: ${{ join(github.event.pull_request.labels.*.name, ',') }}
+          DISPATCH_FULL: ${{ github.event_name == 'workflow_dispatch' && inputs.full_platform && 'true' || 'false' }}
         run: |
           if [[ "${{ github.event_name }}" == "push" ]]; then
             echo "ts=true" >> "$GITHUB_OUTPUT"
@@ -63,6 +76,23 @@ jobs:
             echo "ts=${{ steps.filter.outputs.ts }}" >> "$GITHUB_OUTPUT"
             echo "rust=${{ steps.filter.outputs.rust }}" >> "$GITHUB_OUTPUT"
           fi
+
+          # Routine validation is Linux + Windows only. macOS runs in macos-validation
+          # when full_platform is enabled (release PRs, label, or manual dispatch).
+          echo 'matrix_os=["ubuntu-latest","windows-latest"]' >> "$GITHUB_OUTPUT"
+
+          full_platform=false
+          if [[ "${{ github.event_name }}" == "pull_request" ]]; then
+            if [[ "$HEAD_REF" == release/v* ]]; then
+              full_platform=true
+            fi
+            if [[ ",${PR_LABELS}," == *",ci:full-platform,"* ]]; then
+              full_platform=true
+            fi
+          elif [[ "$DISPATCH_FULL" == "true" ]]; then
+            full_platform=true
+          fi
+          echo "full_platform=${full_platform}" >> "$GITHUB_OUTPUT"
 
   lint:
     name: Lint
@@ -100,7 +130,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-latest, windows-latest]
+        os: ${{ fromJSON(needs.changes.outputs.matrix_os) }}
     steps:
       - uses: actions/checkout@v7
       - uses: ./.github/actions/setup-node-pnpm
@@ -146,7 +176,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-latest, windows-latest]
+        os: ${{ fromJSON(needs.changes.outputs.matrix_os) }}
     steps:
       - uses: actions/checkout@v7
       - uses: ./.github/actions/setup-node-pnpm
@@ -157,7 +187,7 @@ jobs:
   # fails.
   e2e-status:
     name: E2E Tests
-    needs: e2e-tests
+    needs: [changes, e2e-tests, macos-validation]
     if: always() && !cancelled()
     runs-on: ubuntu-latest
     timeout-minutes: 5
@@ -168,6 +198,13 @@ jobs:
           if [[ "$result" != "success" && "$result" != "skipped" ]]; then
             echo "one or more E2E matrix jobs failed (result=${result})"
             exit 1
+          fi
+          if [[ "${{ needs.changes.outputs.ts }}" == "true" && "${{ needs.changes.outputs.full_platform }}" == "true" ]]; then
+            macos_result="${{ needs.macos-validation.result }}"
+            if [[ "$macos_result" != "success" ]]; then
+              echo "macOS E2E validation failed (macos-validation result=${macos_result})"
+              exit 1
+            fi
           fi
 
   supply-chain:
@@ -195,7 +232,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-latest, windows-latest]
+        os: ${{ fromJSON(needs.changes.outputs.matrix_os) }}
     steps:
       - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
@@ -220,7 +257,7 @@ jobs:
 
   rust-cli-status:
     name: Rust CLI
-    needs: rust-cli-tests
+    needs: [changes, rust-cli-tests, macos-validation]
     if: always() && !cancelled()
     runs-on: ubuntu-latest
     timeout-minutes: 5
@@ -231,6 +268,74 @@ jobs:
           if [[ "$result" != "success" && "$result" != "skipped" ]]; then
             echo "one or more Rust CLI matrix jobs failed (result=${result})"
             exit 1
+          fi
+          if [[ "${{ needs.changes.outputs.rust }}" == "true" && "${{ needs.changes.outputs.full_platform }}" == "true" ]]; then
+            macos_result="${{ needs.macos-validation.result }}"
+            if [[ "$macos_result" != "success" ]]; then
+              echo "macOS Rust CLI validation failed (macos-validation result=${macos_result})"
+              exit 1
+            fi
+          fi
+
+  # One macOS runner runs TS unit/E2E and Rust CLI sequentially for full-platform
+  # validation (release PRs, ci:full-platform label, or workflow_dispatch).
+  macos-validation:
+    name: macOS validation
+    needs: changes
+    if: |
+      needs.changes.outputs.full_platform == 'true' &&
+      (needs.changes.outputs.ts == 'true' || needs.changes.outputs.rust == 'true')
+    runs-on: macos-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v7
+      - uses: ./.github/actions/setup-node-pnpm
+      - name: Unit tests (macOS)
+        if: needs.changes.outputs.ts == 'true' || needs.changes.outputs.rust == 'true'
+        run: |
+          pnpm run build:webview
+          pnpm run test:unit
+      - name: E2E tests (macOS)
+        if: needs.changes.outputs.ts == 'true'
+        run: pnpm run test:e2e
+      - uses: dtolnay/rust-toolchain@stable
+        if: needs.changes.outputs.rust == 'true'
+      - uses: Swatinem/rust-cache@v2
+        if: needs.changes.outputs.rust == 'true'
+        with:
+          workspaces: cli-rs
+      - name: Rust CLI tests (macOS)
+        if: needs.changes.outputs.rust == 'true'
+        env:
+          RUSTFLAGS: "-D warnings"
+        run: cargo test --manifest-path cli-rs/Cargo.toml -- --test-threads=1
+
+  unit-tests-status:
+    name: Unit Tests
+    needs: [changes, unit-tests, macos-validation]
+    if: always() && !cancelled()
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Check matrix result
+        run: |
+          result="${{ needs['unit-tests'].result }}"
+          if [[ "$result" != "success" && "$result" != "skipped" ]]; then
+            echo "one or more Unit Tests matrix jobs failed (result=${result})"
+            exit 1
+          fi
+          run_macos=false
+          if [[ "${{ needs.changes.outputs.full_platform }}" == "true" ]]; then
+            if [[ "${{ needs.changes.outputs.ts }}" == "true" || "${{ needs.changes.outputs.rust }}" == "true" ]]; then
+              run_macos=true
+            fi
+          fi
+          if [[ "$run_macos" == "true" ]]; then
+            macos_result="${{ needs.macos-validation.result }}"
+            if [[ "$macos_result" != "success" ]]; then
+              echo "macOS unit validation failed (macos-validation result=${macos_result})"
+              exit 1
+            fi
           fi
 
   terminal-daily-driver:
