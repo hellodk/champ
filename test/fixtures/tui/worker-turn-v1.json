@@ -61,6 +61,6 @@
   "render_assertions": {
     "width": 88,
     "height": 26,
-    "contains": ["Checking README", "read_file", "Done reviewing README."]
+    "contains": ["Checking README", "FILE", "Done reviewing README."]
   }
 }

@@ -1,27 +1,31 @@
 #![cfg(feature = "tui")]
 
-//! Replays `test/fixtures/tui/worker-turn-v1.json` on Ratatui `TestBackend` (plan T.2).
+//! Replays `test/fixtures/tui/worker-*.json` on Ratatui `TestBackend` (plan T.2 / T.3).
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::sync::mpsc;
 
 use champ_cli_rs::agent::llm::LlmEndpoint;
 use champ_cli_rs::agent::providers::{detect_capabilities, ProviderKind};
+use champ_cli_rs::agent::tool_preview::{ApprovalRequest, ToolPreview};
 use champ_cli_rs::agent::AgentRuntimeContext;
 use champ_cli_rs::tui::render::draw_ui;
-use champ_cli_rs::tui::state::{TuiState, TuiTheme, WorkerEvent};
+use champ_cli_rs::tui::state::{OverlayModal, TuiState, TuiTheme, WorkerEvent};
 use ratatui::backend::TestBackend;
 use ratatui::Terminal;
 use serde::Deserialize;
 use serde_json::Value;
 
-fn fixture_path() -> PathBuf {
-    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../test/fixtures/tui/worker-turn-v1.json")
+fn fixtures_dir() -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../test/fixtures/tui")
 }
 
 #[derive(Debug, Deserialize)]
 struct RenderAssertions {
     width: u16,
     height: u16,
+    #[serde(default)]
+    mode_label: Option<String>,
     contains: Vec<String>,
 }
 
@@ -50,7 +54,9 @@ async fn make_state(ws: &std::path::Path) -> TuiState {
         capabilities: detect_capabilities(ProviderKind::Ollama, "llama3.2", None),
     };
     let ctx = AgentRuntimeContext::new(ws, ep, false, false).await;
-    TuiState::new(ws, &ctx, TuiTheme::Dark)
+    let mut st = TuiState::new(ws, &ctx, TuiTheme::Dark);
+    st.modal = OverlayModal::None;
+    st
 }
 
 fn buffer_text(term: &Terminal<TestBackend>) -> String {
@@ -81,6 +87,25 @@ fn worker_event_from_value(v: &Value) -> WorkerEvent {
             ok: v["ok"].as_bool().unwrap_or(false),
             summary: v["summary"].as_str().unwrap_or("").to_string(),
         },
+        "approval_request" => {
+            let args = v.get("args").cloned().unwrap_or_else(|| Value::Object(Default::default()));
+            let preview: Option<ToolPreview> = v
+                .get("preview")
+                .and_then(|p| serde_json::from_value(p.clone()).ok());
+            let policy = v["policy_reason"]
+                .as_str()
+                .unwrap_or("supervised policy requires confirmation");
+            let (tx, _rx) = mpsc::channel();
+            WorkerEvent::ApprovalRequest {
+                request: ApprovalRequest::new(
+                    v["tool_name"].as_str().unwrap_or("tool"),
+                    &args,
+                    policy,
+                    preview,
+                ),
+                reply: tx,
+            }
+        }
         "turn_finished" => WorkerEvent::TurnFinished {
             ok: v["ok"].as_bool().unwrap_or(true),
             cancelled: v["cancelled"].as_bool().unwrap_or(false),
@@ -96,14 +121,15 @@ fn worker_event_from_value(v: &Value) -> WorkerEvent {
     }
 }
 
-#[tokio::test]
-async fn replays_worker_turn_v1_fixture_on_ratatui() {
-    let raw = std::fs::read_to_string(fixture_path()).expect("worker-turn-v1.json");
+async fn replay_fixture_file(path: &Path) {
+    let raw = std::fs::read_to_string(path).expect("read fixture");
     let fx: WorkerTurnFixture = serde_json::from_str(&raw).expect("parse fixture");
-    assert_eq!(fx.id, "worker-turn-v1");
 
-    let ws = temp_ws("worker-turn-v1");
+    let ws = temp_ws(&fx.id);
     let mut st = make_state(&ws).await;
+    if let Some(ref mode) = fx.render_assertions.mode_label {
+        st.mode_label = mode.clone();
+    }
     for ev in &fx.worker {
         st.apply_worker_event(worker_event_from_value(ev));
     }
@@ -119,9 +145,20 @@ async fn replays_worker_turn_v1_fixture_on_ratatui() {
     for needle in &fx.render_assertions.contains {
         assert!(
             frame.contains(needle),
-            "expected frame to contain {needle:?}\n--- frame ---\n{frame}"
+            "fixture {}: expected frame to contain {needle:?}\n--- frame ---\n{frame}",
+            fx.id
         );
     }
 
     let _ = std::fs::remove_dir_all(&ws);
+}
+
+#[tokio::test]
+async fn replays_worker_turn_v1_fixture_on_ratatui() {
+    replay_fixture_file(&fixtures_dir().join("worker-turn-v1.json")).await;
+}
+
+#[tokio::test]
+async fn replays_worker_approval_v1_fixture_on_ratatui() {
+    replay_fixture_file(&fixtures_dir().join("worker-approval-v1.json")).await;
 }
