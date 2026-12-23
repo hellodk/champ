@@ -83,13 +83,13 @@ the items whose acceptance criteria, CI checks, and manual QA (§5) are satisfie
 | [#525](https://github.com/hellodk/champ/issues/525) | `ts-cli-sunset-v3` | Remove `champ-ts`, Ink, `ts_delegate` in **v3.0.0** | **Open** — depends on #526 + #527 |
 | [#526](https://github.com/hellodk/champ/issues/526) | `ratatui-p0-parity` | Ratatui-only TUI: chat, approvals, sessions, models | **Open** |
 | [#527](https://github.com/hellodk/champ/issues/527) | `rust-zero-delegate` | Native hot paths; delete `ts_delegate` | **Partial** — `cli-rs/tests/zero_ts_delegate_gate.rs`, install deprecation (#524) |
-| [#528](https://github.com/hellodk/champ/issues/528) | `readme-ga-positioning` | README comparison, quickstart, sunset copy | **Done on `master`** (#524) — close after product sign-off |
+| [#528](https://github.com/hellodk/champ/issues/528) | `readme-ga-positioning` | README comparison, quickstart, sunset copy | **Closed** (#524 + readme-comprehensive tests) |
 
 ### 4.2 Workstream status
 
 | Workstream | Delivered (merged) | Outstanding |
 |------------|-------------------|-------------|
-| **W-GATE** — CI + release | #523/#524; **v2.22.1** ([#521](https://github.com/hellodk/champ/pull/521)); macOS-free PR CI ([#532](https://github.com/hellodk/champ/pull/532)); queued-runner skip ([#534](https://github.com/hellodk/champ/pull/534)) | Ship P0 release triples (linux-gnu, darwin arm/x64, windows-msvc) per plan §4 G.4 — matrix re-enabled in `release.yml` |
+| **W-GATE** — CI + release | **Done** — #523/#524/#521; #532 PR CI; #534 queued-runner skip + LSP; **G.4** P0 triples in `release.yml` + `install.sh` Windows/Git Bash detect; **v2.22.2** ([#533](https://github.com/hellodk/champ/pull/533)) | Post-release smoke (G.5): `install.sh` → `champ doctor` on each triple |
 | **W-RUST** — zero delegate | `zero_ts_delegate_gate.rs`; `test/integration/rust-no-ts-delegate.integration.test.ts`; `install.sh` Rust-default + deprecation stderr | Delete `ts_delegate` module (#527 / v3); browser/Playwright native path (#525) |
 | **W-RAT** — Ratatui P0 | Native TUI default in docs/README | Screen parity checklist (#526); Ink undocumented in primary flow |
 | **W-WV** — webview shrink | `main.js` line budget in `test/unit/webview/build-sync.test.ts` | Provider/message-routing extraction (plan §8 W-WV) |
@@ -105,5 +105,6 @@ the items whose acceptance criteria, CI checks, and manual QA (§5) are satisfie
 | [#524](https://github.com/hellodk/champ/pull/524) | README positioning; TS sunset install path; zero-delegate gates; `main.js` budget; related CLI-rs fixes |
 | [#532](https://github.com/hellodk/champ/pull/532) | PR CI without macOS runner dependency (`full-platform.yml` nightly) |
 | [#534](https://github.com/hellodk/champ/pull/534) | Skip matrix legs queued &gt;3m; release P0 triples; LSP integration test stabilization |
+| [#533](https://github.com/hellodk/champ/pull/533) | **v2.22.2** release (G.4 assets on tagged publish) |
 
 Close epics only when plan §14 definition-of-done boxes are satisfied and required CI is green on `master`.

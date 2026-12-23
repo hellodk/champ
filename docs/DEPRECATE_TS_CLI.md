@@ -104,4 +104,14 @@
 
 Phases 0–4 above are complete on `feat/rust-phase2`. Remaining north-star work (native index rebuild/watch, headless LSP, release matrix, TUI parity, PR merge/CI) is tracked in **[plans/RUST_CLI_POST_DEPRECATION_PLAN.md](plans/RUST_CLI_POST_DEPRECATION_PLAN.md)**.
 
-**Phase 5+ (removal):** Deprecation warnings, Ink retirement, and `champ-ts` / `ts_delegate` deletion for **v3.0.0** — sequenced in **[plans/TS_SUNSET_UX_README_PLAN.md](plans/TS_SUNSET_UX_README_PLAN.md)** with UX/readme work from the Dec 2026 production review.
+**Phase 5 — Removal (target v3.0.0)**
+
+| Step | Action | Status |
+|------|--------|--------|
+| 5.1 | `champ-ts` npm bin + `postinstall` deprecation notice | **Done** (v2.22.x) |
+| 5.2 | `install.sh` Rust-first; `CHAMP_INSTALL_TS=1` opt-in | **Done** |
+| 5.3 | Remove `ts_delegate` / `CHAMP_USE_TS_CLI` from `cli-rs` | Open ([#527](https://github.com/hellodk/champ/issues/527)) |
+| 5.4 | Retire Ink `src/tui/` from runtime; Ratatui-only default | Open ([#526](https://github.com/hellodk/champ/issues/526)) |
+| 5.5 | npm tarball extension-only or stop publishing global CLI | Open ([#525](https://github.com/hellodk/champ/issues/525)) |
+
+Sequencing: **[plans/TS_SUNSET_UX_README_PLAN.md](plans/TS_SUNSET_UX_README_PLAN.md)** §7–8 (W-RAT → W-RUST R.5 → W-NPM Phase B).
