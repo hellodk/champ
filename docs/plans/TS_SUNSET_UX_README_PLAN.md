@@ -22,7 +22,7 @@
 |---|------|-----------|
 | G1 | **Sunset `champ-ts` / `dist/cli.js` for end users** | Install docs and `install.sh` never imply Node for agent work; npm `champ-ts` binary **deprecated then removed**; `cli-rs/src/ts_delegate.rs` deleted |
 | G2 | **Address Dec 2026 UX / production findings** | Single default TUI (Ratatui), webview shell thinned, CLI↔IDE behavior documented and tested, CI green on all required platforms |
-| G3 | **README matches reality** | Rust-first quickstart, honest competitor positioning, sunset timeline, no stale “rebuild via champ-ts” strings |
+| G3 | **README matches reality** | Rust-first quickstart, honest category positioning (no third-party product names), sunset timeline, no stale “rebuild via champ-ts” strings |
 
 **Explicit scope split:**
 
@@ -194,7 +194,7 @@ Production UX milestone #364 closed; **line-count and manual QA debt remains**.
 
 | Section | Change |
 |---------|--------|
-| Opening | One-sentence positioning: **local-first, security-visible agent**; not a Claude Code/Cline clone |
+| Opening | One-sentence positioning: **local-first, security-visible agent**; self-hosted, not a drop-in clone of another vendor’s agent |
 | **Comparison** (new, short) | 5-row table: Terminal polish / IDE polish / Approvals / Local LLM / Complexity — honest scores (from review) |
 | **Install** | Rust-only path first; `champ-ts` moved to “Removed in v3” callout box during Phase B |
 | **Quickstart** | Exactly 3 steps: install → `champ setup` → `champ --tui` or VS Code VSIX |

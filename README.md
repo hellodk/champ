@@ -4,7 +4,7 @@
 [![License: MIT](https://img.shields.io/github/license/hellodk/champ)](LICENSE)
 [![Release](https://img.shields.io/github/v/release/hellodk/champ)](https://github.com/hellodk/champ/releases/latest)
 
-**Local-first, security-visible coding agent** for the **terminal** and **VS Code** — not a Claude Code or Cline clone, but a self-hosted option with explicit approvals and audit. Single native Rust `champ` binary (no Node.js required at runtime), Ollama / OpenAI-compatible defaults, task-aware routing, hybrid RAG index, headless LSP, MCP, policy-gated tools, and hash-chained audit.
+**Local-first, security-visible coding agent** for the **terminal** and **VS Code** — a self-hosted stack with explicit approvals and audit, not a drop-in replacement for another vendor’s agent. Single native Rust `champ` binary (no Node.js required at runtime), Ollama / OpenAI-compatible defaults, task-aware routing, hybrid RAG index, headless LSP, MCP, policy-gated tools, and hash-chained audit.
 
 ```
 You ──▶ champ (Rust) / VS Code ──▶ Agent ─┬─▶ SmartRouter (coding · chat · embedding)
@@ -63,12 +63,12 @@ This `README.md` is the **single comprehensive User Guide & Reference** for Cham
 
 Honest **UX-only** snapshot (terminal + IDE surfaces, not model quality). Scores are relative — see [docs/plans/TS_SUNSET_UX_README_PLAN.md](docs/plans/TS_SUNSET_UX_README_PLAN.md) for the engineering roadmap.
 
-| Dimension | Claude Code / OpenCode | Cline | Aider | **Champ** |
-|-----------|------------------------|-------|-------|-----------|
-| **Terminal polish** | High | — | Low (by design) | **Mid–high** — Ratatui TUI/REPL/RPC; legacy Ink TUI deprecated for v3 |
-| **IDE polish** | Weak / optional | **High** (chat-native) | — | **Mid** — broad panels (MCP, teams, memory); chat shell still migrating off legacy `main.js` to Preact |
-| **Approvals & trust** | Clear prompts | Strong diff review | Git diff review | **Strong** — structured previews, policy profiles, Bubblewrap, hash-chained audit |
-| **Local / offline LLM** | Often cloud-first | Provider-dependent | Any API | **Strong** — Ollama defaults, endpoint-first onboarding, **no Node for the Rust CLI** |
+| Dimension | Typical terminal agent | Typical IDE chat extension | Typical git-diff agent | **Champ** |
+|-----------|------------------------|----------------------------|------------------------|-----------|
+| **Terminal polish** | Often high | — | Low (by design) | **Mid–high** — Ratatui TUI/REPL/RPC; legacy Ink TUI deprecated for v3 |
+| **IDE polish** | Weak / optional | Often high (chat-native) | — | **Mid** — broad panels (MCP, teams, memory); chat shell still migrating off legacy `main.js` to Preact |
+| **Approvals & trust** | Varies | Often strong diff review | Git diff review | **Strong** — structured previews, policy profiles, Bubblewrap, hash-chained audit |
+| **Local / offline LLM** | Often cloud-first | Provider-dependent | API-flexible | **Strong** — Ollama defaults, endpoint-first onboarding, **no Node for the Rust CLI** |
 | **Complexity** | Medium | Low–medium in VS Code | **Low** | **High** — many commands, TUI screens, extension panels; payoff is depth for self-hosted teams |
 
 **Strengths:** security-visible UX, local-first installs, terminal **and** IDE breadth (sessions, teams, MCP, LSP tools, checkpoints).  
@@ -81,7 +81,7 @@ Honest **UX-only** snapshot (terminal + IDE surfaces, not model quality). Scores
 | You | Verdict |
 |-----|---------|
 | Self-hosted / regulated team pilot with local LLMs, want approvals + audit | **Good fit** — pin a release, run `champ doctor`, use Rust `champ` as the default CLI |
-| Replace Claude Code (terminal) or Cline (IDE) for unified polish | **Not yet** — UX is wider but less single-stack coherent |
+| Polished single-vendor terminal **or** IDE daily driver with one UX everywhere | **Not yet** — Champ is wider but less single-stack coherent |
 | Enterprise SLA with one behavior everywhere CLI↔IDE | **Late beta** — track [TS CLI sunset plan](docs/plans/TS_SUNSET_UX_README_PLAN.md); expect `champ-ts` removal in **v3.0.0** |
 
 ---
