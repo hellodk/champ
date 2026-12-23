@@ -1,7 +1,7 @@
 # TS CLI sunset, UX hardening, and README refresh
 
 **Created:** 2026-12-23  
-**Branch context:** `fix/strict-turn-state-and-lsp-diagnostics` (CI on `release/v2.22.1` failed at plan authoring time).  
+**Branch context:** Merged to `master` via PRs [#523](https://github.com/hellodk/champ/pull/523) and [#524](https://github.com/hellodk/champ/pull/524); patch release [#521](https://github.com/hellodk/champ/pull/521) (`v2.22.1`) tracks automated version bump.  
 **Audience:** Maintainers shipping **one boring headless path** (Rust `champ`) and **one IDE path** (VS Code extension), without a third “which binary?” story.
 
 **Related (do not duplicate — link and execute in order here):**
@@ -22,7 +22,7 @@
 |---|------|-----------|
 | G1 | **Sunset `champ-ts` / `dist/cli.js` for end users** | Install docs and `install.sh` never imply Node for agent work; npm `champ-ts` binary **deprecated then removed**; `cli-rs/src/ts_delegate.rs` deleted |
 | G2 | **Address Dec 2026 UX / production findings** | Single default TUI (Ratatui), webview shell thinned, CLI↔IDE behavior documented and tested, CI green on all required platforms |
-| G3 | **README matches reality** | Rust-first quickstart, honest competitor positioning, sunset timeline, no stale “rebuild via champ-ts” strings |
+| G3 | **README matches reality** | Rust-first quickstart, honest category positioning (no third-party product names), sunset timeline, no stale “rebuild via champ-ts” strings |
 
 **Explicit scope split:**
 
@@ -194,7 +194,7 @@ Production UX milestone #364 closed; **line-count and manual QA debt remains**.
 
 | Section | Change |
 |---------|--------|
-| Opening | One-sentence positioning: **local-first, security-visible agent**; not a Claude Code/Cline clone |
+| Opening | One-sentence positioning: **local-first, security-visible agent**; self-hosted, not a drop-in clone of another vendor’s agent |
 | **Comparison** (new, short) | 5-row table: Terminal polish / IDE polish / Approvals / Local LLM / Complexity — honest scores (from review) |
 | **Install** | Rust-only path first; `champ-ts` moved to “Removed in v3” callout box during Phase B |
 | **Quickstart** | Exactly 3 steps: install → `champ setup` → `champ --tui` or VS Code VSIX |
@@ -218,18 +218,18 @@ Production UX milestone #364 closed; **line-count and manual QA debt remains**.
 
 ## 10. Suggested PR sequence
 
-| Order | PR | Closes / advances |
-|-------|-----|-------------------|
-| 1 | CI + LSP/turn-state fixes | W-GATE |
-| 2 | Windows + macOS x64 release artifacts | W-GATE E |
-| 3 | Rust no-delegate integration test + doc audit | W-RUST R.1–R.2 |
-| 4 | Ratatui chat + approvals P0 | W-RAT T.2–T.3 |
-| 5 | Ratatui sessions + models | W-RAT T.4 |
-| 6 | README comparison + quickstart + tests | W-DOCS (partial) |
-| 7 | main.js shrink slice + provider extraction | W-WV |
-| 8 | Ratatui manual QA sign-off | W-VERIFY V.1 |
-| 9 | Deprecation warnings (`v2.23`) | W-NPM Phase A |
-| 10 | Remove `ts_delegate`, delete Ink, npm CLI (`v3.0`) | W-INK + W-NPM Phase B |
+| Order | PR / issue | Closes / advances | Status |
+|-------|------------|-------------------|--------|
+| 1 | #523 — CI + LSP/turn-state fixes | W-GATE | **Merged** |
+| 2 | — Windows + macOS x64 release artifacts | W-GATE G.4 | **Open** |
+| 3 | #524 — Rust no-delegate gates + install deprecation | W-RUST R.1 (partial R.2) | **Merged** |
+| 4 | [#526](https://github.com/hellodk/champ/issues/526) — Ratatui chat + approvals P0 | W-RAT T.2–T.3 | **Open** |
+| 5 | #526 — Ratatui sessions + models | W-RAT T.4 | **Open** |
+| 6 | #524 — README comparison + quickstart + tests | W-DOCS · [#528](https://github.com/hellodk/champ/issues/528) | **Merged** |
+| 7 | [#526](https://github.com/hellodk/champ/issues/526) / W-WV — `main.js` shrink + provider extraction | W-WV W.1–W.2 | **Open** (budget gate merged) |
+| 8 | W-VERIFY V.1 manual QA sign-off | W-VERIFY | **Open** |
+| 9 | `v2.23.x` — deprecation warnings | W-NPM Phase A | **Planned** |
+| 10 | [#525](https://github.com/hellodk/champ/issues/525) — remove `ts_delegate`, Ink, npm CLI (`v3.0`) | W-INK + W-NPM Phase B | **Planned** |
 
 Keep PRs &lt; ~400 lines of meaningful diff where possible ([IMPLEMENTATION_PLAN.md](../IMPLEMENTATION_PLAN.md) policy).
 
@@ -264,24 +264,26 @@ rg 'CHAMP_USE_TS_CLI' README.md docs/INSTALL.md docs/USER_GUIDE.md
 
 ---
 
-## 13. GitHub issues to create
+## 13. GitHub epics (issue ↔ roadmap ID)
 
-Run `scripts/create-production-ux-github-issues.sh` for UX IDs. Add epics:
+Run `scripts/create-ts-sunset-roadmap-github-issues.sh --apply` after plan edits (idempotent; matches `<!-- champ-roadmap-id: … -->`).
 
-| Epic slug | Title |
-|-----------|--------|
-| `ts-cli-sunset-v3` | Sunset champ-ts and Ink TUI for v3.0 |
-| `ratatui-p0-parity` | Ratatui P0 screen parity (chat, approvals, sessions) |
-| `rust-zero-delegate` | Remove ts_delegate; rust-only integration gate |
-| `readme-ga-positioning` | README comparison, quickstart, sunset copy |
+| GitHub | Roadmap ID | Epic title |
+|--------|------------|------------|
+| [#525](https://github.com/hellodk/champ/issues/525) | `ts-cli-sunset-v3` | Sunset champ-ts and Ink TUI for v3.0 |
+| [#526](https://github.com/hellodk/champ/issues/526) | `ratatui-p0-parity` | Ratatui P0 screen parity (chat, approvals, sessions) |
+| [#527](https://github.com/hellodk/champ/issues/527) | `rust-zero-delegate` | Remove ts_delegate; rust-only integration gate |
+| [#528](https://github.com/hellodk/champ/issues/528) | `readme-ga-positioning` | README comparison, quickstart, sunset copy |
 
-Link each PR to an epic; use `<!-- champ-roadmap-id: … -->` markers per existing convention.
+Link each PR to an epic in the description; keep [IMPLEMENTATION_PLAN.md](../IMPLEMENTATION_PLAN.md) §4 in sync when status changes.
+
+Production UX milestone issues (#336–#341, …) remain separate — use `scripts/create-production-ux-github-issues.sh`.
 
 ---
 
 ## 14. Definition of done (program level)
 
-- [ ] **G1:** No published user path requires `node`, `champ-ts`, or Ink.
-- [x] **G2 (partial, PR #524):** `main.js` line budget test; CLI↔IDE matrix in USER_GUIDE; zero-delegate Rust gates; CI matrix green after LSP versionless stale fix — Ratatui manual QA sign-off still open (W-VERIFY V.1).
-- [x] **G3:** README is the single entrypoint with honest comparison and v3 migration notes.
-- [x] [DEPRECATE_TS_CLI.md](../DEPRECATE_TS_CLI.md) points here for Phase 5+; [IMPLEMENTATION_PLAN.md](../IMPLEMENTATION_PLAN.md) records completion (§4).
+- [ ] **G1:** No published user path requires `node`, `champ-ts`, or Ink (closes with [#525](https://github.com/hellodk/champ/issues/525)).
+- [ ] **G2:** Single default TUI (Ratatui), webview shell thinned, CLI↔IDE documented — **partial:** #524 landed budget gate, `USER_GUIDE` matrix, zero-delegate gates, LSP fixes; [#526](https://github.com/hellodk/champ/issues/526) + W-VERIFY V.1 remain.
+- [x] **G3:** README is the single entrypoint with honest category comparison and v3 migration notes ([#528](https://github.com/hellodk/champ/issues/528) / #524).
+- [x] [DEPRECATE_TS_CLI.md](../DEPRECATE_TS_CLI.md) points here for Phase 5+; [IMPLEMENTATION_PLAN.md](../IMPLEMENTATION_PLAN.md) §4 records epic + workstream status.
