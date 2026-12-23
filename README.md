@@ -4,7 +4,7 @@
 [![License: MIT](https://img.shields.io/github/license/hellodk/champ)](LICENSE)
 [![Release](https://img.shields.io/github/v/release/hellodk/champ)](https://github.com/hellodk/champ/releases/latest)
 
-**Security-first coding agent** for the **terminal** and **VS Code** — single native Rust `champ` binary (no Node.js required at runtime), local LLM by default (Ollama / OpenAI-compatible), task-aware routing, hybrid RAG index, headless LSP, MCP, policy-gated tools, and hash-chained audit.
+**Local-first, security-visible coding agent** for the **terminal** and **VS Code** — not a Claude Code or Cline clone, but a self-hosted option with explicit approvals and audit. Single native Rust `champ` binary (no Node.js required at runtime), Ollama / OpenAI-compatible defaults, task-aware routing, hybrid RAG index, headless LSP, MCP, policy-gated tools, and hash-chained audit.
 
 ```
 You ──▶ champ (Rust) / VS Code ──▶ Agent ─┬─▶ SmartRouter (coding · chat · embedding)
@@ -20,6 +20,8 @@ This `README.md` is the **single comprehensive User Guide & Reference** for Cham
 ## Table of Contents
 
 - [Why Champ](#why-champ)
+- [How Champ compares](#how-champ-compares)
+- [Who should use Champ](#who-should-use-champ)
 - [Platforms](#platforms)
 - [Install](#install)
 - [Quickstart](#quickstart)
@@ -39,7 +41,7 @@ This `README.md` is the **single comprehensive User Guide & Reference** for Cham
   - [VS Code Extension](#vs-code-extension)
 - [Config & Environment Variables](#config--environment-variables)
 - [SSH Remote Development & System Dependencies](#ssh-remote-development--system-dependencies)
-- [Legacy TypeScript Fallback (`CHAMP_USE_TS_CLI=1` / `champ-ts`)](#legacy-typescript-fallback-champ_use_ts_cli1--champ-ts)
+- [Migration from champ-ts (pre-v3)](#migration-from-champ-ts-pre-v3)
 - [Development](#development)
 - [License](#license)
 
@@ -54,6 +56,33 @@ This `README.md` is the **single comprehensive User Guide & Reference** for Cham
 | **Terminal-native** | Single **Rust** `champ` binary with full-screen Ratatui TUI (`champ --tui`), line REPL (`champ --repl`), one-shot mode, and NDJSON `--rpc` |
 | **IDE depth** | VS Code sidebar, inline completions, `@`-context, hunk diffs, LSP tools, multi-session tabs |
 | **Intelligence** | Hybrid `champ index search` / `codebase_search` (vector + lexical), headless LSP pool, SmartRouter |
+
+---
+
+## How Champ compares
+
+Honest **UX-only** snapshot (terminal + IDE surfaces, not model quality). Scores are relative — see [docs/plans/TS_SUNSET_UX_README_PLAN.md](docs/plans/TS_SUNSET_UX_README_PLAN.md) for the engineering roadmap.
+
+| Dimension | Claude Code / OpenCode | Cline | Aider | **Champ** |
+|-----------|------------------------|-------|-------|-----------|
+| **Terminal polish** | High | — | Low (by design) | **Mid–high** — Ratatui TUI/REPL/RPC; legacy Ink TUI deprecated for v3 |
+| **IDE polish** | Weak / optional | **High** (chat-native) | — | **Mid** — broad panels (MCP, teams, memory); chat shell still migrating off legacy `main.js` to Preact |
+| **Approvals & trust** | Clear prompts | Strong diff review | Git diff review | **Strong** — structured previews, policy profiles, Bubblewrap, hash-chained audit |
+| **Local / offline LLM** | Often cloud-first | Provider-dependent | Any API | **Strong** — Ollama defaults, endpoint-first onboarding, **no Node for the Rust CLI** |
+| **Complexity** | Medium | Low–medium in VS Code | **Low** | **High** — many commands, TUI screens, extension panels; payoff is depth for self-hosted teams |
+
+**Strengths:** security-visible UX, local-first installs, terminal **and** IDE breadth (sessions, teams, MCP, LSP tools, checkpoints).  
+**Gaps vs polished daily drivers:** split legacy paths (`champ-ts` / Ink until v3), dual agent runtimes (Rust CLI vs TS extension), smaller public adoption than mainstream agents.
+
+---
+
+## Who should use Champ
+
+| You | Verdict |
+|-----|---------|
+| Self-hosted / regulated team pilot with local LLMs, want approvals + audit | **Good fit** — pin a release, run `champ doctor`, use Rust `champ` as the default CLI |
+| Replace Claude Code (terminal) or Cline (IDE) for unified polish | **Not yet** — UX is wider but less single-stack coherent |
+| Enterprise SLA with one behavior everywhere CLI↔IDE | **Late beta** — track [TS CLI sunset plan](docs/plans/TS_SUNSET_UX_README_PLAN.md); expect `champ-ts` removal in **v3.0.0** |
 
 ---
 
@@ -132,26 +161,28 @@ code --install-extension champ-<version>.vsix
 
 ## Quickstart
 
+Three steps after [install](#install):
+
 ```bash
-# 1. Quick local Ollama defaults (or run `champ setup` for interactive wizard)
+# 1. Install (see Install section) then initialize providers — Ollama quick path:
 champ setup --yes --ollama
 
-# 2. Smart Endpoint-First onboarding for any OpenAI-compatible / vLLM / Ollama / cloud URL
-champ provider onboard http://localhost:11434
-# or with API key & custom endpoint name:
-champ provider onboard https://api.example.com/v1 --api-key "$API_KEY" --endpoint my-llm
-
-# 3. Verify config, LLM/embedding HTTP health, Bubblewrap isolation, Git, rg, SSH, LSP, keyring
+# 2. Smoke-check deps, endpoints, and isolation
 champ doctor
 
-# 4. Launch native full-screen TUI (or run one-shot / pipe stdin)
-champ
-champ "summarize src/agent and list risks"
-echo "explain Cargo.toml" | champ -
+# 3. Terminal agent or VS Code
+champ --tui
+# or: scripts/champ install   # latest VSIX
+```
 
-# 5. Check for or apply CLI updates
+**Common next steps**
+
+```bash
+champ provider onboard http://localhost:11434          # any OpenAI-compatible URL
+champ "summarize src/ and list risks"                 # one-shot
+echo "explain Cargo.toml" | champ -                    # pipe stdin
+champ index --rebuild && champ index search "auth"     # native index (no champ-ts)
 champ update --check
-champ update
 ```
 
 Model replies go to **stdout**; diagnostics, approval prompts, and logs go to **stderr**.
@@ -242,7 +273,7 @@ _(Legacy `F2`–`F12` bindings remain available as silent aliases.)_
 
 ## Models & Providers
 
-Endpoints are stored in `~/.champ/providers.json` (mode `0600`) and shared between the CLI and VS Code extension. Secrets live in environment variables or the OS keyring (extension / `champ-ts`), never plaintext in JSON.
+Endpoints are stored in `~/.champ/providers.json` (mode `0600`) and shared between the CLI and VS Code extension. Secrets live in environment variables or the OS keyring (CLI + extension), never plaintext in JSON.
 
 ### Provider & Model Commands
 
@@ -322,7 +353,7 @@ champ mcp call <qualified_tool> '{"arg":"value"}'
 champ mcp serve [--read-only]    # expose Champ workspace tools over stdio MCP
 ```
 
-Add or remove MCP servers by editing `.champ/mcp.json` (or `mcp.servers` in `~/.champ/config.yaml`, or via `champ-ts mcp add|remove`). Remote HTTP/SSE MCP endpoints pass SSRF validation; stdio subprocesses run with a strict environment allowlist (`SAFE_SUBPROCESS_ENV_KEYS`).
+Add or remove MCP servers by editing `.champ/mcp.json` (or `mcp.servers` in `~/.champ/config.yaml`). Remote HTTP/SSE MCP endpoints pass SSRF validation; stdio subprocesses run with a strict environment allowlist (`SAFE_SUBPROCESS_ENV_KEYS`).
 
 ### LSP (Language Server Protocol)
 
@@ -369,7 +400,7 @@ champ plugin list
 champ plugin inspect <name>
 ```
 
-Install plugins by placing a plugin directory with `plugin.json` under `~/.champ/plugins/<name>/` or `<workspace>/.champ/plugins/<name>/` (or via `champ-ts`).
+Install plugins by placing a plugin directory with `plugin.json` under `~/.champ/plugins/<name>/` or `<workspace>/.champ/plugins/<name>/`.
 
 ### Teams & Subagents
 
@@ -530,18 +561,28 @@ When targeting an `ssh://` workspace, the TUI automatically surfaces the Adaptiv
 
 ---
 
-## Legacy TypeScript Fallback (`CHAMP_USE_TS_CLI=1` / `champ-ts`)
+## Migration from champ-ts (pre-v3)
 
-The native Rust `champ` binary handles the full agent, TUI/REPL, setup, doctor, provider, index, MCP, LSP, plugin, team, board, policy, review, and server workflows with **zero Node.js runtime dependency**.
+The native Rust `champ` binary handles the agent loop, Ratatui TUI/REPL/RPC, `champ setup`, `champ doctor`, providers, **`champ index --rebuild` / `--watch`**, MCP, LSP, plugins, teams, policy, review, and server workflows with **zero Node.js runtime dependency**.
 
-If you explicitly need the legacy TypeScript CLI (`dist/cli.js` / Ink TUI):
+| Milestone | What changes |
+|-----------|----------------|
+| **Now (v2.22.x)** | Default install is Rust-only; `champ-ts` is optional (`CHAMP_INSTALL_TS=1`) |
+| **v2.23.x** | `champ-ts` install warns; Ratatui is the only documented TUI |
+| **v3.0.0** | **`champ-ts` / Ink TUI removed**; `CHAMP_USE_TS_CLI` and `CHAMP_INSTALL_TS` drop from user docs |
 
-- Install both stacks via `./scripts/install.sh` with `CHAMP_INSTALL_TS=1`, then run **`champ-ts`**.
-- Or set `CHAMP_USE_TS_CLI=1` (and optionally `CHAMP_TS_CLI=/path/to/dist/cli.js`) to forward commands from `champ` to the TypeScript bundle.
+Legacy escape hatch until removal:
+
+- Install via `./scripts/install.sh` with `CHAMP_INSTALL_TS=1`, then run **`champ-ts`** (Ink TUI: `CHAMP_USE_INK_TUI=1`).
+- Or set `CHAMP_USE_TS_CLI=1` to forward from `champ` to the TypeScript bundle (Playwright browser adapter, optional Ink).
+
+Node.js is required **only** for extension development and these legacy CLI paths — not for the recommended Rust install.
 
 ---
 
 ## Development
+
+Node.js 20+ is for **extension and webview builds only**; end-user CLI testing uses the Rust binary (`cd cli-rs && cargo build --release --features tui`).
 
 ```bash
 pnpm install

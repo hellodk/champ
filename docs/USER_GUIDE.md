@@ -6,6 +6,20 @@ Complete guide for the **Champ VS Code extension** and the **headless `champ` CL
 
 **Installation (all paths):** [INSTALL.md](INSTALL.md).
 
+### Rust CLI vs VS Code extension (supported surface)
+
+| Capability | Rust `champ` | VS Code extension |
+|------------|--------------|-------------------|
+| Agent chat (terminal) | Ratatui TUI, REPL, one-shot, `--rpc` | Sidebar webview + native Chat participant |
+| Approvals & policy | Yes (`supervised` / `read-only` / `autonomous`) | Yes (diff/hunk previews, policy profiles) |
+| `codebase_search` / index | Native `champ index --rebuild` / `--watch` | Uses workspace index + tools |
+| MCP / LSP tools | Native CLI + agent loop | Full UI panels + agent loop |
+| Teams / worktrees | `champ team run` | Team builder + graph |
+| Browser automation | Remote WebDriver / optional `CHAMP_USE_TS_CLI` Playwright | Extension tools (provider-dependent) |
+| Updates | `champ update` (release binaries) | VSIX reinstall / `scripts/champ install` |
+
+Agent loop implementation: **Rust** in the CLI, **TypeScript** in the extension today — behavior is covered by parity tests; see [plans/TS_SUNSET_UX_README_PLAN.md](plans/TS_SUNSET_UX_README_PLAN.md) for convergence work.
+
 ## Index
 
 1. [Installation](#installation)

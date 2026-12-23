@@ -81,6 +81,8 @@ fn default_theme_is_light_and_toggleable() {
 
 #[test]
 fn v8_layout_no_champ_header_two_card_bgs_and_composer_top() {
+    let saved_no_color = std::env::var_os("NO_COLOR");
+    std::env::remove_var("NO_COLOR");
     let ws = temp_ws("v8-layout");
     let mut st = build_state(&ws, TuiTheme::Light);
     st.git_branch = Some("main".into());
@@ -120,6 +122,11 @@ fn v8_layout_no_champ_header_two_card_bgs_and_composer_top() {
     assert!(title.starts_with("Champ v"));
     assert!(title.contains(&champ_cli_rs::version_string()));
 
+    if let Some(v) = saved_no_color {
+        std::env::set_var("NO_COLOR", v);
+    } else {
+        std::env::remove_var("NO_COLOR");
+    }
     let _ = std::fs::remove_dir_all(&ws);
 }
 
