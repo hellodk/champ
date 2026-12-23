@@ -280,6 +280,13 @@ enum SendErr {
     Fatal(String),
 }
 
+fn thinking_disabled_by_env() -> bool {
+    std::env::var("CHAMP_NO_THINK")
+        .ok()
+        .map(|s| s.trim().to_ascii_lowercase())
+        .is_some_and(|v| matches!(v.as_str(), "1" | "true" | "yes"))
+}
+
 pub fn build_openai_request(
     ep: &LlmEndpoint,
     messages: &[Value],
@@ -297,6 +304,17 @@ pub fn build_openai_request(
     }
     if ep.capabilities.supports_tools && !tools.is_empty() {
         payload["tools"] = Value::Array(tools.to_vec());
+    }
+    if thinking_disabled_by_env() {
+        match ep.kind {
+            ProviderKind::Ollama => {
+                payload["think"] = json!(false);
+            }
+            ProviderKind::OpenAiCompatible | ProviderKind::Vllm | ProviderKind::LlamaCpp => {
+                payload["chat_template_kwargs"] = json!({ "enable_thinking": false });
+            }
+            _ => {}
+        }
     }
     payload
 }
@@ -1671,5 +1689,54 @@ mod tests {
         assert_eq!(content, "Found 20 files.");
         assert!(streamed.contains("<think>checking terraform modules</think>"));
         assert!(streamed.contains("Found 20 files."));
+    }
+
+    #[test]
+    fn no_think_env_sets_provider_appropriate_disable_flag() {
+        let _guard = crate::security::TEST_ENV_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let prev = std::env::var("CHAMP_NO_THINK").ok();
+
+        let ollama_ep = LlmEndpoint {
+            id: "o".into(),
+            name: "Ollama".into(),
+            kind: ProviderKind::Ollama,
+            base_url: "http://127.0.0.1:11434".into(),
+            model: "qwen3:9b".into(),
+            api_key: None,
+            capabilities: detect_capabilities(ProviderKind::Ollama, "qwen3:9b", None),
+        };
+        let oai_ep = LlmEndpoint {
+            id: "l".into(),
+            name: "LiteLLM".into(),
+            kind: ProviderKind::OpenAiCompatible,
+            base_url: "http://127.0.0.1:4000".into(),
+            model: "qwen-9b".into(),
+            api_key: None,
+            capabilities: detect_capabilities(ProviderKind::OpenAiCompatible, "qwen-9b", None),
+        };
+        let msgs = vec![json!({"role": "user", "content": "scan"})];
+
+        std::env::remove_var("CHAMP_NO_THINK");
+        assert!(build_openai_request(&ollama_ep, &msgs, &[], true).get("think").is_none());
+        assert!(build_openai_request(&oai_ep, &msgs, &[], true)
+            .get("chat_template_kwargs")
+            .is_none());
+
+        std::env::set_var("CHAMP_NO_THINK", "1");
+        assert_eq!(
+            build_openai_request(&ollama_ep, &msgs, &[], true)["think"],
+            json!(false)
+        );
+        assert_eq!(
+            build_openai_request(&oai_ep, &msgs, &[], true)["chat_template_kwargs"]["enable_thinking"],
+            json!(false)
+        );
+
+        match prev {
+            Some(v) => std::env::set_var("CHAMP_NO_THINK", v),
+            None => std::env::remove_var("CHAMP_NO_THINK"),
+        }
     }
 }

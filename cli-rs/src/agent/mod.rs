@@ -244,10 +244,15 @@ fn next_job_owner_id() -> String {
 impl AgentRuntimeContext {
     pub async fn new(
         workspace: &Path,
-        endpoint: llm::LlmEndpoint,
+        mut endpoint: llm::LlmEndpoint,
         read_only: bool,
         auto_approve: bool,
     ) -> Self {
+        if endpoint.kind == llm::ProviderKind::Ollama {
+            if let Some(probed_ctx) = providers::probe_effective_context_window(&endpoint).await {
+                endpoint.capabilities.context_window = probed_ctx;
+            }
+        }
         let mcp = McpManager::connect_workspace_async(workspace).await;
         let lsp = LspManager::new(workspace);
         let sys_prompt = build_system_prompt(workspace, None);
@@ -424,6 +429,12 @@ impl AgentRuntimeContext {
         self.last_turn_edited_paths.clear();
         self.allowed_tools = None;
         Ok(count)
+    }
+
+    pub async fn refresh_runtime_context_window(&mut self) -> Option<usize> {
+        let probed = providers::probe_effective_context_window(&self.endpoint).await?;
+        self.endpoint.capabilities.context_window = probed;
+        Some(probed)
     }
 
     pub fn switch_model(&mut self, target: &str) -> Result<llm::LlmEndpoint, String> {
@@ -3153,6 +3164,191 @@ while True:
         assert!(rust_names.contains(&"lsp_diagnostics".to_string()));
         rust_ctx.shutdown().await;
 
+        let _ = std::fs::remove_dir_all(&ws);
+    }
+
+    #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
+    async fn terraform_20_file_repo_scan_completes_in_4_turns_without_loop_or_system_errors() {
+        let _env_guard = crate::security::TEST_ENV_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let ws = std::env::temp_dir().join(format!(
+            "champ-tf-20file-scan-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&ws);
+        std::fs::create_dir_all(ws.join(".terraform/providers")).unwrap();
+        std::fs::create_dir_all(ws.join("modules")).unwrap();
+        std::fs::write(ws.join(".terraform/providers/aws"), "provider-binary").unwrap();
+        std::fs::write(ws.join("terraform.tfstate"), "{\"secret_key\":\"do-not-leak\"}").unwrap();
+
+        let mut tf_paths = Vec::new();
+        for i in 0..20 {
+            let rel = format!("modules/mod_{i:02}.tf");
+            std::fs::write(
+                ws.join(&rel),
+                format!("resource \"aws_s3_bucket\" \"b_{i:02}\" {{\n  bucket = \"bucket-{i:02}\"\n}}\n"),
+            )
+            .unwrap();
+            tf_paths.push(rel);
+        }
+
+        let batch1_args = json!({ "paths": &tf_paths[0..10] }).to_string();
+        let batch2_args = json!({ "paths": &tf_paths[10..20] }).to_string();
+        let replies = vec![
+            sse_tool_calls_reply(&[("tc_inv", "repo_inventory", "{}")]),
+            sse_tool_calls_reply(&[("tc_b1", "read_files", &batch1_args)]),
+            sse_tool_calls_reply(&[("tc_b2", "read_files", &batch2_args)]),
+            sse_text_reply("Scanned all 20 Terraform modules cleanly."),
+        ];
+
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let captured_requests = std::sync::Arc::new(std::sync::Mutex::new(Vec::<Value>::new()));
+        let cap_clone = std::sync::Arc::clone(&captured_requests);
+
+        let srv = tokio::spawn(async move {
+            for reply_sse in replies {
+                let (mut sock, _) = match listener.accept().await {
+                    Ok(v) => v,
+                    Err(_) => break,
+                };
+                let mut buf = Vec::new();
+                let mut tmp = [0u8; 4096];
+                let mut content_len = 0usize;
+                let mut header_end = None;
+                let mut is_models_probe = false;
+                loop {
+                    let n = sock.read(&mut tmp).await.unwrap_or(0);
+                    if n == 0 {
+                        break;
+                    }
+                    buf.extend_from_slice(&tmp[..n]);
+                    if header_end.is_none() {
+                        if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                            header_end = Some(pos + 4);
+                            let headers = String::from_utf8_lossy(&buf[..pos]);
+                            if headers.starts_with("GET /v1/models") {
+                                is_models_probe = true;
+                            }
+                            for line in headers.lines() {
+                                if let Some((k, v)) = line.split_once(':') {
+                                    if k.eq_ignore_ascii_case("content-length") {
+                                        content_len = v.trim().parse().unwrap_or(0);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if let Some(he) = header_end {
+                        if buf.len() >= he + content_len {
+                            break;
+                        }
+                    }
+                }
+                if is_models_probe {
+                    let body = r#"{"data":[{"id":"mock-model","max_model_len":16384}]}"#;
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                    let (mut sock2, _) = listener.accept().await.unwrap();
+                    let mut buf2 = Vec::new();
+                    let mut cl2 = 0usize;
+                    let mut he2 = None;
+                    loop {
+                        let n = sock2.read(&mut tmp).await.unwrap_or(0);
+                        if n == 0 {
+                            break;
+                        }
+                        buf2.extend_from_slice(&tmp[..n]);
+                        if he2.is_none() {
+                            if let Some(pos) = buf2.windows(4).position(|w| w == b"\r\n\r\n") {
+                                he2 = Some(pos + 4);
+                                let headers = String::from_utf8_lossy(&buf2[..pos]);
+                                for line in headers.lines() {
+                                    if let Some((k, v)) = line.split_once(':') {
+                                        if k.eq_ignore_ascii_case("content-length") {
+                                            cl2 = v.trim().parse().unwrap_or(0);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        if let Some(he) = he2 {
+                            if buf2.len() >= he + cl2 {
+                                break;
+                            }
+                        }
+                    }
+                    let parsed: Value =
+                        serde_json::from_slice(&buf2[he2.unwrap()..]).unwrap_or(json!({}));
+                    cap_clone.lock().unwrap().push(parsed);
+                    let resp2 = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        reply_sse.len(),
+                        reply_sse
+                    );
+                    let _ = sock2.write_all(resp2.as_bytes()).await;
+                    continue;
+                }
+                let parsed: Value =
+                    serde_json::from_slice(&buf[header_end.unwrap()..]).unwrap_or(json!({}));
+                cap_clone.lock().unwrap().push(parsed);
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    reply_sse.len(),
+                    reply_sse
+                );
+                let _ = sock.write_all(resp.as_bytes()).await;
+            }
+        });
+
+        let mut ctx = AgentRuntimeContext::new(
+            &ws,
+            mock_endpoint(format!("http://{addr}")),
+            true,
+            true,
+        )
+        .await;
+        assert_eq!(ctx.refresh_runtime_context_window().await, Some(16_384));
+        assert_eq!(ctx.endpoint.capabilities.context_window, 16_384);
+
+        let mut hooks = TurnHooks::default();
+        let (reply, status) = run_loop_with_ctx(
+            &mut ctx,
+            "Scan this Terraform repository",
+            None,
+            10,
+            true,
+            &mut hooks,
+            &mut None,
+            Some(false),
+        )
+        .await
+        .expect("20-file terraform scan must succeed");
+        assert_eq!(status, "success");
+        assert!(reply.contains("20 Terraform modules"));
+
+        let reqs = captured_requests.lock().unwrap().clone();
+        assert_eq!(reqs.len(), 4, "20-file scan should complete in 4 model round-trips");
+        for req in &reqs {
+            let msgs = req["messages"].as_array().unwrap();
+            assert_eq!(msgs[0]["role"], "system");
+            assert!(msgs[1..]
+                .iter()
+                .all(|m| m.get("role").and_then(|r| r.as_str()) != Some("system")));
+            let serialized = req.to_string();
+            assert!(!serialized.contains("do-not-leak"));
+            assert!(!serialized.contains(".terraform/providers"));
+        }
+
+        ctx.shutdown().await;
+        let _ = srv.await;
         let _ = std::fs::remove_dir_all(&ws);
     }
 }
