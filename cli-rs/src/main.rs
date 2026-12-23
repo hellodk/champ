@@ -160,39 +160,84 @@ fn main() {
             emit_and_exit(code, out, err);
         }
         ParseResult::DelegateTs { cwd } => handle_delegate(&argv, &cwd),
-        ParseResult::Run(f) => {
+        ParseResult::Run(mut f) => {
             if use_ts_cli() {
                 forward_ts(&argv, &f.cwd);
             }
-            let ws = PathBuf::from(&f.cwd);
+            let mut ws = PathBuf::from(&f.cwd);
+            // Establish & authenticate SSH remote workspace BEFORE entering TUI raw mode
+            // so OpenSSH can prompt for password, passphrase, 2FA, or host-key confirmation.
+            let mut ssh_session: Option<champ_cli_rs::remote_ssh::SshWorkspaceSession> = None;
+            if let Some(ref ssh_spec) = f.ssh_workspace.clone() {
+                let target = match champ_cli_rs::remote_ssh::parse_ssh_workspace_spec(ssh_spec) {
+                    Ok(t) => t,
+                    Err(e) => {
+                        eprintln!("champ: invalid SSH workspace '{ssh_spec}': {e}");
+                        std::process::exit(EXIT_USAGE);
+                    }
+                };
+                let interactive_auth = stdin_is_tty
+                    && !f.non_interactive
+                    && !matches!(f.mode, Some(Mode::Rpc));
+                match champ_cli_rs::remote_ssh::connect_ssh_workspace(
+                    &target,
+                    f.ssh_mount,
+                    interactive_auth,
+                ) {
+                    Ok(sess) => {
+                        if let Some(ref ctrl) = sess.target.control_path {
+                            f.ssh_control_path = Some(ctrl.to_string_lossy().to_string());
+                        }
+                        if let Some(ref mount_dir) = sess.target.mount_point {
+                            f.ssh_mount_point = Some(mount_dir.to_string_lossy().to_string());
+                            ws = mount_dir.clone();
+                        }
+                        ssh_session = Some(sess);
+                    }
+                    Err(e) => {
+                        eprintln!("champ: failed to connect to remote workspace {ssh_spec}:\n{e}");
+                        std::process::exit(EXIT_FAILURE);
+                    }
+                }
+            }
             let _ = champ_cli_rs::local_profile::ensure_local_defaults();
             let rt = tokio::runtime::Runtime::new().expect("tokio runtime");
-            if matches!(f.mode, Some(Mode::Rpc)) {
-                let code = champ_cli_rs::rpc::run_rpc_sync(&ws, &f);
-                std::process::exit(code);
-            }
-            if matches!(f.mode, Some(Mode::Tui | Mode::Repl)) {
+            let exit_code = if matches!(f.mode, Some(Mode::Rpc)) {
+                champ_cli_rs::rpc::run_rpc_sync(&ws, &f)
+            } else if matches!(f.mode, Some(Mode::Tui | Mode::Repl)) {
                 #[cfg(feature = "tui")]
-                if champ_cli_rs::tui_app::rust_tui_enabled() {
-                    let code =
-                        rt.block_on(champ_cli_rs::tui_app::run_interactive(&ws, &f));
-                    std::process::exit(code);
+                {
+                    if champ_cli_rs::tui_app::rust_tui_enabled() {
+                        rt.block_on(champ_cli_rs::tui_app::run_interactive(&ws, &f))
+                    } else {
+                        eprintln!(
+                            "champ: native TUI unavailable (build with --features tui).\n\
+                             Set CHAMP_USE_INK_TUI=1 and use champ-ts for the legacy Ink UI."
+                        );
+                        EXIT_FAILURE
+                    }
                 }
-                eprintln!(
-                    "champ: native TUI unavailable (build with --features tui).\n\
-                     Set CHAMP_USE_INK_TUI=1 and use champ-ts for the legacy Ink UI."
-                );
-                std::process::exit(EXIT_FAILURE);
-            }
-            let task = match resolve_task(&f, stdin_is_tty) {
-                Ok(t) => t,
-                Err(msg) => {
-                    eprintln!("{msg}");
-                    std::process::exit(EXIT_USAGE);
+                #[cfg(not(feature = "tui"))]
+                {
+                    eprintln!(
+                        "champ: native TUI unavailable (build with --features tui).\n\
+                         Set CHAMP_USE_INK_TUI=1 and use champ-ts for the legacy Ink UI."
+                    );
+                    EXIT_FAILURE
+                }
+            } else {
+                match resolve_task(&f, stdin_is_tty) {
+                    Ok(task) => rt.block_on(champ_cli_rs::agent::run_from_flags(&ws, &f, &task)),
+                    Err(msg) => {
+                        eprintln!("{msg}");
+                        EXIT_USAGE
+                    }
                 }
             };
-            let code = rt.block_on(champ_cli_rs::agent::run_from_flags(&ws, &f, &task));
-            std::process::exit(code);
+            if let Some(mut sess) = ssh_session {
+                sess.close();
+            }
+            std::process::exit(exit_code);
         }
     }
 }

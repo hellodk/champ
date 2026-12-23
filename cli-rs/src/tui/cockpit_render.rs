@@ -33,11 +33,16 @@ pub fn adaptive_context_rail_rows<'a>(
 
     if let Some(ssh) = &state.ssh_info {
         let color = if ssh.connected { t.ok() } else { t.warn() };
+        let mode_tag = if ssh.target.is_mounted() {
+            "mounted"
+        } else {
+            "ssh"
+        };
         lines.push(Line::from(vec![
             Span::styled("SSH    ", Style::default().fg(t.muted())),
             Span::styled(
                 truncate_chars(
-                    &format!("{}@{} · {}ms", ssh.target.user, ssh.target.host, ssh.latency_ms),
+                    &format!("{} · {mode_tag} · {}ms", ssh.target.ssh_destination(), ssh.latency_ms),
                     21,
                 ),
                 Style::default().fg(color),
@@ -366,8 +371,13 @@ fn composer_top_render(state: &TuiState, compact: bool) -> ComposerTopRender {
         .unwrap_or_else(|| state.branch_label.clone());
     let left_ws = if let Some(ssh) = &state.ssh_info {
         let br = ssh.remote_branch.clone().unwrap_or_else(|| "remote".into());
+        let mode = if ssh.target.is_mounted() {
+            "mounted"
+        } else {
+            "ssh"
+        };
         format!(
-            "{} ({br} · {}ms)",
+            "{} ({br} · {mode} · {}ms)",
             truncate_chars(&ssh.target.display_uri, if compact { 20 } else { 32 }),
             ssh.latency_ms
         )
