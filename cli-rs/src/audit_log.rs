@@ -110,13 +110,14 @@ pub fn record_tool_with_duration(
     detail: Option<&str>,
     duration_ms: Option<u64>,
 ) {
+    let state_ws = crate::remote_ssh::effective_local_state_dir(workspace);
     let _guard = AUDIT_WRITE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    let dir = workspace.join(".champ");
+    let dir = state_ws.join(".champ");
     if let Err(e) = std::fs::create_dir_all(&dir) {
         eprintln!("champ: audit dir error: {e}");
         return;
     }
-    let _file_lock = match AuditFileLock::acquire(workspace, true) {
+    let _file_lock = match AuditFileLock::acquire(&state_ws, true) {
         Ok(lock) => lock,
         Err(e) => {
             eprintln!("champ: audit lock failed (refusing unlocked write): {e}");
@@ -158,7 +159,7 @@ pub fn record_tool_with_duration(
     if let Some(ms) = duration_ms {
         line["durationMs"] = json!(ms);
     }
-    if let Err(e) = crate::security::append_line_no_symlink_under(workspace, &path, &line.to_string()) {
+    if let Err(e) = crate::security::append_line_no_symlink_under(&state_ws, &path, &line.to_string()) {
         eprintln!("champ: audit write failed: {e}");
     }
 }
@@ -173,13 +174,14 @@ pub struct AuditTailEntry {
 }
 
 fn read_audit_snapshot(workspace: &Path) -> Result<String, &'static str> {
-    let dir = workspace.join(".champ");
+    let state_ws = crate::remote_ssh::effective_local_state_dir(workspace);
+    let dir = state_ws.join(".champ");
     let path = dir.join("audit.jsonl");
     if !path.exists() {
         return Err("no audit log");
     }
     let _guard = AUDIT_WRITE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    let _file_lock = AuditFileLock::acquire(workspace, false).map_err(|_| "audit lock failed")?;
+    let _file_lock = AuditFileLock::acquire(&state_ws, false).map_err(|_| "audit lock failed")?;
     std::fs::read_to_string(&path).map_err(|_| "no audit log")
 }
 

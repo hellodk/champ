@@ -620,6 +620,11 @@ class WebDriverAdapter implements BrowserAdapter {
 const CHROMIUM_HOST_RESOLVER_RULES =
   "--host-resolver-rules=MAP localhost ~NOTFOUND,MAP *.localhost ~NOTFOUND,MAP *.local ~NOTFOUND";
 
+const MAX_PINNED_RESPONSE_BYTES = 10 * 1024 * 1024; // 10 MiB ceiling per intercepted response
+const DEFAULT_PINNED_REQUEST_TIMEOUT_MS = 30_000;
+const MAX_CONCURRENT_PINNED_REQUESTS = 16;
+let activePinnedRequests = 0;
+
 async function defaultPinnedRequest(
   rawUrl: string,
   pinned: { address: string; family: number },
@@ -627,18 +632,46 @@ async function defaultPinnedRequest(
     method: string;
     headers: Record<string, string>;
     body?: Buffer;
+    timeoutMs?: number;
+    maxBytes?: number;
+    signal?: AbortSignal;
   },
 ): Promise<{
   status: number;
   headers: Record<string, string>;
   body: Buffer;
 }> {
+  if (activePinnedRequests >= MAX_CONCURRENT_PINNED_REQUESTS) {
+    return Promise.reject(
+      new Error(
+        `Too many concurrent browser subrequests (limit ${MAX_CONCURRENT_PINNED_REQUESTS})`,
+      ),
+    );
+  }
   const parsed = new URL(rawUrl);
   const transport = parsed.protocol === "https:" ? https : http;
   const requestHeaders: Record<string, string> = { ...init.headers };
   delete requestHeaders["content-length"];
+  const maxBytes = init.maxBytes ?? MAX_PINNED_RESPONSE_BYTES;
+  const timeoutMs = init.timeoutMs ?? DEFAULT_PINNED_REQUEST_TIMEOUT_MS;
 
+  activePinnedRequests++;
   return new Promise((resolve, reject) => {
+    let settled = false;
+    const finish = (fn: () => void): void => {
+      if (settled) return;
+      settled = true;
+      activePinnedRequests = Math.max(0, activePinnedRequests - 1);
+      clearTimeout(timer);
+      init.signal?.removeEventListener("abort", onAbort);
+      fn();
+    };
+
+    if (init.signal?.aborted) {
+      finish(() => reject(new Error("Browser request aborted")));
+      return;
+    }
+
     const req = transport.request(
       rawUrl,
       {
@@ -667,25 +700,68 @@ async function defaultPinnedRequest(
         },
       } as https.RequestOptions,
       (res) => {
+        const declaredLen = Number(res.headers["content-length"] ?? NaN);
+        if (!Number.isNaN(declaredLen) && declaredLen > maxBytes) {
+          res.destroy();
+          req.destroy();
+          finish(() =>
+            reject(
+              new Error(
+                `Browser response Content-Length (${declaredLen} bytes) exceeds ${maxBytes}-byte limit`,
+              ),
+            ),
+          );
+          return;
+        }
         const chunks: Buffer[] = [];
+        let totalBytes = 0;
         res.on("data", (chunk: Buffer | string) => {
-          chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk));
+          const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+          totalBytes += buf.byteLength;
+          if (totalBytes > maxBytes) {
+            res.destroy();
+            req.destroy();
+            finish(() =>
+              reject(
+                new Error(`Browser response exceeded ${maxBytes}-byte limit`),
+              ),
+            );
+            return;
+          }
+          chunks.push(buf);
         });
+        res.on("error", (err) => finish(() => reject(err)));
         res.on("end", () => {
           const flatHeaders: Record<string, string> = {};
           for (const [key, val] of Object.entries(res.headers)) {
             if (typeof val === "string") flatHeaders[key] = val;
             else if (Array.isArray(val)) flatHeaders[key] = val.join(", ");
           }
-          resolve({
-            status: res.statusCode ?? 200,
-            headers: flatHeaders,
-            body: Buffer.concat(chunks),
-          });
+          finish(() =>
+            resolve({
+              status: res.statusCode ?? 200,
+              headers: flatHeaders,
+              body: Buffer.concat(chunks),
+            }),
+          );
         });
       },
     );
-    req.on("error", reject);
+
+    const onAbort = (): void => {
+      req.destroy();
+      finish(() => reject(new Error("Browser request aborted")));
+    };
+    init.signal?.addEventListener("abort", onAbort, { once: true });
+
+    const timer = setTimeout(() => {
+      req.destroy();
+      finish(() =>
+        reject(new Error(`Browser request timed out after ${timeoutMs}ms`)),
+      );
+    }, timeoutMs);
+
+    req.on("error", (err) => finish(() => reject(err)));
     if (init.body && init.body.byteLength > 0) {
       req.write(init.body);
     }
@@ -796,18 +872,14 @@ class PlaywrightAdapter implements BrowserAdapter {
     }
     if (typeof this.page.routeWebSocket === "function") {
       await this.page.routeWebSocket("**/*", async (ws) => {
-        const wsUrl = ws.url();
-        if (!/^wss?:\/\//i.test(wsUrl)) {
-          await ws.close({ code: 1008, reason: "Blocked by network policy" });
-          return;
-        }
-        const httpEquivalent = wsUrl.replace(/^ws(s?):\/\//i, "http$1://");
-        const pinned = await this.resolveAndPinHost(httpEquivalent);
-        if (!pinned) {
-          await ws.close({ code: 1008, reason: "Blocked by network policy" });
-          return;
-        }
-        ws.connectToServer();
+        // Playwright's WebSocketRoute.connectToServer() cannot enforce IP pinning at the
+        // socket layer, which would allow DNS rebinding SSRF. Block external WebSockets
+        // fail-closed under the restrictive network policy.
+        await ws.close({
+          code: 1008,
+          reason:
+            "Blocked by network policy: unpinned WebSocket connections are disabled",
+        });
       });
     }
     return this.page;

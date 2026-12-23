@@ -50,7 +50,14 @@ pub async fn execute_local_bang_command(
     approve_cb: Option<&mut (dyn FnMut(&ApprovalRequest) -> bool + Send)>,
 ) -> Result<String, String> {
     if ctx.read_only {
-        return Err("Shell execution (!cmd) is disabled in read-only mode.".to_string());
+        let allow_ro_ssh = ctx.ssh_target.is_some()
+            && crate::remote_ssh::is_safe_read_only_diagnostic_cmd(shell_cmd);
+        if !allow_ro_ssh {
+            return Err(
+                "Shell execution (!cmd) is disabled in read-only mode (only safe read-only diagnostic commands are permitted over SSH)."
+                    .to_string(),
+            );
+        }
     }
     let args = serde_json::json!({ "command": shell_cmd });
     if let Some(ssh_target) = ctx.ssh_target.clone() {
@@ -209,6 +216,50 @@ async fn handle_slash_command_with_events(
             }
             Err(e) => Some(e),
         },
+        "/ssh" => {
+            let trimmed_arg = arg.trim();
+            if trimmed_arg.is_empty() || trimmed_arg == "status" {
+                match &ctx.ssh_target {
+                    Some(t) => Some(format!(
+                        "Active SSH target: {} (remote path: {}, mounted: {})",
+                        t.display_uri,
+                        t.remote_path,
+                        t.is_mounted()
+                    )),
+                    None => Some("No active SSH target (operating on local workspace).".into()),
+                }
+            } else if matches!(trimmed_arg, "off" | "disconnect" | "local") {
+                let prev = ctx.ssh_target.take();
+                match prev {
+                    Some(t) => Some(format!("Disconnected from {} (back to local workspace).", t.display_uri)),
+                    None => Some("Already operating on local workspace.".into()),
+                }
+            } else {
+                match crate::remote_ssh::parse_ssh_workspace_spec(trimmed_arg) {
+                    Ok(spec) => match crate::remote_ssh::probe_ssh_connection(&spec) {
+                        Ok(metrics) if metrics.connected => {
+                            let uri = spec.display_uri.clone();
+                            let rpath = spec.remote_path.clone();
+                            let rtt = metrics.latency_ms;
+                            ctx.append_system_instruction(&format!(
+                                "Switched remote SSH workspace to: {uri} (remote path: {rpath}; connected over SSH transport)"
+                            ));
+                            ctx.ssh_target = Some(spec);
+                            Some(format!("Switched SSH target to {uri} ({rtt}ms RTT)."))
+                        }
+                        Ok(metrics) => Some(format!(
+                            "Failed to connect to {}: {}",
+                            spec.display_uri,
+                            metrics
+                                .last_error
+                                .unwrap_or_else(|| "SSH unreachable".into())
+                        )),
+                        Err(dep) => Some(crate::remote_ssh::format_dependency_error_message(&dep)),
+                    },
+                    Err(e) => Some(format!("Invalid SSH target '{trimmed_arg}': {e}")),
+                }
+            }
+        }
         "/compact" => {
             let report = ctx.compact(true).await;
             if report.compacted {
