@@ -52,15 +52,80 @@ const TAIL_READ_BYTES = 8 * 1024;
 const MAX_TAIL_READ_BYTES = 256 * 1024;
 const SLEEP_BUF = new Int32Array(new SharedArrayBuffer(4));
 
+const O_NOFOLLOW = fs.constants.O_NOFOLLOW ?? 0;
+
+/**
+ * Reject symlinks anywhere along `<workspaceRoot>/.champ/<file>` and verify that
+ * `.champ` resolves strictly inside the canonical workspace root.
+ */
+function assertNoSymlinkUnderWorkspaceSync(
+  workspaceRoot: string,
+  targetPath: string,
+): void {
+  const canonicalRoot = fs.realpathSync(workspaceRoot);
+  const champDir = path.dirname(targetPath);
+  try {
+    const dirStat = fs.lstatSync(champDir);
+    if (dirStat.isSymbolicLink() || !dirStat.isDirectory()) {
+      throw new Error(
+        `Refusing to use symlink or non-directory audit directory: ${champDir}`,
+      );
+    }
+    const canonicalDir = fs.realpathSync(champDir);
+    const rel = path.relative(canonicalRoot, canonicalDir);
+    if (rel.startsWith("..") || path.isAbsolute(rel)) {
+      throw new Error(
+        `Refusing audit directory outside workspace root: ${champDir}`,
+      );
+    }
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code !== "ENOENT") throw err;
+  }
+
+  try {
+    const fileStat = fs.lstatSync(targetPath);
+    if (fileStat.isSymbolicLink() || !fileStat.isFile()) {
+      throw new Error(
+        `Refusing to follow symlink or non-regular audit file: ${targetPath}`,
+      );
+    }
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code !== "ENOENT") throw err;
+  }
+}
+
+function openAuditFileNoFollowSync(
+  workspaceRoot: string,
+  targetPath: string,
+  flags: number,
+  mode?: number,
+): number {
+  assertNoSymlinkUnderWorkspaceSync(workspaceRoot, targetPath);
+  const fd =
+    mode !== undefined
+      ? fs.openSync(targetPath, flags | O_NOFOLLOW, mode)
+      : fs.openSync(targetPath, flags | O_NOFOLLOW);
+  try {
+    const stat = fs.fstatSync(fd);
+    if (!stat.isFile()) {
+      throw new Error(`Audit path is not a regular file: ${targetPath}`);
+    }
+    return fd;
+  } catch (err) {
+    fs.closeSync(fd);
+    throw err;
+  }
+}
+
 /**
  * Read the hash from the last non-empty JSONL line of `logPath` using a
  * bounded tail read rather than loading the entire audit log into memory.
  */
 function readLastAuditHashSync(logPath: string): string | null {
-  const fd = fs.openSync(logPath, "r");
+  const fd = fs.openSync(logPath, fs.constants.O_RDONLY | O_NOFOLLOW);
   try {
     const stat = fs.fstatSync(fd);
-    if (stat.size === 0) return null;
+    if (!stat.isFile() || stat.size === 0) return null;
 
     let windowBytes = Math.min(stat.size, TAIL_READ_BYTES);
     while (true) {
@@ -129,10 +194,13 @@ export class AuditLog {
   /** Records that could not be made durable; exported as a ops counter. */
   private droppedRecordCount = 0;
 
+  private readonly workspaceRoot: string;
+
   constructor(
     workspaceRoot: string,
     fsync: (fd: number) => void = fs.fsyncSync,
   ) {
+    this.workspaceRoot = workspaceRoot;
     this.logPath = path.join(workspaceRoot, ".champ", "audit.log");
     this.lockPath = `${this.logPath}.lock`;
     this.fsync = fsync;
@@ -178,22 +246,41 @@ export class AuditLog {
   }
 
   private withFileLockSync<T>(fn: () => T): T {
+    assertNoSymlinkUnderWorkspaceSync(this.workspaceRoot, this.lockPath);
     const deadline = Date.now() + LOCK_TIMEOUT_MS;
     let lockFd: number | null = null;
     while (lockFd === null) {
       try {
-        lockFd = fs.openSync(this.lockPath, "wx", LOG_FILE_MODE);
+        lockFd = fs.openSync(
+          this.lockPath,
+          fs.constants.O_WRONLY |
+            fs.constants.O_CREAT |
+            fs.constants.O_EXCL |
+            O_NOFOLLOW,
+          LOG_FILE_MODE,
+        );
       } catch (err) {
         const code = (err as NodeJS.ErrnoException).code;
         if (code !== "EEXIST") throw err;
         try {
-          const stat = fs.statSync(this.lockPath);
+          const stat = fs.lstatSync(this.lockPath);
+          if (stat.isSymbolicLink()) {
+            throw new Error(
+              `Refusing to follow symlink audit lock: ${this.lockPath}`,
+            );
+          }
           if (Date.now() - stat.mtimeMs > LOCK_STALE_MS) {
             fs.unlinkSync(this.lockPath);
             continue;
           }
-        } catch {
-          // Lock disappeared between EEXIST and stat; retry immediately.
+        } catch (statErr) {
+          if (
+            statErr instanceof Error &&
+            statErr.message.startsWith("Refusing to follow symlink")
+          ) {
+            throw statErr;
+          }
+          // Lock disappeared between EEXIST and lstat; retry immediately.
           continue;
         }
         if (Date.now() >= deadline) {
@@ -227,21 +314,27 @@ export class AuditLog {
   }
 
   async initialize(): Promise<void> {
+    assertNoSymlinkUnderWorkspaceSync(this.workspaceRoot, this.logPath);
     await fs.promises.mkdir(path.dirname(this.logPath), {
       recursive: true,
       mode: LOG_DIR_MODE,
     });
     this.closed = false;
     this.withFileLockSync(() => {
-      if (!fs.existsSync(this.logPath)) {
-        const fd = fs.openSync(this.logPath, "a", LOG_FILE_MODE);
-        fs.closeSync(fd);
-      } else {
+      const fd = openAuditFileNoFollowSync(
+        this.workspaceRoot,
+        this.logPath,
+        fs.constants.O_WRONLY | fs.constants.O_CREAT | fs.constants.O_APPEND,
+        LOG_FILE_MODE,
+      );
+      try {
         try {
-          fs.chmodSync(this.logPath, LOG_FILE_MODE);
+          fs.fchmodSync(fd, LOG_FILE_MODE);
         } catch {
           // Platform/filesystem may not support POSIX modes.
         }
+      } finally {
+        fs.closeSync(fd);
       }
     });
     this.initialized = true;
@@ -317,7 +410,12 @@ export class AuditLog {
 
         const entry: AuditEntry = { ...entryWithoutHash, hash };
 
-        const fd = fs.openSync(this.logPath, "a", LOG_FILE_MODE);
+        const fd = openAuditFileNoFollowSync(
+          this.workspaceRoot,
+          this.logPath,
+          fs.constants.O_WRONLY | fs.constants.O_CREAT | fs.constants.O_APPEND,
+          LOG_FILE_MODE,
+        );
         try {
           try {
             fs.fchmodSync(fd, LOG_FILE_MODE);

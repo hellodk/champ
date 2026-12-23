@@ -15,6 +15,27 @@ describe("MemoryBank", () => {
     vi.clearAllMocks();
     vi.mocked(fs.mkdir).mockResolvedValue(undefined);
     vi.mocked(fs.writeFile).mockResolvedValue(undefined);
+    vi.mocked(fs.realpath).mockImplementation(async (p) => String(p));
+    vi.mocked(fs.lstat).mockImplementation(async (p) => {
+      const s = String(p);
+      if (s.endsWith(".tmp")) {
+        const err = new Error("ENOENT") as NodeJS.ErrnoException;
+        err.code = "ENOENT";
+        throw err;
+      }
+      const isDir = s.endsWith(".champ");
+      return {
+        isSymbolicLink: () => false,
+        isDirectory: () => isDir,
+        isFile: () => !isDir,
+      } as unknown as Awaited<ReturnType<typeof fs.lstat>>;
+    });
+    vi.mocked(fs.open).mockResolvedValue({
+      stat: async () => ({ isFile: () => true }),
+      readFile: async () => "[]",
+      writeFile: async () => undefined,
+      close: async () => undefined,
+    } as unknown as Awaited<ReturnType<typeof fs.open>>);
     bank = new MemoryBank("/test-workspace");
   });
 
@@ -62,9 +83,12 @@ describe("MemoryBank", () => {
         sessionId: "session-old",
       },
     ];
-    vi.mocked(fs.readFile).mockResolvedValue(
-      JSON.stringify(stored) as unknown as Buffer,
-    );
+    vi.mocked(fs.open).mockResolvedValueOnce({
+      stat: async () => ({ isFile: () => true }),
+      readFile: async () => JSON.stringify(stored),
+      writeFile: async () => undefined,
+      close: async () => undefined,
+    } as unknown as Awaited<ReturnType<typeof fs.open>>);
 
     const freshBank = new MemoryBank("/test-workspace");
     await freshBank.load();

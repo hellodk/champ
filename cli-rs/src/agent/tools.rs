@@ -1966,22 +1966,104 @@ fn shell_timeout_duration() -> std::time::Duration {
     std::time::Duration::from_secs(secs)
 }
 
+/// Maximum bytes retained per stream (stdout/stderr) for foreground commands (matches background job cap).
+const MAX_FOREGROUND_OUTPUT_BYTES: usize = 512 * 1024;
+
+async fn read_async_bounded<R: tokio::io::AsyncRead + Unpin>(
+    mut reader: R,
+    limit: usize,
+) -> (Vec<u8>, usize, bool) {
+    use tokio::io::AsyncReadExt;
+    let mut captured = Vec::new();
+    let mut total = 0usize;
+    let mut truncated = false;
+    let mut buf = [0u8; 8192];
+    loop {
+        match reader.read(&mut buf).await {
+            Ok(0) => break,
+            Ok(n) => {
+                total = total.saturating_add(n);
+                if captured.len() < limit {
+                    let take = (limit - captured.len()).min(n);
+                    captured.extend_from_slice(&buf[..take]);
+                    if take < n {
+                        truncated = true;
+                    }
+                } else {
+                    truncated = true;
+                }
+            }
+            Err(_) => break,
+        }
+    }
+    (captured, total, truncated)
+}
+
 async fn format_process_output(
     mut cmd: tokio::process::Command,
     timeout: std::time::Duration,
 ) -> Result<String, String> {
-    cmd.kill_on_drop(true);
-    let out = tokio::time::timeout(timeout, cmd.output())
-        .await
-        .map_err(|_| format!("command timed out after {}s", timeout.as_secs()))?
-        .map_err(|e| e.to_string())?;
+    cmd.kill_on_drop(true)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped());
+    let mut child = cmd.spawn().map_err(|e| e.to_string())?;
+    let stdout_pipe = child.stdout.take();
+    let stderr_pipe = child.stderr.take();
+
+    let run = async {
+        let out_fut = async {
+            match stdout_pipe {
+                Some(r) => read_async_bounded(r, MAX_FOREGROUND_OUTPUT_BYTES).await,
+                None => (Vec::new(), 0, false),
+            }
+        };
+        let err_fut = async {
+            match stderr_pipe {
+                Some(r) => read_async_bounded(r, MAX_FOREGROUND_OUTPUT_BYTES).await,
+                None => (Vec::new(), 0, false),
+            }
+        };
+        let (status, (stdout_bytes, stdout_total, stdout_trunc), (stderr_bytes, stderr_total, stderr_trunc)) =
+            tokio::join!(child.wait(), out_fut, err_fut);
+        let status = status.map_err(|e| e.to_string())?;
+        Ok::<_, String>((
+            status,
+            stdout_bytes,
+            stdout_total,
+            stdout_trunc,
+            stderr_bytes,
+            stderr_total,
+            stderr_trunc,
+        ))
+    };
+
+    let (status, stdout_bytes, stdout_total, stdout_trunc, stderr_bytes, stderr_total, stderr_trunc) =
+        tokio::time::timeout(timeout, run)
+            .await
+            .map_err(|_| format!("command timed out after {}s", timeout.as_secs()))??;
+
     let mut text = String::new();
-    text.push_str(&String::from_utf8_lossy(&out.stdout));
-    if !out.stderr.is_empty() {
-        text.push_str("\nstderr:\n");
-        text.push_str(&String::from_utf8_lossy(&out.stderr));
+    text.push_str(&String::from_utf8_lossy(&stdout_bytes));
+    if stdout_trunc {
+        text.push_str(&format!(
+            "\n... [stdout truncated at {} KiB; total {} bytes]",
+            MAX_FOREGROUND_OUTPUT_BYTES / 1024,
+            stdout_total
+        ));
     }
-    text.push_str(&format!("\nexit={}\n", out.status.code().unwrap_or(-1)));
+    if !stderr_bytes.is_empty() {
+        text.push_str("\nstderr:\n");
+        text.push_str(&String::from_utf8_lossy(&stderr_bytes));
+        if stderr_trunc {
+            text.push_str(&format!(
+                "\n... [stderr truncated at {} KiB; total {} bytes]",
+                MAX_FOREGROUND_OUTPUT_BYTES / 1024,
+                stderr_total
+            ));
+        }
+    }
+    text.push_str(&format!("\nexit={}\n", status.code().unwrap_or(-1)));
     Ok(text)
 }
 

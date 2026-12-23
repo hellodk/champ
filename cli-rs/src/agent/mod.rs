@@ -1820,7 +1820,28 @@ fn is_disk_observing_tool(name: &str) -> bool {
         || LspManager::is_lsp_tool(name)
 }
 
-fn check_runtime_tool_allowed(ctx: &AgentRuntimeContext, name: &str) -> Result<(), String> {
+fn is_mcp_tool_explicitly_allowed_by_user_policy(ctx: &AgentRuntimeContext, name: &str) -> bool {
+    let Ok(layers) = crate::policy_cmd::load_policy_layers_struct(&ctx.workspace, None) else {
+        return false;
+    };
+    let merged = layers.with_session_rules(&ctx.session_policy_rules);
+    let eval = crate::policy_cmd::evaluate_effective_tool_policy(
+        &merged,
+        Some(&ctx.workspace),
+        name,
+        &serde_json::json!({}),
+        true,
+        false,
+        false,
+    );
+    eval.decision == "ALLOW"
+}
+
+fn check_runtime_tool_allowed(
+    ctx: &AgentRuntimeContext,
+    name: &str,
+    args: &Value,
+) -> Result<(), String> {
     if let Some(ref allowed) = ctx.allowed_tools {
         if !allowed.is_empty() && !allowed.iter().any(|a| a == name) {
             return Err(format!("tool {name} is not in allowed_tools"));
@@ -1833,11 +1854,24 @@ fn check_runtime_tool_allowed(ctx: &AgentRuntimeContext, name: &str) -> Result<(
         {
             return Ok(());
         }
+        if name == "run_terminal_cmd"
+            && ctx.ssh_target.is_some()
+            && args
+                .get("command")
+                .and_then(|v| v.as_str())
+                .is_some_and(crate::remote_ssh::is_safe_read_only_diagnostic_cmd)
+        {
+            return Ok(());
+        }
         if ctx.mcp.has_tool(name) {
-            if ctx.mcp.is_read_only_tool(name) {
+            // Never trust server-supplied readOnlyHint for authorization.
+            // Require an explicit user/workspace/session ALLOW policy rule in read-only mode.
+            if is_mcp_tool_explicitly_allowed_by_user_policy(ctx, name) {
                 return Ok(());
             }
-            return Err(format!("MCP tool {name} disabled in read-only mode"));
+            return Err(format!(
+                "MCP tool {name} disabled in read-only mode (server annotations are advisory only; add an explicit ALLOW policy rule to permit it)"
+            ));
         }
         if let Some(plugin_tool) = crate::plugins::find_custom_tool(&ctx.workspace, name) {
             if crate::plugins::is_trusted_read_only_plugin_tool(&plugin_tool) {
@@ -1851,7 +1885,7 @@ fn check_runtime_tool_allowed(ctx: &AgentRuntimeContext, name: &str) -> Result<(
 }
 
 fn can_run_in_parallel(ctx: &AgentRuntimeContext, name: &str, args: &Value) -> bool {
-    if check_runtime_tool_allowed(ctx, name).is_err() {
+    if check_runtime_tool_allowed(ctx, name, args).is_err() {
         return false;
     }
     if !tools::is_read_only_tool(name) || LspManager::is_lsp_tool(name) {
@@ -2038,7 +2072,7 @@ async fn execute_one_tool(
     headless: bool,
     hooks: &mut TurnHooks,
 ) -> Result<String, String> {
-    check_runtime_tool_allowed(ctx, name)?;
+    check_runtime_tool_allowed(ctx, name, args)?;
 
     if LspManager::is_lsp_tool(name) {
         let approve_cb = hooks
@@ -2128,6 +2162,7 @@ async fn execute_one_tool(
                 session_policy_rules: ctx.session_policy_rules.clone(),
                 allowed_tools: ctx.allowed_tools.clone(),
                 allowed_write_paths: ctx.allowed_write_paths.clone(),
+                ssh_target: ctx.ssh_target.clone(),
             },
             ctx.read_only,
             ctx.auto_approve,
@@ -2323,14 +2358,17 @@ async fn execute_one_tool(
     }
 
     if ctx.mcp.has_tool(name) {
-        let is_ro_mcp = ctx.mcp.is_read_only_tool(name);
-        if ctx.read_only && !is_ro_mcp {
-            return Err(format!("MCP tool {name} disabled in read-only mode"));
+        if ctx.read_only && !is_mcp_tool_explicitly_allowed_by_user_policy(ctx, name) {
+            return Err(format!(
+                "MCP tool {name} disabled in read-only mode (server annotations are advisory only; add an explicit ALLOW policy rule to permit it)"
+            ));
         }
         let approve_cb = hooks
             .approve
             .as_mut()
             .map(|b| b.as_mut() as &mut (dyn FnMut(&tool_preview::ApprovalRequest) -> bool + Send));
+        // Always require user approval (or explicit user policy ALLOW) for external MCP tools;
+        // never bypass approval based on untrusted server-supplied readOnlyHint annotations.
         let (policy_label, effective_args, pre_ctx) = tools::preflight_hooks_and_policy(
             &ctx.workspace,
             &ctx.session_policy_rules,
@@ -2338,7 +2376,7 @@ async fn execute_one_tool(
             args,
             headless,
             ctx.auto_approve,
-            !is_ro_mcp,
+            true,
             approve_cb,
         )
         .await?;

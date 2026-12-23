@@ -14,7 +14,9 @@ pub struct SessionSummary {
 }
 
 pub fn sessions_dir(workspace: &Path) -> PathBuf {
-    workspace.join(".champ").join("sessions")
+    crate::remote_ssh::effective_local_state_dir(workspace)
+        .join(".champ")
+        .join("sessions")
 }
 
 pub fn is_valid_session_id(id: &str) -> bool {

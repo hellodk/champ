@@ -8,6 +8,9 @@
  */
 import * as path from "path";
 import * as fs from "fs/promises";
+import { constants as fsConstants } from "fs";
+
+const O_NOFOLLOW = fsConstants.O_NOFOLLOW ?? 0;
 
 export interface MemoryItem {
   id: string;
@@ -35,21 +38,86 @@ function isValidMemoryItem(item: unknown): item is MemoryItem {
 
 export class MemoryBank {
   private items: MemoryItem[] = [];
+  private readonly workspaceRoot: string;
   private readonly filePath: string;
   private _loaded = false;
 
   constructor(workspaceRoot: string) {
+    this.workspaceRoot = workspaceRoot;
     this.filePath = path.join(workspaceRoot, ".champ", "memory.json");
   }
 
   /**
+   * Reject symlinks along `<workspaceRoot>/.champ/memory.json` and ensure the
+   * canonical target stays strictly inside the workspace root (preventing
+   * symlink tricks that expose `~/.champ/memory.json` or other external files).
+   */
+  private async assertSafeMemoryPath(): Promise<void> {
+    const canonicalRoot = await fs.realpath(this.workspaceRoot);
+    const champDir = path.dirname(this.filePath);
+    let canonicalChampDir: string | null = null;
+    try {
+      const dirStat = await fs.lstat(champDir);
+      if (dirStat.isSymbolicLink() || !dirStat.isDirectory()) {
+        throw new Error(
+          `Refusing to follow symlink or non-directory memory dir: ${champDir}`,
+        );
+      }
+      canonicalChampDir = await fs.realpath(champDir);
+      const dirRel = path.relative(canonicalRoot, canonicalChampDir);
+      if (dirRel.startsWith("..") || path.isAbsolute(dirRel)) {
+        throw new Error(
+          `Refusing memory directory outside workspace root: ${champDir}`,
+        );
+      }
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException).code !== "ENOENT") throw err;
+    }
+
+    try {
+      const fileStat = await fs.lstat(this.filePath);
+      if (fileStat.isSymbolicLink() || !fileStat.isFile()) {
+        throw new Error(
+          `Refusing to follow symlink or non-regular memory file: ${this.filePath}`,
+        );
+      }
+      if (canonicalChampDir) {
+        const canonicalFile = await fs.realpath(this.filePath);
+        const fileRel = path.relative(canonicalChampDir, canonicalFile);
+        if (fileRel.startsWith("..") || path.isAbsolute(fileRel)) {
+          throw new Error(
+            `Refusing memory file outside workspace root: ${this.filePath}`,
+          );
+        }
+      }
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException).code !== "ENOENT") throw err;
+    }
+  }
+
+  /**
    * Reads filePath, parses JSON array, stores in this.items.
-   * Silently ignores ENOENT. Warns on other errors. Sets this.loaded = true.
+   * Silently ignores ENOENT. Warns on other errors (including symlink rejection).
+   * Sets this.loaded = true.
    */
   async load(): Promise<void> {
     try {
-      const raw = await fs.readFile(this.filePath, "utf-8");
-      const parsed = JSON.parse(raw as string) as unknown[];
+      await this.assertSafeMemoryPath();
+      const handle = await fs.open(
+        this.filePath,
+        fsConstants.O_RDONLY | O_NOFOLLOW,
+      );
+      let raw: string;
+      try {
+        const stat = await handle.stat();
+        if (!stat.isFile()) {
+          throw new Error(`Refusing non-regular memory file: ${this.filePath}`);
+        }
+        raw = await handle.readFile({ encoding: "utf-8" });
+      } finally {
+        await handle.close();
+      }
+      const parsed = JSON.parse(raw) as unknown[];
       if (Array.isArray(parsed)) {
         this.items = parsed.filter(isValidMemoryItem);
         const dropped = parsed.length - this.items.length;
@@ -182,9 +250,30 @@ export class MemoryBank {
 
   private async _doPersist(): Promise<void> {
     try {
+      await this.assertSafeMemoryPath();
       await fs.mkdir(path.dirname(this.filePath), { recursive: true });
       const tmpPath = `${this.filePath}.tmp`;
-      await fs.writeFile(tmpPath, JSON.stringify(this.items, null, 2), "utf-8");
+      try {
+        const tmpStat = await fs.lstat(tmpPath);
+        if (tmpStat.isSymbolicLink()) {
+          throw new Error(`Refusing to follow symlink temp file: ${tmpPath}`);
+        }
+      } catch (err) {
+        if ((err as NodeJS.ErrnoException).code !== "ENOENT") throw err;
+      }
+      const handle = await fs.open(
+        tmpPath,
+        fsConstants.O_WRONLY |
+          fsConstants.O_CREAT |
+          fsConstants.O_TRUNC |
+          O_NOFOLLOW,
+        0o600,
+      );
+      try {
+        await handle.writeFile(JSON.stringify(this.items, null, 2), "utf-8");
+      } finally {
+        await handle.close();
+      }
       await fs.rename(tmpPath, this.filePath); // atomic on POSIX, near-atomic on Windows
     } catch (err) {
       console.warn("Champ MemoryBank: failed to persist memory.json:", err);

@@ -2,14 +2,73 @@
 
 use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
-use std::io::Write;
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::time::Instant;
+use std::sync::Mutex;
+use std::time::{Duration, Instant};
 
 use serde_json::Value;
 
 use crate::doctor_cmd::{check_openssh_meets_min, parse_openssh_version};
+
+/// Maximum bytes captured from a single remote SSH command's stdout or stderr.
+pub const MAX_REMOTE_OUTPUT_BYTES: usize = 512 * 1024;
+/// Default timeout for remote SSH commands when `CHAMP_SHELL_TIMEOUT_SECS` is unset.
+const DEFAULT_REMOTE_CMD_TIMEOUT_SECS: u64 = 120;
+
+static ACTIVE_SSH_CLEANUP: Mutex<Option<SshTarget>> = Mutex::new(None);
+
+/// Register the active SSH session target so signal handlers can unmount `sshfs` and close ControlMaster.
+pub fn register_active_ssh_cleanup(target: Option<SshTarget>) {
+    if let Ok(mut guard) = ACTIVE_SSH_CLEANUP.lock() {
+        *guard = target;
+    }
+}
+
+/// Tear down any active SSH `sshfs` mount and `ControlMaster` socket (idempotent, safe from signal handlers).
+pub fn cleanup_active_ssh_session() {
+    let target = ACTIVE_SSH_CLEANUP.lock().ok().and_then(|mut g| g.take());
+    if let Some(t) = target {
+        if let Some(ref mount_dir) = t.mount_point {
+            unmount_sshfs(mount_dir);
+            let _ = std::fs::remove_dir(mount_dir);
+        }
+        if let Some(ref sock) = t.control_path {
+            close_control_master(&t, sock);
+            let _ = std::fs::remove_file(sock);
+        }
+    }
+}
+
+/// When `workspace` is a local `sshfs` mount point (`~/.champ/mounts/<id>` or `<tmp>/champ-mounts/<id>`),
+/// redirect `.champ/` metadata (audit logs, sessions, checkpoints) to a local state directory
+/// (`~/.champ/remote-state/<id>`) so Champ never pollutes or fails on remote production directories.
+pub fn effective_local_state_dir(workspace: &Path) -> PathBuf {
+    let home_mounts = std::env::var("HOME")
+        .map(PathBuf::from)
+        .map(|h| h.join(".champ").join("mounts"))
+        .ok();
+    let tmp_mounts = std::env::temp_dir().join("champ-mounts");
+
+    let mount_leaf = home_mounts
+        .as_ref()
+        .and_then(|base| workspace.strip_prefix(base).ok())
+        .or_else(|| workspace.strip_prefix(&tmp_mounts).ok())
+        .and_then(|rel| rel.components().next())
+        .map(|c| c.as_os_str().to_string_lossy().to_string());
+
+    if let Some(leaf) = mount_leaf {
+        let base = std::env::var("HOME")
+            .map(PathBuf::from)
+            .map(|h| h.join(".champ").join("remote-state"))
+            .unwrap_or_else(|_| std::env::temp_dir().join("champ-remote-state"));
+        let dir = base.join(leaf);
+        let _ = std::fs::create_dir_all(&dir);
+        return dir;
+    }
+    workspace.to_path_buf()
+}
 
 const SSH_SAFE_ENV_ALLOWLIST: &[&str] = &[
     "PATH",
@@ -75,6 +134,7 @@ impl SshWorkspaceSession {
             return;
         }
         self.closed = true;
+        register_active_ssh_cleanup(None);
         if let Some(ref mount_dir) = self.target.mount_point {
             unmount_sshfs(mount_dir);
             let _ = std::fs::remove_dir(mount_dir);
@@ -194,7 +254,8 @@ pub fn parse_ssh_workspace_spec(raw: &str) -> Result<SshTarget, String> {
         };
 
         let remote_path = match path_part {
-            None | Some("") => "~".to_string(),
+            None => "~".to_string(),
+            Some("") => "/".to_string(),
             Some(p) => {
                 if has_injection_chars(p) {
                     return Err("invalid remote path".into());
@@ -264,7 +325,7 @@ pub fn parse_ssh_workspace_spec(raw: &str) -> Result<SshTarget, String> {
     Err("workspace must use ssh://[user@]host[:port][/path] or user@host[:path]".into())
 }
 
-/// Ensure a tool-supplied relative path stays within the remote workspace root.
+/// Ensure a tool-supplied relative path stays within the remote workspace root (used for writes/edits/deletes).
 pub fn validate_remote_rel_path(rel: &str) -> Result<String, String> {
     let trimmed = rel.trim();
     if trimmed.is_empty() || trimmed == "." {
@@ -285,6 +346,128 @@ pub fn validate_remote_rel_path(rel: &str) -> Result<String, String> {
         }
     }
     Ok(trimmed.replace('\\', "/"))
+}
+
+/// Validate a read-only remote path: allows either workspace-relative paths OR absolute system paths
+/// (e.g. `/var/log/nginx/error.log`, `/etc/systemd/system/...`) for machine troubleshooting,
+/// while still rejecting control chars, `..` traversal, and leading `-`.
+pub fn validate_remote_read_path(path: &str) -> Result<String, String> {
+    let trimmed = path.trim();
+    if trimmed.is_empty() || trimmed == "." {
+        return Ok(".".to_string());
+    }
+    if has_path_control_chars(trimmed) {
+        return Err("remote path contains invalid control characters".into());
+    }
+    if trimmed.starts_with('-') {
+        return Err("remote path cannot start with '-'".into());
+    }
+    if trimmed.starts_with('~') {
+        return Err("remote path cannot use '~'; use an absolute path or workspace-relative path".into());
+    }
+    for segment in trimmed.split(['/', '\\']) {
+        if segment == ".." {
+            return Err("remote path traversal ('..') is not allowed".into());
+        }
+    }
+    Ok(trimmed.replace('\\', "/"))
+}
+
+/// Allowlist of safe read-only diagnostic commands permitted in `read-only` mode on SSH targets.
+/// Rejects shell chaining, redirection, subshells, backgrounding, and mutating flags.
+pub fn is_safe_read_only_diagnostic_cmd(command: &str) -> bool {
+    let trimmed = command.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    // Reject any shell chaining, redirection, command substitution, or control characters.
+    for forbidden in [";", "&&", "||", "`", "$(", "${", ">", "<", "\n", "\r", "\0"] {
+        if trimmed.contains(forbidden) {
+            return false;
+        }
+    }
+    // Reject backgrounding `&` (single `&` not part of `&&`).
+    if trimmed.contains('&') {
+        return false;
+    }
+
+    // Allow simple single-pipe chains where every segment is a known read-only diagnostic command.
+    let segments: Vec<&str> = trimmed.split('|').collect();
+    if segments.is_empty() || segments.len() > 6 {
+        return false;
+    }
+    for seg in segments {
+        let tokens: Vec<&str> = seg.split_whitespace().collect();
+        let Some(&bin) = tokens.first() else {
+            return false;
+        };
+        let args = &tokens[1..];
+        let allowed = match bin {
+            "ps" | "df" | "du" | "free" | "uptime" | "uname" | "hostname" | "whoami" | "id"
+            | "date" | "ls" | "stat" | "file" | "cat" | "head" | "wc" | "sort" | "uniq" | "cut"
+            | "tr" | "grep" | "egrep" | "fgrep" | "rg" | "zgrep" | "zcat" | "dmesg" | "ss"
+            | "netstat" | "lsof" | "lsblk" | "lscpu" | "lsmod" | "env" | "printenv" | "ulimit" => {
+                true
+            }
+            "tail" => !args.iter().any(|a| *a == "-f" || *a == "-F" || a.starts_with("--follow")),
+            "mount" => args.is_empty(),
+            "journalctl" => !args.iter().any(|a| {
+                *a == "-f"
+                    || a.starts_with("--follow")
+                    || a.starts_with("--vacuum")
+                    || *a == "--rotate"
+                    || *a == "--flush"
+                    || *a == "--sync"
+                    || *a == "--relinquish-var"
+            }),
+            "systemctl" => matches!(
+                args.first().copied(),
+                Some(
+                    "status"
+                        | "is-active"
+                        | "is-failed"
+                        | "is-enabled"
+                        | "list-units"
+                        | "list-unit-files"
+                        | "list-timers"
+                        | "list-sockets"
+                        | "show"
+                        | "cat"
+                )
+            ),
+            "ip" => args.iter().any(|a| {
+                matches!(
+                    *a,
+                    "a" | "addr" | "address" | "r" | "route" | "l" | "link" | "n" | "neigh"
+                )
+            }) && !args.iter().any(|a| matches!(*a, "add" | "del" | "delete" | "set" | "flush" | "replace" | "change")),
+            "docker" => match args.first().copied() {
+                Some("ps" | "inspect" | "images" | "info" | "version") => true,
+                Some("logs") => !args.iter().any(|a| *a == "-f" || *a == "--follow"),
+                Some("stats") => args.contains(&"--no-stream"),
+                _ => false,
+            },
+            "kubectl" => match args.first().copied() {
+                Some("get" | "describe" | "top" | "version" | "cluster-info") => {
+                    !args.iter().any(|a| *a == "-w" || *a == "--watch")
+                }
+                Some("logs") => !args.iter().any(|a| *a == "-f" || *a == "--follow"),
+                _ => false,
+            },
+            "git" => matches!(
+                args.first().copied(),
+                Some("status" | "log" | "diff" | "show" | "branch" | "rev-parse" | "describe")
+            ) && !args.iter().any(|a| matches!(*a, "-D" | "-d" | "-m" | "-M" | "--delete")),
+            "nginx" => args == ["-t"] || args == ["-T"] || args == ["-v"] || args == ["-V"],
+            "apachectl" | "httpd" => args == ["-t"] || args == ["-S"] || args == ["-M"],
+            "haproxy" => args.contains(&"-c"),
+            _ => false,
+        };
+        if !allowed {
+            return false;
+        }
+    }
+    true
 }
 
 pub fn openssh_install_remediation() -> &'static str {
@@ -836,32 +1019,189 @@ pub fn probe_ssh_connection(target: &SshTarget) -> Result<SshTransportMetrics, D
     }
 }
 
+fn remote_cmd_timeout() -> Duration {
+    let secs = std::env::var("CHAMP_SHELL_TIMEOUT_SECS")
+        .ok()
+        .and_then(|v| v.parse::<u64>().ok())
+        .filter(|&s| s > 0)
+        .unwrap_or(DEFAULT_REMOTE_CMD_TIMEOUT_SECS);
+    Duration::from_secs(secs)
+}
+
+/// Read up to `limit` bytes from `reader`, then continue draining any remaining bytes
+/// so the child process never blocks on a full pipe. Returns `(captured, total_bytes, truncated)`.
+fn read_bounded_stream<R: Read>(mut reader: R, limit: usize) -> (Vec<u8>, usize, bool) {
+    let mut captured = Vec::new();
+    let mut total = 0usize;
+    let mut truncated = false;
+    let mut buf = [0u8; 8192];
+    loop {
+        match reader.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => {
+                total = total.saturating_add(n);
+                if captured.len() < limit {
+                    let take = (limit - captured.len()).min(n);
+                    captured.extend_from_slice(&buf[..take]);
+                    if take < n {
+                        truncated = true;
+                    }
+                } else {
+                    truncated = true;
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(_) => break,
+        }
+    }
+    (captured, total, truncated)
+}
+
+/// Execute a shell command on the remote host with timeout enforcement, bounded output capture,
+/// and structured exit-code reporting (distinguishing SSH transport failure exit 255 from
+/// normal non-zero command exits like `grep` exit 1 or `systemctl is-active` exit 3).
 pub fn exec_remote_command(target: &SshTarget, command: &str) -> Result<String, String> {
-    let remote_cmd = format!("{} && {}", shell_cd_remote_path(&target.remote_path), command);
+    let remote_cmd = format!(
+        "{} && {{ {}; }}",
+        shell_cd_remote_path(&target.remote_path),
+        command
+    );
     let mut args = ssh_base_args(target);
     args.push(remote_cmd);
     let mut cmd = Command::new("ssh");
-    cmd.args(&args);
+    cmd.args(&args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
     configure_safe_ssh_env(&mut cmd);
-    let out = cmd.output().map_err(|e| format_spawn_error("ssh", &e))?;
-    let stdout = String::from_utf8_lossy(&out.stdout).to_string();
-    let stderr = String::from_utf8_lossy(&out.stderr).to_string();
-    if out.status.success() {
-        if stderr.trim().is_empty() {
-            Ok(stdout)
-        } else if stdout.trim().is_empty() {
-            Ok(stderr)
-        } else {
-            Ok(format!("{stdout}\n{stderr}"))
+
+    let mut child = cmd.spawn().map_err(|e| format_spawn_error("ssh", &e))?;
+    let stdout_pipe = child.stdout.take();
+    let stderr_pipe = child.stderr.take();
+
+    let out_handle = std::thread::spawn(move || {
+        stdout_pipe
+            .map(|r| read_bounded_stream(r, MAX_REMOTE_OUTPUT_BYTES))
+            .unwrap_or_else(|| (Vec::new(), 0, false))
+    });
+    let err_handle = std::thread::spawn(move || {
+        stderr_pipe
+            .map(|r| read_bounded_stream(r, MAX_REMOTE_OUTPUT_BYTES))
+            .unwrap_or_else(|| (Vec::new(), 0, false))
+    });
+
+    let timeout = remote_cmd_timeout();
+    let deadline = Instant::now() + timeout;
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(st)) => break st,
+            Ok(None) => {
+                if Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    let _ = out_handle.join();
+                    let _ = err_handle.join();
+                    return Err(format!(
+                        "SSH command timed out after {}s on {}",
+                        timeout.as_secs(),
+                        target.display_uri
+                    ));
+                }
+                std::thread::sleep(Duration::from_millis(15));
+            }
+            Err(e) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                let _ = out_handle.join();
+                let _ = err_handle.join();
+                return Err(format!("SSH command wait failed: {e}"));
+            }
         }
+    };
+
+    let (stdout_bytes, stdout_total, stdout_trunc) =
+        out_handle.join().unwrap_or_else(|_| (Vec::new(), 0, false));
+    let (stderr_bytes, stderr_total, stderr_trunc) =
+        err_handle.join().unwrap_or_else(|_| (Vec::new(), 0, false));
+
+    let mut stdout = String::from_utf8_lossy(&stdout_bytes).to_string();
+    if stdout_trunc {
+        stdout.push_str(&format!(
+            "\n... [stdout truncated at {} KiB; total {} bytes]",
+            MAX_REMOTE_OUTPUT_BYTES / 1024,
+            stdout_total
+        ));
+    }
+    let mut stderr = String::from_utf8_lossy(&stderr_bytes).to_string();
+    if stderr_trunc {
+        stderr.push_str(&format!(
+            "\n... [stderr truncated at {} KiB; total {} bytes]",
+            MAX_REMOTE_OUTPUT_BYTES / 1024,
+            stderr_total
+        ));
+    }
+
+    let combined = if stderr.trim().is_empty() {
+        stdout.clone()
+    } else if stdout.trim().is_empty() {
+        stderr.clone()
     } else {
-        Err(format_ssh_failure(target, if stderr.trim().is_empty() { &stdout } else { &stderr }))
+        format!("{stdout}\n{stderr}")
+    };
+
+    if status.success() {
+        return Ok(combined);
+    }
+
+    let code = status.code().unwrap_or(-1);
+    // OpenSSH reserves exit code 255 for SSH transport/connection/auth failures.
+    if code == 255 {
+        return Err(format_ssh_failure(
+            target,
+            if stderr.trim().is_empty() {
+                &stdout
+            } else {
+                &stderr
+            },
+        ));
+    }
+
+    if combined.trim().is_empty() {
+        Ok(format!("[exit code {code}]"))
+    } else {
+        Ok(format!("[exit code {code}]\n{combined}"))
     }
 }
 
-pub fn read_remote_file(target: &SshTarget, rel_path: &str) -> Result<String, String> {
-    let safe_rel = validate_remote_rel_path(rel_path)?;
-    exec_remote_command(target, &format!("cat -- {}", shell_quote_remote_path(&safe_rel)))
+pub fn read_remote_file(target: &SshTarget, path: &str) -> Result<String, String> {
+    read_remote_file_range(target, path, None, None)
+}
+
+pub fn read_remote_file_range(
+    target: &SshTarget,
+    path: &str,
+    start_line: Option<usize>,
+    end_line: Option<usize>,
+) -> Result<String, String> {
+    let safe_path = validate_remote_read_path(path)?;
+    let quoted = shell_quote_remote_path(&safe_path);
+    let cmd = match (start_line, end_line) {
+        (Some(s), Some(e)) => {
+            let start = s.max(1);
+            let end = e.max(start);
+            format!("sed -n '{start},{end}p' -- {quoted}")
+        }
+        (Some(s), None) => {
+            let start = s.max(1);
+            format!("sed -n '{start},$p' -- {quoted}")
+        }
+        (None, Some(e)) => {
+            let end = e.max(1);
+            format!("sed -n '1,{end}p' -- {quoted}")
+        }
+        (None, None) => format!("head -c {} -- {quoted}", MAX_REMOTE_OUTPUT_BYTES + 1),
+    };
+    exec_remote_command(target, &cmd)
 }
 
 pub fn write_remote_file(
@@ -900,7 +1240,7 @@ pub fn write_remote_file(
 }
 
 pub fn list_remote_dir(target: &SshTarget, rel_path: &str) -> Result<String, String> {
-    let safe_rel = validate_remote_rel_path(rel_path)?;
+    let safe_rel = validate_remote_read_path(rel_path)?;
     exec_remote_command(target, &format!("ls -la -- {}", shell_quote_remote_path(&safe_rel)))
 }
 
@@ -911,7 +1251,7 @@ pub fn remote_git_status(target: &SshTarget) -> Result<String, String> {
 pub fn remote_git_diff(target: &SshTarget, rel_path: Option<&str>) -> Result<String, String> {
     let cmd = match rel_path.filter(|s| !s.trim().is_empty()) {
         Some(p) => {
-            let safe = validate_remote_rel_path(p)?;
+            let safe = validate_remote_read_path(p)?;
             format!("git diff -- {}", shell_quote_remote_path(&safe))
         }
         None => "git diff".to_string(),
@@ -925,7 +1265,7 @@ pub fn remote_grep(
     rel_path: Option<&str>,
 ) -> Result<String, String> {
     let scope = match rel_path.filter(|s| !s.trim().is_empty()) {
-        Some(p) => validate_remote_rel_path(p)?,
+        Some(p) => validate_remote_read_path(p)?,
         None => ".".to_string(),
     };
     let q_pat = shell_quote_remote_path(pattern);
@@ -974,7 +1314,7 @@ pub fn remote_file_search(
     rel_path: Option<&str>,
 ) -> Result<String, String> {
     let scope = match rel_path.filter(|s| !s.trim().is_empty()) {
-        Some(p) => validate_remote_rel_path(p)?,
+        Some(p) => validate_remote_read_path(p)?,
         None => ".".to_string(),
     };
     let q_scope = shell_quote_remote_path(&scope);
@@ -989,7 +1329,7 @@ pub fn remote_file_search(
 
 pub fn remote_repo_inventory(target: &SshTarget, rel_path: Option<&str>) -> Result<String, String> {
     let scope = match rel_path.filter(|s| !s.trim().is_empty()) {
-        Some(p) => validate_remote_rel_path(p)?,
+        Some(p) => validate_remote_read_path(p)?,
         None => ".".to_string(),
     };
     let q_scope = shell_quote_remote_path(&scope);
@@ -1021,7 +1361,23 @@ pub fn execute_remote_tool(target: &SshTarget, name: &str, args: &Value) -> Resu
                 .get("path")
                 .and_then(|v| v.as_str())
                 .ok_or_else(|| "missing 'path' argument".to_string())?;
-            read_remote_file(target, path)
+            let start_line = args
+                .get("start_line")
+                .or_else(|| args.get("startLine"))
+                .or_else(|| args.get("offset"))
+                .and_then(|v| v.as_u64())
+                .map(|n| n as usize);
+            let end_line = args
+                .get("end_line")
+                .or_else(|| args.get("endLine"))
+                .and_then(|v| v.as_u64())
+                .map(|n| n as usize)
+                .or_else(|| {
+                    args.get("limit")
+                        .and_then(|v| v.as_u64())
+                        .map(|lim| start_line.unwrap_or(1).saturating_add(lim as usize).saturating_sub(1))
+                });
+            read_remote_file_range(target, path, start_line, end_line)
         }
         "read_files" => {
             let paths = args
@@ -1196,5 +1552,54 @@ mod tests {
         assert!(validate_remote_rel_path("../etc/passwd").is_err());
         assert!(validate_remote_rel_path("/etc/passwd").is_err());
         assert_eq!(validate_remote_rel_path("src/main.rs").unwrap(), "src/main.rs");
+    }
+
+    #[test]
+    fn parse_preserves_explicit_root_slash() {
+        let root = parse_ssh_workspace_spec("ssh://ops@prod-01/").unwrap();
+        assert_eq!(root.remote_path, "/");
+        assert_eq!(root.display_uri, "ssh://ops@prod-01/");
+        assert_eq!(shell_cd_remote_path(&root.remote_path), "cd '/'");
+
+        let home = parse_ssh_workspace_spec("ssh://ops@prod-01").unwrap();
+        assert_eq!(home.remote_path, "~");
+        assert_eq!(home.display_uri, "ssh://ops@prod-01");
+    }
+
+    #[test]
+    fn read_path_allows_abs_system_paths_but_blocks_traversal() {
+        assert_eq!(
+            validate_remote_read_path("/var/log/nginx/error.log").unwrap(),
+            "/var/log/nginx/error.log"
+        );
+        assert_eq!(validate_remote_read_path("src/main.rs").unwrap(), "src/main.rs");
+        assert!(validate_remote_read_path("/var/log/../etc/shadow").is_err());
+        assert!(validate_remote_read_path("-rf").is_err());
+        assert!(validate_remote_read_path("~/secret").is_err());
+    }
+
+    #[test]
+    fn safe_read_only_diagnostic_cmd_allowlist() {
+        assert!(is_safe_read_only_diagnostic_cmd("df -h"));
+        assert!(is_safe_read_only_diagnostic_cmd("systemctl status nginx"));
+        assert!(is_safe_read_only_diagnostic_cmd("journalctl -u nginx -n 50 | grep -i error"));
+        assert!(is_safe_read_only_diagnostic_cmd("ps aux | grep nginx | head -n 20"));
+        assert!(is_safe_read_only_diagnostic_cmd("docker logs --tail 100 web"));
+        assert!(!is_safe_read_only_diagnostic_cmd("tail -f /var/log/syslog"));
+        assert!(!is_safe_read_only_diagnostic_cmd("journalctl -f"));
+        assert!(!is_safe_read_only_diagnostic_cmd("systemctl restart nginx"));
+        assert!(!is_safe_read_only_diagnostic_cmd("rm -rf /tmp/foo"));
+        assert!(!is_safe_read_only_diagnostic_cmd("df -h > /tmp/out"));
+        assert!(!is_safe_read_only_diagnostic_cmd("df -h; rm -rf /"));
+        assert!(!is_safe_read_only_diagnostic_cmd("cat $(whoami)"));
+    }
+
+    #[test]
+    fn bounded_stream_caps_and_drains() {
+        let data = [b'a'; 100];
+        let (cap, total, trunc) = read_bounded_stream(&data[..], 32);
+        assert_eq!(cap.len(), 32);
+        assert_eq!(total, 100);
+        assert!(trunc);
     }
 }

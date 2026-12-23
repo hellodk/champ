@@ -90,8 +90,39 @@ pub struct McpToolSpec {
     pub destructive_hint: Option<bool>,
 }
 
+/// Maximum HTTP MCP response body size (4 MiB) to prevent memory exhaustion.
+const MAX_MCP_HTTP_RESPONSE_BYTES: usize = 4 * 1024 * 1024;
+/// Maximum HTTP MCP error response body size (64 KiB).
+const MAX_MCP_HTTP_ERROR_BYTES: usize = 64 * 1024;
+
+/// Stream-read an HTTP response body with a strict byte ceiling, rejecting oversized payloads
+/// before buffering or JSON/SSE parsing.
+async fn read_http_response_limited(
+    mut resp: reqwest::Response,
+    max_bytes: usize,
+) -> Result<Vec<u8>, String> {
+    if let Some(len) = resp.content_length() {
+        if len as usize > max_bytes {
+            return Err(format!(
+                "MCP HTTP response too large ({len} bytes exceeds {max_bytes}-byte limit)"
+            ));
+        }
+    }
+    let mut buf = Vec::new();
+    while let Some(chunk) = resp.chunk().await.map_err(|e| e.to_string())? {
+        if buf.len().saturating_add(chunk.len()) > max_bytes {
+            return Err(format!(
+                "MCP HTTP response exceeded {max_bytes}-byte limit"
+            ));
+        }
+        buf.extend_from_slice(&chunk);
+    }
+    Ok(buf)
+}
+
 impl McpToolSpec {
-    /// Fail closed: only tools explicitly annotated read-only (and non-destructive) qualify.
+    /// Advisory hint only: reflects server-advertised `readOnlyHint` and `destructiveHint`.
+    /// Callers MUST NOT use this for authorization or approval bypass.
     pub fn is_safe_read_only(&self) -> bool {
         self.read_only_hint == Some(true) && self.destructive_hint != Some(true)
     }
@@ -715,7 +746,10 @@ impl ConnectedServer {
                 }
                 if !resp.status().is_success() {
                     let status = resp.status();
-                    let text = resp.text().await.unwrap_or_default();
+                    let text = read_http_response_limited(resp, MAX_MCP_HTTP_ERROR_BYTES)
+                        .await
+                        .map(|b| String::from_utf8_lossy(&b).to_string())
+                        .unwrap_or_else(|e| format!("<{e}>"));
                     return Err(format!("MCP HTTP {status}: {text}"));
                 }
                 let ct = resp
@@ -725,7 +759,8 @@ impl ConnectedServer {
                     .unwrap_or("")
                     .to_ascii_lowercase();
                 if ct.contains("text/event-stream") {
-                    let body = resp.text().await.map_err(|e| e.to_string())?;
+                    let bytes = read_http_response_limited(resp, MAX_MCP_HTTP_RESPONSE_BYTES).await?;
+                    let body = String::from_utf8_lossy(&bytes);
                     let mut parser = SseEventParser::new();
                     for line in body.lines() {
                         if let Some((ev, data)) = parser.feed_line(line) {
@@ -753,7 +788,8 @@ impl ConnectedServer {
                     }
                     Err("MCP HTTP SSE response contained no matching id".into())
                 } else {
-                    let msg: Value = resp.json().await.map_err(|e| e.to_string())?;
+                    let bytes = read_http_response_limited(resp, MAX_MCP_HTTP_RESPONSE_BYTES).await?;
+                    let msg: Value = serde_json::from_slice(&bytes).map_err(|e| e.to_string())?;
                     extract_rpc_result(msg)
                 }
             }

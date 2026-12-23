@@ -29,6 +29,7 @@ pub struct SubagentRequest {
     pub session_policy_rules: Vec<crate::policy_cmd::PolicyRule>,
     pub allowed_tools: Option<Vec<String>>,
     pub allowed_write_paths: Option<Vec<String>>,
+    pub ssh_target: Option<crate::remote_ssh::SshTarget>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -128,6 +129,7 @@ pub fn run_subagent<'a>(
         ctx.session_policy_rules = req.session_policy_rules;
         ctx.allowed_tools = req.allowed_tools;
         ctx.allowed_write_paths = req.allowed_write_paths;
+        ctx.ssh_target = req.ssh_target;
         let mut hooks = TurnHooks {
             abort,
             ..TurnHooks::default()
@@ -284,6 +286,7 @@ mod tests {
                 session_policy_rules: Vec::new(),
                 allowed_tools: None,
                 allowed_write_paths: None,
+                ssh_target: None,
             },
             false,
             true,

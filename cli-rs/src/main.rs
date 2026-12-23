@@ -184,6 +184,9 @@ fn main() {
                             f.ssh_mount_point = Some(mount_dir.to_string_lossy().to_string());
                             ws = mount_dir.clone();
                         }
+                        champ_cli_rs::remote_ssh::register_active_ssh_cleanup(Some(
+                            sess.target.clone(),
+                        ));
                         ssh_session = Some(sess);
                     }
                     Err(e) => {
@@ -194,6 +197,32 @@ fn main() {
             }
             let _ = champ_cli_rs::local_profile::ensure_local_defaults();
             let rt = tokio::runtime::Runtime::new().expect("tokio runtime");
+            #[cfg(unix)]
+            if ssh_session.is_some() {
+                rt.spawn(async {
+                    use tokio::signal::unix::{signal, SignalKind};
+                    let mut term = signal(SignalKind::terminate()).ok();
+                    let mut hup = signal(SignalKind::hangup()).ok();
+                    tokio::select! {
+                        _ = async {
+                            if let Some(ref mut s) = term {
+                                s.recv().await;
+                            } else {
+                                std::future::pending::<()>().await;
+                            }
+                        } => {}
+                        _ = async {
+                            if let Some(ref mut s) = hup {
+                                s.recv().await;
+                            } else {
+                                std::future::pending::<()>().await;
+                            }
+                        } => {}
+                    }
+                    champ_cli_rs::remote_ssh::cleanup_active_ssh_session();
+                    std::process::exit(143);
+                });
+            }
             let exit_code = if matches!(f.mode, Some(Mode::Rpc)) {
                 champ_cli_rs::rpc::run_rpc_sync(&ws, &f)
             } else if matches!(f.mode, Some(Mode::Tui | Mode::Repl)) {

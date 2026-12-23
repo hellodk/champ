@@ -271,7 +271,7 @@ describe("Playwright DNS rebinding protection", () => {
     expect(pinnedRequest).not.toHaveBeenCalled();
   });
 
-  it("blocks WebSocket connections to private or rebinding destinations and allows public ones", async () => {
+  it("blocks WebSocket connections fail-closed because Playwright cannot IP-pin WebSocket sockets", async () => {
     const lookupDns = vi
       .fn<DnsLookupFn>()
       .mockResolvedValueOnce([{ address: "93.184.216.34", family: 4 }])
@@ -288,8 +288,10 @@ describe("Playwright DNS rebinding protection", () => {
       connectToServer: publicConnect,
       close: publicClose,
     });
-    expect(publicConnect).toHaveBeenCalledTimes(1);
-    expect(publicClose).not.toHaveBeenCalled();
+    expect(publicConnect).not.toHaveBeenCalled();
+    expect(publicClose).toHaveBeenCalledWith(
+      expect.objectContaining({ code: 1008 }),
+    );
 
     const privateConnect = vi.fn();
     const privateClose = vi.fn().mockResolvedValue(undefined);

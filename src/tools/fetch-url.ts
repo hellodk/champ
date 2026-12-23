@@ -5,6 +5,8 @@
  * through PromptGuard before it can enter model context, and the page gets a
  * stable [S#] source id shared with web_search citations.
  */
+import * as http from "http";
+import * as https from "https";
 import { PromptGuard } from "../safety/prompt-guard";
 import {
   formatIstTimestamp,
@@ -12,11 +14,142 @@ import {
   type WebSource,
 } from "./web-sources";
 import type { Tool, ToolResult, ToolExecutionContext } from "./types";
-import { validatePublicHttpUrlAsync } from "../utils/url-guard";
+import { resolvePublicHttpUrl } from "../utils/url-guard";
 
 const MAX_BYTES = 20_000;
 const MAX_REDIRECTS = 5;
 const TIMEOUT_MS = 15_000;
+
+/**
+ * Perform a single HTTP(S) GET request pinned to a previously validated IP address,
+ * eliminating DNS rebinding TOCTOU between URL validation and socket connection.
+ * Preserves the original hostname for TLS SNI (`servername`) and the HTTP `Host` header.
+ */
+function pinnedHttpFetch(
+  rawUrl: string,
+  pinned: { address: string; family: number },
+  init: { signal: AbortSignal; headers: Record<string, string> },
+): Promise<Response> {
+  const parsed = new URL(rawUrl);
+  const transport = parsed.protocol === "https:" ? https : http;
+
+  return new Promise((resolve, reject) => {
+    if (init.signal.aborted) {
+      reject(new DOMException("The operation was aborted.", "AbortError"));
+      return;
+    }
+
+    const req = transport.request(
+      rawUrl,
+      {
+        method: "GET",
+        headers: {
+          ...init.headers,
+          Host: parsed.host,
+        },
+        ...(parsed.protocol === "https:"
+          ? { servername: parsed.hostname }
+          : {}),
+        lookup: (
+          _hostname: string,
+          options: unknown,
+          callback: (...args: unknown[]) => void,
+        ) => {
+          if (
+            typeof options === "object" &&
+            options !== null &&
+            "all" in options &&
+            (options as { all?: boolean }).all
+          ) {
+            callback(null, [
+              { address: pinned.address, family: pinned.family },
+            ]);
+            return;
+          }
+          callback(null, pinned.address, pinned.family);
+        },
+      } as https.RequestOptions,
+      (res) => {
+        const headers = new Headers();
+        for (const [key, val] of Object.entries(res.headers)) {
+          if (typeof val === "string") headers.append(key, val);
+          else if (Array.isArray(val)) {
+            for (const item of val) headers.append(key, item);
+          }
+        }
+        const status = res.statusCode ?? 200;
+        const statusText = res.statusMessage ?? "";
+
+        // Stream into a bounded ReadableStream so readResponseLimited enforces MAX_BYTES cleanly.
+        const body = new ReadableStream<Uint8Array>({
+          start(controller) {
+            let closed = false;
+            const cleanup = (): void => {
+              init.signal.removeEventListener("abort", onAbort);
+            };
+            const onAbort = (): void => {
+              if (!closed) {
+                closed = true;
+                res.destroy();
+                controller.error(
+                  new DOMException("The operation was aborted.", "AbortError"),
+                );
+              }
+            };
+            init.signal.addEventListener("abort", onAbort, { once: true });
+
+            res.on("data", (chunk: Buffer | string) => {
+              if (closed) return;
+              const bytes = Buffer.isBuffer(chunk)
+                ? new Uint8Array(
+                    chunk.buffer,
+                    chunk.byteOffset,
+                    chunk.byteLength,
+                  )
+                : new TextEncoder().encode(chunk);
+              controller.enqueue(bytes);
+            });
+            res.on("end", () => {
+              cleanup();
+              if (!closed) {
+                closed = true;
+                controller.close();
+              }
+            });
+            res.on("error", (err) => {
+              cleanup();
+              if (!closed) {
+                closed = true;
+                controller.error(err);
+              }
+            });
+          },
+          cancel() {
+            res.destroy();
+          },
+        });
+
+        const nullBodyStatus =
+          status === 204 || status === 205 || status === 304;
+        resolve(
+          new Response(nullBodyStatus ? null : body, {
+            status,
+            statusText,
+            headers,
+          }),
+        );
+      },
+    );
+
+    const onAbort = (): void => {
+      req.destroy(new DOMException("The operation was aborted.", "AbortError"));
+    };
+    init.signal.addEventListener("abort", onAbort, { once: true });
+    req.on("close", () => init.signal.removeEventListener("abort", onAbort));
+    req.on("error", reject);
+    req.end();
+  });
+}
 
 async function readResponseLimited(
   response: Response,
@@ -123,10 +256,10 @@ export function createFetchUrlTool(options: FetchUrlToolOptions = {}): Tool {
     ): Promise<ToolResult> {
       const url = args.url as string;
 
-      // Shared SSRF guard: scheme, loopback, mDNS, private-range and DNS resolution rules.
-      const verdict = await validatePublicHttpUrlAsync(url);
-      if (!verdict.ok) {
-        return { success: false, output: `Error: ${verdict.reason}` };
+      // Shared SSRF guard: resolve once and pin the validated IP to prevent DNS rebinding.
+      let currentResolved = await resolvePublicHttpUrl(url);
+      if (!currentResolved.ok) {
+        return { success: false, output: `Error: ${currentResolved.reason}` };
       }
 
       const controller = new AbortController();
@@ -136,20 +269,25 @@ export function createFetchUrlTool(options: FetchUrlToolOptions = {}): Tool {
       context.abortSignal?.addEventListener("abort", onParentAbort, {
         once: true,
       });
-      const doFetch = options.fetchImpl ?? fetch;
 
       try {
         let currentUrl = url;
         let response: Response | null = null;
 
         for (let hop = 0; hop <= MAX_REDIRECTS; hop++) {
-          const hopResponse = await doFetch(currentUrl, {
-            signal: controller.signal,
-            redirect: "manual",
-            headers: {
-              "User-Agent": "Champ-AI-Agent/1.0 (documentation-fetcher)",
-            },
-          });
+          const headers = {
+            "User-Agent": "Champ-AI-Agent/1.0 (documentation-fetcher)",
+          };
+          const hopResponse = options.fetchImpl
+            ? await options.fetchImpl(currentUrl, {
+                signal: controller.signal,
+                redirect: "manual",
+                headers,
+              })
+            : await pinnedHttpFetch(currentUrl, currentResolved.addresses[0], {
+                signal: controller.signal,
+                headers,
+              });
 
           if (hopResponse.status >= 300 && hopResponse.status < 400) {
             const location = hopResponse.headers.get("location");
@@ -175,26 +313,25 @@ export function createFetchUrlTool(options: FetchUrlToolOptions = {}): Tool {
                 output: `Error: Invalid redirect Location "${location}" from ${currentUrl}`,
               };
             }
-            const redirectVerdict = await validatePublicHttpUrlAsync(nextUrl);
-            if (!redirectVerdict.ok) {
+            const redirectResolved = await resolvePublicHttpUrl(nextUrl);
+            if (!redirectResolved.ok) {
               return {
                 success: false,
-                output: `Error: Redirect blocked: ${redirectVerdict.reason}`,
+                output: `Error: Redirect blocked: ${redirectResolved.reason}`,
               };
             }
+            currentResolved = redirectResolved;
             currentUrl = nextUrl;
             continue;
           }
 
           if (hopResponse.url && hopResponse.url !== currentUrl) {
-            const finalVerdict = await validatePublicHttpUrlAsync(
-              hopResponse.url,
-            );
-            if (!finalVerdict.ok) {
+            const finalResolved = await resolvePublicHttpUrl(hopResponse.url);
+            if (!finalResolved.ok) {
               await hopResponse.body?.cancel?.().catch(() => {});
               return {
                 success: false,
-                output: `Error: Redirect blocked: ${finalVerdict.reason}`,
+                output: `Error: Redirect blocked: ${finalResolved.reason}`,
               };
             }
             currentUrl = hopResponse.url;
