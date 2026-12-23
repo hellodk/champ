@@ -1113,7 +1113,7 @@ pub fn execute_remote_tool(target: &SshTarget, name: &str, args: &Value) -> Resu
             remote_grep(target, pattern, path)
         }
         other => Err(format!(
-            "tool '{other}' is not supported over unmounted SSH transport ({}); install sshfs to mount locally or use run_terminal_cmd/read_file/read_files/edit_file/write_file/delete_file/list_directory/file_search/grep_search/repo_inventory/git_status/git_diff/git_log",
+            "tool '{other}' is not supported over SSH remote workspaces without an sshfs mount ({}); install sshfs to mount locally or use run_terminal_cmd/read_file/read_files/edit_file/write_file/delete_file/list_directory/file_search/grep_search/repo_inventory/git_status/git_diff/git_log",
             target.display_uri
         )),
     }
