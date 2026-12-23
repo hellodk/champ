@@ -22,6 +22,7 @@ This `README.md` is the **single comprehensive User Guide & Reference** for Cham
 - [Why Champ](#why-champ)
 - [How Champ compares](#how-champ-compares)
 - [Who should use Champ](#who-should-use-champ)
+- [Engineering roadmap](#engineering-roadmap)
 - [Platforms](#platforms)
 - [Install](#install)
 - [Quickstart](#quickstart)
@@ -61,7 +62,7 @@ This `README.md` is the **single comprehensive User Guide & Reference** for Cham
 
 ## How Champ compares
 
-Honest **UX-only** snapshot (terminal + IDE surfaces, not model quality). Scores are relative — see [docs/plans/TS_SUNSET_UX_README_PLAN.md](docs/plans/TS_SUNSET_UX_README_PLAN.md) for the engineering roadmap.
+Honest **UX-only** snapshot (terminal + IDE surfaces, not model quality). Scores are relative — see [Engineering roadmap](#engineering-roadmap) for open work and release milestones.
 
 | Dimension | Typical terminal agent | Typical IDE chat extension | Typical git-diff agent | **Champ** |
 |-----------|------------------------|----------------------------|------------------------|-----------|
@@ -82,7 +83,24 @@ Honest **UX-only** snapshot (terminal + IDE surfaces, not model quality). Scores
 |-----|---------|
 | Self-hosted / regulated team pilot with local LLMs, want approvals + audit | **Good fit** — pin a release, run `champ doctor`, use Rust `champ` as the default CLI |
 | Polished single-vendor terminal **or** IDE daily driver with one UX everywhere | **Not yet** — Champ is wider but less single-stack coherent |
-| Enterprise SLA with one behavior everywhere CLI↔IDE | **Late beta** — track [TS CLI sunset plan](docs/plans/TS_SUNSET_UX_README_PLAN.md); expect `champ-ts` removal in **v3.0.0** |
+| Enterprise SLA with one behavior everywhere CLI↔IDE | **Late beta** — track [Engineering roadmap](#engineering-roadmap); expect `champ-ts` removal in **v3.0.0** |
+
+---
+
+## Engineering roadmap
+
+Champ is converging on **one headless path** (native Rust `champ`) and **one IDE path** (VS Code extension). Legacy `champ-ts` / Ink remain opt-in until **v3.0.0**.
+
+| Track | GitHub | Status (Dec 2026) |
+|-------|--------|-------------------|
+| **README & positioning** | [#528](https://github.com/hellodk/champ/issues/528) | **Landed** — comparison table, quickstart, migration timeline (PR #524) |
+| **Rust zero-delegate** | [#527](https://github.com/hellodk/champ/issues/527) | **In progress** — CI gates prove hot paths avoid `champ-ts`; `ts_delegate` removal targets v3 |
+| **Ratatui P0 parity** | [#526](https://github.com/hellodk/champ/issues/526) | **Open** — terminal-only daily driver without Ink |
+| **TS CLI sunset (v3)** | [#525](https://github.com/hellodk/champ/issues/525) | **Open** — delete `champ-ts`, Ink, and delegate env vars |
+
+**Plans & gates:** [TS sunset + UX plan](docs/plans/TS_SUNSET_UX_README_PLAN.md) (execution order), [Engineering roadmap](docs/IMPLEMENTATION_PLAN.md) (CI gates and workstream table). Sync GitHub epics with `scripts/create-ts-sunset-roadmap-github-issues.sh --apply`.
+
+**Release cadence:** conventional commits on `master` open an auto-merge version PR ([Releasing](docs/RELEASING.md)); patch **v2.22.x** carries LSP/CLI hardening, **v2.23.x** will widen deprecation warnings, **v3.0.0** removes the TypeScript CLI surface.
 
 ---
 

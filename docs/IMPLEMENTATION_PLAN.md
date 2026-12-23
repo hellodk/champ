@@ -1,6 +1,6 @@
 # Champ Engineering Roadmap
 
-Authoritative engineering roadmap and quality gates for **Champ** (`package.json` `2.11.2`, updated 2026-12-07).
+Authoritative engineering roadmap and quality gates for **Champ** (`package.json` `2.22.0`, updated 2026-12-23).
 
 The historical Phase 0 CLI audit (`champ 2.0.2`) is archived at [docs/archive/IMPLEMENTATION_PLAN_PHASE0_2.0.2.md](archive/IMPLEMENTATION_PLAN_PHASE0_2.0.2.md).
 
@@ -72,11 +72,36 @@ the items whose acceptance criteria, CI checks, and manual QA (§5) are satisfie
 
 ## 4. TS CLI sunset + README program (2026-12)
 
-Tracked in [plans/TS_SUNSET_UX_README_PLAN.md](plans/TS_SUNSET_UX_README_PLAN.md). Epics: `ts-cli-sunset-v3`, `ratatui-p0-parity`, `rust-zero-delegate`, `readme-ga-positioning` (GitHub issues with `champ-roadmap-id` markers).
+**Master plan:** [plans/TS_SUNSET_UX_README_PLAN.md](plans/TS_SUNSET_UX_README_PLAN.md)  
+**User-facing copy:** [../README.md](../README.md) (comparison, quickstart, migration timeline)  
+**Issue sync:** `scripts/create-ts-sunset-roadmap-github-issues.sh` (`--apply` creates missing epics; idempotent via `champ-roadmap-id` markers).
 
-| Slice | Status |
-|---|---|
-| PR #524 — LSP/turn-state, README compare/sunset, zero-delegate gates, install deprecation, webview line budget | **In review** |
-| W-RAT Ratatui P0 parity | **Open** |
-| W-WV main.js shrink / provider extraction | **Open** (budget gate landed) |
-| W-INK / W-NPM v3 removal | **Planned v3.0.0** |
+### 4.1 GitHub epics (tracker)
+
+| GitHub | Roadmap ID | Scope | Status |
+|--------|------------|-------|--------|
+| [#525](https://github.com/hellodk/champ/issues/525) | `ts-cli-sunset-v3` | Remove `champ-ts`, Ink, `ts_delegate` in **v3.0.0** | **Open** — depends on #526 + #527 |
+| [#526](https://github.com/hellodk/champ/issues/526) | `ratatui-p0-parity` | Ratatui-only TUI: chat, approvals, sessions, models | **Open** |
+| [#527](https://github.com/hellodk/champ/issues/527) | `rust-zero-delegate` | Native hot paths; delete `ts_delegate` | **Partial** — `cli-rs/tests/zero_ts_delegate_gate.rs`, install deprecation (#524) |
+| [#528](https://github.com/hellodk/champ/issues/528) | `readme-ga-positioning` | README comparison, quickstart, sunset copy | **Done on `master`** (#524) — close after product sign-off |
+
+### 4.2 Workstream status
+
+| Workstream | Delivered (merged) | Outstanding |
+|------------|-------------------|-------------|
+| **W-GATE** — CI + release | #523 strict turn-state + LSP stale diagnostics; #524 docs/gates | Release PR [#521](https://github.com/hellodk/champ/pull/521) (`v2.22.1`) blocked until required macOS CI is green; Windows/macOS x64 release matrix per plan §4 G.4 |
+| **W-RUST** — zero delegate | `zero_ts_delegate_gate.rs`; `test/integration/rust-no-ts-delegate.integration.test.ts`; `install.sh` Rust-default + deprecation stderr | Delete `ts_delegate` module (#527 / v3); browser/Playwright native path (#525) |
+| **W-RAT** — Ratatui P0 | Native TUI default in docs/README | Screen parity checklist (#526); Ink undocumented in primary flow |
+| **W-WV** — webview shrink | `main.js` line budget in `test/unit/webview/build-sync.test.ts` | Provider/message-routing extraction (plan §8 W-WV) |
+| **W-DOCS** — README | #524: category comparison table, 3-step quickstart, migration table, `USER_GUIDE` CLI↔IDE matrix | `docs/INSTALL.md` lockstep when v2.23 deprecation ships |
+| **W-INK / W-NPM** | Install warns; `CHAMP_INSTALL_TS=1` opt-in | Phase A **v2.23.x** warnings; Phase B **v3.0.0** removal (#525) |
+| **W-VERIFY** | Automated gates above | Manual terminal QA matrix (plan §8 V.1) before closing #526 |
+
+### 4.3 Recent merge record
+
+| PR | Summary |
+|----|---------|
+| [#523](https://github.com/hellodk/champ/pull/523) | Strict turn-state transitions; workspace LSP limits removed; versionless stale diagnostic hardening |
+| [#524](https://github.com/hellodk/champ/pull/524) | README positioning; TS sunset install path; zero-delegate gates; `main.js` budget; related CLI-rs fixes |
+
+Close epics only when plan §14 definition-of-done boxes are satisfied and required CI is green on `master`.
