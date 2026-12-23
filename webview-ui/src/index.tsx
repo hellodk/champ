@@ -42,6 +42,11 @@ import {
   type SkillDropdownProps,
 } from "./components/SkillDropdown";
 import { EmptyState, type EmptyStateProps } from "./components/EmptyState";
+import {
+  mountSessionTabBar as mountSessionTabBarImpl,
+  type SessionTabBarCallbacks,
+  type SessionTabBarHandle,
+} from "./components/SessionTabBar";
 
 function App(): JSX.Element {
   const isMemoryPanel = (
@@ -156,6 +161,13 @@ function mountEmptyState(container: HTMLElement, props: EmptyStateProps): void {
   render(<EmptyState {...props} />, container);
 }
 
+function mountSessionTabBar(
+  container: HTMLElement,
+  callbacks: SessionTabBarCallbacks,
+): SessionTabBarHandle {
+  return mountSessionTabBarImpl(container, callbacks);
+}
+
 function mountApprovalDialog(
   container: HTMLElement,
   props: ApprovalDialogProps,
@@ -229,6 +241,10 @@ declare global {
         props: SkillDropdownProps,
       ) => void;
       mountEmptyState: (container: HTMLElement, props: EmptyStateProps) => void;
+      mountSessionTabBar: (
+        container: HTMLElement,
+        callbacks: SessionTabBarCallbacks,
+      ) => SessionTabBarHandle;
       injectRunButtons: typeof injectRunButtons;
       handleTerminalChunk: typeof handleTerminalChunk;
     };
@@ -251,6 +267,7 @@ window.ChampPanels = Object.assign(window.ChampPanels ?? {}, {
   mountMessageEditor,
   mountSkillDropdown,
   mountEmptyState,
+  mountSessionTabBar,
   injectRunButtons,
   handleTerminalChunk,
 });

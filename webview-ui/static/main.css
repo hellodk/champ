@@ -950,6 +950,11 @@ html, body {
   position: relative;
 }
 
+/* Session tabs/trash/overflow rendered by Preact (W-WV W.1). */
+.session-chrome-host {
+  display: contents;
+}
+
 .tab-container {
   display: flex;
   flex: 1;

@@ -126,14 +126,10 @@
   });
   const historyBtn = iconButton('codicon-history', 'Chat history', (ev) => {
     ev.stopPropagation();
-    // Toggle the tab overflow menu which shows all sessions.
-    if (tabOverflowMenu.hidden) {
-      renderOverflowMenu();
-      tabOverflowMenu.removeAttribute('hidden');
-    } else {
-      tabOverflowMenu.setAttribute('hidden', 'true');
-    }
+    openSessionOverflowMenu();
   });
+  /** Wired after SessionTabBar mounts (tab bar is below header). */
+  let openSessionOverflowMenu = () => {};
   // Settings panel — toggled by the gear icon in the header.
   const settingsPanel = el('div', { class: 'settings-panel' });
   settingsPanel.setAttribute('hidden', 'true');
@@ -197,159 +193,19 @@
   // -------------------------------------------------------------------
 
   const tabBar = el('div', { class: 'tab-bar' });
-  const tabContainer = el('div', { class: 'tab-container' });
-  const tabAddBtn = el('button', { class: 'tab-add', title: 'New chat' });
-  tabAddBtn.append(codicon('add'));
-  tabAddBtn.addEventListener('click', () => {
-    vscode.postMessage({ type: 'newSessionRequest' });
+  const sessionChromeHost = el('div', { class: 'session-chrome-host' });
+  const sessionChrome = window.ChampPanels?.mountSessionTabBar?.(sessionChromeHost, {
+    onSwitchSession: (sessionId) =>
+      vscode.postMessage({ type: 'switchSessionRequest', sessionId }),
+    onDeleteSession: (sessionId) =>
+      vscode.postMessage({ type: 'deleteSessionRequest', sessionId }),
+    onNewSession: () => vscode.postMessage({ type: 'newSessionRequest' }),
+    onRestoreDeleted: (label) =>
+      vscode.postMessage({ type: 'newSessionRequest', label }),
   });
-  // Overflow menu for when there are too many tabs.
-  const tabOverflowBtn = el('button', { class: 'tab-overflow', title: 'All sessions' });
-  tabOverflowBtn.append(codicon('list-unordered'));
-  const tabOverflowMenu = el('div', { class: 'tab-overflow-menu', hidden: 'true' });
-  tabOverflowBtn.addEventListener('click', (ev) => {
-    ev.stopPropagation();
-    if (tabOverflowMenu.hidden) {
-      renderOverflowMenu();
-      tabOverflowMenu.removeAttribute('hidden');
-    } else {
-      tabOverflowMenu.setAttribute('hidden', 'true');
-    }
-  });
-  document.addEventListener('click', () => tabOverflowMenu.setAttribute('hidden', 'true'));
-
-  tabBar.append(tabContainer, tabAddBtn, tabOverflowBtn, tabOverflowMenu);
-
-  // Recently-deleted sessions — kept for 10 minutes as a soft-delete safety net.
-  const recentlyDeleted = []; // { id, label, deletedAt }
-
-  const trashStrip = el('div', { class: 'trash-strip' });
-
-  function renderTrashStrip() {
-    trashStrip.innerHTML = '';
-    // Only show entries from last 10 minutes.
-    const now = Date.now();
-    const recent = recentlyDeleted.filter(e => now - e.deletedAt < 10 * 60 * 1000);
-    if (recent.length === 0) {
-      trashStrip.hidden = true;
-      return;
-    }
-    trashStrip.hidden = false;
-    const labelRow = el('div', { class: 'trash-label-row' });
-    const label = el('div', { class: 'trash-label' }, ['Recently deleted']);
-    const dismissBtn = el('button', { class: 'trash-dismiss', title: 'Dismiss' }, ['×']);
-    dismissBtn.addEventListener('click', () => {
-      recentlyDeleted.length = 0;
-      renderTrashStrip();
-    });
-    labelRow.append(label, dismissBtn);
-    trashStrip.append(labelRow);
-    for (const entry of recent) {
-      const row = el('div', { class: 'trash-row' });
-      const name = el('span', { class: 'trash-name' }, [(entry.label || 'New chat').slice(0, 28)]);
-      const restoreBtn = el('button', { class: 'trash-restore' }, ['Restore']);
-      restoreBtn.addEventListener('click', () => {
-        vscode.postMessage({ type: 'newSessionRequest', label: entry.label });
-        recentlyDeleted.splice(recentlyDeleted.indexOf(entry), 1);
-        renderTrashStrip();
-      });
-      row.append(name, restoreBtn);
-      trashStrip.append(row);
-    }
-  }
-
-  // Append trashStrip right after the tab bar (below tabs).
-  tabBar.append(trashStrip);
-
-  let lastSessionData = { sessions: [], activeSessionId: null };
-  let sessionFilter = '';
-
-  // Mirrors src/session/search.ts (the webview bundle is plain JavaScript).
-  function filterSessions(sessions, query) {
-    const terms = query.trim().toLowerCase().split(/\s+/).filter(Boolean);
-    if (!terms.length) return sessions;
-    return sessions.filter((s) => {
-      const haystack = [s.id, s.label, s.preview || ''].join(' ').toLowerCase();
-      return terms.every((term) => haystack.includes(term));
-    });
-  }
-
-  function renderSessionList(sessions, activeSessionId) {
-    lastSessionData = { sessions, activeSessionId };
-    tabContainer.innerHTML = '';
-    if (!sessions || sessions.length === 0) return;
-    for (const s of sessions) {
-      const tab = el('div', { class: `tab${s.id === activeSessionId ? ' active' : ''}` });
-
-      // State dot badge — shown only for non-idle, non-completed states.
-      if (s.state === 'running') {
-        tab.append(el('span', { class: 'session-dot session-dot-running', title: 'Running' }));
-      } else if (s.state === 'errored') {
-        tab.append(el('span', { class: 'session-dot session-dot-error', title: 'Error' }));
-      } else if (s.state === 'aborted') {
-        tab.append(el('span', { class: 'session-dot session-dot-aborted', title: 'Aborted' }));
-      }
-
-      const label = el('span', { class: 'tab-label' }, [
-        (s.label || 'New chat').slice(0, 22) + ((s.label || '').length > 22 ? '…' : '')
-      ]);
-      const closeBtn = el('button', { class: 'tab-close', title: 'Close' }, ['×']);
-      closeBtn.addEventListener('click', (ev) => {
-        ev.stopPropagation();
-        // window.confirm() is blocked in VS Code webviews — always returns false.
-        // Deletion is immediate; the trash strip below provides undo.
-        const sessionLabel = s.label || 'New chat';
-        recentlyDeleted.unshift({ id: s.id, label: sessionLabel, deletedAt: Date.now() });
-        if (recentlyDeleted.length > 5) recentlyDeleted.pop();
-        renderTrashStrip();
-        vscode.postMessage({ type: 'deleteSessionRequest', sessionId: s.id });
-      });
-      tab.append(label, closeBtn);
-      tab.addEventListener('click', () => {
-        if (s.id !== activeSessionId) {
-          vscode.postMessage({ type: 'switchSessionRequest', sessionId: s.id });
-        }
-      });
-      tabContainer.append(tab);
-    }
-  }
-
-  function appendOverflowItems(container, sessions) {
-    container.innerHTML = '';
-    if (sessions.length === 0) {
-      container.append(el('div', { class: 'overflow-item' }, ['No sessions match']));
-      return;
-    }
-    for (const s of sessions) {
-      const isActive = s.id === lastSessionData.activeSessionId;
-      const item = el('div', { class: `overflow-item${isActive ? ' active' : ''}` });
-      item.append(el('span', {}, [s.label || 'New chat']));
-      item.addEventListener('click', (ev) => {
-        ev.stopPropagation();
-        tabOverflowMenu.setAttribute('hidden', 'true');
-        if (!isActive) vscode.postMessage({ type: 'switchSessionRequest', sessionId: s.id });
-      });
-      container.append(item);
-    }
-  }
-
-  function renderOverflowMenu() {
-    tabOverflowMenu.innerHTML = '';
-    const sessions = lastSessionData.sessions || [];
-    const searchInput = el('input', {
-      class: 'session-search-input',
-      type: 'search',
-      placeholder: 'Filter sessions…',
-      value: sessionFilter,
-    });
-    const results = el('div', { class: 'session-search-results' });
-    searchInput.addEventListener('input', () => {
-      sessionFilter = searchInput.value;
-      appendOverflowItems(results, filterSessions(sessions, sessionFilter));
-    });
-    tabOverflowMenu.append(searchInput, results);
-    appendOverflowItems(results, filterSessions(sessions, sessionFilter));
-  }
+  if (!sessionChrome) throw new Error('Champ Preact SessionTabBar failed to mount');
+  openSessionOverflowMenu = () => sessionChrome.openSessionMenu();
+  tabBar.append(sessionChromeHost);
 
   // -------------------------------------------------------------------
   // DOM construction — action bar (below tabs, above messages)
@@ -375,16 +231,7 @@
     compactBtn.classList.toggle('active', compactMode);
   });
   const deleteChatBtn = actionBtn('codicon-trash', 'Delete chat', () => {
-    const id = lastSessionData.activeSessionId;
-    if (!id) return;
-    // window.confirm() blocked in VS Code webviews — delete immediately, undo via trash strip.
-    // Find the session label for the soft-delete strip.
-    const activeSession = (lastSessionData.sessions || []).find(s => s.id === id);
-    const sessionLabel = activeSession ? (activeSession.label || 'New chat') : 'New chat';
-    recentlyDeleted.unshift({ id, label: sessionLabel, deletedAt: Date.now() });
-    if (recentlyDeleted.length > 5) recentlyDeleted.pop();
-    renderTrashStrip();
-    vscode.postMessage({ type: 'deleteSessionRequest', sessionId: id });
+    sessionChrome.deleteActiveSession();
   });
   const copyChatBtn = actionBtn('codicon-copy', 'Copy chat', () => {
     const text = state.messages
@@ -1397,7 +1244,7 @@
 
   function saveInputHistory() {
     try {
-      const sessionId = state.activeSessionId || lastSessionData.activeSessionId;
+      const sessionId = state.activeSessionId || sessionChrome.getActiveSessionId();
       if (!sessionId) return; // no session ID yet — skip to avoid 'default' key corruption
       const s = vscode.getState() || {};
       const histories = s.inputHistories || {};
@@ -2283,7 +2130,7 @@
         state.messageQueue = [];
         state.streaming = false;
         // Restore persisted history for the active session rather than clearing it.
-        const _chId = state.activeSessionId || lastSessionData.activeSessionId;
+        const _chId = state.activeSessionId || sessionChrome.getActiveSessionId();
         state.inputHistory = _chId ? loadInputHistory(_chId) : [];
         state.historyIndex = -1;
         state.historyDraft = '';
@@ -2371,7 +2218,7 @@
           state.historyIndex = -1;
           state.historyDraft = '';
         }
-        renderSessionList(msg.sessions || [], msg.activeSessionId);
+        sessionChrome.updateSessions(msg.sessions || [], msg.activeSessionId);
         break;
       case 'metricsUpdate':
         renderMetrics(msg);

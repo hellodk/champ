@@ -1,5 +1,9 @@
 // esbuild.webview.mjs — builds the Preact webview bundle
 import * as esbuild from "esbuild";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
+
+const repoRoot = path.dirname(fileURLToPath(import.meta.url));
 
 const isProduction = process.argv.includes("--production");
 const isWatch = process.argv.includes("--watch");
@@ -17,6 +21,7 @@ const options = {
     react: "preact/compat",
     "react-dom": "preact/compat",
     "react-dom/test-utils": "preact/test-utils",
+    "@champ/session/search": path.join(repoRoot, "src/session/search.ts"),
   },
   define: {
     "process.env.NODE_ENV": isProduction ? '"production"' : '"development"',
