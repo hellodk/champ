@@ -23,11 +23,13 @@
 | G1 | **Sunset `champ-ts` / `dist/cli.js` for end users** | Install docs and `install.sh` never imply Node for agent work; npm `champ-ts` binary **deprecated then removed**; `cli-rs/src/ts_delegate.rs` deleted |
 | G2 | **Address Dec 2026 UX / production findings** | Single default TUI (Ratatui), webview shell thinned, CLI↔IDE behavior documented and tested, CI green on all required platforms |
 | G3 | **README matches reality** | Rust-first quickstart, honest category positioning (no third-party product names), sunset timeline, no stale “rebuild via champ-ts” strings |
+| G4 | **Maximum Rust (TUI + extension)** | One authoritative agent runtime in `cli-rs/`; Ratatui-only TUI; extension delegates turn execution to bundled `champ` RPC — thin TS host + JS webview only ([DECISION_MAXIMUM_RUST.md](DECISION_MAXIMUM_RUST.md), **proposed — joint review**) |
 
 **Explicit scope split:**
 
-- **In scope:** Headless CLI, Ink TUI retirement, `champ-ts` packaging, user-facing docs.
-- **Out of scope (separate milestone):** Rewriting `dist/extension.js` off TypeScript; marketplace publishing process.
+- **In scope:** Headless CLI, Ink TUI retirement, `champ-ts` packaging, user-facing docs, **extension agent loop convergence onto Rust RPC** (phased MR-0…MR-4 in decision record).
+- **In scope but bounded:** TypeScript **glue** for `vscode.*` and **Preact webview** UI — not a second full agent implementation.
+- **Out of scope:** Rewriting the webview as Rust/Ratatui; marketplace publishing process mechanics.
 
 ---
 
@@ -37,7 +39,7 @@
 |---------|------------|---------------------|
 | Split personality (Ratatui / Ink / `main.js` / Preact) | **W-UX** | Ratatui P0 parity → remove Ink from install path |
 | Monoliths (`app.tsx` ~4k, `main.js` ~2.7k, `chat-view-provider.ts` ~2.3k) | **W-UX** | Second-pass decomposition + delete dead `main.js` after Preact owns chat |
-| Dual agent runtime (Rust CLI vs TS extension) | **W-PARITY** | RPC contract tests; optional “extension spawns Rust agent” spike documented |
+| Dual agent runtime (Rust CLI vs TS extension) | **W-PARITY** · **W-RUST-EXT** | Single Rust agent via RPC; extension TS shrinks to glue ([DECISION_MAXIMUM_RUST.md](DECISION_MAXIMUM_RUST.md)) |
 | TS escape hatches (`CHAMP_USE_TS_CLI`, Playwright, Ink) | **W-SUNSET** | Per-path native replacement or “remote browser only” |
 | CI / release instability | **W-GATE** | Green `ci.yml` on `master`; full `rust-binaries` matrix |
 | Low external adoption | **W-DOCS** | README positioning + support expectations (not a code fix) |
@@ -54,6 +56,7 @@ flowchart TD
   RAT["W-RAT: Ratatui P0 parity"]
   INK["W-INK: remove Ink / champ-ts CLI"]
   WV["W-WV: shrink main.js + provider"]
+  REXT["W-RUST-EXT: extension → champ RPC"]
   README["W-DOCS: README + INSTALL sync"]
   NPM["W-NPM: deprecate champ-ts package"]
 
@@ -62,12 +65,14 @@ flowchart TD
   RUST --> INK
   RAT --> INK
   WV --> README
+  REXT --> WV
+  RUST --> REXT
   INK --> NPM
   RUST --> README
   GATE --> README
 ```
 
-**Parallelism:** **W-WV** (extension) can run alongside **W-RAT** once **W-GATE** is green. **W-NPM** is last (breaking change).
+**Parallelism:** **W-WV** (webview shell) can run alongside **W-RAT** once **W-GATE** is green. **W-RUST-EXT** depends on **W-PARITY** RPC stability and should follow or overlap **MR-1** in [DECISION_MAXIMUM_RUST.md](DECISION_MAXIMUM_RUST.md). **W-NPM** is last (breaking change).
 
 ---
 
@@ -178,13 +183,27 @@ Production UX milestone #364 closed; **line-count and manual QA debt remains**.
 | W.2 | Extract `chat-view-provider.ts` bridges: `webview-settings-bridge.ts`, `webview-tool-stream.ts` (one PR per seam, #341 style) — **done:** `src/ui/webview-settings-bridge.ts`, `src/ui/webview-tool-stream.ts` |
 | W.3 | Ensure secrets never cross `postMessage` (regression test already in onboarding/settings tests — extend) |
 
-### W-PARITY — CLI vs IDE
+### W-PARITY — CLI vs IDE (shared Rust brain)
 
 | Step | Action |
 |------|--------|
 | P.1 | Document **supported** feature matrix: Rust CLI vs VS Code extension ([USER_GUIDE.md](../USER_GUIDE.md) table) |
-| P.2 | JSONL/RPC contract version in `cli-rs/src/rpc.rs` + `docs/SDK.md`; breaking change policy |
-| P.3 | **Spike** (optional): extension `AgentController` delegates turn execution to `champ --rpc` subprocess — prototype behind `champ.experimental.rustAgent` |
+| P.2 | JSONL/RPC contract version in `cli-rs/src/rpc.rs` + `docs/SDK.md`; breaking change policy — **required** for maximum-Rust extension path |
+| P.3 | Extension `AgentController` delegates turn execution to bundled `champ --rpc` — flag `champ.experimental.rustAgent`, then default-on after parity sign-off (**MR-2**, [DECISION_MAXIMUM_RUST.md](DECISION_MAXIMUM_RUST.md)) |
+| P.4 | Parity suite: same golden turns for CLI TUI, headless RPC, and extension-backed RPC (latency + tool traces) |
+
+### W-RUST-EXT — Extension host minimization
+
+**Goal:** Speed/efficiency via one native agent runtime; TS only for VS Code API + webview `postMessage`.
+
+| Step | Action |
+|------|--------|
+| E.1 | Bundle platform `champ` binary in VSIX (existing release triples); health-check on activation |
+| E.2 | Replace in-process TS agent loop with RPC client (`src/agent/` → thin adapter); retain fallback behind setting until MR-2 exit |
+| E.3 | Route index rebuild / heavy tool execution through Rust where duplicated today (`src/indexing/` mutate paths) — **MR-3** |
+| E.4 | LOC budget on `src/ui/chat-view-provider.ts` + agent glue; delete dead TS paths when RPC default — **MR-4** |
+
+**Decision gate:** Do not flip RPC default until joint review checklist in [DECISION_MAXIMUM_RUST.md](DECISION_MAXIMUM_RUST.md) §7 is **Accepted**.
 
 ---
 
@@ -230,6 +249,7 @@ Production UX milestone #364 closed; **line-count and manual QA debt remains**.
 | 8 | W-VERIFY V.1 manual QA sign-off | W-VERIFY | **Open** |
 | 9 | `v2.23.x` — deprecation warnings | W-NPM Phase A | **Partial** — `postinstall` + `install.sh` notices shipped in v2.22.x; CHANGELOG sweep in v2.23 PR |
 | 10 | [#525](https://github.com/hellodk/champ/issues/525) — remove `ts_delegate`, Ink, npm CLI (`v3.0`) | W-INK + W-NPM Phase B | **Planned** |
+| 11 | **TBD epic** — extension Rust RPC default (MR-2…) | W-RUST-EXT · W-PARITY P.3–P.4 | **Proposed** — after [DECISION_MAXIMUM_RUST.md](DECISION_MAXIMUM_RUST.md) review |
 
 Keep PRs &lt; ~400 lines of meaningful diff where possible ([IMPLEMENTATION_PLAN.md](../IMPLEMENTATION_PLAN.md) policy).
 
@@ -241,7 +261,8 @@ Keep PRs &lt; ~400 lines of meaningful diff where possible ([IMPLEMENTATION_PLAN
 |-----|-----------|--------------|
 | **v2.22.x** | W-GATE green | **Shipped** — v2.22.2 + P0 release triples |
 | **v2.23.x** | Deprecation | `champ-ts` warns; Ratatui default solid |
-| **v3.0.0** | TS CLI removed | Single binary + VSIX; README v3 |
+| **v3.0.0** | TS CLI removed | Single `champ` binary + VSIX; README v3 |
+| **v2.24+ / v3.x** (TBD) | Maximum Rust extension | Bundled RPC agent default-on; TS agent loop removed — **pending joint review** |
 
 ---
 
@@ -285,5 +306,6 @@ Production UX milestone issues (#336–#341, …) remain separate — use `scrip
 
 - [ ] **G1:** No published user path requires `node`, `champ-ts`, or Ink (closes with [#525](https://github.com/hellodk/champ/issues/525)).
 - [ ] **G2:** Single default TUI (Ratatui), webview shell thinned, CLI↔IDE documented — **partial:** #524 landed budget gate, `USER_GUIDE` matrix, zero-delegate gates, LSP fixes; [#526](https://github.com/hellodk/champ/issues/526) + W-VERIFY V.1 remain.
+- [ ] **G4:** Maximum Rust — extension chat uses bundled `champ` RPC by default; TS duplicate agent loop retired — **proposed:** [DECISION_MAXIMUM_RUST.md](DECISION_MAXIMUM_RUST.md) accepted + MR-2…MR-4 shipped.
 - [x] **G3:** README is the single entrypoint with honest category comparison and v3 migration notes ([#528](https://github.com/hellodk/champ/issues/528) / #524).
 - [x] [DEPRECATE_TS_CLI.md](../DEPRECATE_TS_CLI.md) points here for Phase 5+; [IMPLEMENTATION_PLAN.md](../IMPLEMENTATION_PLAN.md) §4 records epic + workstream status.

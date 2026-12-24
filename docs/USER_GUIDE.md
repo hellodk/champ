@@ -18,7 +18,9 @@ Complete guide for the **Champ VS Code extension** and the **headless `champ` CL
 | Browser automation | Remote WebDriver / optional `CHAMP_USE_TS_CLI` Playwright | Extension tools (provider-dependent) |
 | Updates | `champ update` (release binaries) | VSIX reinstall / `scripts/champ install` |
 
-Agent loop implementation: **Rust** in the CLI, **TypeScript** in the extension today — behavior is covered by parity tests; see [plans/TS_SUNSET_UX_README_PLAN.md](plans/TS_SUNSET_UX_README_PLAN.md) for convergence work.
+Agent loop implementation: **Rust** in the CLI today; **TypeScript** in the extension today — behavior is covered by parity tests.
+
+**Direction (proposed 2026-12-24):** [plans/DECISION_MAXIMUM_RUST.md](plans/DECISION_MAXIMUM_RUST.md) — extension should delegate turn execution to the **same bundled `champ` binary** (RPC) for speed/efficiency; TS remains thin VS Code glue + webview UI. Pending joint review before default behavior changes. See [plans/TS_SUNSET_UX_README_PLAN.md](plans/TS_SUNSET_UX_README_PLAN.md) (**G4**, **W-RUST-EXT**).
 
 ## Index
 
