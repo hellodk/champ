@@ -895,285 +895,49 @@
     });
   }
 
-  window.addEventListener('message', (event) => {
-    const msg = event.data;
-    if (!msg || typeof msg !== 'object') return;
-
-    switch (msg.type) {
-      case 'streamStart':
-        // Multi-agent workflow starting: show user request bubble, enter streaming mode.
-        if (msg.userText) appendMessage('user', msg.userText);
-        state.currentAssistantMessage = appendMessage('assistant', '');
-        state.streamingHasText = false;
-        // Reset reasoning state for the new response.
-        state.reasoningContent = '';
-        state.isThinking = false;
-        state.hasThinking = false;
-        state.thinkingBlock = null;
-        {
-          const startBody = state.currentAssistantMessage.querySelector('.body');
-          if (startBody) startBody.classList.add('thinking');
-        }
-        setStreaming(true);
-        break;
-      case 'thinkingDelta':
-        state.reasoningContent += msg.text || '';
-        appendThinking(msg.text || '');
-        break;
-      case 'streamDelta':
-        // No per-delta DOM scans: rendering is rAF-batched inside
-        // appendStreamDelta and run buttons inject once at stream end (#110).
-        appendStreamDelta(msg.text || '');
-        break;
-      case 'streamEnd':
-        // Exit streaming mode FIRST: even if the render/finalize steps
-        // below throw (markdown parse, code highlighting, thinking block),
-        // the blinking cursor must still be cleared (#132).
-        setStreaming(false);
-        try {
-          scheduleStreamRender(true);
-          finalizeThinkingBlock();
-        } catch (err) {
-          console.error('[champ] streamEnd finalize threw:', err);
-        }
-        // Safety net: mark any tool cards still showing "Running..."
-        // as completed (the result message may have been lost).
-        for (const card of messagesContainer.querySelectorAll('.tool-card')) {
-          if (!card.dataset.completed) {
-            card.dataset.completed = 'true';
-            const resultEl = card.querySelector('.tool-result');
-            if (resultEl && resultEl.textContent === 'Running…') {
-              resultEl.textContent = 'Done';
-            }
-          }
-        }
-        // Phase 1: inject copy buttons on all code blocks now that streaming is done.
-        try {
-          injectRunButtons();
-        } catch (err) {
-          console.error('[champ] injectRunButtons threw:', err);
-        }
-        // Phase 1: inject regenerate button and follow-up suggestions.
-        {
-          const lastMsg = chatStream?.getLastAssistantMessage();
-          if (lastMsg) {
-            const body = lastMsg.querySelector('.body');
-            const responseText = body ? (body.dataset.rawText || body.textContent || '') : '';
-            window.ChampPanels?.injectRegenerateButton?.(lastMsg, (m) => vscode.postMessage(m));
-            window.ChampPanels?.injectFollowUps?.(lastMsg, responseText, (m) => vscode.postMessage(m));
-          }
-        }
-        break;
-      case 'toolCallStart': {
-        appendToolCallCard(msg.toolName, msg.args);
-        activityLog.pushEntry(msg.toolName);
-        break;
-      }
-      case 'toolCallResult': {
-        updateToolCallResult(msg.toolName, msg.result, msg.success);
-        activityLog.markResult(msg.toolName, msg.success !== false);
-        injectRunButtons();
-        break;
-      }
-      case 'approvalRequest':
-        showApprovalDialog(msg.id, msg.description, msg.preview);
-        break;
-      case 'attachFileAdded':
-        pendingFiles.push({ filename: msg.filename });
-        renderAttachChips();
-        break;
-      case 'clearAttachments':
-        pendingFiles.length = 0;
-        renderAttachChips();
-        break;
-      case 'piiNotice':
-        showPiiNotice(msg.summary);
-        break;
-      case 'error':
-        showError(msg.message);
-        // Belt-and-suspenders for #132: a request that errored must not
-        // leave the streaming cursor blinking. The host now also sends
-        // streamEnd on error, but an old host or a lost message is
-        // covered here too.
-        if (state.streaming) {
-          setStreaming(false);
-        }
-        break;
-      case 'modeChanged':
-        state.mode = msg.mode;
-        // modeSelect removed — mode is reflected in the mode-picker popup only.
-        // If no conversation yet, refresh empty state with mode-specific prompts.
-        if (state.messages.length === 0) renderEmptyState();
-        break;
-      case 'conversationHistory':
-        // Save current session history before switching.
-        if (state.activeSessionId) saveInputHistory();
-        // Clear and re-render. If the host sent actual messages
-        // (e.g. session restore/switch), render them; otherwise
-        // show the empty welcome state.
-        state.messages = [];
-        state.currentAssistantMessage = null;
-        state.messageQueue = [];
-        state.streaming = false;
-        // Restore persisted history for the active session rather than clearing it.
-        const _chId = state.activeSessionId || sessionChrome.getActiveSessionId();
-        state.inputHistory = _chId ? loadInputHistory(_chId) : [];
-        state.historyIndex = -1;
-        state.historyDraft = '';
-        textarea.classList.remove('history-mode');
-        updateQueueBadge();
-        updatePrimaryBtn();
-        // Reset per-session auto-approve on session switch/new chat.
-        chatStream?.resetSessionAutoApprove();
-        // Clear activity log on new chat / session switch.
-        activityLog.clear();
-        state.sessionInputTokens = 0;
-        state.sessionOutputTokens = 0;
-        state.estimatedCostUsd = 0;
-        syncSessionTokenCounter();
-        if (msg.messages && msg.messages.length > 0) {
-          messagesContainer.innerHTML = '';
-          for (const m of msg.messages) {
-            const role = m.role === 'user' ? 'user'
-              : m.role === 'assistant' ? 'assistant'
-              : null;
-            if (role) {
-              const text = typeof m.content === 'string' ? m.content : JSON.stringify(m.content);
-              appendMessage(role, text);
-            }
-          }
-          // Not streaming — clear the cursor.
-          state.currentAssistantMessage = null;
-          // Re-inject Run/Copy buttons on restored code blocks.
-          injectRunButtons();
-          // Show tour hint for users with prior history.
-          showTourHintIfNeeded();
-        } else {
-          renderEmptyState();
-        }
-        break;
-      case 'ready':
-        // Initial handshake; could populate model info.
-        break;
-      case 'skillAutocompleteResponse':
-        renderSkillDropdown(msg.suggestions || [], msg.prefix || '');
-        break;
-      case 'providerStatus':
-        state.providerStatus = {
-          state: msg.state,
-          providerName: msg.providerName,
-          modelName: msg.modelName,
-          errorMessage: msg.errorMessage,
-          available: msg.available || [],
-        };
-        renderProviderStatus();
-        // Refresh the settings panel if it's currently visible.
-        if (!settingsPanel.hasAttribute('hidden')) renderSettingsPanel();
-        break;
-      case 'firstRunWelcome':
-        mountOnboardingPanel(msg.templates || []);
-        break;
-      case 'settingUpdateResult':
-        if (msg.success && state.settingsRegistry) {
-          state.settingsRegistry.values = { ...(state.settingsRegistry.values || {}), [msg.key]: msg.value };
-          renderSettingsPanel();
-        }
-        window.dispatchEvent(new CustomEvent('champ:settingUpdateResult', { detail: msg }));
-        break;
-      case 'settingsRegistry':
-        state.settingsRegistry = {
-          categories: msg.categories || [],
-          settings: msg.settings || [],
-          values: msg.values || {},
-        };
-        window.dispatchEvent(new CustomEvent('champ:settingsRegistry', { detail: msg }));
-        if (!settingsPanel.hasAttribute('hidden')) renderSettingsPanel();
-        break;
-      case 'onboardingLocalDetected':
-        window.dispatchEvent(new CustomEvent('champ:onboardingLocalDetected', { detail: msg }));
-        break;
-      case 'onboardingVerification':
-        window.dispatchEvent(new CustomEvent('champ:onboardingVerification', { detail: msg }));
-        break;
-      case 'sessionList':
-        // Update active session and restore its history.
-        if (msg.activeSessionId && msg.activeSessionId !== state.activeSessionId) {
-          if (state.activeSessionId) saveInputHistory();
-          state.activeSessionId = msg.activeSessionId;
-          state.inputHistory = loadInputHistory(msg.activeSessionId);
-          state.historyIndex = -1;
-          state.historyDraft = '';
-        }
-        sessionChrome.updateSessions(msg.sessions || [], msg.activeSessionId);
-        break;
-      case 'metricsUpdate':
-        metricsFooter.update(msg);
-        break;
-      case 'sessionTokenUsage':
-        state.sessionInputTokens = msg.sessionInputTokens || 0;
-        state.sessionOutputTokens = msg.sessionOutputTokens || 0;
-        state.estimatedCostUsd = msg.estimatedCostUsd || 0;
-        syncSessionTokenCounter();
-        break;
-      case 'mcpStatus':
-        renderMcpPanel(msg.servers || []);
-        break;
-      case 'workflowHistoryUpdate':
-        workflowStrip.updateRuns(msg.runs || []);
-        break;
-      case 'fileEditDiff':
-        window.ChampPanels?.appendFileEditDiffCard?.(messagesWrapper, msg);
-        break;
-      case 'editSummary':
-        window.ChampPanels?.appendEditSummaryPanel?.(messagesWrapper, msg, (m) => vscode.postMessage(m));
-        break;
-      case 'diffConflict': {
-        window.dispatchEvent(new CustomEvent('champ:diffConflict', { detail: msg }));
-        break;
-      }
-      case 'autoContextNotice': {
-        if (!msg.files || msg.files.length === 0) break;
-        var notice = el('div', { class: 'auto-context-notice' });
-        notice.appendChild(el('span', { class: 'auto-context-icon' }, ['📎']));
-        notice.appendChild(el('span', { class: 'auto-context-text' }, ['Auto-included: ' + msg.files.join(', ')]));
-        messagesContainer.appendChild(notice);
-        setTimeout(function() {
-          notice.style.transition = 'opacity 0.5s';
-          notice.style.opacity = '0';
-          setTimeout(function() { notice.remove(); }, 500);
-        }, 4000);
-        break;
-      }
-      case 'mcpMarketplaceOpen':
-        window.dispatchEvent(new CustomEvent('champ:mcpMarketplaceOpen', { detail: msg }));
-        break;
-      case 'mcpMarketplaceEntries':
-        window.dispatchEvent(new CustomEvent('champ:mcpMarketplaceEntries', { detail: msg }));
-        break;
-      case 'mcpMarketplaceInstallComplete':
-        window.dispatchEvent(new CustomEvent('champ:mcpMarketplaceInstallComplete', { detail: msg }));
-        break;
-      case 'teamRunSnapshot':
-        window.dispatchEvent(new CustomEvent('champ:teamUpdate', { detail: msg }));
-        break;
-      case 'hunkResolutionResult':
-        window.dispatchEvent(new CustomEvent('champ:hunkResolutionResult', { detail: msg }));
-        break;
-      case 'memoryBadge':
-        updateMemoryBadge(msg.count);
-        break;
-      case 'terminalOutputChunk': {
-        window.ChampPanels?.handleTerminalChunk?.(msg);
-        break;
-      }
-      case 'operationalStatus':
-        state.operationalStatus = msg.status;
-        operationalPanel.update(state.operationalStatus);
-        break;
-      case 'discoveredModels':
-        // Handled by the per-dialogue listener registered in showAddModelDialogue()
-        break;
-    }
+  if (!window.ChampPanels?.installExtensionMessageListener) {
+    throw new Error('ChampPanels extension message listener missing (load components.js first)');
+  }
+  window.ChampPanels.installExtensionMessageListener({
+    state,
+    postMessage: (m) => vscode.postMessage(m),
+    messagesContainer,
+    messagesWrapper,
+    textarea,
+    settingsPanel,
+    chatStream,
+    pendingFiles,
+    activityLog,
+    sessionChrome,
+    metricsFooter,
+    workflowStrip,
+    operationalPanel,
+    setStreaming,
+    injectRunButtons,
+    renderAttachChips,
+    saveInputHistory,
+    loadInputHistory,
+    updateQueueBadge,
+    updatePrimaryBtn,
+    syncSessionTokenCounter,
+    showTourHintIfNeeded,
+    renderSkillDropdown,
+    renderProviderStatus,
+    renderSettingsPanel,
+    mountOnboardingPanel,
+    renderMcpPanel,
+    updateMemoryBadge,
+    appendMessage,
+    appendStreamDelta,
+    appendThinking,
+    finalizeThinkingBlock,
+    scheduleStreamRender,
+    appendToolCallCard,
+    updateToolCallResult,
+    showApprovalDialog,
+    showError,
+    showPiiNotice,
+    renderEmptyState,
   });
 
   // -------------------------------------------------------------------

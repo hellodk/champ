@@ -26,6 +26,10 @@ const MESSAGE_STREAM_SRC = readFileSync(
   path.join(ROOT, "webview-ui/src/chat-message-stream.tsx"),
   "utf8",
 );
+const EXTENSION_LISTENER_SRC = readFileSync(
+  path.join(ROOT, "webview-ui/src/chat-extension-message-listener.ts"),
+  "utf8",
+);
 
 describe("streaming render batching (#110)", () => {
   it("appendStreamDelta buffers and defers to the rAF scheduler", () => {
@@ -50,12 +54,15 @@ describe("streaming render batching (#110)", () => {
   });
 
   it("streamDelta message path performs no per-delta run-button scan", () => {
-    const start = MAIN_JS.indexOf("case 'streamDelta':");
-    const caseBody = MAIN_JS.slice(start, MAIN_JS.indexOf("case 'streamEnd'"));
+    const start = EXTENSION_LISTENER_SRC.indexOf('case "streamDelta"');
+    const caseBody = EXTENSION_LISTENER_SRC.slice(
+      start,
+      EXTENSION_LISTENER_SRC.indexOf('case "streamEnd"'),
+    );
     expect(caseBody).not.toContain("injectRunButtons()");
-    const endCase = MAIN_JS.slice(
-      MAIN_JS.indexOf("case 'streamEnd'"),
-      MAIN_JS.indexOf("case 'streamEnd'") + 1200,
+    const endCase = EXTENSION_LISTENER_SRC.slice(
+      EXTENSION_LISTENER_SRC.indexOf('case "streamEnd"'),
+      EXTENSION_LISTENER_SRC.indexOf('case "streamEnd"') + 1200,
     );
     expect(endCase).toContain("scheduleStreamRender(true)");
   });
@@ -78,21 +85,18 @@ describe("lazy highlight.js (#110)", () => {
 
 describe("stale-stream watchdog (#132)", () => {
   it("streamEnd clears streaming BEFORE the render/finalize steps", () => {
-    const start = MAIN_JS.indexOf("case 'streamEnd':");
-    const caseBody = MAIN_JS.slice(
-      start,
-      MAIN_JS.indexOf("case 'streamEnd'") + 1200,
-    );
+    const start = EXTENSION_LISTENER_SRC.indexOf('case "streamEnd"');
+    const caseBody = EXTENSION_LISTENER_SRC.slice(start, start + 1200);
     expect(caseBody.indexOf("setStreaming(false);")).toBeLessThan(
       caseBody.indexOf("scheduleStreamRender(true)"),
     );
   });
 
   it("the error message path force-exits streaming as a safety net", () => {
-    const start = MAIN_JS.indexOf("case 'error':");
-    const caseBody = MAIN_JS.slice(
+    const start = EXTENSION_LISTENER_SRC.indexOf('case "error"');
+    const caseBody = EXTENSION_LISTENER_SRC.slice(
       start,
-      MAIN_JS.indexOf("case 'modeChanged':"),
+      EXTENSION_LISTENER_SRC.indexOf('case "modeChanged"'),
     );
     expect(caseBody).toContain("setStreaming(false)");
   });

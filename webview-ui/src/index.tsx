@@ -95,6 +95,10 @@ import {
   injectFollowUps,
   injectRegenerateButton,
 } from "./chat-response-extras";
+import {
+  installExtensionMessageListener,
+  type ExtensionMessageListenerDeps,
+} from "./chat-extension-message-listener";
 
 function App(): JSX.Element {
   const isMemoryPanel = (
@@ -363,6 +367,9 @@ declare global {
       injectRegenerateButton: typeof injectRegenerateButton;
       injectFollowUps: typeof injectFollowUps;
       initChatSearch: typeof initChatSearch;
+      installExtensionMessageListener: (
+        deps: ExtensionMessageListenerDeps,
+      ) => () => void;
     };
   }
 }
@@ -402,4 +409,5 @@ window.ChampPanels = Object.assign(window.ChampPanels ?? {}, {
   injectRegenerateButton,
   injectFollowUps,
   initChatSearch,
+  installExtensionMessageListener,
 });

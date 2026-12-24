@@ -37,7 +37,6 @@ describe("webview source/build parity and ownership", () => {
       "utf8",
     );
     expect(mainJs).toContain("window.ChampPanels?.injectRunButtons");
-    expect(mainJs).toContain("window.ChampPanels?.handleTerminalChunk");
     expect(mainJs).not.toContain("data-champ-run-btn");
 
     const componentsJs = readFileSync(
@@ -47,6 +46,11 @@ describe("webview source/build parity and ownership", () => {
     expect(componentsJs).toContain("injectRunButtons");
     expect(componentsJs).toContain("handleTerminalChunk");
     expect(componentsJs).toContain("data-champ-run-btn");
+    const listenerSrc = readFileSync(
+      path.join(ROOT, "webview-ui/src/chat-extension-message-listener.ts"),
+      "utf8",
+    );
+    expect(listenerSrc).toContain('case "terminalOutputChunk"');
   });
 
   it("delegates onboarding from main.js to ChampPanels.mountOnboarding", () => {
@@ -104,26 +108,53 @@ describe("webview source/build parity and ownership", () => {
     expect(componentsJs).toContain("highlightPendingBlocks");
   });
 
+  it("delegates extension postMessage routing from main.js to ChampPanels.installExtensionMessageListener", () => {
+    const mainJs = readFileSync(
+      path.join(ROOT, "webview-ui/static/main.js"),
+      "utf8",
+    );
+    expect(mainJs).toContain(
+      "window.ChampPanels.installExtensionMessageListener",
+    );
+    expect(mainJs).not.toContain("case 'streamStart':");
+    expect(mainJs).not.toContain("case 'streamDelta':");
+
+    const componentsJs = readFileSync(
+      path.join(ROOT, "webview-ui/dist/components.js"),
+      "utf8",
+    );
+    const listenerSrc = readFileSync(
+      path.join(ROOT, "webview-ui/src/chat-extension-message-listener.ts"),
+      "utf8",
+    );
+    expect(listenerSrc).toContain("routeExtensionMessage");
+    expect(listenerSrc).toContain('case "streamStart"');
+    expect(componentsJs).toContain('"streamStart"');
+  });
+
   it("delegates edit diff/summary and response extras from main.js to ChampPanels", () => {
     const mainJs = readFileSync(
       path.join(ROOT, "webview-ui/static/main.js"),
       "utf8",
     );
-    expect(mainJs).toContain("window.ChampPanels?.appendFileEditDiffCard");
-    expect(mainJs).toContain("window.ChampPanels?.appendEditSummaryPanel");
-    expect(mainJs).toContain("window.ChampPanels?.injectRegenerateButton");
-    expect(mainJs).toContain("window.ChampPanels?.injectFollowUps");
     expect(mainJs).toContain("window.ChampPanels?.initChatSearch");
     expect(mainJs).not.toContain("function splitHunks");
     expect(mainJs).not.toContain("function getSuggestedFollowUps");
+
+    const listenerSrc = readFileSync(
+      path.join(ROOT, "webview-ui/src/chat-extension-message-listener.ts"),
+      "utf8",
+    );
+    expect(listenerSrc).toContain("appendFileEditDiffCard");
+    expect(listenerSrc).toContain("appendEditSummaryPanel");
+    expect(listenerSrc).toContain("injectRegenerateButton");
+    expect(listenerSrc).toContain("injectFollowUps");
 
     const componentsJs = readFileSync(
       path.join(ROOT, "webview-ui/dist/components.js"),
       "utf8",
     );
     expect(componentsJs).toContain("appendFileEditDiffCard");
-    expect(componentsJs).toContain("appendEditSummaryPanel");
-    expect(componentsJs).toContain("injectFollowUps");
     expect(componentsJs).toContain("initChatSearch");
   });
 
