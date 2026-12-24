@@ -39,6 +39,16 @@ not match.
 | `approve_tool` | `{ token, approved }` | `{ approved }` |
 | `list_tools` | — | `{ tools: [{ name, description? }] }` |
 
+## Notifications
+
+| Method | Params | When |
+|--------|--------|------|
+| `message.delta` | `{ text }` | Streaming assistant text |
+| `tool.started` / `tool.completed` / `tool.failed` | tool id, name, … | Tool lifecycle |
+| `approval.required` | `{ token, … }` | Supervised approval gate |
+| `error` | `{ message }` | Non-fatal turn error surfaced to UI |
+| `turn.done` | `{ id?, status, error? }` | Terminal failure notification (Rust + TS on internal errors); success is indicated by the `prompt` response |
+
 ## Error codes
 
 `invalid_params`, `unknown_method`, `busy`, `no_pending_approval`,

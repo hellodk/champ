@@ -955,17 +955,23 @@ fn handle_prompt(
         match outcome {
             Ok((reply, status)) => {
                 let aborted = status == "cancelled" || was_aborted;
+                let terminal: &str = if aborted {
+                    "cancelled"
+                } else {
+                    &status
+                };
                 st.reply_ok(
                     response_id,
                     json!({
                         "text": reply,
-                        "status": if aborted { "cancelled" } else { status },
+                        "status": terminal,
                         "aborted": aborted,
                     }),
                 );
             }
             Err(e) => {
                 st.notify("error", json!({ "message": e }));
+                notify_turn_done(&st, response_id.as_ref(), "failed", Some(e.as_str()));
                 st.reply_ok(
                     response_id,
                     json!({ "text": "", "status": "failed", "aborted": was_aborted, "error": e }),
@@ -975,6 +981,22 @@ fn handle_prompt(
     });
 }
 
+fn turn_done_params(id: Option<&Value>, status: &str, error: Option<&str>) -> Value {
+    let mut params = json!({ "status": status });
+    if let Some(id) = id {
+        params["id"] = id.clone();
+    }
+    if let Some(message) = error {
+        params["error"] = json!(message);
+    }
+    params
+}
+
+/// Terminal failure notification (`src/cli/rpc.ts` parity on thrown/internal errors).
+fn notify_turn_done(st: &RpcRuntime, id: Option<&Value>, status: &str, error: Option<&str>) {
+    st.notify("turn.done", turn_done_params(id, status, error));
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -982,6 +1004,14 @@ mod tests {
     #[test]
     fn rpc_protocol_version_matches_ts() {
         assert_eq!(RPC_PROTOCOL_VERSION, 1);
+    }
+
+    #[test]
+    fn turn_done_params_match_ts_terminal_failure_shape() {
+        let params = turn_done_params(Some(&json!(7)), "failed", Some("boom"));
+        assert_eq!(params["id"], json!(7));
+        assert_eq!(params["status"], "failed");
+        assert_eq!(params["error"], "boom");
     }
 
     #[test]

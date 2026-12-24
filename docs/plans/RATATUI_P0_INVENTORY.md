@@ -6,7 +6,7 @@
 
 | P0 screen | Ink reference | Rust surface | Parity status |
 |-----------|---------------|--------------|---------------|
-| Chat + tool cards | `chat.tsx`, `tool-activity-card.tsx`, `transcript-line.tsx` | `tool_cards.rs`, `render.rs`, `worker.rs` | **Partial** — shared `worker-toolcards-v1.json` + `tool-family-labels-v1.json` (T.4) |
+| Chat + tool cards | `chat.tsx`, `tool-activity-card.tsx`, `transcript-line.tsx` | `tool_cards.rs`, `render.rs`, `worker.rs` | **Largely covered** — shared `worker-toolcards-v1.json` + `tool-family-labels-v1.json` (T.4) |
 | Approvals | `approval.tsx` | `approval_ui.rs`, `components/diff_view.rs` | **Largely covered** — modal diff/policy/hints via T.3 + `worker-approval-v1.json` |
 | Sessions | (chat-controller, secondary) | `state.rs`, `events.rs` | **Partial** — `worker-sessions-v1.json` overlay fixture + `round2_*` |
 | Models / route | `models.tsx` | provider display in TUI state | **Partial** — `worker-models-v1.json` shared fixture |
