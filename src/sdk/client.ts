@@ -151,6 +151,13 @@ export class ChampClient {
     }>;
   }
 
+  /** Rust-owned LSP pool status (see `list_lsp` in rpc-contract-v1). */
+  listLsp(): Promise<{ servers: unknown[] }> {
+    return this.request("list_lsp" as RpcMethod, {}) as Promise<{
+      servers: unknown[];
+    }>;
+  }
+
   /** MR-2 extension RPC — switch native agent context to a workspace session id. */
   loadSession(sessionId: string): Promise<{
     sessionId: string;

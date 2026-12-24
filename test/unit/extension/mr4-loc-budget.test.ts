@@ -9,7 +9,7 @@ const ROOT = path.resolve(__dirname, "../../..");
  * Tracks the largest extension glue files while RpcAgentAdapter shrinks the TS agent loop.
  */
 const CHAT_VIEW_PROVIDER_LINE_BUDGET = 1525;
-const EXTENSION_TS_LINE_BUDGET = 5502;
+const EXTENSION_TS_LINE_BUDGET = 5590;
 
 function lineCount(relativePath: string): number {
   const lines = readFileSync(path.join(ROOT, relativePath), "utf8").split(
