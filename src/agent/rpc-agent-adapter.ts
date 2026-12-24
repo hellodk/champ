@@ -37,10 +37,33 @@ export class RpcAgentAdapter implements ChatAgentHost {
     if (mode === "ask" || mode === "agent") {
       this.mode = mode === "ask" ? "ask" : "agent";
     }
-    await this.rpc
+    const session = await this.rpc
       .getClient()
       .getSession()
       .catch(() => undefined);
+    if (session) {
+      this.applySessionTranscript(session.transcript);
+    }
+  }
+
+  private applySessionTranscript(raw: unknown): void {
+    if (!Array.isArray(raw)) return;
+    const rows: LLMMessage[] = [];
+    for (const row of raw) {
+      if (typeof row !== "object" || row === null) continue;
+      const role = (row as { role?: string }).role;
+      const content = (row as { content?: string }).content;
+      if (
+        (role === "user" || role === "assistant") &&
+        typeof content === "string" &&
+        content.trim().length > 0
+      ) {
+        rows.push({ role, content });
+      }
+    }
+    if (rows.length > 0) {
+      this.history = rows;
+    }
   }
 
   getSessionId(): string | null {

@@ -27,9 +27,14 @@ function mockRpc(): {
       sessionId: "sess-rpc-1",
       mode: "agent",
     }),
-    getSession: vi
-      .fn()
-      .mockResolvedValue({ sessionId: "sess-rpc-1", messages: 0 }),
+    getSession: vi.fn().mockResolvedValue({
+      sessionId: "sess-rpc-1",
+      messages: 2,
+      transcript: [
+        { role: "user", content: "earlier question" },
+        { role: "assistant", content: "earlier answer" },
+      ],
+    }),
   };
   const rpc = {
     getClient: () => client,
@@ -73,6 +78,16 @@ describe("RpcAgentAdapter (MR-2)", () => {
     const adapter = new RpcAgentAdapter(rpc);
     await adapter.syncFromRpc();
     expect(adapter.getSessionId()).toBe("sess-rpc-1");
+  });
+
+  it("syncFromRpc hydrates chat history from get_session.transcript", async () => {
+    const { rpc } = mockRpc();
+    const adapter = new RpcAgentAdapter(rpc);
+    await adapter.syncFromRpc();
+    expect(adapter.getHistory()).toEqual([
+      { role: "user", content: "earlier question" },
+      { role: "assistant", content: "earlier answer" },
+    ]);
   });
 
   it("forwards approval to approveTool on the RPC client", async () => {

@@ -377,15 +377,63 @@ fn handle_compact(runtime: Arc<RpcRuntime>, id: Option<Value>) {
     });
 }
 
+fn llm_message_content(message: &Value) -> Option<String> {
+    let content = message.get("content")?;
+    if let Some(text) = content.as_str() {
+        return Some(text.to_string());
+    }
+    let blocks = content.as_array()?;
+    let mut parts = Vec::new();
+    for block in blocks {
+        if block.get("type").and_then(|t| t.as_str()) == Some("text") {
+            if let Some(text) = block.get("text").and_then(|t| t.as_str()) {
+                parts.push(text);
+            }
+        }
+    }
+    if parts.is_empty() {
+        None
+    } else {
+        Some(parts.join(""))
+    }
+}
+
+/// User/assistant rows for extension MR-2 history hydration (`get_session.transcript`).
+fn session_transcript_for_rpc(messages: &[Value], max_rows: usize) -> Vec<Value> {
+    let mut rows = Vec::new();
+    for message in messages {
+        let role = message.get("role").and_then(|r| r.as_str()).unwrap_or("");
+        if role != "user" && role != "assistant" {
+            continue;
+        }
+        let Some(content) = llm_message_content(message) else {
+            continue;
+        };
+        let trimmed = content.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        rows.push(json!({ "role": role, "content": trimmed }));
+    }
+    if rows.len() > max_rows {
+        rows.drain(0..rows.len() - max_rows);
+    }
+    rows
+}
+
 fn handle_get_session(workspace: &Path, runtime: Arc<RpcRuntime>, id: Option<Value>) {
     let session_id = runtime.lifecycle.session_id().unwrap_or_default();
     if session_id.is_empty() {
         runtime.reply_ok(
             id,
-            json!({ "sessionId": Value::Null, "messages": 0, "checkpoints": 0 }),
+            json!({ "sessionId": Value::Null, "messages": 0, "checkpoints": 0, "transcript": [] }),
         );
         return;
     }
+    let transcript = runtime.rt.block_on(async {
+        let guard = runtime.ctx.lock().await;
+        session_transcript_for_rpc(&guard.messages, 200)
+    });
     match session::list_sessions(workspace) {
         Ok(sessions) => {
             if let Some(summary) = sessions.into_iter().find(|s| s.id == session_id) {
@@ -396,12 +444,18 @@ fn handle_get_session(workspace: &Path, runtime: Arc<RpcRuntime>, id: Option<Val
                         "messages": summary.messages,
                         "checkpoints": summary.checkpoints,
                         "lastActivityAt": summary.last_activity_at,
+                        "transcript": transcript,
                     }),
                 );
             } else {
                 runtime.reply_ok(
                     id,
-                    json!({ "sessionId": session_id, "messages": 0, "checkpoints": 0 }),
+                    json!({
+                        "sessionId": session_id,
+                        "messages": 0,
+                        "checkpoints": 0,
+                        "transcript": transcript,
+                    }),
                 );
             }
         }
@@ -1033,6 +1087,22 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&ws);
+    }
+
+    #[test]
+    fn session_transcript_for_rpc_keeps_user_and_assistant_only() {
+        let messages = vec![
+            json!({"role":"system","content":"hidden"}),
+            json!({"role":"user","content":" hello "}),
+            json!({"role":"tool","content":"x"}),
+            json!({"role":"assistant","content":" world "}),
+        ];
+        let rows = session_transcript_for_rpc(&messages, 10);
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0]["role"], "user");
+        assert_eq!(rows[0]["content"], "hello");
+        assert_eq!(rows[1]["role"], "assistant");
+        assert_eq!(rows[1]["content"], "world");
     }
 
     #[test]

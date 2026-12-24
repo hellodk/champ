@@ -170,6 +170,12 @@ jobs:
     steps:
       - uses: actions/checkout@v7
       - uses: ./.github/actions/setup-node-pnpm
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: cli-rs
+      - name: Build champ for MR-2 / P.4 integration tests
+        run: cargo build --release --manifest-path cli-rs/Cargo.toml --features tui
       - run: pnpm run test:integration
 
   integration-tests-windows:
