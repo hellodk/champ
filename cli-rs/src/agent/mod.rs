@@ -1279,23 +1279,25 @@ pub async fn run_loop_with_ctx(
                 .collect();
             if !mutpaths.is_empty() {
                 let was_none = turn_file_cp_id.is_none();
-                if let Ok(Some(cp_id)) = ensure_turn_file_checkpoint(
+                let cp_id = ensure_turn_file_checkpoint(
                     &ctx.workspace,
                     sid,
                     &mut turn_file_cp_id,
                     &mutpaths,
-                ) {
-                    if was_none {
-                        let _ = crate::session_log::append_checkpoint_with_file_id(
-                            &ctx.workspace,
-                            sid,
-                            "pre-mutation",
-                            "Automatic pre-edit checkpoint",
-                            Some(&cp_id),
-                        );
-                    }
-                    ctx.last_file_checkpoint_id = Some(cp_id);
+                )?
+                .ok_or_else(|| {
+                    "failed to create automatic pre-mutation file checkpoint".to_string()
+                })?;
+                if was_none {
+                    let _ = crate::session_log::append_checkpoint_with_file_id(
+                        &ctx.workspace,
+                        sid,
+                        "pre-mutation",
+                        "Automatic pre-edit checkpoint",
+                        Some(&cp_id),
+                    );
                 }
+                ctx.last_file_checkpoint_id = Some(cp_id);
             }
         }
 
@@ -1539,10 +1541,7 @@ fn checkpoint_store_path(workspace: &Path, session_id: &str) -> Result<PathBuf, 
     if !crate::session::is_valid_session_id(session_id) {
         return Err(format!("invalid session id: {session_id}"));
     }
-    let ws_canon = workspace
-        .canonicalize()
-        .map_err(|e| format!("workspace error: {e}"))?;
-    Ok(ws_canon
+    Ok(crate::session_log::checkpoint_state_root(workspace)?
         .join(".champ")
         .join("checkpoints")
         .join(format!("{session_id}.json")))
@@ -1560,10 +1559,7 @@ fn binary_blob_path(
     if !is_valid_checkpoint_id(cp_id) {
         return Err(format!("invalid checkpoint id: {cp_id}"));
     }
-    let ws_canon = workspace
-        .canonicalize()
-        .map_err(|e| format!("workspace error: {e}"))?;
-    let blobs_dir = ws_canon
+    let blobs_dir = crate::session_log::checkpoint_state_root(workspace)?
         .join(".champ")
         .join("checkpoints")
         .join(format!("{session_id}-blobs"));
@@ -1597,14 +1593,12 @@ fn snapshot_entry_for_path(
                 let raw_bytes = utf8_err.into_bytes();
                 let (blobs_dir, blob_path) =
                     binary_blob_path(workspace, session_id, cp_id, rel_norm)?;
-                let ws_canon = workspace
-                    .canonicalize()
-                    .map_err(|e| format!("workspace error: {e}"))?;
+                let state_root = crate::session_log::checkpoint_state_root(workspace)?;
                 if !blob_path.starts_with(&blobs_dir) {
                     return Err("invalid binary blob path".into());
                 }
                 crate::security::write_atomic_secure_bytes_under(
-                    &ws_canon,
+                    &state_root,
                     &blob_path,
                     &raw_bytes,
                     true,
@@ -1702,12 +1696,10 @@ pub fn ensure_turn_file_checkpoint(
         new_id
     };
 
-    let ws_canon = workspace
-        .canonicalize()
-        .map_err(|e| format!("workspace error: {e}"))?;
+    let state_root = crate::session_log::checkpoint_state_root(workspace)?;
     let path = checkpoint_store_path(workspace, session_id)?;
     let json = serde_json::to_string_pretty(&records).map_err(|e| e.to_string())?;
-    crate::security::write_atomic_secure_bytes_under(&ws_canon, &path, json.as_bytes(), true)?;
+    crate::security::write_atomic_secure_bytes_under(&state_root, &path, json.as_bytes(), true)?;
     Ok(Some(cp_id))
 }
 
@@ -1737,6 +1729,7 @@ fn restore_and_consume_file_checkpoint(
     let ws_canon = workspace
         .canonicalize()
         .map_err(|e| format!("workspace error: {e}"))?;
+    let state_root = crate::session_log::checkpoint_state_root(workspace)?;
     let target = records[idx].clone();
     let mut restored = Vec::new();
     for entry in &target.entries {
@@ -1771,7 +1764,7 @@ fn restore_and_consume_file_checkpoint(
                 }
                 let blobs_canon = blobs_dir.canonicalize().map_err(|e| e.to_string())?;
                 let blob_canon = blob_path.canonicalize().map_err(|e| e.to_string())?;
-                if !blob_canon.starts_with(&blobs_canon) {
+                if !blobs_canon.starts_with(&state_root) || !blob_canon.starts_with(&blobs_canon) {
                     return Err("checkpoint blob escapes blob directory".into());
                 }
                 let bytes = std::fs::read(&blob_canon).map_err(|e| e.to_string())?;
@@ -1789,14 +1782,21 @@ fn restore_and_consume_file_checkpoint(
         for entry in rec.entries {
             if let Ok(norm) = normalize_checkpoint_rel_path(workspace, &entry.path) {
                 if let Ok((_, blob_path)) = binary_blob_path(workspace, session_id, &rec.id, &norm) {
-                    let _ = std::fs::remove_file(blob_path);
+                    if crate::session_log::ensure_checkpoint_path_under_root(
+                        &state_root,
+                        &blob_path,
+                    )
+                    .is_ok()
+                    {
+                        let _ = std::fs::remove_file(blob_path);
+                    }
                 }
             }
         }
     }
     let path = checkpoint_store_path(workspace, session_id)?;
     let json = serde_json::to_string_pretty(&records).map_err(|e| e.to_string())?;
-    crate::security::write_atomic_secure_bytes_under(&ws_canon, &path, json.as_bytes(), true)?;
+    crate::security::write_atomic_secure_bytes_under(&state_root, &path, json.as_bytes(), true)?;
     Ok(restored)
 }
 
@@ -2589,7 +2589,28 @@ async fn execute_one_tool_lifecycle(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::ffi::OsString;
     use std::time::Duration;
+
+    struct HomeEnvGuard(Option<OsString>);
+
+    impl HomeEnvGuard {
+        fn set(home: &Path) -> Self {
+            let previous = std::env::var_os("HOME");
+            std::env::set_var("HOME", home);
+            Self(previous)
+        }
+    }
+
+    impl Drop for HomeEnvGuard {
+        fn drop(&mut self) {
+            if let Some(previous) = self.0.take() {
+                std::env::set_var("HOME", previous);
+            } else {
+                std::env::remove_var("HOME");
+            }
+        }
+    }
 
     #[test]
     fn thinking_tag_router_splits_reasoning_and_visible_text() {
@@ -2710,6 +2731,111 @@ mod tests {
             model: "mock-model".into(),
             capabilities: providers::ModelCapabilities::default(),
         }
+    }
+
+    #[test]
+    fn checkpoint_sshfs_redirects_binary_blob_and_roundtrips() {
+        let _env_guard = crate::security::TEST_ENV_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let home = std::env::temp_dir().join(format!(
+            "champ-checkpoint-sshfs-agent-{}-{}",
+            std::process::id(),
+            crate::security::random_hex(4)
+        ));
+        let _ = std::fs::remove_dir_all(&home);
+        let _home_guard = HomeEnvGuard::set(&home);
+        let mount = home.join(".champ/mounts/remote-agent");
+        std::fs::create_dir_all(&mount).unwrap();
+        let original = [0x89, 0x50, 0x4e, 0x47, 0xff, 0x00, 0xfe];
+        std::fs::write(mount.join("img.bin"), original).unwrap();
+
+        let mut cp_id = None;
+        let cp_id = ensure_turn_file_checkpoint(
+            &mount,
+            "s-agent-sshfs",
+            &mut cp_id,
+            &["img.bin".into()],
+        )
+        .unwrap()
+        .unwrap();
+        let state_checkpoints = home.join(".champ/remote-state/remote-agent/.champ/checkpoints");
+        let manifest = state_checkpoints.join("s-agent-sshfs.json");
+        assert!(manifest.is_file(), "checkpoint manifest must be in local state");
+        assert!(
+            !mount.join(".champ/checkpoints/s-agent-sshfs.json").exists(),
+            "checkpoint manifest must not be written into the mounted workspace"
+        );
+        let blobs = state_checkpoints.join("s-agent-sshfs-blobs");
+        let blob_count = std::fs::read_dir(&blobs).unwrap().count();
+        assert_eq!(blob_count, 1, "binary snapshot must be stored in local state");
+        assert!(
+            !mount.join(".champ/checkpoints/s-agent-sshfs-blobs").exists(),
+            "binary snapshot must not be written into the mounted workspace"
+        );
+
+        std::fs::write(mount.join("img.bin"), b"changed").unwrap();
+        assert_eq!(
+            restore_and_consume_file_checkpoint(&mount, "s-agent-sshfs", Some(&cp_id)).unwrap(),
+            vec!["img.bin"]
+        );
+        assert_eq!(std::fs::read(mount.join("img.bin")).unwrap(), original);
+        drop(_home_guard);
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
+    async fn checkpoint_sshfs_store_failure_stops_mutating_tool() {
+        let _env_guard = crate::security::TEST_ENV_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let home = std::env::temp_dir().join(format!(
+            "champ-checkpoint-sshfs-fail-{}-{}",
+            std::process::id(),
+            crate::security::random_hex(4)
+        ));
+        let _ = std::fs::remove_dir_all(&home);
+        let _home_guard = HomeEnvGuard::set(&home);
+        let mount = home.join(".champ/mounts/remote-fail");
+        std::fs::create_dir_all(&mount).unwrap();
+        std::fs::write(mount.join("target.txt"), "before").unwrap();
+
+        let state_dir = home.join(".champ/remote-state/remote-fail");
+        std::fs::create_dir_all(state_dir.join(".champ")).unwrap();
+        std::fs::write(state_dir.join(".champ/checkpoints"), "not a directory").unwrap();
+
+        let (base_url, srv) = spawn_mock_openai_sse_server(vec![sse_tool_calls_reply(&[(
+            "call-write",
+            "write_file",
+            r#"{"path":"target.txt","content":"after"}"#,
+        )])])
+        .await;
+        let mut ctx = AgentRuntimeContext::new(&mount, mock_endpoint(base_url), false, true).await;
+        let mut hooks = TurnHooks::default();
+        let result = run_loop_with_ctx(
+            &mut ctx,
+            "write target",
+            Some("s-sshfs-fail"),
+            1,
+            true,
+            &mut hooks,
+            &mut None,
+            Some(false),
+        )
+        .await;
+
+        assert!(result.is_err(), "checkpoint failure must be surfaced");
+        assert_eq!(
+            std::fs::read_to_string(mount.join("target.txt")).unwrap(),
+            "before",
+            "mutating tool must not run without a checkpoint"
+        );
+
+        ctx.shutdown().await;
+        let _ = srv.await;
+        drop(_home_guard);
+        let _ = std::fs::remove_dir_all(&home);
     }
 
     #[tokio::test]
