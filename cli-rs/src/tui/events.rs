@@ -466,6 +466,10 @@ impl TuiState {
             };
             return;
         }
+        if rect_contains(self.click_regions.jump_to_latest_btn, c, r) {
+            self.jump_to_bottom();
+            return;
+        }
         if rect_contains(self.click_regions.composer_mode, c, r) {
             self.cycle_permission_mode(cmd_tx);
             return;
@@ -532,12 +536,12 @@ impl TuiState {
         match mouse.kind {
             MouseEventKind::ScrollUp => {
                 if !self.scroll_active_modal(-1) {
-                    self.scroll_from_bottom = self.scroll_from_bottom.saturating_add(3);
+                    self.scroll_up(3);
                 }
             }
             MouseEventKind::ScrollDown => {
                 if !self.scroll_active_modal(1) {
-                    self.scroll_from_bottom = self.scroll_from_bottom.saturating_sub(3);
+                    self.scroll_down(3);
                 }
             }
             MouseEventKind::Moved => {
@@ -909,11 +913,15 @@ impl TuiState {
                     return;
                 }
                 KeyCode::Up => {
-                    self.scroll_from_bottom = self.scroll_from_bottom.saturating_add(1);
+                    self.scroll_up(1);
                     return;
                 }
                 KeyCode::Down => {
-                    self.scroll_from_bottom = self.scroll_from_bottom.saturating_sub(1);
+                    self.scroll_down(1);
+                    return;
+                }
+                KeyCode::End => {
+                    self.jump_to_bottom();
                     return;
                 }
                 _ => {}
@@ -949,10 +957,10 @@ impl TuiState {
                 self.apply_selected_autocomplete();
             }
             KeyCode::PageUp => {
-                self.scroll_from_bottom = self.scroll_from_bottom.saturating_add(6);
+                self.scroll_up(6);
             }
             KeyCode::PageDown => {
-                self.scroll_from_bottom = self.scroll_from_bottom.saturating_sub(6);
+                self.scroll_down(6);
             }
             KeyCode::Up => {
                 if ac_len > 0 {
@@ -1052,9 +1060,13 @@ impl TuiState {
                 self.clamp_autocomplete_cursor();
             }
             KeyCode::End => {
-                let (_, line_end) = current_line_bounds(&self.input, self.cursor_pos);
-                self.cursor_pos = line_end;
-                self.clamp_autocomplete_cursor();
+                if self.input.is_empty() && self.scroll_from_bottom > 0 {
+                    self.jump_to_bottom();
+                } else {
+                    let (_, line_end) = current_line_bounds(&self.input, self.cursor_pos);
+                    self.cursor_pos = line_end;
+                    self.clamp_autocomplete_cursor();
+                }
             }
             KeyCode::Char(c) if is_plain_char(key) => {
                 let pos = self.cursor_pos.min(self.input.len());
