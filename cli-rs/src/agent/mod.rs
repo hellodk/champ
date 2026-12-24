@@ -7,6 +7,7 @@ pub mod loop_guard;
 pub mod output_buffer;
 pub mod providers;
 pub mod recovery;
+pub mod runtime_lifecycle;
 mod sandbox;
 pub mod subagents;
 pub mod tool_preview;
@@ -635,14 +636,29 @@ pub async fn run_from_flags(workspace: &Path, flags: &Flags, task: &str) -> i32 
         eprintln!("champ: --commit cannot be combined with --permission-profile read-only");
         return 2;
     }
-    let mut hooks = TurnHooks::default();
+    let lifecycle = runtime_lifecycle::RuntimeLifecycle::new(
+        runtime_lifecycle::InterfaceKind::Cli,
+        flags.session.clone(),
+    );
+    let turn = match lifecycle.begin_turn() {
+        Ok(guard) => guard,
+        Err(e) => {
+            eprintln!("champ: {e}");
+            return 1;
+        }
+    };
+    let mut hooks = TurnHooks {
+        abort: Some(turn.abort_flag()),
+        cancel: Some(turn.cancel_handle()),
+        ..TurnHooks::default()
+    };
     let mut jsonl_sink = if flags.json {
         Some(jsonl::JsonlEventSink::new())
     } else {
         None
     };
     let headless = flags.json || flags.rpc || !stdin_is_tty();
-    match run_turn(
+    let res = run_turn(
         workspace,
         flags,
         task,
@@ -652,22 +668,28 @@ pub async fn run_from_flags(workspace: &Path, flags: &Flags, task: &str) -> i32 
         None,
         None,
     )
-    .await
-    {
-        Ok((reply, _status)) => {
-            let model = resolve_flags_endpoint_in_workspace(workspace, flags)
-                .map(|e| e.model)
-                .unwrap_or_else(|_| "unknown".into());
-            let _ = crate::session_log::append_agent_turn(
-                workspace,
-                flags.session.as_deref(),
-                &model,
-                task,
-                &reply,
-            );
+    .await;
+    let code = match res {
+        Ok((reply, status)) => {
+            let terminal =
+                runtime_lifecycle::TerminalStatus::from_loop_status(status, turn.is_cancelled());
+            let _ = turn.finish(terminal);
+            if terminal != runtime_lifecycle::TerminalStatus::Cancelled {
+                let model = resolve_flags_endpoint_in_workspace(workspace, flags)
+                    .map(|e| e.model)
+                    .unwrap_or_else(|_| "unknown".into());
+                let _ = crate::session_log::append_agent_turn(
+                    workspace,
+                    flags.session.as_deref(),
+                    &model,
+                    task,
+                    &reply,
+                );
+            }
             0
         }
         Err(e) => {
+            let _ = turn.finish(runtime_lifecycle::TerminalStatus::Failed);
             if let Some(sink) = jsonl_sink.as_mut() {
                 let _ = sink.error(&e);
                 let _ = sink.session_completed("failed");
@@ -675,7 +697,9 @@ pub async fn run_from_flags(workspace: &Path, flags: &Flags, task: &str) -> i32 
             eprintln!("champ: {e}");
             1
         }
-    }
+    };
+    lifecycle.close();
+    code
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2149,7 +2173,7 @@ async fn execute_one_tool(
             .and_then(|v| v.as_u64())
             .unwrap_or(15) as u32;
         let started = std::time::Instant::now();
-        let res = subagents::run_subagent(
+        let res = subagents::run_subagent_with_cancel(
             &ctx.workspace,
             &ctx.endpoint,
             subagents::SubagentRequest {
@@ -2166,7 +2190,7 @@ async fn execute_one_tool(
             },
             ctx.read_only,
             ctx.auto_approve,
-            hooks.abort.clone(),
+            hooks.effective_cancel(),
         )
         .await
         .map(|outcome| {
