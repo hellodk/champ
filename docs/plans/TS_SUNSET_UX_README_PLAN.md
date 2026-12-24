@@ -189,8 +189,8 @@ Production UX milestone #364 closed; **line-count and manual QA debt remains**.
 |------|--------|
 | P.1 | Document **supported** feature matrix: Rust CLI vs VS Code extension ([USER_GUIDE.md](../USER_GUIDE.md) table) — **done** |
 | P.2 | JSONL/RPC contract version in `cli-rs/src/rpc.rs` + `docs/SDK.md`; breaking change policy — **done:** `test/fixtures/rpc/rpc-contract-v1.json` + `rpc-contract-parity` tests |
-| P.3 | Extension `AgentController` delegates turn execution to bundled `champ --rpc` — flag `champ.experimental.rustAgent`, then default-on after parity sign-off (**MR-2**, [DECISION_MAXIMUM_RUST.md](DECISION_MAXIMUM_RUST.md)) |
-| P.4 | Parity suite: same golden turns for CLI TUI, headless RPC, and extension-backed RPC (latency + tool traces) |
+| P.3 | Extension `AgentController` delegates turn execution to bundled `champ --rpc` — flag `champ.experimental.rustAgent`, then default-on after parity sign-off (**MR-2**, [DECISION_MAXIMUM_RUST.md](DECISION_MAXIMUM_RUST.md)) — **started:** `RpcAgentAdapter`, `ChampRpcProcess`, `champ.experimental.rustAgent` setting |
+| P.4 | Parity suite: same golden turns for CLI TUI, headless RPC, and extension-backed RPC (latency + tool traces) — **started:** `test/fixtures/parity/golden-turn-v1.json` + `golden-turn-parity.test.ts` |
 
 ### W-RUST-EXT — Extension host minimization
 
@@ -198,8 +198,8 @@ Production UX milestone #364 closed; **line-count and manual QA debt remains**.
 
 | Step | Action |
 |------|--------|
-| E.1 | Bundle platform `champ` binary in VSIX (existing release triples); health-check on activation |
-| E.2 | Replace in-process TS agent loop with RPC client (`src/agent/` → thin adapter); retain fallback behind setting until MR-2 exit |
+| E.1 | Bundle platform `champ` binary in VSIX (existing release triples); health-check on activation — **started:** `resolve-champ-binary.ts` + `probeChampBinary` on MR-2 enable |
+| E.2 | Replace in-process TS agent loop with RPC client (`src/agent/` → thin adapter); retain fallback behind setting until MR-2 exit — **started:** `RpcAgentAdapter` behind `champ.experimental.rustAgent` |
 | E.3 | Route index rebuild / heavy tool execution through Rust where duplicated today (`src/indexing/` mutate paths) — **MR-3** |
 | E.4 | LOC budget on `src/ui/chat-view-provider.ts` + agent glue; delete dead TS paths when RPC default — **MR-4** |
 

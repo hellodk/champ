@@ -379,6 +379,11 @@
           "type": "boolean",
           "default": true,
           "description": "Automatically inject the active editor file as context when no @-references are present in the user's message."
+        },
+        "champ.experimental.rustAgent": {
+          "type": "boolean",
+          "default": false,
+          "markdownDescription": "**Experimental (MR-2):** Run sidebar chat turns via native `champ --rpc` instead of the in-process TypeScript agent loop. Requires a `champ` binary (`CHAMP_BIN` or `cli-rs/target/release/champ` in dev)."
         }
       }
     },
