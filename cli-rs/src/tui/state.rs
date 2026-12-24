@@ -212,6 +212,12 @@ pub struct OnboardingModalState {
     pub step: OnboardingStep,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TranscriptScrollAnchor {
+    pub item_index: usize,
+    pub line_offset: usize,
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct TuiClickRegions {
     pub composer_model: Option<Rect>,
@@ -225,6 +231,7 @@ pub struct TuiClickRegions {
     pub switch_endpoint_btn: Option<Rect>,
     pub diagnose_btn: Option<Rect>,
     pub modal_rect: Option<Rect>,
+    pub jump_to_latest_btn: Option<Rect>,
     pub modal_list_rows: Vec<(Rect, usize)>,
     pub tool_card_rows: Vec<(Rect, usize)>,
 }
@@ -845,6 +852,11 @@ pub struct TuiState {
     pub history_index: Option<usize>,
     pub history_draft: String,
     pub scroll_from_bottom: u16,
+    pub scroll_anchor: Option<TranscriptScrollAnchor>,
+    pub unseen_new_items: usize,
+    pub last_chat_area: Option<Rect>,
+    pub(crate) last_synced_scroll_from_bottom: u16,
+    pub(crate) streaming_unseen_counted: bool,
     pub transcript: Vec<TranscriptItem>,
     pub streaming_buf: String,
     pub reasoning_buf: String,
@@ -857,6 +869,7 @@ pub struct TuiState {
     pub pending_approval: Option<PendingApprovalState>,
     pub tool_records: Vec<ToolRecord>,
     pub tool_id_map: HashMap<String, usize>,
+    pub tool_transcript_idx: HashMap<String, usize>,
     pub pending_tool_paths: HashMap<String, String>,
     pub expanded_tool: Option<usize>,
     pub next_tool_card_id: u64,
@@ -1011,6 +1024,11 @@ impl TuiState {
             history_index: None,
             history_draft: String::new(),
             scroll_from_bottom: 0,
+            scroll_anchor: None,
+            unseen_new_items: 0,
+            last_chat_area: None,
+            last_synced_scroll_from_bottom: 0,
+            streaming_unseen_counted: false,
             transcript: vec![TranscriptItem::simple(
                 TranscriptKind::System,
                 "Champ native Rust TUI ready. Type a task, or /help, /model, /settings, /mcp, /lsp, /plan, /details, /rewind, /quit.",
@@ -1030,6 +1048,7 @@ impl TuiState {
             pending_approval: None,
             tool_records: Vec::new(),
             tool_id_map: HashMap::new(),
+            tool_transcript_idx: HashMap::new(),
             pending_tool_paths: HashMap::new(),
             expanded_tool: None,
             next_tool_card_id: 1,
@@ -1455,11 +1474,12 @@ impl TuiState {
         self.reasoning_buf.clear();
         self.tool_records.clear();
         self.tool_id_map.clear();
+        self.tool_transcript_idx.clear();
         self.pending_tool_paths.clear();
         self.expanded_tool = None;
         self.plan_items.clear();
         self.changed_files.clear();
-        self.scroll_from_bottom = 0;
+        self.jump_to_bottom();
     }
 
     pub fn apply_selected_autocomplete(&mut self) -> bool {
@@ -1502,10 +1522,189 @@ impl TuiState {
         false
     }
 
-    pub fn push_item(&mut self, kind: TranscriptKind, text: impl Into<String>) {
+    pub fn is_following_bottom(&self) -> bool {
+        self.scroll_from_bottom == 0
+    }
+
+    pub fn jump_to_bottom(&mut self) {
+        self.scroll_from_bottom = 0;
+        self.scroll_anchor = None;
+        self.unseen_new_items = 0;
+        self.streaming_unseen_counted = false;
+        self.last_synced_scroll_from_bottom = 0;
+    }
+
+    pub fn scroll_up(&mut self, rows: u16) {
+        if rows == 0 {
+            return;
+        }
+        self.reconcile_external_scroll_mutation();
+        if let Some(area) = self.last_chat_area {
+            let layout = super::cockpit_render::compute_transcript_layout(self, area.width);
+            let max_scroll = layout
+                .total_visual_lines
+                .saturating_sub(area.height as usize)
+                .min(u16::MAX as usize) as u16;
+            if max_scroll == 0 {
+                self.jump_to_bottom();
+                return;
+            }
+            let next = self.scroll_from_bottom.saturating_add(rows).min(max_scroll);
+            self.scroll_from_bottom = next;
+            self.last_synced_scroll_from_bottom = next;
+            let scroll_top = max_scroll.saturating_sub(next) as usize;
+            self.scroll_anchor =
+                Some(super::cockpit_render::anchor_from_scroll_top(&layout, scroll_top));
+        } else {
+            let next = self.scroll_from_bottom.saturating_add(rows);
+            self.scroll_from_bottom = next;
+            self.last_synced_scroll_from_bottom = next;
+            self.capture_scroll_anchor_unrendered();
+        }
+    }
+
+    pub fn scroll_down(&mut self, rows: u16) {
+        if rows == 0 {
+            return;
+        }
+        self.reconcile_external_scroll_mutation();
+        let next = self.scroll_from_bottom.saturating_sub(rows);
+        if next == 0 {
+            self.jump_to_bottom();
+            return;
+        }
+        self.scroll_from_bottom = next;
+        self.last_synced_scroll_from_bottom = next;
+        if let Some(area) = self.last_chat_area {
+            let layout = super::cockpit_render::compute_transcript_layout(self, area.width);
+            let max_scroll = layout
+                .total_visual_lines
+                .saturating_sub(area.height as usize)
+                .min(u16::MAX as usize) as u16;
+            if max_scroll == 0 {
+                self.jump_to_bottom();
+                return;
+            }
+            let clamped = next.min(max_scroll);
+            self.scroll_from_bottom = clamped;
+            self.last_synced_scroll_from_bottom = clamped;
+            let scroll_top = max_scroll.saturating_sub(clamped) as usize;
+            self.scroll_anchor =
+                Some(super::cockpit_render::anchor_from_scroll_top(&layout, scroll_top));
+        } else {
+            self.capture_scroll_anchor_unrendered();
+        }
+    }
+
+    fn reconcile_external_scroll_mutation(&mut self) {
+        if self.scroll_from_bottom == 0 {
+            self.scroll_anchor = None;
+            self.unseen_new_items = 0;
+            self.streaming_unseen_counted = false;
+            self.last_synced_scroll_from_bottom = 0;
+        } else if self.scroll_from_bottom != self.last_synced_scroll_from_bottom {
+            self.scroll_anchor = None;
+        }
+    }
+
+    fn capture_scroll_anchor_unrendered(&mut self) {
+        let width = self.last_term_width.max(40);
+        let layout = super::cockpit_render::compute_transcript_layout(self, width);
+        let scroll_top = layout
+            .total_visual_lines
+            .saturating_sub(self.scroll_from_bottom as usize);
+        self.scroll_anchor =
+            Some(super::cockpit_render::anchor_from_scroll_top(&layout, scroll_top));
+    }
+
+    fn prepare_for_transcript_append(&mut self) -> bool {
+        self.reconcile_external_scroll_mutation();
+        if self.scroll_from_bottom == 0 {
+            return true;
+        }
+        if self.scroll_anchor.is_none() {
+            if let Some(area) = self.last_chat_area {
+                let layout = super::cockpit_render::compute_transcript_layout(self, area.width);
+                let max_scroll = layout
+                    .total_visual_lines
+                    .saturating_sub(area.height as usize)
+                    .min(u16::MAX as usize) as u16;
+                if max_scroll == 0 {
+                    self.jump_to_bottom();
+                    return true;
+                }
+                let clamped = self.scroll_from_bottom.min(max_scroll);
+                self.scroll_from_bottom = clamped;
+                self.last_synced_scroll_from_bottom = clamped;
+                let scroll_top = max_scroll.saturating_sub(clamped) as usize;
+                self.scroll_anchor =
+                    Some(super::cockpit_render::anchor_from_scroll_top(&layout, scroll_top));
+            } else {
+                self.last_synced_scroll_from_bottom = self.scroll_from_bottom;
+                self.capture_scroll_anchor_unrendered();
+            }
+        }
+        false
+    }
+
+    fn sync_scroll_from_bottom_from_anchor(&mut self) {
+        let Some(anchor) = self.scroll_anchor else {
+            return;
+        };
+        if let Some(area) = self.last_chat_area {
+            let layout = super::cockpit_render::compute_transcript_layout(self, area.width);
+            let max_scroll = layout
+                .total_visual_lines
+                .saturating_sub(area.height as usize)
+                .min(u16::MAX as usize) as u16;
+            let scroll_top =
+                super::cockpit_render::scroll_top_from_anchor(&layout, anchor, max_scroll as usize)
+                    as u16;
+            let new_sfb = max_scroll.saturating_sub(scroll_top);
+            if new_sfb == 0 {
+                self.jump_to_bottom();
+            } else {
+                self.scroll_from_bottom = new_sfb;
+                self.last_synced_scroll_from_bottom = new_sfb;
+            }
+        } else {
+            let width = self.last_term_width.max(40);
+            let layout = super::cockpit_render::compute_transcript_layout(self, width);
+            let scroll_top = super::cockpit_render::scroll_top_from_anchor(
+                &layout,
+                anchor,
+                layout.total_visual_lines,
+            );
+            let new_sfb = layout
+                .total_visual_lines
+                .saturating_sub(scroll_top)
+                .clamp(1, u16::MAX as usize) as u16;
+            self.scroll_from_bottom = new_sfb;
+            self.last_synced_scroll_from_bottom = new_sfb;
+        }
+    }
+
+    fn push_item_with_unseen_increment(
+        &mut self,
+        kind: TranscriptKind,
+        text: impl Into<String>,
+        increment_unseen: bool,
+    ) {
+        let was_following = self.prepare_for_transcript_append();
         self.transcript
             .push(TranscriptItem::simple(kind, text.into()));
-        self.scroll_from_bottom = 0;
+        if was_following {
+            self.jump_to_bottom();
+        } else {
+            if increment_unseen {
+                self.unseen_new_items = self.unseen_new_items.saturating_add(1);
+            }
+            self.sync_scroll_from_bottom_from_anchor();
+        }
+    }
+
+    pub fn push_item(&mut self, kind: TranscriptKind, text: impl Into<String>) {
+        self.push_item_with_unseen_increment(kind, text, true);
     }
 
     pub fn push_user_prompt(&mut self, text: String, inline_error: Option<InlineFailureAction>) {
@@ -1525,7 +1724,7 @@ impl TuiState {
             text,
             inline_error,
         });
-        self.scroll_from_bottom = 0;
+        self.jump_to_bottom();
     }
 
     pub fn dispatch_queued_if_ready(
@@ -1558,8 +1757,17 @@ impl TuiState {
     pub fn apply_worker_event(&mut self, ev: WorkerEvent) {
         match ev {
             WorkerEvent::Delta(chunk) => {
+                let was_following = self.prepare_for_transcript_append();
                 self.streaming_buf.push_str(&chunk);
-                self.scroll_from_bottom = 0;
+                if was_following {
+                    self.jump_to_bottom();
+                } else {
+                    if !self.streaming_unseen_counted {
+                        self.unseen_new_items = self.unseen_new_items.saturating_add(1);
+                        self.streaming_unseen_counted = true;
+                    }
+                    self.sync_scroll_from_bottom_from_anchor();
+                }
             }
             WorkerEvent::Reasoning(chunk) => {
                 self.reasoning_buf.push_str(&chunk);
@@ -1572,7 +1780,12 @@ impl TuiState {
             } => {
                 if !self.streaming_buf.is_empty() {
                     let buf = std::mem::take(&mut self.streaming_buf);
-                    self.push_item(TranscriptKind::Assistant, buf);
+                    let already_counted = std::mem::take(&mut self.streaming_unseen_counted);
+                    self.push_item_with_unseen_increment(
+                        TranscriptKind::Assistant,
+                        buf,
+                        !already_counted,
+                    );
                 }
                 if matches!(
                     name.as_str(),
@@ -1587,8 +1800,10 @@ impl TuiState {
                 let rec = ToolRecord::start(card_id, &name, &summary);
                 let idx = self.tool_records.len();
                 self.tool_records.push(rec);
-                self.tool_id_map.insert(id, idx);
+                self.tool_id_map.insert(id.clone(), idx);
                 let line = card_one_line(&self.tool_records[idx].to_card());
+                let t_idx = self.transcript.len();
+                self.tool_transcript_idx.insert(id, t_idx);
                 self.push_item(TranscriptKind::Tool, line);
             }
             WorkerEvent::ToolResult {
@@ -1606,14 +1821,27 @@ impl TuiState {
                     if let Some(rec) = self.tool_records.get_mut(idx) {
                         rec.finish(ok, &summary);
                         let line = card_one_line(&rec.to_card());
-                        self.push_item(
-                            if ok {
-                                TranscriptKind::Tool
+                        let kind = if ok {
+                            TranscriptKind::Tool
+                        } else {
+                            TranscriptKind::Error
+                        };
+                        if let Some(&t_idx) = self.tool_transcript_idx.get(&id) {
+                            let was_following = self.prepare_for_transcript_append();
+                            if let Some(item) = self.transcript.get_mut(t_idx) {
+                                item.kind = kind;
+                                item.text = line;
+                                if was_following {
+                                    self.jump_to_bottom();
+                                } else {
+                                    self.sync_scroll_from_bottom_from_anchor();
+                                }
                             } else {
-                                TranscriptKind::Error
-                            },
-                            line,
-                        );
+                                self.push_item(kind, line);
+                            }
+                        } else {
+                            self.push_item(kind, line);
+                        }
                     }
                 } else {
                     let mark = if ok { "✓" } else { "✗" };
@@ -1692,7 +1920,14 @@ impl TuiState {
                 let had_streamed = !self.streaming_buf.is_empty();
                 if had_streamed {
                     let buf = std::mem::take(&mut self.streaming_buf);
-                    self.push_item(TranscriptKind::Assistant, buf);
+                    let already_counted = std::mem::take(&mut self.streaming_unseen_counted);
+                    self.push_item_with_unseen_increment(
+                        TranscriptKind::Assistant,
+                        buf,
+                        !already_counted,
+                    );
+                } else {
+                    self.streaming_unseen_counted = false;
                 }
                 if !message.is_empty() {
                     if cancelled {
