@@ -378,6 +378,14 @@
   const queueBadge = el('span', { class: 'queue-badge' });
   queueBadge.style.cssText = 'display:none;font-size:11px;opacity:0.7;padding:0 6px;white-space:nowrap;align-self:center;';
 
+  let updatePrimaryBtn = () => {};
+  let autoResizeTextarea = () => {};
+  let sendCurrentInput = () => {};
+  let setStreaming = () => {};
+  let updateQueueBadge = () => {};
+  let saveInputHistory = () => {};
+  let loadInputHistory = () => [];
+
   primaryBtn.addEventListener('click', () => {
     if (state.streaming) {
       vscode.postMessage({ type: 'cancelRequest' });
@@ -387,158 +395,7 @@
     }
   });
 
-  function updatePrimaryBtn() {
-    const hasText = textarea.value.trim().length > 0;
-    if (state.streaming) {
-      primaryBtn.style.display = '';
-      primaryBtn.className = 'primary-btn primary-btn--stop';
-      primaryBtn.title = 'Stop';
-      primaryBtn.innerHTML = '■';
-    } else if (hasText) {
-      primaryBtn.style.display = '';
-      primaryBtn.className = 'primary-btn primary-btn--send';
-      primaryBtn.title = 'Send (Enter)';
-      primaryBtn.innerHTML = '▶';
-    } else {
-      primaryBtn.style.display = 'none';
-    }
-  }
-
   bottomBar.append(modePickerBtn, modelPickerBtn, bottomSpacer, queueBadge, primaryBtn);
-
-  let skillDebounceTimer = null;
-  textarea.addEventListener('input', () => {
-    autoResizeTextarea();
-    updatePrimaryBtn();
-    // Close dropdown immediately if no longer a slash-command prefix.
-    const value = textarea.value;
-    if (!value.match(/^\/([A-Za-z][\w-]*)?$/)) {
-      closeSkillDropdown();
-    } else {
-      // Debounce the extension-host round-trip so rapid typing doesn't lag.
-      clearTimeout(skillDebounceTimer);
-      skillDebounceTimer = setTimeout(() => handleSkillInput(), 150);
-    }
-    // Show @ hint popover when user types a bare '@' (at start or after space).
-    const atMatch = value.match(/(^|\s)@$/);
-    if (atMatch) {
-      showAtHint();
-    } else {
-      hideAtHint();
-    }
-  });
-
-  function autoResizeTextarea() {
-    textarea.style.height = 'auto';
-    textarea.style.height = Math.min(textarea.scrollHeight, 200) + 'px';
-  }
-
-  textarea.addEventListener('keydown', (ev) => {
-    // Dropdown navigation takes priority over send-on-enter when open.
-    if (state.skillSuggestions.length > 0 && !skillDropdown.hidden) {
-      if (ev.key === 'ArrowDown') {
-        ev.preventDefault();
-        setSkillHighlight(state.skillHighlight + 1);
-        return;
-      }
-      if (ev.key === 'ArrowUp') {
-        ev.preventDefault();
-        setSkillHighlight(state.skillHighlight - 1);
-        return;
-      }
-      if (ev.key === 'Tab' || (ev.key === 'Enter' && !ev.metaKey && !ev.ctrlKey)) {
-        ev.preventDefault();
-        acceptSkillCompletion();
-        return;
-      }
-      if (ev.key === 'Escape') {
-        ev.preventDefault();
-        closeSkillDropdown();
-        return;
-      }
-    }
-    // Terminal-style history navigation with ArrowUp / ArrowDown.
-    // Only activates when the cursor is at the very first line (Up) or
-    // last line (Down) of the textarea, so multi-line editing still works.
-    if (ev.key === 'ArrowUp' || ev.key === 'ArrowDown') {
-      const lines = textarea.value.split('\n');
-      const cursorPos = textarea.selectionStart;
-      const textBefore = textarea.value.slice(0, cursorPos);
-      const isOnFirstLine = !textBefore.includes('\n') || textarea.selectionStart === 0;
-      const isOnLastLine = !textarea.value.slice(cursorPos).includes('\n');
-
-      if (ev.key === 'ArrowUp' && isOnFirstLine && state.inputHistory.length > 0) {
-        ev.preventDefault();
-        if (state.historyIndex === -1) {
-          // Save current draft before starting navigation.
-          state.historyDraft = textarea.value;
-          state.historyIndex = state.inputHistory.length - 1;
-        } else if (state.historyIndex > 0) {
-          state.historyIndex--;
-        }
-        textarea.value = state.inputHistory[state.historyIndex];
-        textarea.classList.add('history-mode');
-        autoResizeTextarea();
-        updatePrimaryBtn();
-        // Move caret to end.
-        textarea.selectionStart = textarea.selectionEnd = textarea.value.length;
-        return;
-      }
-
-      if (ev.key === 'ArrowDown' && isOnLastLine && state.historyIndex !== -1) {
-        ev.preventDefault();
-        if (state.historyIndex < state.inputHistory.length - 1) {
-          state.historyIndex++;
-          textarea.value = state.inputHistory[state.historyIndex];
-        } else {
-          // Reached the bottom — restore the saved draft.
-          state.historyIndex = -1;
-          textarea.value = state.historyDraft;
-          state.historyDraft = '';
-          textarea.classList.remove('history-mode');
-        }
-        autoResizeTextarea();
-        updatePrimaryBtn();
-        textarea.selectionStart = textarea.selectionEnd = textarea.value.length;
-        return;
-      }
-    }
-
-    // Enter sends, Shift+Enter inserts newline.
-    if (ev.key === 'Enter' && !ev.shiftKey && !ev.metaKey && !ev.ctrlKey) {
-      ev.preventDefault();
-      hideAtHint();
-      sendCurrentInput();
-    }
-  });
-
-  // Image paste handler — intercept clipboard images before they
-  // become text, convert to base64, and queue as an attachment.
-  textarea.addEventListener('paste', (ev) => {
-    const items = ev.clipboardData ? Array.from(ev.clipboardData.items) : [];
-    const imageItem = items.find((i) => i.type.startsWith('image/'));
-    if (!imageItem) return; // let normal paste proceed
-    ev.preventDefault();
-    const file = imageItem.getAsFile();
-    if (!file) return;
-    const reader = new FileReader();
-    reader.onload = () => {
-      const result = /** @type {string} */ (reader.result);
-      const base64 = result.split(',')[1] || '';
-      pendingFiles.push({
-        filename: file.name || `paste-${Date.now()}.png`,
-        previewUrl: result, // data URL for thumbnail
-      });
-      renderAttachChips();
-      vscode.postMessage({
-        type: 'attachFileRequest',
-        filename: file.name || `paste-${Date.now()}.png`,
-        mimeType: file.type,
-        contentBase64: base64,
-      });
-    };
-    reader.readAsDataURL(file);
-  });
 
   // Move attachBtn into the bottom bar (left-most item, before mode picker).
   // The textarea now lives directly inside the unified chatBox.
@@ -663,12 +520,6 @@
   // Message handling
   // -------------------------------------------------------------------
 
-  function updateQueueBadge() {
-    const n = state.messageQueue.length;
-    queueBadge.style.display = n === 0 ? 'none' : '';
-    queueBadge.textContent = n === 1 ? '1 queued' : `${n} queued`;
-  }
-
   function showTourHintIfNeeded() {
     if (tourShown) return;
     tourShown = true;
@@ -685,90 +536,6 @@
     messagesContainer.insertBefore(banner, messagesContainer.firstChild);
   }
 
-  function saveInputHistory() {
-    try {
-      const sessionId = state.activeSessionId || sessionChrome.getActiveSessionId();
-      if (!sessionId) return; // no session ID yet — skip to avoid 'default' key corruption
-      const s = vscode.getState() || {};
-      const histories = s.inputHistories || {};
-      histories[sessionId] = state.inputHistory.slice(-50);
-      vscode.setState({ ...s, inputHistories: histories });
-    } catch { /* storage failure must not break send */ }
-  }
-
-  function loadInputHistory(sessionId) {
-    try {
-      const s = vscode.getState() || {};
-      return (s.inputHistories || {})[sessionId] || [];
-    } catch { return []; }
-  }
-
-  function sendCurrentInput() {
-    const text = textarea.value.trim();
-    if (!text) return;
-
-    // Record in history regardless of whether we send now or queue.
-    if (state.inputHistory[state.inputHistory.length - 1] !== text) {
-      state.inputHistory.push(text);
-      saveInputHistory();        // persist immediately
-    }
-    state.historyIndex = -1;
-    state.historyDraft = '';
-    textarea.classList.remove('history-mode');
-
-    // While a response is in-flight, queue the message instead of dropping it.
-    if (state.streaming) {
-      state.messageQueue.push(text);
-      textarea.value = '';
-      updateQueueBadge();
-      return;
-    }
-    closeSkillDropdown();
-    hideAtHint();
-    vscode.postMessage({ type: 'userMessage', text });
-    showTourHintIfNeeded();
-    appendMessage('user', text);
-    state.currentAssistantMessage = appendMessage('assistant', '');
-    state.streamingHasText = false;
-    // Show thinking dots until first token arrives.
-    const cursorBody = state.currentAssistantMessage.querySelector('.body');
-    if (cursorBody) cursorBody.classList.add('thinking');
-    textarea.value = '';
-    autoResizeTextarea();
-    // Clear pending attachment chips after sending.
-    pendingFiles.length = 0;
-    renderAttachChips();
-    setStreaming(true);
-  }
-
-  function setStreaming(streaming) {
-    state.streaming = streaming;
-    updatePrimaryBtn();
-    if (streaming) {
-      chatStream?.armStreamingWatchdog();
-    } else {
-      chatStream?.clearStreamingWatchdog();
-    }
-    if (!streaming && state.currentAssistantMessage) {
-      const body = state.currentAssistantMessage.querySelector('.body');
-      if (body) {
-        body.classList.remove('streaming-cursor');
-        body.classList.remove('thinking');
-      }
-      state.currentAssistantMessage = null;
-      state.streamingHasText = false;
-    }
-    // Drain the queue: send the next message automatically after stream ends.
-    if (!streaming && state.messageQueue.length > 0) {
-      const next = state.messageQueue.shift();
-      updateQueueBadge();
-      setTimeout(() => {
-        textarea.value = next;
-        sendCurrentInput();
-      }, 50);
-    }
-  }
-
   if (!window.ChampPanels?.createChatMessageStream) {
     throw new Error('ChampPanels chat message stream missing (load components.js first)');
   }
@@ -779,7 +546,7 @@
     showScrollPill: () => scrollPill.removeAttribute('hidden'),
     scrollMessagesToBottom: () => { messagesContainer.scrollTop = messagesContainer.scrollHeight; },
     postMessage: (msg) => vscode.postMessage(msg),
-    setStreaming,
+    setStreaming: (streaming) => setStreaming(streaming),
     onWatchdogFire: () => {
       if (state.streaming) {
         console.warn('[champ] stream watchdog fired: no deltas for 180s — forcing streaming off');
@@ -787,7 +554,7 @@
       }
     },
     getTextarea: () => textarea,
-    sendCurrentInput,
+    sendCurrentInput: () => sendCurrentInput(),
     onEmptyPromptSelect: (text) => {
       textarea.value = text;
       textarea.dispatchEvent(new Event('input'));
@@ -821,7 +588,146 @@
   });
   renderEmptyState();
 
+  if (!window.ChampPanels?.createComposerInputController) {
+    throw new Error('ChampPanels composer input controller missing (load components.js first)');
+  }
+  ({
+    updatePrimaryBtn,
+    autoResizeTextarea,
+    updateQueueBadge,
+    saveInputHistory,
+    loadInputHistory,
+    sendCurrentInput,
+    setStreaming,
+  } = window.ChampPanels.createComposerInputController({
+    state,
+    getTextarea: () => textarea,
+    primaryBtn,
+    queueBadge,
+    getVscodeState: () => vscode.getState() || {},
+    setVscodeState: (s) => vscode.setState(s),
+    getActiveSessionId: () => sessionChrome.getActiveSessionId(),
+    postMessage: (m) => vscode.postMessage(m),
+    closeSkillDropdown,
+    hideAtHint,
+    appendMessage,
+    renderAttachChips,
+    clearPendingFiles: () => { pendingFiles.length = 0; },
+    showTourHintIfNeeded,
+    getChatStream: () => chatStream,
+  }));
 
+  let skillDebounceTimer = null;
+  textarea.addEventListener('input', () => {
+    autoResizeTextarea();
+    updatePrimaryBtn();
+    const value = textarea.value;
+    if (!value.match(/^\/([A-Za-z][\w-]*)?$/)) {
+      closeSkillDropdown();
+    } else {
+      clearTimeout(skillDebounceTimer);
+      skillDebounceTimer = setTimeout(() => handleSkillInput(), 150);
+    }
+    const atMatch = value.match(/(^|\s)@$/);
+    if (atMatch) showAtHint();
+    else hideAtHint();
+  });
+
+  textarea.addEventListener('keydown', (ev) => {
+    if (state.skillSuggestions.length > 0 && !skillDropdown.hidden) {
+      if (ev.key === 'ArrowDown') {
+        ev.preventDefault();
+        setSkillHighlight(state.skillHighlight + 1);
+        return;
+      }
+      if (ev.key === 'ArrowUp') {
+        ev.preventDefault();
+        setSkillHighlight(state.skillHighlight - 1);
+        return;
+      }
+      if (ev.key === 'Tab' || (ev.key === 'Enter' && !ev.metaKey && !ev.ctrlKey)) {
+        ev.preventDefault();
+        acceptSkillCompletion();
+        return;
+      }
+      if (ev.key === 'Escape') {
+        ev.preventDefault();
+        closeSkillDropdown();
+        return;
+      }
+    }
+    if (ev.key === 'ArrowUp' || ev.key === 'ArrowDown') {
+      const cursorPos = textarea.selectionStart;
+      const textBefore = textarea.value.slice(0, cursorPos);
+      const isOnFirstLine = !textBefore.includes('\n') || textarea.selectionStart === 0;
+      const isOnLastLine = !textarea.value.slice(cursorPos).includes('\n');
+
+      if (ev.key === 'ArrowUp' && isOnFirstLine && state.inputHistory.length > 0) {
+        ev.preventDefault();
+        if (state.historyIndex === -1) {
+          state.historyDraft = textarea.value;
+          state.historyIndex = state.inputHistory.length - 1;
+        } else if (state.historyIndex > 0) {
+          state.historyIndex--;
+        }
+        textarea.value = state.inputHistory[state.historyIndex];
+        textarea.classList.add('history-mode');
+        autoResizeTextarea();
+        updatePrimaryBtn();
+        textarea.selectionStart = textarea.selectionEnd = textarea.value.length;
+        return;
+      }
+
+      if (ev.key === 'ArrowDown' && isOnLastLine && state.historyIndex !== -1) {
+        ev.preventDefault();
+        if (state.historyIndex < state.inputHistory.length - 1) {
+          state.historyIndex++;
+          textarea.value = state.inputHistory[state.historyIndex];
+        } else {
+          state.historyIndex = -1;
+          textarea.value = state.historyDraft;
+          state.historyDraft = '';
+          textarea.classList.remove('history-mode');
+        }
+        autoResizeTextarea();
+        updatePrimaryBtn();
+        textarea.selectionStart = textarea.selectionEnd = textarea.value.length;
+        return;
+      }
+    }
+
+    if (ev.key === 'Enter' && !ev.shiftKey && !ev.metaKey && !ev.ctrlKey) {
+      ev.preventDefault();
+      hideAtHint();
+      sendCurrentInput();
+    }
+  });
+
+  textarea.addEventListener('paste', (ev) => {
+    const items = ev.clipboardData ? Array.from(ev.clipboardData.items) : [];
+    const imageItem = items.find((i) => i.type.startsWith('image/'));
+    if (!imageItem) return;
+    ev.preventDefault();
+    const file = imageItem.getAsFile();
+    if (!file) return;
+    const reader = new FileReader();
+    reader.onload = () => {
+      const result = /** @type {string} */ (reader.result);
+      const base64 = result.split(',')[1] || '';
+      pendingFiles.push({
+        filename: file.name || `paste-${Date.now()}.png`,
+        previewUrl: result,
+      });
+      renderAttachChips();
+      vscode.postMessage({
+        type: 'attachFileRequest',
+        filename: file.name || `paste-${Date.now()}.png`,
+        mimeType: file.type,
+        contentBase64: base64,
+      });
+    };
+    reader.readAsDataURL(file);
+  });
 
   // -------------------------------------------------------------------
   // Onboarding (first-run) panel — delegated to Preact OnboardingPanel

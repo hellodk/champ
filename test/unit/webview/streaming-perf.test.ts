@@ -22,6 +22,10 @@ const COMPONENTS_JS = readFileSync(
   path.join(ROOT, "webview-ui/dist/components.js"),
   "utf8",
 );
+const COMPOSER_INPUT_SRC = readFileSync(
+  path.join(ROOT, "webview-ui/src/chat-composer-input.ts"),
+  "utf8",
+);
 const MESSAGE_STREAM_SRC = readFileSync(
   path.join(ROOT, "webview-ui/src/chat-message-stream.tsx"),
   "utf8",
@@ -113,12 +117,13 @@ describe("stale-stream watchdog (#132)", () => {
     ).toContain("armStreamingWatchdog()");
   });
 
-  it("setStreaming(false) always clears the watchdog timer", () => {
-    const fn = MAIN_JS.slice(
-      MAIN_JS.indexOf("function setStreaming("),
-      MAIN_JS.indexOf("function mountOnboardingPanel"),
+  it("setStreaming toggles the stream watchdog via chat-composer-input", () => {
+    const fn = COMPOSER_INPUT_SRC.slice(
+      COMPOSER_INPUT_SRC.indexOf("function setStreaming"),
+      COMPOSER_INPUT_SRC.indexOf("function sendCurrentInput"),
     );
-    expect(fn).toContain("chatStream?.armStreamingWatchdog()");
-    expect(fn).toContain("chatStream?.clearStreamingWatchdog()");
+    expect(fn).toContain("armStreamingWatchdog");
+    expect(fn).toContain("clearStreamingWatchdog");
+    expect(MAIN_JS).toContain("createComposerInputController");
   });
 });

@@ -101,6 +101,7 @@ import {
 } from "./chat-extension-message-listener";
 import { el, codicon, option, iconButton } from "./dom-helpers";
 import { createSkillAutocomplete } from "./chat-skill-autocomplete";
+import { createComposerInputController } from "./chat-composer-input";
 
 function App(): JSX.Element {
   const isMemoryPanel = (
@@ -377,6 +378,7 @@ declare global {
       option: typeof option;
       iconButton: typeof iconButton;
       createSkillAutocomplete: typeof createSkillAutocomplete;
+      createComposerInputController: typeof createComposerInputController;
     };
   }
 }
@@ -422,4 +424,5 @@ window.ChampPanels = Object.assign(window.ChampPanels ?? {}, {
   option,
   iconButton,
   createSkillAutocomplete,
+  createComposerInputController,
 });
