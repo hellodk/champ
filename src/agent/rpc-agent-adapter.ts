@@ -70,6 +70,44 @@ export class RpcAgentAdapter implements ChatAgentHost {
     return this.sessionId;
   }
 
+  /**
+   * Route the long-lived RPC child to an extension `AgentManager` session id.
+   * Loads `.champ/sessions/<id>.jsonl` when present; otherwise hydrates from
+   * the extension's in-memory / JSON session history.
+   */
+  async activateExtensionSession(
+    extensionSessionId: string,
+    fallbackHistory: LLMMessage[],
+  ): Promise<LLMMessage[]> {
+    const client = this.rpc.getClient();
+    await client.loadSession(extensionSessionId);
+    await this.syncFromRpc();
+    let history = this.getHistory();
+    if (history.length === 0 && fallbackHistory.length > 0) {
+      const transcript = fallbackHistory
+        .filter(
+          (m) =>
+            (m.role === "user" || m.role === "assistant") &&
+            typeof m.content === "string" &&
+            m.content.trim().length > 0,
+        )
+        .map((m) => ({
+          role: m.role,
+          content:
+            typeof m.content === "string"
+              ? m.content
+              : JSON.stringify(m.content),
+        }));
+      if (transcript.length > 0) {
+        await client.hydrateTranscript(extensionSessionId, transcript);
+        await this.syncFromRpc();
+        history = this.getHistory();
+      }
+    }
+    this.sessionId = extensionSessionId;
+    return history;
+  }
+
   getMode(): AgentMode {
     return this.mode;
   }

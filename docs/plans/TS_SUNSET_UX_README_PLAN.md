@@ -200,7 +200,7 @@ Production UX milestone #364 closed; **line-count and manual QA debt remains**.
 |------|--------|
 | E.1 | Bundle platform `champ` binary in VSIX (existing release triples); health-check on activation — **in progress:** `stage-vsix-champ-binaries.sh`, `bin/champ-<triple>` in release VSIX, `resolve-champ-binary.ts` + `probeChampBinary` |
 | E.2 | Replace in-process TS agent loop with RPC client (`src/agent/` → thin adapter); retain fallback behind setting until MR-2 exit — **started:** `RpcAgentAdapter` behind `champ.experimental.rustAgent` |
-| E.3 | Route index rebuild / heavy tool execution through Rust where duplicated today (`src/indexing/` mutate paths) — **MR-3** |
+| E.3 | Route index rebuild / heavy tool execution through Rust where duplicated today (`src/indexing/` mutate paths) — **MR-3** — **started:** `native-index.ts` + `champ.indexWorkspace` / auto-index |
 | E.4 | LOC budget on `src/ui/chat-view-provider.ts` + agent glue; delete dead TS paths when RPC default — **MR-4** |
 
 **Decision gate:** Do not flip RPC default until joint review checklist in [DECISION_MAXIMUM_RUST.md](DECISION_MAXIMUM_RUST.md) §7 is **Accepted**.
@@ -246,7 +246,7 @@ Production UX milestone #364 closed; **line-count and manual QA debt remains**.
 | 5 | #526 — Ratatui sessions + models | W-RAT T.4 | **In progress** — `worker-sessions-v1.json` + `worker-models-v1.json` in shared fixture harness |
 | 6 | #524 — README comparison + quickstart + tests | W-DOCS · [#528](https://github.com/hellodk/champ/issues/528) | **Merged** |
 | 7 | [#526](https://github.com/hellodk/champ/issues/526) / W-WV — `main.js` shrink + provider extraction | W-WV W.1 (W.2 done) | **Open** — `main.js` &lt;1500 lines (V.3); `chat-view-provider.ts` ~1528 + `webview-message-router.ts` |
-| 8 | W-VERIFY V.1 manual QA sign-off | W-VERIFY | **Open** |
+| 8 | W-VERIFY V.1 manual QA sign-off | W-VERIFY | **Partial** — CI matrix + approval/session keys; optional human sign-off via `W-VERIFY_V1_SIGNOFF.md` |
 | 9 | `v2.23.x` — deprecation warnings | W-NPM Phase A | **Partial** — `postinstall` + `install.sh` notices shipped in v2.22.x; CHANGELOG sweep in v2.23 PR |
 | 10 | [#525](https://github.com/hellodk/champ/issues/525) — remove `ts_delegate`, Ink, npm CLI (`v3.0`) | W-INK + W-NPM Phase B | **Planned** |
 | 11 | **TBD epic** — extension Rust RPC default (MR-2…) | W-RUST-EXT · W-PARITY P.3–P.4 | **Accepted** — [DECISION_MAXIMUM_RUST.md](DECISION_MAXIMUM_RUST.md); MR-0 first |

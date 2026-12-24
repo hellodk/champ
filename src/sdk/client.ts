@@ -143,4 +143,30 @@ export class ChampClient {
   listTools(): Promise<MethodResultMap["list_tools"]> {
     return this.request("list_tools");
   }
+
+  /** MR-2 extension RPC — switch native agent context to a workspace session id. */
+  loadSession(sessionId: string): Promise<{
+    sessionId: string;
+    messageCount: number;
+    fromDisk: boolean;
+  }> {
+    return this.request("load_session" as RpcMethod, {
+      sessionId,
+    }) as Promise<{
+      sessionId: string;
+      messageCount: number;
+      fromDisk: boolean;
+    }>;
+  }
+
+  /** MR-2 extension RPC — seed native context from extension JSON session history. */
+  hydrateTranscript(
+    sessionId: string,
+    transcript: Array<{ role: string; content: string }>,
+  ): Promise<{ sessionId: string; messageCount: number }> {
+    return this.request("hydrate_transcript" as RpcMethod, {
+      sessionId,
+      transcript,
+    }) as Promise<{ sessionId: string; messageCount: number }>;
+  }
 }

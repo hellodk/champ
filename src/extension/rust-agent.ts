@@ -7,10 +7,52 @@ import { ChampRpcProcess } from "./champ-rpc-process";
 import { RpcAgentAdapter } from "../agent/rpc-agent-adapter";
 import type { ChatAgentHost } from "../agent/chat-agent-host";
 import type { ChatViewProvider } from "../ui/chat-view-provider";
+import type { AgentController } from "../agent/agent-controller";
+import type { LLMMessage } from "../providers/types";
 import {
   parseOptionalPermissionProfile,
   type PermissionProfile,
 } from "../policy/profiles";
+
+let rustChatAgent: RpcAgentAdapter | undefined;
+
+export function getRustChatAgent(): RpcAgentAdapter | undefined {
+  return rustChatAgent;
+}
+
+export function setRustChatAgent(agent: RpcAgentAdapter | undefined): void {
+  rustChatAgent = agent;
+}
+
+/** Copy the active RPC transcript into the TS session controller for persistence. */
+export function mirrorRustHistoryToController(
+  controller: AgentController,
+): void {
+  if (!rustChatAgent) return;
+  controller.setHistory(rustChatAgent.getHistory());
+}
+
+export async function activateRustExtensionSession(
+  sessionId: string,
+  controller: AgentController,
+): Promise<LLMMessage[]> {
+  if (!rustChatAgent) return controller.getHistory();
+  const history = await rustChatAgent.activateExtensionSession(
+    sessionId,
+    controller.getHistory(),
+  );
+  controller.setHistory(history);
+  return history;
+}
+
+export function chatHistoryForUi(
+  controllerHistory: LLMMessage[],
+): LLMMessage[] {
+  if (isExperimentalRustAgentEnabled() && rustChatAgent) {
+    return rustChatAgent.getHistory();
+  }
+  return controllerHistory;
+}
 
 export function assignChatTurnAgent(
   provider: ChatViewProvider | undefined,
@@ -81,5 +123,6 @@ export async function createRustChatAgentIfEnabled(
 
   const agent = new RpcAgentAdapter(rpc);
   await agent.syncFromRpc();
+  setRustChatAgent(agent);
   return { agent, process: rpc };
 }

@@ -12,7 +12,14 @@
     "approve_tool",
     "list_tools"
   ],
-  "extension_methods": ["compact", "list_models", "list_mcp", "list_lsp"],
+  "extension_methods": [
+    "compact",
+    "list_models",
+    "list_mcp",
+    "list_lsp",
+    "load_session",
+    "hydrate_transcript"
+  ],
   "sdk_notifications": [
     "message.delta",
     "tool.started",

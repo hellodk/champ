@@ -44,9 +44,13 @@ import { createWebSearchTool } from "./tools/web-search";
 import { WebSourceRegistry } from "./tools/web-sources";
 import { AgentController, type AgentMode } from "./agent/agent-controller";
 import {
+  activateRustExtensionSession,
   assignChatTurnAgent,
+  chatHistoryForUi,
   createRustChatAgentIfEnabled,
   isExperimentalRustAgentEnabled,
+  mirrorRustHistoryToController,
+  setRustChatAgent,
 } from "./extension/rust-agent";
 import type { ChampRpcProcess } from "./extension/champ-rpc-process";
 import { ChatViewProvider } from "./ui/chat-view-provider";
@@ -120,6 +124,8 @@ import { fetchRulesTool } from "./tools/fetch-rules";
 // Lazy-loaded: IndexingService, MultiAgentRunner (dynamic import() in handlers)
 import type { IndexingService } from "./indexing/indexing-service";
 import { executeIndexWorkspaceCommand } from "./indexing/index-workspace-command";
+import { runNativeIndexRebuild } from "./extension/native-index";
+import { resolveChampBinary } from "./extension/resolve-champ-binary";
 import type { IWorkflowRunner } from "./agent/workflow-runner";
 import { AgentLoader } from "./agent/agent-loader";
 import {
@@ -293,13 +299,27 @@ const activeRunCounts = new Map<string, number>();
 async function triggerAutoIndex(
   svc: IndexingService,
   config: import("./config/config-loader").ChampConfig,
-  _context: vscode.ExtensionContext,
+  context: vscode.ExtensionContext,
+  workspaceRoot: string,
   bar: vscode.StatusBarItem | undefined,
   channel: vscode.OutputChannel | undefined,
 ): Promise<void> {
   try {
     bar?.tooltip && void 0; // no-op — we don't mutate the bar to keep UX clean
     channel?.appendLine("[Champ] Auto-indexing workspace on activation…");
+    const nativeBinary = resolveChampBinary(context.extensionUri.fsPath);
+    if (nativeBinary) {
+      try {
+        await runNativeIndexRebuild(nativeBinary, workspaceRoot, {});
+        channel?.appendLine("[Champ] Native index rebuild complete; loading…");
+      } catch (nativeErr) {
+        const msg =
+          nativeErr instanceof Error ? nativeErr.message : String(nativeErr);
+        channel?.appendLine(
+          `[Champ] Native index rebuild skipped/failed: ${msg}`,
+        );
+      }
+    }
     const stats = await svc.initialize();
     if (stats) {
       const msg =
@@ -907,6 +927,7 @@ export async function activate(
               indexingService,
               cachedYamlConfig ?? {},
               context,
+              workspaceRoot,
               statusBarItem,
               analyticsChannel,
             );
@@ -1763,29 +1784,41 @@ export async function activate(
 
   context.subscriptions.push(
     vscode.commands.registerCommand("champ.newChat", () => {
-      if (agentManager) {
-        const session = agentManager.createSession();
-        if (sessionAnalytics)
-          session.controller.setAnalytics(sessionAnalytics, "champ");
-        // Ensure new sessions inherit current active rules.
-        syncActiveRules(session.controller);
-        if (memoryBank) session.controller.setMemoryBank(memoryBank);
-        session.controller.setGlobalMemoryBank(globalMemoryBank);
-        assignChatTurnAgent(chatViewProvider, session.controller);
-        void saveSession(session.metadata.id);
-        broadcastSessionList();
-      } else {
-        agentController.reset();
-      }
-      // Reset session token accumulators for the new chat.
-      sessionInputTokens = 0;
-      sessionOutputTokens = 0;
-      chatViewProvider?.broadcastSessionTokenUsage(0, 0, 0);
-      chatViewProvider?.syncBudgetOperationalStatus(0, 0, 0);
-      chatViewProvider?.postMessage({
-        type: "conversationHistory",
-        messages: [],
-      });
+      void (async () => {
+        if (agentManager) {
+          const outgoingId = agentManager.getActiveId();
+          if (outgoingId) {
+            const outgoing = agentManager.getSession(outgoingId);
+            if (outgoing && isExperimentalRustAgentEnabled()) {
+              mirrorRustHistoryToController(outgoing.controller);
+            }
+            await saveSession(outgoingId);
+          }
+          const session = agentManager.createSession();
+          if (sessionAnalytics)
+            session.controller.setAnalytics(sessionAnalytics, "champ");
+          syncActiveRules(session.controller);
+          if (memoryBank) session.controller.setMemoryBank(memoryBank);
+          session.controller.setGlobalMemoryBank(globalMemoryBank);
+          void saveSession(session.metadata.id);
+          broadcastSessionList();
+          sessionInputTokens = 0;
+          sessionOutputTokens = 0;
+          chatViewProvider?.broadcastSessionTokenUsage(0, 0, 0);
+          chatViewProvider?.syncBudgetOperationalStatus(0, 0, 0);
+          await pushActiveSessionHistoryToWebview();
+        } else {
+          agentController.reset();
+          sessionInputTokens = 0;
+          sessionOutputTokens = 0;
+          chatViewProvider?.broadcastSessionTokenUsage(0, 0, 0);
+          chatViewProvider?.syncBudgetOperationalStatus(0, 0, 0);
+          chatViewProvider?.postMessage({
+            type: "conversationHistory",
+            messages: [],
+          });
+        }
+      })();
     }),
     vscode.commands.registerCommand("champ.toggleMode", async () => {
       const pick = await vscode.window.showQuickPick(
@@ -1877,6 +1910,10 @@ export async function activate(
           if (pick === undefined) return null;
           return pick === "Rebuild from scratch";
         },
+        getNativeChampBinary: () =>
+          resolveChampBinary(context.extensionUri.fsPath),
+        runNativeIndexRebuild: (binary, opts) =>
+          runNativeIndexRebuild(binary, workspaceRoot, opts),
       });
     }),
     vscode.commands.registerCommand("champ.browserCheck", async () =>
@@ -2434,55 +2471,57 @@ export async function activate(
       "champ.switchSession",
       (sessionId: string) => {
         if (!agentManager) return;
-        try {
-          // Save the outgoing session's history before switching.
-          const outgoingId = agentManager.getActiveId();
-          if (outgoingId) void saveSession(outgoingId);
-          agentManager.setActive(sessionId);
-          sessionInputTokens = 0;
-          sessionOutputTokens = 0;
-          chatViewProvider?.broadcastSessionTokenUsage(0, 0, 0);
-          chatViewProvider?.syncBudgetOperationalStatus(0, 0, 0);
-          const session = agentManager.getActive();
-          if (session) {
-            // Swap the chat view's agent to the new session's controller.
-            assignChatTurnAgent(chatViewProvider, session.controller);
-            chatViewProvider?.postMessage({
-              type: "conversationHistory",
-              messages: session.controller.getHistory(),
-            });
+        void (async () => {
+          try {
+            const outgoingId = agentManager.getActiveId();
+            if (outgoingId) {
+              const outgoing = agentManager.getSession(outgoingId);
+              if (outgoing && isExperimentalRustAgentEnabled()) {
+                mirrorRustHistoryToController(outgoing.controller);
+              }
+              await saveSession(outgoingId);
+            }
+            agentManager.setActive(sessionId);
+            sessionInputTokens = 0;
+            sessionOutputTokens = 0;
+            chatViewProvider?.broadcastSessionTokenUsage(0, 0, 0);
+            chatViewProvider?.syncBudgetOperationalStatus(0, 0, 0);
+            await pushActiveSessionHistoryToWebview();
+            broadcastSessionList();
+          } catch {
+            void vscode.window.showErrorMessage(
+              "Champ: failed to switch session.",
+            );
           }
-          broadcastSessionList();
-        } catch {
-          void vscode.window.showErrorMessage(
-            "Champ: failed to switch session.",
-          );
-        }
+        })();
       },
     ),
     vscode.commands.registerCommand("champ.newSession", (label?: string) => {
       if (!agentManager) return;
-      const session = agentManager.createSession(label);
-      if (sessionAnalytics) {
-        session.controller.setAnalytics(sessionAnalytics, "champ");
-      }
-      // Ensure new sessions inherit current active rules.
-      syncActiveRules(session.controller);
-      if (memoryBank) session.controller.setMemoryBank(memoryBank);
-      session.controller.setGlobalMemoryBank(globalMemoryBank);
-      // Swap the chat view to the new session's controller.
-      assignChatTurnAgent(chatViewProvider, session.controller);
-      void saveSession(session.metadata.id);
-      // Reset token accumulators for the new session.
-      sessionInputTokens = 0;
-      sessionOutputTokens = 0;
-      chatViewProvider?.broadcastSessionTokenUsage(0, 0, 0);
-      chatViewProvider?.syncBudgetOperationalStatus(0, 0, 0);
-      chatViewProvider?.postMessage({
-        type: "conversationHistory",
-        messages: [],
-      });
-      broadcastSessionList();
+      void (async () => {
+        const outgoingId = agentManager.getActiveId();
+        if (outgoingId) {
+          const outgoing = agentManager.getSession(outgoingId);
+          if (outgoing && isExperimentalRustAgentEnabled()) {
+            mirrorRustHistoryToController(outgoing.controller);
+          }
+          await saveSession(outgoingId);
+        }
+        const session = agentManager.createSession(label);
+        if (sessionAnalytics) {
+          session.controller.setAnalytics(sessionAnalytics, "champ");
+        }
+        syncActiveRules(session.controller);
+        if (memoryBank) session.controller.setMemoryBank(memoryBank);
+        session.controller.setGlobalMemoryBank(globalMemoryBank);
+        void saveSession(session.metadata.id);
+        sessionInputTokens = 0;
+        sessionOutputTokens = 0;
+        chatViewProvider?.broadcastSessionTokenUsage(0, 0, 0);
+        chatViewProvider?.syncBudgetOperationalStatus(0, 0, 0);
+        await pushActiveSessionHistoryToWebview();
+        broadcastSessionList();
+      })();
     }),
     vscode.commands.registerCommand(
       "champ.deleteSession",
@@ -2492,25 +2531,15 @@ export async function activate(
         await sessionStore.delete(sessionId);
         const active = agentManager.getActive();
         if (active) {
-          assignChatTurnAgent(chatViewProvider, active.controller);
-          chatViewProvider?.postMessage({
-            type: "conversationHistory",
-            messages: active.controller.getHistory(),
-          });
+          await pushActiveSessionHistoryToWebview();
         } else {
-          // No sessions left — create a fresh one.
           const fresh = agentManager.createSession();
           if (sessionAnalytics)
             fresh.controller.setAnalytics(sessionAnalytics, "champ");
-          // Ensure new sessions inherit current active rules.
           syncActiveRules(fresh.controller);
           if (memoryBank) fresh.controller.setMemoryBank(memoryBank);
           fresh.controller.setGlobalMemoryBank(globalMemoryBank);
-          assignChatTurnAgent(chatViewProvider, fresh.controller);
-          chatViewProvider?.postMessage({
-            type: "conversationHistory",
-            messages: [],
-          });
+          await pushActiveSessionHistoryToWebview();
         }
         broadcastSessionList();
       },
@@ -4304,8 +4333,9 @@ export async function activate(
       });
       // Only replay history if the active session already has messages —
       // don't broadcast an empty history and wipe the UI mid-conversation.
-      const activeHistory =
-        agentManager?.getActive()?.controller.getHistory() ?? [];
+      const activeHistory = chatHistoryForUi(
+        agentManager?.getActive()?.controller.getHistory() ?? [],
+      );
       chatViewProvider?.postMessage({
         type: "conversationHistory",
         messages: activeHistory,
@@ -4769,12 +4799,37 @@ export async function activate(
   async function saveSession(id: string): Promise<void> {
     if (!agentManager || !sessionStore) return;
     try {
+      if (
+        isExperimentalRustAgentEnabled() &&
+        agentManager.getActiveId() === id
+      ) {
+        const active = agentManager.getSession(id);
+        if (active) mirrorRustHistoryToController(active.controller);
+      }
       const serialized = agentManager.exportSession(id);
       await sessionStore.save(serialized);
     } catch {
       // Non-fatal — session will be lost on restart but the user
       // can keep working.
     }
+  }
+
+  /** MR-2: keep RpcAgentAdapter, AgentManager, and webview history aligned. */
+  async function pushActiveSessionHistoryToWebview(): Promise<void> {
+    const session = agentManager?.getActive();
+    if (!session) return;
+    let messages = session.controller.getHistory();
+    if (isExperimentalRustAgentEnabled()) {
+      messages = await activateRustExtensionSession(
+        session.metadata.id,
+        session.controller,
+      );
+    }
+    assignChatTurnAgent(chatViewProvider, session.controller);
+    chatViewProvider?.postMessage({
+      type: "conversationHistory",
+      messages,
+    });
   }
 
   /**
@@ -4922,11 +4977,7 @@ export async function activate(
 
       const activeSession = agentManager.getActive();
       if (activeSession) {
-        assignChatTurnAgent(chatViewProvider, activeSession.controller);
-        chatViewProvider?.postMessage({
-          type: "conversationHistory",
-          messages: activeSession.controller.getHistory(),
-        });
+        await pushActiveSessionHistoryToWebview();
       }
       broadcastSessionList();
 
@@ -5442,6 +5493,7 @@ export async function deactivate(): Promise<void> {
     rustRpcProcess?.dispose();
   } catch {}
   rustRpcProcess = undefined;
+  setRustChatAgent(undefined);
 
   agentControllerRef.current = undefined;
   sessionAnalytics = undefined;

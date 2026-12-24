@@ -90,6 +90,31 @@ describe("executeIndexWorkspaceCommand", () => {
     expect(deps.refreshStatus).toHaveBeenCalledWith(STATS);
   });
 
+  it("uses native champ index rebuild then loads without TS mutate", async () => {
+    const runNativeIndexRebuild = vi.fn(async () => undefined);
+    const { deps, service, progress } = harness({
+      chooseRebuild: async () => true,
+      getNativeChampBinary: () => "/tmp/champ",
+      runNativeIndexRebuild,
+    });
+
+    await executeIndexWorkspaceCommand(deps);
+
+    expect(runNativeIndexRebuild).toHaveBeenCalledWith(
+      "/tmp/champ",
+      expect.objectContaining({ clear: true, signal: expect.any(AbortSignal) }),
+    );
+    expect(service.initialize).toHaveBeenCalledWith(
+      expect.objectContaining({
+        force: false,
+        signal: expect.any(AbortSignal),
+      }),
+    );
+    expect(progress.report).toHaveBeenCalledWith({
+      message: "Rebuilding index via native champ…",
+    });
+  });
+
   it("reports a missing embedding model without claiming success", async () => {
     const initialize = vi.fn(async () => null);
     const { deps } = harness({

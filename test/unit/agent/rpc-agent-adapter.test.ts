@@ -35,6 +35,15 @@ function mockRpc(): {
         { role: "assistant", content: "earlier answer" },
       ],
     }),
+    loadSession: vi.fn().mockResolvedValue({
+      sessionId: "sess-rpc-1",
+      messageCount: 0,
+      fromDisk: false,
+    }),
+    hydrateTranscript: vi.fn().mockResolvedValue({
+      sessionId: "sess-rpc-1",
+      messageCount: 2,
+    }),
   };
   const rpc = {
     getClient: () => client,
@@ -88,6 +97,36 @@ describe("RpcAgentAdapter (MR-2)", () => {
       { role: "user", content: "earlier question" },
       { role: "assistant", content: "earlier answer" },
     ]);
+  });
+
+  it("activateExtensionSession hydrates from fallback when RPC transcript is empty", async () => {
+    const { rpc } = mockRpc();
+    vi.mocked(rpc.getClient().getSession)
+      .mockResolvedValueOnce({
+        sessionId: "sess-ext-1",
+        messages: 0,
+        transcript: [],
+      })
+      .mockResolvedValueOnce({
+        sessionId: "sess-ext-1",
+        messages: 2,
+        transcript: [
+          { role: "user", content: "from json store" },
+          { role: "assistant", content: "stored reply" },
+        ],
+      });
+    const adapter = new RpcAgentAdapter(rpc);
+    const history = await adapter.activateExtensionSession("sess-ext-1", [
+      { role: "user", content: "from json store" },
+      { role: "assistant", content: "stored reply" },
+    ]);
+    expect(rpc.getClient().loadSession).toHaveBeenCalledWith("sess-ext-1");
+    expect(rpc.getClient().hydrateTranscript).toHaveBeenCalled();
+    expect(history).toEqual([
+      { role: "user", content: "from json store" },
+      { role: "assistant", content: "stored reply" },
+    ]);
+    expect(adapter.getSessionId()).toBe("sess-ext-1");
   });
 
   it("forwards approval to approveTool on the RPC client", async () => {
