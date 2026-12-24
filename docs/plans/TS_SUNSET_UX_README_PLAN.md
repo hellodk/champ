@@ -174,7 +174,7 @@ Production UX milestone #364 closed; **line-count and manual QA debt remains**.
 
 | Step | Action |
 |------|--------|
-| W.1 | Audit `main.js` for remaining composer/tool/session DOM — migrate or delete — **mostly done:** chrome, pickers, markdown, stream + extension message router, edit/response extras, `dom-helpers.ts`, `chat-skill-autocomplete.ts`, provider `webview-message-router.ts`; **remaining:** header/action-bar layout bootstrap + send/history/attachments still in `main.js` |
+| W.1 | Audit `main.js` for remaining composer/tool/session DOM — migrate or delete — **mostly done:** chrome, pickers, markdown, stream + extension message router, edit/response extras, `dom-helpers.ts`, `chat-skill-autocomplete.ts`, `chat-composer-input.ts`, `chat-shell-header.ts`, `chat-action-bar.ts`, `chat-messages-scroll.ts`, `chat-file-attachments.ts`, provider `webview-message-router.ts`; **remaining:** textarea keydown wiring, @-hint/tour/copy helpers, root layout glue in `main.js` |
 | W.2 | Extract `chat-view-provider.ts` bridges: `webview-settings-bridge.ts`, `webview-tool-stream.ts` (one PR per seam, #341 style) — **done:** `src/ui/webview-settings-bridge.ts`, `src/ui/webview-tool-stream.ts` |
 | W.3 | Ensure secrets never cross `postMessage` (regression test already in onboarding/settings tests — extend) |
 

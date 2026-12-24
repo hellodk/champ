@@ -294,7 +294,7 @@ describe("webview source/build parity and ownership", () => {
       path.join(ROOT, "webview-ui/static/main.js"),
       "utf8",
     );
-    expect(mainJs).toContain("const { el, codicon");
+    expect(mainJs).toContain("const { el }");
     expect(mainJs).toContain("createSkillAutocomplete");
     expect(mainJs).not.toContain("function handleSkillInput(");
     expect(mainJs).not.toContain("function el(tag");
@@ -305,6 +305,29 @@ describe("webview source/build parity and ownership", () => {
     );
     expect(componentsJs).toContain("createSkillAutocomplete");
     expect(componentsJs).toContain("skillAutocompleteRequest");
+  });
+
+  it("delegates shell header, action bar, messages scroll, and attachments from main.js to ChampPanels", () => {
+    const mainJs = readFileSync(
+      path.join(ROOT, "webview-ui/static/main.js"),
+      "utf8",
+    );
+    expect(mainJs).toContain("mountChatShellHeader");
+    expect(mainJs).toContain("mountChatActionBar");
+    expect(mainJs).toContain("mountChatMessagesScroll");
+    expect(mainJs).toContain("createChatFileAttachments");
+    expect(mainJs).not.toContain("function updateMemoryBadge(");
+    expect(mainJs).not.toContain("function actionBtn(");
+    expect(mainJs).not.toContain("drag-over");
+
+    const componentsJs = readFileSync(
+      path.join(ROOT, "webview-ui/dist/components.js"),
+      "utf8",
+    );
+    expect(componentsJs).toContain("mountChatShellHeader");
+    expect(componentsJs).toContain("mountChatActionBar");
+    expect(componentsJs).toContain("createChatFileAttachments");
+    expect(componentsJs).toContain("bindChatBoxDragDrop");
   });
 
   it("delegates composer send/history from main.js to ChampPanels.createComposerInputController", () => {

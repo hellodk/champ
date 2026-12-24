@@ -33,12 +33,12 @@
   if (!window.ChampPanels?.renderMarkdown || !window.ChampPanels?.highlightPendingBlocks) {
     throw new Error('ChampPanels markdown bridge missing (load components.js first)');
   }
-  if (!window.ChampPanels?.el || !window.ChampPanels?.createSkillAutocomplete) {
+  if (!window.ChampPanels?.el || !window.ChampPanels?.createSkillAutocomplete || !window.ChampPanels?.mountChatShellHeader) {
     throw new Error('ChampPanels shell helpers missing (load components.js first)');
   }
   const renderMarkdown = window.ChampPanels.renderMarkdown;
   const highlightPendingBlocks = window.ChampPanels.highlightPendingBlocks;
-  const { el, codicon, iconButton } = window.ChampPanels;
+  const { el } = window.ChampPanels;
 
   const state = {
     mode: 'agent',
@@ -96,91 +96,23 @@
   let tourShown = sessionStorage.getItem('champ-tour-shown') === 'true';
   const addModelDialogueHook = { open: () => {} };
 
-  // -------------------------------------------------------------------
-  // DOM construction — top header
-  // -------------------------------------------------------------------
-
   const root = document.getElementById('app');
 
-  // Top header: app title + model indicator on the left, icon buttons on the right.
-  const header = el('div', { class: 'header' });
-  const headerLeft = el('div', { class: 'header-left' });
-  const headerTitleRow = el('div', { class: 'header-title-row' });
-  const headerTitle = el('div', { class: 'header-title' }, ['Champ']);
-  const v = typeof window.__CHAMP_VERSION__ === 'string' && window.__CHAMP_VERSION__ ? window.__CHAMP_VERSION__ : '';
-  const headerVersion = el('span', { class: 'header-version' }, [v ? `v${v}` : '']);
-  headerTitleRow.append(headerTitle, headerVersion);
-  const headerSubtitle = el('div', { class: 'header-subtitle' }, ['loading…']);
-  const modelChip = el('button', { class: 'model-chip', title: 'Switch model' }, ['…']);
-  headerLeft.append(headerTitleRow, headerSubtitle, modelChip);
-
-  const headerRight = el('div', { class: 'header-right' });
-  const newChatBtn = iconButton('codicon-add', 'New chat', () => {
-    vscode.postMessage({ type: 'newSessionRequest' });
+  const {
+    header,
+    headerLeft,
+    headerSubtitle,
+    modelChip,
+    settingsPanel,
+    renderSettingsPanel,
+    updateMemoryBadge,
+    setOpenSessionOverflowMenu,
+  } = window.ChampPanels.mountChatShellHeader({
+    getState: () => state,
+    postMessage: (m) => vscode.postMessage(m),
+    mountSettingsPanel: (container, props) =>
+      window.ChampPanels?.mountSettingsPanel?.(container, props),
   });
-  const historyBtn = iconButton('codicon-history', 'Chat history', (ev) => {
-    ev.stopPropagation();
-    openSessionOverflowMenu();
-  });
-  /** Wired after SessionTabBar mounts (tab bar is below header). */
-  let openSessionOverflowMenu = () => {};
-  // Settings panel — toggled by the gear icon in the header.
-  const settingsPanel = el('div', { class: 'settings-panel' });
-  settingsPanel.setAttribute('hidden', 'true');
-
-  function renderSettingsPanel() {
-    window.ChampPanels?.mountSettingsPanel?.(settingsPanel, {
-      providerStatus: state.providerStatus,
-      yoloMode: state.yoloMode,
-      autocompleteEnabled: state.autocompleteEnabled,
-      settingsRegistry: state.settingsRegistry,
-      showAdvancedSettings: state.showAdvancedSettings,
-      onSettingSave: (key, value) => vscode.postMessage({ type: 'updateSetting', key, value }),
-      onSaved: () => {
-        settingsPanel.setAttribute('hidden', 'true');
-        headerSubtitle.textContent = 'reloading…';
-        modelChip.textContent = '…';
-      },
-      onYoloChange: (enabled) => {
-        state.yoloMode = enabled;
-        renderSettingsPanel();
-      },
-      onAutocompleteChange: (enabled) => {
-        state.autocompleteEnabled = enabled;
-        renderSettingsPanel();
-      },
-      onShowAdvancedChange: (show) => {
-        state.showAdvancedSettings = show;
-        renderSettingsPanel();
-      },
-    });
-  }
-
-  const settingsBtn = iconButton('codicon-settings-gear', 'Settings', () => {
-    if (settingsPanel.hasAttribute('hidden')) {
-      settingsPanel.removeAttribute('hidden');
-      renderSettingsPanel();
-    } else {
-      settingsPanel.setAttribute('hidden', 'true');
-    }
-  });
-  const helpBtn = iconButton('codicon-question', 'Show user guide', () => {
-    vscode.postMessage({ type: 'showHelpRequest' });
-  });
-
-  // Memory badge button — shows count of stored memories; click opens Memory Bank panel.
-  const memoryBadgeBtn = el('button', { class: 'icon-btn', title: 'Memory Bank (empty)' }, ['🧠']);
-  memoryBadgeBtn.addEventListener('click', () => {
-    vscode.postMessage({ type: 'openMemoryBank' });
-  });
-  function updateMemoryBadge(count) {
-    memoryBadgeBtn.textContent = count > 0 ? `🧠 ${count}` : '🧠';
-    memoryBadgeBtn.title = count > 0 ? `${count} memories stored — click to view` : 'Memory Bank (empty)';
-  }
-
-  headerRight.append(newChatBtn, historyBtn, memoryBadgeBtn, settingsBtn, helpBtn);
-
-  header.append(headerLeft, headerRight);
 
   // -------------------------------------------------------------------
   // DOM construction — tab bar (browser-style session tabs)
@@ -198,103 +130,32 @@
       vscode.postMessage({ type: 'newSessionRequest', label }),
   });
   if (!sessionChrome) throw new Error('Champ Preact SessionTabBar failed to mount');
-  openSessionOverflowMenu = () => sessionChrome.openSessionMenu();
+  setOpenSessionOverflowMenu(() => sessionChrome.openSessionMenu());
   tabBar.append(sessionChromeHost);
 
-  // -------------------------------------------------------------------
-  // DOM construction — action bar (below tabs, above messages)
-  // -------------------------------------------------------------------
+  const {
+    messagesContainer,
+    messagesWrapper,
+    getUserScrolledUp,
+    showScrollPill,
+    scrollMessagesToBottom,
+  } = window.ChampPanels.mountChatMessagesScroll();
 
-  const actionBar = el('div', { class: 'action-bar' });
-  let compactMode = false;
-
-  function actionBtn(label, title, onClick) {
-    const btn = el('button', { class: 'action-btn', title });
-    if (label && label.startsWith('codicon-')) {
-      btn.append(codicon(label.replace('codicon-', '')));
-    } else {
-      btn.append(document.createTextNode(label || ''));
-    }
-    btn.addEventListener('click', onClick);
-    return btn;
-  }
-
-  const compactBtn = actionBtn('codicon-list-flat', 'Compact view', () => {
-    compactMode = !compactMode;
-    messagesContainer.classList.toggle('compact', compactMode);
-    compactBtn.classList.toggle('active', compactMode);
-  });
-  const deleteChatBtn = actionBtn('codicon-trash', 'Delete chat', () => {
-    sessionChrome.deleteActiveSession();
-  });
-  const copyChatBtn = actionBtn('codicon-copy', 'Copy chat', () => {
-    const text = state.messages
-      .map(m => `${m.role}: ${m.text}`)
-      .join('\n\n');
-    vscode.postMessage({ type: 'copyToClipboard', text });
-  });
-  const actionSpacer = el('div', { class: 'action-spacer' });
-
-  // MCP status panel — toggled by the plug button in the action bar.
-  const mcpPanel = el('div', { class: 'mcp-panel' });
-  mcpPanel.setAttribute('hidden', 'true');
-
-  function renderMcpPanel(servers) {
-    window.ChampPanels?.mountMcpPanel?.(mcpPanel, { servers: servers || [] });
-  }
-
-  const mcpBtn = actionBtn('codicon-plug', 'MCP servers', () => {
-    if (mcpPanel.hasAttribute('hidden')) {
-      mcpPanel.removeAttribute('hidden');
-    } else {
-      mcpPanel.setAttribute('hidden', 'true');
-    }
-  });
-
-  // ⚡ Run Agents button — labeled so it's easy to spot
-  const multiAgentBtn = el('button', {
-    class: 'action-btn multi-agent-btn',
-    title: 'Run Multi-Agent Workflow',
-  });
-  multiAgentBtn.append(codicon('run-all'), document.createTextNode(' Run'));
-  multiAgentBtn.addEventListener('click', () => vscode.postMessage({ type: 'runMultiAgent' }));
-
-  const activityLogHost = el('div', { class: 'activity-log-host' });
-  const activityLog = window.ChampPanels?.mountActivityLogPanel?.(activityLogHost);
-  if (!activityLog) throw new Error('Champ Preact ActivityLogPanel failed to mount');
-
-  const activityBtn = actionBtn('codicon-history', 'Activity log', () => {
-    activityLog.toggle();
-  });
-
-  const teamsActionBtn = actionBtn('codicon-organization', 'Run agent team', () => {
-    vscode.postMessage({ type: 'runTeam' });
-  });
-  actionBar.append(mcpBtn, multiAgentBtn, activityBtn, teamsActionBtn, compactBtn, deleteChatBtn, copyChatBtn, actionSpacer);
-
-  // -------------------------------------------------------------------
-  // DOM construction — messages list
-  // -------------------------------------------------------------------
-
-  const messagesContainer = el('div', { class: 'messages' });
-
-  // Scroll pill — floating "↓ new messages" affordance shown when the
-  // user scrolls up during streaming. Clicking it jumps to the bottom.
-  const scrollPill = el('div', { class: 'scroll-pill', hidden: 'true' }, ['↓ New messages']);
-  scrollPill.addEventListener('click', () => {
-    messagesContainer.scrollTop = messagesContainer.scrollHeight;
-    scrollPill.setAttribute('hidden', 'true');
-  });
-
-  // Track whether the user has manually scrolled up.
-  let userScrolledUp = false;
-  messagesContainer.addEventListener('scroll', () => {
-    const { scrollTop, scrollHeight, clientHeight } = messagesContainer;
-    const atBottom = scrollHeight - scrollTop - clientHeight < 40;
-    userScrolledUp = !atBottom;
-    if (atBottom) {
-      scrollPill.setAttribute('hidden', 'true');
-    }
+  const {
+    actionBar,
+    activityLogHost,
+    mcpPanel,
+    activityLog,
+    renderMcpPanel,
+  } = window.ChampPanels.mountChatActionBar({
+    postMessage: (m) => vscode.postMessage(m),
+    getMessagesContainer: () => messagesContainer,
+    getMessages: () => state.messages,
+    sessionChrome,
+    mountMcpPanel: (container, props) =>
+      window.ChampPanels?.mountMcpPanel?.(container, props),
+    mountActivityLogPanel: (container) =>
+      window.ChampPanels?.mountActivityLogPanel?.(container),
   });
 
   /** @type {import('../src/chat-message-stream').ChatMessageStreamHandle | null} */
@@ -318,8 +179,16 @@
 
   const inputArea = el('div', { class: 'input-area' });
 
-  /** @type {Array<{filename: string, contentBase64: string, mimeType: string, previewUrl?: string}>} */
-  const pendingFiles = [];
+  const {
+    pendingFiles,
+    attachBtn,
+    renderAttachChips,
+    clearPendingFiles,
+    bindChatBoxDragDrop,
+    bindTextareaPaste,
+  } = window.ChampPanels.createChatFileAttachments({
+    postMessage: (m) => vscode.postMessage(m),
+  });
   const composerHost = el('div', { class: 'preact-chat-composer' });
   const composerParts = window.ChampPanels?.mountChatComposer?.(composerHost, { onRemoveAttachment: (index) => { pendingFiles.splice(index, 1); renderAttachChips(); } });
   if (!composerParts) throw new Error('Champ Preact ChatComposer failed to mount');
@@ -341,13 +210,6 @@
       window.ChampPanels?.mountSkillDropdown?.(container, props),
     postMessage: (m) => vscode.postMessage(m),
   });
-  const attachBtn = el('button', { class: 'attach-btn', title: 'Attach file (or paste/drop image)', 'aria-label': 'Attach file or paste image' });
-  attachBtn.append(codicon('attach'));
-  attachBtn.addEventListener('click', () => vscode.postMessage({ type: 'openFilePickerRequest' }));
-  function renderAttachChips() {
-    window.dispatchEvent(new CustomEvent('champ:attachmentsUpdated', { detail: pendingFiles.map(file => ({ filename: file.filename, previewUrl: file.previewUrl })) }));
-  }
-
   // Bottom bar: Mode picker, Model picker, Cancel/Send buttons.
   const bottomBar = el('div', { class: 'bottom-bar' });
 
@@ -405,48 +267,7 @@
   const chatBox = el('div', { class: 'chat-box' });
   chatBox.append(composerHost, bottomBar);
 
-  // Drag-and-drop image support — highlight chatBox on dragover,
-  // read dropped image files and send as attachments.
-  chatBox.addEventListener('dragover', (ev) => {
-    if (!ev.dataTransfer) return;
-    const hasImage = Array.from(ev.dataTransfer.items).some((i) =>
-      i.kind === 'file' && i.type.startsWith('image/')
-    );
-    if (!hasImage) return;
-    ev.preventDefault();
-    ev.dataTransfer.dropEffect = 'copy';
-    chatBox.classList.add('drag-over');
-  });
-
-  chatBox.addEventListener('dragleave', (ev) => {
-    // Only remove the class when leaving the chatBox entirely (not a child).
-    if (!chatBox.contains(/** @type {Node} */ (ev.relatedTarget))) {
-      chatBox.classList.remove('drag-over');
-    }
-  });
-
-  chatBox.addEventListener('drop', (ev) => {
-    ev.preventDefault();
-    chatBox.classList.remove('drag-over');
-    const files = ev.dataTransfer ? Array.from(ev.dataTransfer.files) : [];
-    for (const file of files) {
-      if (!file.type.startsWith('image/')) continue;
-      const reader = new FileReader();
-      reader.onload = () => {
-        const result = /** @type {string} */ (reader.result);
-        const base64 = result.split(',')[1] || '';
-        pendingFiles.push({ filename: file.name, previewUrl: result });
-        renderAttachChips();
-        vscode.postMessage({
-          type: 'attachFileRequest',
-          filename: file.name,
-          mimeType: file.type,
-          contentBase64: base64,
-        });
-      };
-      reader.readAsDataURL(file);
-    }
-  });
+  bindChatBoxDragDrop(chatBox);
 
   const metricsFooterHost = el('div', { class: 'metrics-footer-host' });
   const metricsFooter = window.ChampPanels?.mountMetricsFooter?.(metricsFooterHost);
@@ -482,10 +303,6 @@
   }
 
   inputArea.append(skillDropdown, atHintEl, chatBox, modePickerPopup, modelPickerPopup, metricsFooterHost, sessionTokenCounterHost);
-
-  // Wrap messages + scroll pill in a positioned container.
-  const messagesWrapper = el('div', { class: 'messages-wrapper' });
-  messagesWrapper.append(messagesContainer, scrollPill);
 
   const workflowStripHost = el('div', { class: 'workflow-strip-host' });
   const workflowStrip = window.ChampPanels?.mountWorkflowStripPanel?.(workflowStripHost);
@@ -542,9 +359,9 @@
   chatStream = window.ChampPanels.createChatMessageStream({
     messagesContainer,
     state,
-    getUserScrolledUp: () => userScrolledUp,
-    showScrollPill: () => scrollPill.removeAttribute('hidden'),
-    scrollMessagesToBottom: () => { messagesContainer.scrollTop = messagesContainer.scrollHeight; },
+    getUserScrolledUp,
+    showScrollPill,
+    scrollMessagesToBottom,
     postMessage: (msg) => vscode.postMessage(msg),
     setStreaming: (streaming) => setStreaming(streaming),
     onWatchdogFire: () => {
@@ -612,7 +429,7 @@
     hideAtHint,
     appendMessage,
     renderAttachChips,
-    clearPendingFiles: () => { pendingFiles.length = 0; },
+    clearPendingFiles,
     showTourHintIfNeeded,
     getChatStream: () => chatStream,
   }));
@@ -703,31 +520,7 @@
     }
   });
 
-  textarea.addEventListener('paste', (ev) => {
-    const items = ev.clipboardData ? Array.from(ev.clipboardData.items) : [];
-    const imageItem = items.find((i) => i.type.startsWith('image/'));
-    if (!imageItem) return;
-    ev.preventDefault();
-    const file = imageItem.getAsFile();
-    if (!file) return;
-    const reader = new FileReader();
-    reader.onload = () => {
-      const result = /** @type {string} */ (reader.result);
-      const base64 = result.split(',')[1] || '';
-      pendingFiles.push({
-        filename: file.name || `paste-${Date.now()}.png`,
-        previewUrl: result,
-      });
-      renderAttachChips();
-      vscode.postMessage({
-        type: 'attachFileRequest',
-        filename: file.name || `paste-${Date.now()}.png`,
-        mimeType: file.type,
-        contentBase64: base64,
-      });
-    };
-    reader.readAsDataURL(file);
-  });
+  bindTextareaPaste(textarea);
 
   // -------------------------------------------------------------------
   // Onboarding (first-run) panel — delegated to Preact OnboardingPanel

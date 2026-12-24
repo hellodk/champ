@@ -102,6 +102,22 @@ import {
 import { el, codicon, option, iconButton } from "./dom-helpers";
 import { createSkillAutocomplete } from "./chat-skill-autocomplete";
 import { createComposerInputController } from "./chat-composer-input";
+import {
+  mountChatShellHeader,
+  type ChatShellHeaderHandle,
+} from "./chat-shell-header";
+import {
+  mountChatActionBar,
+  type ChatActionBarHandle,
+} from "./chat-action-bar";
+import {
+  createChatFileAttachments,
+  type ChatFileAttachmentsHandle,
+} from "./chat-file-attachments";
+import {
+  mountChatMessagesScroll,
+  type ChatMessagesScrollHandle,
+} from "./chat-messages-scroll";
 
 function App(): JSX.Element {
   const isMemoryPanel = (
@@ -379,6 +395,10 @@ declare global {
       iconButton: typeof iconButton;
       createSkillAutocomplete: typeof createSkillAutocomplete;
       createComposerInputController: typeof createComposerInputController;
+      mountChatShellHeader: typeof mountChatShellHeader;
+      mountChatActionBar: typeof mountChatActionBar;
+      createChatFileAttachments: typeof createChatFileAttachments;
+      mountChatMessagesScroll: typeof mountChatMessagesScroll;
     };
   }
 }
@@ -425,4 +445,15 @@ window.ChampPanels = Object.assign(window.ChampPanels ?? {}, {
   iconButton,
   createSkillAutocomplete,
   createComposerInputController,
+  mountChatShellHeader,
+  mountChatActionBar,
+  createChatFileAttachments,
+  mountChatMessagesScroll,
 });
+
+export type {
+  ChatShellHeaderHandle,
+  ChatActionBarHandle,
+  ChatFileAttachmentsHandle,
+  ChatMessagesScrollHandle,
+};
