@@ -4,8 +4,8 @@ import path from "node:path";
 
 const ROOT = path.resolve(__dirname, "../../..");
 
-/** champ-mainjs-budget: raise only with explicit waiver in TS_SUNSET plan PR */
-const MAIN_JS_LINE_BUDGET = 2800;
+/** champ-mainjs-budget: raise only with explicit waiver in TS_SUNSET plan PR (V.3 = 1500) */
+const MAIN_JS_LINE_BUDGET = 1500;
 
 describe("webview source/build parity and ownership", () => {
   it("keeps webview-ui/static/main.js under line budget (W-VERIFY V.2)", () => {
@@ -287,5 +287,23 @@ describe("webview source/build parity and ownership", () => {
     expect(componentsJs).toContain("mountMcpPanel");
     expect(componentsJs).toContain("mountAddModelDialogue");
     expect(componentsJs).toContain("mountApprovalDialog");
+  });
+
+  it("delegates DOM helpers and skill autocomplete from main.js to ChampPanels", () => {
+    const mainJs = readFileSync(
+      path.join(ROOT, "webview-ui/static/main.js"),
+      "utf8",
+    );
+    expect(mainJs).toContain("const { el, codicon");
+    expect(mainJs).toContain("createSkillAutocomplete");
+    expect(mainJs).not.toContain("function handleSkillInput(");
+    expect(mainJs).not.toContain("function el(tag");
+
+    const componentsJs = readFileSync(
+      path.join(ROOT, "webview-ui/dist/components.js"),
+      "utf8",
+    );
+    expect(componentsJs).toContain("createSkillAutocomplete");
+    expect(componentsJs).toContain("skillAutocompleteRequest");
   });
 });

@@ -167,14 +167,14 @@ Production UX milestone #364 closed; **line-count and manual QA debt remains**.
 | Step | Action |
 |------|--------|
 | V.1 | Run §5 manual QA from [PRODUCTION_UX_IMPLEMENTATION_PLAN.md](../PRODUCTION_UX_IMPLEMENTATION_PLAN.md); attach artifact to GitHub discussion |
-| V.2 | Add CI guard: fail if `webview-ui/static/main.js` grows above budget **or** require `# champ-mainjs-budget` waiver comment |
+| V.2 | Add CI guard: fail if `webview-ui/static/main.js` grows above budget **or** require `# champ-mainjs-budget` waiver comment — **done:** `build-sync.test.ts` enforces **1500** lines (V.3) |
 | V.3 | Target metrics: `main.js` &lt; 1500 lines, `app.tsx` deleted with Ink, `chat-view-provider.ts` &lt; 1800 lines (split message routing) |
 
 ### W-WV — Webview second pass
 
 | Step | Action |
 |------|--------|
-| W.1 | Audit `main.js` for remaining composer/tool/session DOM — migrate or delete — **mostly done:** chrome, pickers, markdown, stream + extension message router (`chat-extension-message-listener.ts`), edit/response extras, provider `webview-message-router.ts`; **remaining:** layout/composer DOM bootstrap in `main.js` |
+| W.1 | Audit `main.js` for remaining composer/tool/session DOM — migrate or delete — **mostly done:** chrome, pickers, markdown, stream + extension message router, edit/response extras, `dom-helpers.ts`, `chat-skill-autocomplete.ts`, provider `webview-message-router.ts`; **remaining:** header/action-bar layout bootstrap + send/history/attachments still in `main.js` |
 | W.2 | Extract `chat-view-provider.ts` bridges: `webview-settings-bridge.ts`, `webview-tool-stream.ts` (one PR per seam, #341 style) — **done:** `src/ui/webview-settings-bridge.ts`, `src/ui/webview-tool-stream.ts` |
 | W.3 | Ensure secrets never cross `postMessage` (regression test already in onboarding/settings tests — extend) |
 
@@ -266,7 +266,7 @@ rg 'CHAMP_USE_TS_CLI' README.md docs/INSTALL.md docs/USER_GUIDE.md
 
 ## 13. GitHub epics (issue ↔ roadmap ID)
 
-Run `scripts/create-ts-sunset-roadmap-github-issues.sh --apply` after plan edits (idempotent; matches `<!-- champ-roadmap-id: … -->`).
+Run `scripts/create-ts-sunset-roadmap-github-issues.sh --apply` after plan edits (idempotent; matches `<!-- champ-roadmap-id: … -->`). W-WV follow-ups: `scripts/create-w-wv-pending-github-issues.sh --apply` or `scripts/create-w-wv-pending-github-issues.curl --apply` (`GITHUB_TOKEN`).
 
 | GitHub | Roadmap ID | Epic title |
 |--------|------------|------------|

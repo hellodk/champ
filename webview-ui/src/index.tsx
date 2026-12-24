@@ -99,6 +99,8 @@ import {
   installExtensionMessageListener,
   type ExtensionMessageListenerDeps,
 } from "./chat-extension-message-listener";
+import { el, codicon, option, iconButton } from "./dom-helpers";
+import { createSkillAutocomplete } from "./chat-skill-autocomplete";
 
 function App(): JSX.Element {
   const isMemoryPanel = (
@@ -370,6 +372,11 @@ declare global {
       installExtensionMessageListener: (
         deps: ExtensionMessageListenerDeps,
       ) => () => void;
+      el: typeof el;
+      codicon: typeof codicon;
+      option: typeof option;
+      iconButton: typeof iconButton;
+      createSkillAutocomplete: typeof createSkillAutocomplete;
     };
   }
 }
@@ -410,4 +417,9 @@ window.ChampPanels = Object.assign(window.ChampPanels ?? {}, {
   injectFollowUps,
   initChatSearch,
   installExtensionMessageListener,
+  el,
+  codicon,
+  option,
+  iconButton,
+  createSkillAutocomplete,
 });

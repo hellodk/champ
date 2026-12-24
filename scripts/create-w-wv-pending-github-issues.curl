@@ -1,0 +1,198 @@
+#!/usr/bin/env bash
+# Create W-WV / W-VERIFY follow-up issues via GitHub REST API (curl).
+#
+# Usage:
+#   export GITHUB_TOKEN=ghp_...   # classic PAT or fine-grained with issues:write
+#   ./scripts/create-w-wv-pending-github-issues.curl           # dry-run (prints bodies)
+#   ./scripts/create-w-wv-pending-github-issues.curl --apply   # POST each issue
+#
+# Idempotency: before creating, list issues and skip if body contains the
+# champ-roadmap-id marker (requires jq). Prefer ./scripts/create-w-wv-pending-github-issues.sh when gh is available.
+
+set -Eeuo pipefail
+
+REPO="${CHAMP_GITHUB_REPO:-hellodk/champ}"
+APPLY=0
+API="https://api.github.com/repos/${REPO}/issues"
+
+while (($#)); do
+  case "$1" in
+    --apply) APPLY=1 ;;
+    --dry-run) APPLY=0 ;;
+    -h|--help)
+      sed -n '2,12p' "$0"
+      exit 0
+      ;;
+    *) echo "Unknown option: $1" >&2; exit 2 ;;
+  esac
+  shift
+done
+
+auth_header() {
+  if [[ -z "${GITHUB_TOKEN:-}" ]]; then
+    echo "ERROR: set GITHUB_TOKEN (issues:write on ${REPO})" >&2
+    exit 1
+  fi
+  printf 'Authorization: Bearer %s' "$GITHUB_TOKEN"
+}
+
+issue_exists() {
+  local marker="$1"
+  command -v jq >/dev/null 2>&1 || {
+    echo "WARN: jq not found; cannot skip duplicates for marker ${marker}" >&2
+    return 1
+  }
+  local page=1
+  while :; do
+    local resp
+    resp="$(curl -sS -H "$(auth_header)" -H "Accept: application/vnd.github+json" \
+      -H "X-GitHub-Api-Version: 2022-11-28" \
+      "${API}?state=all&per_page=100&page=${page}")"
+    local count
+    count="$(printf '%s' "$resp" | jq 'length')"
+    if [[ "$count" -eq 0 ]]; then
+      return 1
+    fi
+    if printf '%s' "$resp" | jq -e --arg m "$marker" '.[] | select(.body != null) | select(.body | contains($m)) | .number' >/dev/null; then
+      return 0
+    fi
+    page=$((page + 1))
+  done
+}
+
+create_issue() {
+  local marker="$1"
+  local title="$2"
+  local body="$3"
+  local labels_json="${4:-[\"enhancement\"]}"
+
+  if issue_exists "$marker"; then
+    echo "SKIP (marker present): $title"
+    return 0
+  fi
+
+  if (( ! APPLY )); then
+    echo "CREATE (dry-run): $title"
+    echo "  marker: $marker"
+    return 0
+  fi
+
+  local payload
+  payload="$(python3 - "$title" "$body" "$labels_json" <<'PY'
+import json, sys
+title, body, labels_json = sys.argv[1:4]
+labels = json.loads(labels_json)
+print(json.dumps({"title": title, "body": body, "labels": labels}))
+PY
+)"
+
+  curl -sS -X POST \
+    -H "$(auth_header)" \
+    -H "Accept: application/vnd.github+json" \
+    -H "X-GitHub-Api-Version: 2022-11-28" \
+    "$API" \
+    -d "$payload" | jq -r '"CREATED #\(.number) \(.html_url)"'
+}
+
+PLAN_LINK="https://github.com/hellodk/champ/blob/master/docs/plans/TS_SUNSET_UX_README_PLAN.md"
+PR_592="https://github.com/hellodk/champ/pull/592"
+
+# --- Issue payloads (same text as create-w-wv-pending-github-issues.sh) ---
+
+TITLE_MERGE='Task: Review and merge W-WV webview shrink PR #592'
+BODY_MERGE=$(cat <<BODY
+## Goal
+
+Land **W-WV W.1 / W.2** metrics on \`master\`: merge PR [#592](${PR_592}) after review.
+
+## Done when
+
+- PR merged; \`main.js\` &lt;1500 lines; \`chat-view-provider.ts\` &lt;1800 with \`webview-message-router.ts\`
+- [IMPLEMENTATION_PLAN.md](https://github.com/hellodk/champ/blob/master/docs/IMPLEMENTATION_PLAN.md) §4 W-WV row updated
+
+<!-- champ-roadmap-id: w-wv-merge-pr-592 -->
+BODY
+)
+
+TITLE_SHELL='W-WV W.1: Extract main.js layout/composer shell bootstrap'
+BODY_SHELL=$(cat <<BODY
+## Goal
+
+Finish **W-WV W.1** by moving layout/header/action-bar and composer input wiring out of \`webview-ui/static/main.js\` into typed \`webview-ui/src/\` modules on \`window.ChampPanels\`.
+
+## Context
+
+PR [#592](${PR_592}) landed V.3 line budget; \`main.js\` still owns shell bootstrap.
+
+## Acceptance
+
+- \`main.js\` delegates shell/composer bootstrap; build-sync tests updated
+- Plan W.1 marked done
+
+**Plan:** [TS_SUNSET_UX_README_PLAN.md](${PLAN_LINK}) §8 W-WV
+
+<!-- champ-roadmap-id: w-wv-mainjs-shell-bootstrap -->
+BODY
+)
+
+TITLE_W3='W-WV W.3: postMessage secrets regression tests'
+BODY_W3=$(cat <<BODY
+## Goal
+
+**W-WV W.3** — API keys never cross extension→webview \`postMessage\`.
+
+## Acceptance
+
+- Regression tests for settings bridge + message builders
+
+**Plan:** [TS_SUNSET_UX_README_PLAN.md](${PLAN_LINK}) §8 W-WV W.3
+
+<!-- champ-roadmap-id: w-wv-postmessage-secrets -->
+BODY
+)
+
+TITLE_V2='W-VERIFY V.2: Enforce main.js 1500-line CI budget'
+BODY_V2=$(cat <<BODY
+## Goal
+
+**W-VERIFY V.2** — \`test/unit/webview/build-sync.test.ts\` enforces 1500-line V.3 budget.
+
+**Plan:** [TS_SUNSET_UX_README_PLAN.md](${PLAN_LINK}) §8 W-VERIFY V.2
+
+<!-- champ-roadmap-id: w-verify-mainjs-budget-1500 -->
+BODY
+)
+
+TITLE_V1='W-VERIFY V.1: Manual QA sign-off (production UX)'
+BODY_V1=$(cat <<BODY
+## Goal
+
+Manual QA per [W-VERIFY_V1_CHECKLIST.md](https://github.com/hellodk/champ/blob/master/docs/plans/W-VERIFY_V1_CHECKLIST.md).
+
+<!-- champ-roadmap-id: w-verify-manual-qa -->
+BODY
+)
+
+TITLE_337='Epic: Retire legacy main.js after Preact owns chat shell (#337)'
+BODY_337=$(cat <<BODY
+## Goal
+
+Complete [#337](https://github.com/hellodk/champ/issues/337) — delete legacy \`main.js\` chat shell.
+
+<!-- champ-roadmap-id: w-wv-mainjs-retirement -->
+BODY
+)
+
+(( APPLY )) && auth_header >/dev/null
+
+create_issue 'w-wv-merge-pr-592' "$TITLE_MERGE" "$BODY_MERGE"
+create_issue 'w-wv-mainjs-shell-bootstrap' "$TITLE_SHELL" "$BODY_SHELL"
+create_issue 'w-wv-postmessage-secrets' "$TITLE_W3" "$BODY_W3"
+create_issue 'w-verify-mainjs-budget-1500' "$TITLE_V2" "$BODY_V2"
+create_issue 'w-verify-manual-qa' "$TITLE_V1" "$BODY_V1"
+create_issue 'w-wv-mainjs-retirement' "$TITLE_337" "$BODY_337"
+
+if (( ! APPLY )); then
+  echo
+  echo "Dry run. Re-run with --apply to POST issues (requires GITHUB_TOKEN + jq for skip logic)."
+fi

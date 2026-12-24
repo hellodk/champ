@@ -33,8 +33,12 @@
   if (!window.ChampPanels?.renderMarkdown || !window.ChampPanels?.highlightPendingBlocks) {
     throw new Error('ChampPanels markdown bridge missing (load components.js first)');
   }
+  if (!window.ChampPanels?.el || !window.ChampPanels?.createSkillAutocomplete) {
+    throw new Error('ChampPanels shell helpers missing (load components.js first)');
+  }
   const renderMarkdown = window.ChampPanels.renderMarkdown;
   const highlightPendingBlocks = window.ChampPanels.highlightPendingBlocks;
+  const { el, codicon, iconButton } = window.ChampPanels;
 
   const state = {
     mode: 'agent',
@@ -323,6 +327,20 @@
   const attachChips = composerParts.attachChips;
   // Keep the imperative autocomplete dropdown outside the Preact-owned composer root.
   const skillDropdown = el('div', { class: 'skill-dropdown', hidden: 'true' });
+  const {
+    handleSkillInput,
+    renderSkillDropdown,
+    setSkillHighlight,
+    acceptSkillCompletion,
+    closeSkillDropdown,
+  } = window.ChampPanels.createSkillAutocomplete({
+    state,
+    getTextarea: () => textarea,
+    skillDropdown,
+    mountSkillDropdown: (container, props) =>
+      window.ChampPanels?.mountSkillDropdown?.(container, props),
+    postMessage: (m) => vscode.postMessage(m),
+  });
   const attachBtn = el('button', { class: 'attach-btn', title: 'Attach file (or paste/drop image)', 'aria-label': 'Attach file or paste image' });
   attachBtn.append(codicon('attach'));
   attachBtn.addEventListener('click', () => vscode.postMessage({ type: 'openFilePickerRequest' }));
@@ -723,83 +741,6 @@
     setStreaming(true);
   }
 
-  // -------------------------------------------------------------------
-  // Skill autocomplete (slash commands)
-  // -------------------------------------------------------------------
-
-  /**
-   * Called on every textarea input event. If the user has typed a /
-   * at the very beginning of the input (and hasn't typed a space yet),
-   * we send a skillAutocompleteRequest to the host. Otherwise we
-   * close any open dropdown.
-   */
-  function handleSkillInput() {
-    const value = textarea.value;
-    // Only trigger when the FIRST character is / and there's no space
-    // yet (i.e. we're still typing the command name).
-    const match = value.match(/^\/([A-Za-z][\w-]*)?$/);
-    if (!match) {
-      closeSkillDropdown();
-      return;
-    }
-    const prefix = match[1] || '';
-    state.lastSkillPrefix = prefix;
-    vscode.postMessage({ type: 'skillAutocompleteRequest', prefix });
-  }
-
-  function renderSkillDropdown(suggestions, prefix) {
-    // Ignore stale responses.
-    if (state.lastSkillPrefix !== prefix) return;
-    state.skillSuggestions = suggestions;
-    if (suggestions.length === 0) {
-      closeSkillDropdown();
-      return;
-    }
-    state.skillHighlight = 0;
-    window.ChampPanels?.mountSkillDropdown?.(skillDropdown, {
-      suggestions,
-      highlightedIndex: state.skillHighlight,
-      onHover: (idx) => setSkillHighlight(idx),
-      onSelect: (idx) => {
-        setSkillHighlight(idx);
-        acceptSkillCompletion();
-      },
-    });
-    skillDropdown.removeAttribute('hidden');
-  }
-
-  function setSkillHighlight(idx) {
-    if (state.skillSuggestions.length === 0) return;
-    const n = state.skillSuggestions.length;
-    state.skillHighlight = ((idx % n) + n) % n;
-    refreshHighlight();
-  }
-
-  function refreshHighlight() {
-    window.dispatchEvent(new CustomEvent('champ:skillHighlight', { detail: { index: state.skillHighlight } }));
-  }
-
-  function acceptSkillCompletion() {
-    const pick = state.skillSuggestions[state.skillHighlight];
-    if (!pick) return;
-    // Replace the in-progress /<prefix> with /<full-name> + a trailing
-    // space so the user can immediately type their argument.
-    textarea.value = `/${pick.name} `;
-    textarea.focus();
-    // Move the caret to end.
-    textarea.selectionStart = textarea.selectionEnd = textarea.value.length;
-    closeSkillDropdown();
-  }
-
-  function closeSkillDropdown() {
-    if (skillDropdown.hasAttribute('hidden') && state.skillSuggestions.length === 0) return;
-    state.skillSuggestions = [];
-    state.skillHighlight = -1;
-    state.lastSkillPrefix = null;
-    window.ChampPanels?.mountSkillDropdown?.(skillDropdown, { suggestions: [], highlightedIndex: -1 });
-    skillDropdown.setAttribute('hidden', 'true');
-  }
-
   function setStreaming(streaming) {
     state.streaming = streaming;
     updatePrimaryBtn();
@@ -955,60 +896,6 @@
     });
   }
   addModelDialogueHook.open = showAddModelDialogue;
-
-  // -------------------------------------------------------------------
-  // DOM helpers
-  // -------------------------------------------------------------------
-
-  function el(tag, attrs, children) {
-    const node = document.createElement(tag);
-    if (attrs) {
-      for (const [k, v] of Object.entries(attrs)) {
-        if (k === 'class') node.className = v;
-        else if (k === 'disabled' && v === 'true') node.setAttribute('disabled', 'disabled');
-        else if (v !== undefined) node.setAttribute(k, String(v));
-      }
-    }
-    if (children) {
-      for (const child of children) {
-        if (typeof child === 'string') node.appendChild(document.createTextNode(child));
-        else node.appendChild(child);
-      }
-    }
-    return node;
-  }
-
-  /** Create a codicon <i> element: codicon('copy') → <i class="codicon codicon-copy"></i> */
-  function codicon(name) {
-    return el('i', { class: `codicon codicon-${name}` });
-  }
-
-  function option(value, label) {
-    const o = document.createElement('option');
-    o.value = value;
-    o.textContent = label;
-    return o;
-  }
-
-  /**
-   * Build a header icon button. Uses a single character glyph rather
-   * than an SVG to keep the bundle tiny — VS Code's font already
-   * includes glyphs that look reasonable in any theme.
-   */
-  /**
-   * Build a header icon button. If glyph starts with 'codicon-', render
-   * as a codicon <i> element; otherwise use the glyph as text.
-   */
-  function iconButton(glyph, ariaLabel, onClick) {
-    const btn = el('button', { class: 'icon-btn', title: ariaLabel, 'aria-label': ariaLabel });
-    if (glyph && glyph.startsWith('codicon-')) {
-      btn.append(codicon(glyph.replace('codicon-', '')));
-    } else if (glyph) {
-      btn.append(document.createTextNode(glyph));
-    }
-    btn.addEventListener('click', onClick);
-    return btn;
-  }
 
   // ---------------------------------------------------------------------------
   // Phase 1 — Copy button on every code block (Feature 1)
