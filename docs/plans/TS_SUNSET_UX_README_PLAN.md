@@ -226,7 +226,7 @@ Production UX milestone #364 closed; **line-count and manual QA debt remains**.
 | 4 | [#526](https://github.com/hellodk/champ/issues/526) — Ratatui chat + approvals P0 | W-RAT T.2–T.3 | **Open** |
 | 5 | #526 — Ratatui sessions + models | W-RAT T.4 | **Open** |
 | 6 | #524 — README comparison + quickstart + tests | W-DOCS · [#528](https://github.com/hellodk/champ/issues/528) | **Merged** |
-| 7 | [#526](https://github.com/hellodk/champ/issues/526) / W-WV — `main.js` shrink + provider extraction | W-WV W.1 (W.2 done) | **Open** — `main.js` ~1850 lines; provider ~2086 lines; provider message routing remain |
+| 7 | [#526](https://github.com/hellodk/champ/issues/526) / W-WV — `main.js` shrink + provider extraction | W-WV W.1 (W.2 done) | **Open** — `main.js` ~1843 lines; `chat-view-provider.ts` ~1528 lines (`webview-message-router.ts`); optional further `main.js` message DOM |
 | 8 | W-VERIFY V.1 manual QA sign-off | W-VERIFY | **Open** |
 | 9 | `v2.23.x` — deprecation warnings | W-NPM Phase A | **Partial** — `postinstall` + `install.sh` notices shipped in v2.22.x; CHANGELOG sweep in v2.23 PR |
 | 10 | [#525](https://github.com/hellodk/champ/issues/525) — remove `ts_delegate`, Ink, npm CLI (`v3.0`) | W-INK + W-NPM Phase B | **Planned** |
