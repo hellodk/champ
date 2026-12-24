@@ -76,6 +76,11 @@ import {
   type ComposerPickersDeps,
   type ComposerPickersHandle,
 } from "./composer-mode-model-pickers";
+import {
+  renderMarkdown,
+  highlightPendingBlocks,
+  applyHighlightToBlock,
+} from "./markdown-render";
 
 function App(): JSX.Element {
   const isMemoryPanel = (
@@ -331,6 +336,9 @@ declare global {
       mountComposerModeModelPickers: (
         deps: ComposerPickersDeps,
       ) => ComposerPickersHandle;
+      renderMarkdown: typeof renderMarkdown;
+      highlightPendingBlocks: typeof highlightPendingBlocks;
+      applyHighlightToBlock: typeof applyHighlightToBlock;
       injectRunButtons: typeof injectRunButtons;
       handleTerminalChunk: typeof handleTerminalChunk;
     };
@@ -361,6 +369,9 @@ window.ChampPanels = Object.assign(window.ChampPanels ?? {}, {
   mountOperationalStatusPanel,
   createProviderStatusController,
   mountComposerModeModelPickers,
+  renderMarkdown,
+  highlightPendingBlocks,
+  applyHighlightToBlock,
   injectRunButtons,
   handleTerminalChunk,
 });

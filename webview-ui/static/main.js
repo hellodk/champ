@@ -30,6 +30,12 @@
   const vscode = window.vscode || acquireVsCodeApi();
   window.vscode = vscode;
 
+  if (!window.ChampPanels?.renderMarkdown || !window.ChampPanels?.highlightPendingBlocks) {
+    throw new Error('ChampPanels markdown bridge missing (load components.js first)');
+  }
+  const renderMarkdown = window.ChampPanels.renderMarkdown;
+  const highlightPendingBlocks = window.ChampPanels.highlightPendingBlocks;
+
   const state = {
     mode: 'agent',
     messages: /** @type {Array<{role: string, text: string, toolCalls?: Array<any>}>} */ ([]),
@@ -850,7 +856,7 @@
       if (role === 'assistant') {
         bodyEl.dataset.rawText = text;
         bodyEl.innerHTML = renderMarkdown(text);
-        bodyEl.querySelectorAll('code[data-lang]').forEach(applyHighlightToBlock);
+        highlightPendingBlocks(bodyEl);
       } else {
         bodyEl.textContent = text;
       }
@@ -1071,166 +1077,6 @@
     } else {
       messagesContainer.scrollTop = messagesContainer.scrollHeight;
     }
-  }
-
-  /**
-   * Lazy highlight.js loader (#110): the 1MB bundle is no longer parsed
-   * eagerly on every chat open. It loads on first need; highlights requested
-   * before it is ready are queued.
-   */
-  let hljsReady = typeof window.hljs !== 'undefined';
-  let hljsLoadStarted = false;
-  const hljsWaiters = [];
-
-  function ensureHljs(cb) {
-    if (hljsReady) { cb(); return; }
-    hljsWaiters.push(cb);
-    if (hljsLoadStarted) return;
-    hljsLoadStarted = true;
-    const src = window.__CHAMP_HLJS_SRC__;
-    if (!src) return; // no bundle available — leave code unhighlighted
-    const s = document.createElement('script');
-    s.src = src;
-    s.onload = () => {
-      hljsReady = true;
-      for (const w of hljsWaiters.splice(0)) w();
-    };
-    document.head.appendChild(s);
-  }
-
-  function highlightPendingBlocks(scopeEl) {
-    const blocks = scopeEl.querySelectorAll('code[data-lang]');
-    if (blocks.length === 0) return;
-    ensureHljs(() => {
-      blocks.forEach(applyHighlightToBlock);
-    });
-  }
-
-  /**
-   * Minimal markdown-to-HTML renderer. Handles the patterns LLMs
-   * most commonly produce: headings, code blocks, inline code,
-   * bold, italic, links, unordered/ordered lists, and paragraphs.
-   * Escapes HTML in text to prevent XSS.
-   */
-  function renderMarkdown(md) {
-    if (!md) return '';
-    // HTML-escape first, then apply markdown rules.
-    const esc = (s) => s
-      .replace(/&/g, '&amp;')
-      .replace(/</g, '&lt;')
-      .replace(/>/g, '&gt;');
-
-    // Extract fenced code blocks first so their content isn't touched
-    // by inline rules.
-    const codeBlocks = [];
-    let text = md.replace(/```([\w-]*)\n([\s\S]*?)```/g, (_, lang, code) => {
-      const idx = codeBlocks.length;
-      codeBlocks.push({ lang, code });
-      return `\x00CODE${idx}\x00`;
-    });
-
-    // Escape remaining HTML.
-    text = esc(text);
-
-    // Inline code (after escaping, so backticks are still literal).
-    text = text.replace(/`([^`\n]+)`/g, '<code class="inline-code">$1</code>');
-
-    // Bold + italic.
-    text = text.replace(/\*\*([^*\n]+)\*\*/g, '<strong>$1</strong>');
-    text = text.replace(/(^|[^*])\*([^*\n]+)\*/g, '$1<em>$2</em>');
-
-    // Links: [text](url)
-    text = text.replace(
-      /\[([^\]]+)\]\(([^)]+)\)/g,
-      '<a href="$2">$1</a>',
-    );
-
-    // Headings (ATX).
-    text = text.replace(/^######\s+(.+)$/gm, '<h6>$1</h6>');
-    text = text.replace(/^#####\s+(.+)$/gm, '<h5>$1</h5>');
-    text = text.replace(/^####\s+(.+)$/gm, '<h4>$1</h4>');
-    text = text.replace(/^###\s+(.+)$/gm, '<h3>$1</h3>');
-    text = text.replace(/^##\s+(.+)$/gm, '<h2>$1</h2>');
-    text = text.replace(/^#\s+(.+)$/gm, '<h1>$1</h1>');
-
-    // Lists: group consecutive - or * lines into <ul>, 1. lines into <ol>.
-    const lines = text.split('\n');
-    const out = [];
-    let listType = null;
-    let listBuffer = [];
-    const flushList = () => {
-      if (listBuffer.length > 0) {
-        const tag = listType === 'ul' ? 'ul' : 'ol';
-        out.push(`<${tag}>${listBuffer.map((i) => `<li>${i}</li>`).join('')}</${tag}>`);
-        listBuffer = [];
-        listType = null;
-      }
-    };
-    for (const line of lines) {
-      const ulMatch = line.match(/^\s*[-*]\s+(.+)$/);
-      const olMatch = line.match(/^\s*\d+\.\s+(.+)$/);
-      if (ulMatch) {
-        if (listType !== 'ul') flushList();
-        listType = 'ul';
-        listBuffer.push(ulMatch[1]);
-      } else if (olMatch) {
-        if (listType !== 'ol') flushList();
-        listType = 'ol';
-        listBuffer.push(olMatch[1]);
-      } else {
-        flushList();
-        out.push(line);
-      }
-    }
-    flushList();
-    text = out.join('\n');
-
-    // Paragraphs: split on double-newline, wrap non-block lines in <p>.
-    const blocks = text.split(/\n\n+/);
-    const htmlBlocks = blocks.map((b) => {
-      const trimmed = b.trim();
-      if (!trimmed) return '';
-      // Already a block-level element? pass through.
-      if (/^<(h\d|ul|ol|pre|blockquote|table|div)/.test(trimmed)) return trimmed;
-      // Otherwise wrap in <p>, converting single newlines to <br>.
-      return `<p>${trimmed.replace(/\n/g, '<br>')}</p>`;
-    });
-    text = htmlBlocks.join('\n');
-
-    // Restore code blocks with a copy button.
-    text = text.replace(/\x00CODE(\d+)\x00/g, (_, idx) => {
-      const { lang, code } = codeBlocks[parseInt(idx, 10)];
-      const langLabel = lang ? `<span class="code-lang-label">${esc(lang)}</span>` : '';
-      // data-lang and data-raw-code let applyHighlightToBlock work without
-      // re-parsing the escaped HTML.
-      const dataLang = lang ? ` data-lang="${esc(lang)}"` : '';
-      const dataRaw = ` data-raw-code="${esc(code).replace(/"/g, '&quot;')}"`;
-      return `<div class="code-block-wrapper">`
-        + `<div class="code-block-header">${langLabel}<button class="code-copy-btn">Copy</button></div>`
-        + `<pre class="code-block"><code class="lang-${esc(lang || 'text')}"${dataLang}${dataRaw}>${esc(code)}</code></pre>`
-        + `</div>`;
-    });
-
-    return text;
-  }
-
-  /**
-   * Apply highlight.js syntax colouring to a single <code> element.
-   * Safe to call when hljs is not yet loaded (CDN async) — in that case
-   * it's a no-op and the block stays plain-text.
-   *
-   * @param {HTMLElement} codeEl  The <code> element to highlight.
-   */
-  function applyHighlightToBlock(codeEl) {
-    const hljs = window.hljs;
-    if (!hljs) return;
-    if (codeEl.dataset.highlighted === 'true') return;
-    const lang = codeEl.dataset.lang || '';
-    if (!lang || !hljs.getLanguage(lang)) return;
-    const raw = codeEl.dataset.rawCode || codeEl.textContent || '';
-    const result = hljs.highlight(raw, { language: lang });
-    codeEl.innerHTML = result.value;
-    codeEl.dataset.highlighted = 'true';
   }
 
   /**

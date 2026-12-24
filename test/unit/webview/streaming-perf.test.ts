@@ -18,6 +18,10 @@ const PROVIDER = readFileSync(
   path.join(ROOT, "src/ui/chat-view-provider.ts"),
   "utf8",
 );
+const COMPONENTS_JS = readFileSync(
+  path.join(ROOT, "webview-ui/dist/components.js"),
+  "utf8",
+);
 
 describe("streaming render batching (#110)", () => {
   it("appendStreamDelta buffers and defers to the rAF scheduler", () => {
@@ -63,11 +67,10 @@ describe("lazy highlight.js (#110)", () => {
     expect(PROVIDER).toContain("__CHAMP_HLJS_SRC__");
   });
 
-  it("main.js loads hljs lazily on first need", () => {
-    expect(MAIN_JS).toContain("function ensureHljs");
-    expect(MAIN_JS).toContain("__CHAMP_HLJS_SRC__");
-    // Loader must create the script element dynamically, not at parse time
-    expect(MAIN_JS).toContain("document.createElement('script')");
+  it("components.js loads hljs lazily on first highlight need", () => {
+    expect(MAIN_JS).toContain("highlightPendingBlocks");
+    expect(COMPONENTS_JS).toContain("__CHAMP_HLJS_SRC__");
+    expect(COMPONENTS_JS).toContain('document.createElement("script")');
   });
 });
 
