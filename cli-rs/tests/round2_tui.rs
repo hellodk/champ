@@ -289,6 +289,10 @@ async fn scrollable_modals_and_searchable_model_picker() {
             id: format!("sess-{i:02}"),
             label: format!("sess-{i:02} · {i} msgs"),
             messages: i,
+            path: ws
+                .join(".champ")
+                .join("sessions")
+                .join(format!("sess-{i:02}.jsonl")),
         })
         .collect();
 
@@ -891,6 +895,10 @@ async fn modal_mouse_scroll_and_row_click_and_copy_mouse_commands() {
             id: format!("s-{i}"),
             label: format!("Session {i}"),
             messages: i + 1,
+            path: ws
+                .join(".champ")
+                .join("sessions")
+                .join(format!("s-{i}.jsonl")),
         })
         .collect();
     st.modal = OverlayModal::Sessions { cursor: 0 };
@@ -934,7 +942,15 @@ async fn modal_mouse_scroll_and_row_click_and_copy_mouse_commands() {
         &abort,
     );
     assert_eq!(st.modal, OverlayModal::None);
-    assert!(matches!(rx.try_recv().unwrap(), WorkerCmd::Slash(s) if s == format!("/session s-{row_idx}")));
+    assert!(matches!(
+        rx.try_recv().unwrap(),
+        WorkerCmd::ResumeSession { id, path }
+            if id == format!("s-{row_idx}")
+                && path == ws
+                    .join(".champ")
+                    .join("sessions")
+                    .join(format!("s-{row_idx}.jsonl"))
+    ));
 
     // Clicking a recorded tool card toggles expanded_tool
     st.tool_records.push(champ_cli_rs::tui::tool_cards::ToolRecord {

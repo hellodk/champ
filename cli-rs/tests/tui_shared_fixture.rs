@@ -217,6 +217,7 @@ async fn replay_fixture_file(path: &Path) {
 fn apply_ui_setup(st: &mut TuiState, setup: &UiSetup) {
     match setup.overlay.as_str() {
         "sessions" => {
+            let sessions_dir = st.workspace.join(".champ").join("sessions");
             st.available_sessions = setup
                 .sessions
                 .iter()
@@ -224,6 +225,7 @@ fn apply_ui_setup(st: &mut TuiState, setup: &UiSetup) {
                     id: r.id.clone(),
                     label: r.label.clone(),
                     messages: r.messages,
+                    path: sessions_dir.join(format!("{}.jsonl", r.id)),
                 })
                 .collect();
             st.modal = OverlayModal::Sessions {

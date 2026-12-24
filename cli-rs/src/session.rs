@@ -1,3 +1,4 @@
+use std::collections::HashSet;
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -120,6 +121,7 @@ pub fn list_sessions(workspace: &Path) -> Result<Vec<SessionSummary>, String> {
     };
 
     let mut summaries: Vec<SessionSummary> = Vec::new();
+    let mut seen_ids = HashSet::new();
     for entry in entries {
         let entry = match entry {
             Ok(e) => e,
@@ -130,16 +132,28 @@ pub fn list_sessions(workspace: &Path) -> Result<Vec<SessionSummary>, String> {
         if !is_jsonl {
             continue;
         }
+        let Some(id) = path.file_stem().and_then(|s| s.to_str()) else {
+            continue;
+        };
+        if !is_valid_session_id(id) {
+            continue;
+        }
+        let Ok(metadata) = fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if !metadata.file_type().is_file() {
+            continue;
+        }
         let raw = match fs::read_to_string(&path) {
             Ok(s) => s,
             Err(_) => continue,
         };
         let parsed = parse_log(&raw);
-        let Some(id) = parsed.id else {
+        if parsed.id.as_deref() != Some(id) || !seen_ids.insert(id.to_string()) {
             continue;
-        };
+        }
         summaries.push(SessionSummary {
-            id,
+            id: id.to_string(),
             model: parsed.model,
             messages: parsed.messages,
             checkpoints: parsed.checkpoints,
@@ -215,27 +229,35 @@ pub fn load_session_replay(
     workspace: &Path,
     session_id: &str,
 ) -> Result<SessionReplay, String> {
-    let messages = load_session_messages(workspace, session_id)?;
-    let resume_system = load_checkpoint_resume_system(workspace, session_id)?;
+    let Some(path) = resolve_session_path(workspace, session_id)? else {
+        return Ok(SessionReplay {
+            messages: Vec::new(),
+            resume_system: None,
+        });
+    };
+    load_session_replay_from_path(workspace, session_id, &path)
+}
+
+/// Load a session from the exact path associated with a validated session row.
+pub fn load_session_replay_from_path(
+    workspace: &Path,
+    session_id: &str,
+    path: &Path,
+) -> Result<SessionReplay, String> {
+    let messages = load_session_messages_from_path(workspace, session_id, path)?;
+    let resume_system = load_checkpoint_resume_system_from_path(workspace, session_id, path)?;
     Ok(SessionReplay {
         messages,
         resume_system,
     })
 }
 
-fn load_checkpoint_resume_system(
+fn load_checkpoint_resume_system_from_path(
     workspace: &Path,
     session_id: &str,
+    path: &Path,
 ) -> Result<Option<String>, String> {
-    if !is_valid_session_id(session_id) {
-        return Err(format!("invalid session id: {session_id}"));
-    }
-    let path = sessions_dir(workspace).join(format!("{session_id}.jsonl"));
-    let raw = match fs::read_to_string(&path) {
-        Ok(s) => s,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(e) => return Err(format!("failed to read {}: {e}", path.display())),
-    };
+    let raw = read_validated_session_file(workspace, session_id, path)?;
     let mut message_count = 0usize;
     let mut checkpoint: Option<(usize, String, Option<String>)> = None;
     for line in raw.lines() {
@@ -303,15 +325,19 @@ pub fn load_session_messages(
     workspace: &Path,
     session_id: &str,
 ) -> Result<Vec<Value>, String> {
-    if !is_valid_session_id(session_id) {
-        return Err(format!("invalid session id: {session_id}"));
-    }
-    let path = sessions_dir(workspace).join(format!("{session_id}.jsonl"));
-    let raw = match fs::read_to_string(&path) {
-        Ok(s) => s,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
-        Err(e) => return Err(format!("failed to read {}: {e}", path.display())),
+    let Some(path) = resolve_session_path(workspace, session_id)? else {
+        return Ok(Vec::new());
     };
+    load_session_messages_from_path(workspace, session_id, &path)
+}
+
+/// Load messages from the exact path associated with a validated session row.
+pub fn load_session_messages_from_path(
+    workspace: &Path,
+    session_id: &str,
+    path: &Path,
+) -> Result<Vec<Value>, String> {
+    let raw = read_validated_session_file(workspace, session_id, path)?;
     let mut all_messages: Vec<Value> = Vec::new();
     let mut checkpoint_up_to: Option<usize> = None;
     for line in raw.lines() {
@@ -376,6 +402,60 @@ pub fn load_session_messages(
         }
     }
     Ok(normalize_tool_call_boundaries(&all_messages[start..]))
+}
+
+fn resolve_session_path(workspace: &Path, session_id: &str) -> Result<Option<PathBuf>, String> {
+    if !is_valid_session_id(session_id) {
+        return Err(format!("invalid session id: {session_id}"));
+    }
+    let path = sessions_dir(workspace).join(format!("{session_id}.jsonl"));
+    match fs::symlink_metadata(&path) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(format!("failed to inspect {}: {e}", path.display())),
+        Ok(_) => {
+            let _ = read_validated_session_file(workspace, session_id, &path)?;
+            Ok(Some(path))
+        }
+    }
+}
+
+fn read_validated_session_file(
+    workspace: &Path,
+    session_id: &str,
+    path: &Path,
+) -> Result<String, String> {
+    if !is_valid_session_id(session_id) {
+        return Err(format!("invalid session id: {session_id}"));
+    }
+    let dir = sessions_dir(workspace);
+    let filename_id = path.file_stem().and_then(|s| s.to_str());
+    if path.parent() != Some(dir.as_path())
+        || path.extension().and_then(|s| s.to_str()) != Some("jsonl")
+        || filename_id != Some(session_id)
+    {
+        return Err(format!(
+            "session path does not match session id: {}",
+            path.display()
+        ));
+    }
+    let metadata = fs::symlink_metadata(path)
+        .map_err(|e| format!("failed to inspect {}: {e}", path.display()))?;
+    if !metadata.file_type().is_file() {
+        return Err(format!(
+            "session path is not a regular file: {}",
+            path.display()
+        ));
+    }
+    let raw =
+        fs::read_to_string(path).map_err(|e| format!("failed to read {}: {e}", path.display()))?;
+    let header_id = parse_log(&raw).id;
+    if header_id.as_deref() != Some(session_id) {
+        return Err(format!(
+            "session header id does not match filename: {}",
+            path.display()
+        ));
+    }
+    Ok(raw)
 }
 
 fn normalize_tool_call_boundaries(msgs: &[Value]) -> Vec<Value> {
@@ -659,8 +739,19 @@ pub fn delete_session(workspace: &Path, session_id: &str) -> Result<(), String> 
     if !is_valid_session_id(session_id) {
         return Err(format!("invalid session id: {session_id}"));
     }
-    let path = sessions_dir(workspace).join(format!("{session_id}.jsonl"));
-    fs::remove_file(&path).map_err(|e| format!("delete session: {e}"))
+    let path = resolve_session_path(workspace, session_id)?
+        .ok_or_else(|| format!("session not found: {session_id}"))?;
+    delete_session_from_path(workspace, session_id, &path)
+}
+
+/// Delete the exact validated file associated with a selected session row.
+pub fn delete_session_from_path(
+    workspace: &Path,
+    session_id: &str,
+    path: &Path,
+) -> Result<(), String> {
+    let _ = read_validated_session_file(workspace, session_id, path)?;
+    fs::remove_file(path).map_err(|e| format!("delete session: {e}"))
 }
 
 pub fn prune_empty_sessions(workspace: &Path) -> Result<String, String> {
@@ -742,6 +833,126 @@ mod tests {
         fs::write(dir.join("bad.jsonl"), "{not json\n").unwrap();
         let sessions = list_sessions(&ws).unwrap();
         assert!(sessions.is_empty());
+        let _ = fs::remove_dir_all(&ws);
+    }
+
+    #[test]
+    fn session_identity_mismatch_duplicate_and_selected_row_resume_use_validated_path() {
+        let ws = tmp_ws("identity-mismatch");
+        let dir = sessions_dir(&ws);
+        fs::write(
+            dir.join("alpha.jsonl"),
+            concat!(
+                "{\"kind\":\"header\",\"id\":\"beta\"}\n",
+                "{\"kind\":\"messages\",\"messages\":[{\"role\":\"user\",\"content\":\"wrong file\"}]}\n",
+            ),
+        )
+        .unwrap();
+        fs::write(
+            dir.join("beta.jsonl"),
+            concat!(
+                "{\"kind\":\"header\",\"id\":\"beta\"}\n",
+                "{\"kind\":\"messages\",\"messages\":[{\"role\":\"user\",\"content\":\"right file\"}]}\n",
+            ),
+        )
+        .unwrap();
+
+        let sessions = list_sessions(&ws).unwrap();
+        assert_eq!(sessions.len(), 1);
+        assert_eq!(sessions[0].id, "beta");
+        assert_eq!(sessions[0].path, dir.join("beta.jsonl"));
+        assert_eq!(
+            load_session_messages(&ws, &sessions[0].id).unwrap()[0]["content"],
+            "right file"
+        );
+        let replay =
+            load_session_replay_from_path(&ws, &sessions[0].id, &sessions[0].path).unwrap();
+        assert_eq!(replay.messages[0]["content"], "right file");
+
+        let _ = fs::remove_dir_all(&ws);
+    }
+
+    #[test]
+    fn session_identity_skips_missing_and_invalid_headers() {
+        let ws = tmp_ws("identity-invalid");
+        let dir = sessions_dir(&ws);
+        fs::write(dir.join("missing.jsonl"), "{\"kind\":\"messages\"}\n").unwrap();
+        fs::write(
+            dir.join("invalid.jsonl"),
+            "{\"kind\":\"header\",\"id\":\"../outside\"}\n",
+        )
+        .unwrap();
+
+        assert!(list_sessions(&ws).unwrap().is_empty());
+        let _ = fs::remove_dir_all(&ws);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn session_identity_skips_symlinked_session_files() {
+        let ws = tmp_ws("identity-symlink");
+        let dir = sessions_dir(&ws);
+        let target = dir.join("target.txt");
+        let link = dir.join("linked.jsonl");
+        fs::write(&target, "{\"kind\":\"header\",\"id\":\"linked\"}\n").unwrap();
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+
+        assert!(list_sessions(&ws).unwrap().is_empty());
+        assert!(load_session_messages(&ws, "linked").is_err());
+        assert!(link.exists());
+
+        let _ = fs::remove_dir_all(&ws);
+    }
+
+    #[test]
+    fn session_identity_resume_rejects_mismatched_selected_file() {
+        let ws = tmp_ws("identity-resume");
+        let dir = sessions_dir(&ws);
+        fs::write(
+            dir.join("alpha.jsonl"),
+            concat!(
+                "{\"kind\":\"header\",\"id\":\"beta\"}\n",
+                "{\"kind\":\"messages\",\"messages\":[{\"role\":\"user\",\"content\":\"wrong file\"}]}\n",
+            ),
+        )
+        .unwrap();
+        fs::write(dir.join("beta.jsonl"), "{\"kind\":\"header\",\"id\":\"beta\"}\n").unwrap();
+
+        let error = load_session_messages(&ws, "alpha").unwrap_err();
+        assert!(error.contains("does not match"));
+        assert_eq!(
+            load_session_messages(&ws, "beta").unwrap(),
+            Vec::<Value>::new()
+        );
+
+        let _ = fs::remove_dir_all(&ws);
+    }
+
+    #[test]
+    fn session_identity_delete_rejects_mismatched_selected_file() {
+        let ws = tmp_ws("identity-delete");
+        let dir = sessions_dir(&ws);
+        fs::write(dir.join("alpha.jsonl"), "{\"kind\":\"header\",\"id\":\"beta\"}\n").unwrap();
+
+        let error = delete_session(&ws, "alpha").unwrap_err();
+        assert!(error.contains("does not match"));
+        assert!(dir.join("alpha.jsonl").exists());
+
+        let _ = fs::remove_dir_all(&ws);
+    }
+
+    #[test]
+    fn session_identity_selected_row_delete_uses_its_validated_path() {
+        let ws = tmp_ws("identity-selected-delete");
+        let dir = sessions_dir(&ws);
+        fs::write(dir.join("alpha.jsonl"), "{\"kind\":\"header\",\"id\":\"beta\"}\n").unwrap();
+        fs::write(dir.join("beta.jsonl"), "{\"kind\":\"header\",\"id\":\"beta\"}\n").unwrap();
+        let row = list_sessions(&ws).unwrap().remove(0);
+
+        delete_session_from_path(&ws, &row.id, &row.path).unwrap();
+
+        assert!(!row.path.exists());
+        assert!(dir.join("alpha.jsonl").exists());
         let _ = fs::remove_dir_all(&ws);
     }
 

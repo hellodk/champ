@@ -273,6 +273,7 @@ pub enum OverlayModal {
     Settings { cursor: usize },
     Integrations,
     Sessions { cursor: usize },
+    ConfirmSessionDelete { cursor: usize, row: SessionRow },
     Jobs { cursor: usize },
     Plan,
     Details,
@@ -430,11 +431,12 @@ pub fn capability_tags(caps: &crate::agent::providers::ModelCapabilities) -> Vec
     tags
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SessionRow {
     pub id: String,
     pub label: String,
     pub messages: usize,
+    pub path: PathBuf,
 }
 
 #[derive(Debug)]
@@ -553,6 +555,10 @@ pub struct OnboardProbeSnapshot {
 pub enum WorkerCmd {
     Prompt(String),
     Slash(String),
+    ResumeSession {
+        id: String,
+        path: PathBuf,
+    },
     Shell(String),
     SyncIntegrations,
     RunSetup,
@@ -957,6 +963,7 @@ impl TuiState {
                 label: format!("{} · {} msgs", truncate_chars(&s.id, 12), s.messages),
                 id: s.id,
                 messages: s.messages,
+                path: s.path,
             })
             .collect();
         let loaded_skills = crate::skills::load_cli_skills(workspace, false, None);
@@ -1384,6 +1391,7 @@ impl TuiState {
                 label: format!("{} · {} msgs", truncate_chars(&s.id, 12), s.messages),
                 id: s.id,
                 messages: s.messages,
+                path: s.path,
             })
             .collect();
     }
