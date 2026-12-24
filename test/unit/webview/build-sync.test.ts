@@ -98,7 +98,7 @@ describe("webview source/build parity and ownership", () => {
       path.join(ROOT, "webview-ui/static/main.js"),
       "utf8",
     );
-    expect(mainJs).toContain("window.ChampPanels.renderMarkdown");
+    expect(mainJs).toContain("window.ChampPanels?.renderMarkdown");
     expect(mainJs).not.toContain("function renderMarkdown");
 
     const componentsJs = readFileSync(
@@ -181,9 +181,7 @@ describe("webview source/build parity and ownership", () => {
       path.join(ROOT, "webview-ui/static/main.js"),
       "utf8",
     );
-    expect(mainJs).toContain(
-      "window.ChampPanels?.mountComposerModeModelPickers",
-    );
+    expect(mainJs).toContain("mountChatInputArea");
     expect(mainJs).not.toContain("function renderModeList");
     expect(mainJs).not.toContain("function renderModelList");
 
@@ -200,7 +198,7 @@ describe("webview source/build parity and ownership", () => {
       path.join(ROOT, "webview-ui/static/main.js"),
       "utf8",
     );
-    expect(mainJs).toContain("window.ChampPanels?.mountOperationalStatusPanel");
+    expect(mainJs).toContain("mountChatInputArea");
     expect(mainJs).toContain(
       "window.ChampPanels?.createProviderStatusController",
     );
@@ -220,9 +218,7 @@ describe("webview source/build parity and ownership", () => {
       path.join(ROOT, "webview-ui/static/main.js"),
       "utf8",
     );
-    expect(mainJs).toContain("window.ChampPanels?.mountWorkflowStripPanel");
-    expect(mainJs).toContain("window.ChampPanels?.mountMetricsFooter");
-    expect(mainJs).toContain("window.ChampPanels?.mountSessionTokenCounter");
+    expect(mainJs).toContain("mountChatInputArea");
     expect(mainJs).not.toContain("function renderWorkflowStrip");
     expect(mainJs).not.toContain("function renderMetrics");
     expect(mainJs).not.toContain("function renderSessionTokenCounter");
@@ -258,7 +254,7 @@ describe("webview source/build parity and ownership", () => {
       path.join(ROOT, "webview-ui/static/main.js"),
       "utf8",
     );
-    expect(mainJs).toContain("window.ChampPanels?.mountSessionTabBar");
+    expect(mainJs).toContain("mountChatSessionTabBar");
     expect(mainJs).not.toContain("function renderSessionList");
 
     const componentsJs = readFileSync(
@@ -295,8 +291,8 @@ describe("webview source/build parity and ownership", () => {
       path.join(ROOT, "webview-ui/static/main.js"),
       "utf8",
     );
-    expect(mainJs).toContain("const { el }");
-    expect(mainJs).toContain("createSkillAutocomplete");
+    expect(mainJs).toContain("mountChatInputArea");
+    expect(mainJs).not.toContain("createSkillAutocomplete");
     expect(mainJs).not.toContain("function handleSkillInput(");
     expect(mainJs).not.toContain("function el(tag");
 
@@ -354,7 +350,6 @@ describe("webview source/build parity and ownership", () => {
       "utf8",
     );
     expect(mainJs).toContain("bindComposerTextarea");
-    expect(mainJs).toContain("createAtHintPopover");
     expect(mainJs).toContain("createTourHintController");
     expect(mainJs).toContain("createMessageCodeCopy");
     expect(mainJs).not.toContain("textarea.addEventListener('keydown'");
@@ -369,5 +364,24 @@ describe("webview source/build parity and ownership", () => {
     expect(componentsJs).toContain("createAtHintPopover");
     expect(componentsJs).toContain("createTourHintController");
     expect(componentsJs).toContain("createMessageCodeCopy");
+  });
+
+  it("delegates input area layout and session tab bar from main.js to ChampPanels", () => {
+    const mainJs = readFileSync(
+      path.join(ROOT, "webview-ui/static/main.js"),
+      "utf8",
+    );
+    expect(mainJs).toContain("mountChatInputArea");
+    expect(mainJs).toContain("mountChatSessionTabBar");
+    expect(mainJs).toContain("createAddModelDialogueController");
+    expect(mainJs).toContain("bindComposerPrimaryButton");
+    expect(mainJs).not.toContain("class: 'bottom-bar'");
+
+    const componentsJs = readFileSync(
+      path.join(ROOT, "webview-ui/dist/components.js"),
+      "utf8",
+    );
+    expect(componentsJs).toContain("mountChatInputArea");
+    expect(componentsJs).toContain("mountChatSessionTabBar");
   });
 });

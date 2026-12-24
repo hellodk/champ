@@ -9,7 +9,7 @@
 | Chat + tool cards | `chat.tsx`, `tool-activity-card.tsx`, `transcript-line.tsx` | `tool_cards.rs`, `render.rs`, `worker.rs` | **Partial** — shared `worker-toolcards-v1.json` + `tool-family-labels-v1.json` (T.4) |
 | Approvals | `approval.tsx` | `approval_ui.rs`, `components/diff_view.rs` | **Partial** — REPL + modal; rich diff/policy per T.3 |
 | Sessions | (chat-controller, secondary) | `state.rs`, `events.rs` | **Partial** — `worker-sessions-v1.json` overlay fixture + `round2_*` |
-| Models / route | `models.tsx` | provider display in TUI state | **Partial** |
+| Models / route | `models.tsx` | provider display in TUI state | **Partial** — `worker-models-v1.json` shared fixture |
 | Settings (behavior) | `settings.tsx` | onboarding/settings panes | **Partial** — see `round3_onboarding.rs` |
 | Onboarding | `onboarding.tsx` | `round3_onboarding.rs`, `tui_app.rs` | **Largely covered** |
 

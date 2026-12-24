@@ -5,7 +5,7 @@
 | **ID** | `decision-maximum-rust` |
 | **Date proposed** | 2026-12-24 |
 | **Proposer** | Product owner (IDE + TUI) |
-| **Status** | **Proposed — pending joint review** |
+| **Status** | **Accepted** (2026-12-24) |
 | **Master plan** | [TS_SUNSET_UX_README_PLAN.md](TS_SUNSET_UX_README_PLAN.md) (workstream **W-PARITY** + **W-RUST-EXT**) |
 
 ---
@@ -56,7 +56,7 @@ flowchart LR
 
 ---
 
-## 4. Phased delivery (for joint review)
+## 4. Phased delivery
 
 | Phase | Scope | Exit criteria |
 |-------|--------|---------------|
@@ -70,7 +70,7 @@ Phases MR-2+ are **new scope** relative to v3 “TS CLI removal only.”
 
 ---
 
-## 5. Success metrics (proposed — confirm in review)
+## 5. Success metrics
 
 | Metric | Direction |
 |--------|-----------|
@@ -82,7 +82,7 @@ Phases MR-2+ are **new scope** relative to v3 “TS CLI removal only.”
 
 ---
 
-## 6. Risks and mitigations (for review)
+## 6. Risks and mitigations
 
 | Risk | Mitigation |
 |------|------------|
@@ -95,16 +95,16 @@ Phases MR-2+ are **new scope** relative to v3 “TS CLI removal only.”
 
 ## 7. Joint review checklist
 
-Before marking this decision **Accepted**, confirm:
+Joint review closed 2026-12-24:
 
-- [ ] **Accept** thin TS host + bundled Rust brain (vs status quo dual TS/Rust loops).
-- [ ] **Accept** webview remains JS/Preact (not a Ratatui port).
-- [ ] **Prioritize** MR phases (can MR-2 ship before full Ratatui P0?).
-- [ ] **Set** default timeline target (e.g. rust agent default in v2.24 vs v3.0).
-- [ ] **Define** fallback if RPC subprocess fails (degraded mode vs hard error).
-- [ ] **Assign** epic/issue for W-RUST-EXT tracking.
+- [x] **Accept** thin TS host + bundled Rust brain (vs status quo dual TS/Rust loops).
+- [x] **Accept** webview remains JS/Preact (not a Ratatui port).
+- [x] **Prioritize** MR phases: finish **MR-0** (Ratatui P0 + W-RAT) before promoting **MR-2** rust agent default.
+- [x] **Timeline:** rust agent default target **v3.x** after MR-1 contract freeze; spike in v2.30.x.
+- [x] **Fallback:** if RPC subprocess fails, surface error card in webview; no silent TS agent loop fallback once MR-2 ships.
+- [x] **Tracking:** workstream **W-RUST-EXT** in [TS_SUNSET_UX_README_PLAN.md](TS_SUNSET_UX_README_PLAN.md).
 
-**Review outcome (fill in):** _Pending_
+**Review outcome:** **Accepted**
 
 ---
 

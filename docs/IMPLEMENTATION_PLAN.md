@@ -97,7 +97,7 @@ the items whose acceptance criteria, CI checks, and manual QA (§5) are satisfie
 | **W-DOCS** — README | #524: category comparison table, 3-step quickstart, migration table, `USER_GUIDE` CLI↔IDE matrix | `docs/INSTALL.md` lockstep when v2.23 deprecation ships |
 | **W-INK / W-NPM** | Install warns; `CHAMP_INSTALL_TS=1` opt-in | Phase A **v2.23.x** warnings; Phase B **v3.0.0** removal (#525) |
 | **W-VERIFY** | Automated gates above | Manual terminal QA matrix (plan §8 V.1) before closing #526 |
-| **W-PARITY** / **W-RUST-EXT** | `USER_GUIDE` CLI↔IDE matrix | **Proposed (G4):** RPC contract (P.2), extension delegates to `champ --rpc` (P.3/E.2); epic TBD after joint review of DECISION_MAXIMUM_RUST §7 |
+| **W-PARITY** / **W-RUST-EXT** | `USER_GUIDE` CLI↔IDE matrix | **Accepted (G4):** RPC contract (P.2), extension delegates to `champ --rpc` (P.3/E.2); after MR-0 / W-RAT P0 — see [DECISION_MAXIMUM_RUST.md](plans/DECISION_MAXIMUM_RUST.md) |
 
 ### 4.3 Recent merge record
 

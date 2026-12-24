@@ -101,7 +101,10 @@ import {
 } from "./chat-extension-message-listener";
 import { el, codicon, option, iconButton } from "./dom-helpers";
 import { createSkillAutocomplete } from "./chat-skill-autocomplete";
-import { createComposerInputController } from "./chat-composer-input";
+import {
+  bindComposerPrimaryButton,
+  createComposerInputController,
+} from "./chat-composer-input";
 import {
   mountChatShellHeader,
   type ChatShellHeaderHandle,
@@ -122,6 +125,9 @@ import { createAtHintPopover } from "./chat-at-hint";
 import { createTourHintController } from "./chat-tour-hint";
 import { bindComposerTextarea } from "./chat-composer-textarea-bindings";
 import { createMessageCodeCopy } from "./chat-code-copy";
+import { createAddModelDialogueController } from "./chat-add-model-dialogue";
+import { mountChatSessionTabBar } from "./chat-session-tab-mount";
+import { mountChatInputArea } from "./chat-input-area-mount";
 
 function App(): JSX.Element {
   const isMemoryPanel = (
@@ -407,6 +413,10 @@ declare global {
       createTourHintController: typeof createTourHintController;
       bindComposerTextarea: typeof bindComposerTextarea;
       createMessageCodeCopy: typeof createMessageCodeCopy;
+      createAddModelDialogueController: typeof createAddModelDialogueController;
+      mountChatSessionTabBar: typeof mountChatSessionTabBar;
+      mountChatInputArea: typeof mountChatInputArea;
+      bindComposerPrimaryButton: typeof bindComposerPrimaryButton;
     };
   }
 }
@@ -461,6 +471,10 @@ window.ChampPanels = Object.assign(window.ChampPanels ?? {}, {
   createTourHintController,
   bindComposerTextarea,
   createMessageCodeCopy,
+  createAddModelDialogueController,
+  mountChatSessionTabBar,
+  mountChatInputArea,
+  bindComposerPrimaryButton,
 });
 
 export type {

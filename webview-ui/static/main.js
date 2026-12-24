@@ -1,77 +1,38 @@
 /*
  * Champ chat UI — vanilla JS webview entry point.
  *
- * Layout (Chat UI v2 — Phase A):
- *
- *   ┌──────────────────────────────────────────┐
- *   │ Top header                               │
- *   │   Champ                       [+] [⚙] [?]│
- *   │   <provider:model> indicator             │
- *   ├──────────────────────────────────────────┤
- *   │ Messages                                 │
- *   │  ...                                     │
- *   ├──────────────────────────────────────────┤
- *   │ Input area                               │
- *   │  [skill autocomplete dropdown]           │
- *   │  textarea                                │
- *   │  ── bottom bar ──                        │
- *   │  [Mode ▾] [Model ▾]        [Cancel][Send]│
- *   └──────────────────────────────────────────┘
- *
- * Handles message routing between the host and the DOM. Intentionally
- * framework-free to keep the bundle tiny and avoid a webview build
- * step.
+ * Thin bootstrap: acquire vscode API, mount ChampPanels layout, wire stream listener.
  */
 (function () {
   'use strict';
 
-  // VS Code webview API handle — acquired once in the host HTML bootstrap
-  // (or here in standalone harnesses) and shared via window.vscode.
   const vscode = window.vscode || acquireVsCodeApi();
   window.vscode = vscode;
 
   if (!window.ChampPanels?.renderMarkdown || !window.ChampPanels?.highlightPendingBlocks) {
     throw new Error('ChampPanels markdown bridge missing (load components.js first)');
   }
-  if (!window.ChampPanels?.el || !window.ChampPanels?.createSkillAutocomplete || !window.ChampPanels?.mountChatShellHeader) {
+  if (!window.ChampPanels?.mountChatShellHeader) {
     throw new Error('ChampPanels shell helpers missing (load components.js first)');
   }
-  const renderMarkdown = window.ChampPanels.renderMarkdown;
-  const highlightPendingBlocks = window.ChampPanels.highlightPendingBlocks;
-  const { el } = window.ChampPanels;
-
   const state = {
     mode: 'agent',
     messages: /** @type {Array<{role: string, text: string, toolCalls?: Array<any>}>} */ ([]),
     streaming: false,
     streamingHasText: false,
     currentAssistantMessage: /** @type {HTMLElement|null} */ (null),
-    /** Reasoning content accumulated for the current assistant response. */
     reasoningContent: '',
-    /** True while the model is emitting chain-of-thought. */
     isThinking: false,
-    /** True once any reasoning has been emitted this stream. */
     hasThinking: false,
-    /** Reference to the current collapsible thinking block element (if any). */
     thinkingBlock: /** @type {HTMLElement|null} */ (null),
-    /** Messages typed while a response is in-flight; sent in order after stream ends. */
     messageQueue: /** @type {string[]} */ ([]),
-    /** Sent message history for up/down arrow navigation (terminal-style). */
     inputHistory: /** @type {string[]} */ ([]),
-    /** Current position in inputHistory when navigating. -1 = not navigating. */
     historyIndex: -1,
-    /** Draft saved when the user starts navigating history. */
     historyDraft: '',
-    /** Active session ID, used to persist per-session input history. */
     activeSessionId: null,
-    /** @type {Array<{name: string, description: string}>} */
     skillSuggestions: [],
-    /** Index of the highlighted dropdown row, -1 when closed. */
     skillHighlight: -1,
-    /** Last prefix we asked the host for, used to ignore stale responses. */
     lastSkillPrefix: null,
-    /** Last providerStatus we received — used to render the header indicator
-     *  and the bottom-bar model dropdown. */
     providerStatus: {
       state: 'loading',
       providerName: undefined,
@@ -79,20 +40,14 @@
       errorMessage: undefined,
       available: /** @type {Array<{providerName: string, modelName: string, label: string, unavailable?: string}>} */ ([]),
     },
-    /** Whether YOLO mode (skip approval prompts) is enabled. */
     yoloMode: false,
-    /** Whether inline autocomplete is enabled. */
     autocompleteEnabled: true,
-    /** Running token count for the current chat session. */
     sessionInputTokens: 0,
     sessionOutputTokens: 0,
     estimatedCostUsd: 0,
-    /** Unified operational status snapshot pushed by the extension host. */
     operationalStatus: null,
     operationalDetailsOpen: false,
   };
-
-  const addModelDialogueHook = { open: () => {} };
 
   const root = document.getElementById('app');
 
@@ -112,24 +67,15 @@
       window.ChampPanels?.mountSettingsPanel?.(container, props),
   });
 
-  // -------------------------------------------------------------------
-  // DOM construction — tab bar (browser-style session tabs)
-  // -------------------------------------------------------------------
+  let renderEmptyState = () => {};
+  const addModelDialogueHook = { open: () => {} };
 
-  const tabBar = el('div', { class: 'tab-bar' });
-  const sessionChromeHost = el('div', { class: 'session-chrome-host' });
-  const sessionChrome = window.ChampPanels?.mountSessionTabBar?.(sessionChromeHost, {
-    onSwitchSession: (sessionId) =>
-      vscode.postMessage({ type: 'switchSessionRequest', sessionId }),
-    onDeleteSession: (sessionId) =>
-      vscode.postMessage({ type: 'deleteSessionRequest', sessionId }),
-    onNewSession: () => vscode.postMessage({ type: 'newSessionRequest' }),
-    onRestoreDeleted: (label) =>
-      vscode.postMessage({ type: 'newSessionRequest', label }),
+  const { tabBar, sessionChrome } = window.ChampPanels.mountChatSessionTabBar({
+    postMessage: (m) => vscode.postMessage(m),
+    mountSessionTabBar: (container, callbacks) =>
+      window.ChampPanels.mountSessionTabBar(container, callbacks),
+    setOpenSessionOverflowMenu,
   });
-  if (!sessionChrome) throw new Error('Champ Preact SessionTabBar failed to mount');
-  setOpenSessionOverflowMenu(() => sessionChrome.openSessionMenu());
-  tabBar.append(sessionChromeHost);
 
   const {
     messagesContainer,
@@ -156,10 +102,92 @@
       window.ChampPanels?.mountActivityLogPanel?.(container),
   });
 
+  const fileAttachments = window.ChampPanels.createChatFileAttachments({
+    postMessage: (m) => vscode.postMessage(m),
+  });
+
+  /** @type {import('../src/composer-mode-model-pickers').ComposerPickersHandle | null} */
+  let composerPickers = null;
+
+  const inputMount = window.ChampPanels.mountChatInputArea({
+    state,
+    postMessage: (m) => vscode.postMessage(m),
+    modelChip,
+    onAddLocalModel: () => addModelDialogueHook.open(),
+    onAfterModeChange: () => { if (state.messages.length === 0) renderEmptyState(); },
+    fileAttachments,
+    mountChatComposer: (container, props) =>
+      window.ChampPanels.mountChatComposer(container, props),
+    mountSkillDropdown: (container, props) =>
+      window.ChampPanels.mountSkillDropdown(container, props),
+  });
+  composerPickers = inputMount.composerPickers;
+  Object.assign(
+    addModelDialogueHook,
+    window.ChampPanels.createAddModelDialogueController({
+      mountAddModelDialogue: (container, props) =>
+        window.ChampPanels?.mountAddModelDialogue?.(container, props),
+      setPickerLabelsAfterSave: (model) =>
+        composerPickers.setPickerLabelsAfterSave(model),
+    }),
+  );
+
+  const {
+    inputArea,
+    textarea,
+    skillDropdown,
+    primaryBtn,
+    queueBadge,
+    metricsFooter,
+    workflowStrip,
+    operationalPanel,
+    workflowStripHost,
+    opStatusHost,
+    handleSkillInput,
+    renderSkillDropdown,
+    setSkillHighlight,
+    acceptSkillCompletion,
+    closeSkillDropdown,
+    showAtHint,
+    hideAtHint,
+    bindTextareaPaste,
+    syncSessionTokenCounter,
+  } = inputMount;
+
+  root.append(
+    header,
+    opStatusHost,
+    tabBar,
+    actionBar,
+    mcpPanel,
+    activityLogHost,
+    workflowStripHost,
+    settingsPanel,
+    messagesWrapper,
+    inputArea,
+  );
+
+  const { showTourHintIfNeeded } = window.ChampPanels.createTourHintController({
+    messagesContainer,
+  });
+
+  const providerStatusChrome = window.ChampPanels?.createProviderStatusController?.({
+    headerSubtitle,
+    headerLeft,
+    modelChip,
+    modelPickerBtn: composerPickers.parts.modelPickerBtn,
+    getModelAutoMode: () => composerPickers.getModelAutoMode(),
+    postMessage: (msg) => vscode.postMessage(msg),
+  });
+  if (!providerStatusChrome) throw new Error('Champ provider status controller failed to mount');
+
+  function renderProviderStatus() {
+    providerStatusChrome.update(state.providerStatus);
+  }
+  renderProviderStatus();
+
   /** @type {import('../src/chat-message-stream').ChatMessageStreamHandle | null} */
   let chatStream = null;
-  /** @type {() => void} */
-  let renderEmptyState = () => {};
   let appendMessage = () => { throw new Error('chat stream not ready'); };
   let appendStreamDelta = () => {};
   let appendThinking = () => {};
@@ -171,73 +199,6 @@
   let showPiiNotice = () => {};
   let showApprovalDialog = () => {};
 
-  // -------------------------------------------------------------------
-  // DOM construction — input area + bottom bar
-  // -------------------------------------------------------------------
-
-  const inputArea = el('div', { class: 'input-area' });
-
-  const {
-    pendingFiles,
-    attachBtn,
-    renderAttachChips,
-    clearPendingFiles,
-    bindChatBoxDragDrop,
-    bindTextareaPaste,
-  } = window.ChampPanels.createChatFileAttachments({
-    postMessage: (m) => vscode.postMessage(m),
-  });
-  const composerHost = el('div', { class: 'preact-chat-composer' });
-  const composerParts = window.ChampPanels?.mountChatComposer?.(composerHost, { onRemoveAttachment: (index) => { pendingFiles.splice(index, 1); renderAttachChips(); } });
-  if (!composerParts) throw new Error('Champ Preact ChatComposer failed to mount');
-  const textarea = composerParts.textarea;
-  const attachChips = composerParts.attachChips;
-  // Keep the imperative autocomplete dropdown outside the Preact-owned composer root.
-  const skillDropdown = el('div', { class: 'skill-dropdown', hidden: 'true' });
-  const {
-    handleSkillInput,
-    renderSkillDropdown,
-    setSkillHighlight,
-    acceptSkillCompletion,
-    closeSkillDropdown,
-  } = window.ChampPanels.createSkillAutocomplete({
-    state,
-    getTextarea: () => textarea,
-    skillDropdown,
-    mountSkillDropdown: (container, props) =>
-      window.ChampPanels?.mountSkillDropdown?.(container, props),
-    postMessage: (m) => vscode.postMessage(m),
-  });
-  // Bottom bar: Mode picker, Model picker, Cancel/Send buttons.
-  const bottomBar = el('div', { class: 'bottom-bar' });
-
-  const composerPickers = window.ChampPanels?.mountComposerModeModelPickers?.({
-    getMode: () => state.mode,
-    setMode: (m) => { state.mode = m; },
-    getProviderStatus: () => state.providerStatus,
-    getModelChip: () => modelChip,
-    onAfterModeChange: () => { if (state.messages.length === 0) renderEmptyState(); },
-    onAddLocalModel: () => addModelDialogueHook.open(),
-    postMessage: (msg) => vscode.postMessage(msg),
-  });
-  if (!composerPickers) throw new Error('Champ composer mode/model pickers failed to mount');
-  const { modePickerBtn, modelPickerBtn, modePickerPopup, modelPickerPopup } = composerPickers.parts;
-  modelChip.addEventListener('click', (ev) => {
-    ev.stopPropagation();
-    composerPickers.openModelPickerFromHeader();
-  });
-
-  const bottomSpacer = el('div', { class: 'bottom-spacer' });
-
-  // Primary action button — shows Send (blue ▶) when text is present,
-  // shows Stop (red ■) while streaming. Hidden when idle with no text.
-  // Named primaryBtn to avoid collision with the existing actionBtn() helper above.
-  const primaryBtn = el('button', { class: 'primary-btn', title: 'Send' });
-  primaryBtn.style.display = 'none';
-
-  const queueBadge = el('span', { class: 'queue-badge' });
-  queueBadge.style.cssText = 'display:none;font-size:11px;opacity:0.7;padding:0 6px;white-space:nowrap;align-self:center;';
-
   let updatePrimaryBtn = () => {};
   let autoResizeTextarea = () => {};
   let sendCurrentInput = () => {};
@@ -246,88 +207,6 @@
   let saveInputHistory = () => {};
   let loadInputHistory = () => [];
 
-  primaryBtn.addEventListener('click', () => {
-    if (state.streaming) {
-      vscode.postMessage({ type: 'cancelRequest' });
-      setStreaming(false);
-    } else {
-      sendCurrentInput();
-    }
-  });
-
-  bottomBar.append(modePickerBtn, modelPickerBtn, bottomSpacer, queueBadge, primaryBtn);
-
-  // Move attachBtn into the bottom bar (left-most item, before mode picker).
-  // The textarea now lives directly inside the unified chatBox.
-  bottomBar.prepend(attachBtn);
-
-  // Unified chat input box — textarea on top, bottom strip inside the same border.
-  const chatBox = el('div', { class: 'chat-box' });
-  chatBox.append(composerHost, bottomBar);
-
-  bindChatBoxDragDrop(chatBox);
-
-  const metricsFooterHost = el('div', { class: 'metrics-footer-host' });
-  const metricsFooter = window.ChampPanels?.mountMetricsFooter?.(metricsFooterHost);
-  if (!metricsFooter) throw new Error('Champ Preact metrics footer failed to mount');
-
-  const { element: atHintEl, showAtHint, hideAtHint } =
-    window.ChampPanels.createAtHintPopover();
-
-  const sessionTokenCounterHost = el('div', { class: 'session-token-counter-host' });
-  const sessionTokenCounter = window.ChampPanels?.mountSessionTokenCounter?.(sessionTokenCounterHost);
-  if (!sessionTokenCounter) throw new Error('Champ Preact session token counter failed to mount');
-
-  function syncSessionTokenCounter() {
-    sessionTokenCounter.update({
-      sessionInputTokens: state.sessionInputTokens,
-      sessionOutputTokens: state.sessionOutputTokens,
-      estimatedCostUsd: state.estimatedCostUsd,
-    });
-  }
-
-  inputArea.append(skillDropdown, atHintEl, chatBox, modePickerPopup, modelPickerPopup, metricsFooterHost, sessionTokenCounterHost);
-
-  const workflowStripHost = el('div', { class: 'workflow-strip-host' });
-  const workflowStrip = window.ChampPanels?.mountWorkflowStripPanel?.(workflowStripHost);
-  if (!workflowStrip) throw new Error('Champ Preact WorkflowStripPanel failed to mount');
-
-  const opStatusHost = el('div', { class: 'op-status-host' });
-  const operationalPanel = window.ChampPanels?.mountOperationalStatusPanel?.(opStatusHost, {
-    getDetailsOpen: () => state.operationalDetailsOpen,
-    setDetailsOpen: (open) => { state.operationalDetailsOpen = open; },
-  });
-  if (!operationalPanel) throw new Error('Champ Preact OperationalStatusPanel failed to mount');
-
-  root.append(header, opStatusHost, tabBar, actionBar, mcpPanel, activityLogHost, workflowStripHost, settingsPanel, messagesWrapper, inputArea);
-
-  const { showTourHintIfNeeded } = window.ChampPanels.createTourHintController({
-    messagesContainer,
-  });
-
-  const providerStatusChrome = window.ChampPanels?.createProviderStatusController?.({
-    headerSubtitle,
-    headerLeft,
-    modelChip,
-    modelPickerBtn,
-    getModelAutoMode: () => composerPickers.getModelAutoMode(),
-    postMessage: (msg) => vscode.postMessage(msg),
-  });
-  if (!providerStatusChrome) throw new Error('Champ provider status controller failed to mount');
-
-  function renderProviderStatus() {
-    providerStatusChrome.update(state.providerStatus);
-  }
-
-  renderProviderStatus();
-
-  // -------------------------------------------------------------------
-  // Message handling
-  // -------------------------------------------------------------------
-
-  if (!window.ChampPanels?.createChatMessageStream) {
-    throw new Error('ChampPanels chat message stream missing (load components.js first)');
-  }
   chatStream = window.ChampPanels.createChatMessageStream({
     messagesContainer,
     state,
@@ -377,9 +256,6 @@
   });
   renderEmptyState();
 
-  if (!window.ChampPanels?.createComposerInputController) {
-    throw new Error('ChampPanels composer input controller missing (load components.js first)');
-  }
   ({
     updatePrimaryBtn,
     autoResizeTextarea,
@@ -400,11 +276,18 @@
     closeSkillDropdown,
     hideAtHint,
     appendMessage,
-    renderAttachChips,
-    clearPendingFiles,
+    renderAttachChips: fileAttachments.renderAttachChips,
+    clearPendingFiles: fileAttachments.clearPendingFiles,
     showTourHintIfNeeded,
     getChatStream: () => chatStream,
   }));
+
+  window.ChampPanels.bindComposerPrimaryButton(primaryBtn, {
+    isStreaming: () => state.streaming,
+    cancelRequest: () => vscode.postMessage({ type: 'cancelRequest' }),
+    sendCurrentInput: () => sendCurrentInput(),
+    setStreaming: (s) => setStreaming(s),
+  });
 
   window.ChampPanels.bindComposerTextarea({
     state,
@@ -423,10 +306,6 @@
 
   bindTextareaPaste(textarea);
 
-  // -------------------------------------------------------------------
-  // Onboarding (first-run) panel — delegated to Preact OnboardingPanel
-  // -------------------------------------------------------------------
-
   function mountOnboardingPanel(templates) {
     messagesContainer.innerHTML = '';
     window.ChampPanels?.mountOnboarding?.(messagesContainer, {
@@ -443,9 +322,6 @@
     });
   bindDelegatedCodeCopyClick();
 
-  if (!window.ChampPanels?.installExtensionMessageListener) {
-    throw new Error('ChampPanels extension message listener missing (load components.js first)');
-  }
   window.ChampPanels.installExtensionMessageListener({
     state,
     postMessage: (m) => vscode.postMessage(m),
@@ -454,7 +330,7 @@
     textarea,
     settingsPanel,
     chatStream,
-    pendingFiles,
+    pendingFiles: fileAttachments.pendingFiles,
     activityLog,
     sessionChrome,
     metricsFooter,
@@ -462,7 +338,7 @@
     operationalPanel,
     setStreaming,
     injectRunButtons,
-    renderAttachChips,
+    renderAttachChips: fileAttachments.renderAttachChips,
     saveInputHistory,
     loadInputHistory,
     updateQueueBadge,
@@ -488,31 +364,12 @@
     renderEmptyState,
   });
 
-  // -------------------------------------------------------------------
-  // Add Local Model Dialogue
-  // -------------------------------------------------------------------
-
-  function showAddModelDialogue() {
-    const host = document.createElement('div');
-    document.body.appendChild(host);
-    window.ChampPanels?.mountAddModelDialogue?.(host, {
-      onClose: () => host.remove(),
-      onSaved: ({ model }) => {
-        composerPickers.setPickerLabelsAfterSave(model);
-      },
-    });
-  }
-  addModelDialogueHook.open = showAddModelDialogue;
-
-  // Restore persisted input history if available.
   try {
     const s = vscode.getState() || {};
     if (s.inputHistories) {
-      // Will be populated properly when sessionList arrives.
+      // Populated when sessionList arrives.
     }
   } catch {}
-  // Phase 1 (Feature 4): initialise the conversation search bar.
   window.ChampPanels?.initChatSearch?.();
-  // Signal readiness to the host.
   vscode.postMessage({ type: 'requestHistory' });
 })();

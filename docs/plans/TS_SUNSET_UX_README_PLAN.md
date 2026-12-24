@@ -179,7 +179,7 @@ Production UX milestone #364 closed; **line-count and manual QA debt remains**.
 
 | Step | Action |
 |------|--------|
-| W.1 | Audit `main.js` for remaining composer/tool/session DOM — migrate or delete — **mostly done:** chrome, pickers, markdown, stream + extension message router, edit/response extras, `dom-helpers.ts`, `chat-skill-autocomplete.ts`, `chat-composer-input.ts`, `chat-composer-textarea-bindings.ts`, `chat-at-hint.ts`, `chat-tour-hint.ts`, `chat-code-copy.ts`, shell/action-bar/scroll/attachments modules, provider `webview-message-router.ts`; **remaining:** root layout glue + add-model dialogue hook in `main.js` |
+| W.1 | Audit `main.js` for remaining composer/tool/session DOM — migrate or delete — **done:** `main.js` is thin bootstrap (~350 lines) delegating to `mountChatInputArea`, `mountChatSessionTabBar`, stream/listener modules, provider `webview-message-router.ts`; budget &lt;1500 enforced in CI |
 | W.2 | Extract `chat-view-provider.ts` bridges: `webview-settings-bridge.ts`, `webview-tool-stream.ts` (one PR per seam, #341 style) — **done:** `src/ui/webview-settings-bridge.ts`, `src/ui/webview-tool-stream.ts` |
 | W.3 | Ensure secrets never cross `postMessage` (regression test already in onboarding/settings tests — extend) |
 
@@ -243,13 +243,13 @@ Production UX milestone #364 closed; **line-count and manual QA debt remains**.
 | 2 | — Windows + macOS x64 release artifacts | W-GATE G.4 | **Merged** ([#534](https://github.com/hellodk/champ/pull/534) + [#533](https://github.com/hellodk/champ/pull/533)); `install.sh` detects `x86_64-pc-windows-msvc` on Git Bash |
 | 3 | #524 — Rust no-delegate gates + install deprecation | W-RUST R.1 (partial R.2) | **Merged** |
 | 4 | [#526](https://github.com/hellodk/champ/issues/526) — Ratatui chat + approvals P0 | W-RAT T.2–T.3 | **Open** |
-| 5 | #526 — Ratatui sessions + models | W-RAT T.4 | **Open** |
+| 5 | #526 — Ratatui sessions + models | W-RAT T.4 | **In progress** — `worker-sessions-v1.json` + `worker-models-v1.json` in shared fixture harness |
 | 6 | #524 — README comparison + quickstart + tests | W-DOCS · [#528](https://github.com/hellodk/champ/issues/528) | **Merged** |
 | 7 | [#526](https://github.com/hellodk/champ/issues/526) / W-WV — `main.js` shrink + provider extraction | W-WV W.1 (W.2 done) | **Open** — `main.js` &lt;1500 lines (V.3); `chat-view-provider.ts` ~1528 + `webview-message-router.ts` |
 | 8 | W-VERIFY V.1 manual QA sign-off | W-VERIFY | **Open** |
 | 9 | `v2.23.x` — deprecation warnings | W-NPM Phase A | **Partial** — `postinstall` + `install.sh` notices shipped in v2.22.x; CHANGELOG sweep in v2.23 PR |
 | 10 | [#525](https://github.com/hellodk/champ/issues/525) — remove `ts_delegate`, Ink, npm CLI (`v3.0`) | W-INK + W-NPM Phase B | **Planned** |
-| 11 | **TBD epic** — extension Rust RPC default (MR-2…) | W-RUST-EXT · W-PARITY P.3–P.4 | **Proposed** — after [DECISION_MAXIMUM_RUST.md](DECISION_MAXIMUM_RUST.md) review |
+| 11 | **TBD epic** — extension Rust RPC default (MR-2…) | W-RUST-EXT · W-PARITY P.3–P.4 | **Accepted** — [DECISION_MAXIMUM_RUST.md](DECISION_MAXIMUM_RUST.md); MR-0 first |
 
 Keep PRs &lt; ~400 lines of meaningful diff where possible ([IMPLEMENTATION_PLAN.md](../IMPLEMENTATION_PLAN.md) policy).
 
@@ -262,7 +262,7 @@ Keep PRs &lt; ~400 lines of meaningful diff where possible ([IMPLEMENTATION_PLAN
 | **v2.22.x** | W-GATE green | **Shipped** — v2.22.2 + P0 release triples |
 | **v2.23.x** | Deprecation | `champ-ts` warns; Ratatui default solid |
 | **v3.0.0** | TS CLI removed | Single `champ` binary + VSIX; README v3 |
-| **v2.24+ / v3.x** (TBD) | Maximum Rust extension | Bundled RPC agent default-on; TS agent loop removed — **pending joint review** |
+| **v2.24+ / v3.x** (TBD) | Maximum Rust extension | Bundled RPC agent default-on; TS agent loop removed — **accepted**; target v3.x after MR-1 |
 
 ---
 

@@ -187,3 +187,22 @@ export function createComposerInputController(deps: ComposerInputDeps): {
     setStreaming,
   };
 }
+
+export function bindComposerPrimaryButton(
+  primaryBtn: HTMLButtonElement,
+  handlers: {
+    isStreaming: () => boolean;
+    cancelRequest: () => void;
+    sendCurrentInput: () => void;
+    setStreaming: (streaming: boolean) => void;
+  },
+): void {
+  primaryBtn.addEventListener("click", () => {
+    if (handlers.isStreaming()) {
+      handlers.cancelRequest();
+      handlers.setStreaming(false);
+    } else {
+      handlers.sendCurrentInput();
+    }
+  });
+}

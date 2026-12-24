@@ -10,7 +10,9 @@ use champ_cli_rs::agent::providers::{detect_capabilities, ProviderKind};
 use champ_cli_rs::agent::tool_preview::{ApprovalRequest, ToolPreview};
 use champ_cli_rs::agent::AgentRuntimeContext;
 use champ_cli_rs::tui::render::draw_ui;
-use champ_cli_rs::tui::state::{OverlayModal, SessionRow, TuiState, TuiTheme, WorkerEvent};
+use champ_cli_rs::tui::state::{
+    ModelChoiceInfo, OverlayModal, SessionRow, TuiState, TuiTheme, WorkerEvent,
+};
 use ratatui::backend::TestBackend;
 use ratatui::Terminal;
 use serde::Deserialize;
@@ -37,12 +39,28 @@ struct SessionRowFixture {
 }
 
 #[derive(Debug, Deserialize)]
+struct ModelRowFixture {
+    display: String,
+    provider: String,
+    model: String,
+    detail_id: String,
+    endpoint_name: String,
+    base_url: String,
+    #[serde(default)]
+    capabilities: Vec<String>,
+}
+
+#[derive(Debug, Deserialize)]
 struct UiSetup {
     overlay: String,
     #[serde(default)]
     sessions_cursor: usize,
     #[serde(default)]
     sessions: Vec<SessionRowFixture>,
+    #[serde(default)]
+    models_cursor: usize,
+    #[serde(default)]
+    models: Vec<ModelRowFixture>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -191,6 +209,25 @@ fn apply_ui_setup(st: &mut TuiState, setup: &UiSetup) {
                 .collect();
             st.modal = OverlayModal::Sessions {
                 cursor: setup.sessions_cursor,
+            };
+        }
+        "models" => {
+            st.model_infos = setup
+                .models
+                .iter()
+                .map(|r| ModelChoiceInfo {
+                    display: r.display.clone(),
+                    provider: r.provider.clone(),
+                    model: r.model.clone(),
+                    detail_id: r.detail_id.clone(),
+                    endpoint_name: r.endpoint_name.clone(),
+                    base_url: r.base_url.clone(),
+                    capabilities: r.capabilities.clone(),
+                })
+                .collect();
+            st.modal = OverlayModal::ModelPicker {
+                cursor: setup.models_cursor,
+                filter: String::new(),
             };
         }
         other => panic!("unsupported ui_setup.overlay: {other}"),
