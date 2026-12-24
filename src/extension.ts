@@ -52,6 +52,7 @@ import {
   mirrorRustHistoryToController,
   setRustChatAgent,
 } from "./extension/rust-agent";
+import { mapRpcMcpStatuses } from "./extension/rust-mcp-delegation";
 import type { ChampRpcProcess } from "./extension/champ-rpc-process";
 import { ChatViewProvider } from "./ui/chat-view-provider";
 import { ChampInlineCompletionProvider } from "./completion/inline-provider";
@@ -2702,6 +2703,32 @@ export async function activate(
     vscode.commands.registerCommand(
       "champ.reloadMcpServer",
       async (serverName?: string) => {
+        if (rustRpcOwnsMcpSpawns()) {
+          await restartRustRpcForMcpReload();
+          const rust = await createRustChatAgentIfEnabled(
+            context.extensionUri,
+            workspaceRoot,
+          );
+          if (rust.error) {
+            void vscode.window.showErrorMessage(
+              `Champ MCP reload: ${rust.error}`,
+            );
+            return;
+          }
+          if (rust.agent) {
+            rustRpcProcess = rust.process;
+            chatViewProvider?.setAgent(rust.agent);
+          }
+          await reconcileExtensionMcpServers(
+            cachedYamlConfig?.mcp?.servers ?? [],
+          );
+          if (serverName) {
+            void vscode.window.showInformationMessage(
+              `Champ restarted the native agent to reload MCP (includes "${serverName}").`,
+            );
+          }
+          return;
+        }
         if (!mcpRegistry) return;
         if (serverName) {
           try {
@@ -2710,15 +2737,11 @@ export async function activate(
           } catch {
             // targeted reconnect failed — fall back to full reload
             if (cachedYamlConfig?.mcp?.servers) {
-              void mcpRegistry
-                .loadServers(cachedYamlConfig.mcp.servers)
-                .then(() => broadcastMcpStatus());
+              void reconcileExtensionMcpServers(cachedYamlConfig.mcp.servers);
             }
           }
         } else if (cachedYamlConfig?.mcp?.servers) {
-          void mcpRegistry
-            .loadServers(cachedYamlConfig.mcp.servers)
-            .then(() => broadcastMcpStatus());
+          void reconcileExtensionMcpServers(cachedYamlConfig.mcp.servers);
         }
       },
     ),
@@ -4619,11 +4642,7 @@ export async function activate(
       console.error("Champ: provider load failed:", err);
     }
     // MCP reconnect runs independently — never blocks or corrupts provider load.
-    if (mcpRegistry) {
-      void mcpRegistry
-        .loadServers(cachedYamlConfig?.mcp?.servers ?? [])
-        .then(() => broadcastMcpStatus());
-    }
+    void reconcileExtensionMcpServers(cachedYamlConfig?.mcp?.servers ?? []);
     // Reload triggers from config.
     triggerManager?.disposeAll();
     if (cachedYamlConfig?.triggers?.length && workspaceRoot) {
@@ -4733,13 +4752,51 @@ export async function activate(
     );
   }
 
+  function rustRpcOwnsMcpSpawns(): boolean {
+    return isExperimentalRustAgentEnabled() && rustRpcProcess !== undefined;
+  }
+
   /** Broadcast MCP server connection status to the webview. */
   function broadcastMcpStatus(): void {
+    if (rustRpcOwnsMcpSpawns() && rustRpcProcess) {
+      void rustRpcProcess
+        .getClient()
+        .listMcp()
+        .then((result) => {
+          chatViewProvider?.postMessage({
+            type: "mcpStatus",
+            servers: mapRpcMcpStatuses(result.servers),
+          });
+        })
+        .catch((err) => {
+          console.warn("Champ: failed to fetch native MCP status:", err);
+        });
+      return;
+    }
     if (!mcpRegistry) return;
     chatViewProvider?.postMessage({
       type: "mcpStatus",
       servers: mcpRegistry.getStatus(),
     });
+  }
+
+  async function reconcileExtensionMcpServers(
+    servers: import("./mcp/mcp-client").MCPServerConfig[],
+  ): Promise<void> {
+    if (!mcpRegistry) return;
+    if (rustRpcOwnsMcpSpawns()) {
+      await mcpRegistry.loadServers([]);
+      broadcastMcpStatus();
+      return;
+    }
+    await mcpRegistry.loadServers(servers);
+    broadcastMcpStatus();
+  }
+
+  async function restartRustRpcForMcpReload(): Promise<void> {
+    rustRpcProcess?.dispose();
+    rustRpcProcess = undefined;
+    setRustChatAgent(undefined);
   }
 
   /** Broadcast current workflow history to the webview. */

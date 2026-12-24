@@ -144,6 +144,13 @@ export class ChampClient {
     return this.request("list_tools");
   }
 
+  /** Rust-owned MCP hub status (see `list_mcp` in rpc-contract-v1). */
+  listMcp(): Promise<{ servers: unknown[] }> {
+    return this.request("list_mcp" as RpcMethod, {}) as Promise<{
+      servers: unknown[];
+    }>;
+  }
+
   /** MR-2 extension RPC — switch native agent context to a workspace session id. */
   loadSession(sessionId: string): Promise<{
     sessionId: string;

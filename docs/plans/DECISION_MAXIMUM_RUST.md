@@ -63,7 +63,7 @@ flowchart LR
 | **MR-0** | Ratatui P0 + zero `champ-ts` on CLI paths ([#526](https://github.com/hellodk/champ/issues/526), [#525](https://github.com/hellodk/champ/issues/525)) | TUI fully Rust; docs match |
 | **MR-1** | RPC contract freeze + parity tests (W-PARITY P.2) | **Done** — v1 fixture + TS/Rust parity tests + SDK breaking-change policy; Rust `champ --rpc` emits `turn.done` on terminal agent failures (TS parity) |
 | **MR-2** | Extension delegates **turn execution** to `champ --rpc` behind `champ.experimental.rustAgent` (W-PARITY P.3 → promoted default) | **Shipped (opt-in)** — `RpcAgentAdapter`, multi-session `load_session` / `hydrate_transcript`, webview history sync; default-on blocked on MR-0 + W-VERIFY V.1 |
-| **MR-3** | Move extension-only hot paths: index rebuild trigger, LSP-bridge tools, MCP process spawn — **orchestration in TS, execution in Rust** | **In progress** — extension `champ indexWorkspace` + auto-index route mutate via bundled `champ index`; LSP/MCP dedup TBD |
+| **MR-3** | Move extension-only hot paths: index rebuild trigger, LSP-bridge tools, MCP process spawn — **orchestration in TS, execution in Rust** | **In progress** — index mutate via bundled `champ index`; with `rustAgent`, extension skips TS MCP spawn and surfaces `list_mcp` in webview; LSP bridge TBD |
 | **MR-4** | Shrink TS surface: minimal `extension.ts`, split providers to glue; webview stays thin shell ([#337](https://github.com/hellodk/champ/issues/337) epic) | `src/` LOC budget + CI guard (TBD in review) |
 
 Phases MR-2+ are **new scope** relative to v3 “TS CLI removal only.”
