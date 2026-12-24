@@ -3368,20 +3368,21 @@ while True:
     elif method == "shutdown":
         send_msg({"jsonrpc":"2.0","id":mid,"result":None})
 "#;
-        fs::write(ws.join("pending_lsp.py"), script).unwrap();
+        let mock_lsp = ws.join(".champ/pending_lsp.py");
+        fs::write(&mock_lsp, script).unwrap();
         fs::write(
             ws.join(".champ/lsp.json"),
             json!({
                 "servers": {
                     "rust": {
                         "command": "python3",
-                        "args": [ws.join("pending_lsp.py").to_string_lossy(), "slow"],
+                        "args": [mock_lsp.to_string_lossy(), "slow"],
                         "fileExtensions": [".rs"],
                         "rootPatterns": ["main.rs"]
                     },
                     "python": {
                         "command": "python3",
-                        "args": [ws.join("pending_lsp.py").to_string_lossy(), "fast"],
+                        "args": [mock_lsp.to_string_lossy(), "fast"],
                         "fileExtensions": [".py"],
                         "rootPatterns": ["app.py"]
                     }
