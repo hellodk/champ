@@ -47,6 +47,30 @@ import {
   type SessionTabBarCallbacks,
   type SessionTabBarHandle,
 } from "./components/SessionTabBar";
+import {
+  mountActivityLogPanel as mountActivityLogPanelImpl,
+  type ActivityLogPanelHandle,
+} from "./components/ActivityLogPanel";
+import {
+  mountMetricsFooter as mountMetricsFooterImpl,
+  mountSessionTokenCounter as mountSessionTokenCounterImpl,
+  type MetricsFooterHandle,
+  type SessionTokenCounterHandle,
+} from "./components/ChatInputMetrics";
+import {
+  mountWorkflowStripPanel as mountWorkflowStripPanelImpl,
+  type WorkflowStripPanelHandle,
+} from "./components/WorkflowStripPanel";
+import {
+  mountOperationalStatusPanel as mountOperationalStatusPanelImpl,
+  type OperationalStatusPanelCallbacks,
+  type OperationalStatusPanelHandle,
+} from "./components/OperationalStatusPanel";
+import {
+  createProviderStatusController as createProviderStatusControllerImpl,
+  type ProviderStatusController,
+  type ProviderStatusControllerDeps,
+} from "./provider-status-controller";
 
 function App(): JSX.Element {
   const isMemoryPanel = (
@@ -168,6 +192,39 @@ function mountSessionTabBar(
   return mountSessionTabBarImpl(container, callbacks);
 }
 
+function mountActivityLogPanel(container: HTMLElement): ActivityLogPanelHandle {
+  return mountActivityLogPanelImpl(container);
+}
+
+function mountMetricsFooter(container: HTMLElement): MetricsFooterHandle {
+  return mountMetricsFooterImpl(container);
+}
+
+function mountSessionTokenCounter(
+  container: HTMLElement,
+): SessionTokenCounterHandle {
+  return mountSessionTokenCounterImpl(container);
+}
+
+function mountWorkflowStripPanel(
+  container: HTMLElement,
+): WorkflowStripPanelHandle {
+  return mountWorkflowStripPanelImpl(container);
+}
+
+function mountOperationalStatusPanel(
+  container: HTMLElement,
+  callbacks: OperationalStatusPanelCallbacks,
+): OperationalStatusPanelHandle {
+  return mountOperationalStatusPanelImpl(container, callbacks);
+}
+
+function createProviderStatusController(
+  deps: ProviderStatusControllerDeps,
+): ProviderStatusController {
+  return createProviderStatusControllerImpl(deps);
+}
+
 function mountApprovalDialog(
   container: HTMLElement,
   props: ApprovalDialogProps,
@@ -245,6 +302,21 @@ declare global {
         container: HTMLElement,
         callbacks: SessionTabBarCallbacks,
       ) => SessionTabBarHandle;
+      mountActivityLogPanel: (container: HTMLElement) => ActivityLogPanelHandle;
+      mountMetricsFooter: (container: HTMLElement) => MetricsFooterHandle;
+      mountSessionTokenCounter: (
+        container: HTMLElement,
+      ) => SessionTokenCounterHandle;
+      mountWorkflowStripPanel: (
+        container: HTMLElement,
+      ) => WorkflowStripPanelHandle;
+      mountOperationalStatusPanel: (
+        container: HTMLElement,
+        callbacks: OperationalStatusPanelCallbacks,
+      ) => OperationalStatusPanelHandle;
+      createProviderStatusController: (
+        deps: ProviderStatusControllerDeps,
+      ) => ProviderStatusController;
       injectRunButtons: typeof injectRunButtons;
       handleTerminalChunk: typeof handleTerminalChunk;
     };
@@ -268,6 +340,12 @@ window.ChampPanels = Object.assign(window.ChampPanels ?? {}, {
   mountSkillDropdown,
   mountEmptyState,
   mountSessionTabBar,
+  mountActivityLogPanel,
+  mountMetricsFooter,
+  mountSessionTokenCounter,
+  mountWorkflowStripPanel,
+  mountOperationalStatusPanel,
+  createProviderStatusController,
   injectRunButtons,
   handleTerminalChunk,
 });

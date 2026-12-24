@@ -174,7 +174,7 @@ Production UX milestone #364 closed; **line-count and manual QA debt remains**.
 
 | Step | Action |
 |------|--------|
-| W.1 | Audit `main.js` for remaining composer/tool/session DOM — migrate or delete — **started:** session tab bar + trash + overflow → `SessionTabBar.tsx` |
+| W.1 | Audit `main.js` for remaining composer/tool/session DOM — migrate or delete — **mostly done:** session/activity/workflow/metrics/operational status + provider header → Preact/`components.js`; **remaining:** mode/model pickers, message routing (`main.js` ~2250 lines) |
 | W.2 | Extract `chat-view-provider.ts` bridges: `webview-settings-bridge.ts`, `webview-tool-stream.ts` (one PR per seam, #341 style) — **done:** `src/ui/webview-settings-bridge.ts`, `src/ui/webview-tool-stream.ts` |
 | W.3 | Ensure secrets never cross `postMessage` (regression test already in onboarding/settings tests — extend) |
 
@@ -226,7 +226,7 @@ Production UX milestone #364 closed; **line-count and manual QA debt remains**.
 | 4 | [#526](https://github.com/hellodk/champ/issues/526) — Ratatui chat + approvals P0 | W-RAT T.2–T.3 | **Open** |
 | 5 | #526 — Ratatui sessions + models | W-RAT T.4 | **Open** |
 | 6 | #524 — README comparison + quickstart + tests | W-DOCS · [#528](https://github.com/hellodk/champ/issues/528) | **Merged** |
-| 7 | [#526](https://github.com/hellodk/champ/issues/526) / W-WV — `main.js` shrink + provider extraction | W-WV W.1 (W.2 done) | **Open** — `main.js` ~2751 lines; provider ~2086 lines |
+| 7 | [#526](https://github.com/hellodk/champ/issues/526) / W-WV — `main.js` shrink + provider extraction | W-WV W.1 (W.2 done) | **Open** — `main.js` ~2250 lines; provider ~2086 lines; mode/model pickers + provider message routing remain |
 | 8 | W-VERIFY V.1 manual QA sign-off | W-VERIFY | **Open** |
 | 9 | `v2.23.x` — deprecation warnings | W-NPM Phase A | **Partial** — `postinstall` + `install.sh` notices shipped in v2.22.x; CHANGELOG sweep in v2.23 PR |
 | 10 | [#525](https://github.com/hellodk/champ/issues/525) — remove `ts_delegate`, Ink, npm CLI (`v3.0`) | W-INK + W-NPM Phase B | **Planned** |
