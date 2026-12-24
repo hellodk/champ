@@ -1,0 +1,845 @@
+//! Deterministic LSP protocol lifecycle regression suite (Issue #584).
+//!
+//! Uses an in-process duplex-pipe fake LSP server (`tokio::io::duplex`) and
+//! protocol-level FIFO barriers (`sync_barrier`) to exercise protocol message
+//! ordering, diagnostics freshness, versioned & versionless publishes,
+//! cancellation, timeouts, server exit cleanup, unsupported server-initiated
+//! requests, and framing/document-size bounds without timing-sensitive sleeps.
+
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
+use std::time::Duration;
+
+use champ_cli_rs::cancel::CancelHandle;
+use champ_cli_rs::lsp_manager::{
+    read_lsp_message, LspManager, LspServerDef, MAX_LSP_DOC_BYTES, MAX_LSP_FRAME_BYTES,
+};
+use serde_json::{json, Value};
+use tokio::io::{AsyncWriteExt, BufReader, DuplexStream, ReadHalf, WriteHalf};
+
+static NEXT_WS_ID: AtomicU64 = AtomicU64::new(1);
+
+struct TestWorkspace {
+    root: PathBuf,
+}
+
+impl TestWorkspace {
+    fn new(tag: &str) -> Self {
+        let id = NEXT_WS_ID.fetch_add(1, Ordering::Relaxed);
+        let root = std::env::temp_dir().join(format!(
+            "champ-lsp-lifecycle-{tag}-{}-{id}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).expect("create test workspace");
+        Self { root }
+    }
+
+    fn path(&self) -> &Path {
+        &self.root
+    }
+
+    fn write_file(&self, rel: &str, content: &str) -> PathBuf {
+        let full = self.root.join(rel);
+        if let Some(parent) = full.parent() {
+            fs::create_dir_all(parent).expect("create parent dir");
+        }
+        fs::write(&full, content).expect("write test file");
+        full
+    }
+}
+
+impl Drop for TestWorkspace {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.root);
+    }
+}
+
+struct FakeLspServer {
+    reader: BufReader<ReadHalf<DuplexStream>>,
+    writer: Option<WriteHalf<DuplexStream>>,
+}
+
+impl FakeLspServer {
+    fn new(stream: DuplexStream) -> Self {
+        let (r, w) = tokio::io::split(stream);
+        Self {
+            reader: BufReader::new(r),
+            writer: Some(w),
+        }
+    }
+
+    async fn recv(&mut self) -> Option<Value> {
+        read_lsp_message(&mut self.reader)
+            .await
+            .expect("fake server failed to read LSP message")
+    }
+
+    async fn recv_expect(&mut self) -> Value {
+        self.recv()
+            .await
+            .expect("expected LSP message from client, got EOF")
+    }
+
+    async fn send(&mut self, msg: &Value) {
+        let bytes = serde_json::to_vec(msg).expect("serialize LSP message");
+        let header = format!("Content-Length: {}\r\n\r\n", bytes.len());
+        let writer = self
+            .writer
+            .as_mut()
+            .expect("fake server writer already closed");
+        writer
+            .write_all(header.as_bytes())
+            .await
+            .expect("write LSP header");
+        writer.write_all(&bytes).await.expect("write LSP body");
+        writer.flush().await.expect("flush LSP message");
+    }
+
+    async fn send_response(&mut self, id: Value, result: Value) {
+        self.send(&json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "result": result
+        }))
+        .await;
+    }
+
+    async fn send_publish_diagnostics(
+        &mut self,
+        uri: &str,
+        version: Option<i64>,
+        diags: Vec<Value>,
+    ) {
+        let mut params = json!({
+            "uri": uri,
+            "diagnostics": diags
+        });
+        if let Some(v) = version {
+            params["version"] = json!(v);
+        }
+        self.send(&json!({
+            "jsonrpc": "2.0",
+            "method": "textDocument/publishDiagnostics",
+            "params": params
+        }))
+        .await;
+    }
+
+    async fn handle_initialize(&mut self, capabilities: Value) {
+        let init = self.recv_expect().await;
+        assert_eq!(init["method"], "initialize");
+        self.send_response(
+            init["id"].clone(),
+            json!({ "capabilities": capabilities }),
+        )
+        .await;
+        let initialized = self.recv_expect().await;
+        assert_eq!(initialized["method"], "initialized");
+    }
+
+    /// Sends a lightweight server-initiated request and waits for the client's reply.
+    /// Because the client reader processes frames strictly in FIFO order, receiving
+    /// the reply deterministically guarantees every preceding server-to-client frame
+    /// has been read and applied without using any sleeps.
+    async fn sync_barrier(&mut self, id: u64) {
+        self.send(&json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "method": "client/registerCapability",
+            "params": { "registrations": [] }
+        }))
+        .await;
+        let reply = self.recv_expect().await;
+        assert_eq!(reply["id"], id);
+        assert_eq!(reply["result"], Value::Null);
+    }
+
+    /// Deterministically simulates sudden server process exit (closes both stdin and stdout).
+    fn exit(self) {
+        drop(self);
+    }
+}
+
+fn rust_server_def() -> LspServerDef {
+    LspServerDef {
+        id: "rust".into(),
+        command: "fake-rust-analyzer".into(),
+        args: vec![],
+        root_patterns: vec!["Cargo.toml".into()],
+        file_extensions: vec![".rs".into()],
+    }
+}
+
+async fn setup_connected_manager(
+    ws: &TestWorkspace,
+    capabilities: Value,
+    request_timeout: Duration,
+) -> (Arc<LspManager>, FakeLspServer) {
+    ws.write_file("Cargo.toml", "[package]\nname = \"demo\"\nversion = \"0.1.0\"\n");
+    let def = rust_server_def();
+    let mgr = Arc::new(LspManager::with_servers(ws.path(), vec![def.clone()]));
+    let (client_stream, server_stream) = tokio::io::duplex(256 * 1024);
+    let (client_r, client_w) = tokio::io::split(client_stream);
+    let mut server = FakeLspServer::new(server_stream);
+
+    let attach_mgr = Arc::clone(&mgr);
+    let root = ws.path().to_path_buf();
+    let attach_task = tokio::spawn(async move {
+        attach_mgr
+            .attach_io_session(def, root, client_r, client_w, request_timeout)
+            .await
+    });
+
+    server.handle_initialize(capabilities).await;
+    attach_task
+        .await
+        .expect("attach task join")
+        .expect("attach_io_session should succeed");
+
+    (mgr, server)
+}
+
+fn diag(severity: u64, line: u64, col: u64, message: &str) -> Value {
+    json!({
+        "range": {
+            "start": { "line": line, "character": col },
+            "end": { "line": line, "character": col + 1 }
+        },
+        "severity": severity,
+        "message": message
+    })
+}
+
+#[tokio::test]
+async fn out_of_order_versioned_diagnostics_and_stale_generation_rejected() {
+    let ws = TestWorkspace::new("versioned-ooo");
+    ws.write_file("main.rs", "fn v1() {}\n");
+    let (mgr, mut server) = setup_connected_manager(&ws, json!({}), Duration::from_secs(5)).await;
+
+    // Generation 1 (didOpen, version 1)
+    let call_v1 = tokio::spawn({
+        let mgr = Arc::clone(&mgr);
+        async move {
+            mgr.execute_tool(
+                "wait_for_diagnostics",
+                &json!({ "path": "main.rs", "timeoutMs": 2000, "stableMs": 0 }),
+            )
+            .await
+        }
+    });
+
+    let open_msg = server.recv_expect().await;
+    assert_eq!(open_msg["method"], "textDocument/didOpen");
+    assert_eq!(open_msg["params"]["textDocument"]["version"], 1);
+    let uri = open_msg["params"]["textDocument"]["uri"]
+        .as_str()
+        .expect("uri")
+        .to_string();
+
+    server
+        .send_publish_diagnostics(&uri, Some(1), vec![diag(1, 0, 0, "v1 error")])
+        .await;
+    let out_v1 = call_v1.await.unwrap().expect("v1 diagnostics");
+    assert!(out_v1.contains("[error] v1 error"), "got: {out_v1}");
+
+    // Generation 2 (didChange, version 2): server sends stale version 1 before fresh version 2.
+    ws.write_file("main.rs", "fn v2() {}\n");
+    let call_v2 = tokio::spawn({
+        let mgr = Arc::clone(&mgr);
+        async move {
+            mgr.execute_tool(
+                "wait_for_diagnostics",
+                &json!({ "path": "main.rs", "timeoutMs": 2000, "stableMs": 0 }),
+            )
+            .await
+        }
+    });
+
+    let change_v2 = server.recv_expect().await;
+    assert_eq!(change_v2["method"], "textDocument/didChange");
+    assert_eq!(change_v2["params"]["textDocument"]["version"], 2);
+
+    // Out-of-order stale publish for version 1 MUST be rejected.
+    server
+        .send_publish_diagnostics(&uri, Some(1), vec![diag(1, 0, 0, "stale v1 error")])
+        .await;
+    server.sync_barrier(9001).await;
+    assert!(
+        !call_v2.is_finished(),
+        "stale version 1 publish must not satisfy generation 2 wait"
+    );
+    let mid_state = mgr
+        .session_debug_state("rust", ws.path())
+        .await
+        .expect("debug state");
+    assert_eq!(mid_state.stale_diagnostics, 1);
+
+    // Fresh publish for version 2 satisfies the wait.
+    server
+        .send_publish_diagnostics(&uri, Some(2), vec![diag(2, 0, 3, "fresh v2 warning")])
+        .await;
+    let out_v2 = call_v2.await.unwrap().expect("v2 diagnostics");
+    assert!(
+        out_v2.contains("[warning] fresh v2 warning") && !out_v2.contains("stale v1 error"),
+        "got: {out_v2}"
+    );
+
+    // Generation 3 (didChange, version 3): stale v2 and v1 both rejected; fresh empty v3 accepted.
+    ws.write_file("main.rs", "fn v3() {}\n");
+    let call_v3 = tokio::spawn({
+        let mgr = Arc::clone(&mgr);
+        async move {
+            mgr.execute_tool(
+                "wait_for_diagnostics",
+                &json!({ "path": "main.rs", "timeoutMs": 2000, "stableMs": 0 }),
+            )
+            .await
+        }
+    });
+
+    let change_v3 = server.recv_expect().await;
+    assert_eq!(change_v3["method"], "textDocument/didChange");
+    assert_eq!(change_v3["params"]["textDocument"]["version"], 3);
+
+    server
+        .send_publish_diagnostics(&uri, Some(2), vec![diag(1, 0, 0, "stale v2")])
+        .await;
+    server
+        .send_publish_diagnostics(&uri, Some(1), vec![diag(1, 0, 0, "stale v1")])
+        .await;
+    server.sync_barrier(9002).await;
+    assert!(!call_v3.is_finished());
+
+    server.send_publish_diagnostics(&uri, Some(3), vec![]).await;
+    let out_v3 = call_v3.await.unwrap().expect("v3 diagnostics");
+    assert_eq!(out_v3, "No diagnostics.\n");
+
+    let final_state = mgr
+        .session_debug_state("rust", ws.path())
+        .await
+        .expect("debug state");
+    assert_eq!(final_state.stale_diagnostics, 0);
+    assert_eq!(final_state.pending_requests, 0);
+    assert_eq!(final_state.doc_versions.values().copied().next(), Some(3));
+    assert_eq!(final_state.doc_synced_gens.values().copied().next(), Some(3));
+}
+
+#[tokio::test]
+async fn versionless_diagnostics_around_edit_and_settle_window() {
+    let ws = TestWorkspace::new("versionless-settle");
+    ws.write_file("main.rs", "fn v1() {}\n");
+    let (mgr, mut server) = setup_connected_manager(&ws, json!({}), Duration::from_secs(5)).await;
+
+    // 1. Cold lsp_diagnostics opens v1; server does NOT publish within the 250ms quick-wait.
+    let pending_call = tokio::spawn({
+        let mgr = Arc::clone(&mgr);
+        async move {
+            mgr.execute_tool("lsp_diagnostics", &json!({ "path": "main.rs" }))
+                .await
+        }
+    });
+
+    let open_msg = server.recv_expect().await;
+    assert_eq!(open_msg["method"], "textDocument/didOpen");
+    let uri = open_msg["params"]["textDocument"]["uri"]
+        .as_str()
+        .expect("uri")
+        .to_string();
+
+    let pending_out = pending_call.await.unwrap().expect("pending diagnostics");
+    assert!(
+        pending_out.contains("Diagnostics pending for main.rs"),
+        "got: {pending_out}"
+    );
+
+    // 2. Edit to v2 BEFORE v1's versionless publish arrives -> pending_publishes becomes 2.
+    ws.write_file("main.rs", "fn v2() {}\n");
+    let wait_v2 = tokio::spawn({
+        let mgr = Arc::clone(&mgr);
+        async move {
+            mgr.execute_tool(
+                "wait_for_diagnostics",
+                &json!({ "path": "main.rs", "timeoutMs": 2000, "stableMs": 0 }),
+            )
+            .await
+        }
+    });
+
+    let change_v2 = server.recv_expect().await;
+    assert_eq!(change_v2["method"], "textDocument/didChange");
+    assert_eq!(change_v2["params"]["textDocument"]["version"], 2);
+
+    // First versionless publish (stale v1) decrements pending_publishes 2 -> 1 and is NOT returned.
+    server
+        .send_publish_diagnostics(&uri, None, vec![diag(1, 0, 0, "stale v1 versionless")])
+        .await;
+    server.sync_barrier(9003).await;
+    assert!(
+        !wait_v2.is_finished(),
+        "stale v1 versionless publish must be consumed before v2"
+    );
+    let mid = mgr
+        .session_debug_state("rust", ws.path())
+        .await
+        .expect("debug state");
+    assert_eq!(mid.doc_pending_publishes.values().copied().next(), Some(1));
+
+    // Second versionless publish (fresh v2) satisfies the wait.
+    server
+        .send_publish_diagnostics(&uri, None, vec![diag(2, 0, 0, "fresh v2 versionless")])
+        .await;
+    let out_v2 = wait_v2.await.unwrap().expect("v2 diagnostics");
+    assert!(
+        out_v2.contains("[warning] fresh v2 versionless")
+            && !out_v2.contains("stale v1 versionless"),
+        "got: {out_v2}"
+    );
+
+    // 3. Edit to v3: fresh versionless v3 arrives, then a trailing stale versionless publish
+    // arrives inside the 180ms VERSIONLESS_SETTLE window and must be rejected (not overwrite v3).
+    ws.write_file("main.rs", "fn v3() {}\n");
+    let diag_v3 = tokio::spawn({
+        let mgr = Arc::clone(&mgr);
+        async move {
+            mgr.execute_tool("lsp_diagnostics", &json!({ "path": "main.rs" }))
+                .await
+        }
+    });
+
+    let change_v3 = server.recv_expect().await;
+    assert_eq!(change_v3["method"], "textDocument/didChange");
+    assert_eq!(change_v3["params"]["textDocument"]["version"], 3);
+
+    // Fresh v3 versionless publish arrives -> triggers VERSIONLESS_SETTLE window.
+    server
+        .send_publish_diagnostics(&uri, None, vec![diag(2, 0, 0, "v3 fresh settle")])
+        .await;
+    server.sync_barrier(9004).await;
+
+    // Trailing stale versionless publish arrives during settle window -> must be ignored.
+    server
+        .send_publish_diagnostics(&uri, None, vec![diag(1, 0, 0, "v2 trailing stale")])
+        .await;
+    server.sync_barrier(9005).await;
+
+    let out_v3 = diag_v3.await.unwrap().expect("v3 settled diagnostics");
+    assert!(
+        out_v3.contains("[warning] v3 fresh settle") && !out_v3.contains("v2 trailing stale"),
+        "trailing versionless publish during settle window must not overwrite fresh v3, got: {out_v3}"
+    );
+}
+
+#[tokio::test]
+async fn cancellation_and_timeout_while_waiting_for_diagnostics_cleans_up_pending_state() {
+    // Subcase A: Cancel while waiting for push diagnostics.
+    {
+        let ws = TestWorkspace::new("cancel-push");
+        ws.write_file("main.rs", "fn main() {}\n");
+        let (mgr, mut server) =
+            setup_connected_manager(&ws, json!({}), Duration::from_secs(5)).await;
+
+        let cancel = CancelHandle::new();
+        let wait_call = tokio::spawn({
+            let mgr = Arc::clone(&mgr);
+            let cancel = cancel.clone();
+            async move {
+                mgr.execute_tool_with_cancel(
+                    "wait_for_diagnostics",
+                    &json!({ "path": "main.rs", "timeoutMs": 5000, "stableMs": 100 }),
+                    Some(&cancel),
+                )
+                .await
+            }
+        });
+
+        let open_msg = server.recv_expect().await;
+        assert_eq!(open_msg["method"], "textDocument/didOpen");
+
+        cancel.cancel();
+        let err = wait_call.await.unwrap().unwrap_err();
+        assert!(err.contains("cancelled"), "got: {err}");
+
+        let st = mgr
+            .session_debug_state("rust", ws.path())
+            .await
+            .expect("debug state");
+        assert_eq!(st.pending_requests, 0);
+        assert!(st.doc_sync_in_progress.values().all(|&in_prog| !in_prog));
+    }
+
+    // Subcase B: Cancel while waiting for pull diagnostics (`textDocument/diagnostic`).
+    {
+        let ws = TestWorkspace::new("cancel-pull");
+        ws.write_file("main.rs", "fn main() {}\n");
+        let (mgr, mut server) = setup_connected_manager(
+            &ws,
+            json!({ "diagnosticProvider": { "interFileDependencies": false } }),
+            Duration::from_secs(5),
+        )
+        .await;
+
+        let cancel = CancelHandle::new();
+        let wait_call = tokio::spawn({
+            let mgr = Arc::clone(&mgr);
+            let cancel = cancel.clone();
+            async move {
+                mgr.execute_tool_with_cancel(
+                    "wait_for_diagnostics",
+                    &json!({ "path": "main.rs", "timeoutMs": 5000, "stableMs": 100 }),
+                    Some(&cancel),
+                )
+                .await
+            }
+        });
+
+        let open_msg = server.recv_expect().await;
+        assert_eq!(open_msg["method"], "textDocument/didOpen");
+        let pull_req = server.recv_expect().await;
+        assert_eq!(pull_req["method"], "textDocument/diagnostic");
+        let req_id = pull_req["id"].clone();
+
+        // Confirm request is tracked in pending before cancellation.
+        let before = mgr
+            .session_debug_state("rust", ws.path())
+            .await
+            .expect("debug state");
+        assert_eq!(before.pending_requests, 1);
+
+        cancel.cancel();
+        let err = wait_call.await.unwrap().unwrap_err();
+        assert!(err.contains("cancelled"), "got: {err}");
+
+        let cancel_notif = server.recv_expect().await;
+        assert_eq!(cancel_notif["method"], "$/cancelRequest");
+        assert_eq!(cancel_notif["params"]["id"], req_id);
+
+        let after = mgr
+            .session_debug_state("rust", ws.path())
+            .await
+            .expect("debug state");
+        assert_eq!(after.pending_requests, 0);
+        assert!(after.doc_sync_in_progress.values().all(|&in_prog| !in_prog));
+    }
+
+    // Subcase C: Timeout while waiting for push diagnostics.
+    {
+        let ws = TestWorkspace::new("timeout-push");
+        ws.write_file("main.rs", "fn main() {}\n");
+        let (mgr, mut server) =
+            setup_connected_manager(&ws, json!({}), Duration::from_secs(5)).await;
+
+        let wait_call = tokio::spawn({
+            let mgr = Arc::clone(&mgr);
+            async move {
+                mgr.execute_tool(
+                    "wait_for_diagnostics",
+                    &json!({ "path": "main.rs", "timeoutMs": 30, "stableMs": 10 }),
+                )
+                .await
+            }
+        });
+
+        let open_msg = server.recv_expect().await;
+        assert_eq!(open_msg["method"], "textDocument/didOpen");
+
+        let out = wait_call.await.unwrap().expect("timeout message");
+        assert!(
+            out.contains("Timed out waiting for diagnostics for main.rs after 30ms"),
+            "got: {out}"
+        );
+
+        let st = mgr
+            .session_debug_state("rust", ws.path())
+            .await
+            .expect("debug state");
+        assert_eq!(st.pending_requests, 0);
+        assert!(st.doc_sync_in_progress.values().all(|&in_prog| !in_prog));
+    }
+
+    // Subcase D: Timeout on an outstanding JSON-RPC request cleans up pending and sends $/cancelRequest.
+    {
+        let ws = TestWorkspace::new("timeout-req");
+        ws.write_file("main.rs", "fn main() {}\n");
+        let (mgr, mut server) =
+            setup_connected_manager(&ws, json!({}), Duration::from_millis(30)).await;
+
+        let hover_call = tokio::spawn({
+            let mgr = Arc::clone(&mgr);
+            async move {
+                mgr.execute_tool(
+                    "lsp_hover",
+                    &json!({ "path": "main.rs", "line": 1, "character": 0 }),
+                )
+                .await
+            }
+        });
+
+        let open_msg = server.recv_expect().await;
+        assert_eq!(open_msg["method"], "textDocument/didOpen");
+        let hover_req = server.recv_expect().await;
+        assert_eq!(hover_req["method"], "textDocument/hover");
+        let req_id = hover_req["id"].clone();
+
+        let err = hover_call.await.unwrap().unwrap_err();
+        assert!(
+            err.contains("LSP request textDocument/hover timed out"),
+            "got: {err}"
+        );
+
+        let cancel_notif = server.recv_expect().await;
+        assert_eq!(cancel_notif["method"], "$/cancelRequest");
+        assert_eq!(cancel_notif["params"]["id"], req_id);
+
+        let st = mgr
+            .session_debug_state("rust", ws.path())
+            .await
+            .expect("debug state");
+        assert_eq!(st.pending_requests, 0);
+    }
+}
+
+#[tokio::test]
+async fn server_exit_with_outstanding_request_errors_deterministically_and_cleans_up() {
+    // Subcase A: Server exits while a JSON-RPC request (`textDocument/hover`) is in flight.
+    {
+        let ws = TestWorkspace::new("exit-hover");
+        ws.write_file("main.rs", "fn main() {}\n");
+        let (mgr, mut server) =
+            setup_connected_manager(&ws, json!({}), Duration::from_secs(10)).await;
+
+        let hover_call = tokio::spawn({
+            let mgr = Arc::clone(&mgr);
+            async move {
+                mgr.execute_tool(
+                    "lsp_hover",
+                    &json!({ "path": "main.rs", "line": 1, "character": 0 }),
+                )
+                .await
+            }
+        });
+
+        let open_msg = server.recv_expect().await;
+        assert_eq!(open_msg["method"], "textDocument/didOpen");
+        let hover_req = server.recv_expect().await;
+        assert_eq!(hover_req["method"], "textDocument/hover");
+
+        let mid = mgr
+            .session_debug_state("rust", ws.path())
+            .await
+            .expect("debug state");
+        assert!(mid.alive);
+        assert_eq!(mid.pending_requests, 1);
+
+        // Deterministic process exit (EOF).
+        server.exit();
+
+        let err = hover_call.await.unwrap().unwrap_err();
+        assert_eq!(err, "LSP closed before textDocument/hover completed");
+
+        let after = mgr
+            .session_debug_state("rust", ws.path())
+            .await
+            .expect("debug state");
+        assert!(!after.alive, "session must be marked dead after EOF");
+        assert_eq!(
+            after.pending_requests, 0,
+            "pending requests must be cleared on server exit"
+        );
+
+        let statuses = mgr.statuses().await;
+        assert!(!statuses[0].running);
+    }
+
+    // Subcase B: Server exits while `wait_for_diagnostics` is waiting for publishDiagnostics.
+    {
+        let ws = TestWorkspace::new("exit-diag");
+        ws.write_file("main.rs", "fn main() {}\n");
+        let (mgr, mut server) =
+            setup_connected_manager(&ws, json!({}), Duration::from_secs(10)).await;
+
+        let wait_call = tokio::spawn({
+            let mgr = Arc::clone(&mgr);
+            async move {
+                mgr.execute_tool(
+                    "wait_for_diagnostics",
+                    &json!({ "path": "main.rs", "timeoutMs": 10000, "stableMs": 100 }),
+                )
+                .await
+            }
+        });
+
+        let open_msg = server.recv_expect().await;
+        assert_eq!(open_msg["method"], "textDocument/didOpen");
+
+        server.exit();
+
+        let out = wait_call.await.unwrap().expect("closed notice");
+        assert_eq!(
+            out,
+            "LSP closed before publishing diagnostics for main.rs.\n"
+        );
+
+        let after = mgr
+            .session_debug_state("rust", ws.path())
+            .await
+            .expect("debug state");
+        assert!(!after.alive);
+        assert_eq!(after.pending_requests, 0);
+    }
+}
+
+#[tokio::test]
+async fn unsupported_server_initiated_requests_return_method_not_found_without_wedging_client() {
+    let ws = TestWorkspace::new("server-req");
+    ws.write_file("main.rs", "fn main() {}\n");
+    let (mgr, mut server) = setup_connected_manager(&ws, json!({}), Duration::from_secs(5)).await;
+
+    let hover_call = tokio::spawn({
+        let mgr = Arc::clone(&mgr);
+        async move {
+            mgr.execute_tool(
+                "lsp_hover",
+                &json!({ "path": "main.rs", "line": 1, "character": 0 }),
+            )
+            .await
+        }
+    });
+
+    let open_msg = server.recv_expect().await;
+    assert_eq!(open_msg["method"], "textDocument/didOpen");
+    let hover_req = server.recv_expect().await;
+    assert_eq!(hover_req["method"], "textDocument/hover");
+    let hover_id = hover_req["id"].clone();
+
+    // 1. Unsupported `workspace/applyEdit` -> JSON-RPC -32601 MethodNotFound.
+    server
+        .send(&json!({
+            "jsonrpc": "2.0",
+            "id": 100,
+            "method": "workspace/applyEdit",
+            "params": { "edit": {} }
+        }))
+        .await;
+    let apply_reply = server.recv_expect().await;
+    assert_eq!(apply_reply["id"], 100);
+    assert_eq!(apply_reply["error"]["code"], -32601);
+    assert!(apply_reply.get("result").is_none());
+
+    // 2. Arbitrary unknown server-initiated method -> JSON-RPC -32601 MethodNotFound.
+    server
+        .send(&json!({
+            "jsonrpc": "2.0",
+            "id": 101,
+            "method": "experimental/nonExistentRequest",
+            "params": {}
+        }))
+        .await;
+    let unknown_reply = server.recv_expect().await;
+    assert_eq!(unknown_reply["id"], 101);
+    assert_eq!(unknown_reply["error"]["code"], -32601);
+    assert!(unknown_reply.get("result").is_none());
+
+    // 3. Supported `workspace/configuration` still returns array of nulls.
+    server
+        .send(&json!({
+            "jsonrpc": "2.0",
+            "id": 102,
+            "method": "workspace/configuration",
+            "params": { "items": [{ "section": "rust" }, { "section": "check" }] }
+        }))
+        .await;
+    let cfg_reply = server.recv_expect().await;
+    assert_eq!(cfg_reply["id"], 102);
+    assert_eq!(cfg_reply["result"], json!([null, null]));
+
+    // 4. Supported `client/registerCapability` still returns result: null.
+    server
+        .send(&json!({
+            "jsonrpc": "2.0",
+            "id": 103,
+            "method": "client/registerCapability",
+            "params": { "registrations": [] }
+        }))
+        .await;
+    let reg_reply = server.recv_expect().await;
+    assert_eq!(reg_reply["id"], 103);
+    assert_eq!(reg_reply["result"], Value::Null);
+    assert!(reg_reply.get("error").is_none());
+
+    // 5. Client is not wedged: replying to the original hover request succeeds cleanly.
+    server
+        .send_response(hover_id, json!({ "contents": "fn main()" }))
+        .await;
+    let hover_out = hover_call.await.unwrap().expect("hover should succeed");
+    assert_eq!(hover_out, "fn main()\n");
+
+    let st = mgr
+        .session_debug_state("rust", ws.path())
+        .await
+        .expect("debug state");
+    assert!(st.alive);
+    assert_eq!(st.pending_requests, 0);
+}
+
+#[tokio::test]
+async fn lsp_header_content_length_and_document_size_bounds() {
+    // 1. Missing Content-Length header.
+    let missing_cl = b"Content-Type: application/vscode-jsonrpc; charset=utf-8\r\n\r\n{}";
+    let mut r = BufReader::new(&missing_cl[..]);
+    let err = read_lsp_message(&mut r).await.unwrap_err();
+    assert!(err.contains("missing Content-Length"), "got: {err}");
+
+    // 2. Non-numeric Content-Length header.
+    let bad_cl = b"Content-Length: not-a-number\r\n\r\n{}";
+    let mut r = BufReader::new(&bad_cl[..]);
+    let err = read_lsp_message(&mut r).await.unwrap_err();
+    assert!(err.contains("missing Content-Length"), "got: {err}");
+
+    // 3. Oversized Content-Length > MAX_LSP_FRAME_BYTES.
+    let oversized = format!("Content-Length: {}\r\n\r\n", MAX_LSP_FRAME_BYTES + 1);
+    let mut r = BufReader::new(oversized.as_bytes());
+    let err = read_lsp_message(&mut r).await.unwrap_err();
+    assert!(err.contains("exceeds maximum allowed size"), "got: {err}");
+
+    // 4. Valid frame with leading blank lines, case-insensitive header, and extra header.
+    let body = br#"{"jsonrpc":"2.0","id":7,"result":"ok"}"#;
+    let mut valid = format!(
+        "\r\n\r\nContent-Type: application/json\r\ncOnTeNt-LeNgTh: {}\r\n\r\n",
+        body.len()
+    )
+    .into_bytes();
+    valid.extend_from_slice(body);
+    let mut r = BufReader::new(&valid[..]);
+    let parsed = read_lsp_message(&mut r)
+        .await
+        .expect("valid frame")
+        .expect("some value");
+    assert_eq!(parsed["id"], 7);
+    assert_eq!(parsed["result"], "ok");
+    assert!(read_lsp_message(&mut r).await.expect("eof").is_none());
+
+    // 5. Document size bound (> MAX_LSP_DOC_BYTES) rejected before sending didOpen.
+    let ws = TestWorkspace::new("doc-bounds");
+    let (mgr, _server) = setup_connected_manager(&ws, json!({}), Duration::from_secs(5)).await;
+    let huge = fs::File::create(ws.path().join("huge.rs")).expect("create huge.rs");
+    huge.set_len(MAX_LSP_DOC_BYTES + 1).expect("set_len");
+
+    let err = mgr
+        .execute_tool(
+            "lsp_hover",
+            &json!({ "path": "huge.rs", "line": 1, "character": 0 }),
+        )
+        .await
+        .unwrap_err();
+    assert!(err.contains("exceeds LSP sync size limit"), "got: {err}");
+
+    let st = mgr
+        .session_debug_state("rust", ws.path())
+        .await
+        .expect("debug state");
+    assert_eq!(st.synced_docs, 0);
+    assert_eq!(st.pending_requests, 0);
+}
