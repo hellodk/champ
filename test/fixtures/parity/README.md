@@ -4,6 +4,6 @@ Shared semantic traces for CLI RPC, Ratatui worker replay, and (post MR-2) exten
 
 | File | Consumers |
 |------|-----------|
-| `golden-turn-v1.json` | `golden-turn-parity.test.ts`; future `cli-rs/tests/golden_turn_rpc.rs` |
+| `golden-turn-v1.json` | `golden-turn-parity.test.ts`; `cli-rs/tests/golden_turn_rpc.rs` |
 
 Seed content aligns with `test/fixtures/tui/worker-turn-v1.json`.

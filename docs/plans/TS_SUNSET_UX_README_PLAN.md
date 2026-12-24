@@ -190,7 +190,7 @@ Production UX milestone #364 closed; **line-count and manual QA debt remains**.
 | P.1 | Document **supported** feature matrix: Rust CLI vs VS Code extension ([USER_GUIDE.md](../USER_GUIDE.md) table) — **done** |
 | P.2 | JSONL/RPC contract version in `cli-rs/src/rpc.rs` + `docs/SDK.md`; breaking change policy — **done:** `test/fixtures/rpc/rpc-contract-v1.json` + `rpc-contract-parity` tests |
 | P.3 | Extension `AgentController` delegates turn execution to bundled `champ --rpc` — flag `champ.experimental.rustAgent`, then default-on after parity sign-off (**MR-2**, [DECISION_MAXIMUM_RUST.md](DECISION_MAXIMUM_RUST.md)) — **started:** `RpcAgentAdapter`, `ChampRpcProcess`, `champ.experimental.rustAgent` setting |
-| P.4 | Parity suite: same golden turns for CLI TUI, headless RPC, and extension-backed RPC (latency + tool traces) — **started:** `test/fixtures/parity/golden-turn-v1.json` + `golden-turn-parity.test.ts` |
+| P.4 | Parity suite: same golden turns for CLI TUI, headless RPC, and extension-backed RPC (latency + tool traces) — **in progress:** `golden-turn-v1.json`, `golden-turn-parity.test.ts`, `cli-rs/tests/golden_turn_rpc.rs` (extension-backed RPC pending MR-2) |
 
 ### W-RUST-EXT — Extension host minimization
 

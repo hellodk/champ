@@ -27,6 +27,9 @@ use tokio::net::TcpListener;
 use tokio::sync::{broadcast, Mutex, Semaphore};
 
 use crate::agent::llm::list_configured_models;
+use crate::agent::runtime_lifecycle::{
+    InterfaceKind, LifecycleError, RuntimeLifecycle, TerminalStatus,
+};
 use crate::agent::{self, AgentRuntimeContext, TurnHooks};
 use crate::args::Flags;
 use crate::config_cmd::champ_home;
@@ -47,10 +50,11 @@ pub struct TeamRunRecord {
 
 struct SessionSlot {
     ctx: Arc<Mutex<AgentRuntimeContext>>,
-    abort: Arc<AtomicBool>,
+    lifecycle: Arc<RuntimeLifecycle>,
     last_used: AtomicU64,
 }
 
+#[derive(Debug)]
 enum SessionLookupErr {
     InvalidId(String),
     Saturated(String),
@@ -167,7 +171,7 @@ impl ServerState {
         let seq = self.session_seq.fetch_add(1, Ordering::Relaxed) + 1;
         let new_slot = Arc::new(SessionSlot {
             ctx: Arc::new(Mutex::new(ctx)),
-            abort: Arc::new(AtomicBool::new(false)),
+            lifecycle: RuntimeLifecycle::new(InterfaceKind::Server, Some(id.to_string())),
             last_used: AtomicU64::new(seq),
         });
 
@@ -202,9 +206,11 @@ impl ServerState {
         };
 
         if !Arc::ptr_eq(&chosen, &new_slot) {
+            new_slot.lifecycle.close();
             new_slot.ctx.lock().await.shutdown().await;
         }
         for old in evicted {
+            old.lifecycle.close();
             old.ctx.lock().await.shutdown().await;
         }
         Ok(chosen)
@@ -852,7 +858,7 @@ pub async fn handle_http_request(
                 }
                 (Method::POST, "abort") => {
                     if let Some(slot) = state.sessions.lock().await.get(sid).cloned() {
-                        slot.abort.store(true, Ordering::SeqCst);
+                        slot.lifecycle.cancel();
                         return Ok(json_response(StatusCode::OK, json!({ "aborted": true })));
                     }
                     return Ok(json_response(
@@ -870,7 +876,7 @@ pub async fn handle_http_request(
                 ));
             }
             if let Some(slot) = state.sessions.lock().await.remove(rest) {
-                slot.abort.store(true, Ordering::SeqCst);
+                slot.lifecycle.close();
                 tokio::spawn(async move {
                     slot.ctx.lock().await.shutdown().await;
                 });
@@ -914,14 +920,27 @@ async fn run_session_prompt(
     };
     state.turns_total.fetch_add(1, Ordering::Relaxed);
     let mut ctx = slot.ctx.lock().await;
-    slot.abort.store(false, Ordering::SeqCst);
+    let turn = match slot.lifecycle.begin_turn() {
+        Ok(guard) => guard,
+        Err(LifecycleError::Closed) => {
+            return json_response(StatusCode::GONE, json!({ "error": "session is closed" }));
+        }
+        Err(LifecycleError::Busy) => {
+            return json_response(
+                StatusCode::CONFLICT,
+                json!({ "error": "session is already busy" }),
+            );
+        }
+    };
     if let Some(m) = model_override {
         if let Err(e) = ctx.switch_model(m) {
+            let _ = turn.finish(TerminalStatus::Failed);
             return json_response(StatusCode::BAD_REQUEST, json!({ "error": e }));
         }
     }
     let mut hooks = TurnHooks {
-        abort: Some(Arc::clone(&slot.abort)),
+        abort: Some(turn.abort_flag()),
+        cancel: Some(turn.cancel_handle()),
         ..TurnHooks::default()
     };
     let mut jsonl = None;
@@ -958,7 +977,9 @@ async fn run_session_prompt(
     );
     match loop_res {
         Ok((text, status)) => {
-            let cancelled = status == "cancelled" || slot.abort.load(Ordering::SeqCst);
+            let terminal = TerminalStatus::from_loop_status(status, turn.is_cancelled());
+            let effective = turn.finish(terminal);
+            let cancelled = effective == TerminalStatus::Cancelled;
             if !cancelled {
                 let _ = crate::session_log::append_agent_turn(
                     &ctx.workspace,
@@ -981,6 +1002,12 @@ async fn run_session_prompt(
             )
         }
         Err(e) => {
+            let terminal = if turn.is_cancelled() {
+                TerminalStatus::Cancelled
+            } else {
+                TerminalStatus::Failed
+            };
+            let _ = turn.finish(terminal);
             state.errors_total.fetch_add(1, Ordering::Relaxed);
             json_response(StatusCode::INTERNAL_SERVER_ERROR, json!({ "error": e }))
         }
@@ -1695,6 +1722,69 @@ mod tests {
 
         task.abort();
         llm_srv.abort();
+        let _ = fs::remove_dir_all(&ws);
+    }
+
+    #[tokio::test]
+    async fn server_session_lifecycle_abort_and_delete_close_cleanly() {
+        let ws = std::env::temp_dir().join(format!("champ-srv-lc-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&ws);
+        fs::create_dir_all(&ws).unwrap();
+
+        let flags = Flags {
+            base_url: Some("http://127.0.0.1:9".into()),
+            model: Some("llama3.2".into()),
+            yes: true,
+            ..Flags::default()
+        };
+        let state = Arc::new(ServerState::new(&ws, &flags, "tok-lc-1".into()));
+        let slot = state.get_or_create_session("lc-sess-1").await.unwrap();
+        assert_eq!(slot.lifecycle.session_id().as_deref(), Some("lc-sess-1"));
+        assert!(!slot.lifecycle.is_busy());
+        assert!(!slot.lifecycle.is_closed());
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let st_bg = Arc::clone(&state);
+        let task = tokio::spawn(async move {
+            loop {
+                let Ok((stream, _)) = listener.accept().await else { break };
+                let io = TokioIo::new(stream);
+                let st = Arc::clone(&st_bg);
+                tokio::spawn(async move {
+                    let svc = service_fn(move |req| handle_http_request(Arc::clone(&st), req));
+                    let _ = http1::Builder::new().serve_connection(io, svc).await;
+                });
+            }
+        });
+
+        let client = Client::new();
+        // Start a simulated active turn, abort it via HTTP endpoint, verify cancel propagation
+        let turn = slot.lifecycle.begin_turn().unwrap();
+        let abort_res = client
+            .post(format!("http://{addr}/v1/sessions/lc-sess-1/abort"))
+            .bearer_auth("tok-lc-1")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(abort_res.status(), reqwest::StatusCode::OK);
+        assert!(turn.is_cancelled());
+        assert_eq!(turn.finish(TerminalStatus::Completed), TerminalStatus::Cancelled);
+        assert!(!slot.lifecycle.is_busy());
+
+        // DELETE /v1/sessions/:id closes the lifecycle and removes the slot
+        let del_res = client
+            .delete(format!("http://{addr}/v1/sessions/lc-sess-1"))
+            .bearer_auth("tok-lc-1")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(del_res.status(), reqwest::StatusCode::OK);
+        assert!(slot.lifecycle.is_closed());
+        assert_eq!(slot.lifecycle.last_terminal_status(), Some(TerminalStatus::Closed));
+        assert!(!state.has_session("lc-sess-1").await);
+
+        task.abort();
         let _ = fs::remove_dir_all(&ws);
     }
 }

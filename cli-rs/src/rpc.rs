@@ -2,14 +2,16 @@
 
 use std::io::{self, BufRead, Write};
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{mpsc, Arc, Mutex};
+use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use serde_json::{json, Value};
 
 use crate::agent::llm::list_configured_models;
+use crate::agent::runtime_lifecycle::{
+    ApprovalError, InterfaceKind, LifecycleError, RuntimeLifecycle, TerminalStatus,
+};
 use crate::agent::{self, llm, AgentRuntimeContext, TurnHooks};
 use crate::args::Flags;
 use crate::config_cmd::read_providers_document;
@@ -67,11 +69,6 @@ const MODES: &[&str] = &[
     "autonomous",
 ];
 
-struct PendingApproval {
-    token: String,
-    tx: mpsc::Sender<bool>,
-}
-
 #[derive(Clone)]
 struct RpcSnapshot {
     model: String,
@@ -85,25 +82,10 @@ struct RpcRuntime {
     rt: Arc<tokio::runtime::Runtime>,
     ctx: Arc<tokio::sync::Mutex<AgentRuntimeContext>>,
     snapshot: Mutex<RpcSnapshot>,
-    abort: Arc<AtomicBool>,
-    busy: Mutex<bool>,
+    lifecycle: Arc<RuntimeLifecycle>,
     mode: Mutex<String>,
-    session_id: Mutex<Option<String>>,
-    approval: Mutex<Option<PendingApproval>>,
     worker: Mutex<Option<JoinHandle<()>>>,
     writer: Mutex<Box<dyn Write + Send>>,
-}
-
-struct BusyResetGuard {
-    st: Arc<RpcRuntime>,
-}
-
-impl Drop for BusyResetGuard {
-    fn drop(&mut self) {
-        *self.st.busy.lock().unwrap_or_else(|e| e.into_inner()) = false;
-        *self.st.approval.lock().unwrap_or_else(|e| e.into_inner()) = None;
-        self.st.abort.store(false, Ordering::SeqCst);
-    }
 }
 
 impl RpcRuntime {
@@ -163,20 +145,15 @@ impl RpcRuntime {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .clone();
-        let session_id = self
-            .session_id
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .clone();
-        let busy = *self.busy.lock().unwrap_or_else(|e| e.into_inner());
+        let lc = self.lifecycle.snapshot();
         json!({
-            "aborting": self.abort.load(Ordering::SeqCst),
-            "busy": busy,
+            "aborting": lc.aborting,
+            "busy": lc.busy,
             "protocol": RPC_PROTOCOL_VERSION,
             "mode": mode,
             "provider": snap.provider,
             "model": snap.model,
-            "sessionId": session_id,
+            "sessionId": lc.session_id,
             "workspace": workspace.display().to_string(),
         })
     }
@@ -280,11 +257,8 @@ pub fn run_rpc_with_io<R: BufRead, W: Write + Send + 'static>(
         rt: Arc::clone(&rt),
         ctx: Arc::new(tokio::sync::Mutex::new(ctx)),
         snapshot: Mutex::new(init_snap),
-        abort: Arc::new(AtomicBool::new(false)),
-        busy: Mutex::new(false),
+        lifecycle: RuntimeLifecycle::new(InterfaceKind::Rpc, session_id),
         mode: Mutex::new(initial_mode),
-        session_id: Mutex::new(session_id),
-        approval: Mutex::new(None),
         worker: Mutex::new(None),
         writer: Mutex::new(Box::new(writer)),
     });
@@ -354,15 +328,7 @@ pub fn run_rpc_with_io<R: BufRead, W: Write + Send + 'static>(
         }
     }
 
-    runtime.abort.store(true, Ordering::SeqCst);
-    if let Some(p) = runtime
-        .approval
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .take()
-    {
-        let _ = p.tx.send(false);
-    }
+    runtime.lifecycle.close();
     runtime.join_worker();
     rt.block_on(async {
         runtime.ctx.lock().await.shutdown().await;
@@ -371,40 +337,33 @@ pub fn run_rpc_with_io<R: BufRead, W: Write + Send + 'static>(
 }
 
 fn handle_abort(runtime: Arc<RpcRuntime>, id: Option<Value>) {
-    let was_busy = *runtime.busy.lock().unwrap_or_else(|e| e.into_inner());
-    runtime.abort.store(true, Ordering::SeqCst);
-    if let Some(p) = runtime
-        .approval
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .take()
-    {
-        let _ = p.tx.send(false);
-    }
+    let was_busy = runtime.lifecycle.cancel();
     runtime.reply_ok(id, json!({ "aborted": was_busy }));
 }
 
 fn handle_compact(runtime: Arc<RpcRuntime>, id: Option<Value>) {
-    let mut busy = runtime.busy.lock().unwrap_or_else(|e| e.into_inner());
-    if *busy {
-        runtime.reply_error(id, "busy", "cannot compact while a prompt is running");
-        return;
-    }
-    *busy = true;
-    drop(busy);
+    let turn = match runtime.lifecycle.begin_turn() {
+        Ok(guard) => guard,
+        Err(LifecycleError::Busy) => {
+            runtime.reply_error(id, "busy", "cannot compact while a prompt is running");
+            return;
+        }
+        Err(LifecycleError::Closed) => {
+            runtime.reply_error(id, "closed", "RPC runtime is closed");
+            return;
+        }
+    };
 
-    runtime.abort.store(false, Ordering::SeqCst);
     let st = Arc::clone(&runtime);
     let runner = Arc::clone(&runtime);
     runner.spawn_worker(move || {
-        let _reset_guard = BusyResetGuard { st: Arc::clone(&st) };
         let report = st.rt.block_on(async {
             let mut g = st.ctx.lock().await;
             let rep = g.compact(true).await;
             st.refresh_snapshot_from_ctx(&g).await;
             rep
         });
-        drop(_reset_guard);
+        let _ = turn.finish(TerminalStatus::Completed);
         st.reply_ok(
             id,
             json!({
@@ -419,12 +378,7 @@ fn handle_compact(runtime: Arc<RpcRuntime>, id: Option<Value>) {
 }
 
 fn handle_get_session(workspace: &Path, runtime: Arc<RpcRuntime>, id: Option<Value>) {
-    let session_id = runtime
-        .session_id
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .clone()
-        .unwrap_or_default();
+    let session_id = runtime.lifecycle.session_id().unwrap_or_default();
     if session_id.is_empty() {
         runtime.reply_ok(
             id,
@@ -646,8 +600,7 @@ pub fn resolve_model_switch(
 }
 
 fn handle_set_model(runtime: Arc<RpcRuntime>, id: Option<Value>, params: &Value) {
-    let busy = *runtime.busy.lock().unwrap_or_else(|e| e.into_inner());
-    if busy {
+    if runtime.lifecycle.is_busy() {
         runtime.reply_error(
             id,
             "busy",
@@ -734,8 +687,7 @@ fn handle_set_model(runtime: Arc<RpcRuntime>, id: Option<Value>, params: &Value)
 }
 
 fn handle_set_mode(runtime: Arc<RpcRuntime>, id: Option<Value>, params: &Value) {
-    let busy = *runtime.busy.lock().unwrap_or_else(|e| e.into_inner());
-    if busy {
+    if runtime.lifecycle.is_busy() {
         runtime.reply_error(
             id,
             "busy",
@@ -791,24 +743,22 @@ fn handle_approve_tool(runtime: Arc<RpcRuntime>, id: Option<Value>, params: &Val
         }
     };
     let token = params.get("token").and_then(|v| v.as_str());
-    let mut slot = runtime.approval.lock().unwrap_or_else(|e| e.into_inner());
-    let Some(pending) = slot.take() else {
-        runtime.reply_error(id, "no_pending_approval", "no approval is pending");
-        return;
-    };
-    if let Some(expected) = token {
-        if expected != pending.token {
-            *slot = Some(pending);
+    match runtime.lifecycle.resolve_approval(token, approved) {
+        Ok(_) => runtime.reply_ok(id, json!({ "approved": approved })),
+        Err(ApprovalError::NoPendingApproval) => {
+            runtime.reply_error(id, "no_pending_approval", "no approval is pending");
+        }
+        Err(ApprovalError::TokenMismatch { .. }) => {
             runtime.reply_error(
                 id,
                 "no_pending_approval",
                 "approval token does not match",
             );
-            return;
+        }
+        Err(ApprovalError::Closed) => {
+            runtime.reply_error(id, "closed", "RPC runtime is closed");
         }
     }
-    let _ = pending.tx.send(approved);
-    runtime.reply_ok(id, json!({ "approved": approved }));
 }
 
 fn handle_prompt(
@@ -817,8 +767,7 @@ fn handle_prompt(
     id: Option<Value>,
     params: &Value,
 ) {
-    let mut busy = runtime.busy.lock().unwrap_or_else(|e| e.into_inner());
-    if *busy {
+    if runtime.lifecycle.is_busy() {
         runtime.reply_error(id, "busy", "a prompt is already running");
         return;
     }
@@ -832,19 +781,26 @@ fn handle_prompt(
         runtime.reply_error(id, "invalid_params", "prompt requires a non-empty text");
         return;
     }
-    *busy = true;
-    drop(busy);
+    let turn = match runtime.lifecycle.begin_turn() {
+        Ok(guard) => guard,
+        Err(LifecycleError::Busy) => {
+            runtime.reply_error(id, "busy", "a prompt is already running");
+            return;
+        }
+        Err(LifecycleError::Closed) => {
+            runtime.reply_error(id, "closed", "RPC runtime is closed");
+            return;
+        }
+    };
 
-    runtime.abort.store(false, Ordering::SeqCst);
     let st = Arc::clone(&runtime);
     let runner = Arc::clone(&runtime);
     let max_iter = flags.max_iterations.unwrap_or(40);
     let response_id = id;
 
     runner.spawn_worker(move || {
-        let _reset_guard = BusyResetGuard { st: Arc::clone(&st) };
-        let mut seq = 0u32;
-        let abort_flag = Arc::clone(&st.abort);
+        let abort_flag = turn.abort_flag();
+        let cancel_handle = turn.cancel_handle();
         let mut hooks = TurnHooks {
             on_text: Some(Box::new({
                 let st = Arc::clone(&st);
@@ -874,39 +830,23 @@ fn handle_prompt(
             approve: Some(Box::new({
                 let st = Arc::clone(&st);
                 move |req| {
-                    seq += 1;
-                    let token = format!("approval-{seq}");
-                    let (tx, rx) = mpsc::channel();
-                    *st.approval.lock().unwrap_or_else(|e| e.into_inner()) =
-                        Some(PendingApproval {
-                            token: token.clone(),
-                            tx,
-                        });
-                    if st.abort.load(Ordering::SeqCst) {
-                        *st.approval.lock().unwrap_or_else(|e| e.into_inner()) = None;
+                    let Ok(ticket) = st.lifecycle.register_approval(Some(&req.tool_name)) else {
+                        return false;
+                    };
+                    if st.lifecycle.is_cancelled() {
                         return false;
                     }
                     st.notify(
                         "approval.required",
                         json!({
-                            "token": token,
+                            "token": ticket.token,
                             "description": req.legacy_prompt(),
                             "tool": req.tool_name,
                             "preview": req.preview,
                             "policyReason": req.policy_reason,
                         }),
                     );
-                    loop {
-                        if st.abort.load(Ordering::SeqCst) {
-                            *st.approval.lock().unwrap_or_else(|e| e.into_inner()) = None;
-                            return false;
-                        }
-                        match rx.recv_timeout(Duration::from_millis(100)) {
-                            Ok(v) => return v,
-                            Err(mpsc::RecvTimeoutError::Timeout) => continue,
-                            Err(mpsc::RecvTimeoutError::Disconnected) => return false,
-                        }
-                    }
+                    ticket.wait_blocking(&st.lifecycle, Duration::from_millis(100))
                 }
             })),
             on_plan: Some(Box::new({
@@ -916,6 +856,7 @@ fn handle_prompt(
                 }
             })),
             abort: Some(abort_flag),
+            cancel: Some(cancel_handle),
             ..TurnHooks::default()
         };
 
@@ -935,7 +876,7 @@ fn handle_prompt(
             )
             .await;
             if let Ok((ref reply, status)) = res {
-                if status != "cancelled" && !st.abort.load(Ordering::SeqCst) {
+                if status != "cancelled" && !st.lifecycle.is_cancelled() {
                     let _ = crate::session_log::append_agent_turn(
                         &guard.workspace,
                         guard.session_id.as_deref(),
@@ -949,27 +890,28 @@ fn handle_prompt(
             res
         });
 
-        let was_aborted = st.abort.load(Ordering::SeqCst);
-        drop(_reset_guard);
-
+        let was_aborted = turn.is_cancelled();
         match outcome {
             Ok((reply, status)) => {
-                let aborted = status == "cancelled" || was_aborted;
-                let terminal: &str = if aborted {
-                    "cancelled"
-                } else {
-                    &status
-                };
+                let terminal = TerminalStatus::from_loop_status(status, was_aborted);
+                let effective = turn.finish(terminal);
+                let aborted = effective == TerminalStatus::Cancelled || was_aborted;
                 st.reply_ok(
                     response_id,
                     json!({
                         "text": reply,
-                        "status": terminal,
+                        "status": if aborted { effective.as_str() } else { status },
                         "aborted": aborted,
                     }),
                 );
             }
             Err(e) => {
+                let terminal = if was_aborted {
+                    TerminalStatus::Cancelled
+                } else {
+                    TerminalStatus::Failed
+                };
+                let _ = turn.finish(terminal);
                 st.notify("error", json!({ "message": e }));
                 notify_turn_done(&st, response_id.as_ref(), "failed", Some(e.as_str()));
                 st.reply_ok(
@@ -1031,6 +973,9 @@ mod tests {
             capabilities: llm::detect_capabilities(llm::ProviderKind::Ollama, "llama3.2", None),
         };
         let ctx = rt.block_on(AgentRuntimeContext::new(&ws, ep, false, false));
+        let lifecycle = RuntimeLifecycle::new(InterfaceKind::Rpc, Some("s-poison".into()));
+        let active_turn = lifecycle.begin_turn().unwrap();
+        let _ = lifecycle.cancel();
         let runtime = Arc::new(RpcRuntime {
             rt: Arc::clone(&rt),
             ctx: Arc::new(tokio::sync::Mutex::new(ctx)),
@@ -1041,21 +986,12 @@ mod tests {
                 mcp_servers: json!([]),
                 lsp_servers: json!([]),
             }),
-            abort: Arc::new(AtomicBool::new(true)),
-            busy: Mutex::new(true),
+            lifecycle: Arc::clone(&lifecycle),
             mode: Mutex::new("agent".into()),
-            session_id: Mutex::new(Some("s-poison".into())),
-            approval: Mutex::new(None),
             worker: Mutex::new(None),
             writer: Mutex::new(Box::new(Vec::<u8>::new())),
         });
 
-        let r1 = Arc::clone(&runtime);
-        let _ = std::thread::spawn(move || {
-            let _g = r1.busy.lock().unwrap();
-            panic!("poison busy");
-        })
-        .join();
         let r2 = Arc::clone(&runtime);
         let _ = std::thread::spawn(move || {
             let _g = r2.snapshot.lock().unwrap();
@@ -1068,12 +1004,6 @@ mod tests {
             panic!("poison mode");
         })
         .join();
-        let r4 = Arc::clone(&runtime);
-        let _ = std::thread::spawn(move || {
-            let _g = r4.approval.lock().unwrap();
-            panic!("poison approval");
-        })
-        .join();
         let r5 = Arc::clone(&runtime);
         let _ = std::thread::spawn(move || {
             let _g = r5.writer.lock().unwrap();
@@ -1081,19 +1011,13 @@ mod tests {
         })
         .join();
 
-        assert!(runtime.busy.is_poisoned());
         assert!(runtime.snapshot.is_poisoned());
         assert!(runtime.mode.is_poisoned());
-        assert!(runtime.approval.is_poisoned());
         assert!(runtime.writer.is_poisoned());
 
-        {
-            let _guard = BusyResetGuard {
-                st: Arc::clone(&runtime),
-            };
-        }
-        assert!(!*runtime.busy.lock().unwrap_or_else(|e| e.into_inner()));
-        assert!(!runtime.abort.load(Ordering::SeqCst));
+        drop(active_turn);
+        assert!(!runtime.lifecycle.is_busy());
+        assert!(!runtime.lifecycle.is_cancelled());
 
         let state = runtime.get_state(&ws);
         assert_eq!(state["busy"], false);
@@ -1107,6 +1031,95 @@ mod tests {
             Some(json!(3)),
             &json!({"approved": true}),
         );
+
+        let _ = std::fs::remove_dir_all(&ws);
+    }
+
+    #[test]
+    fn rpc_lifecycle_contract_approve_deny_cancel_and_close() {
+        let ws = std::env::temp_dir().join(format!("champ-rpc-lc-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&ws);
+        std::fs::create_dir_all(&ws).unwrap();
+
+        let rt = Arc::new(tokio::runtime::Runtime::new().unwrap());
+        let ep = llm::LlmEndpoint {
+            id: "test".into(),
+            name: "test".into(),
+            kind: llm::ProviderKind::Ollama,
+            base_url: "http://127.0.0.1:11434".into(),
+            model: "llama3.2".into(),
+            api_key: None,
+            capabilities: llm::detect_capabilities(llm::ProviderKind::Ollama, "llama3.2", None),
+        };
+        let ctx = rt.block_on(AgentRuntimeContext::new(&ws, ep, false, false));
+        let runtime = Arc::new(RpcRuntime {
+            rt: Arc::clone(&rt),
+            ctx: Arc::new(tokio::sync::Mutex::new(ctx)),
+            snapshot: Mutex::new(RpcSnapshot {
+                model: "llama3.2".into(),
+                provider: "ollama".into(),
+                tools: Vec::new(),
+                mcp_servers: json!([]),
+                lsp_servers: json!([]),
+            }),
+            lifecycle: RuntimeLifecycle::new(InterfaceKind::Rpc, Some("rpc-contract".into())),
+            mode: Mutex::new("agent".into()),
+            worker: Mutex::new(None),
+            writer: Mutex::new(Box::new(Vec::<u8>::new())),
+        });
+
+        // Approve flow with token validation
+        let turn = runtime.lifecycle.begin_turn().unwrap();
+        let ticket = runtime.lifecycle.register_approval(Some("edit_file")).unwrap();
+        let tok = ticket.token.clone();
+        handle_approve_tool(
+            Arc::clone(&runtime),
+            Some(json!(1)),
+            &json!({ "approved": true, "token": "bad-token" }),
+        );
+        assert!(runtime.lifecycle.has_pending_approval());
+        handle_approve_tool(
+            Arc::clone(&runtime),
+            Some(json!(2)),
+            &json!({ "approved": true, "token": tok }),
+        );
+        assert!(ticket.wait_blocking(&runtime.lifecycle, Duration::from_millis(5)));
+        assert_eq!(turn.finish(TerminalStatus::Completed), TerminalStatus::Completed);
+        assert!(!runtime.lifecycle.is_busy());
+        assert!(!runtime.lifecycle.has_pending_approval());
+
+        // Deny flow
+        let turn = runtime.lifecycle.begin_turn().unwrap();
+        let ticket = runtime.lifecycle.register_approval(Some("run_terminal_cmd")).unwrap();
+        handle_approve_tool(
+            Arc::clone(&runtime),
+            Some(json!(3)),
+            &json!({ "approved": false, "token": ticket.token }),
+        );
+        assert!(!ticket.wait_blocking(&runtime.lifecycle, Duration::from_millis(5)));
+        assert_eq!(turn.finish(TerminalStatus::Completed), TerminalStatus::Completed);
+
+        // Cancel flow via handle_abort cleans up pending approval and resets busy on turn finish
+        let turn = runtime.lifecycle.begin_turn().unwrap();
+        let ticket = runtime.lifecycle.register_approval(Some("write_file")).unwrap();
+        handle_abort(Arc::clone(&runtime), Some(json!(4)));
+        assert!(turn.is_cancelled());
+        assert!(!runtime.lifecycle.has_pending_approval());
+        assert!(!ticket.wait_blocking(&runtime.lifecycle, Duration::from_millis(5)));
+        assert_eq!(turn.finish(TerminalStatus::Completed), TerminalStatus::Cancelled);
+        assert_eq!(runtime.get_state(&ws)["busy"], false);
+        assert_eq!(runtime.get_state(&ws)["aborting"], false);
+
+        // Close flow transitions to Closed and denies any pending approval
+        let turn = runtime.lifecycle.begin_turn().unwrap();
+        let ticket = runtime.lifecycle.register_approval(Some("write_file")).unwrap();
+        runtime.lifecycle.close();
+        assert!(runtime.lifecycle.is_closed());
+        assert!(!runtime.lifecycle.is_busy());
+        assert!(!runtime.lifecycle.has_pending_approval());
+        assert!(!ticket.wait_blocking(&runtime.lifecycle, Duration::from_millis(5)));
+        assert_eq!(turn.finish(TerminalStatus::Completed), TerminalStatus::Closed);
+        assert_eq!(runtime.lifecycle.last_terminal_status(), Some(TerminalStatus::Closed));
 
         let _ = std::fs::remove_dir_all(&ws);
     }

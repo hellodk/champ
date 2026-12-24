@@ -230,6 +230,7 @@ pub struct TuiClickRegions {
     pub retry_last_btn: Option<Rect>,
     pub switch_endpoint_btn: Option<Rect>,
     pub diagnose_btn: Option<Rect>,
+    pub modal_rect: Option<Rect>,
     pub jump_to_latest_btn: Option<Rect>,
     pub modal_list_rows: Vec<(Rect, usize)>,
     pub tool_card_rows: Vec<(Rect, usize)>,
