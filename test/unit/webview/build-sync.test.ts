@@ -71,10 +71,9 @@ describe("webview source/build parity and ownership", () => {
       "utf8",
     );
     expect(mainJs).toContain("mountChatComposer");
-    expect(mainJs).toContain("mountToolActivityCard");
-    expect(mainJs).toContain("mountMessageEditor");
+    expect(mainJs).toContain("createChatMessageStream");
     expect(mainJs).toContain("mountSkillDropdown");
-    expect(mainJs).toContain("mountEmptyState");
+    expect(mainJs).not.toContain("function appendToolCallCard");
     expect(mainJs).not.toContain("el('div', { class: 'tool-card' })");
     expect(mainJs).not.toContain("el('textarea', { class: 'msg-edit-input' })");
     expect(mainJs).not.toContain("el('div', { class: 'skill-row' })");
@@ -103,6 +102,23 @@ describe("webview source/build parity and ownership", () => {
     );
     expect(componentsJs).toContain("renderMarkdown");
     expect(componentsJs).toContain("highlightPendingBlocks");
+  });
+
+  it("delegates chat message stream from main.js to ChampPanels.createChatMessageStream", () => {
+    const mainJs = readFileSync(
+      path.join(ROOT, "webview-ui/static/main.js"),
+      "utf8",
+    );
+    expect(mainJs).toContain("window.ChampPanels.createChatMessageStream");
+    expect(mainJs).not.toContain("function appendMessage(");
+    expect(mainJs).not.toContain("function appendStreamDelta(");
+
+    const componentsJs = readFileSync(
+      path.join(ROOT, "webview-ui/dist/components.js"),
+      "utf8",
+    );
+    expect(componentsJs).toContain("createChatMessageStream");
+    expect(componentsJs).toContain("appendStreamDelta");
   });
 
   it("delegates mode/model pickers from main.js to ChampPanels.mountComposerModeModelPickers", () => {
@@ -206,7 +222,8 @@ describe("webview source/build parity and ownership", () => {
     expect(mainJs).toContain("window.ChampPanels?.mountSettingsPanel");
     expect(mainJs).toContain("window.ChampPanels?.mountMcpPanel");
     expect(mainJs).toContain("window.ChampPanels?.mountAddModelDialogue");
-    expect(mainJs).toContain("window.ChampPanels?.mountApprovalDialog");
+    expect(mainJs).toContain("showApprovalDialog");
+    expect(mainJs).not.toContain("function showApprovalDialog(");
 
     const componentsJs = readFileSync(
       path.join(ROOT, "webview-ui/dist/components.js"),

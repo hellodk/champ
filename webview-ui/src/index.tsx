@@ -81,6 +81,11 @@ import {
   highlightPendingBlocks,
   applyHighlightToBlock,
 } from "./markdown-render";
+import {
+  createChatMessageStream,
+  type ChatMessageStreamDeps,
+  type ChatMessageStreamHandle,
+} from "./chat-message-stream";
 
 function App(): JSX.Element {
   const isMemoryPanel = (
@@ -341,6 +346,9 @@ declare global {
       applyHighlightToBlock: typeof applyHighlightToBlock;
       injectRunButtons: typeof injectRunButtons;
       handleTerminalChunk: typeof handleTerminalChunk;
+      createChatMessageStream: (
+        deps: ChatMessageStreamDeps,
+      ) => ChatMessageStreamHandle;
     };
   }
 }
@@ -374,4 +382,5 @@ window.ChampPanels = Object.assign(window.ChampPanels ?? {}, {
   applyHighlightToBlock,
   injectRunButtons,
   handleTerminalChunk,
+  createChatMessageStream,
 });

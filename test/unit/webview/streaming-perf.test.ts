@@ -22,26 +22,28 @@ const COMPONENTS_JS = readFileSync(
   path.join(ROOT, "webview-ui/dist/components.js"),
   "utf8",
 );
+const MESSAGE_STREAM_SRC = readFileSync(
+  path.join(ROOT, "webview-ui/src/chat-message-stream.tsx"),
+  "utf8",
+);
 
 describe("streaming render batching (#110)", () => {
   it("appendStreamDelta buffers and defers to the rAF scheduler", () => {
-    const fn = MAIN_JS.slice(
-      MAIN_JS.indexOf("function appendStreamDelta"),
-      MAIN_JS.indexOf("function scheduleStreamRender"),
+    const fn = MESSAGE_STREAM_SRC.slice(
+      MESSAGE_STREAM_SRC.indexOf("function appendStreamDelta"),
+      MESSAGE_STREAM_SRC.indexOf("function appendThinking"),
     );
     expect(fn).toContain("scheduleStreamRender(false)");
-    // No direct DOM re-render inside the delta path
     expect(fn).not.toContain(".innerHTML = renderMarkdown(");
     expect(fn).not.toContain("applyHighlightToBlock");
   });
 
   it("mid-stream renders skip highlighting; final pass highlights once", () => {
-    const fn = MAIN_JS.slice(
-      MAIN_JS.indexOf("function flushStreamRender"),
-      MAIN_JS.indexOf("let hljsReady"),
+    const fn = MESSAGE_STREAM_SRC.slice(
+      MESSAGE_STREAM_SRC.indexOf("function flushStreamRender"),
+      MESSAGE_STREAM_SRC.indexOf("function activateMessageEdit"),
     );
     expect(fn).toContain("isFinal");
-    // highlight only behind the final flag
     expect(fn).toMatch(
       /if \(isFinal\) \{\s*\n\s*highlightPendingBlocks\(body\);/,
     );
@@ -81,8 +83,6 @@ describe("stale-stream watchdog (#132)", () => {
       start,
       MAIN_JS.indexOf("case 'streamEnd'") + 1200,
     );
-    // Defensive ordering: the cursor must not depend on render/hljs/thinking
-    // not throwing. setStreaming(false) runs first.
     expect(caseBody.indexOf("setStreaming(false);")).toBeLessThan(
       caseBody.indexOf("scheduleStreamRender(true)"),
     );
@@ -98,14 +98,13 @@ describe("stale-stream watchdog (#132)", () => {
   });
 
   it("arms a watchdog on stream start and resets it on deltas", () => {
-    expect(MAIN_JS).toContain("STREAM_WATCHDOG_MS");
-    expect(MAIN_JS).toContain("function armStreamingWatchdog");
-    expect(MAIN_JS).toContain("function clearStreamingWatchdog");
-    // Streaming deltas re-arm the timer so a live stream never false-fires.
+    expect(MESSAGE_STREAM_SRC).toContain("STREAM_WATCHDOG_MS");
+    expect(MESSAGE_STREAM_SRC).toContain("function armStreamingWatchdog");
+    expect(MESSAGE_STREAM_SRC).toContain("function clearStreamingWatchdog");
     expect(
-      MAIN_JS.slice(
-        MAIN_JS.indexOf("function appendStreamDelta"),
-        MAIN_JS.indexOf("function scheduleStreamRender"),
+      MESSAGE_STREAM_SRC.slice(
+        MESSAGE_STREAM_SRC.indexOf("function appendStreamDelta"),
+        MESSAGE_STREAM_SRC.indexOf("function appendThinking"),
       ),
     ).toContain("armStreamingWatchdog()");
   });
@@ -113,10 +112,9 @@ describe("stale-stream watchdog (#132)", () => {
   it("setStreaming(false) always clears the watchdog timer", () => {
     const fn = MAIN_JS.slice(
       MAIN_JS.indexOf("function setStreaming("),
-      MAIN_JS.indexOf("function appendMessage"),
+      MAIN_JS.indexOf("function mountOnboardingPanel"),
     );
-    expect(fn).toContain("armStreamingWatchdog()");
-    expect(fn).toContain("clearStreamingWatchdog()");
-    expect(fn).toContain("setTimeout");
+    expect(fn).toContain("chatStream?.armStreamingWatchdog()");
+    expect(fn).toContain("chatStream?.clearStreamingWatchdog()");
   });
 });

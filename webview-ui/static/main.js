@@ -273,7 +273,6 @@
   // -------------------------------------------------------------------
 
   const messagesContainer = el('div', { class: 'messages' });
-  renderEmptyState();
 
   // Scroll pill — floating "↓ new messages" affordance shown when the
   // user scrolls up during streaming. Clicking it jumps to the bottom.
@@ -293,6 +292,21 @@
       scrollPill.setAttribute('hidden', 'true');
     }
   });
+
+  /** @type {import('../src/chat-message-stream').ChatMessageStreamHandle | null} */
+  let chatStream = null;
+  /** @type {() => void} */
+  let renderEmptyState = () => {};
+  let appendMessage = () => { throw new Error('chat stream not ready'); };
+  let appendStreamDelta = () => {};
+  let appendThinking = () => {};
+  let finalizeThinkingBlock = () => {};
+  let scheduleStreamRender = () => {};
+  let appendToolCallCard = () => {};
+  let updateToolCallResult = () => {};
+  let showError = () => {};
+  let showPiiNotice = () => {};
+  let showApprovalDialog = () => {};
 
   // -------------------------------------------------------------------
   // DOM construction — input area + bottom bar
@@ -790,9 +804,9 @@
     state.streaming = streaming;
     updatePrimaryBtn();
     if (streaming) {
-      armStreamingWatchdog();
+      chatStream?.armStreamingWatchdog();
     } else {
-      clearStreamingWatchdog();
+      chatStream?.clearStreamingWatchdog();
     }
     if (!streaming && state.currentAssistantMessage) {
       const body = state.currentAssistantMessage.querySelector('.body');
@@ -814,410 +828,59 @@
     }
   }
 
-  // --- Stale-stream watchdog (#132) -----------------------------------
-  // iOS / remote VS Code can lose the streamEnd message (or the host can
-  // abort a request without ever delivering it). If streaming stays active
-  // with no deltas past the deadline, force-exit streaming mode so the
-  // blinking cursor cannot run forever.
-  const STREAM_WATCHDOG_MS = 180000; // 3 minutes without any delta
-  let streamWatchdogTimer = null;
-
-  function armStreamingWatchdog() {
-    clearStreamingWatchdog();
-    streamWatchdogTimer = setTimeout(() => {
-      streamWatchdogTimer = null;
+  if (!window.ChampPanels?.createChatMessageStream) {
+    throw new Error('ChampPanels chat message stream missing (load components.js first)');
+  }
+  chatStream = window.ChampPanels.createChatMessageStream({
+    messagesContainer,
+    state,
+    getUserScrolledUp: () => userScrolledUp,
+    showScrollPill: () => scrollPill.removeAttribute('hidden'),
+    scrollMessagesToBottom: () => { messagesContainer.scrollTop = messagesContainer.scrollHeight; },
+    postMessage: (msg) => vscode.postMessage(msg),
+    setStreaming,
+    onWatchdogFire: () => {
       if (state.streaming) {
-        console.warn('[champ] stream watchdog fired: no deltas for ' + (STREAM_WATCHDOG_MS / 1000) + 's — forcing streaming off');
+        console.warn('[champ] stream watchdog fired: no deltas for 180s — forcing streaming off');
         setStreaming(false);
       }
-    }, STREAM_WATCHDOG_MS);
-  }
+    },
+    getTextarea: () => textarea,
+    sendCurrentInput,
+    onEmptyPromptSelect: (text) => {
+      textarea.value = text;
+      textarea.dispatchEvent(new Event('input'));
+      textarea.focus();
+    },
+  });
+  ({
+    appendMessage,
+    appendStreamDelta,
+    appendThinking,
+    finalizeThinkingBlock,
+    scheduleStreamRender,
+    appendToolCallCard,
+    updateToolCallResult,
+    showError,
+    showPiiNotice,
+    showApprovalDialog,
+    renderEmptyState,
+  } = {
+    appendMessage: chatStream.appendMessage.bind(chatStream),
+    appendStreamDelta: chatStream.appendStreamDelta.bind(chatStream),
+    appendThinking: chatStream.appendThinking.bind(chatStream),
+    finalizeThinkingBlock: chatStream.finalizeThinkingBlock.bind(chatStream),
+    scheduleStreamRender: chatStream.scheduleStreamRender.bind(chatStream),
+    appendToolCallCard: chatStream.appendToolCallCard.bind(chatStream),
+    updateToolCallResult: chatStream.updateToolCallResult.bind(chatStream),
+    showError: chatStream.showError.bind(chatStream),
+    showPiiNotice: chatStream.showPiiNotice.bind(chatStream),
+    showApprovalDialog: chatStream.showApprovalDialog.bind(chatStream),
+    renderEmptyState: chatStream.renderEmptyState.bind(chatStream),
+  });
+  renderEmptyState();
 
-  function clearStreamingWatchdog() {
-    if (streamWatchdogTimer) {
-      clearTimeout(streamWatchdogTimer);
-      streamWatchdogTimer = null;
-    }
-  }
 
-  function appendMessage(role, text) {
-    if (state.messages.length === 0) {
-      messagesContainer.innerHTML = '';
-    }
-    const msgIdx = state.messages.length;
-    const msg = { role, text, toolCalls: [] };
-    state.messages.push(msg);
-
-    const messageEl = el('div', { class: `message ${role}` });
-    const bodyEl = el('div', { class: 'body' });
-    // Render markdown for assistant messages; user messages stay as
-    // plain text (what the user typed).
-    if (text) {
-      if (role === 'assistant') {
-        bodyEl.dataset.rawText = text;
-        bodyEl.innerHTML = renderMarkdown(text);
-        highlightPendingBlocks(bodyEl);
-      } else {
-        bodyEl.textContent = text;
-      }
-    }
-    // Only show the blinking cursor on the CURRENT streaming message —
-    // not on restored/completed ones. The caller sets
-    // state.currentAssistantMessage after this returns, which is only
-    // done for new live messages, not for history restores.
-    // We add the class here and the caller is responsible for it being
-    // the active streaming message or removing it immediately.
-
-    // Per-message action bar — floats on the right, visible on hover.
-    const actions = el('div', { class: 'msg-actions' });
-
-    if (role === 'user') {
-      const retryBtn = el('button', { class: 'msg-action', title: 'Retry' });
-      retryBtn.append(codicon('refresh'));
-      retryBtn.addEventListener('click', () => {
-        const originalText = state.messages[msgIdx]?.text || text;
-        state.messages.splice(msgIdx);
-        state.currentAssistantMessage = null;
-        messagesContainer.innerHTML = '';
-        if (state.messages.length === 0) renderEmptyState();
-        else for (const m of state.messages) appendMessage(m.role, m.text);
-        textarea.value = originalText;
-        sendCurrentInput();
-      });
-      const copyBtn = el('button', { class: 'msg-action', title: 'Copy' });
-      copyBtn.append(codicon('copy'));
-      copyBtn.addEventListener('click', () => {
-        vscode.postMessage({ type: 'copyToClipboard', text: bodyEl.textContent || '' });
-      });
-      // Edit button — opens inline textarea for the user to update the message.
-      const editBtn = el('button', { class: 'msg-action', title: 'Edit' });
-      editBtn.append(codicon('edit'));
-      editBtn.addEventListener('click', () => {
-        const originalText = state.messages[msgIdx]?.text || text;
-        activateMessageEdit(
-          messageEl,
-          bodyEl,
-          originalText,
-          (newText) => {
-            // Restore body display (in case user edits again later).
-            bodyEl.textContent = newText;
-            state.messages[msgIdx].text = newText;
-            // Tell the host to truncate history + resubmit.
-            vscode.postMessage({
-              type: 'editUserMessage',
-              originalText,
-              newText,
-            });
-          },
-          () => {
-            // Cancel: restore original text.
-            bodyEl.textContent = state.messages[msgIdx]?.text || originalText;
-          },
-        );
-      });
-      actions.append(retryBtn, editBtn, copyBtn);
-    }
-
-    if (role === 'assistant') {
-      const copyBtn = el('button', { class: 'msg-action', title: 'Copy' });
-      copyBtn.append(codicon('copy'));
-      copyBtn.addEventListener('click', () => {
-        vscode.postMessage({ type: 'copyToClipboard', text: bodyEl.textContent || '' });
-      });
-      const delBtn = el('button', { class: 'msg-action', title: 'Delete' });
-      delBtn.append(codicon('trash'));
-      delBtn.addEventListener('click', () => {
-        state.messages.splice(msgIdx, 1);
-        messageEl.remove();
-      });
-      actions.append(copyBtn, delBtn);
-    }
-
-    messageEl.append(bodyEl, actions);
-    messagesContainer.append(messageEl);
-    if (!userScrolledUp) {
-      messagesContainer.scrollTop = messagesContainer.scrollHeight;
-    }
-    // Phase 1 (Feature 2): track the last assistant message for regeneration.
-    if (role === 'assistant') {
-      lastAssistantMsg = messageEl;
-    }
-    return messageEl;
-  }
-
-  function appendStreamDelta(text) {
-    armStreamingWatchdog();
-    if (!state.currentAssistantMessage) {
-      state.currentAssistantMessage = appendMessage('assistant', '');
-      const b = state.currentAssistantMessage.querySelector('.body');
-      if (b) b.classList.add('streaming-cursor');
-    }
-    const body = state.currentAssistantMessage.querySelector('.body');
-    // First token — swap thinking dots for the streaming cursor.
-    if (!state.streamingHasText && body) {
-      state.streamingHasText = true;
-      body.classList.remove('thinking');
-      body.classList.add('streaming-cursor');
-    }
-    if (body) {
-      // Buffer raw markdown text and render at most once per animation
-      // frame (#110): re-rendering full-message innerHTML per token is
-      // O(n²) across a response.
-      const raw = (body.dataset.rawText || '') + text;
-      body.dataset.rawText = raw;
-      scheduleStreamRender(false);
-    }
-  }
-
-  // --- Reasoning / chain-of-thought ("Thinking") UI ---------------------
-  // Reasoning from any reasoning-capable model renders in a collapsible
-  // section above the final answer. It is NEVER mixed with the answer body.
-  // The section is created lazily on the first reasoning delta; it is
-  // collapsed by default and expandable by clicking the header.
-
-  function ensureThinkingBlock() {
-    if (state.thinkingBlock && state.thinkingBlock.isConnected) return state.thinkingBlock;
-    const msg = state.currentAssistantMessage;
-    if (!msg) return null;
-    const block = el('div', { class: 'thinking-block collapsed' });
-    const header = el('div', { class: 'thinking-header', tabindex: '0', 'aria-expanded': 'false', role: 'button' });
-    const icon = el('span', { class: 'thinking-icon', textContent: '🧠' });
-    const label = el('span', { class: 'thinking-label', textContent: 'Thinking…' });
-    const chevron = el('span', { class: 'thinking-chevron' });
-    header.append(icon, label, chevron);
-    const body = el('div', { class: 'thinking-body' });
-    body.dataset.rawText = '';
-    block.append(header, body);
-    header.addEventListener('click', () => toggleThinkingBlock(block, header));
-    header.addEventListener('keydown', (e) => {
-      if (e.key === 'Enter' || e.key === ' ') {
-        e.preventDefault();
-        toggleThinkingBlock(block, header);
-      }
-    });
-    // Insert the thinking block ABOVE the assistant answer body.
-    const bodyEl = msg.querySelector('.body');
-    if (bodyEl) msg.insertBefore(block, bodyEl);
-    else msg.prepend(block);
-    state.thinkingBlock = block;
-    return block;
-  }
-
-  function toggleThinkingBlock(block, header) {
-    const collapsed = block.classList.toggle('collapsed');
-    if (header) header.setAttribute('aria-expanded', String(!collapsed));
-  }
-
-  function appendThinking(text) {
-    armStreamingWatchdog();
-    if (!state.currentAssistantMessage) {
-      state.currentAssistantMessage = appendMessage('assistant', '');
-    }
-    const block = ensureThinkingBlock();
-    if (!block) return;
-    state.isThinking = true;
-    state.hasThinking = true;
-    // The real reasoning text replaces the waiting dots on the answer body.
-    const body = state.currentAssistantMessage.querySelector('.body');
-    if (body && body.classList.contains('thinking')) {
-      body.classList.remove('thinking');
-      if (state.streamingHasText) body.classList.add('streaming-cursor');
-    }
-    const tb = block.querySelector('.thinking-body');
-    tb.dataset.rawText = (tb.dataset.rawText || '') + text;
-    // Reasoning renders as plain text with preserved whitespace — no markdown
-    // re-interpretation of intermediate chain-of-thought.
-    tb.textContent = tb.dataset.rawText;
-    if (!userScrolledUp) {
-      messagesContainer.scrollTop = messagesContainer.scrollHeight;
-    }
-  }
-
-  function finalizeThinkingBlock() {
-    if (state.hasThinking) {
-      const label = state.thinkingBlock ? state.thinkingBlock.querySelector('.thinking-label') : null;
-      if (label) label.textContent = 'Thinking';
-    }
-  }
-
-  // --- Streaming render scheduler (#110) -------------------------------
-  let streamRenderQueued = false;
-
-  function scheduleStreamRender(isFinal) {
-    if (isFinal) {
-      // Final flush wins: cancel any queued frame so we render exactly once.
-      streamRenderQueued = false;
-      flushStreamRender(true);
-      return;
-    }
-    if (streamRenderQueued) return;
-    streamRenderQueued = true;
-    requestAnimationFrame(() => {
-      streamRenderQueued = false;
-      flushStreamRender(false);
-    });
-  }
-
-  function flushStreamRender(isFinal) {
-    const body = state.currentAssistantMessage
-      ? state.currentAssistantMessage.querySelector('.body')
-      : null;
-    if (!body) return;
-    const raw = body.dataset.rawText || '';
-    if (!raw && !isFinal) return;
-    body.innerHTML = renderMarkdown(raw);
-    // Highlight only on the final pass — mid-stream highlighting re-runs
-    // hljs over every block on every frame because innerHTML recreates the
-    // elements and defeats the data-highlighted guard.
-    if (isFinal) {
-      highlightPendingBlocks(body);
-    }
-    if (userScrolledUp) {
-      scrollPill.removeAttribute('hidden');
-    } else {
-      messagesContainer.scrollTop = messagesContainer.scrollHeight;
-    }
-  }
-
-  /**
-   * Replace a user message body with an edit textarea.
-   * Calls onConfirm(newText) or onCancel() when the user finishes.
-   */
-  function activateMessageEdit(messageEl, bodyEl, originalText, onConfirm, onCancel) {
-    const mount = el('div', { class: 'preact-message-editor' });
-    bodyEl.innerHTML = '';
-    bodyEl.append(mount);
-    window.ChampPanels?.mountMessageEditor?.(mount, { value: originalText, onConfirm, onCancel });
-    mount.querySelector('textarea')?.focus();
-    const input = mount.querySelector('textarea');
-    if (input) input.selectionStart = input.selectionEnd = input.value.length;
-  }
-
-  function appendToolCallCard(toolName, args) {
-    if (!state.currentAssistantMessage) {
-      state.currentAssistantMessage = appendMessage('assistant', '');
-      const body = state.currentAssistantMessage.querySelector('.body');
-      if (body) body.classList.add('streaming-cursor');
-    }
-    const card = el('div', { class: 'tool-card-host' });
-    card.dataset.collapsed = 'true';
-    card.dataset.toolName = toolName;
-    card.dataset.toolArgs = JSON.stringify(args || {});
-    window.ChampPanels?.mountToolActivityCard?.(card, {
-      toolName, args: args || {}, onCopy: text => vscode.postMessage({ type: 'copyToClipboard', text }),
-      onOpenFile: filePath => vscode.postMessage({ type: 'openGeneratedFileRequest', filePath }),
-    });
-    state.currentAssistantMessage.append(card);
-    messagesContainer.scrollTop = messagesContainer.scrollHeight;
-    return card;
-  }
-
-  function updateToolCallResult(toolName, result, success) {
-    const cards = messagesContainer.querySelectorAll('.tool-card-host');
-    for (let i = cards.length - 1; i >= 0; i--) {
-      const card = cards[i];
-      if (card.dataset.toolName === toolName && !card.dataset.completed) {
-        card.dataset.completed = 'true';
-        if (!success) card.classList.add('error');
-        const args = (() => { try { return JSON.parse(card.dataset.toolArgs || "{}"); } catch { return {}; } })();
-        window.ChampPanels?.updateToolActivityCard?.(card, {
-          toolName, args, result: result || (success ? 'Done' : 'Failed'), success,
-          onCopy: text => vscode.postMessage({ type: 'copyToClipboard', text }),
-          onOpenFile: filePath => vscode.postMessage({ type: 'openGeneratedFileRequest', filePath }),
-        });
-        return;
-      }
-    }
-  }
-
-  function getErrorHint(msg) {
-    if (/unauthorized|401|api.?key|authentication/i.test(msg))
-      return 'Run Champ: Set API Key from the command palette (Ctrl+Shift+P).';
-    if (/econnrefused|connection refused|ECONNREFUSED/i.test(msg))
-      return 'Is your local server running? For Ollama try: ollama serve';
-    if (/enotfound|network|getaddrinfo/i.test(msg))
-      return 'Check your network connection and provider base URL in .champ/config.yaml.';
-    if (/context.?length|token.?limit|too long/i.test(msg))
-      return 'The conversation is too long. Start a new chat or use a model with a larger context window.';
-    return null;
-  }
-
-  function showError(message) {
-    const messageEl = el('div', { class: 'message error' });
-    const bodyEl = el('div', { class: 'body' });
-    bodyEl.appendChild(document.createTextNode(message));
-    const hint = getErrorHint(message);
-    if (hint) {
-      const hintEl = el('p', { class: 'error-hint' }, [hint]);
-      bodyEl.append(hintEl);
-    }
-    messageEl.append(bodyEl);
-    messagesContainer.append(messageEl);
-    messagesContainer.scrollTop = messagesContainer.scrollHeight;
-    setStreaming(false);
-  }
-
-  function showPiiNotice(summary) {
-    const notice = el('div', { class: 'pii-notice' });
-    const em = el('em', {}, [summary]);
-    notice.append(document.createTextNode('🔒 '), em);
-    messagesContainer.append(notice);
-    if (!userScrolledUp) messagesContainer.scrollTop = messagesContainer.scrollHeight;
-    setTimeout(() => { if (notice.parentNode) notice.remove(); }, 8000);
-  }
-
-  // Per-session auto-approve flag. When true, all subsequent approval
-  // requests are auto-allowed without showing a dialog.
-  let sessionAutoApprove = false;
-
-  /**
-   * Show an inline approval dialog when the agent wants to execute
-   * a destructive tool (create/edit/delete file, run terminal).
-   *
-   * Options:
-   *   Allow            — approve this one tool call
-   *   Allow for Session — auto-approve all remaining calls in this session
-   *   Deny             — skip this tool, agent continues
-   *   Deny & Stop      — skip and abort the entire agent loop
-   */
-  function showApprovalDialog(id, description, preview) {
-    // If session auto-approve is active, approve immediately.
-    if (sessionAutoApprove) {
-      vscode.postMessage({ type: 'approvalResponse', id, approved: true });
-      return;
-    }
-
-    const host = el('div');
-    messagesContainer.append(host);
-    window.ChampPanels?.mountApprovalDialog?.(host, {
-      id,
-      description,
-      preview,
-      onAllow: () => host.remove(),
-      onAllowSession: () => {
-        sessionAutoApprove = true;
-        host.remove();
-      },
-      onDeny: () => host.remove(),
-      onDenyStop: () => {
-        host.remove();
-        setStreaming(false);
-      },
-    });
-    messagesContainer.scrollTop = messagesContainer.scrollHeight;
-  }
-
-  function renderEmptyState() {
-    messagesContainer.innerHTML = '';
-    window.ChampPanels?.mountEmptyState?.(messagesContainer, {
-      mode: state.mode || 'agent',
-      onSelectPrompt: (text) => {
-        textarea.value = text;
-        textarea.dispatchEvent(new Event('input'));
-        textarea.focus();
-      },
-    });
-  }
 
   // -------------------------------------------------------------------
   // Onboarding (first-run) panel — delegated to Preact OnboardingPanel
@@ -1316,11 +979,14 @@
           console.error('[champ] injectRunButtons threw:', err);
         }
         // Phase 1: inject regenerate button and follow-up suggestions.
-        if (lastAssistantMsg) {
-          const body = lastAssistantMsg.querySelector('.body');
-          const responseText = body ? (body.dataset.rawText || body.textContent || '') : '';
-          injectRegenerateButton(lastAssistantMsg);
-          injectFollowUps(lastAssistantMsg, responseText);
+        {
+          const lastMsg = chatStream?.getLastAssistantMessage();
+          if (lastMsg) {
+            const body = lastMsg.querySelector('.body');
+            const responseText = body ? (body.dataset.rawText || body.textContent || '') : '';
+            injectRegenerateButton(lastMsg);
+            injectFollowUps(lastMsg, responseText);
+          }
         }
         break;
       case 'toolCallStart': {
@@ -1383,7 +1049,7 @@
         updateQueueBadge();
         updatePrimaryBtn();
         // Reset per-session auto-approve on session switch/new chat.
-        sessionAutoApprove = false;
+        chatStream?.resetSessionAutoApprove();
         // Clear activity log on new chat / session switch.
         activityLog.clear();
         state.sessionInputTokens = 0;
@@ -1717,8 +1383,6 @@
   // ---------------------------------------------------------------------------
   // Phase 1 — Response regeneration button (Feature 2)
   // ---------------------------------------------------------------------------
-
-  let lastAssistantMsg = null;
 
   function injectRegenerateButton(msgEl) {
     const existing = document.getElementById('champ-regen-btn');
