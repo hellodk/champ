@@ -911,7 +911,7 @@ fn entry_readable_under_policy(
 }
 
 #[allow(clippy::too_many_arguments)]
-async fn execute_inner_with_context(
+pub(super) async fn execute_inner_with_context(
     workspace: &Path,
     name: &str,
     args: &Value,
