@@ -9,7 +9,9 @@ use std::path::Path;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
-use crate::audit_log::{hash_chain_status, verify_hash_chain};
+use crate::audit_log::{
+    read_audit_snapshot, verify_hash_chain, verify_hash_chain_from_str, VERIFIED_CHAIN_STATUS,
+};
 use crate::error::{ChampError, ChampResult};
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -40,19 +42,14 @@ fn compute_bundle_digest(schema_version: u32, chain_status: &str, verified_entri
 
 /// Export a tamper-evident audit bundle for `workspace`.
 pub fn export_audit_bundle(workspace: &Path) -> ChampResult<AuditBundle> {
-    let audit_path = workspace.join(".champ").join("audit.jsonl");
-    let raw_jsonl = if audit_path.exists() {
-        fs::read_to_string(&audit_path)
-            .map_err(|e| ChampError::io(format!("read {}", audit_path.display()), e))?
-    } else {
-        String::new()
-    };
-
-    let verified_entries = verify_hash_chain(workspace)
+    let raw_jsonl = read_audit_snapshot(workspace)
         .map_err(|reason| ChampError::policy_denied(Some("audit-chain".into()), reason))?;
-    let chain_status = hash_chain_status(workspace).to_string();
+    let verified_entries = verify_hash_chain_from_str(&raw_jsonl)
+        .map_err(|reason| ChampError::policy_denied(Some("audit-chain".into()), reason))?;
+    let chain_status = VERIFIED_CHAIN_STATUS.to_string();
     let schema_version = 1;
-    let bundle_sha256 = compute_bundle_digest(schema_version, &chain_status, verified_entries, &raw_jsonl);
+    let bundle_sha256 =
+        compute_bundle_digest(schema_version, &chain_status, verified_entries, &raw_jsonl);
 
     Ok(AuditBundle {
         schema_version,
@@ -63,7 +60,8 @@ pub fn export_audit_bundle(workspace: &Path) -> ChampResult<AuditBundle> {
     })
 }
 
-/// Verify an exported `AuditBundle` offline; detects any single-byte tampering.
+/// Verify an exported `AuditBundle` offline; validates both the outer digest and
+/// the embedded JSONL SHA-256 hash chain and entry count.
 pub fn verify_audit_bundle(bundle: &AuditBundle) -> ChampResult<()> {
     if bundle.schema_version != 1 {
         return Err(ChampError::validation(
@@ -81,6 +79,30 @@ pub fn verify_audit_bundle(bundle: &AuditBundle) -> ChampResult<()> {
         return Err(ChampError::policy_denied(
             Some("audit-bundle-integrity".into()),
             "audit bundle SHA-256 digest mismatch — bundle has been tampered with",
+        ));
+    }
+    if bundle.chain_status != VERIFIED_CHAIN_STATUS {
+        return Err(ChampError::policy_denied(
+            Some("audit-bundle-integrity".into()),
+            format!(
+                "audit bundle chainStatus is not verified: '{}'",
+                bundle.chain_status
+            ),
+        ));
+    }
+    let actual_entries = verify_hash_chain_from_str(&bundle.raw_jsonl).map_err(|reason| {
+        ChampError::policy_denied(
+            Some("audit-chain".into()),
+            format!("embedded audit hash chain invalid: {reason}"),
+        )
+    })?;
+    if actual_entries != bundle.verified_entries {
+        return Err(ChampError::policy_denied(
+            Some("audit-bundle-integrity".into()),
+            format!(
+                "audit bundle verifiedEntries mismatch: claimed {}, verified {}",
+                bundle.verified_entries, actual_entries
+            ),
         ));
     }
     Ok(())
@@ -142,10 +164,7 @@ pub fn run_audit_cli(workspace: &Path, argv: &[String]) -> (i32, String, String)
         "status" => match verify_hash_chain(workspace) {
             Ok(count) => (
                 0,
-                format!(
-                    "Audit hash chain: {} ({count} verified entries)\n",
-                    hash_chain_status(workspace)
-                ),
+                format!("Audit hash chain: {VERIFIED_CHAIN_STATUS} ({count} verified entries)\n"),
                 String::new(),
             ),
             Err(reason) => (3, String::new(), format!("Audit hash chain invalid: {reason}\n")),
@@ -207,6 +226,39 @@ pub fn run_audit_cli(workspace: &Path, argv: &[String]) -> (i32, String, String)
 mod tests {
     use super::*;
 
+    struct TemporaryHome {
+        path: std::path::PathBuf,
+        original_home: Option<std::ffi::OsString>,
+    }
+
+    impl TemporaryHome {
+        fn new() -> Self {
+            let path = std::env::temp_dir().join(format!(
+                "champ-audit-test-home-{}-{}",
+                std::process::id(),
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap()
+                    .as_nanos()
+            ));
+            fs::create_dir_all(&path).unwrap();
+            let original_home = std::env::var_os("HOME");
+            std::env::set_var("HOME", &path);
+            Self { path, original_home }
+        }
+    }
+
+    impl Drop for TemporaryHome {
+        fn drop(&mut self) {
+            if let Some(home) = self.original_home.take() {
+                std::env::set_var("HOME", home);
+            } else {
+                std::env::remove_var("HOME");
+            }
+            let _ = fs::remove_dir_all(&self.path);
+        }
+    }
+
     #[test]
     fn audit_bundle_verifies_valid_chain_and_detects_single_byte_tampering() {
         let ws = std::env::temp_dir().join(format!("champ-audit-bundle-{}", std::process::id()));
@@ -226,5 +278,130 @@ mod tests {
         assert!(err.to_string().contains("tampered"));
 
         let _ = fs::remove_dir_all(&ws);
+    }
+
+    #[test]
+    fn audit_bundle_exports_recorded_events_from_sshfs_redirected_state() {
+        let _env_lock = crate::security::TEST_ENV_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let home = TemporaryHome::new();
+        let mount_id = format!(
+            "audit-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        );
+        let ws = home.path.join(".champ").join("mounts").join(&mount_id);
+        fs::create_dir_all(&ws).unwrap();
+
+        let expected_state = home.path.join(".champ").join("remote-state").join(&mount_id);
+        let effective_state = crate::remote_ssh::effective_local_state_dir(&ws);
+        assert_eq!(effective_state, expected_state);
+
+        crate::audit_log::record_tool(&ws, "read_file", "allow", "ok", Some("src/lib.rs"));
+        let mounted_audit_path = ws.join(".champ").join("audit.jsonl");
+        let redirected_audit_path = effective_state.join(".champ").join("audit.jsonl");
+        assert!(!mounted_audit_path.exists());
+        assert!(redirected_audit_path.is_file());
+        let recorded_chain = fs::read_to_string(&redirected_audit_path).unwrap();
+
+        let bundle = export_audit_bundle(&ws).unwrap();
+        assert_eq!(bundle.verified_entries, 1);
+        assert_eq!(bundle.raw_jsonl, recorded_chain);
+        verify_audit_bundle(&bundle).unwrap();
+    }
+
+    #[test]
+    fn audit_bundle_rejects_recomputed_digest_for_embedded_chain_changes_and_count_mismatch() {
+        let ws = std::env::temp_dir().join(format!(
+            "champ-audit-bundle-chain-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&ws).unwrap();
+        crate::audit_log::record_tool(&ws, "read_file", "allow", "ok", Some("src/lib.rs"));
+        crate::audit_log::record_tool(&ws, "write_file", "allow", "ok", Some("out.rs"));
+        let original = export_audit_bundle(&ws).unwrap();
+
+        let mut corrupted = original.clone();
+        corrupted.raw_jsonl = corrupted.raw_jsonl.replacen("read_file", "delete_file", 1);
+        corrupted.bundle_sha256 = compute_bundle_digest(
+            corrupted.schema_version,
+            &corrupted.chain_status,
+            corrupted.verified_entries,
+            &corrupted.raw_jsonl,
+        );
+        assert!(verify_audit_bundle(&corrupted).is_err());
+
+        let mut removed = original.clone();
+        let first_line_end = removed.raw_jsonl.find('\n').unwrap() + 1;
+        removed.raw_jsonl.drain(..first_line_end);
+        removed.bundle_sha256 = compute_bundle_digest(
+            removed.schema_version,
+            &removed.chain_status,
+            removed.verified_entries,
+            &removed.raw_jsonl,
+        );
+        assert!(verify_audit_bundle(&removed).is_err());
+
+        let mut added = original.clone();
+        added.raw_jsonl.push_str("{}\n");
+        added.bundle_sha256 = compute_bundle_digest(
+            added.schema_version,
+            &added.chain_status,
+            added.verified_entries,
+            &added.raw_jsonl,
+        );
+        assert!(verify_audit_bundle(&added).is_err());
+
+        let mut invalid_line = original.clone();
+        invalid_line.raw_jsonl.push_str("{not-json}\n");
+        invalid_line.bundle_sha256 = compute_bundle_digest(
+            invalid_line.schema_version,
+            &invalid_line.chain_status,
+            invalid_line.verified_entries,
+            &invalid_line.raw_jsonl,
+        );
+        assert!(verify_audit_bundle(&invalid_line).is_err());
+
+        let mut wrong_count = original.clone();
+        wrong_count.verified_entries += 1;
+        wrong_count.bundle_sha256 = compute_bundle_digest(
+            wrong_count.schema_version,
+            &wrong_count.chain_status,
+            wrong_count.verified_entries,
+            &wrong_count.raw_jsonl,
+        );
+        assert!(verify_audit_bundle(&wrong_count)
+            .unwrap_err()
+            .to_string()
+            .contains("verifiedEntries mismatch"));
+
+        let _ = fs::remove_dir_all(&ws);
+    }
+
+    #[test]
+    fn audit_bundle_rejects_verified_empty_bundle() {
+        let mut bundle = AuditBundle {
+            schema_version: 1,
+            chain_status: VERIFIED_CHAIN_STATUS.to_string(),
+            verified_entries: 0,
+            raw_jsonl: String::new(),
+            bundle_sha256: String::new(),
+        };
+        bundle.bundle_sha256 = compute_bundle_digest(
+            bundle.schema_version,
+            &bundle.chain_status,
+            bundle.verified_entries,
+            &bundle.raw_jsonl,
+        );
+
+        assert!(verify_audit_bundle(&bundle).is_err());
     }
 }
