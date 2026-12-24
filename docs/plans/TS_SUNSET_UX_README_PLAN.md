@@ -198,7 +198,7 @@ Production UX milestone #364 closed; **line-count and manual QA debt remains**.
 
 | Step | Action |
 |------|--------|
-| E.1 | Bundle platform `champ` binary in VSIX (existing release triples); health-check on activation — **started:** `resolve-champ-binary.ts` + `probeChampBinary` on MR-2 enable |
+| E.1 | Bundle platform `champ` binary in VSIX (existing release triples); health-check on activation — **in progress:** `stage-vsix-champ-binaries.sh`, `bin/champ-<triple>` in release VSIX, `resolve-champ-binary.ts` + `probeChampBinary` |
 | E.2 | Replace in-process TS agent loop with RPC client (`src/agent/` → thin adapter); retain fallback behind setting until MR-2 exit — **started:** `RpcAgentAdapter` behind `champ.experimental.rustAgent` |
 | E.3 | Route index rebuild / heavy tool execution through Rust where duplicated today (`src/indexing/` mutate paths) — **MR-3** |
 | E.4 | LOC budget on `src/ui/chat-view-provider.ts` + agent glue; delete dead TS paths when RPC default — **MR-4** |

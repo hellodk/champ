@@ -20,7 +20,16 @@ function mockRpc(): {
     abort: vi.fn().mockResolvedValue({ aborted: true }),
     setMode: vi.fn().mockResolvedValue({ mode: "agent" }),
     approveTool: vi.fn().mockResolvedValue({ approved: true }),
-    getState: vi.fn(),
+    getState: vi.fn().mockResolvedValue({
+      protocol: 1,
+      busy: false,
+      aborting: false,
+      sessionId: "sess-rpc-1",
+      mode: "agent",
+    }),
+    getSession: vi
+      .fn()
+      .mockResolvedValue({ sessionId: "sess-rpc-1", messages: 0 }),
   };
   const rpc = {
     getClient: () => client,
@@ -57,6 +66,13 @@ describe("RpcAgentAdapter (MR-2)", () => {
     expect(prompt).toHaveBeenCalledWith("hello");
     expect(deltas).toContain("tool:read_file");
     expect(deltas).toContain("hi");
+  });
+
+  it("syncFromRpc stores session id from get_state", async () => {
+    const { rpc } = mockRpc();
+    const adapter = new RpcAgentAdapter(rpc);
+    await adapter.syncFromRpc();
+    expect(adapter.getSessionId()).toBe("sess-rpc-1");
   });
 
   it("forwards approval to approveTool on the RPC client", async () => {

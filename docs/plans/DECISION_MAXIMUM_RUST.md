@@ -62,7 +62,7 @@ flowchart LR
 |-------|--------|---------------|
 | **MR-0** | Ratatui P0 + zero `champ-ts` on CLI paths ([#526](https://github.com/hellodk/champ/issues/526), [#525](https://github.com/hellodk/champ/issues/525)) | TUI fully Rust; docs match |
 | **MR-1** | RPC contract freeze + parity tests (W-PARITY P.2) | **Done** — v1 fixture + TS/Rust parity tests + SDK breaking-change policy; Rust `champ --rpc` emits `turn.done` on terminal agent failures (TS parity) |
-| **MR-2** | Extension delegates **turn execution** to `champ --rpc` behind `champ.experimental.rustAgent` (W-PARITY P.3 → promoted default) | **In progress** — opt-in setting + `RpcAgentAdapter` / `ChampRpcProcess`; VSIX binary bundling (E.1) and session/history parity remain |
+| **MR-2** | Extension delegates **turn execution** to `champ --rpc` behind `champ.experimental.rustAgent` (W-PARITY P.3 → promoted default) | **In progress** — opt-in setting + `RpcAgentAdapter` / `ChampRpcProcess` + `syncFromRpc` session id; VSIX bundling (E.1) staging shipped; full chat history parity remains |
 | **MR-3** | Move extension-only hot paths: index rebuild trigger, LSP-bridge tools, MCP process spawn — **orchestration in TS, execution in Rust** | No duplicate embedding/index logic in `src/` |
 | **MR-4** | Shrink TS surface: minimal `extension.ts`, split providers to glue; webview stays thin shell ([#337](https://github.com/hellodk/champ/issues/337) epic) | `src/` LOC budget + CI guard (TBD in review) |
 

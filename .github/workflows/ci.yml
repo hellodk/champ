@@ -292,6 +292,17 @@ jobs:
         run: cargo test --manifest-path cli-rs/Cargo.toml --no-default-features -- --test-threads=1
       - name: Run cli-rs clippy lints
         run: cargo clippy --manifest-path cli-rs/Cargo.toml --all-targets
+      - uses: ./.github/actions/setup-node-pnpm
+      - name: Verify VSIX bundles staged champ binary (E.1)
+        run: |
+          set -euo pipefail
+          chmod +x scripts/stage-vsix-champ-binaries.sh
+          cargo build --release --manifest-path cli-rs/Cargo.toml --features tui
+          CHAMP_STAGE_VSIX_FROM_CARGO=1 bash scripts/stage-vsix-champ-binaries.sh
+          pnpm run compile
+          pnpm exec vsce package --no-dependencies --out /tmp/champ-ci-verify.vsix
+          unzip -l /tmp/champ-ci-verify.vsix | grep -q extension/bin/champ-x86_64-unknown-linux-gnu
+          rm -f /tmp/champ-ci-verify.vsix
 
   rust-cli-tests-windows:
     name: Rust CLI (windows-latest)

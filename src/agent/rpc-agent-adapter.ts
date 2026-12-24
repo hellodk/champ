@@ -23,7 +23,29 @@ export class RpcAgentAdapter implements ChatAgentHost {
   private statusListeners = new Set<AgentStatusListener>();
   private busy = false;
 
+  private sessionId: string | null = null;
+
   constructor(private readonly rpc: ChampRpcProcess) {}
+
+  /** Hydrate adapter metadata from RPC after `ChampRpcProcess.connect()`. */
+  async syncFromRpc(): Promise<void> {
+    const state = await this.rpc.getClient().getState();
+    if (typeof state.sessionId === "string" && state.sessionId.length > 0) {
+      this.sessionId = state.sessionId;
+    }
+    const mode = typeof state.mode === "string" ? state.mode : null;
+    if (mode === "ask" || mode === "agent") {
+      this.mode = mode === "ask" ? "ask" : "agent";
+    }
+    await this.rpc
+      .getClient()
+      .getSession()
+      .catch(() => undefined);
+  }
+
+  getSessionId(): string | null {
+    return this.sessionId;
+  }
 
   getMode(): AgentMode {
     return this.mode;
