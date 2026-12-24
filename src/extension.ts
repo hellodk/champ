@@ -124,6 +124,8 @@ import { fetchRulesTool } from "./tools/fetch-rules";
 // Lazy-loaded: IndexingService, MultiAgentRunner (dynamic import() in handlers)
 import type { IndexingService } from "./indexing/indexing-service";
 import { executeIndexWorkspaceCommand } from "./indexing/index-workspace-command";
+import { runNativeIndexRebuild } from "./extension/native-index";
+import { resolveChampBinary } from "./extension/resolve-champ-binary";
 import type { IWorkflowRunner } from "./agent/workflow-runner";
 import { AgentLoader } from "./agent/agent-loader";
 import {
@@ -297,13 +299,27 @@ const activeRunCounts = new Map<string, number>();
 async function triggerAutoIndex(
   svc: IndexingService,
   config: import("./config/config-loader").ChampConfig,
-  _context: vscode.ExtensionContext,
+  context: vscode.ExtensionContext,
+  workspaceRoot: string,
   bar: vscode.StatusBarItem | undefined,
   channel: vscode.OutputChannel | undefined,
 ): Promise<void> {
   try {
     bar?.tooltip && void 0; // no-op — we don't mutate the bar to keep UX clean
     channel?.appendLine("[Champ] Auto-indexing workspace on activation…");
+    const nativeBinary = resolveChampBinary(context.extensionUri.fsPath);
+    if (nativeBinary) {
+      try {
+        await runNativeIndexRebuild(nativeBinary, workspaceRoot, {});
+        channel?.appendLine("[Champ] Native index rebuild complete; loading…");
+      } catch (nativeErr) {
+        const msg =
+          nativeErr instanceof Error ? nativeErr.message : String(nativeErr);
+        channel?.appendLine(
+          `[Champ] Native index rebuild skipped/failed: ${msg}`,
+        );
+      }
+    }
     const stats = await svc.initialize();
     if (stats) {
       const msg =
@@ -911,6 +927,7 @@ export async function activate(
               indexingService,
               cachedYamlConfig ?? {},
               context,
+              workspaceRoot,
               statusBarItem,
               analyticsChannel,
             );
@@ -1893,6 +1910,10 @@ export async function activate(
           if (pick === undefined) return null;
           return pick === "Rebuild from scratch";
         },
+        getNativeChampBinary: () =>
+          resolveChampBinary(context.extensionUri.fsPath),
+        runNativeIndexRebuild: (binary, opts) =>
+          runNativeIndexRebuild(binary, workspaceRoot, opts),
       });
     }),
     vscode.commands.registerCommand("champ.browserCheck", async () =>

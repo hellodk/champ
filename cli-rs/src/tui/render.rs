@@ -547,6 +547,7 @@ fn modal_popup_rect(modal: &OverlayModal, compact: bool, area: Rect) -> Option<R
         OverlayModal::ModelPicker { .. } => (if compact { 94 } else { 76 }, 68),
         OverlayModal::Settings { .. } => (if compact { 90 } else { 60 }, 45),
         OverlayModal::Sessions { .. } => (if compact { 90 } else { 65 }, 55),
+        OverlayModal::ConfirmSessionDelete { .. } => (if compact { 72 } else { 55 }, 40),
         OverlayModal::Integrations => (if compact { 90 } else { 72 }, 55),
         OverlayModal::Plan => (if compact { 92 } else { 70 }, 55),
         OverlayModal::Details => (if compact { 92 } else { 70 }, 65),

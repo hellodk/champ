@@ -37,6 +37,15 @@ export interface IndexWorkspaceCommandDeps {
   refreshStatus: (stats: IndexingStats | null) => void;
   /** `null` means the operator cancelled the Quick Pick. */
   chooseRebuild?: () => Promise<boolean | null>;
+  /**
+   * When set and returns a path, workspace mutate runs via bundled native
+   * `champ index` (MR-3); TS `initialize` then loads the on-disk index only.
+   */
+  getNativeChampBinary?: () => string | undefined;
+  runNativeIndexRebuild?: (
+    binary: string,
+    opts: { clear?: boolean; signal?: AbortSignal },
+  ) => Promise<void>;
 }
 
 function messageOf(err: unknown): string {
@@ -72,13 +81,30 @@ export async function executeIndexWorkspaceCommand(
             controller.abort();
             throw new IndexingCancelledError();
           }
+          const nativeBinary = deps.getNativeChampBinary?.();
+          const runNative = deps.runNativeIndexRebuild;
+          const useNative = Boolean(nativeBinary && runNative);
+
           progress.report({
-            message: rebuild
-              ? "Rebuilding index from scratch…"
-              : "Initializing embedding model…",
+            message:
+              useNative && rebuild
+                ? "Rebuilding index via native champ…"
+                : useNative
+                  ? "Updating index via native champ…"
+                  : rebuild
+                    ? "Rebuilding index from scratch…"
+                    : "Initializing embedding model…",
           });
+
+          if (useNative && nativeBinary && runNative) {
+            await runNative(nativeBinary, {
+              clear: rebuild,
+              signal: controller.signal,
+            });
+          }
+
           const stats = await service.initialize({
-            force: rebuild,
+            force: useNative ? false : rebuild,
             signal: controller.signal,
           });
           if (token?.isCancellationRequested || controller.signal.aborted) {
@@ -113,7 +139,10 @@ export async function executeIndexWorkspaceCommand(
       },
     );
   } catch (err) {
-    if (err instanceof IndexingCancelledError) {
+    if (
+      err instanceof IndexingCancelledError ||
+      (err instanceof DOMException && err.name === "AbortError")
+    ) {
       await deps.showWarning(
         "Champ: indexing cancelled. No completed index update was reported.",
       );
