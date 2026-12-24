@@ -1,0 +1,40 @@
+---
+description: Integration branch (develop), CI tiers, and push/PR discipline for all coding agents
+alwaysApply: true
+---
+
+# Integration branch & CI
+
+## Branches
+
+- Integrate via **`develop`**. Release line is **`master`** (semver / release automation).
+- Work on **`feat/*`**, **`fix/*`**, etc. Branch from `origin/develop`.
+- **Never** push directly to `develop` or `master`.
+- PRs: **base `develop`**, draft until ready. Hotfix/release PRs to `master` are maintainer-only.
+
+## When CI runs (do not expect a full build on every push)
+
+| Action | Remote CI |
+|--------|-----------|
+| Push topic branch | **No** GitHub workflow (saves macOS/minutes) |
+| Open/update PR → `develop` | **Tier A** — path-scoped, Linux + Windows |
+| Merge/push to `develop` | **Tier B** — integration matrix |
+| macOS ARM | **`ci:full-platform`** label, `workflow_dispatch`, or nightly — not every PR |
+
+Local **pre-push** runs fast CI (`CHAMP_LOCAL_CI_FAST=1`). Full parity: `pnpm run test:ci:local`. Bypass only with `CHAMP_SKIP_PRE_PUSH=1` and note it in the PR.
+
+## Before you push
+
+1. Rebase on `origin/develop` when the PR is stale.
+2. Run **scoped** tests for files you changed (`vitest run <path>`, `cargo test` in `cli-rs/`).
+3. Push; open or update the PR to `develop`.
+
+## When CI fails
+
+- The failing branch is the PR **head** ref (see Actions run title: `head → develop`).
+- Fix on **that branch**; do not merge until required checks pass.
+- macOS-only failure: reproduce with label policy or ask maintainer to run `full-platform`; do not block Tier A merge if macOS is not a required check unless policy says otherwise.
+
+## Docs
+
+See [docs/INTEGRATION_BRANCH_CI.md](docs/INTEGRATION_BRANCH_CI.md) for setup (`develop` creation, branch protection, tiers).
