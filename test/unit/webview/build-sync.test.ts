@@ -104,6 +104,29 @@ describe("webview source/build parity and ownership", () => {
     expect(componentsJs).toContain("highlightPendingBlocks");
   });
 
+  it("delegates edit diff/summary and response extras from main.js to ChampPanels", () => {
+    const mainJs = readFileSync(
+      path.join(ROOT, "webview-ui/static/main.js"),
+      "utf8",
+    );
+    expect(mainJs).toContain("window.ChampPanels?.appendFileEditDiffCard");
+    expect(mainJs).toContain("window.ChampPanels?.appendEditSummaryPanel");
+    expect(mainJs).toContain("window.ChampPanels?.injectRegenerateButton");
+    expect(mainJs).toContain("window.ChampPanels?.injectFollowUps");
+    expect(mainJs).toContain("window.ChampPanels?.initChatSearch");
+    expect(mainJs).not.toContain("function splitHunks");
+    expect(mainJs).not.toContain("function getSuggestedFollowUps");
+
+    const componentsJs = readFileSync(
+      path.join(ROOT, "webview-ui/dist/components.js"),
+      "utf8",
+    );
+    expect(componentsJs).toContain("appendFileEditDiffCard");
+    expect(componentsJs).toContain("appendEditSummaryPanel");
+    expect(componentsJs).toContain("injectFollowUps");
+    expect(componentsJs).toContain("initChatSearch");
+  });
+
   it("delegates chat message stream from main.js to ChampPanels.createChatMessageStream", () => {
     const mainJs = readFileSync(
       path.join(ROOT, "webview-ui/static/main.js"),

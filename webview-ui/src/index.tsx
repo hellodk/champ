@@ -86,6 +86,15 @@ import {
   type ChatMessageStreamDeps,
   type ChatMessageStreamHandle,
 } from "./chat-message-stream";
+import {
+  appendEditSummaryPanel,
+  appendFileEditDiffCard,
+} from "./chat-edit-messages";
+import {
+  initChatSearch,
+  injectFollowUps,
+  injectRegenerateButton,
+} from "./chat-response-extras";
 
 function App(): JSX.Element {
   const isMemoryPanel = (
@@ -349,6 +358,11 @@ declare global {
       createChatMessageStream: (
         deps: ChatMessageStreamDeps,
       ) => ChatMessageStreamHandle;
+      appendFileEditDiffCard: typeof appendFileEditDiffCard;
+      appendEditSummaryPanel: typeof appendEditSummaryPanel;
+      injectRegenerateButton: typeof injectRegenerateButton;
+      injectFollowUps: typeof injectFollowUps;
+      initChatSearch: typeof initChatSearch;
     };
   }
 }
@@ -383,4 +397,9 @@ window.ChampPanels = Object.assign(window.ChampPanels ?? {}, {
   injectRunButtons,
   handleTerminalChunk,
   createChatMessageStream,
+  appendFileEditDiffCard,
+  appendEditSummaryPanel,
+  injectRegenerateButton,
+  injectFollowUps,
+  initChatSearch,
 });

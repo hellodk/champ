@@ -895,31 +895,6 @@
     });
   }
 
-  // -------------------------------------------------------------------
-  // Diff hunk splitter — splits old/new full-file text into changed hunks
-  // -------------------------------------------------------------------
-  function splitHunks(oldText, newText) {
-    if (oldText === newText) return [];
-    var oldLines = oldText.split('\n');
-    var newLines = newText.split('\n');
-    var hunks = [];
-    var i = 0; var j = 0;
-    while (i < oldLines.length || j < newLines.length) {
-      if (i < oldLines.length && j < newLines.length && oldLines[i] === newLines[j]) {
-        i++; j++;
-      } else {
-        var oldStart = i; var newStart = j;
-        while (i < oldLines.length && (j >= newLines.length || oldLines[i] !== newLines[j])) { i++; }
-        while (j < newLines.length && (i >= oldLines.length || oldLines[i] !== newLines[j])) { j++; }
-        hunks.push({
-          oldLines: oldLines.slice(oldStart, i),
-          newLines: newLines.slice(newStart, j)
-        });
-      }
-    }
-    return hunks;
-  }
-
   window.addEventListener('message', (event) => {
     const msg = event.data;
     if (!msg || typeof msg !== 'object') return;
@@ -984,8 +959,8 @@
           if (lastMsg) {
             const body = lastMsg.querySelector('.body');
             const responseText = body ? (body.dataset.rawText || body.textContent || '') : '';
-            injectRegenerateButton(lastMsg);
-            injectFollowUps(lastMsg, responseText);
+            window.ChampPanels?.injectRegenerateButton?.(lastMsg, (m) => vscode.postMessage(m));
+            window.ChampPanels?.injectFollowUps?.(lastMsg, responseText, (m) => vscode.postMessage(m));
           }
         }
         break;
@@ -1146,100 +1121,12 @@
       case 'workflowHistoryUpdate':
         workflowStrip.updateRuns(msg.runs || []);
         break;
-      case 'fileEditDiff': {
-        const diffCard = el('div', { class: 'edit-diff-card' });
-        const header = el('div', { class: 'edit-diff-header' });
-        header.append(
-          el('span', { class: 'edit-diff-path' }, [msg.path]),
-          el('span', { class: 'edit-diff-badge' }, ['edited'])
-        );
-        const body = el('div', { class: 'edit-diff-body' });
-        const hunks = splitHunks(msg.oldContent, msg.newContent);
-        if (hunks.length === 0) {
-          body.appendChild(el('div', { style: 'opacity:.5;font-size:11px;padding:2px 4px' }, ['No changes detected']));
-        } else {
-          hunks.slice(0, 3).forEach(function(hunk) {
-            hunk.oldLines.forEach(function(l) { body.appendChild(el('div', { class: 'diff-line del' }, ['- ' + l])); });
-            hunk.newLines.forEach(function(l) { body.appendChild(el('div', { class: 'diff-line add' }, ['+ ' + l])); });
-          });
-          if (hunks.length > 3) {
-            body.appendChild(el('div', { style: 'opacity:.5;font-size:10px;padding:2px 4px' }, [
-              '… ' + (hunks.length - 3) + ' more hunk(s) — see Review panel below'
-            ]));
-          }
-        }
-        diffCard.append(header, body);
-        messagesWrapper.appendChild(diffCard);
-        messagesWrapper.scrollTop = messagesWrapper.scrollHeight;
+      case 'fileEditDiff':
+        window.ChampPanels?.appendFileEditDiffCard?.(messagesWrapper, msg);
         break;
-      }
-      case 'editSummary': {
-        if (!msg.edits || msg.edits.length === 0) break;
-        const panel = el('div', { class: 'edit-summary-panel' });
-        panel.appendChild(el('div', { class: 'edit-summary-title' }, [
-          '📝 Review ' + msg.edits.length + ' file change' + (msg.edits.length !== 1 ? 's' : '')
-        ]));
-
-        // Collect per-file revert buttons so bulk actions can disable them
-        const perFileRevertBtns = [];
-
-        // Bulk action row
-        const bulkRow = el('div', { class: 'edit-summary-bulk-row' });
-        const acceptAllBtn = el('button', { class: 'edit-accept-all-btn' }, ['✓ Accept All']);
-        acceptAllBtn.title = 'Keep all agent file changes';
-        const rejectAllBtn = el('button', { class: 'edit-reject-all-btn' }, ['↩ Reject All']);
-        rejectAllBtn.title = 'Revert all agent file changes at once';
-
-        acceptAllBtn.addEventListener('click', function() {
-          vscode.postMessage({ type: 'acceptAllEdits' });
-          acceptAllBtn.textContent = '✓ Accepted';
-          acceptAllBtn.disabled = true;
-          rejectAllBtn.disabled = true;
-          perFileRevertBtns.forEach(function(btn) { btn.disabled = true; btn.textContent = '✓ Accepted'; });
-          panel.style.opacity = '0.5';
-        });
-
-        rejectAllBtn.addEventListener('click', function() {
-          var allEdits = msg.edits.map(function(e) { return { path: e.path, restoreContent: e.oldContent }; });
-          vscode.postMessage({ type: 'revertAllEdits', edits: allEdits });
-          rejectAllBtn.textContent = '✓ Reverted All';
-          rejectAllBtn.disabled = true;
-          acceptAllBtn.disabled = true;
-          perFileRevertBtns.forEach(function(btn) { btn.disabled = true; btn.textContent = '✓ Reverted'; });
-          panel.style.opacity = '0.5';
-        });
-
-        bulkRow.append(acceptAllBtn, rejectAllBtn);
-        panel.appendChild(bulkRow);
-
-        msg.edits.forEach(function(edit) {
-          const fileSection = el('div', { class: 'edit-summary-file' });
-          const fileHeader = el('div', { class: 'edit-summary-file-header' });
-          const rejectBtn = el('button', { class: 'edit-reject-btn' }, ['↩ Revert']);
-          perFileRevertBtns.push(rejectBtn);
-          rejectBtn.title = 'Revert this file to its state before the agent edited it';
-          rejectBtn.addEventListener('click', function() {
-            vscode.postMessage({ type: 'revertEdit', path: edit.path, restoreContent: edit.oldContent });
-            rejectBtn.textContent = '✓ Reverted';
-            rejectBtn.disabled = true;
-            fileSection.style.opacity = '0.5';
-          });
-          fileHeader.append(el('span', { class: 'edit-diff-path' }, [edit.path]), rejectBtn);
-          const hunksEl = el('div', { class: 'edit-summary-hunks' });
-          splitHunks(edit.oldContent, edit.newContent).forEach(function(hunk) {
-            const hunkEl = el('div', { class: 'hunk' });
-            hunk.oldLines.forEach(function(l) { hunkEl.appendChild(el('span', { class: 'diff-line del' }, ['- ' + l])); });
-            hunk.newLines.forEach(function(l) { hunkEl.appendChild(el('span', { class: 'diff-line add' }, ['+ ' + l])); });
-            hunksEl.appendChild(hunkEl);
-          });
-          fileSection.append(fileHeader, hunksEl);
-          panel.appendChild(fileSection);
-        });
-        messagesWrapper.appendChild(panel);
-        messagesWrapper.scrollTop = messagesWrapper.scrollHeight;
-        window.dispatchEvent(new CustomEvent('champ:editSummary', { detail: msg }));
+      case 'editSummary':
+        window.ChampPanels?.appendEditSummaryPanel?.(messagesWrapper, msg, (m) => vscode.postMessage(m));
         break;
-      }
       case 'diffConflict': {
         window.dispatchEvent(new CustomEvent('champ:diffConflict', { detail: msg }));
         break;
@@ -1381,98 +1268,6 @@
   }
 
   // ---------------------------------------------------------------------------
-  // Phase 1 — Response regeneration button (Feature 2)
-  // ---------------------------------------------------------------------------
-
-  function injectRegenerateButton(msgEl) {
-    const existing = document.getElementById('champ-regen-btn');
-    if (existing) existing.remove();
-    const btn = document.createElement('button');
-    btn.id = 'champ-regen-btn';
-    btn.className = 'regen-btn';
-    btn.textContent = '↺ Regenerate';
-    btn.title = 'Re-run the last prompt with a fresh response';
-    btn.addEventListener('click', () => {
-      btn.remove();
-      document.getElementById('champ-followups')?.remove();
-      vscode.postMessage({ type: 'regenerateResponse' });
-    });
-    msgEl.parentNode.insertBefore(btn, msgEl.nextSibling);
-  }
-
-  // ---------------------------------------------------------------------------
-  // Phase 1 — Suggested follow-ups (Feature 3)
-  // ---------------------------------------------------------------------------
-
-  function getSuggestedFollowUps(responseText) {
-    const lower = responseText.toLowerCase();
-    if (lower.includes('```') || lower.includes('function') || lower.includes('class ')) {
-      return ['Explain this code', 'Write tests for this', 'What could go wrong?'];
-    }
-    if (lower.includes('error') || lower.includes('exception') || lower.includes('failed')) {
-      return ['How do I fix this?', 'Show me an example', 'What causes this?'];
-    }
-    if (lower.includes('because') || lower.includes('means') || lower.includes('refers to')) {
-      return ['Give me an example', 'What are the alternatives?', 'Go deeper on this'];
-    }
-    return ['Can you elaborate?', 'Show me an example', 'What should I do next?'];
-  }
-
-  function injectFollowUps(msgEl, responseText) {
-    const existing = document.getElementById('champ-followups');
-    if (existing) existing.remove();
-    const suggestions = getSuggestedFollowUps(responseText);
-    const container = document.createElement('div');
-    container.id = 'champ-followups';
-    container.className = 'followup-chips';
-    for (const s of suggestions) {
-      const chip = document.createElement('button');
-      chip.className = 'followup-chip';
-      chip.textContent = s;
-      chip.addEventListener('click', () => {
-        container.remove();
-        document.getElementById('champ-regen-btn')?.remove();
-        // populate the input and submit
-        const input = document.getElementById('userInput') || document.querySelector('textarea');
-        if (input) { input.value = s; input.dispatchEvent(new Event('input')); }
-        vscode.postMessage({ type: 'userMessage', text: s });
-      });
-      container.appendChild(chip);
-    }
-    msgEl.parentNode.insertBefore(container, msgEl.nextSibling);
-  }
-
-  // ---------------------------------------------------------------------------
-  // Phase 1 — Conversation search (Feature 4)
-  // ---------------------------------------------------------------------------
-
-  function initChatSearch() {
-    if (document.getElementById('chat-search')) return;
-    const bar = document.createElement('div');
-    bar.id = 'chat-search';
-    bar.innerHTML = '<input id="chat-search-input" type="text" placeholder="Search conversation…" /><button id="chat-search-clear" style="display:none">\xd7</button>';
-    const app = document.getElementById('app');
-    if (!app) return;
-    app.insertBefore(bar, app.firstChild);
-
-    const input = document.getElementById('chat-search-input');
-    const clear = document.getElementById('chat-search-clear');
-
-    input.addEventListener('input', () => {
-      const q = input.value.trim().toLowerCase();
-      clear.style.display = q ? '' : 'none';
-      document.querySelectorAll('.message, .msg-row').forEach(el => {
-        el.style.display = (!q || el.textContent.toLowerCase().includes(q)) ? '' : 'none';
-      });
-    });
-    clear.addEventListener('click', () => {
-      input.value = '';
-      clear.style.display = 'none';
-      document.querySelectorAll('.message, .msg-row').forEach(el => { el.style.display = ''; });
-    });
-  }
-
-  // ---------------------------------------------------------------------------
   // Run button injection (delegates to authoritative webview-ui/src/bash-run-button.ts)
   // ---------------------------------------------------------------------------
 
@@ -1501,7 +1296,7 @@
     }
   } catch {}
   // Phase 1 (Feature 4): initialise the conversation search bar.
-  initChatSearch();
+  window.ChampPanels?.initChatSearch?.();
   // Signal readiness to the host.
   vscode.postMessage({ type: 'requestHistory' });
 })();
