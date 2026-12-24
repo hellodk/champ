@@ -47,6 +47,10 @@ import {
   type SessionTabBarCallbacks,
   type SessionTabBarHandle,
 } from "./components/SessionTabBar";
+import {
+  mountActivityLogPanel as mountActivityLogPanelImpl,
+  type ActivityLogPanelHandle,
+} from "./components/ActivityLogPanel";
 
 function App(): JSX.Element {
   const isMemoryPanel = (
@@ -168,6 +172,10 @@ function mountSessionTabBar(
   return mountSessionTabBarImpl(container, callbacks);
 }
 
+function mountActivityLogPanel(container: HTMLElement): ActivityLogPanelHandle {
+  return mountActivityLogPanelImpl(container);
+}
+
 function mountApprovalDialog(
   container: HTMLElement,
   props: ApprovalDialogProps,
@@ -245,6 +253,7 @@ declare global {
         container: HTMLElement,
         callbacks: SessionTabBarCallbacks,
       ) => SessionTabBarHandle;
+      mountActivityLogPanel: (container: HTMLElement) => ActivityLogPanelHandle;
       injectRunButtons: typeof injectRunButtons;
       handleTerminalChunk: typeof handleTerminalChunk;
     };
@@ -268,6 +277,7 @@ window.ChampPanels = Object.assign(window.ChampPanels ?? {}, {
   mountSkillDropdown,
   mountEmptyState,
   mountSessionTabBar,
+  mountActivityLogPanel,
   injectRunButtons,
   handleTerminalChunk,
 });
