@@ -406,7 +406,7 @@ fn onboarding_modal_closes_on_outside_click_and_esc_in_all_steps() {
     click(&mut st, 0, 0);
     assert_eq!(st.modal, OverlayModal::None);
 
-    // Esc in EnterAuth closes the modal immediately
+    // Esc in EnterAuth returns to URL step; second Esc closes the modal
     let mut ob = TuiState::fresh_onboarding_state();
     ob.step = OnboardingStep::EnterAuth {
         url: "http://staging-llm.example.com:8000".into(),
@@ -416,6 +416,11 @@ fn onboarding_modal_closes_on_outside_click_and_esc_in_all_steps() {
     st.modal = OverlayModal::Onboarding(ob);
     term.draw(|f| draw_ui(f, &mut st)).unwrap();
     assert!(buffer_text(&term).contains("Plain HTTP endpoint"));
+    st.handle_key(KeyEvent::from(KeyCode::Esc), &tx, &abort);
+    assert!(matches!(
+        st.modal,
+        OverlayModal::Onboarding(ref s) if matches!(s.step, OnboardingStep::EnterUrl)
+    ));
     st.handle_key(KeyEvent::from(KeyCode::Esc), &tx, &abort);
     assert_eq!(st.modal, OverlayModal::None);
 

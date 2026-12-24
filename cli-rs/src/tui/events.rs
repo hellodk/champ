@@ -1694,8 +1694,8 @@ impl TuiState {
                 let target_url = url.clone();
                 match key.code {
                     KeyCode::Esc => {
-                        self.modal = OverlayModal::None;
-                        return;
+                        ob.error_banner = None;
+                        ob.step = OnboardingStep::EnterUrl;
                     }
                     KeyCode::Backspace => {
                         let cur = ob.auth_cursor.min(ob.auth_input.len());
