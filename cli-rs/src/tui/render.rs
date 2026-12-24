@@ -469,7 +469,7 @@ fn draw_ui_inner(f: &mut Frame, state: &mut TuiState) {
                 "{}\n\nSummary: {}\n\nOutput:\n{}",
                 card_one_line(&card),
                 rec.args_summary,
-                rec.output_tail
+                rec.expanded_output()
             );
             let title = format!(
                 " Tool details ({}/{}) — Ctrl+E next, ←/→ browse, y/c copy, Esc close ",

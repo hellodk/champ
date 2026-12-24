@@ -408,6 +408,18 @@ pub fn open_no_symlink_rw_under(root: &Path, path: &Path) -> Result<fs::File, St
     open_file_no_symlink(path, &mut opts)
 }
 
+pub fn open_no_symlink_read_under(root: &Path, path: &Path) -> Result<fs::File, String> {
+    check_no_symlink_components_under(root, path)?;
+    let mut opts = OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(libc_o_nofollow());
+    }
+    opts.open(path).map_err(|e| e.to_string())
+}
+
 pub fn append_line_no_symlink_under(root: &Path, path: &Path, line: &str) -> Result<(), String> {
     check_no_symlink_components_under(root, path)?;
     let mut opts = OpenOptions::new();
