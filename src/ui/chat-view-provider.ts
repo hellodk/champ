@@ -15,10 +15,8 @@ import { randomUUID } from "crypto";
 import { execFile } from "child_process";
 import { upsertProviderInYaml } from "../config/yaml-writer";
 import { commandSuggestions } from "../cli/commands";
-import {
-  type AgentController,
-  PromptInjectionError,
-} from "../agent/agent-controller";
+import { PromptInjectionError } from "../agent/agent-controller";
+import type { ChatAgentHost } from "../agent/chat-agent-host";
 import { normalizeConfiguredMaxIterations } from "../agent/max-iterations";
 import { executeTerminalCommand } from "./terminal-execution";
 import { collectCurrentSettingValues as collectRegistrySettingValues } from "./webview-settings-bridge";
@@ -199,7 +197,7 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
     });
   constructor(
     private readonly extensionUri: vscode.Uri,
-    private agent: AgentController,
+    private agent: ChatAgentHost,
     private readonly extensionVersion: string = "",
     private readonly policy?: import("../policy/engine").PolicyEngine,
   ) {
@@ -213,7 +211,7 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
    * when the active session changes so all subsequent messages route
    * to the new session's controller.
    */
-  setAgent(agent: AgentController): void {
+  setAgent(agent: ChatAgentHost): void {
     this.agent = agent;
     this.sessionGeneration += 1;
     // Clear any attachments that were pending for the previous session so they
@@ -874,7 +872,7 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
       }) ?? null;
 
     // Attach the edit tracker so file edits are captured for diff review.
-    this.agent.setEditReviewTracker(this.editTracker);
+    this.agent.setEditReviewTracker?.(this.editTracker);
 
     console.log("[champ] stream start");
     try {
@@ -1081,6 +1079,7 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
   }
 
   private handleCancel(): void {
+    void this.agent.abortTurn?.();
     if (this.activeAbortController) {
       this.updateOperationalStatus({
         task: { state: "cancelling", currentTool: undefined },

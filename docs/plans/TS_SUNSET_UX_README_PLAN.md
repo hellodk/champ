@@ -129,9 +129,9 @@ Follow [NATIVE_TERMINAL_AGENT_PLAN.md](NATIVE_TERMINAL_AGENT_PLAN.md) §3–5 an
 | Step | Action |
 |------|--------|
 | T.1 | Screen inventory PR: Ink `src/tui/screens/*` → ratatui checklist with P0/P1/P2 |
-| T.2 | Share **RPC/JSONL event shapes** between Ink integration tests and ratatui harness (one fixture, two frontends) — **started:** `test/fixtures/tui/worker-turn-v1.json` + `tui_shared_fixture.rs` + `tui-worker-jsonl-parity.test.ts` |
+| T.2 | Share **RPC/JSONL event shapes** between Ink integration tests and ratatui harness (one fixture, two frontends) — **done:** `test/fixtures/tui/worker-*.json` + `tui_shared_fixture.rs` + `tui-worker-jsonl-parity.test.ts` |
 | T.3 | Port approval UX richness (diff preview, policy snippet) — reference `src/tui/screens/approval.tsx` — **done:** `worker-approval-v1.json`, `approval_ui.rs` policy summary + read-only hint/border (Ink parity) |
-| T.4 | Port typed tool cards — reuse renderer **logic** from `src/tui/tool-renderers/` (copy pure functions to Rust or share via JSON schema + snapshots) — **started:** `tool-family-labels-v1.json`, `worker-toolcards-v1.json`, family parity tests |
+| T.4 | Port typed tool cards — reuse renderer **logic** from `src/tui/tool-renderers/` (copy pure functions to Rust or share via JSON schema + snapshots) — **done (labels + harness):** `tool-family-labels-v1.json`, `worker-toolcards-v1.json`, Ink/Rust family parity tests + shared fixture replay |
 | T.5 | Manual QA matrix: 60/80/100/140 cols × 20/28/40 rows (same as [PRODUCTION_UX_IMPLEMENTATION_PLAN.md](../PRODUCTION_UX_IMPLEMENTATION_PLAN.md) §5) on **Ratatui only** — **automated:** `all_worker_fixtures_survive_wverify_terminal_matrix` + `matrix_contains` in fixtures; interactive sign-off optional (`W-VERIFY_V1_CHECKLIST.md`) |
 | T.6 | Flip default: Ink undocumented in INSTALL/USER_GUIDE primary flow; `champ --tui` never spawns Node — **done** for user docs (README + INSTALL + USER_GUIDE); env vars remain in migration/DEPRECATE until v3 |
 
@@ -181,16 +181,16 @@ Production UX milestone #364 closed; **line-count and manual QA debt remains**.
 |------|--------|
 | W.1 | Audit `main.js` for remaining composer/tool/session DOM — migrate or delete — **done:** `main.js` is thin bootstrap (~350 lines) delegating to `mountChatInputArea`, `mountChatSessionTabBar`, stream/listener modules, provider `webview-message-router.ts`; budget &lt;1500 enforced in CI |
 | W.2 | Extract `chat-view-provider.ts` bridges: `webview-settings-bridge.ts`, `webview-tool-stream.ts` (one PR per seam, #341 style) — **done:** `src/ui/webview-settings-bridge.ts`, `src/ui/webview-tool-stream.ts` |
-| W.3 | Ensure secrets never cross `postMessage` (regression test already in onboarding/settings tests — extend) |
+| W.3 | Ensure secrets never cross `postMessage` (regression test already in onboarding/settings tests — extend) — **done:** `postmessage-secrets-regression.test.ts` (registry, provider status, operational status, tool stream) |
 
 ### W-PARITY — CLI vs IDE (shared Rust brain)
 
 | Step | Action |
 |------|--------|
-| P.1 | Document **supported** feature matrix: Rust CLI vs VS Code extension ([USER_GUIDE.md](../USER_GUIDE.md) table) |
+| P.1 | Document **supported** feature matrix: Rust CLI vs VS Code extension ([USER_GUIDE.md](../USER_GUIDE.md) table) — **done** |
 | P.2 | JSONL/RPC contract version in `cli-rs/src/rpc.rs` + `docs/SDK.md`; breaking change policy — **done:** `test/fixtures/rpc/rpc-contract-v1.json` + `rpc-contract-parity` tests |
-| P.3 | Extension `AgentController` delegates turn execution to bundled `champ --rpc` — flag `champ.experimental.rustAgent`, then default-on after parity sign-off (**MR-2**, [DECISION_MAXIMUM_RUST.md](DECISION_MAXIMUM_RUST.md)) |
-| P.4 | Parity suite: same golden turns for CLI TUI, headless RPC, and extension-backed RPC (latency + tool traces) |
+| P.3 | Extension `AgentController` delegates turn execution to bundled `champ --rpc` — flag `champ.experimental.rustAgent`, then default-on after parity sign-off (**MR-2**, [DECISION_MAXIMUM_RUST.md](DECISION_MAXIMUM_RUST.md)) — **started:** `RpcAgentAdapter`, `ChampRpcProcess`, `champ.experimental.rustAgent` setting |
+| P.4 | Parity suite: same golden turns for CLI TUI, headless RPC, and extension-backed RPC (latency + tool traces) — **started:** `test/fixtures/parity/golden-turn-v1.json` + `golden-turn-parity.test.ts` |
 
 ### W-RUST-EXT — Extension host minimization
 
@@ -198,8 +198,8 @@ Production UX milestone #364 closed; **line-count and manual QA debt remains**.
 
 | Step | Action |
 |------|--------|
-| E.1 | Bundle platform `champ` binary in VSIX (existing release triples); health-check on activation |
-| E.2 | Replace in-process TS agent loop with RPC client (`src/agent/` → thin adapter); retain fallback behind setting until MR-2 exit |
+| E.1 | Bundle platform `champ` binary in VSIX (existing release triples); health-check on activation — **started:** `resolve-champ-binary.ts` + `probeChampBinary` on MR-2 enable |
+| E.2 | Replace in-process TS agent loop with RPC client (`src/agent/` → thin adapter); retain fallback behind setting until MR-2 exit — **started:** `RpcAgentAdapter` behind `champ.experimental.rustAgent` |
 | E.3 | Route index rebuild / heavy tool execution through Rust where duplicated today (`src/indexing/` mutate paths) — **MR-3** |
 | E.4 | LOC budget on `src/ui/chat-view-provider.ts` + agent glue; delete dead TS paths when RPC default — **MR-4** |
 

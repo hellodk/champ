@@ -14,7 +14,7 @@ import {
   persistRegistrySetting as persistRegistrySettingBridge,
 } from "./webview-settings-bridge";
 import { getSettingDefinition } from "../config/settings-registry";
-import type { AgentController } from "../agent/agent-controller";
+import type { ChatAgentHost } from "../agent/chat-agent-host";
 import type {
   EditRecord,
   EditReviewTracker,
@@ -95,7 +95,7 @@ type OperationalPatch = Partial<{
 }>;
 
 export interface WebviewMessageRouterHost {
-  agent: AgentController;
+  agent: ChatAgentHost;
   extensionUri: vscode.Uri;
   operationalStatus: OperationalStatusSnapshot;
   postMessage(msg: ExtensionToWebviewMessage): void;

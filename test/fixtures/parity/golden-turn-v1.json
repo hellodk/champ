@@ -1,0 +1,18 @@
+{
+  "id": "golden-turn-v1",
+  "description": "W-PARITY P.4 — canonical read_file turn trace shared by TUI worker fixtures and RPC notification order.",
+  "source_fixture": "test/fixtures/tui/worker-turn-v1.json",
+  "prompt_text": "read README.md",
+  "workspace_files": {
+    "README.md": "fixture readme\n"
+  },
+  "expected_rpc_notifications": [
+    { "method": "tool.started", "params": { "name": "read_file" } },
+    { "method": "tool.completed", "params": { "name": "read_file" } },
+    { "method": "message.delta", "params": { "text": "Done reviewing README." } }
+  ],
+  "expected_prompt_result": {
+    "status": "success",
+    "text_contains": "README"
+  }
+}

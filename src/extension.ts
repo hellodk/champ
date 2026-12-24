@@ -43,6 +43,12 @@ import {
 import { createWebSearchTool } from "./tools/web-search";
 import { WebSourceRegistry } from "./tools/web-sources";
 import { AgentController, type AgentMode } from "./agent/agent-controller";
+import {
+  assignChatTurnAgent,
+  createRustChatAgentIfEnabled,
+  isExperimentalRustAgentEnabled,
+} from "./extension/rust-agent";
+import type { ChampRpcProcess } from "./extension/champ-rpc-process";
 import { ChatViewProvider } from "./ui/chat-view-provider";
 import { ChampInlineCompletionProvider } from "./completion/inline-provider";
 import { MetricsCollector } from "./observability/metrics-collector";
@@ -188,6 +194,7 @@ export function getActivationContext(): ActivationContext | undefined {
 
 let providerRegistry: ProviderRegistry | undefined;
 let chatViewProvider: ChatViewProvider | undefined;
+let rustRpcProcess: ChampRpcProcess | undefined;
 let metrics: MetricsCollector | undefined;
 let statusBarItem: vscode.StatusBarItem | undefined;
 let agentManager: AgentManager | undefined;
@@ -1764,7 +1771,7 @@ export async function activate(
         syncActiveRules(session.controller);
         if (memoryBank) session.controller.setMemoryBank(memoryBank);
         session.controller.setGlobalMemoryBank(globalMemoryBank);
-        chatViewProvider?.setAgent(session.controller);
+        assignChatTurnAgent(chatViewProvider, session.controller);
         void saveSession(session.metadata.id);
         broadcastSessionList();
       } else {
@@ -2439,7 +2446,7 @@ export async function activate(
           const session = agentManager.getActive();
           if (session) {
             // Swap the chat view's agent to the new session's controller.
-            chatViewProvider?.setAgent(session.controller);
+            assignChatTurnAgent(chatViewProvider, session.controller);
             chatViewProvider?.postMessage({
               type: "conversationHistory",
               messages: session.controller.getHistory(),
@@ -2464,7 +2471,7 @@ export async function activate(
       if (memoryBank) session.controller.setMemoryBank(memoryBank);
       session.controller.setGlobalMemoryBank(globalMemoryBank);
       // Swap the chat view to the new session's controller.
-      chatViewProvider?.setAgent(session.controller);
+      assignChatTurnAgent(chatViewProvider, session.controller);
       void saveSession(session.metadata.id);
       // Reset token accumulators for the new session.
       sessionInputTokens = 0;
@@ -2485,7 +2492,7 @@ export async function activate(
         await sessionStore.delete(sessionId);
         const active = agentManager.getActive();
         if (active) {
-          chatViewProvider?.setAgent(active.controller);
+          assignChatTurnAgent(chatViewProvider, active.controller);
           chatViewProvider?.postMessage({
             type: "conversationHistory",
             messages: active.controller.getHistory(),
@@ -2499,7 +2506,7 @@ export async function activate(
           syncActiveRules(fresh.controller);
           if (memoryBank) fresh.controller.setMemoryBank(memoryBank);
           fresh.controller.setGlobalMemoryBank(globalMemoryBank);
-          chatViewProvider?.setAgent(fresh.controller);
+          assignChatTurnAgent(chatViewProvider, fresh.controller);
           chatViewProvider?.postMessage({
             type: "conversationHistory",
             messages: [],
@@ -4831,6 +4838,23 @@ export async function activate(
             "globalMemoryBank.load()",
           );
 
+          if (isExperimentalRustAgentEnabled()) {
+            const rust = await createRustChatAgentIfEnabled(
+              context.extensionUri,
+              workspaceRoot,
+            );
+            if (rust.error) {
+              chatViewProvider?.postMessage({
+                type: "error",
+                message: rust.error,
+              } as never);
+            }
+            if (rust.agent) {
+              rustRpcProcess = rust.process;
+              chatViewProvider?.setAgent(rust.agent);
+            }
+          }
+
           // 1. Load provider (reads YAML, creates provider, auto-detects models, checks connectivity).
           await loadProvider();
         })(),
@@ -4898,7 +4922,7 @@ export async function activate(
 
       const activeSession = agentManager.getActive();
       if (activeSession) {
-        chatViewProvider?.setAgent(activeSession.controller);
+        assignChatTurnAgent(chatViewProvider, activeSession.controller);
         chatViewProvider?.postMessage({
           type: "conversationHistory",
           messages: activeSession.controller.getHistory(),
@@ -5413,6 +5437,11 @@ export async function deactivate(): Promise<void> {
   teamRunStore = undefined;
   teamLoader = undefined;
   activeWorkflowSession = undefined;
+
+  try {
+    rustRpcProcess?.dispose();
+  } catch {}
+  rustRpcProcess = undefined;
 
   agentControllerRef.current = undefined;
   sessionAnalytics = undefined;
