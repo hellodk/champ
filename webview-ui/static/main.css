@@ -2011,6 +2011,10 @@ html, body {
 /* -------------------------------------------------------------------
  * Feature: Activity log panel
  * ---------------------------------------------------------------- */
+.activity-log-host {
+  display: contents;
+}
+
 .activity-panel {
   border-bottom: 1px solid var(--vscode-panel-border);
   max-height: 180px;
