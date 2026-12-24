@@ -36,6 +36,8 @@ export const RPC_EXTENSION_METHODS = [
   "list_models",
   "list_mcp",
   "list_lsp",
+  "load_session",
+  "hydrate_transcript",
 ] as const;
 
 export const RPC_NOTIFICATIONS = [

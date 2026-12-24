@@ -32,7 +32,14 @@ pub const RPC_SDK_METHODS: &[&str] = &[
 ];
 
 /// Additional methods on the Rust `champ --rpc` server (documented extensions).
-pub const RPC_EXTENSION_METHODS: &[&str] = &["compact", "list_models", "list_mcp", "list_lsp"];
+pub const RPC_EXTENSION_METHODS: &[&str] = &[
+    "compact",
+    "list_models",
+    "list_mcp",
+    "list_lsp",
+    "load_session",
+    "hydrate_transcript",
+];
 
 /// Notifications in the public SDK contract.
 pub const RPC_SDK_NOTIFICATIONS: &[&str] = &[
@@ -308,6 +315,12 @@ pub fn run_rpc_with_io<R: BufRead, W: Write + Send + 'static>(
                     .clone();
                 runtime.reply_ok(id, json!({ "servers": servers }));
             }
+            "load_session" => {
+                handle_load_session(workspace, Arc::clone(&runtime), id, &params)
+            }
+            "hydrate_transcript" => {
+                handle_hydrate_transcript(Arc::clone(&runtime), id, &params)
+            }
             "list_tools" => {
                 let tools = runtime
                     .snapshot
@@ -399,6 +412,145 @@ fn llm_message_content(message: &Value) -> Option<String> {
 }
 
 /// User/assistant rows for extension MR-2 history hydration (`get_session.transcript`).
+fn clear_agent_session_shell(ctx: &mut AgentRuntimeContext, session_id: &str) {
+    ctx.session_id = Some(session_id.to_string());
+    ctx.messages = vec![json!({
+        "role": "system",
+        "content": ctx.system_prompt
+    })];
+    ctx.plan_items.clear();
+    ctx.pending_edits.clear();
+    ctx.files_read.clear();
+    ctx.last_file_checkpoint_id = None;
+    ctx.last_turn_edited_paths.clear();
+    ctx.allowed_tools = None;
+    ctx.pending_approvals.clear();
+}
+
+fn apply_transcript_rows(ctx: &mut AgentRuntimeContext, transcript: &[Value]) {
+    let sid = ctx
+        .session_id
+        .as_deref()
+        .filter(|s| !s.is_empty())
+        .unwrap_or("session")
+        .to_string();
+    clear_agent_session_shell(ctx, &sid);
+    for row in transcript {
+        let role = row.get("role").and_then(|r| r.as_str()).unwrap_or("");
+        let content = row
+            .get("content")
+            .and_then(|c| c.as_str())
+            .unwrap_or("")
+            .trim();
+        if (role == "user" || role == "assistant") && !content.is_empty() {
+            ctx.messages
+                .push(json!({ "role": role, "content": content }));
+        }
+    }
+}
+
+fn handle_load_session(
+    workspace: &Path,
+    runtime: Arc<RpcRuntime>,
+    id: Option<Value>,
+    params: &Value,
+) {
+    let Some(session_id) = params
+        .get("sessionId")
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.is_empty())
+    else {
+        runtime.reply_error(id, "invalid_params", "load_session requires sessionId");
+        return;
+    };
+    if !session::is_valid_session_id(session_id) {
+        runtime.reply_error(id, "invalid_params", "invalid sessionId");
+        return;
+    }
+    if runtime.lifecycle.is_busy() {
+        runtime.reply_error(id, "busy", "cannot load session while a prompt is running");
+        return;
+    }
+
+    let st = Arc::clone(&runtime);
+    let outcome = st.rt.block_on(async {
+        let mut guard = st.ctx.lock().await;
+        let jsonl = session::sessions_dir(workspace).join(format!("{session_id}.jsonl"));
+        let from_disk = if jsonl.exists() {
+            match guard.load_session(session_id) {
+                Ok(_) => true,
+                Err(_) => {
+                    clear_agent_session_shell(&mut guard, session_id);
+                    false
+                }
+            }
+        } else {
+            clear_agent_session_shell(&mut guard, session_id);
+            false
+        };
+        let message_count = guard.messages.len().saturating_sub(1);
+        st.lifecycle.set_session_id(Some(session_id.to_string()));
+        (from_disk, message_count)
+    });
+
+    let (from_disk, message_count) = outcome;
+    runtime.reply_ok(
+        id,
+        json!({
+            "sessionId": session_id,
+            "messageCount": message_count,
+            "fromDisk": from_disk,
+        }),
+    );
+}
+
+fn handle_hydrate_transcript(runtime: Arc<RpcRuntime>, id: Option<Value>, params: &Value) {
+    let transcript = params
+        .get("transcript")
+        .and_then(|v| v.as_array())
+        .cloned()
+        .unwrap_or_default();
+    let session_id = params.get("sessionId").and_then(|v| v.as_str());
+    if let Some(sid) = session_id {
+        if !session::is_valid_session_id(sid) {
+            runtime.reply_error(id, "invalid_params", "invalid sessionId");
+            return;
+        }
+    }
+    if runtime.lifecycle.is_busy() {
+        runtime.reply_error(
+            id,
+            "busy",
+            "cannot hydrate transcript while a prompt is running",
+        );
+        return;
+    }
+
+    let st = Arc::clone(&runtime);
+    let message_count = st.rt.block_on(async {
+        let mut guard = st.ctx.lock().await;
+        if let Some(sid) = session_id {
+            guard.session_id = Some(sid.to_string());
+            st.lifecycle.set_session_id(Some(sid.to_string()));
+        }
+        apply_transcript_rows(&mut guard, &transcript);
+        guard.messages.len().saturating_sub(1)
+    });
+
+    let effective_id = session_id
+        .map(str::to_string)
+        .or_else(|| runtime.lifecycle.session_id())
+        .unwrap_or_default();
+
+    runtime.reply_ok(
+        id,
+        json!({
+            "sessionId": effective_id,
+            "messageCount": message_count,
+        }),
+    );
+}
+
 fn session_transcript_for_rpc(messages: &[Value], max_rows: usize) -> Vec<Value> {
     let mut rows = Vec::new();
     for message in messages {
