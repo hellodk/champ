@@ -7,8 +7,8 @@ use serde_yaml::Value as YamlValue;
 use crate::config_cmd::{config_path, read_providers_document, write_providers_document};
 use crate::local_profile::{ensure_local_defaults, local_profile_readme_hint, LOCAL_BASE_URL, LOCAL_MODEL};
 use crate::provider_cmd::{
-    classify_discovered_model, normalize_provider, probe_endpoint_smart,
-    store_secret_in_keyring_or_env_ref, validate_onboarding_url,
+    classify_discovered_model, normalize_provider, probe_endpoint_smart, probe_onboarding_url,
+    store_secret_in_keyring_or_env_ref,
 };
 
 #[derive(Debug, Clone)]
@@ -113,8 +113,7 @@ fn run_interactive_wizard() -> Result<String, String> {
     println!("Champ Setup Wizard (Smart Endpoint-First)");
     println!("-----------------------------------------");
     let raw_url = prompt_line("Endpoint URL", LOCAL_BASE_URL)?;
-    let base_url = validate_onboarding_url(&raw_url)?;
-    let mut probe = probe_endpoint_smart(&base_url, None, None);
+    let (base_url, mut probe) = probe_onboarding_url(&raw_url, None, None)?;
     let mut api_key_env: Option<String> = None;
     let mut raw_secret: Option<String> = None;
 

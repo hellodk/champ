@@ -552,7 +552,6 @@ pub fn execute_onboard_probe(
     api_key_env: Option<&str>,
 ) -> Result<OnboardProbeSnapshot, String> {
     let started = std::time::Instant::now();
-    let base = crate::provider_cmd::validate_onboarding_url(url)?;
     let secret = api_key
         .map(str::trim)
         .filter(|s| !s.is_empty())
@@ -562,7 +561,7 @@ pub fn execute_onboard_probe(
                 .and_then(|v| std::env::var(v).ok())
                 .filter(|s| !s.trim().is_empty())
         });
-    let probe = crate::provider_cmd::probe_endpoint_smart(&base, None, secret.as_deref());
+    let (base, probe) = crate::provider_cmd::probe_onboarding_url(url, None, secret.as_deref())?;
     if probe.models.is_empty() && probe.auth_required {
         return Ok(OnboardProbeSnapshot {
             url: base,
