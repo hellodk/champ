@@ -895,6 +895,28 @@ pub fn run_tui_sync(workspace: &Path, flags: &Flags) -> i32 {
                     });
                     emit_integrations_sync(&ctx, &rt_w, &ev_tx);
                 }
+                WorkerCmd::ResumeSession { id, path } => {
+                    match ctx.load_session_from_path(&id, &path) {
+                        Ok(_) => {
+                            let _ = ev_tx.send(WorkerEvent::SessionLoaded {
+                                session_id: id,
+                                items: transcript_items_from_messages(&ctx.messages),
+                            });
+                        }
+                        Err(e) => {
+                            let _ = ev_tx.send(WorkerEvent::Info(format!("error: {e}")));
+                        }
+                    }
+                    let _ = ev_tx.send(WorkerEvent::SlashFinished {
+                        provider: ctx.endpoint.kind.as_str().to_string(),
+                        model: ctx.endpoint.model.clone(),
+                        context_window: ctx.endpoint.capabilities.context_window,
+                        tokens_est: ctx.token_calibration.estimate_messages_tokens(&ctx.messages),
+                        mode_label: current_mode_label(&ctx),
+                        route_label: route_label_from_state(),
+                    });
+                    emit_integrations_sync(&ctx, &rt_w, &ev_tx);
+                }
                 WorkerCmd::Shell(shell_cmd) => {
                     run_tui_bang_shell(&mut ctx, &rt_w, &ev_tx, &abort_worker, &shell_cmd);
                     emit_integrations_sync(&ctx, &rt_w, &ev_tx);

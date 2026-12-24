@@ -831,7 +831,7 @@ fn draw_overlay_modal(f: &mut Frame, state: &mut TuiState, compact: bool, area: 
                 .highlight_style(Style::default().fg(t.accent()).add_modifier(Modifier::BOLD))
                 .block(
                     Block::default()
-                        .title(" Sessions (Enter=Resume, k=Delete, d=IDs, Esc=Close) ")
+                        .title(" Sessions (Enter=Resume, k=Delete…, d=IDs, Esc=Close) ")
                         .borders(Borders::ALL)
                         .border_style(Style::default().fg(t.accent()))
                         .style(modal_surface_style(t)),
@@ -849,6 +849,24 @@ fn draw_overlay_modal(f: &mut Frame, state: &mut TuiState, compact: bool, area: 
             if sess_count > 0 {
                 record_list_rows(state, inner, sess_count, sess_offset);
             }
+        }
+        OverlayModal::ConfirmSessionDelete { row, .. } => {
+            let popup = centered_rect(if compact { 88 } else { 55 }, 24, area);
+            f.render_widget(Clear, popup);
+            let prompt = format!(
+                "Delete session '{}'?\nThis cannot be undone.\n\nEnter = Delete    Esc = Cancel",
+                row.id
+            );
+            let widget = Paragraph::new(prompt)
+                .wrap(Wrap { trim: true })
+                .block(
+                    Block::default()
+                        .title(" Confirm Session Deletion ")
+                        .borders(Borders::ALL)
+                        .border_style(Style::default().fg(t.err()))
+                        .style(modal_surface_style(t)),
+                );
+            f.render_widget(widget, popup);
         }
         OverlayModal::Integrations => {
             let popup = centered_rect(if compact { 90 } else { 72 }, 55, area);

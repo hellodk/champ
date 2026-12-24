@@ -401,6 +401,27 @@ impl AgentRuntimeContext {
             return Err(format!("invalid session id: {session_id}"));
         }
         let replay = crate::session::load_session_replay(&self.workspace, session_id)?;
+        self.apply_session_replay(session_id, replay)
+    }
+
+    pub fn load_session_from_path(
+        &mut self,
+        session_id: &str,
+        path: &Path,
+    ) -> Result<usize, String> {
+        if !crate::session::is_valid_session_id(session_id) {
+            return Err(format!("invalid session id: {session_id}"));
+        }
+        let replay =
+            crate::session::load_session_replay_from_path(&self.workspace, session_id, path)?;
+        self.apply_session_replay(session_id, replay)
+    }
+
+    fn apply_session_replay(
+        &mut self,
+        session_id: &str,
+        replay: crate::session::SessionReplay,
+    ) -> Result<usize, String> {
         let count = replay.messages.len();
         self.messages = vec![json!({
             "role": "system",
