@@ -89,6 +89,25 @@ describe("webview source/build parity and ownership", () => {
     expect(indexTsx).toContain("mountEmptyState");
   });
 
+  it("delegates mode/model pickers from main.js to ChampPanels.mountComposerModeModelPickers", () => {
+    const mainJs = readFileSync(
+      path.join(ROOT, "webview-ui/static/main.js"),
+      "utf8",
+    );
+    expect(mainJs).toContain(
+      "window.ChampPanels?.mountComposerModeModelPickers",
+    );
+    expect(mainJs).not.toContain("function renderModeList");
+    expect(mainJs).not.toContain("function renderModelList");
+
+    const componentsJs = readFileSync(
+      path.join(ROOT, "webview-ui/dist/components.js"),
+      "utf8",
+    );
+    expect(componentsJs).toContain("mountComposerModeModelPickers");
+    expect(componentsJs).toContain("mode-picker-popup");
+  });
+
   it("delegates operational status and provider chrome from main.js to ChampPanels", () => {
     const mainJs = readFileSync(
       path.join(ROOT, "webview-ui/static/main.js"),

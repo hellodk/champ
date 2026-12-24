@@ -71,6 +71,11 @@ import {
   type ProviderStatusController,
   type ProviderStatusControllerDeps,
 } from "./provider-status-controller";
+import {
+  mountComposerModeModelPickers as mountComposerModeModelPickersImpl,
+  type ComposerPickersDeps,
+  type ComposerPickersHandle,
+} from "./composer-mode-model-pickers";
 
 function App(): JSX.Element {
   const isMemoryPanel = (
@@ -225,6 +230,12 @@ function createProviderStatusController(
   return createProviderStatusControllerImpl(deps);
 }
 
+function mountComposerModeModelPickers(
+  deps: ComposerPickersDeps,
+): ComposerPickersHandle {
+  return mountComposerModeModelPickersImpl(deps);
+}
+
 function mountApprovalDialog(
   container: HTMLElement,
   props: ApprovalDialogProps,
@@ -317,6 +328,9 @@ declare global {
       createProviderStatusController: (
         deps: ProviderStatusControllerDeps,
       ) => ProviderStatusController;
+      mountComposerModeModelPickers: (
+        deps: ComposerPickersDeps,
+      ) => ComposerPickersHandle;
       injectRunButtons: typeof injectRunButtons;
       handleTerminalChunk: typeof handleTerminalChunk;
     };
@@ -346,6 +360,7 @@ window.ChampPanels = Object.assign(window.ChampPanels ?? {}, {
   mountWorkflowStripPanel,
   mountOperationalStatusPanel,
   createProviderStatusController,
+  mountComposerModeModelPickers,
   injectRunButtons,
   handleTerminalChunk,
 });

@@ -84,7 +84,7 @@
 
   // Tour / onboarding hints (sessionStorage-backed, one-time per session)
   let tourShown = sessionStorage.getItem('champ-tour-shown') === 'true';
-  let modeTooltipShown = sessionStorage.getItem('champ-mode-tip') === 'true';
+  const addModelDialogueHook = { open: () => {} };
 
   // -------------------------------------------------------------------
   // DOM construction — top header
@@ -102,22 +102,6 @@
   headerTitleRow.append(headerTitle, headerVersion);
   const headerSubtitle = el('div', { class: 'header-subtitle' }, ['loading…']);
   const modelChip = el('button', { class: 'model-chip', title: 'Switch model' }, ['…']);
-  modelChip.addEventListener('click', (ev) => {
-    ev.stopPropagation();
-    // Delegate to the bottom-bar model picker button so the popup opens
-    // in its natural position (above the input bar, always visible).
-    modePickerPopup.setAttribute('hidden', 'true');
-    if (modelPickerPopup.hidden) {
-      modelPickerPopup.removeAttribute('hidden');
-      modelSearchInput.value = '';
-      renderModelList('');
-      modelSearchInput.focus();
-      // Scroll the popup into view in case the inputArea is below the fold.
-      modelPickerPopup.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
-    } else {
-      modelPickerPopup.setAttribute('hidden', 'true');
-    }
-  });
   headerLeft.append(headerTitleRow, headerSubtitle, modelChip);
 
   const headerRight = el('div', { class: 'header-right' });
@@ -329,264 +313,21 @@
   // Bottom bar: Mode picker, Model picker, Cancel/Send buttons.
   const bottomBar = el('div', { class: 'bottom-bar' });
 
-  // Mode picker — styled popup replacing native <select>.
-  // Standard VS Code codicons (not emoji) so they match the theme's icon font.
-  const modeIcons = {
-    agent: 'circuit-board',
-    ask: 'comment-discussion',
-    manual: 'shield',
-    plan: 'list-unordered',
-    composer: 'multiple-windows',
-  };
-  const modeDescs = {
-    agent:    'Autonomous — reads & edits files, runs commands',
-    ask:      'Read-only — answers questions, never edits files',
-    manual:   'Step-by-step — asks approval before every action',
-    plan:     'Plan only — researches and proposes, no file changes',
-    composer: 'Multi-file — edits multiple files with diff review',
-  };
-  /** Label for a mode: codicon glyph + capitalized name + caret. */
-  function modeLabel(m) {
-    const span = el('span', { class: 'mode-btn-label' });
-    span.append(codicon(modeIcons[m] || 'circuit-board'));
-    span.append(document.createTextNode(` ${m.charAt(0).toUpperCase() + m.slice(1)} ▾`));
-    return span;
-  }
-  const modePickerBtn = el('button', { class: 'mode-picker-btn' });
-  modePickerBtn.append(modeLabel(state.mode));
-  const modePickerPopup = el('div', { class: 'mode-picker-popup', hidden: 'true' });
-  modePickerBtn.addEventListener('click', (ev) => {
-    ev.stopPropagation();
-    // Close sibling pickers so only one is open at a time.
-    modelPickerPopup.setAttribute('hidden', 'true');
-    if (modePickerPopup.hidden) {
-      renderModeList();
-      if (!modeTooltipShown) {
-        modeTooltipShown = true;
-        sessionStorage.setItem('champ-mode-tip', 'true');
-        const tip = el('div', { class: 'mode-tip' }, [
-          'Ask = read-only safe   Plan/Manual = supervised   Agent/Composer = edits files'
-        ]);
-        modePickerPopup.insertBefore(tip, modePickerPopup.firstChild);
-      }
-      modePickerPopup.removeAttribute('hidden');
-    } else {
-      modePickerPopup.setAttribute('hidden', 'true');
-    }
+  const composerPickers = window.ChampPanels?.mountComposerModeModelPickers?.({
+    getMode: () => state.mode,
+    setMode: (m) => { state.mode = m; },
+    getProviderStatus: () => state.providerStatus,
+    getModelChip: () => modelChip,
+    onAfterModeChange: () => { if (state.messages.length === 0) renderEmptyState(); },
+    onAddLocalModel: () => addModelDialogueHook.open(),
+    postMessage: (msg) => vscode.postMessage(msg),
   });
-  document.addEventListener('click', () => modePickerPopup.setAttribute('hidden', 'true'));
-  modePickerPopup.addEventListener('click', (ev) => ev.stopPropagation());
-
-  function renderModeList() {
-    modePickerPopup.innerHTML = '';
-    for (const m of ['agent', 'ask', 'manual', 'plan', 'composer']) {
-      const row = el('div', { class: `mode-row${m === state.mode ? ' active' : ''}` });
-      const icon = el('span', { class: 'mode-icon' });
-      icon.append(codicon(modeIcons[m] || 'circuit-board'));
-      const textCol = el('div', { class: 'mode-text' });
-      const nameEl = el('span', { class: 'mode-name' }, [m.charAt(0).toUpperCase() + m.slice(1)]);
-      const descEl = el('span', { class: 'mode-desc' }, [modeDescs[m] || '']);
-      textCol.append(nameEl, descEl);
-      if (m === state.mode) {
-        const check = el('span', { class: 'mode-check' }, ['✓']);
-        row.append(icon, textCol, check);
-      } else {
-        row.append(icon, textCol);
-      }
-      row.addEventListener('click', () => {
-        state.mode = m;
-        vscode.postMessage({ type: 'setMode', mode: m });
-        modePickerBtn.textContent = '';
-        modePickerBtn.append(modeLabel(m));
-        modePickerPopup.setAttribute('hidden', 'true');
-        if (state.messages.length === 0) renderEmptyState();
-      });
-      modePickerPopup.append(row);
-    }
-    const hint = el('div', { class: 'picker-hint' }, ['Ctrl+Shift+M to toggle']);
-    modePickerPopup.append(hint);
-  }
-
-  // Model picker — floating popup instead of native <select>.
-  const modelPickerBtn = el('button', { class: 'model-picker-btn', title: 'Switch model' }, ['Auto']);
-  const modelPickerPopup = el('div', { class: 'model-picker-popup', hidden: 'true' });
-  const modelSearchInput = el('input', { type: 'text', class: 'model-search', placeholder: 'Search models' });
-  const modelListEl = el('div', { class: 'model-list' });
-  modelPickerPopup.append(modelSearchInput, modelListEl);
-
-  // Toggle popup on button click.
-  modelPickerBtn.addEventListener('click', (ev) => {
+  if (!composerPickers) throw new Error('Champ composer mode/model pickers failed to mount');
+  const { modePickerBtn, modelPickerBtn, modePickerPopup, modelPickerPopup } = composerPickers.parts;
+  modelChip.addEventListener('click', (ev) => {
     ev.stopPropagation();
-    // Close sibling pickers so only one is open at a time.
-    modePickerPopup.setAttribute('hidden', 'true');
-    if (modelPickerPopup.hidden) {
-      modelPickerPopup.removeAttribute('hidden');
-      modelSearchInput.value = '';
-      renderModelList('');
-      modelSearchInput.focus();
-    } else {
-      modelPickerPopup.setAttribute('hidden', 'true');
-    }
+    composerPickers.openModelPickerFromHeader();
   });
-  // Close on outside click.
-  document.addEventListener('click', () => modelPickerPopup.setAttribute('hidden', 'true'));
-  modelPickerPopup.addEventListener('click', (ev) => ev.stopPropagation());
-  // Filter on search input.
-  modelSearchInput.addEventListener('input', () => renderModelList(modelSearchInput.value));
-
-  let modelAutoMode = true;  // true = smart routing, false = manual pick
-
-  function renderModelList(filter) {
-    modelListEl.innerHTML = '';
-    const available = state.providerStatus.available || [];
-
-    // ── "Auto" option at the top ──
-    const autoRow = el('div', { class: `model-row auto-row${modelAutoMode ? ' active' : ''}` });
-    const autoIcon = codicon('sparkle');
-    autoIcon.style.marginRight = '6px';
-    const autoName = el('span', { class: 'model-name' }, ['Auto']);
-    const autoDesc = el('span', { class: 'model-tag' }, ['best model per task']);
-    if (modelAutoMode) {
-      const check = el('span', { class: 'model-check' }, ['✓']);
-      autoRow.append(autoIcon, autoName, autoDesc, check);
-    } else {
-      autoRow.append(autoIcon, autoName, autoDesc);
-    }
-    autoRow.addEventListener('click', () => {
-      modelAutoMode = true;
-      modelPickerBtn.textContent = 'Auto ▾';
-      modelChip.textContent = 'Auto';
-      modelPickerPopup.setAttribute('hidden', 'true');
-      vscode.postMessage({ type: 'resetToAutoRequest' });
-    });
-    modelListEl.append(autoRow);
-
-    // ── Filter ──
-    const query = filter.toLowerCase();
-    const filtered = query
-      ? available.filter(m =>
-          (m.label || '').toLowerCase().includes(query) ||
-          (m.providerName || '').toLowerCase().includes(query) ||
-          (m.modelName || '').toLowerCase().includes(query))
-      : available;
-
-    // Separate into three buckets:
-    // 1. reachable — ready to use
-    // 2. needsKey  — cloud provider with no API key set
-    // 3. offline   — local provider that isn't reachable
-    const reachable = filtered.filter(m => !m.unavailable && !(m.label || '').startsWith('[offline]'));
-    const needsKey  = filtered.filter(m => !!m.unavailable);
-    const offline   = filtered.filter(m => !m.unavailable && (m.label || '').startsWith('[offline]'));
-
-    // ── Group reachable by provider ──
-    const groups = {};
-    for (const m of reachable) {
-      const key = m.providerName || 'unknown';
-      if (!groups[key]) groups[key] = [];
-      groups[key].push(m);
-    }
-
-    for (const [providerName, models] of Object.entries(groups)) {
-      const groupHeader = el('div', { class: 'model-group-header' }, [`${providerName}`]);
-      modelListEl.append(groupHeader);
-      for (const m of models) {
-        const row = el('div', { class: 'model-row' });
-        const isActive = !modelAutoMode &&
-          m.providerName === state.providerStatus.providerName &&
-          m.modelName === state.providerStatus.modelName;
-        if (isActive) row.classList.add('active');
-        const nameEl = el('span', { class: 'model-name' }, [m.modelName || m.providerName]);
-        const capMatch = m.label.match(/\)(.*)/);
-        const capText = capMatch ? capMatch[1].trim() : 'autodetected';
-        const tagEl = el('span', { class: 'model-tag' }, [capText || 'autodetected']);
-        if (isActive) {
-          const check = el('span', { class: 'model-check' }, ['✓']);
-          row.append(nameEl, tagEl, check);
-        } else {
-          row.append(nameEl, tagEl);
-        }
-        row.addEventListener('click', () => {
-          modelAutoMode = false;
-          vscode.postMessage({ type: 'setModelRequest', providerName: m.providerName, modelName: m.modelName });
-          modelPickerBtn.textContent = (m.modelName || m.providerName) + ' ▾';
-          modelChip.textContent = m.modelName || m.providerName || 'model';
-          modelPickerPopup.setAttribute('hidden', 'true');
-        });
-        modelListEl.append(row);
-      }
-    }
-
-    // ── Needs API key — greyed out, click prompts key setup ──
-    if (needsKey.length > 0) {
-      const keyHeader = el('div', { class: 'model-group-header offline' }, ['Needs API key']);
-      modelListEl.append(keyHeader);
-      // Group by provider so each provider shows once with its models
-      const keyGroups = {};
-      for (const m of needsKey) {
-        const k = m.providerName || 'unknown';
-        if (!keyGroups[k]) keyGroups[k] = [];
-        keyGroups[k].push(m);
-      }
-      for (const [pName, pModels] of Object.entries(keyGroups)) {
-        // Show one clickable row per provider (not per model — all models from
-        // this provider are blocked by the same missing key)
-        const row = el('div', { class: 'model-row offline', style: 'cursor:pointer;' });
-        row.title = pModels[0].unavailable || 'API key required';
-        const nameEl = el('span', { class: 'model-name', style: 'opacity:0.5;' }, [pName]);
-        const tagEl  = el('span', { class: 'model-tag',  style: 'opacity:0.5;' }, ['⚙ Set API key to enable']);
-        row.append(nameEl, tagEl);
-        row.addEventListener('click', () => {
-          modelPickerPopup.setAttribute('hidden', 'true');
-          // Ask the extension to open the key-setup flow for this provider
-          vscode.postMessage({ type: 'setModelRequest', providerName: pName, modelName: pModels[0].modelName });
-        });
-        modelListEl.append(row);
-      }
-    }
-
-    // ── Offline / unreachable models (greyed out, not clickable) ──
-    if (offline.length > 0) {
-      const offlineHeader = el('div', { class: 'model-group-header offline' }, ['Offline']);
-      modelListEl.append(offlineHeader);
-      for (const m of offline) {
-        const row = el('div', { class: 'model-row offline' });
-        const nameEl = el('span', { class: 'model-name' }, [m.modelName || m.providerName]);
-        const tagEl = el('span', { class: 'model-tag' }, [`${m.providerName} — unreachable`]);
-        row.append(nameEl, tagEl);
-        // No click handler — disabled.
-        modelListEl.append(row);
-      }
-    }
-
-    if (reachable.length === 0 && needsKey.length === 0 && offline.length === 0) {
-      modelListEl.append(el('div', { class: 'model-empty' }, ['Scanning providers...']));
-    }
-    // Footer: + Add model + shortcut hint.
-    const footer = el('div', { class: 'model-footer' });
-    const addBtn = el('div', { class: 'model-add' }, ['+ Configure providers']);
-    addBtn.addEventListener('click', () => {
-      vscode.postMessage({ type: 'openConfigFile' });
-      modelPickerPopup.setAttribute('hidden', 'true');
-    });
-    const rescanBtn = el('div', { class: 'model-add' }, ['↻ Re-scan models']);
-    rescanBtn.addEventListener('click', () => {
-      vscode.postMessage({ type: 'rescanModels' });
-      modelPickerPopup.setAttribute('hidden', 'true');
-    });
-    footer.append(addBtn, rescanBtn);
-    modelListEl.append(footer);
-
-    // "+ Add local model" entry at the bottom
-    const addLocalBtn = document.createElement('button');
-    addLocalBtn.className = 'add-local-model-row';
-    addLocalBtn.innerHTML = '<svg width="13" height="13" viewBox="0 0 13 13" fill="none"><line x1="6.5" y1="1" x2="6.5" y2="12" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/><line x1="1" y1="6.5" x2="12" y2="6.5" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/></svg> Add local model…';
-    addLocalBtn.addEventListener('click', (ev) => {
-      ev.stopPropagation();
-      modelPickerPopup.setAttribute('hidden', 'true');
-      showAddModelDialogue();
-    });
-    modelListEl.append(addLocalBtn);
-  }
 
   const bottomSpacer = el('div', { class: 'bottom-spacer' });
 
@@ -869,7 +610,7 @@
     headerLeft,
     modelChip,
     modelPickerBtn,
-    getModelAutoMode: () => modelAutoMode,
+    getModelAutoMode: () => composerPickers.getModelAutoMode(),
     postMessage: (msg) => vscode.postMessage(msg),
   });
   if (!providerStatusChrome) throw new Error('Champ provider status controller failed to mount');
@@ -2046,11 +1787,11 @@
     window.ChampPanels?.mountAddModelDialogue?.(host, {
       onClose: () => host.remove(),
       onSaved: ({ model }) => {
-        modelPickerBtn.textContent = model + ' ▾';
-        modelChip.textContent = model;
+        composerPickers.setPickerLabelsAfterSave(model);
       },
     });
   }
+  addModelDialogueHook.open = showAddModelDialogue;
 
   // -------------------------------------------------------------------
   // DOM helpers
