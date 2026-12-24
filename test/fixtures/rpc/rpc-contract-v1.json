@@ -1,0 +1,35 @@
+{
+  "id": "rpc-contract-v1",
+  "description": "W-PARITY P.2 / MR-1 — subprocess RPC contract shared by src/sdk/contract.ts and cli-rs/src/rpc.rs",
+  "protocol_version": 1,
+  "sdk_methods": [
+    "prompt",
+    "abort",
+    "get_state",
+    "get_session",
+    "set_model",
+    "set_mode",
+    "approve_tool",
+    "list_tools"
+  ],
+  "extension_methods": ["compact", "list_models", "list_mcp", "list_lsp"],
+  "sdk_notifications": [
+    "message.delta",
+    "tool.started",
+    "tool.completed",
+    "tool.failed",
+    "usage",
+    "error",
+    "approval.required",
+    "turn.done"
+  ],
+  "extension_notifications": ["plan.updated"],
+  "server_error_codes": [
+    "invalid_params",
+    "unknown_method",
+    "busy",
+    "no_pending_approval",
+    "internal_error"
+  ],
+  "client_error_codes": ["protocol_mismatch"]
+}

@@ -188,7 +188,7 @@ Production UX milestone #364 closed; **line-count and manual QA debt remains**.
 | Step | Action |
 |------|--------|
 | P.1 | Document **supported** feature matrix: Rust CLI vs VS Code extension ([USER_GUIDE.md](../USER_GUIDE.md) table) |
-| P.2 | JSONL/RPC contract version in `cli-rs/src/rpc.rs` + `docs/SDK.md`; breaking change policy — **required** for maximum-Rust extension path |
+| P.2 | JSONL/RPC contract version in `cli-rs/src/rpc.rs` + `docs/SDK.md`; breaking change policy — **done:** `test/fixtures/rpc/rpc-contract-v1.json` + `rpc-contract-parity` tests |
 | P.3 | Extension `AgentController` delegates turn execution to bundled `champ --rpc` — flag `champ.experimental.rustAgent`, then default-on after parity sign-off (**MR-2**, [DECISION_MAXIMUM_RUST.md](DECISION_MAXIMUM_RUST.md)) |
 | P.4 | Parity suite: same golden turns for CLI TUI, headless RPC, and extension-backed RPC (latency + tool traces) |
 

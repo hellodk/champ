@@ -8,9 +8,11 @@
 
 | Cols → / Rows ↓ | 60 | 80 | 100 | 140 |
 |-----------------|----|----|-----|-----|
-| 20 | | | | |
-| 28 | | | | |
-| 40 | | | | |
+| 20 | auto | auto | auto | auto |
+| 28 | auto | auto | auto | auto |
+| 40 | auto | auto | auto | auto |
+
+**auto** = `cargo test --test tui_shared_fixture all_worker_fixtures_survive_wverify_terminal_matrix` (2026-12-24 on PR head).
 
 ## Session script
 

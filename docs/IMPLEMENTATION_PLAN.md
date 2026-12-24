@@ -82,7 +82,7 @@ the items whose acceptance criteria, CI checks, and manual QA (§5) are satisfie
 | GitHub | Roadmap ID | Scope | Status |
 |--------|------------|-------|--------|
 | [#525](https://github.com/hellodk/champ/issues/525) | `ts-cli-sunset-v3` | Remove `champ-ts`, Ink, `ts_delegate` in **v3.0.0** | **Open** — depends on #526 + #527 |
-| [#526](https://github.com/hellodk/champ/issues/526) | `ratatui-p0-parity` | Ratatui-only TUI: chat, approvals, sessions, models | **Open** |
+| [#526](https://github.com/hellodk/champ/issues/526) | `ratatui-p0-parity` | Ratatui-only TUI: chat, approvals, sessions, models | **Nearly complete** — T.3–T.6 + matrix automation; manual V.1 optional |
 | [#527](https://github.com/hellodk/champ/issues/527) | `rust-zero-delegate` | Native hot paths; delete `ts_delegate` | **Done** — `ts_delegate.rs` removed; `CHAMP_USE_TS_CLI` warns + native path |
 | [#528](https://github.com/hellodk/champ/issues/528) | `readme-ga-positioning` | README comparison, quickstart, sunset copy | **Closed** (#524 + readme-comprehensive tests) |
 

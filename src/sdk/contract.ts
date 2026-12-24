@@ -30,6 +30,14 @@ export const RPC_METHODS = [
 ] as const;
 export type RpcMethod = (typeof RPC_METHODS)[number];
 
+/** Documented on Rust `champ --rpc` only — see `test/fixtures/rpc/rpc-contract-v1.json`. */
+export const RPC_EXTENSION_METHODS = [
+  "compact",
+  "list_models",
+  "list_mcp",
+  "list_lsp",
+] as const;
+
 export const RPC_NOTIFICATIONS = [
   "message.delta",
   "tool.started",
@@ -120,13 +128,11 @@ export interface NotificationParamsMap {
 export function isRpcResponse(value: unknown): value is RpcResponse {
   if (typeof value !== "object" || value === null) return false;
   const candidate = value as Partial<RpcResponse>;
-  if (
-    !(
-      typeof candidate.id === "string" ||
-      typeof candidate.id === "number" ||
-      candidate.id === undefined
-    )
-  ) {
+  if (!(
+    typeof candidate.id === "string" ||
+    typeof candidate.id === "number" ||
+    candidate.id === undefined
+  )) {
     return false;
   }
   if (candidate.ok === true) {
