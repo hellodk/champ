@@ -15,6 +15,44 @@ use crate::agent::tool_preview::ApprovalRequest;
 use crate::agent::AgentRuntimeContext;
 use crate::tui::tool_cards::{card_one_line, ToolRecord};
 
+#[cfg(test)]
+mod session_discovery_tests {
+    use super::{TuiSessionDiscoveryState, TuiSessionDiscoveryWorker};
+    use std::fs;
+
+    #[test]
+    fn session_discovery_keeps_initial_tui_list_empty_while_scan_is_pending() {
+        let workspace = std::env::temp_dir().join(format!(
+            "champ-tui-session-discovery-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&workspace);
+        let sessions_dir = crate::session::sessions_dir(&workspace);
+        fs::create_dir_all(&sessions_dir).unwrap();
+        fs::write(
+            sessions_dir.join("sess-initial.jsonl"),
+            "{\"kind\":\"header\",\"id\":\"sess-initial\",\"createdAt\":1}\n",
+        )
+        .unwrap();
+
+        let mut state = TuiSessionDiscoveryState::default();
+        assert!(state.sessions().is_empty());
+        assert!(!state.is_pending());
+        let generation = state.begin_refresh().unwrap();
+        let worker = TuiSessionDiscoveryWorker::new();
+        worker.request(generation, workspace.clone()).unwrap();
+        assert!(state.sessions().is_empty());
+        assert!(state.is_pending());
+        assert!(state.begin_refresh().is_none());
+
+        let (result_generation, result) = worker.result_rx.recv().unwrap();
+        assert!(state.complete(result_generation, result.unwrap()));
+        assert_eq!(state.sessions().len(), 1);
+        assert!(!state.is_pending());
+        let _ = fs::remove_dir_all(workspace);
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TuiTheme {
     Dark,
@@ -434,6 +472,119 @@ pub struct SessionRow {
     pub id: String,
     pub label: String,
     pub messages: usize,
+}
+
+#[derive(Debug, Default)]
+struct TuiSessionDiscoveryState {
+    generation: u64,
+    pending: bool,
+    sessions: Vec<SessionRow>,
+    report: Option<String>,
+}
+
+impl TuiSessionDiscoveryState {
+    #[cfg(test)]
+    fn sessions(&self) -> &[SessionRow] {
+        &self.sessions
+    }
+
+    #[cfg(test)]
+    fn is_pending(&self) -> bool {
+        self.pending
+    }
+
+    fn begin_refresh(&mut self) -> Option<u64> {
+        if self.pending {
+            return None;
+        }
+        self.generation = self.generation.wrapping_add(1);
+        self.pending = true;
+        self.report = None;
+        Some(self.generation)
+    }
+
+    fn complete(
+        &mut self,
+        generation: u64,
+        discovery: crate::session::BoundedSessionDiscovery,
+    ) -> bool {
+        if generation != self.generation || !self.pending {
+            return false;
+        }
+        self.sessions = discovery
+            .sessions
+            .into_iter()
+            .map(|session| SessionRow {
+                label: format!(
+                    "{} · {} msgs",
+                    truncate_chars(&session.id, 12),
+                    session.messages
+                ),
+                id: session.id,
+                messages: session.messages,
+            })
+            .collect();
+        self.report = if discovery.omitted_entries > 0
+            || discovery.oversized_entries > 0
+            || discovery.invalid_entries > 0
+        {
+            Some(format!(
+                "{} omitted by entry/byte budgets, {} oversized, {} invalid.",
+                discovery.omitted_entries, discovery.oversized_entries, discovery.invalid_entries
+            ))
+        } else {
+            None
+        };
+        self.pending = false;
+        true
+    }
+
+    fn fail(&mut self, generation: u64, error: String) -> bool {
+        if generation != self.generation || !self.pending {
+            return false;
+        }
+        self.pending = false;
+        self.report = Some(format!("scan failed: {error}"));
+        true
+    }
+}
+
+struct TuiSessionDiscoveryWorker {
+    request_tx: mpsc::SyncSender<(u64, PathBuf)>,
+    result_rx: mpsc::Receiver<(u64, Result<crate::session::BoundedSessionDiscovery, String>)>,
+}
+
+impl TuiSessionDiscoveryWorker {
+    fn new() -> Self {
+        let (request_tx, request_rx) = mpsc::sync_channel::<(u64, PathBuf)>(1);
+        let (result_tx, result_rx) = mpsc::channel();
+        std::thread::spawn(move || {
+            while let Ok((generation, workspace)) = request_rx.recv() {
+                let result = crate::session::discover_sessions_bounded(
+                    &workspace,
+                    crate::session::TUI_SESSION_DISCOVERY_BUDGET,
+                );
+                if result_tx.send((generation, result)).is_err() {
+                    break;
+                }
+            }
+        });
+        Self {
+            request_tx,
+            result_rx,
+        }
+    }
+
+    fn request(&self, generation: u64, workspace: PathBuf) -> Result<(), String> {
+        self.request_tx
+            .try_send((generation, workspace))
+            .map_err(|error| match error {
+                mpsc::TrySendError::Full(_) => "session discovery worker is busy".to_string(),
+                mpsc::TrySendError::Disconnected(_) => {
+                    "session discovery worker stopped".to_string()
+                }
+            })
+    }
 }
 
 #[derive(Debug)]
@@ -881,6 +1032,8 @@ pub struct TuiState {
     pub model_infos: Vec<ModelChoiceInfo>,
     pub available_endpoints: Vec<EndpointRow>,
     pub available_sessions: Vec<SessionRow>,
+    session_discovery_state: TuiSessionDiscoveryState,
+    session_discovery_worker: TuiSessionDiscoveryWorker,
     pub available_skills: Vec<(String, String)>,
     pub available_files: Vec<String>,
     pub autocomplete_cursor: usize,
@@ -949,15 +1102,6 @@ impl TuiState {
                 },
             );
         }
-        let sessions = crate::session::list_sessions(workspace)
-            .unwrap_or_default()
-            .into_iter()
-            .map(|s| SessionRow {
-                label: format!("{} · {} msgs", truncate_chars(&s.id, 12), s.messages),
-                id: s.id,
-                messages: s.messages,
-            })
-            .collect();
         let loaded_skills = crate::skills::load_cli_skills(workspace, false, None);
         let available_skills = loaded_skills
             .skills
@@ -994,6 +1138,7 @@ impl TuiState {
         let route_label = crate::routing_state::last_snapshot()
             .map(|s| format!("{} · {}", s.task_type, s.endpoint_id))
             .unwrap_or_else(|| ctx.endpoint.name.clone());
+        let session_discovery_worker = TuiSessionDiscoveryWorker::new();
 
         let mut s = Self {
             workspace: workspace.to_path_buf(),
@@ -1059,7 +1204,9 @@ impl TuiState {
             available_models: models,
             model_infos,
             available_endpoints: Vec::new(),
-            available_sessions: sessions,
+            available_sessions: Vec::new(),
+            session_discovery_state: TuiSessionDiscoveryState::default(),
+            session_discovery_worker,
             available_skills,
             available_files,
             autocomplete_cursor: 0,
@@ -1101,6 +1248,7 @@ impl TuiState {
                 );
             }
         }
+        s.refresh_sessions();
         s
     }
 
@@ -1376,15 +1524,45 @@ impl TuiState {
     }
 
     pub fn refresh_sessions(&mut self) {
-        self.available_sessions = crate::session::list_sessions(&self.workspace)
-            .unwrap_or_default()
-            .into_iter()
-            .map(|s| SessionRow {
-                label: format!("{} · {} msgs", truncate_chars(&s.id, 12), s.messages),
-                id: s.id,
-                messages: s.messages,
-            })
-            .collect();
+        let Some(generation) = self.session_discovery_state.begin_refresh() else {
+            return;
+        };
+        if let Err(error) = self
+            .session_discovery_worker
+            .request(generation, self.workspace.clone())
+        {
+            if self.session_discovery_state.fail(generation, error) {
+                self.apply_session_discovery_report(self.session_discovery_state.report.clone());
+            }
+        }
+    }
+
+    pub fn poll_session_discovery(&mut self) {
+        while let Ok((generation, result)) = self.session_discovery_worker.result_rx.try_recv() {
+            let accepted = match result {
+                Ok(discovery) => {
+                    if !self.session_discovery_state.complete(generation, discovery) {
+                        false
+                    } else {
+                        self.available_sessions = self.session_discovery_state.sessions.clone();
+                        true
+                    }
+                }
+                Err(error) => self.session_discovery_state.fail(generation, error),
+            };
+            if accepted {
+                self.apply_session_discovery_report(self.session_discovery_state.report.clone());
+            }
+        }
+    }
+
+    fn apply_session_discovery_report(&mut self, report: Option<String>) {
+        if let Some(report) = report {
+            self.push_item(
+                TranscriptKind::System,
+                format!("Session discovery: {report}"),
+            );
+        }
     }
 
     pub fn refresh_endpoints(&mut self) {

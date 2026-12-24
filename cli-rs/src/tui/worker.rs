@@ -1258,6 +1258,7 @@ pub fn run_tui_sync(workspace: &Path, flags: &Flags) -> i32 {
         while let Ok(ev) = ev_rx.try_recv() {
             state.apply_worker_event(ev);
         }
+        state.poll_session_discovery();
         state.dispatch_queued_if_ready(&cmd_tx, &abort_flag);
         if state.mouse_capture_enabled != last_mouse_capture {
             last_mouse_capture = state.mouse_capture_enabled;

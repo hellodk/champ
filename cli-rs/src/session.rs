@@ -1,4 +1,5 @@
-use std::fs;
+use std::fs::{self, File};
+use std::io::Read;
 use std::path::{Path, PathBuf};
 
 use serde_json::{json, Value};
@@ -11,6 +12,28 @@ pub struct SessionSummary {
     pub checkpoints: usize,
     pub last_activity_at: i64,
     pub path: PathBuf,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SessionDiscoveryBudget {
+    pub max_entries: usize,
+    pub max_bytes: u64,
+    pub max_entry_bytes: u64,
+}
+
+pub const TUI_SESSION_DISCOVERY_BUDGET: SessionDiscoveryBudget = SessionDiscoveryBudget {
+    max_entries: 200,
+    max_bytes: 8 * 1024 * 1024,
+    max_entry_bytes: 512 * 1024,
+};
+
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct BoundedSessionDiscovery {
+    pub sessions: Vec<SessionSummary>,
+    pub omitted_entries: usize,
+    pub oversized_entries: usize,
+    pub invalid_entries: usize,
+    pub bytes_read: u64,
 }
 
 pub fn sessions_dir(workspace: &Path) -> PathBuf {
@@ -154,6 +177,105 @@ pub fn list_sessions(workspace: &Path) -> Result<Vec<SessionSummary>, String> {
             .then_with(|| b.id.cmp(&a.id))
     });
     Ok(summaries)
+}
+
+pub fn discover_sessions_bounded(
+    workspace: &Path,
+    budget: SessionDiscoveryBudget,
+) -> Result<BoundedSessionDiscovery, String> {
+    let dir = sessions_dir(workspace);
+    let entries = match fs::read_dir(&dir) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(BoundedSessionDiscovery::default())
+        }
+        Err(error) => return Err(format!("failed to read {}: {error}", dir.display())),
+    };
+
+    let mut paths = Vec::new();
+    let mut discovery = BoundedSessionDiscovery::default();
+    for entry in entries {
+        let entry = match entry {
+            Ok(entry) => entry,
+            Err(_) => {
+                discovery.invalid_entries += 1;
+                continue;
+            }
+        };
+        let path = entry.path();
+        if path.extension().and_then(|extension| extension.to_str()) == Some("jsonl") {
+            paths.push(path);
+        }
+    }
+    paths.sort_by(|a, b| a.file_name().cmp(&b.file_name()));
+
+    for (index, path) in paths.into_iter().enumerate() {
+        if index >= budget.max_entries {
+            discovery.omitted_entries += 1;
+            continue;
+        }
+
+        let metadata = match fs::metadata(&path) {
+            Ok(metadata) if metadata.is_file() => metadata,
+            _ => {
+                discovery.invalid_entries += 1;
+                continue;
+            }
+        };
+        let file_bytes = metadata.len();
+        if file_bytes > budget.max_entry_bytes {
+            discovery.oversized_entries += 1;
+            continue;
+        }
+        if file_bytes > budget.max_bytes.saturating_sub(discovery.bytes_read) {
+            discovery.omitted_entries += 1;
+            continue;
+        }
+
+        let file = match File::open(&path) {
+            Ok(file) => file,
+            Err(_) => {
+                discovery.invalid_entries += 1;
+                continue;
+            }
+        };
+        let mut raw = Vec::new();
+        let mut bounded_file = file.take(file_bytes);
+        let read_result = bounded_file.read_to_end(&mut raw);
+        discovery.bytes_read = discovery.bytes_read.saturating_add(raw.len() as u64);
+        if read_result.is_err() || raw.len() as u64 != file_bytes {
+            discovery.invalid_entries += 1;
+            continue;
+        }
+
+        let raw = match String::from_utf8(raw) {
+            Ok(raw) => raw,
+            Err(_) => {
+                discovery.invalid_entries += 1;
+                continue;
+            }
+        };
+        let parsed = parse_log(&raw);
+        let Some(id) = parsed.id.filter(|id| is_valid_session_id(id)) else {
+            discovery.invalid_entries += 1;
+            continue;
+        };
+        discovery.sessions.push(SessionSummary {
+            id,
+            model: parsed.model,
+            messages: parsed.messages,
+            checkpoints: parsed.checkpoints,
+            last_activity_at: parsed.last_activity_at,
+            path,
+        });
+    }
+
+    discovery.sessions.sort_by(|a, b| {
+        b.last_activity_at
+            .cmp(&a.last_activity_at)
+            .then_with(|| b.id.cmp(&a.id))
+    });
+    Ok(discovery)
 }
 
 fn format_last_activity_ist(ms: i64) -> String {
@@ -742,6 +864,151 @@ mod tests {
         fs::write(dir.join("bad.jsonl"), "{not json\n").unwrap();
         let sessions = list_sessions(&ws).unwrap();
         assert!(sessions.is_empty());
+        let _ = fs::remove_dir_all(&ws);
+    }
+
+    #[test]
+    fn session_discovery_respects_entry_budget_and_reports_omissions() {
+        let ws = tmp_ws("discovery-entry-budget");
+        let dir = sessions_dir(&ws);
+        for id in ["sess-a", "sess-b", "sess-c"] {
+            fs::write(
+                dir.join(format!("{id}.jsonl")),
+                format!("{{\"kind\":\"header\",\"id\":\"{id}\",\"createdAt\":1}}\n"),
+            )
+            .unwrap();
+        }
+
+        let discovery = discover_sessions_bounded(
+            &ws,
+            SessionDiscoveryBudget {
+                max_entries: 2,
+                max_bytes: 4096,
+                max_entry_bytes: 4096,
+            },
+        )
+        .unwrap();
+
+        assert_eq!(discovery.sessions.len(), 2);
+        assert_eq!(discovery.omitted_entries, 1);
+        assert_eq!(discovery.oversized_entries, 0);
+        let _ = fs::remove_dir_all(&ws);
+    }
+
+    #[test]
+    fn session_discovery_respects_total_byte_budget() {
+        let ws = tmp_ws("discovery-total-byte-budget");
+        let dir = sessions_dir(&ws);
+        for id in ["sess-a", "sess-b"] {
+            fs::write(
+                dir.join(format!("{id}.jsonl")),
+                format!("{{\"kind\":\"header\",\"id\":\"{id}\",\"createdAt\":1}}\n"),
+            )
+            .unwrap();
+        }
+        let one_entry_bytes = fs::metadata(dir.join("sess-a.jsonl")).unwrap().len();
+
+        let discovery = discover_sessions_bounded(
+            &ws,
+            SessionDiscoveryBudget {
+                max_entries: 10,
+                max_bytes: one_entry_bytes,
+                max_entry_bytes: 4096,
+            },
+        )
+        .unwrap();
+
+        assert_eq!(discovery.sessions.len(), 1);
+        assert_eq!(discovery.omitted_entries, 1);
+        assert_eq!(discovery.bytes_read, one_entry_bytes);
+        let _ = fs::remove_dir_all(&ws);
+    }
+
+    #[test]
+    fn session_discovery_charges_invalid_utf8_bytes_before_scanning_next_file() {
+        let ws = tmp_ws("discovery-invalid-utf8-budget");
+        let dir = sessions_dir(&ws);
+        let invalid_log = b"{\"kind\":\"header\",\"id\":\"sess-invalid\",\"createdAt\":1}\n\xff";
+        fs::write(dir.join("a-invalid.jsonl"), invalid_log).unwrap();
+        fs::write(
+            dir.join("b-valid.jsonl"),
+            "{\"kind\":\"header\",\"id\":\"sess-valid\",\"createdAt\":2}\n",
+        )
+        .unwrap();
+
+        let discovery = discover_sessions_bounded(
+            &ws,
+            SessionDiscoveryBudget {
+                max_entries: 10,
+                max_bytes: invalid_log.len() as u64,
+                max_entry_bytes: 4096,
+            },
+        )
+        .unwrap();
+
+        assert!(discovery.sessions.is_empty());
+        assert_eq!(discovery.invalid_entries, 1);
+        assert_eq!(discovery.omitted_entries, 1);
+        assert_eq!(discovery.bytes_read, invalid_log.len() as u64);
+        let _ = fs::remove_dir_all(&ws);
+    }
+
+    #[test]
+    fn session_discovery_skips_large_jsonl_and_reports_byte_budget_usage() {
+        let ws = tmp_ws("discovery-byte-budget");
+        let dir = sessions_dir(&ws);
+        fs::write(
+            dir.join("small.jsonl"),
+            "{\"kind\":\"header\",\"id\":\"sess-small\",\"createdAt\":1}\n",
+        )
+        .unwrap();
+        let large_log = format!(
+            "{{\"kind\":\"header\",\"id\":\"sess-large\",\"createdAt\":2}}\n{{\"kind\":\"messages\",\"messages\":[{{\"role\":\"user\",\"content\":\"{}\"}}]}}\n",
+            "x".repeat(4096)
+        );
+        fs::write(dir.join("large.jsonl"), large_log).unwrap();
+
+        let discovery = discover_sessions_bounded(
+            &ws,
+            SessionDiscoveryBudget {
+                max_entries: 10,
+                max_bytes: 2048,
+                max_entry_bytes: 1024,
+            },
+        )
+        .unwrap();
+
+        assert_eq!(discovery.sessions.len(), 1);
+        assert_eq!(discovery.sessions[0].id, "sess-small");
+        assert_eq!(discovery.oversized_entries, 1);
+        assert_eq!(discovery.omitted_entries, 0);
+        assert!(discovery.bytes_read <= 2048);
+        let _ = fs::remove_dir_all(&ws);
+    }
+
+    #[test]
+    fn session_discovery_reports_invalid_jsonl_entries() {
+        let ws = tmp_ws("discovery-invalid");
+        let dir = sessions_dir(&ws);
+        fs::write(dir.join("headerless.jsonl"), "{\"kind\":\"messages\"}\n").unwrap();
+        fs::write(
+            dir.join("invalid-id.jsonl"),
+            "{\"kind\":\"header\",\"id\":\"../outside\",\"createdAt\":1}\n",
+        )
+        .unwrap();
+
+        let discovery = discover_sessions_bounded(
+            &ws,
+            SessionDiscoveryBudget {
+                max_entries: 10,
+                max_bytes: 4096,
+                max_entry_bytes: 4096,
+            },
+        )
+        .unwrap();
+
+        assert!(discovery.sessions.is_empty());
+        assert_eq!(discovery.invalid_entries, 2);
         let _ = fs::remove_dir_all(&ws);
     }
 
