@@ -855,241 +855,29 @@
   const workflowStrip = window.ChampPanels?.mountWorkflowStripPanel?.(workflowStripHost);
   if (!workflowStrip) throw new Error('Champ Preact WorkflowStripPanel failed to mount');
 
-  // -------------------------------------------------------------------
-  // Operational status panel — always visible system truth bar + table
-  // -------------------------------------------------------------------
+  const opStatusHost = el('div', { class: 'op-status-host' });
+  const operationalPanel = window.ChampPanels?.mountOperationalStatusPanel?.(opStatusHost, {
+    getDetailsOpen: () => state.operationalDetailsOpen,
+    setDetailsOpen: (open) => { state.operationalDetailsOpen = open; },
+  });
+  if (!operationalPanel) throw new Error('Champ Preact OperationalStatusPanel failed to mount');
 
-  const opStatusPanel = el('div', { class: 'op-status-panel', id: 'operational-status-panel' });
-  const opSummaryRow = el('div', { class: 'op-status-summary' });
-  const opDetailsGrid = el('div', { class: 'op-status-grid', hidden: 'true' });
-  opStatusPanel.append(opSummaryRow, opDetailsGrid);
+  root.append(header, opStatusHost, tabBar, actionBar, mcpPanel, activityLogHost, workflowStripHost, settingsPanel, messagesWrapper, inputArea);
 
-  let opTimerHandle = null;
+  const providerStatusChrome = window.ChampPanels?.createProviderStatusController?.({
+    headerSubtitle,
+    headerLeft,
+    modelChip,
+    modelPickerBtn,
+    getModelAutoMode: () => modelAutoMode,
+    postMessage: (msg) => vscode.postMessage(msg),
+  });
+  if (!providerStatusChrome) throw new Error('Champ provider status controller failed to mount');
 
-  function formatElapsed(ms) {
-    if (!ms || ms < 0) return '0.0s';
-    return (ms / 1000).toFixed(1) + 's';
-  }
-
-  function makeBadge(label, value, tone, titleText) {
-    const b = el('span', { class: `op-badge op-tone-${tone}`, title: titleText || `${label}: ${value}` });
-    b.append(
-      el('span', { class: 'op-badge-key' }, [label]),
-      el('span', { class: 'op-badge-val' }, [value])
-    );
-    return b;
-  }
-
-  function renderOperationalStatus() {
-    const st = state.operationalStatus;
-    opSummaryRow.innerHTML = '';
-    opDetailsGrid.innerHTML = '';
-
-    if (!st) {
-      opSummaryRow.append(makeBadge('Status', 'Initializing…', 'muted'));
-      return;
-    }
-
-    const provTone = st.provider.state === 'connected' ? 'ok'
-      : st.provider.state === 'loading' ? 'muted'
-      : 'err';
-    const provText = st.provider.state === 'connected'
-      ? `Connected (${st.provider.name || 'ready'})`
-      : st.provider.state === 'auth_error'
-        ? `Auth error${st.provider.detail ? ': ' + st.provider.detail.slice(0, 40) : ''}`
-        : st.provider.state === 'loading'
-          ? 'Loading…'
-          : `Unavailable${st.provider.detail ? ': ' + st.provider.detail.slice(0, 40) : ''}`;
-
-    const execTone = st.execution.isolated ? 'ok' : 'warn';
-    const execShort = st.execution.isolated ? 'OS-isolated' : 'Non-isolated';
-
-    const idxTone = st.index.state === 'ready' ? 'ok'
-      : st.index.state === 'indexing' ? 'info'
-      : st.index.state === 'persistence_failed' ? 'err'
-      : 'muted';
-    const idxText = st.index.state === 'ready'
-      ? `Ready${st.index.filesIndexed != null ? ` (${st.index.filesIndexed} files)` : ''}`
-      : st.index.state === 'indexing' ? 'Indexing…'
-      : st.index.state === 'persistence_failed' ? 'Persistence failed'
-      : 'Unavailable';
-
-    const permText = st.permissions.profile + (st.permissions.yoloMode ? ' (YOLO)' : '');
-    const permTone = st.permissions.profile === 'autonomous' ? 'warn'
-      : st.permissions.profile === 'read-only' ? 'info'
-      : 'muted';
-
-    const ctxUsed = st.context.usedTokens || 0;
-    const ctxLim = st.context.limitTokens || 0;
-    const ctxRem = st.context.remainingTokens || 0;
-    const ctxSummary = ctxLim > 0
-      ? `${ctxUsed.toLocaleString()}/${ctxLim.toLocaleString()} (${ctxRem.toLocaleString()} left)`
-      : `${ctxUsed.toLocaleString()} used`;
-    const compactText = st.context.compactionState === 'compacting'
-      ? ' · compacting…'
-      : st.context.compactions > 0
-        ? ` · compacted ×${st.context.compactions}`
-        : '';
-
-    const liveElapsedMs = (st.task.state === 'running' || st.task.state === 'cancelling') && st.task.startedAt
-      ? Date.now() - st.task.startedAt
-      : (st.task.elapsedMs || 0);
-    const taskTone = st.task.state === 'running' ? 'info'
-      : st.task.state === 'cancelling' ? 'warn'
-      : st.task.state === 'cancelled' ? 'err'
-      : 'muted';
-    const taskShort = st.task.state === 'idle'
-      ? 'Idle'
-      : st.task.state === 'cancelling'
-        ? `Cancelling… (${formatElapsed(liveElapsedMs)})`
-        : st.task.state === 'cancelled'
-          ? `Cancelled (${formatElapsed(liveElapsedMs)})`
-          : `Step ${st.task.iteration}/${st.task.maxIterations}${st.task.currentTool ? ' · ' + st.task.currentTool : ''} · ${formatElapsed(liveElapsedMs)}`;
-
-    const budgetTok = st.budget.remainingTokens != null
-      ? `${st.budget.consumedTokens.toLocaleString()} / ${st.budget.remainingTokens.toLocaleString()} left`
-      : `${st.budget.consumedTokens.toLocaleString()} tok`;
-    const budgetUsd = st.budget.remainingUsd != null
-      ? `$${st.budget.consumedUsd.toFixed(4)} / $${st.budget.remainingUsd.toFixed(4)} left`
-      : `$${st.budget.consumedUsd.toFixed(4)}`;
-
-    const badgesWrap = el('div', { class: 'op-status-badges' });
-    badgesWrap.append(
-      makeBadge('Provider', st.provider.state === 'connected' ? (st.provider.name || 'Connected') : st.provider.state, provTone, provText),
-      makeBadge('Model', `${st.model.id}${st.model.isFailover ? ' (failover)' : ''}`, 'muted', `${st.model.provider}/${st.model.id}`),
-      makeBadge('Exec', execShort, execTone, st.execution.label),
-      makeBadge('Perm', permText, permTone),
-      makeBadge('Index', st.index.state, idxTone, st.index.detail || idxText),
-      makeBadge('Task', taskShort, taskTone)
-    );
-
-    const toggleBtn = el('button', {
-      class: 'op-status-toggle',
-      title: 'Show/hide full operational status table',
-      'aria-expanded': String(state.operationalDetailsOpen),
-    }, [state.operationalDetailsOpen ? 'Details ▴' : 'Details ▾']);
-    toggleBtn.addEventListener('click', () => {
-      state.operationalDetailsOpen = !state.operationalDetailsOpen;
-      if (state.operationalDetailsOpen) opDetailsGrid.removeAttribute('hidden');
-      else opDetailsGrid.setAttribute('hidden', 'true');
-      toggleBtn.textContent = state.operationalDetailsOpen ? 'Details ▴' : 'Details ▾';
-      toggleBtn.setAttribute('aria-expanded', String(state.operationalDetailsOpen));
-    });
-
-    opSummaryRow.append(badgesWrap, toggleBtn);
-
-    const rows = [
-      ['Provider', provText, provTone],
-      ['Model', `${st.model.provider}: ${st.model.id}${st.model.isFailover ? ' (failover)' : ''}`, 'muted'],
-      ['Routing', `${st.routing.mode}${st.routing.reason ? ' — ' + st.routing.reason : ''}`, 'muted'],
-      ['Context', `${ctxSummary}${compactText}`, st.context.compactionState === 'compacting' ? 'info' : 'muted'],
-      ['Index', `${idxText}${st.index.detail && st.index.state !== 'ready' ? ' — ' + st.index.detail : ''}`, idxTone],
-      ['Execution', st.execution.label, execTone],
-      ['Permissions', permText, permTone],
-      ['Budget', `${budgetTok} (${budgetUsd})${st.budget.limitLabel ? ' · caps: ' + st.budget.limitLabel : ''}`, 'muted'],
-      ['Task', taskShort, taskTone],
-    ];
-    for (const [k, v, tone] of rows) {
-      const r = el('div', { class: 'op-grid-row' });
-      r.append(
-        el('span', { class: 'op-grid-key' }, [k]),
-        el('span', { class: `op-grid-val op-text-${tone}` }, [v])
-      );
-      opDetailsGrid.append(r);
-    }
-    if (state.operationalDetailsOpen) opDetailsGrid.removeAttribute('hidden');
-    else opDetailsGrid.setAttribute('hidden', 'true');
-
-    if ((st.task.state === 'running' || st.task.state === 'cancelling') && !opTimerHandle) {
-      opTimerHandle = setInterval(() => {
-        if (!state.operationalStatus || (state.operationalStatus.task.state !== 'running' && state.operationalStatus.task.state !== 'cancelling')) {
-          clearInterval(opTimerHandle);
-          opTimerHandle = null;
-          return;
-        }
-        renderOperationalStatus();
-      }, 500);
-    } else if (st.task.state !== 'running' && st.task.state !== 'cancelling' && opTimerHandle) {
-      clearInterval(opTimerHandle);
-      opTimerHandle = null;
-    }
-  }
-
-  root.append(header, opStatusPanel, tabBar, actionBar, mcpPanel, activityLogHost, workflowStripHost, settingsPanel, messagesWrapper, inputArea);
-
-  // -------------------------------------------------------------------
-  // Provider status rendering — header indicator + model dropdown
-  // -------------------------------------------------------------------
-
-  /**
-   * Re-render the header subtitle and the bottom-bar model dropdown
-   * from the latest providerStatus snapshot. Idempotent — safe to call
-   * on every providerStatus message.
-   */
-  let retryBtn = null;
   function renderProviderStatus() {
-    const ps = state.providerStatus;
-
-    // Header subtitle
-    if (ps.state === 'loading') {
-      headerSubtitle.textContent = 'loading…';
-      headerSubtitle.classList.remove('error');
-      // Remove retry button if present
-      if (retryBtn) { retryBtn.remove(); retryBtn = null; }
-      // Keep the chip showing the last known model name during reload
-      // (not '…') so it stays clickable and doesn't look broken.
-      if (modelChip.textContent === '…' || !modelChip.textContent) {
-        modelChip.textContent = '…';
-      }
-      modelChip.style.display = '';
-    } else if (ps.state === 'error') {
-      headerSubtitle.textContent = `error: ${ps.errorMessage || 'provider not ready'}`;
-      headerSubtitle.classList.add('error');
-      modelChip.textContent = '!';
-      modelChip.style.display = '';
-      // Add retry button if not already present
-      if (!retryBtn) {
-        retryBtn = el('button', { class: 'header-retry-btn', title: 'Retry provider connection' }, ['↻ retry']);
-        retryBtn.addEventListener('click', () => {
-          headerSubtitle.textContent = 'retrying…';
-          headerSubtitle.classList.remove('error');
-          retryBtn.remove();
-          retryBtn = null;
-          vscode.postMessage({ type: 'reloadProvider' });
-        });
-        headerLeft.appendChild(retryBtn);
-      }
-    } else {
-      const label =
-        ps.providerName && ps.modelName
-          ? `${ps.providerName}: ${ps.modelName}`
-          : ps.providerName || 'ready';
-      headerSubtitle.textContent = label;
-      headerSubtitle.classList.remove('error');
-      // Remove retry button if present
-      if (retryBtn) { retryBtn.remove(); retryBtn = null; }
-      // Update the header model chip label too.
-      if (modelAutoMode) {
-        modelChip.textContent = 'Auto';
-      } else {
-        modelChip.textContent = ps.modelName || ps.providerName || 'model';
-      }
-      modelChip.style.display = '';
-    }
-
-    // Model picker button — show "Auto" in smart mode, specific model in manual.
-    if (modelAutoMode) {
-      modelPickerBtn.textContent = 'Auto ▾';
-    } else {
-      const activeLabel = ps.providerName && ps.modelName
-        ? `${ps.modelName}`
-        : ps.providerName || 'Auto';
-      modelPickerBtn.textContent = activeLabel + ' ▾';
-    }
-    modelPickerBtn.style.display = '';
+    providerStatusChrome.update(state.providerStatus);
   }
 
-  // Initial render so the user sees "loading…" immediately on open.
   renderProviderStatus();
 
   // -------------------------------------------------------------------
@@ -2240,7 +2028,7 @@
       }
       case 'operationalStatus':
         state.operationalStatus = msg.status;
-        renderOperationalStatus();
+        operationalPanel.update(state.operationalStatus);
         break;
       case 'discoveredModels':
         // Handled by the per-dialogue listener registered in showAddModelDialogue()

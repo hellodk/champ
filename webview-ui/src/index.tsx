@@ -61,6 +61,16 @@ import {
   mountWorkflowStripPanel as mountWorkflowStripPanelImpl,
   type WorkflowStripPanelHandle,
 } from "./components/WorkflowStripPanel";
+import {
+  mountOperationalStatusPanel as mountOperationalStatusPanelImpl,
+  type OperationalStatusPanelCallbacks,
+  type OperationalStatusPanelHandle,
+} from "./components/OperationalStatusPanel";
+import {
+  createProviderStatusController as createProviderStatusControllerImpl,
+  type ProviderStatusController,
+  type ProviderStatusControllerDeps,
+} from "./provider-status-controller";
 
 function App(): JSX.Element {
   const isMemoryPanel = (
@@ -202,6 +212,19 @@ function mountWorkflowStripPanel(
   return mountWorkflowStripPanelImpl(container);
 }
 
+function mountOperationalStatusPanel(
+  container: HTMLElement,
+  callbacks: OperationalStatusPanelCallbacks,
+): OperationalStatusPanelHandle {
+  return mountOperationalStatusPanelImpl(container, callbacks);
+}
+
+function createProviderStatusController(
+  deps: ProviderStatusControllerDeps,
+): ProviderStatusController {
+  return createProviderStatusControllerImpl(deps);
+}
+
 function mountApprovalDialog(
   container: HTMLElement,
   props: ApprovalDialogProps,
@@ -287,6 +310,13 @@ declare global {
       mountWorkflowStripPanel: (
         container: HTMLElement,
       ) => WorkflowStripPanelHandle;
+      mountOperationalStatusPanel: (
+        container: HTMLElement,
+        callbacks: OperationalStatusPanelCallbacks,
+      ) => OperationalStatusPanelHandle;
+      createProviderStatusController: (
+        deps: ProviderStatusControllerDeps,
+      ) => ProviderStatusController;
       injectRunButtons: typeof injectRunButtons;
       handleTerminalChunk: typeof handleTerminalChunk;
     };
@@ -314,6 +344,8 @@ window.ChampPanels = Object.assign(window.ChampPanels ?? {}, {
   mountMetricsFooter,
   mountSessionTokenCounter,
   mountWorkflowStripPanel,
+  mountOperationalStatusPanel,
+  createProviderStatusController,
   injectRunButtons,
   handleTerminalChunk,
 });

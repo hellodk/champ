@@ -1842,7 +1842,8 @@ html, body {
 }
 .workflow-strip-host,
 .metrics-footer-host,
-.session-token-counter-host {
+.session-token-counter-host,
+.op-status-host {
   display: contents;
 }
 
