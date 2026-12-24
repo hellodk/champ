@@ -118,6 +118,10 @@ import {
   mountChatMessagesScroll,
   type ChatMessagesScrollHandle,
 } from "./chat-messages-scroll";
+import { createAtHintPopover } from "./chat-at-hint";
+import { createTourHintController } from "./chat-tour-hint";
+import { bindComposerTextarea } from "./chat-composer-textarea-bindings";
+import { createMessageCodeCopy } from "./chat-code-copy";
 
 function App(): JSX.Element {
   const isMemoryPanel = (
@@ -399,6 +403,10 @@ declare global {
       mountChatActionBar: typeof mountChatActionBar;
       createChatFileAttachments: typeof createChatFileAttachments;
       mountChatMessagesScroll: typeof mountChatMessagesScroll;
+      createAtHintPopover: typeof createAtHintPopover;
+      createTourHintController: typeof createTourHintController;
+      bindComposerTextarea: typeof bindComposerTextarea;
+      createMessageCodeCopy: typeof createMessageCodeCopy;
     };
   }
 }
@@ -449,6 +457,10 @@ window.ChampPanels = Object.assign(window.ChampPanels ?? {}, {
   mountChatActionBar,
   createChatFileAttachments,
   mountChatMessagesScroll,
+  createAtHintPopover,
+  createTourHintController,
+  bindComposerTextarea,
+  createMessageCodeCopy,
 });
 
 export type {

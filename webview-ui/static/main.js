@@ -92,8 +92,6 @@
     operationalDetailsOpen: false,
   };
 
-  // Tour / onboarding hints (sessionStorage-backed, one-time per session)
-  let tourShown = sessionStorage.getItem('champ-tour-shown') === 'true';
   const addModelDialogueHook = { open: () => {} };
 
   const root = document.getElementById('app');
@@ -273,22 +271,8 @@
   const metricsFooter = window.ChampPanels?.mountMetricsFooter?.(metricsFooterHost);
   if (!metricsFooter) throw new Error('Champ Preact metrics footer failed to mount');
 
-  // @ hint popover — shown when the user types a bare '@'.
-  const atHintEl = el('div', { class: 'at-hint', hidden: 'true' });
-  atHintEl.innerHTML = `
-    <div class="at-hint-title">Context references</div>
-    <div class="at-hint-grid">
-      <span class="at-hint-sym">@Files(path)</span><span class="at-hint-desc">File contents</span>
-      <span class="at-hint-sym">@Folders(path)</span><span class="at-hint-desc">Directory listing</span>
-      <span class="at-hint-sym">@Code</span><span class="at-hint-desc">Editor selection</span>
-      <span class="at-hint-sym">@Git</span><span class="at-hint-desc">Diff &amp; recent commits</span>
-      <span class="at-hint-sym">@Codebase</span><span class="at-hint-desc">Semantic search</span>
-      <span class="at-hint-sym">@Symbols(name)</span><span class="at-hint-desc">Workspace symbols</span>
-      <span class="at-hint-sym">@Web</span><span class="at-hint-desc">Web search</span>
-    </div>`;
-
-  function showAtHint() { atHintEl.removeAttribute('hidden'); }
-  function hideAtHint() { atHintEl.setAttribute('hidden', 'true'); }
+  const { element: atHintEl, showAtHint, hideAtHint } =
+    window.ChampPanels.createAtHintPopover();
 
   const sessionTokenCounterHost = el('div', { class: 'session-token-counter-host' });
   const sessionTokenCounter = window.ChampPanels?.mountSessionTokenCounter?.(sessionTokenCounterHost);
@@ -317,6 +301,10 @@
 
   root.append(header, opStatusHost, tabBar, actionBar, mcpPanel, activityLogHost, workflowStripHost, settingsPanel, messagesWrapper, inputArea);
 
+  const { showTourHintIfNeeded } = window.ChampPanels.createTourHintController({
+    messagesContainer,
+  });
+
   const providerStatusChrome = window.ChampPanels?.createProviderStatusController?.({
     headerSubtitle,
     headerLeft,
@@ -336,22 +324,6 @@
   // -------------------------------------------------------------------
   // Message handling
   // -------------------------------------------------------------------
-
-  function showTourHintIfNeeded() {
-    if (tourShown) return;
-    tourShown = true;
-    sessionStorage.setItem('champ-tour-shown', 'true');
-    const banner = el('div', { class: 'tour-banner' });
-    banner.append(
-      el('span', { class: 'tour-text' }, [
-        '💡 Tip: Use @ for context (@Files, @Codebase, @Git), / for slash commands, and switch modes (Ask/Agent/Plan) in the bottom bar.'
-      ]),
-      Object.assign(el('button', { class: 'tour-dismiss' }, ['✕']), {
-        onclick: () => banner.remove()
-      })
-    );
-    messagesContainer.insertBefore(banner, messagesContainer.firstChild);
-  }
 
   if (!window.ChampPanels?.createChatMessageStream) {
     throw new Error('ChampPanels chat message stream missing (load components.js first)');
@@ -434,90 +406,19 @@
     getChatStream: () => chatStream,
   }));
 
-  let skillDebounceTimer = null;
-  textarea.addEventListener('input', () => {
-    autoResizeTextarea();
-    updatePrimaryBtn();
-    const value = textarea.value;
-    if (!value.match(/^\/([A-Za-z][\w-]*)?$/)) {
-      closeSkillDropdown();
-    } else {
-      clearTimeout(skillDebounceTimer);
-      skillDebounceTimer = setTimeout(() => handleSkillInput(), 150);
-    }
-    const atMatch = value.match(/(^|\s)@$/);
-    if (atMatch) showAtHint();
-    else hideAtHint();
-  });
-
-  textarea.addEventListener('keydown', (ev) => {
-    if (state.skillSuggestions.length > 0 && !skillDropdown.hidden) {
-      if (ev.key === 'ArrowDown') {
-        ev.preventDefault();
-        setSkillHighlight(state.skillHighlight + 1);
-        return;
-      }
-      if (ev.key === 'ArrowUp') {
-        ev.preventDefault();
-        setSkillHighlight(state.skillHighlight - 1);
-        return;
-      }
-      if (ev.key === 'Tab' || (ev.key === 'Enter' && !ev.metaKey && !ev.ctrlKey)) {
-        ev.preventDefault();
-        acceptSkillCompletion();
-        return;
-      }
-      if (ev.key === 'Escape') {
-        ev.preventDefault();
-        closeSkillDropdown();
-        return;
-      }
-    }
-    if (ev.key === 'ArrowUp' || ev.key === 'ArrowDown') {
-      const cursorPos = textarea.selectionStart;
-      const textBefore = textarea.value.slice(0, cursorPos);
-      const isOnFirstLine = !textBefore.includes('\n') || textarea.selectionStart === 0;
-      const isOnLastLine = !textarea.value.slice(cursorPos).includes('\n');
-
-      if (ev.key === 'ArrowUp' && isOnFirstLine && state.inputHistory.length > 0) {
-        ev.preventDefault();
-        if (state.historyIndex === -1) {
-          state.historyDraft = textarea.value;
-          state.historyIndex = state.inputHistory.length - 1;
-        } else if (state.historyIndex > 0) {
-          state.historyIndex--;
-        }
-        textarea.value = state.inputHistory[state.historyIndex];
-        textarea.classList.add('history-mode');
-        autoResizeTextarea();
-        updatePrimaryBtn();
-        textarea.selectionStart = textarea.selectionEnd = textarea.value.length;
-        return;
-      }
-
-      if (ev.key === 'ArrowDown' && isOnLastLine && state.historyIndex !== -1) {
-        ev.preventDefault();
-        if (state.historyIndex < state.inputHistory.length - 1) {
-          state.historyIndex++;
-          textarea.value = state.inputHistory[state.historyIndex];
-        } else {
-          state.historyIndex = -1;
-          textarea.value = state.historyDraft;
-          state.historyDraft = '';
-          textarea.classList.remove('history-mode');
-        }
-        autoResizeTextarea();
-        updatePrimaryBtn();
-        textarea.selectionStart = textarea.selectionEnd = textarea.value.length;
-        return;
-      }
-    }
-
-    if (ev.key === 'Enter' && !ev.shiftKey && !ev.metaKey && !ev.ctrlKey) {
-      ev.preventDefault();
-      hideAtHint();
-      sendCurrentInput();
-    }
+  window.ChampPanels.bindComposerTextarea({
+    state,
+    getTextarea: () => textarea,
+    getSkillDropdown: () => skillDropdown,
+    handleSkillInput,
+    closeSkillDropdown,
+    setSkillHighlight,
+    acceptSkillCompletion,
+    showAtHint,
+    hideAtHint,
+    autoResizeTextarea,
+    updatePrimaryBtn,
+    sendCurrentInput,
   });
 
   bindTextareaPaste(textarea);
@@ -534,6 +435,13 @@
       onComplete: renderEmptyState,
     });
   }
+
+  const { injectRunButtons, bindDelegatedCodeCopyClick } =
+    window.ChampPanels.createMessageCodeCopy({
+      messagesContainer,
+      postMessage: (m) => vscode.postMessage(m),
+    });
+  bindDelegatedCodeCopyClick();
 
   if (!window.ChampPanels?.installExtensionMessageListener) {
     throw new Error('ChampPanels extension message listener missing (load components.js first)');
@@ -595,48 +503,6 @@
     });
   }
   addModelDialogueHook.open = showAddModelDialogue;
-
-  // ---------------------------------------------------------------------------
-  // Phase 1 — Copy button on every code block (Feature 1)
-  // ---------------------------------------------------------------------------
-
-  function injectCopyButton(pre) {
-    if (pre.querySelector('.copy-btn')) return; // idempotent
-    const btn = document.createElement('button');
-    btn.className = 'copy-btn';
-    btn.title = 'Copy code';
-    btn.textContent = '⎘';
-    btn.addEventListener('click', () => {
-      const code = pre.querySelector('code');
-      const text = code ? (code.dataset.rawCode || code.textContent) : pre.textContent;
-      vscode.postMessage({ type: 'copyToClipboard', text: text || '' });
-      btn.textContent = '✓';
-      setTimeout(() => { btn.textContent = '⎘'; }, 1500);
-    });
-    pre.style.position = 'relative';
-    pre.appendChild(btn);
-  }
-
-  // ---------------------------------------------------------------------------
-  // Run button injection (delegates to authoritative webview-ui/src/bash-run-button.ts)
-  // ---------------------------------------------------------------------------
-
-  function injectRunButtons() {
-    window.ChampPanels?.injectRunButtons?.(injectCopyButton);
-    // Sweep all pre elements that didn't get a run button (non-bash blocks).
-    document.querySelectorAll('pre').forEach(injectCopyButton);
-  }
-
-  // Delegated copy handler for code blocks.
-  messagesContainer.addEventListener('click', (e) => {
-    const btn = e.target.closest('.code-copy-btn');
-    if (!btn) return;
-    const code = btn.closest('.code-block-wrapper')?.querySelector('code');
-    if (!code) return;
-    vscode.postMessage({ type: 'copyToClipboard', text: code.textContent || '' });
-    btn.textContent = '✓ Copied';
-    setTimeout(() => { btn.textContent = 'Copy'; }, 1500);
-  });
 
   // Restore persisted input history if available.
   try {

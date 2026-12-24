@@ -36,8 +36,9 @@ describe("webview source/build parity and ownership", () => {
       path.join(ROOT, "webview-ui/static/main.js"),
       "utf8",
     );
-    expect(mainJs).toContain("window.ChampPanels?.injectRunButtons");
+    expect(mainJs).toContain("createMessageCodeCopy");
     expect(mainJs).not.toContain("data-champ-run-btn");
+    expect(mainJs).not.toContain("window.ChampPanels?.injectRunButtons");
 
     const componentsJs = readFileSync(
       path.join(ROOT, "webview-ui/dist/components.js"),
@@ -345,5 +346,28 @@ describe("webview source/build parity and ownership", () => {
     );
     expect(componentsJs).toContain("createComposerInputController");
     expect(componentsJs).toContain("userMessage");
+  });
+
+  it("delegates composer textarea, tour, at-hint, and code copy from main.js to ChampPanels", () => {
+    const mainJs = readFileSync(
+      path.join(ROOT, "webview-ui/static/main.js"),
+      "utf8",
+    );
+    expect(mainJs).toContain("bindComposerTextarea");
+    expect(mainJs).toContain("createAtHintPopover");
+    expect(mainJs).toContain("createTourHintController");
+    expect(mainJs).toContain("createMessageCodeCopy");
+    expect(mainJs).not.toContain("textarea.addEventListener('keydown'");
+    expect(mainJs).not.toContain("function injectCopyButton(");
+    expect(mainJs).not.toContain("champ-tour-shown");
+
+    const componentsJs = readFileSync(
+      path.join(ROOT, "webview-ui/dist/components.js"),
+      "utf8",
+    );
+    expect(componentsJs).toContain("bindComposerTextarea");
+    expect(componentsJs).toContain("createAtHintPopover");
+    expect(componentsJs).toContain("createTourHintController");
+    expect(componentsJs).toContain("createMessageCodeCopy");
   });
 });
