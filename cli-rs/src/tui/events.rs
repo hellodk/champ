@@ -469,6 +469,15 @@ impl TuiState {
         }
     }
 
+    fn set_expanded_tool(&mut self, idx: Option<usize>) {
+        self.expanded_tool = idx;
+        if let Some(idx) = idx {
+            if let Some(rec) = self.tool_records.get_mut(idx) {
+                rec.load_spill(&self.workspace);
+            }
+        }
+    }
+
     fn handle_left_click(
         &mut self,
         c: u16,
@@ -499,11 +508,12 @@ impl TuiState {
             .find(|(rect, _)| rect_contains(Some(*rect), c, r))
         {
             let idx = *tool_idx;
-            self.expanded_tool = if self.expanded_tool == Some(idx) {
+            let next = if self.expanded_tool == Some(idx) {
                 None
             } else {
                 Some(idx)
             };
+            self.set_expanded_tool(next);
             return;
         }
         if rect_contains(self.click_regions.jump_to_latest_btn, c, r) {
@@ -866,11 +876,12 @@ impl TuiState {
             && matches!(key.code, KeyCode::Char('e') | KeyCode::Char('E'))
         {
             if !self.tool_records.is_empty() {
-                self.expanded_tool = match self.expanded_tool {
+                let next = match self.expanded_tool {
                     None => Some(self.tool_records.len() - 1),
                     Some(0) => None,
                     Some(idx) => Some(idx - 1),
                 };
+                self.set_expanded_tool(next);
             }
             return;
         }
@@ -882,19 +893,27 @@ impl TuiState {
                     return;
                 }
                 KeyCode::Left | KeyCode::Up => {
-                    self.expanded_tool = Some(idx.saturating_sub(1));
+                    self.set_expanded_tool(Some(idx.saturating_sub(1)));
                     return;
                 }
                 KeyCode::Right | KeyCode::Down => {
                     let last = self.tool_records.len().saturating_sub(1);
-                    self.expanded_tool = Some((idx + 1).min(last));
+                    let next = (idx + 1).min(last);
+                    self.set_expanded_tool(Some(next));
                     return;
                 }
-                KeyCode::Char('y') | KeyCode::Char('Y') | KeyCode::Char('c') | KeyCode::Char('C')
+                KeyCode::Char('y')
+                | KeyCode::Char('Y')
+                | KeyCode::Char('c')
+                | KeyCode::Char('C')
                     if is_plain_char(key) =>
                 {
-                    if let Some(rec) = self.tool_records.get(idx) {
-                        let text = rec.output_tail.clone();
+                    let text = if let Some(rec) = self.tool_records.get_mut(idx) {
+                        Some(rec.expanded_output())
+                    } else {
+                        None
+                    };
+                    if let Some(text) = text {
                         let _ = super::clipboard::copy_osc52(&text);
                         self.push_item(
                             TranscriptKind::System,
