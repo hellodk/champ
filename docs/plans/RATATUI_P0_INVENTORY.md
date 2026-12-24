@@ -15,6 +15,6 @@
 
 **P1 (defer):** `agents.tsx`, `diagnostics.tsx`, `context-rail.tsx`
 
-**Verification:** `cli-rs/tests/round2_tui.rs`, `round3_tui_v8.rs`, manual matrix in [PRODUCTION_UX_IMPLEMENTATION_PLAN.md](../PRODUCTION_UX_IMPLEMENTATION_PLAN.md) §5 (W-VERIFY V.1).
+**Verification:** `cli-rs/tests/tui_shared_fixture.rs` (`replays_all_worker_fixtures_on_ratatui`, `all_worker_fixtures_survive_wverify_terminal_matrix`), `round2_tui.rs`, `round3_tui_v8.rs`, optional manual matrix [W-VERIFY_V1_CHECKLIST.md](W-VERIFY_V1_CHECKLIST.md).
 
 **Done when:** Ink paths undocumented in README primary flow; `champ --tui` never spawns Node ([#526](https://github.com/hellodk/champ/issues/526) acceptance).

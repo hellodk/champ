@@ -95,6 +95,7 @@
   "render_assertions": {
     "width": 100,
     "height": 30,
-    "contains": ["SEARCH", "grep_search", "SHELL", "run_terminal_cmd", "GIT", "git"]
+    "contains": ["SEARCH", "grep_search", "SHELL", "run_terminal_cmd", "GIT", "git"],
+    "matrix_contains": ["SEARCH", "SHELL", "GIT"]
   }
 }

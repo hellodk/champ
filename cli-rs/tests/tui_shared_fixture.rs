@@ -29,6 +29,9 @@ struct RenderAssertions {
     #[serde(default)]
     mode_label: Option<String>,
     contains: Vec<String>,
+    /// Shorter needles for W-VERIFY terminal matrix (falls back to `contains`).
+    #[serde(default)]
+    matrix_contains: Vec<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -160,12 +163,8 @@ fn worker_event_from_value(v: &Value) -> WorkerEvent {
     }
 }
 
-async fn replay_fixture_file(path: &Path) {
-    let raw = std::fs::read_to_string(path).expect("read fixture");
-    let fx: WorkerTurnFixture = serde_json::from_str(&raw).expect("parse fixture");
-
-    let ws = temp_ws(&fx.id);
-    let mut st = make_state(&ws).await;
+async fn state_from_fixture(fx: &WorkerTurnFixture, ws: &Path) -> TuiState {
+    let mut st = make_state(ws).await;
     if let Some(ref mode) = fx.render_assertions.mode_label {
         st.mode_label = mode.clone();
     }
@@ -175,14 +174,34 @@ async fn replay_fixture_file(path: &Path) {
     if let Some(ref setup) = fx.ui_setup {
         apply_ui_setup(&mut st, setup);
     }
+    st
+}
 
-    let mut term = Terminal::new(TestBackend::new(
+fn frame_at_size(st: &mut TuiState, width: u16, height: u16) -> String {
+    let mut term = Terminal::new(TestBackend::new(width, height)).unwrap();
+    term.draw(|f| draw_ui(f, st)).unwrap();
+    buffer_text(&term)
+}
+
+fn matrix_needles(fx: &WorkerTurnFixture) -> &[String] {
+    if fx.render_assertions.matrix_contains.is_empty() {
+        &fx.render_assertions.contains
+    } else {
+        &fx.render_assertions.matrix_contains
+    }
+}
+
+async fn replay_fixture_file(path: &Path) {
+    let raw = std::fs::read_to_string(path).expect("read fixture");
+    let fx: WorkerTurnFixture = serde_json::from_str(&raw).expect("parse fixture");
+
+    let ws = temp_ws(&fx.id);
+    let mut st = state_from_fixture(&fx, &ws).await;
+    let frame = frame_at_size(
+        &mut st,
         fx.render_assertions.width,
         fx.render_assertions.height,
-    ))
-    .unwrap();
-    term.draw(|f| draw_ui(f, &mut st)).unwrap();
-    let frame = buffer_text(&term);
+    );
 
     for needle in &fx.render_assertions.contains {
         assert!(
@@ -269,26 +288,34 @@ async fn replays_all_worker_fixtures_on_ratatui() {
 }
 
 #[tokio::test]
-async fn worker_turn_v1_survives_wverify_terminal_matrix() {
-    let raw =
-        std::fs::read_to_string(fixtures_dir().join("worker-turn-v1.json")).expect("fixture");
-    let fx: WorkerTurnFixture = serde_json::from_str(&raw).expect("parse");
-    let needles = ["Checking README", "FILE", "Done reviewing"];
-    let ws = temp_ws("matrix");
-    let mut st = make_state(&ws).await;
-    for ev in &fx.worker {
-        st.apply_worker_event(worker_event_from_value(ev));
-    }
-    for &(w, h) in TERMINAL_MATRIX {
-        let mut term = Terminal::new(TestBackend::new(w, h)).unwrap();
-        term.draw(|f| draw_ui(f, &mut st)).unwrap();
-        let frame = buffer_text(&term);
-        for needle in needles {
-            assert!(
-                frame.contains(needle),
-                "{w}x{h}: expected {needle:?}\n{frame}"
-            );
+async fn all_worker_fixtures_survive_wverify_terminal_matrix() {
+    let dir = fixtures_dir();
+    let mut names: Vec<_> = std::fs::read_dir(&dir)
+        .expect("fixtures dir")
+        .filter_map(|e| e.ok())
+        .map(|e| e.file_name())
+        .filter(|n| n.to_string_lossy().starts_with("worker-") && n.to_string_lossy().ends_with(".json"))
+        .collect();
+    names.sort();
+    assert!(names.len() >= 5, "expected worker-*.json fixtures");
+
+    for name in names {
+        let path = dir.join(&name);
+        let raw = std::fs::read_to_string(&path).expect("read fixture");
+        let fx: WorkerTurnFixture = serde_json::from_str(&raw).expect("parse fixture");
+        let needles = matrix_needles(&fx);
+        let ws = temp_ws(&format!("matrix-{}", fx.id));
+        let mut st = state_from_fixture(&fx, &ws).await;
+        for &(w, h) in TERMINAL_MATRIX {
+            let frame = frame_at_size(&mut st, w, h);
+            for needle in needles {
+                assert!(
+                    frame.contains(needle),
+                    "fixture {} @ {w}x{h}: expected {needle:?}\n{frame}",
+                    fx.id
+                );
+            }
         }
+        let _ = std::fs::remove_dir_all(&ws);
     }
-    let _ = std::fs::remove_dir_all(&ws);
 }

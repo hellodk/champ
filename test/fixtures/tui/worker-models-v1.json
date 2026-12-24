@@ -46,6 +46,7 @@
       "Cloud OpenAI",
       "qwen2.5-coder:32b",
       "Manage Endpoints"
-    ]
+    ],
+    "matrix_contains": ["Select Model", "Local Ollama", "Cloud OpenAI", "Manage Endpoints"]
   }
 }

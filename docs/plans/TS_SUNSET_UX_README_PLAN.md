@@ -132,8 +132,8 @@ Follow [NATIVE_TERMINAL_AGENT_PLAN.md](NATIVE_TERMINAL_AGENT_PLAN.md) §3–5 an
 | T.2 | Share **RPC/JSONL event shapes** between Ink integration tests and ratatui harness (one fixture, two frontends) — **started:** `test/fixtures/tui/worker-turn-v1.json` + `tui_shared_fixture.rs` + `tui-worker-jsonl-parity.test.ts` |
 | T.3 | Port approval UX richness (diff preview, policy snippet) — reference `src/tui/screens/approval.tsx` — **started:** `worker-approval-v1.json`, approval preview order/colors in `approval_ui.rs` |
 | T.4 | Port typed tool cards — reuse renderer **logic** from `src/tui/tool-renderers/` (copy pure functions to Rust or share via JSON schema + snapshots) — **started:** `tool-family-labels-v1.json`, `worker-toolcards-v1.json`, family parity tests |
-| T.5 | Manual QA matrix: 60/80/100/140 cols × 20/28/40 rows (same as [PRODUCTION_UX_IMPLEMENTATION_PLAN.md](../PRODUCTION_UX_IMPLEMENTATION_PLAN.md) §5) on **Ratatui only** — **automated subset:** `worker_turn_v1_survives_wverify_terminal_matrix` in `tui_shared_fixture.rs`; full sign-off still `W-VERIFY_V1_CHECKLIST.md` |
-| T.6 | Flip default: remove `CHAMP_USE_INK_TUI` from docs; `champ --tui` never spawns Node — **started:** README Native TUI section states Rust-only default |
+| T.5 | Manual QA matrix: 60/80/100/140 cols × 20/28/40 rows (same as [PRODUCTION_UX_IMPLEMENTATION_PLAN.md](../PRODUCTION_UX_IMPLEMENTATION_PLAN.md) §5) on **Ratatui only** — **automated:** `all_worker_fixtures_survive_wverify_terminal_matrix` + `matrix_contains` in fixtures; interactive sign-off optional (`W-VERIFY_V1_CHECKLIST.md`) |
+| T.6 | Flip default: Ink undocumented in INSTALL/USER_GUIDE primary flow; `champ --tui` never spawns Node — **done** for user docs (README + INSTALL + USER_GUIDE); env vars remain in migration/DEPRECATE until v3 |
 
 **Acceptance:** New user on Rust-only install completes afternoon session without Ink; Ink path undocumented in README primary flow.
 

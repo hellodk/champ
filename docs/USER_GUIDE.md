@@ -56,9 +56,9 @@ git clone https://github.com/hellodk/champ.git && cd champ
 CHAMP_RUST_ONLY=1 ./scripts/install-from-git.sh
 ```
 
-### Optional TypeScript (`champ-ts`)
+### Deprecated TypeScript (`champ-ts`, pre-v3)
 
-Legacy TypeScript / Ink fallback only (`champ-ts` or `CHAMP_USE_TS_CLI=1`; native Rust TUI is `champ --tui`):
+Not required for daily use. Rust `champ --tui` is the only documented terminal UI. Legacy `champ-ts` (optional `CHAMP_USE_TS_CLI=1` for Playwright / old CLI):
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/hellodk/champ/master/scripts/install.sh | CHAMP_INSTALL_TS=1 bash

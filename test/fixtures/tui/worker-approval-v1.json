@@ -42,6 +42,13 @@
       "+# New title",
       "overwrites existing file",
       "[y] allow once"
+    ],
+    "matrix_contains": [
+      "Approval Required",
+      "write_file",
+      "README.md",
+      "+# New title",
+      "overwrites existing file"
     ]
   }
 }

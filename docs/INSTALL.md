@@ -12,7 +12,7 @@ For strategy and remaining gaps (narrow provider SKU in UI, Rust TUI polish), se
 |------|----------------|----------------|
 | Terminal / CI / air-gapped agent | **Rust release** (recommended) | **No** |
 | Build from git, Rust only | `CHAMP_RUST_ONLY=1 ./scripts/install-from-git.sh` | **No** (cargo only) |
-| Legacy Ink TUI (`champ-ts`) | `CHAMP_INSTALL_TS=1` curl install or full git build | Yes (20+) |
+| ~~Legacy Ink TUI~~ (`champ-ts`, **deprecated pre-v3**) | `CHAMP_INSTALL_TS=1` — [DEPRECATE_TS_CLI.md](DEPRECATE_TS_CLI.md) only | Yes (20+) |
 | VS Code sidebar + inline completion | `.vsix` or `scripts/champ install` | No for runtime (extension bundles Node) |
 
 ---
@@ -44,13 +44,9 @@ file "$(command -v champ)"    # ELF executable, not a Node script
 champ --version
 ```
 
-**Optional — legacy TypeScript stack (`champ-ts`) on the same machine:**
+**Terminal UI:** `champ` / `champ --tui` always use the **native Ratatui** UI in the Rust binary. Node is **not** spawned for TUI. Indexing is native: `champ index --rebuild` and `champ index --watch`.
 
-```bash
-curl -fsSL https://raw.githubusercontent.com/hellodk/champ/master/scripts/install.sh | CHAMP_INSTALL_TS=1 bash
-```
-
-**Default terminal UI:** `champ` / `champ --tui` use the **native Ratatui** UI in the Rust binary (no Node). Use `champ-ts` with `CHAMP_USE_INK_TUI=1` only for the **legacy Ink** path ([DEPRECATE_TS_CLI.md](DEPRECATE_TS_CLI.md)). Indexing is native: `champ index --rebuild` and `champ index --watch`.
+**Deprecated (pre-v3):** optional `champ-ts` install (`CHAMP_INSTALL_TS=1`) — not part of the supported user path; see [DEPRECATE_TS_CLI.md](DEPRECATE_TS_CLI.md) and README [Migration from champ-ts](../README.md#migration-from-champ-ts-pre-v3).
 
 ---
 
