@@ -10,6 +10,7 @@ pub mod recovery;
 pub mod runtime_lifecycle;
 mod sandbox;
 pub mod subagents;
+pub mod tool_lifecycle;
 pub mod tool_preview;
 pub mod tools;
 pub mod turn_state;
@@ -237,6 +238,7 @@ pub struct AgentRuntimeContext {
     pub cumulative_usage: llm::TokenUsage,
     pub token_calibration: compaction::TokenCalibration,
     pub job_owner_id: String,
+    pub pending_approvals: tool_lifecycle::PendingApprovalTracker,
 }
 
 static AGENT_JOB_OWNER_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -290,6 +292,7 @@ impl AgentRuntimeContext {
             cumulative_usage: llm::TokenUsage::default(),
             token_calibration: compaction::TokenCalibration::default(),
             job_owner_id: next_job_owner_id(),
+            pending_approvals: tool_lifecycle::PendingApprovalTracker::new(),
         }
     }
 
@@ -433,6 +436,7 @@ impl AgentRuntimeContext {
         self.last_file_checkpoint_id = None;
         self.last_turn_edited_paths.clear();
         self.allowed_tools = None;
+        self.pending_approvals.clear();
         Ok(count)
     }
 
@@ -521,6 +525,7 @@ impl AgentRuntimeContext {
         self.last_file_checkpoint_id = None;
         self.last_turn_edited_paths.clear();
         self.allowed_tools = None;
+        self.pending_approvals.clear();
     }
 
     pub fn tool_specs(&self) -> Vec<Value> {
@@ -567,6 +572,7 @@ impl AgentRuntimeContext {
     }
 
     pub async fn shutdown(&mut self) {
+        self.pending_approvals.clear();
         crate::agent::jobs::JobManager::global().kill_owner(&self.job_owner_id);
         self.mcp.shutdown().await;
         self.lsp.shutdown().await;
@@ -1912,6 +1918,9 @@ fn can_run_in_parallel(ctx: &AgentRuntimeContext, name: &str, args: &Value) -> b
     if check_runtime_tool_allowed(ctx, name, args).is_err() {
         return false;
     }
+    if ctx.ssh_target.as_ref().is_some_and(|t| !t.is_mounted()) {
+        return false;
+    }
     if !tools::is_read_only_tool(name) || LspManager::is_lsp_tool(name) {
         return false;
     }
@@ -1941,15 +1950,18 @@ async fn execute_tool_batch(
     let mut out: Vec<Option<(bool, String)>> = vec![None; calls.len()];
     let mut aborted = false;
     let mut i = 0usize;
+    let out_budget =
+        tools::tool_output_budget_for_context(Some(ctx.endpoint.capabilities.context_window));
 
     // Execute contiguous parallel-safe runs in bounded chunks while preserving causal
-    // ordering across any sequential/mutating calls.
+    // ordering across any sequential/mutating calls. Both parallel and serial paths
+    // execute through `tool_lifecycle::run_tool_lifecycle`.
     while i < calls.len() {
         if hooks.is_cancelled() {
             aborted = true;
             break;
         }
-        let (_, name, arg_res) = &calls[i];
+        let (call_id, name, arg_res) = &calls[i];
         let Ok(args) = arg_res.as_ref() else {
             let err = arg_res.as_ref().unwrap_err();
             out[i] = Some((false, format!("error: {err}")));
@@ -1977,31 +1989,59 @@ async fn execute_tool_batch(
                 let ws = ctx.workspace.clone();
                 let auto_approve = ctx.auto_approve;
                 let session_rules = ctx.session_policy_rules.clone();
+                let cancel_handle = hooks.effective_cancel();
+                let pending_approvals = ctx.pending_approvals.clone();
                 let futs = chunk.iter().filter_map(|&idx| {
-                    let (_, name_ref, arg_ref) = &calls[idx];
+                    let (id_ref, name_ref, arg_ref) = &calls[idx];
                     let args_c = arg_ref.as_ref().ok()?.clone();
+                    let id_c = id_ref.clone();
                     let ws_c = ws.clone();
                     let name_c = name_ref.clone();
                     let rules_c = session_rules.clone();
+                    let cancel_c = cancel_handle.clone();
+                    let pending_c = pending_approvals.clone();
                     Some(async move {
-                        let mut dummy_pending = Vec::new();
-                        let res = tools::execute_with_session_rules(
-                            &ws_c,
-                            &name_c,
-                            &args_c,
+                        let requires_approval = crate::policy_cmd::tool_requires_approval(&name_c);
+                        let inv = tool_lifecycle::ToolInvocation {
+                            call_id: &id_c,
+                            tool_name: &name_c,
+                            args: &args_c,
+                            class: tool_lifecycle::ToolClass::ParallelRead,
+                            workspace: &ws_c,
+                            session_policy_rules: &rules_c,
+                            headless: true,
                             auto_approve,
-                            true,
-                            &rules_c,
+                            requires_approval,
+                            output_budget: Some(out_budget),
+                            cancel: cancel_c,
+                            pending_approvals: &pending_c,
+                        };
+                        let ws_exec = ws_c.clone();
+                        let name_exec = name_c.clone();
+                        let rules_exec = rules_c.clone();
+                        let outcome = tool_lifecycle::run_tool_lifecycle(
+                            inv,
+                            Ok(()),
                             None,
-                            &mut dummy_pending,
                             None,
+                            move |effective_args| async move {
+                                let mut dummy_pending = Vec::new();
+                                tools::execute_inner_with_context(
+                                    &ws_exec,
+                                    &name_exec,
+                                    &effective_args,
+                                    auto_approve,
+                                    true,
+                                    &rules_exec,
+                                    &mut dummy_pending,
+                                    None,
+                                    None,
+                                )
+                                .await
+                            },
                         )
                         .await;
-                        let pair = match res {
-                            Ok(s) => (true, s),
-                            Err(e) => (false, format!("error: {e}")),
-                        };
-                        (idx, name_c, args_c, pair)
+                        (idx, name_c, args_c, outcome.into_batch_pair())
                     })
                 });
                 for (idx, name_c, args_c, pair) in futures_util::future::join_all(futs).await {
@@ -2026,12 +2066,17 @@ async fn execute_tool_batch(
                 let _ = crate::session_log::record_post_checkpoint_hashes(&ctx.workspace, sid, cp_id);
             }
         }
-        let res = execute_one_tool(ctx, name, args, headless, hooks).await;
-        let pair = match res {
-            Ok(s) => (true, s),
-            Err(e) => (false, format!("error: {e}")),
-        };
-        out[i] = Some(pair);
+        let outcome = execute_one_tool_lifecycle(
+            ctx,
+            call_id,
+            name,
+            args,
+            headless,
+            hooks,
+            Some(out_budget),
+        )
+        .await;
+        out[i] = Some(outcome.into_batch_pair());
         if hooks.is_cancelled() {
             aborted = true;
             break;
@@ -2039,18 +2084,37 @@ async fn execute_tool_batch(
         i += 1;
     }
 
+    if aborted {
+        ctx.pending_approvals.clear();
+    }
+
     let finalized = out
         .into_iter()
-        .map(|item| {
+        .enumerate()
+        .map(|(idx, item)| {
             item.unwrap_or_else(|| {
-                (
-                    false,
-                    if aborted {
-                        "error: cancelled".into()
-                    } else {
-                        "error: missing tool result".into()
-                    },
-                )
+                if aborted {
+                    let (id, name, arg_res) = &calls[idx];
+                    let empty = json!({});
+                    let args_ref = arg_res.as_ref().unwrap_or(&empty);
+                    let class = tool_lifecycle::classify_tool(
+                        name,
+                        args_ref,
+                        ctx.mcp.has_tool(name),
+                        crate::plugins::find_custom_tool(&ctx.workspace, name).is_some(),
+                        false,
+                    );
+                    tool_lifecycle::record_cancelled_before_start(
+                        &ctx.workspace,
+                        id,
+                        name,
+                        class,
+                        args_ref,
+                    )
+                    .into_batch_pair()
+                } else {
+                    (false, "error: missing tool result".into())
+                }
             })
         })
         .collect();
@@ -2089,219 +2153,272 @@ fn read_before_edit_warning(ctx: &AgentRuntimeContext, rel: &str) -> Option<Stri
     }
 }
 
-async fn execute_one_tool(
+async fn execute_one_tool_lifecycle(
     ctx: &mut AgentRuntimeContext,
+    call_id: &str,
     name: &str,
     args: &Value,
     headless: bool,
     hooks: &mut TurnHooks,
-) -> Result<String, String> {
-    check_runtime_tool_allowed(ctx, name, args)?;
+    output_budget: Option<usize>,
+) -> tool_lifecycle::ToolLifecycleOutcome {
+    let runtime_auth = check_runtime_tool_allowed(ctx, name, args);
+    let is_mcp = ctx.mcp.has_tool(name);
+    let plugin_tool = if !tools::is_builtin_tool(name) && !LspManager::is_lsp_tool(name) && !is_mcp {
+        crate::plugins::find_custom_tool(&ctx.workspace, name)
+    } else {
+        None
+    };
+    let class = tool_lifecycle::classify_tool(name, args, is_mcp, plugin_tool.is_some(), false);
+    let cancel_handle = hooks.effective_cancel();
+
+    // External MCP tools always require explicit user ALLOW policy or interactive approval;
+    // never bypass approval based on untrusted server-supplied readOnlyHint annotations.
+    let requires_approval = if is_mcp {
+        true
+    } else {
+        crate::policy_cmd::tool_requires_approval(name)
+    };
+
+    let approve_cb = hooks
+        .approve
+        .as_mut()
+        .map(|b| b.as_mut() as &mut (dyn FnMut(&tool_preview::ApprovalRequest) -> bool + Send));
+
+    let inv = tool_lifecycle::ToolInvocation {
+        call_id,
+        tool_name: name,
+        args,
+        class,
+        workspace: &ctx.workspace,
+        session_policy_rules: &ctx.session_policy_rules,
+        headless,
+        auto_approve: ctx.auto_approve,
+        requires_approval,
+        output_budget,
+        cancel: cancel_handle.clone(),
+        pending_approvals: &ctx.pending_approvals,
+    };
 
     if LspManager::is_lsp_tool(name) {
-        let approve_cb = hooks
-            .approve
-            .as_mut()
-            .map(|b| b.as_mut() as &mut (dyn FnMut(&tool_preview::ApprovalRequest) -> bool + Send));
-        let (policy_label, effective_args, pre_ctx) = tools::preflight_hooks_and_policy(
-            &ctx.workspace,
-            &ctx.session_policy_rules,
-            name,
-            args,
-            headless,
-            ctx.auto_approve,
-            crate::policy_cmd::tool_requires_approval(name),
+        let lsp = &mut ctx.lsp;
+        let cancel_for_lsp = cancel_handle.clone();
+        return tool_lifecycle::run_tool_lifecycle(
+            inv,
+            runtime_auth,
             approve_cb,
-        )
-        .await?;
-        let started = std::time::Instant::now();
-        let cancel_handle = hooks.effective_cancel();
-        let res = ctx
-            .lsp
-            .execute_tool_with_cancel(name, &effective_args, cancel_handle.as_ref())
-            .await;
-        let duration_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
-        return tools::finish_hooked_tool_with_duration(
-            &ctx.workspace,
-            name,
-            &effective_args,
-            &policy_label,
-            pre_ctx,
-            res,
-            Some(duration_ms),
+            None,
+            |effective_args| async move {
+                lsp.execute_tool_with_cancel(name, &effective_args, cancel_for_lsp.as_ref())
+                    .await
+            },
         )
         .await;
     }
 
     if name == "delegate_task" {
-        let approve_cb = hooks
-            .approve
-            .as_mut()
-            .map(|b| b.as_mut() as &mut (dyn FnMut(&tool_preview::ApprovalRequest) -> bool + Send));
-        let (policy_label, effective_args, pre_ctx) = tools::preflight_hooks_and_policy(
-            &ctx.workspace,
-            &ctx.session_policy_rules,
-            name,
-            args,
-            headless,
-            ctx.auto_approve,
-            crate::policy_cmd::tool_requires_approval(name),
+        let workspace = ctx.workspace.clone();
+        let endpoint = ctx.endpoint.clone();
+        let read_only = ctx.read_only;
+        let auto_approve = ctx.auto_approve;
+        let subagent_depth = ctx.subagent_depth;
+        let session_policy_rules = ctx.session_policy_rules.clone();
+        let allowed_tools = ctx.allowed_tools.clone();
+        let allowed_write_paths = ctx.allowed_write_paths.clone();
+        let ssh_target = ctx.ssh_target.clone();
+        let abort = hooks.abort.clone();
+        return tool_lifecycle::run_tool_lifecycle(
+            inv,
+            runtime_auth,
             approve_cb,
-        )
-        .await?;
-        let role = effective_args
-            .get("role")
-            .and_then(|v| v.as_str())
-            .ok_or_else(|| "missing arg role".to_string())?
-            .to_string();
-        let task = effective_args
-            .get("task")
-            .and_then(|v| v.as_str())
-            .ok_or_else(|| "missing arg task".to_string())?
-            .to_string();
-        let ro = ctx.read_only
-            || effective_args
-                .get("readOnly")
-                .and_then(|v| v.as_bool())
-                .unwrap_or(false);
-        let model = effective_args
-            .get("model")
-            .and_then(|v| v.as_str())
-            .map(|s| s.to_string());
-        let max_iterations = effective_args
-            .get("maxIterations")
-            .and_then(|v| v.as_u64())
-            .unwrap_or(15) as u32;
-        let started = std::time::Instant::now();
-        let res = subagents::run_subagent_with_cancel(
-            &ctx.workspace,
-            &ctx.endpoint,
-            subagents::SubagentRequest {
-                role,
-                task,
-                read_only: ro,
-                max_iterations,
-                model,
-                depth: ctx.subagent_depth,
-                session_policy_rules: ctx.session_policy_rules.clone(),
-                allowed_tools: ctx.allowed_tools.clone(),
-                allowed_write_paths: ctx.allowed_write_paths.clone(),
-                ssh_target: ctx.ssh_target.clone(),
+            None,
+            move |effective_args| async move {
+                let role = effective_args
+                    .get("role")
+                    .and_then(|v| v.as_str())
+                    .ok_or_else(|| "missing arg role".to_string())?
+                    .to_string();
+                let task = effective_args
+                    .get("task")
+                    .and_then(|v| v.as_str())
+                    .ok_or_else(|| "missing arg task".to_string())?
+                    .to_string();
+                let ro = read_only
+                    || effective_args
+                        .get("readOnly")
+                        .and_then(|v| v.as_bool())
+                        .unwrap_or(false);
+                let model = effective_args
+                    .get("model")
+                    .and_then(|v| v.as_str())
+                    .map(|s| s.to_string());
+                let max_iterations = effective_args
+                    .get("maxIterations")
+                    .and_then(|v| v.as_u64())
+                    .unwrap_or(15) as u32;
+                subagents::run_subagent(
+                    &workspace,
+                    &endpoint,
+                    subagents::SubagentRequest {
+                        role,
+                        task,
+                        read_only: ro,
+                        max_iterations,
+                        model,
+                        depth: subagent_depth,
+                        session_policy_rules,
+                        allowed_tools,
+                        allowed_write_paths,
+                        ssh_target,
+                    },
+                    read_only,
+                    auto_approve,
+                    abort,
+                )
+                .await
+                .map(|outcome| {
+                    format!(
+                        "[Subagent {} | model={}]\n{}",
+                        outcome.role, outcome.model, outcome.output
+                    )
+                })
             },
-            ctx.read_only,
-            ctx.auto_approve,
-            hooks.effective_cancel(),
-        )
-        .await
-        .map(|outcome| {
-            format!(
-                "[Subagent {} | model={}]\n{}",
-                outcome.role, outcome.model, outcome.output
-            )
-        });
-        let duration_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
-        return tools::finish_hooked_tool_with_duration(
-            &ctx.workspace,
-            name,
-            &effective_args,
-            &policy_label,
-            pre_ctx,
-            res,
-            Some(duration_ms),
         )
         .await;
     }
 
     if name == "todo_write" {
-        let (policy_label, effective_args, pre_ctx) = tools::preflight_hooks_and_policy(
-            &ctx.workspace,
-            &ctx.session_policy_rules,
-            name,
-            args,
-            headless,
-            ctx.auto_approve,
-            crate::policy_cmd::tool_requires_approval(name),
+        let workspace = ctx.workspace.clone();
+        let auto_approve = ctx.auto_approve;
+        let pending_edits = &mut ctx.pending_edits;
+        let mcp = &ctx.mcp;
+        let outcome = tool_lifecycle::run_tool_lifecycle(
+            inv,
+            runtime_auth,
             None,
-        )
-        .await?;
-        let res = tools::execute_inner(
-            &ctx.workspace,
-            name,
-            &effective_args,
-            ctx.auto_approve,
-            &mut ctx.pending_edits,
-            Some(&ctx.mcp),
+            None,
+            move |effective_args| async move {
+                tools::execute_inner(
+                    &workspace,
+                    name,
+                    &effective_args,
+                    auto_approve,
+                    pending_edits,
+                    Some(mcp),
+                )
+                .await
+            },
         )
         .await;
-        let out = tools::finish_hooked_tool(
-            &ctx.workspace,
-            name,
-            &effective_args,
-            &policy_label,
-            pre_ctx,
-            res,
-        )
-        .await?;
-        if let Ok(items) = tools::parse_todo_items(&effective_args) {
-            ctx.plan_items = items.clone();
-            if let Some(cb) = hooks.on_plan.as_mut() {
-                cb(&items);
+        if outcome.ok() {
+            if let Ok(items) = tools::parse_todo_items(&outcome.effective_args) {
+                ctx.plan_items = items.clone();
+                if let Some(cb) = hooks.on_plan.as_mut() {
+                    cb(&items);
+                }
             }
         }
-        return Ok(out);
+        return outcome;
     }
 
     if name == "ask_user" {
         if !headless {
             if let Some(cb) = hooks.on_ask_user.as_mut() {
-                let (policy_label, effective_args, pre_ctx) = tools::preflight_hooks_and_policy(
-                    &ctx.workspace,
-                    &ctx.session_policy_rules,
-                    name,
-                    args,
-                    headless,
-                    ctx.auto_approve,
-                    crate::policy_cmd::tool_requires_approval(name),
+                return tool_lifecycle::run_tool_lifecycle(
+                    inv,
+                    runtime_auth,
                     None,
-                )
-                .await?;
-                let q = effective_args
-                    .get("question")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("");
-                let opts: Vec<String> = effective_args
-                    .get("options")
-                    .and_then(|v| v.as_array())
-                    .map(|a| a.iter().filter_map(|v| v.as_str().map(str::to_string)).collect())
-                    .unwrap_or_default();
-                let res = match cb(q, &opts) {
-                    Some(answer) => Ok(format!("User answer: {answer}\n")),
-                    None => Ok(format!(
-                        "[ask_user: dismissed] User dismissed prompt \"{q}\". Proceed carefully using repository conventions and state assumptions clearly.\n"
-                    )),
-                };
-                return tools::finish_hooked_tool(
-                    &ctx.workspace,
-                    name,
-                    &effective_args,
-                    &policy_label,
-                    pre_ctx,
-                    res,
+                    None,
+                    move |effective_args| async move {
+                        let q = effective_args
+                            .get("question")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("");
+                        let opts: Vec<String> = effective_args
+                            .get("options")
+                            .and_then(|v| v.as_array())
+                            .map(|a| {
+                                a.iter()
+                                    .filter_map(|v| v.as_str().map(str::to_string))
+                                    .collect()
+                            })
+                            .unwrap_or_default();
+                        match cb(q, &opts) {
+                            Some(answer) => Ok(format!("User answer: {answer}\n")),
+                            None => Ok(format!(
+                                "[ask_user: dismissed] User dismissed prompt \"{q}\". Proceed carefully using repository conventions and state assumptions clearly.\n"
+                            )),
+                        }
+                    },
                 )
                 .await;
             }
         }
-        return tools::execute_with_session_rules_and_writes(
-            &ctx.workspace,
-            name,
-            args,
-            ctx.auto_approve,
-            headless,
-            &ctx.session_policy_rules,
+        let workspace = ctx.workspace.clone();
+        let auto_approve = ctx.auto_approve;
+        let session_rules = ctx.session_policy_rules.clone();
+        let allowed_write_paths = ctx.allowed_write_paths.clone();
+        let pending_edits = &mut ctx.pending_edits;
+        let mcp = &ctx.mcp;
+        return tool_lifecycle::run_tool_lifecycle(
+            inv,
+            runtime_auth,
             None,
-            &mut ctx.pending_edits,
-            Some(&ctx.mcp),
-            ctx.allowed_write_paths.as_deref(),
+            None,
+            move |effective_args| async move {
+                tools::execute_inner_with_context(
+                    &workspace,
+                    name,
+                    &effective_args,
+                    auto_approve,
+                    headless,
+                    &session_rules,
+                    pending_edits,
+                    Some(mcp),
+                    allowed_write_paths.as_deref(),
+                )
+                .await
+            },
+        )
+        .await;
+    }
+
+    // Background `run_terminal_cmd` (local workspace) runs through JobManager with owner tracking.
+    if ctx.ssh_target.is_none()
+        && name == "run_terminal_cmd"
+        && args
+            .get("background")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false)
+    {
+        let workspace = ctx.workspace.clone();
+        let owner_id = ctx.job_owner_id.clone();
+        return tool_lifecycle::run_tool_lifecycle(
+            inv,
+            runtime_auth,
+            approve_cb,
+            None,
+            move |effective_args| async move {
+                match effective_args.get("command").and_then(|v| v.as_str()) {
+                    Some(command) if !command.is_empty() => {
+                        let check = sandbox::check_command(command);
+                        if !check.allowed {
+                            Err(check.reason.unwrap_or_else(|| "blocked".into()))
+                        } else {
+                            jobs::JobManager::global()
+                                .start_owned(&workspace, Some(&owner_id), command)
+                                .await
+                                .map(|snap| {
+                                    format!(
+                                        "Started background job {} (pid={:?}): {}\nUse read_terminal_job or kill_terminal_job with jobId=\"{}\".\n",
+                                        snap.id, snap.pid, snap.command, snap.id
+                                    )
+                                })
+                        }
+                    }
+                    _ => Err("missing arg command".into()),
+                }
+            },
         )
         .await;
     }
@@ -2311,36 +2428,23 @@ async fn execute_one_tool(
             // When mounted via sshfs, all file/search/edit/inventory/git tools operate
             // natively against the mounted workspace; only run_terminal_cmd executes remotely.
             if !ssh_target.is_mounted() || name == "run_terminal_cmd" {
-                let requires = crate::policy_cmd::tool_requires_approval(name);
-                let approve_cb = hooks
-                    .approve
-                    .as_mut()
-                    .map(|b| b.as_mut() as &mut (dyn FnMut(&tool_preview::ApprovalRequest) -> bool + Send));
-                let (policy_label, effective_args, pre_ctx) = tools::preflight_hooks_and_policy(
-                    &ctx.workspace,
-                    &ctx.session_policy_rules,
-                    name,
-                    args,
-                    headless,
-                    ctx.auto_approve,
-                    requires,
-                    approve_cb,
-                )
-                .await?;
                 let tool_name = name.to_string();
-                let eff_for_ssh = effective_args.clone();
-                let run_result = tokio::task::spawn_blocking(move || {
-                    crate::remote_ssh::execute_remote_tool(&ssh_target, &tool_name, &eff_for_ssh)
-                })
-                .await
-                .map_err(|e| format!("SSH remote tool task failed: {e}"))?;
-                return tools::finish_hooked_tool(
-                    &ctx.workspace,
-                    name,
-                    &effective_args,
-                    &policy_label,
-                    pre_ctx,
-                    run_result,
+                return tool_lifecycle::run_tool_lifecycle(
+                    inv,
+                    runtime_auth,
+                    approve_cb,
+                    None,
+                    move |effective_args| async move {
+                        tokio::task::spawn_blocking(move || {
+                            crate::remote_ssh::execute_remote_tool(
+                                &ssh_target,
+                                &tool_name,
+                                &effective_args,
+                            )
+                        })
+                        .await
+                        .map_err(|e| format!("SSH remote tool task failed: {e}"))?
+                    },
                 )
                 .await;
             }
@@ -2352,177 +2456,111 @@ async fn execute_one_tool(
         } else {
             None
         };
-        let approve_cb = hooks
-            .approve
-            .as_mut()
-            .map(|b| b.as_mut() as &mut (dyn FnMut(&tool_preview::ApprovalRequest) -> bool + Send));
-        let mut res = tools::execute_with_session_rules_and_writes(
-            &ctx.workspace,
-            name,
-            args,
-            ctx.auto_approve,
-            headless,
-            &ctx.session_policy_rules,
+        let workspace = ctx.workspace.clone();
+        let auto_approve = ctx.auto_approve;
+        let session_rules = ctx.session_policy_rules.clone();
+        let allowed_write_paths = ctx.allowed_write_paths.clone();
+        let pending_edits = &mut ctx.pending_edits;
+        let mcp = &ctx.mcp;
+        let outcome = tool_lifecycle::run_tool_lifecycle(
+            inv,
+            runtime_auth,
             approve_cb,
-            &mut ctx.pending_edits,
-            Some(&ctx.mcp),
-            ctx.allowed_write_paths.as_deref(),
+            warning,
+            move |effective_args| async move {
+                tools::execute_inner_with_context(
+                    &workspace,
+                    name,
+                    &effective_args,
+                    auto_approve,
+                    headless,
+                    &session_rules,
+                    pending_edits,
+                    Some(mcp),
+                    allowed_write_paths.as_deref(),
+                )
+                .await
+            },
         )
-        .await?;
-        if matches!(
-            name,
-            "read_file" | "write_file" | "create_file" | "edit_file" | "apply_hunks"
-        ) {
-            record_file_read(ctx, args);
+        .await;
+        if outcome.ok()
+            && matches!(
+                name,
+                "read_file" | "write_file" | "create_file" | "edit_file" | "apply_hunks"
+            )
+        {
+            record_file_read(ctx, &outcome.effective_args);
         }
-        if let Some(w) = warning {
-            res = format!("{w}{res}");
-        }
-        return Ok(res);
+        return outcome;
     }
 
-    if ctx.mcp.has_tool(name) {
-        if ctx.read_only && !is_mcp_tool_explicitly_allowed_by_user_policy(ctx, name) {
-            return Err(format!(
+    if is_mcp {
+        let mcp_auth = if runtime_auth.is_err() {
+            runtime_auth
+        } else if ctx.read_only && !is_mcp_tool_explicitly_allowed_by_user_policy(ctx, name) {
+            Err(format!(
                 "MCP tool {name} disabled in read-only mode (server annotations are advisory only; add an explicit ALLOW policy rule to permit it)"
-            ));
-        }
-        let approve_cb = hooks
-            .approve
-            .as_mut()
-            .map(|b| b.as_mut() as &mut (dyn FnMut(&tool_preview::ApprovalRequest) -> bool + Send));
-        // Always require user approval (or explicit user policy ALLOW) for external MCP tools;
-        // never bypass approval based on untrusted server-supplied readOnlyHint annotations.
-        let (policy_label, effective_args, pre_ctx) = tools::preflight_hooks_and_policy(
-            &ctx.workspace,
-            &ctx.session_policy_rules,
-            name,
-            args,
-            headless,
-            ctx.auto_approve,
-            true,
-            approve_cb,
-        )
-        .await?;
-        let started = std::time::Instant::now();
-        let res = ctx.mcp.call_tool(name, &effective_args).await;
-        let duration_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
-        return tools::finish_hooked_tool_with_duration(
-            &ctx.workspace,
-            name,
-            &effective_args,
-            &policy_label,
-            pre_ctx,
-            res,
-            Some(duration_ms),
-        )
-        .await;
-    }
-
-    if let Some(plugin_tool) = crate::plugins::find_custom_tool(&ctx.workspace, name) {
-        if ctx.read_only && !crate::plugins::is_trusted_read_only_plugin_tool(&plugin_tool) {
-            return Err(format!("plugin tool {name} disabled in read-only mode"));
-        }
-        let approve_cb = hooks
-            .approve
-            .as_mut()
-            .map(|b| b.as_mut() as &mut (dyn FnMut(&tool_preview::ApprovalRequest) -> bool + Send));
-        let (policy_label, effective_args, pre_ctx) = tools::preflight_hooks_and_policy(
-            &ctx.workspace,
-            &ctx.session_policy_rules,
-            name,
-            args,
-            headless,
-            ctx.auto_approve,
-            crate::policy_cmd::tool_requires_approval(name),
-            approve_cb,
-        )
-        .await?;
-        let started = std::time::Instant::now();
-        let res =
-            crate::plugins::execute_custom_tool(&ctx.workspace, &plugin_tool, &effective_args).await;
-        let duration_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
-        return tools::finish_hooked_tool_with_duration(
-            &ctx.workspace,
-            name,
-            &effective_args,
-            &policy_label,
-            pre_ctx,
-            res,
-            Some(duration_ms),
-        )
-        .await;
-    }
-
-    if name == "run_terminal_cmd"
-        && args
-            .get("background")
-            .and_then(|v| v.as_bool())
-            .unwrap_or(false)
-    {
-        let approve_cb = hooks
-            .approve
-            .as_mut()
-            .map(|b| b.as_mut() as &mut (dyn FnMut(&tool_preview::ApprovalRequest) -> bool + Send));
-        let (policy_label, effective_args, pre_ctx) = tools::preflight_hooks_and_policy(
-            &ctx.workspace,
-            &ctx.session_policy_rules,
-            name,
-            args,
-            headless,
-            ctx.auto_approve,
-            crate::policy_cmd::tool_requires_approval(name),
-            approve_cb,
-        )
-        .await?;
-        let started = std::time::Instant::now();
-        let res = match effective_args.get("command").and_then(|v| v.as_str()) {
-            Some(command) if !command.is_empty() => {
-                let check = sandbox::check_command(command);
-                if !check.allowed {
-                    Err(check.reason.unwrap_or_else(|| "blocked".into()))
-                } else {
-                    jobs::JobManager::global()
-                        .start_owned(&ctx.workspace, Some(&ctx.job_owner_id), command)
-                        .await
-                        .map(|snap| {
-                            format!(
-                                "Started background job {} (pid={:?}): {}\nUse read_terminal_job or kill_terminal_job with jobId=\"{}\".\n",
-                                snap.id, snap.pid, snap.command, snap.id
-                            )
-                        })
-                }
-            }
-            _ => Err("missing arg command".into()),
+            ))
+        } else {
+            Ok(())
         };
-        let duration_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
-        return tools::finish_hooked_tool_with_duration(
-            &ctx.workspace,
-            name,
-            &effective_args,
-            &policy_label,
-            pre_ctx,
-            res,
-            Some(duration_ms),
+        let mcp = &ctx.mcp;
+        return tool_lifecycle::run_tool_lifecycle(
+            inv,
+            mcp_auth,
+            approve_cb,
+            None,
+            move |effective_args| async move { mcp.call_tool(name, &effective_args).await },
         )
         .await;
     }
 
-    let approve_cb = hooks
-        .approve
-        .as_mut()
-        .map(|b| b.as_mut() as &mut (dyn FnMut(&tool_preview::ApprovalRequest) -> bool + Send));
-    tools::execute_with_session_rules_and_writes(
-        &ctx.workspace,
-        name,
-        args,
-        ctx.auto_approve,
-        headless,
-        &ctx.session_policy_rules,
+    if let Some(plugin_tool) = plugin_tool {
+        let plugin_auth = if runtime_auth.is_err() {
+            runtime_auth
+        } else if ctx.read_only && !crate::plugins::is_trusted_read_only_plugin_tool(&plugin_tool) {
+            Err(format!("plugin tool {name} disabled in read-only mode"))
+        } else {
+            Ok(())
+        };
+        let workspace = ctx.workspace.clone();
+        return tool_lifecycle::run_tool_lifecycle(
+            inv,
+            plugin_auth,
+            approve_cb,
+            None,
+            move |effective_args| async move {
+                crate::plugins::execute_custom_tool(&workspace, &plugin_tool, &effective_args).await
+            },
+        )
+        .await;
+    }
+
+    let workspace = ctx.workspace.clone();
+    let auto_approve = ctx.auto_approve;
+    let session_rules = ctx.session_policy_rules.clone();
+    let allowed_write_paths = ctx.allowed_write_paths.clone();
+    let pending_edits = &mut ctx.pending_edits;
+    let mcp = &ctx.mcp;
+    tool_lifecycle::run_tool_lifecycle(
+        inv,
+        runtime_auth,
         approve_cb,
-        &mut ctx.pending_edits,
-        Some(&ctx.mcp),
-        ctx.allowed_write_paths.as_deref(),
+        None,
+        move |effective_args| async move {
+            tools::execute_inner_with_context(
+                &workspace,
+                name,
+                &effective_args,
+                auto_approve,
+                headless,
+                &session_rules,
+                pending_edits,
+                Some(mcp),
+                allowed_write_paths.as_deref(),
+            )
+            .await
+        },
     )
     .await
 }
@@ -3451,6 +3489,204 @@ while True:
 
         ctx.shutdown().await;
         let _ = srv.await;
+        let _ = std::fs::remove_dir_all(&ws);
+    }
+
+    #[tokio::test]
+    async fn batch_parallel_and_serial_reads_match_policy_and_audit() {
+        let ws_par = std::env::temp_dir().join(format!(
+            "champ-batch-par-{}-{}",
+            std::process::id(),
+            crate::security::random_hex(4)
+        ));
+        let ws_ser = std::env::temp_dir().join(format!(
+            "champ-batch-ser-{}-{}",
+            std::process::id(),
+            crate::security::random_hex(4)
+        ));
+        for ws in [&ws_par, &ws_ser] {
+            let _ = std::fs::remove_dir_all(ws);
+            std::fs::create_dir_all(ws.join(".champ")).unwrap();
+            std::fs::write(ws.join("a.txt"), "alpha\n").unwrap();
+            std::fs::write(ws.join("b.txt"), "beta\n").unwrap();
+            std::fs::write(
+                ws.join(".champ/policy.json"),
+                json!({
+                    "rules": [{
+                        "kind": "path",
+                        "target": "blocked.txt",
+                        "decision": "DENY",
+                        "reason": "blocked by policy"
+                    }]
+                })
+                .to_string(),
+            )
+            .unwrap();
+        }
+
+        let mut ctx_par = AgentRuntimeContext::new(
+            &ws_par,
+            mock_endpoint("http://127.0.0.1:1".into()),
+            false,
+            false,
+        )
+        .await;
+        let mut ctx_ser = AgentRuntimeContext::new(
+            &ws_ser,
+            mock_endpoint("http://127.0.0.1:1".into()),
+            false,
+            false,
+        )
+        .await;
+        let mut hooks_par = TurnHooks::default();
+        let mut hooks_ser = TurnHooks::default();
+
+        // Parallel batch: two allowed reads followed by a policy-denied read.
+        let calls = vec![
+            ("c1".into(), "read_file".into(), Ok(json!({"path": "a.txt"}))),
+            ("c2".into(), "read_file".into(), Ok(json!({"path": "b.txt"}))),
+            (
+                "c3".into(),
+                "read_file".into(),
+                Ok(json!({"path": "blocked.txt"})),
+            ),
+        ];
+        let (par_results, par_aborted) =
+            execute_tool_batch(&mut ctx_par, &calls, true, &mut hooks_par).await;
+        assert!(!par_aborted);
+
+        // Serial equivalent via execute_one_tool_lifecycle.
+        let budget = tools::tool_output_budget_for_context(Some(
+            ctx_ser.endpoint.capabilities.context_window,
+        ));
+        let mut ser_results = Vec::new();
+        for (id, name, arg_res) in &calls {
+            let args = arg_res.as_ref().unwrap();
+            let out = execute_one_tool_lifecycle(
+                &mut ctx_ser,
+                id,
+                name,
+                args,
+                true,
+                &mut hooks_ser,
+                Some(budget),
+            )
+            .await;
+            ser_results.push(out.into_batch_pair());
+        }
+
+        assert_eq!(par_results, ser_results);
+        assert!(par_results[0].0 && par_results[0].1.contains("alpha"));
+        assert!(par_results[1].0 && par_results[1].1.contains("beta"));
+        assert!(!par_results[2].0 && par_results[2].1.contains("blocked by policy"));
+
+        let par_audit = crate::audit_log::tail_events(&ws_par, 10);
+        let ser_audit = crate::audit_log::tail_events(&ws_ser, 10);
+        assert_eq!(par_audit.len(), 3);
+        assert_eq!(ser_audit.len(), 3);
+        assert_eq!(crate::audit_log::verify_hash_chain(&ws_par), Ok(3));
+        assert_eq!(crate::audit_log::verify_hash_chain(&ws_ser), Ok(3));
+        // Both workspaces record 2 ALLOW/ok + 1 DENY/denied.
+        assert_eq!(
+            par_audit.iter().filter(|e| e.policy == "ALLOW" && e.outcome == "ok").count(),
+            2
+        );
+        assert_eq!(
+            ser_audit.iter().filter(|e| e.policy == "ALLOW" && e.outcome == "ok").count(),
+            2
+        );
+        assert_eq!(
+            par_audit.iter().filter(|e| e.policy == "DENY" && e.outcome == "denied").count(),
+            1
+        );
+        assert_eq!(
+            ser_audit.iter().filter(|e| e.policy == "DENY" && e.outcome == "denied").count(),
+            1
+        );
+        assert!(ctx_par.pending_approvals.is_empty());
+        assert!(ctx_ser.pending_approvals.is_empty());
+
+        ctx_par.shutdown().await;
+        ctx_ser.shutdown().await;
+        let _ = std::fs::remove_dir_all(&ws_par);
+        let _ = std::fs::remove_dir_all(&ws_ser);
+    }
+
+    #[tokio::test]
+    async fn batch_denial_and_cancellation_audit_all_calls_and_leak_no_pending_approvals() {
+        let ws = std::env::temp_dir().join(format!(
+            "champ-batch-cancel-{}-{}",
+            std::process::id(),
+            crate::security::random_hex(4)
+        ));
+        let _ = std::fs::remove_dir_all(&ws);
+        std::fs::create_dir_all(&ws).unwrap();
+        std::fs::write(ws.join("a.txt"), "hello\n").unwrap();
+
+        let mut ctx = AgentRuntimeContext::new(
+            &ws,
+            mock_endpoint("http://127.0.0.1:1".into()),
+            false,
+            false,
+        )
+        .await;
+
+        let cancel = crate::cancel::CancelHandle::new();
+        let cancel_on_second = cancel.clone();
+        let mut call_num = 0usize;
+        let mut hooks = TurnHooks {
+            approve: Some(Box::new(move |_req| {
+                call_num += 1;
+                if call_num == 1 {
+                    // First call: explicitly denied.
+                    false
+                } else {
+                    // Second call: user cancels while approval prompt is active.
+                    cancel_on_second.cancel();
+                    false
+                }
+            })),
+            cancel: Some(cancel),
+            ..Default::default()
+        };
+
+        let calls = vec![
+            (
+                "w1".into(),
+                "write_file".into(),
+                Ok(json!({"path": "one.txt", "content": "1"})),
+            ),
+            (
+                "w2".into(),
+                "write_file".into(),
+                Ok(json!({"path": "two.txt", "content": "2"})),
+            ),
+            (
+                "w3".into(),
+                "read_file".into(),
+                Ok(json!({"path": "a.txt"})),
+            ),
+        ];
+
+        let (results, aborted) = execute_tool_batch(&mut ctx, &calls, false, &mut hooks).await;
+        assert!(aborted);
+        assert_eq!(results.len(), 3);
+        assert!(!results[0].0 && results[0].1.contains("approval required"));
+        assert!(!results[1].0 && results[1].1 == "error: cancelled");
+        assert!(!results[2].0 && results[2].1 == "error: cancelled");
+        assert!(
+            ctx.pending_approvals.is_empty(),
+            "no pending approvals may leak after denial + cancellation"
+        );
+
+        let events = crate::audit_log::tail_events(&ws, 10);
+        assert_eq!(events.len(), 3);
+        assert_eq!(events[0].outcome, "denied");
+        assert_eq!(events[1].outcome, "cancelled");
+        assert_eq!(events[2].outcome, "cancelled");
+        assert_eq!(crate::audit_log::verify_hash_chain(&ws), Ok(3));
+
+        ctx.shutdown().await;
         let _ = std::fs::remove_dir_all(&ws);
     }
 }
