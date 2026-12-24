@@ -73,6 +73,7 @@ the items whose acceptance criteria, CI checks, and manual QA (§5) are satisfie
 ## 4. TS CLI sunset + README program (2026-12)
 
 **Master plan:** [plans/TS_SUNSET_UX_README_PLAN.md](plans/TS_SUNSET_UX_README_PLAN.md)  
+**Decision (proposed):** [plans/DECISION_MAXIMUM_RUST.md](plans/DECISION_MAXIMUM_RUST.md) — maximum Rust for TUI + extension agent via bundled RPC  
 **User-facing copy:** [../README.md](../README.md) (comparison, quickstart, migration timeline)  
 **Issue sync:** `scripts/create-ts-sunset-roadmap-github-issues.sh` (`--apply` creates missing epics; idempotent via `champ-roadmap-id` markers).
 
@@ -81,7 +82,7 @@ the items whose acceptance criteria, CI checks, and manual QA (§5) are satisfie
 | GitHub | Roadmap ID | Scope | Status |
 |--------|------------|-------|--------|
 | [#525](https://github.com/hellodk/champ/issues/525) | `ts-cli-sunset-v3` | Remove `champ-ts`, Ink, `ts_delegate` in **v3.0.0** | **Open** — depends on #526 + #527 |
-| [#526](https://github.com/hellodk/champ/issues/526) | `ratatui-p0-parity` | Ratatui-only TUI: chat, approvals, sessions, models | **Open** |
+| [#526](https://github.com/hellodk/champ/issues/526) | `ratatui-p0-parity` | Ratatui-only TUI: chat, approvals, sessions, models | **Nearly complete** — T.3–T.6 + matrix automation; manual V.1 optional |
 | [#527](https://github.com/hellodk/champ/issues/527) | `rust-zero-delegate` | Native hot paths; delete `ts_delegate` | **Done** — `ts_delegate.rs` removed; `CHAMP_USE_TS_CLI` warns + native path |
 | [#528](https://github.com/hellodk/champ/issues/528) | `readme-ga-positioning` | README comparison, quickstart, sunset copy | **Closed** (#524 + readme-comprehensive tests) |
 
@@ -96,6 +97,7 @@ the items whose acceptance criteria, CI checks, and manual QA (§5) are satisfie
 | **W-DOCS** — README | #524: category comparison table, 3-step quickstart, migration table, `USER_GUIDE` CLI↔IDE matrix | `docs/INSTALL.md` lockstep when v2.23 deprecation ships |
 | **W-INK / W-NPM** | Install warns; `CHAMP_INSTALL_TS=1` opt-in | Phase A **v2.23.x** warnings; Phase B **v3.0.0** removal (#525) |
 | **W-VERIFY** | Automated gates above | Manual terminal QA matrix (plan §8 V.1) before closing #526 |
+| **W-PARITY** / **W-RUST-EXT** | `USER_GUIDE` CLI↔IDE matrix | **Accepted (G4):** RPC contract (P.2), extension delegates to `champ --rpc` (P.3/E.2); after MR-0 / W-RAT P0 — see [DECISION_MAXIMUM_RUST.md](plans/DECISION_MAXIMUM_RUST.md) |
 
 ### 4.3 Recent merge record
 

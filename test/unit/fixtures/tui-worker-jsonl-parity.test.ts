@@ -43,6 +43,7 @@ describe("TUI worker shared fixtures (T.2 / T.3)", () => {
     expect(ids).toContain("worker-approval-v1");
     expect(ids).toContain("worker-toolcards-v1");
     expect(ids).toContain("worker-sessions-v1");
+    expect(ids).toContain("worker-models-v1");
   });
 
   it.each(fixtures.map((f) => [f.id, f] as const))(

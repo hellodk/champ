@@ -17,6 +17,45 @@ use crate::session;
 
 pub const RPC_PROTOCOL_VERSION: u32 = 1;
 
+/// Methods exposed by the public TS SDK (`src/sdk/contract.ts` `RPC_METHODS`).
+pub const RPC_SDK_METHODS: &[&str] = &[
+    "prompt",
+    "abort",
+    "get_state",
+    "get_session",
+    "set_model",
+    "set_mode",
+    "approve_tool",
+    "list_tools",
+];
+
+/// Additional methods on the Rust `champ --rpc` server (documented extensions).
+pub const RPC_EXTENSION_METHODS: &[&str] = &["compact", "list_models", "list_mcp", "list_lsp"];
+
+/// Notifications in the public SDK contract.
+pub const RPC_SDK_NOTIFICATIONS: &[&str] = &[
+    "message.delta",
+    "tool.started",
+    "tool.completed",
+    "tool.failed",
+    "usage",
+    "error",
+    "approval.required",
+    "turn.done",
+];
+
+/// Rust-only notifications not yet mirrored in `src/cli/rpc.ts`.
+pub const RPC_EXTENSION_NOTIFICATIONS: &[&str] = &["plan.updated"];
+
+/// Server `error.code` strings (`reply_error`).
+pub const RPC_SERVER_ERROR_CODES: &[&str] = &[
+    "invalid_params",
+    "unknown_method",
+    "busy",
+    "no_pending_approval",
+    "internal_error",
+];
+
 const MODES: &[&str] = &[
     "agent",
     "ask",

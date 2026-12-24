@@ -26,6 +26,7 @@
 | [Native terminal agent](plans/NATIVE_TERMINAL_AGENT_PLAN.md) | Terminal daily-driver leadership: permissions UX, ratatui parity, setup, release matrix |
 | [Rust CLI post-deprecation](plans/RUST_CLI_POST_DEPRECATION_PLAN.md) | Native index, LSP, provider wizard, Rust TUI parity |
 | [**TS sunset + UX + README**](plans/TS_SUNSET_UX_README_PLAN.md) | **Master execution plan:** `champ-ts` removal (v3), ratatui-only TUI, webview shrink, README positioning; epics [#525](https://github.com/hellodk/champ/issues/525)–[#528](https://github.com/hellodk/champ/issues/528) |
+| [**Decision: Maximum Rust**](plans/DECISION_MAXIMUM_RUST.md) | **Accepted:** TUI + extension share one Rust agent via RPC; MR-0 (W-RAT) before MR-2 default |
 | [Ratatui P0 inventory](plans/RATATUI_P0_INVENTORY.md) | Ink → Ratatui screen map for [#526](https://github.com/hellodk/champ/issues/526) |
 | [W-VERIFY V.1 checklist](plans/W-VERIFY_V1_CHECKLIST.md) | Manual terminal QA matrix before closing Ratatui epic |
 | [Engineering Roadmap](IMPLEMENTATION_PLAN.md) | CI baseline, epic/workstream status (§4), acceptance criteria policy |

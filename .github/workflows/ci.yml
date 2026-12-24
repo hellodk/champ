@@ -1,10 +1,18 @@
 name: CI
 
+# Run title shows culprit branch on PRs (head → base). See docs/INTEGRATION_BRANCH_CI.md.
+run-name: >-
+  ${{
+    github.event_name == 'pull_request'
+    && format('PR #{0} {1} → {2}', github.event.pull_request.number, github.head_ref, github.base_ref)
+    || format('Push {0}', github.ref_name)
+  }}
+
 on:
   push:
-    branches: [master]
+    branches: [develop, master]
   pull_request:
-    branches: [master]
+    branches: [develop, master]
   workflow_dispatch:
     inputs:
       full_platform:
@@ -19,7 +27,7 @@ permissions:
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
-  cancel-in-progress: ${{ github.ref != 'refs/heads/master' }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/master' && github.ref != 'refs/heads/develop' }}
 
 jobs:
   changes:

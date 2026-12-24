@@ -385,6 +385,11 @@ fn draw_ui_inner(f: &mut Frame, state: &mut TuiState) {
             popup.width as usize,
             t,
         );
+        let approval_border = if state.mode_label == "read-only" {
+            t.err()
+        } else {
+            t.warn()
+        };
         let modal = Paragraph::new(lines)
             .style(modal_surface_style(t))
             .wrap(Wrap { trim: false })
@@ -392,7 +397,7 @@ fn draw_ui_inner(f: &mut Frame, state: &mut TuiState) {
                 Block::default()
                     .title(" Approval Required ")
                     .borders(Borders::ALL)
-                    .border_style(Style::default().fg(t.warn()))
+                    .border_style(Style::default().fg(approval_border))
                     .style(modal_surface_style(t)),
             );
         f.render_widget(modal, popup);

@@ -1,0 +1,52 @@
+{
+  "id": "worker-models-v1",
+  "description": "Model picker overlay with grouped endpoints (P0 #526 / W-RAT T.4).",
+  "jsonl": [
+    {
+      "type": "session.started",
+      "workspace": "/tmp/champ-fixture-ws",
+      "mode": "agent"
+    },
+    {
+      "type": "session.completed",
+      "status": "success"
+    }
+  ],
+  "worker": [],
+  "ui_setup": {
+    "overlay": "models",
+    "models_cursor": 0,
+    "models": [
+      {
+        "display": "ollama · qwen2.5-coder:32b",
+        "provider": "ollama",
+        "model": "qwen2.5-coder:32b",
+        "detail_id": "ep_fixture_ollama",
+        "endpoint_name": "Local Ollama",
+        "base_url": "http://127.0.0.1:11434",
+        "capabilities": ["tools"]
+      },
+      {
+        "display": "openai · gpt-4o-mini",
+        "provider": "openai",
+        "model": "gpt-4o-mini",
+        "detail_id": "ep_fixture_cloud",
+        "endpoint_name": "Cloud OpenAI",
+        "base_url": "https://api.openai.com/v1",
+        "capabilities": ["tools", "vision"]
+      }
+    ]
+  },
+  "render_assertions": {
+    "width": 96,
+    "height": 28,
+    "contains": [
+      "Select Model",
+      "Local Ollama",
+      "Cloud OpenAI",
+      "qwen2.5-coder:32b",
+      "Manage Endpoints"
+    ],
+    "matrix_contains": ["Select Model", "Local Ollama", "Cloud OpenAI", "Manage Endpoints"]
+  }
+}

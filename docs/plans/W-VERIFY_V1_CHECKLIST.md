@@ -2,15 +2,17 @@
 
 **Gate:** Sign off before closing [#526](https://github.com/hellodk/champ/issues/526).  
 **Install:** Rust-only — `CHAMP_INSTALL_TS=0` curl `install.sh` or release asset; no `champ-ts` on PATH.  
-**CI automation:** `cargo test --test tui_shared_fixture worker_turn_v1_survives_wverify_terminal_matrix --features tui` covers cols/rows **60×20, 80×28, 100×40, 140×40** for `worker-turn-v1.json`.
+**CI automation:** `cargo test --test tui_shared_fixture all_worker_fixtures_survive_wverify_terminal_matrix --features tui` covers cols/rows **60×20, 80×28, 100×40, 140×40** for every `worker-*.json` fixture (optional per-fixture `matrix_contains` for narrow terminals).
 
 ## Matrix (mark pass/fail/date)
 
 | Cols → / Rows ↓ | 60 | 80 | 100 | 140 |
 |-----------------|----|----|-----|-----|
-| 20 | | | | |
-| 28 | | | | |
-| 40 | | | | |
+| 20 | auto | auto | auto | auto |
+| 28 | auto | auto | auto | auto |
+| 40 | auto | auto | auto | auto |
+
+**auto** = `cargo test --test tui_shared_fixture all_worker_fixtures_survive_wverify_terminal_matrix` (2026-12-24 on PR head).
 
 ## Session script
 

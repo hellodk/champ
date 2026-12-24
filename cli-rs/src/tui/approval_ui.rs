@@ -32,6 +32,23 @@ pub fn approval_lines_for_theme(
     approval_lines_themed(req, permission_profile, width, ApprovalPalette::from_theme(theme))
 }
 
+/// Ink `approvalPolicySummary` parity (`src/tui/chrome.ts`).
+pub fn approval_policy_summary(permission_profile: &str) -> &'static str {
+    match permission_profile {
+        "read-only" => "read-only policy denies state-changing actions",
+        "autonomous" => "autonomous policy — explicit approval requested",
+        _ => "supervised policy requires confirmation",
+    }
+}
+
+fn approval_hint(permission_profile: &str) -> &'static str {
+    if permission_profile == "read-only" {
+        "[n] / [Esc] deny · read-only policy blocks approval"
+    } else {
+        "[y] allow once  [a] always (session)  [n/Esc] deny"
+    }
+}
+
 fn approval_lines_themed(
     req: &ApprovalRequest,
     permission_profile: &str,
@@ -53,15 +70,20 @@ fn approval_lines_themed(
         format!("Tool: {}", req.tool_name),
         Style::default().fg(p.text),
     )));
+    let policy_detail = if req.policy_reason.trim().is_empty() {
+        approval_policy_summary(permission_profile).to_string()
+    } else {
+        req.policy_reason.clone()
+    };
     lines.push(Line::from(vec![
         Span::styled("Policy: ", Style::default().fg(p.muted)),
         Span::styled(
-            format!(
-                "{} · {}",
-                permission_profile,
-                truncate(&req.policy_reason, width.saturating_sub(12))
-            ),
-            Style::default().fg(p.text),
+            truncate(&policy_detail, width.saturating_sub(8)),
+            Style::default().fg(if permission_profile == "read-only" {
+                p.err
+            } else {
+                p.text
+            }),
         ),
     ]));
     if let Some(ref pv) = req.preview {
@@ -77,7 +99,7 @@ fn approval_lines_themed(
     }
     lines.push(Line::from(""));
     lines.push(Line::from(vec![Span::styled(
-        "[y] allow once  [a] always (session)  [n/Esc] deny",
+        approval_hint(permission_profile),
         Style::default().fg(p.muted),
     )]));
     lines
@@ -179,6 +201,20 @@ mod tests {
         assert!(text.contains("+new"));
         assert!(text.contains("overwrites existing file"));
         assert!(text.contains("README.md"));
+    }
+
+    #[test]
+    fn read_only_approval_uses_policy_summary_and_deny_hint() {
+        let req = ApprovalRequest::new("write_file", &json!({}), "", None);
+        let lines = approval_lines(&req, "read-only", 100);
+        let text: String = lines
+            .iter()
+            .flat_map(|l| l.spans.iter().map(|s| s.content.clone()))
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(text.contains("read-only policy denies"));
+        assert!(text.contains("read-only policy blocks approval"));
+        assert!(!text.contains("[y] allow once"));
     }
 }
 

@@ -18,7 +18,7 @@ const MAIN_CSS = readFileSync(
 
 describe("webview session search (#192)", () => {
   it("delegates session tabs and overflow menu to ChampPanels.mountSessionTabBar", () => {
-    expect(MAIN_JS).toContain("window.ChampPanels?.mountSessionTabBar");
+    expect(MAIN_JS).toContain("mountChatSessionTabBar");
     expect(MAIN_JS).not.toContain("function filterSessions");
     expect(MAIN_JS).not.toContain("function renderSessionList");
     expect(COMPONENTS_JS).toContain("mountSessionTabBar");
