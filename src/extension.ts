@@ -52,7 +52,9 @@ import {
   mirrorRustHistoryToController,
   setRustChatAgent,
 } from "./extension/rust-agent";
+import { mapRpcLspStatuses } from "./extension/rust-lsp-delegation";
 import { mapRpcMcpStatuses } from "./extension/rust-mcp-delegation";
+import { resetLspSessionPool } from "./lsp/lsp-pool";
 import type { ChampRpcProcess } from "./extension/champ-rpc-process";
 import { ChatViewProvider } from "./ui/chat-view-provider";
 import { ChampInlineCompletionProvider } from "./completion/inline-provider";
@@ -1491,6 +1493,7 @@ export async function activate(
     }
     broadcastSessionList();
     broadcastMcpStatus();
+    broadcastLspStatus();
     void broadcastWorkflowHistory();
     // On first install, the background init fires before the webview
     // resolves, so the firstRunWelcome message is dropped. Re-broadcast
@@ -2703,8 +2706,8 @@ export async function activate(
     vscode.commands.registerCommand(
       "champ.reloadMcpServer",
       async (serverName?: string) => {
-        if (rustRpcOwnsMcpSpawns()) {
-          await restartRustRpcForMcpReload();
+        if (rustRpcOwnsNativeHubs()) {
+          await restartRustRpcForHubReload();
           const rust = await createRustChatAgentIfEnabled(
             context.extensionUri,
             workspaceRoot,
@@ -2722,6 +2725,7 @@ export async function activate(
           await reconcileExtensionMcpServers(
             cachedYamlConfig?.mcp?.servers ?? [],
           );
+          void reconcileExtensionLspPool();
           if (serverName) {
             void vscode.window.showInformationMessage(
               `Champ restarted the native agent to reload MCP (includes "${serverName}").`,
@@ -4641,8 +4645,9 @@ export async function activate(
       });
       console.error("Champ: provider load failed:", err);
     }
-    // MCP reconnect runs independently — never blocks or corrupts provider load.
+    // MCP/LSP reconnect runs independently — never blocks or corrupts provider load.
     void reconcileExtensionMcpServers(cachedYamlConfig?.mcp?.servers ?? []);
+    void reconcileExtensionLspPool();
     // Reload triggers from config.
     triggerManager?.disposeAll();
     if (cachedYamlConfig?.triggers?.length && workspaceRoot) {
@@ -4752,13 +4757,13 @@ export async function activate(
     );
   }
 
-  function rustRpcOwnsMcpSpawns(): boolean {
+  function rustRpcOwnsNativeHubs(): boolean {
     return isExperimentalRustAgentEnabled() && rustRpcProcess !== undefined;
   }
 
   /** Broadcast MCP server connection status to the webview. */
   function broadcastMcpStatus(): void {
-    if (rustRpcOwnsMcpSpawns() && rustRpcProcess) {
+    if (rustRpcOwnsNativeHubs() && rustRpcProcess) {
       void rustRpcProcess
         .getClient()
         .listMcp()
@@ -4780,11 +4785,29 @@ export async function activate(
     });
   }
 
+  /** Broadcast native LSP pool status to the webview (Rust-owned when rustAgent is on). */
+  function broadcastLspStatus(): void {
+    if (rustRpcOwnsNativeHubs() && rustRpcProcess) {
+      void rustRpcProcess
+        .getClient()
+        .listLsp()
+        .then((result) => {
+          chatViewProvider?.postMessage({
+            type: "lspStatus",
+            servers: mapRpcLspStatuses(result.servers),
+          });
+        })
+        .catch((err) => {
+          console.warn("Champ: failed to fetch native LSP status:", err);
+        });
+    }
+  }
+
   async function reconcileExtensionMcpServers(
     servers: import("./mcp/mcp-client").MCPServerConfig[],
   ): Promise<void> {
     if (!mcpRegistry) return;
-    if (rustRpcOwnsMcpSpawns()) {
+    if (rustRpcOwnsNativeHubs()) {
       await mcpRegistry.loadServers([]);
       broadcastMcpStatus();
       return;
@@ -4793,7 +4816,14 @@ export async function activate(
     broadcastMcpStatus();
   }
 
-  async function restartRustRpcForMcpReload(): Promise<void> {
+  /** Drop the TS headless LSP pool when the native RPC child owns LSP spawns. */
+  function reconcileExtensionLspPool(): void {
+    if (!rustRpcOwnsNativeHubs()) return;
+    resetLspSessionPool();
+    broadcastLspStatus();
+  }
+
+  async function restartRustRpcForHubReload(): Promise<void> {
     rustRpcProcess?.dispose();
     rustRpcProcess = undefined;
     setRustChatAgent(undefined);
@@ -4964,6 +4994,7 @@ export async function activate(
             if (rust.agent) {
               rustRpcProcess = rust.process;
               chatViewProvider?.setAgent(rust.agent);
+              reconcileExtensionLspPool();
             }
           }
 
