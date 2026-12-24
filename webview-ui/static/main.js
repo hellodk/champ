@@ -265,46 +265,12 @@
   multiAgentBtn.append(codicon('run-all'), document.createTextNode(' Run'));
   multiAgentBtn.addEventListener('click', () => vscode.postMessage({ type: 'runMultiAgent' }));
 
-  // Activity log data store
-  const activityLog = []; // { toolName, args, success, time }
-
-  // Activity log panel — hidden by default, toggled by activityBtn.
-  const activityPanel = el('div', { class: 'activity-panel' });
-  activityPanel.setAttribute('hidden', 'true');
-
-  function renderActivityLog() {
-    activityPanel.innerHTML = '';
-    if (activityLog.length === 0) {
-      activityPanel.append(el('div', { class: 'activity-empty' }, ['No tool calls this session.']));
-      return;
-    }
-    const header = el('div', { class: 'activity-header' });
-    header.append(
-      el('span', {}, [`${activityLog.length} tool call${activityLog.length !== 1 ? 's' : ''} this session`]),
-      el('button', { class: 'activity-clear', title: 'Clear' }, ['Clear'])
-    );
-    header.querySelector('.activity-clear').addEventListener('click', () => {
-      activityLog.length = 0;
-      renderActivityLog();
-    });
-    activityPanel.append(header);
-    for (const entry of [...activityLog].reverse()) {
-      const row = el('div', { class: `activity-row ${entry.success === false ? 'activity-row-err' : ''}` });
-      const icon = entry.success === false ? '✗' : entry.success === true ? '✓' : '⋯';
-      row.append(
-        el('span', { class: 'activity-icon' }, [icon]),
-        el('span', { class: 'activity-tool' }, [entry.toolName]),
-        el('span', { class: 'activity-time' }, [entry.time])
-      );
-      activityPanel.append(row);
-    }
-  }
+  const activityLogHost = el('div', { class: 'activity-log-host' });
+  const activityLog = window.ChampPanels?.mountActivityLogPanel?.(activityLogHost);
+  if (!activityLog) throw new Error('Champ Preact ActivityLogPanel failed to mount');
 
   const activityBtn = actionBtn('codicon-history', 'Activity log', () => {
-    activityPanel.hasAttribute('hidden')
-      ? activityPanel.removeAttribute('hidden')
-      : activityPanel.setAttribute('hidden', 'true');
-    renderActivityLog();
+    activityLog.toggle();
   });
 
   const teamsActionBtn = actionBtn('codicon-organization', 'Run agent team', () => {
@@ -1139,7 +1105,7 @@
     }
   }
 
-  root.append(header, opStatusPanel, tabBar, actionBar, mcpPanel, activityPanel, workflowStrip, settingsPanel, messagesWrapper, inputArea);
+  root.append(header, opStatusPanel, tabBar, actionBar, mcpPanel, activityLogHost, workflowStrip, settingsPanel, messagesWrapper, inputArea);
 
   // -------------------------------------------------------------------
   // Provider status rendering — header indicator + model dropdown
@@ -2074,18 +2040,12 @@
         break;
       case 'toolCallStart': {
         appendToolCallCard(msg.toolName, msg.args);
-        activityLog.push({ toolName: msg.toolName, args: msg.args, success: null, time: new Date().toLocaleTimeString() });
+        activityLog.pushEntry(msg.toolName);
         break;
       }
       case 'toolCallResult': {
         updateToolCallResult(msg.toolName, msg.result, msg.success);
-        // Update last matching pending entry in activityLog.
-        for (let _i = activityLog.length - 1; _i >= 0; _i--) {
-          if (activityLog[_i].toolName === msg.toolName && activityLog[_i].success === null) {
-            activityLog[_i].success = msg.success !== false;
-            break;
-          }
-        }
+        activityLog.markResult(msg.toolName, msg.success !== false);
         injectRunButtons();
         break;
       }
@@ -2140,7 +2100,7 @@
         // Reset per-session auto-approve on session switch/new chat.
         sessionAutoApprove = false;
         // Clear activity log on new chat / session switch.
-        activityLog.length = 0;
+        activityLog.clear();
         state.sessionInputTokens = 0;
         state.sessionOutputTokens = 0;
         state.estimatedCostUsd = 0;
