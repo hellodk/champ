@@ -20,6 +20,7 @@ use ratatui::Terminal;
 
 use crate::agent::jobs::JobManager;
 use crate::agent::llm::list_configured_models;
+use crate::agent::runtime_lifecycle::{InterfaceKind, RuntimeLifecycle, TerminalStatus};
 use crate::agent::tool_preview::ApprovalRequest;
 use crate::agent::{self, AgentRuntimeContext, TurnHooks};
 use crate::args::Flags;
@@ -825,6 +826,12 @@ pub fn run_tui_sync(workspace: &Path, flags: &Flags) -> i32 {
     let (cmd_tx, cmd_rx) = mpsc::channel::<WorkerCmd>();
     let (ev_tx, ev_rx) = mpsc::channel::<WorkerEvent>();
     let abort_flag = Arc::new(AtomicBool::new(false));
+    let lifecycle = RuntimeLifecycle::with_legacy_abort(
+        InterfaceKind::Tui,
+        ctx.session_id.clone(),
+        Arc::clone(&abort_flag),
+    );
+    let lifecycle_worker = Arc::clone(&lifecycle);
     let abort_worker = Arc::clone(&abort_flag);
     let max_iter = flags.max_iterations.unwrap_or(40);
 
@@ -930,6 +937,9 @@ pub fn run_tui_sync(workspace: &Path, flags: &Flags) -> i32 {
                         emit_integrations_sync(&ctx, &rt_w, &ev_tx);
                         continue;
                     }
+                    let Ok(turn_guard) = lifecycle_worker.begin_turn() else {
+                        continue;
+                    };
                     let mut hooks = TurnHooks {
                         on_text: Some(Box::new({
                             let tx = ev_tx.clone();
@@ -1028,8 +1038,8 @@ pub fn run_tui_sync(workspace: &Path, flags: &Flags) -> i32 {
                                 }
                             }
                         })),
-                        abort: Some(Arc::clone(&abort_worker)),
-                        cancel: None,
+                        abort: Some(turn_guard.abort_flag()),
+                        cancel: Some(turn_guard.cancel_handle()),
                     };
                     let mut jsonl = None;
                     let sid = ctx.session_id.clone();
@@ -1045,7 +1055,12 @@ pub fn run_tui_sync(workspace: &Path, flags: &Flags) -> i32 {
                     ));
                     match res {
                         Ok((reply, status)) => {
-                            let is_cancelled = status == "cancelled";
+                            let terminal = TerminalStatus::from_loop_status(
+                                status,
+                                turn_guard.is_cancelled(),
+                            );
+                            let effective = turn_guard.finish(terminal);
+                            let is_cancelled = effective == TerminalStatus::Cancelled;
                             if !is_cancelled {
                                 let _ = crate::session_log::append_agent_turn(
                                     &ctx.workspace,
@@ -1072,7 +1087,13 @@ pub fn run_tui_sync(workspace: &Path, flags: &Flags) -> i32 {
                             });
                         }
                         Err(e) => {
-                            let is_cancelled = e.eq_ignore_ascii_case("aborted");
+                            let is_cancelled =
+                                e.eq_ignore_ascii_case("aborted") || turn_guard.is_cancelled();
+                            let _ = turn_guard.finish(if is_cancelled {
+                                TerminalStatus::Cancelled
+                            } else {
+                                TerminalStatus::Failed
+                            });
                             let _ = ev_tx.send(WorkerEvent::TurnFinished {
                                 ok: false,
                                 cancelled: is_cancelled,
@@ -1293,7 +1314,7 @@ pub fn run_tui_sync(workspace: &Path, flags: &Flags) -> i32 {
         }
     }
 
-    abort_flag.store(true, Ordering::SeqCst);
+    lifecycle.close();
     if let Some(pending) = state.pending_approval.take() {
         let _ = pending.reply.send(false);
     }
