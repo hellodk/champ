@@ -10,13 +10,14 @@ use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
-use tokio::process::{Child, ChildStdin, Command};
+use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader};
+use tokio::process::{Child, Command};
 use tokio::sync::{watch, Mutex};
 use walkdir::WalkDir;
 
 const LSP_TIMEOUT_SECS: u64 = 15;
-const MAX_LSP_DOC_BYTES: u64 = 4 * 1024 * 1024;
+pub const MAX_LSP_DOC_BYTES: u64 = 4 * 1024 * 1024;
+pub const MAX_LSP_FRAME_BYTES: usize = 16 * 1024 * 1024;
 const DIAGNOSTICS_QUICK_WAIT_MS: u64 = 250;
 const DOCTOR_PROBE_TIMEOUT_SECS: u64 = 5;
 
@@ -446,11 +447,24 @@ struct SyncedDocument {
     changed: bool,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LspSessionDebugState {
+    pub alive: bool,
+    pub pending_requests: usize,
+    pub synced_docs: usize,
+    pub doc_versions: HashMap<String, i64>,
+    pub doc_synced_gens: HashMap<String, u64>,
+    pub doc_pending_publishes: HashMap<String, u32>,
+    pub doc_sync_in_progress: HashMap<String, bool>,
+    pub diagnostic_entries: usize,
+    pub stale_diagnostics: usize,
+}
+
 struct LspSession {
     def: LspServerDef,
     root: PathBuf,
-    child: Mutex<Child>,
-    stdin: Arc<Mutex<ChildStdin>>,
+    child: Mutex<Option<Child>>,
+    stdin: Arc<Mutex<Box<dyn AsyncWrite + Unpin + Send>>>,
     next_id: AtomicU64,
     next_sync_gen: AtomicU64,
     pending: Arc<Mutex<HashMap<u64, tokio::sync::oneshot::Sender<Value>>>>,
@@ -459,6 +473,7 @@ struct LspSession {
     sync_lock: Mutex<()>,
     supports_pull_diagnostics: AtomicBool,
     alive: Arc<AtomicBool>,
+    request_timeout: Duration,
     _reader_task: tokio::task::JoinHandle<()>,
 }
 
@@ -467,13 +482,49 @@ impl LspSession {
         if !self.alive.load(Ordering::SeqCst) {
             return false;
         }
-        self.child
-            .lock()
-            .await
-            .try_wait()
-            .ok()
-            .flatten()
-            .is_none()
+        let mut guard = self.child.lock().await;
+        match guard.as_mut() {
+            Some(ch) => ch.try_wait().ok().flatten().is_none(),
+            None => true,
+        }
+    }
+
+    async fn debug_state(&self) -> LspSessionDebugState {
+        let alive = self.is_alive().await;
+        let pending_requests = self.pending.lock().await.len();
+        let state = self.diag_state.lock().await;
+        let doc_versions = state
+            .docs
+            .iter()
+            .map(|(k, d)| (k.clone(), d.version))
+            .collect();
+        let doc_synced_gens = state
+            .docs
+            .iter()
+            .map(|(k, d)| (k.clone(), d.synced_gen))
+            .collect();
+        let doc_pending_publishes = state
+            .docs
+            .iter()
+            .map(|(k, d)| (k.clone(), d.pending_publishes))
+            .collect();
+        let doc_sync_in_progress = state
+            .docs
+            .iter()
+            .map(|(k, d)| (k.clone(), d.sync_in_progress))
+            .collect();
+        let stale_diagnostics = state.diagnostics.values().filter(|d| d.stale).count();
+        LspSessionDebugState {
+            alive,
+            pending_requests,
+            synced_docs: state.docs.len(),
+            doc_versions,
+            doc_synced_gens,
+            doc_pending_publishes,
+            doc_sync_in_progress,
+            diagnostic_entries: state.diagnostics.len(),
+            stale_diagnostics,
+        }
     }
 
     async fn start(def: LspServerDef, root: PathBuf) -> Result<Arc<Self>, String> {
@@ -506,7 +557,36 @@ impl LspSession {
             .map_err(|e| crate::remote_ssh::format_spawn_error(&def.command, &e))?;
         let stdin_raw = child.stdin.take().ok_or("missing LSP stdin")?;
         let stdout = child.stdout.take().ok_or("missing LSP stdout")?;
-        let stdin = Arc::new(Mutex::new(stdin_raw));
+        Self::start_with_io(
+            def,
+            root,
+            Some(child),
+            stdout,
+            stdin_raw,
+            Duration::from_secs(LSP_TIMEOUT_SECS),
+            cancel,
+        )
+        .await
+    }
+
+    async fn start_with_io<R, W>(
+        def: LspServerDef,
+        root: PathBuf,
+        child: Option<Child>,
+        stdout: R,
+        stdin_raw: W,
+        request_timeout: Duration,
+        cancel: Option<&crate::cancel::CancelHandle>,
+    ) -> Result<Arc<Self>, String>
+    where
+        R: AsyncRead + Unpin + Send + 'static,
+        W: AsyncWrite + Unpin + Send + 'static,
+    {
+        if cancel.is_some_and(|c| c.is_cancelled()) {
+            return Err("LSP request cancelled".into());
+        }
+        let stdin: Arc<Mutex<Box<dyn AsyncWrite + Unpin + Send>>> =
+            Arc::new(Mutex::new(Box::new(stdin_raw)));
 
         let pending: Arc<Mutex<HashMap<u64, tokio::sync::oneshot::Sender<Value>>>> =
             Arc::new(Mutex::new(HashMap::new()));
@@ -532,20 +612,43 @@ impl LspSession {
                         }
                     }
                 } else if msg.get("id").is_some() {
-                    // Server-initiated request (e.g. client/registerCapability or workspace/configuration).
+                    // Server-initiated request: acknowledge known client capability/config
+                    // requests and return JSON-RPC MethodNotFound (-32601) for unsupported ones.
                     let method = method_opt.unwrap_or("");
-                    let result = if method == "workspace/configuration" {
-                        let count = msg
-                            .get("params")
-                            .and_then(|p| p.get("items"))
-                            .and_then(|i| i.as_array())
-                            .map(|a| a.len())
-                            .unwrap_or(0);
-                        Value::Array(vec![Value::Null; count])
-                    } else {
-                        Value::Null
+                    let reply = match method {
+                        "workspace/configuration" => {
+                            let count = msg
+                                .get("params")
+                                .and_then(|p| p.get("items"))
+                                .and_then(|i| i.as_array())
+                                .map(|a| a.len())
+                                .unwrap_or(0);
+                            json!({
+                                "jsonrpc": "2.0",
+                                "id": msg["id"],
+                                "result": Value::Array(vec![Value::Null; count])
+                            })
+                        }
+                        "client/registerCapability"
+                        | "client/unregisterCapability"
+                        | "window/workDoneProgress/create" => {
+                            json!({
+                                "jsonrpc": "2.0",
+                                "id": msg["id"],
+                                "result": Value::Null
+                            })
+                        }
+                        _ => {
+                            json!({
+                                "jsonrpc": "2.0",
+                                "id": msg["id"],
+                                "error": {
+                                    "code": -32601,
+                                    "message": format!("Method not found: {method}")
+                                }
+                            })
+                        }
                     };
-                    let reply = json!({ "jsonrpc": "2.0", "id": msg["id"], "result": result });
                     if let Ok(bytes) = serde_json::to_vec(&reply) {
                         let header = format!("Content-Length: {}\r\n\r\n", bytes.len());
                         let mut s = stdin_bg.lock().await;
@@ -661,6 +764,7 @@ impl LspSession {
             sync_lock: Mutex::new(()),
             supports_pull_diagnostics: AtomicBool::new(false),
             alive,
+            request_timeout,
             _reader_task: reader_task,
         });
 
@@ -710,9 +814,12 @@ impl LspSession {
     async fn terminate(&self) {
         self.alive.store(false, Ordering::SeqCst);
         self._reader_task.abort();
-        let mut ch = self.child.lock().await;
-        let _ = ch.kill().await;
-        let _ = ch.wait().await;
+        self.pending.lock().await.clear();
+        let mut ch_opt = self.child.lock().await;
+        if let Some(ch) = ch_opt.as_mut() {
+            let _ = ch.kill().await;
+            let _ = ch.wait().await;
+        }
     }
 
     async fn shutdown_cleanly(&self) {
@@ -785,7 +892,7 @@ impl LspSession {
                     return Err(format!("LSP closed before {method} completed"));
                 }
             },
-            _ = tokio::time::sleep(Duration::from_secs(LSP_TIMEOUT_SECS)) => {
+            _ = tokio::time::sleep(self.request_timeout) => {
                 self.pending.lock().await.remove(&id);
                 let _ = self.notify("$/cancelRequest", json!({ "id": id })).await;
                 return Err(format!("LSP request {method} timed out"));
@@ -1057,8 +1164,8 @@ impl Drop for LspSession {
     }
 }
 
-async fn read_lsp_message(
-    reader: &mut BufReader<tokio::process::ChildStdout>,
+pub async fn read_lsp_message<R: AsyncRead + Unpin>(
+    reader: &mut BufReader<R>,
 ) -> Result<Option<Value>, String> {
     let mut content_len: Option<usize> = None;
     let mut saw_header = false;
@@ -1086,11 +1193,10 @@ async fn read_lsp_message(
             }
         }
     }
-    const MAX_LSP_FRAME: usize = 16 * 1024 * 1024;
     let Some(len) = content_len else {
         return Err("LSP message missing Content-Length header".into());
     };
-    if len > MAX_LSP_FRAME {
+    if len > MAX_LSP_FRAME_BYTES {
         return Err(format!("LSP frame exceeds maximum allowed size ({len} bytes)"));
     }
     let mut buf = vec![0u8; len];
@@ -1132,6 +1238,62 @@ impl LspManager {
             slot_locks: Mutex::new(HashMap::new()),
             errors: Mutex::new(HashMap::new()),
         }
+    }
+
+    /// Construct an `LspManager` with explicit server definitions (primarily for
+    /// deterministic in-process protocol lifecycle tests).
+    pub fn with_servers(workspace: &Path, defs: Vec<LspServerDef>) -> Self {
+        Self {
+            workspace: workspace.to_path_buf(),
+            defs,
+            has_custom_config: true,
+            sessions: Mutex::new(HashMap::new()),
+            slot_locks: Mutex::new(HashMap::new()),
+            errors: Mutex::new(HashMap::new()),
+        }
+    }
+
+    /// Attach an in-process async read/write transport as an initialized LSP session.
+    pub async fn attach_io_session<R, W>(
+        &self,
+        def: LspServerDef,
+        root: PathBuf,
+        reader: R,
+        writer: W,
+        request_timeout: Duration,
+    ) -> Result<(), String>
+    where
+        R: AsyncRead + Unpin + Send + 'static,
+        W: AsyncWrite + Unpin + Send + 'static,
+    {
+        let root_canon = root.canonicalize().unwrap_or(root);
+        let key = (def.id.clone(), root_canon.clone());
+        let sess = LspSession::start_with_io(
+            def,
+            root_canon,
+            None,
+            reader,
+            writer,
+            request_timeout,
+            None,
+        )
+        .await?;
+        self.sessions.lock().await.insert(key, sess);
+        Ok(())
+    }
+
+    /// Snapshot internal session synchronization and pending-request state for a server/root.
+    pub async fn session_debug_state(
+        &self,
+        server_id: &str,
+        root: &Path,
+    ) -> Option<LspSessionDebugState> {
+        let root_canon = root.canonicalize().unwrap_or_else(|_| root.to_path_buf());
+        let sess = {
+            let guard = self.sessions.lock().await;
+            guard.get(&(server_id.to_string(), root_canon)).cloned()
+        }?;
+        Some(sess.debug_state().await)
     }
 
     /// Returns true if a custom LSP config exists or if the workspace contains
