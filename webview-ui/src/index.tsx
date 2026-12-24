@@ -51,6 +51,16 @@ import {
   mountActivityLogPanel as mountActivityLogPanelImpl,
   type ActivityLogPanelHandle,
 } from "./components/ActivityLogPanel";
+import {
+  mountMetricsFooter as mountMetricsFooterImpl,
+  mountSessionTokenCounter as mountSessionTokenCounterImpl,
+  type MetricsFooterHandle,
+  type SessionTokenCounterHandle,
+} from "./components/ChatInputMetrics";
+import {
+  mountWorkflowStripPanel as mountWorkflowStripPanelImpl,
+  type WorkflowStripPanelHandle,
+} from "./components/WorkflowStripPanel";
 
 function App(): JSX.Element {
   const isMemoryPanel = (
@@ -176,6 +186,22 @@ function mountActivityLogPanel(container: HTMLElement): ActivityLogPanelHandle {
   return mountActivityLogPanelImpl(container);
 }
 
+function mountMetricsFooter(container: HTMLElement): MetricsFooterHandle {
+  return mountMetricsFooterImpl(container);
+}
+
+function mountSessionTokenCounter(
+  container: HTMLElement,
+): SessionTokenCounterHandle {
+  return mountSessionTokenCounterImpl(container);
+}
+
+function mountWorkflowStripPanel(
+  container: HTMLElement,
+): WorkflowStripPanelHandle {
+  return mountWorkflowStripPanelImpl(container);
+}
+
 function mountApprovalDialog(
   container: HTMLElement,
   props: ApprovalDialogProps,
@@ -254,6 +280,13 @@ declare global {
         callbacks: SessionTabBarCallbacks,
       ) => SessionTabBarHandle;
       mountActivityLogPanel: (container: HTMLElement) => ActivityLogPanelHandle;
+      mountMetricsFooter: (container: HTMLElement) => MetricsFooterHandle;
+      mountSessionTokenCounter: (
+        container: HTMLElement,
+      ) => SessionTokenCounterHandle;
+      mountWorkflowStripPanel: (
+        container: HTMLElement,
+      ) => WorkflowStripPanelHandle;
       injectRunButtons: typeof injectRunButtons;
       handleTerminalChunk: typeof handleTerminalChunk;
     };
@@ -278,6 +311,9 @@ window.ChampPanels = Object.assign(window.ChampPanels ?? {}, {
   mountEmptyState,
   mountSessionTabBar,
   mountActivityLogPanel,
+  mountMetricsFooter,
+  mountSessionTokenCounter,
+  mountWorkflowStripPanel,
   injectRunButtons,
   handleTerminalChunk,
 });

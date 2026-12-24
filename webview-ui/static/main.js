@@ -812,19 +812,9 @@
     }
   });
 
-  // Metrics footer — tiny status line below the chat box.
-  const metricsFooter = el('div', { class: 'metrics-footer' });
-  metricsFooter.textContent = '';
-
-  function renderMetrics(m) {
-    if (!m || m.totalRequests === 0) {
-      metricsFooter.textContent = '';
-      return;
-    }
-    const tokensIn = m.totalTokensIn.toLocaleString();
-    const tokensOut = m.totalTokensOut.toLocaleString();
-    metricsFooter.textContent = `${m.totalRequests} req · ${tokensIn} in · ${tokensOut} out · ${m.averageLatency}ms avg${m.totalFailures > 0 ? ` · ${m.totalFailures} err` : ''}`;
-  }
+  const metricsFooterHost = el('div', { class: 'metrics-footer-host' });
+  const metricsFooter = window.ChampPanels?.mountMetricsFooter?.(metricsFooterHost);
+  if (!metricsFooter) throw new Error('Champ Preact metrics footer failed to mount');
 
   // @ hint popover — shown when the user types a bare '@'.
   const atHintEl = el('div', { class: 'at-hint', hidden: 'true' });
@@ -843,107 +833,27 @@
   function showAtHint() { atHintEl.removeAttribute('hidden'); }
   function hideAtHint() { atHintEl.setAttribute('hidden', 'true'); }
 
-  // Session token counter — shows per-chat token usage + estimated cost.
-  const sessionTokenCounter = el('div', { class: 'session-token-counter' });
-  sessionTokenCounter.setAttribute('hidden', 'true');
+  const sessionTokenCounterHost = el('div', { class: 'session-token-counter-host' });
+  const sessionTokenCounter = window.ChampPanels?.mountSessionTokenCounter?.(sessionTokenCounterHost);
+  if (!sessionTokenCounter) throw new Error('Champ Preact session token counter failed to mount');
 
-  function renderSessionTokenCounter() {
-    const { sessionInputTokens, sessionOutputTokens, estimatedCostUsd } = state;
-    if (sessionInputTokens === 0 && sessionOutputTokens === 0) {
-      sessionTokenCounter.setAttribute('hidden', 'true');
-      return;
-    }
-    sessionTokenCounter.removeAttribute('hidden');
-    const total = sessionInputTokens + sessionOutputTokens;
-    const totalStr = total.toLocaleString();
-    const costStr = estimatedCostUsd > 0
-      ? ` | ~$${estimatedCostUsd.toFixed(4)}`
-      : '';
-    sessionTokenCounter.textContent = `${totalStr} tokens${costStr}`;
+  function syncSessionTokenCounter() {
+    sessionTokenCounter.update({
+      sessionInputTokens: state.sessionInputTokens,
+      sessionOutputTokens: state.sessionOutputTokens,
+      estimatedCostUsd: state.estimatedCostUsd,
+    });
   }
 
-  inputArea.append(skillDropdown, atHintEl, chatBox, modePickerPopup, modelPickerPopup, metricsFooter, sessionTokenCounter);
+  inputArea.append(skillDropdown, atHintEl, chatBox, modePickerPopup, modelPickerPopup, metricsFooterHost, sessionTokenCounterHost);
 
   // Wrap messages + scroll pill in a positioned container.
   const messagesWrapper = el('div', { class: 'messages-wrapper' });
   messagesWrapper.append(messagesContainer, scrollPill);
 
-  // Workflow history strip — shows active run + recent past runs.
-  const workflowStrip = el('div', { class: 'workflow-strip', hidden: 'true' });
-  const workflowStripHeader = el('div', { class: 'workflow-strip-header' });
-  const workflowStripTitle = el('span', {}, ['WORKFLOWS']);
-  const workflowNewBtn = el('button', { class: 'workflow-new-btn', title: 'New workflow' }, ['⚡ New']);
-  workflowNewBtn.addEventListener('click', () => vscode.postMessage({ type: 'runMultiAgent' }));
-  const teamsBtn = el('button', { class: 'workflow-new-btn', title: 'Run agent team' }, ['👥 Teams']);
-  teamsBtn.addEventListener('click', () => vscode.postMessage({ type: 'runTeam' }));
-  workflowStripHeader.append(workflowStripTitle, workflowNewBtn, teamsBtn);
-  const workflowStripBody = el('div', { class: 'workflow-strip-body' });
-  workflowStrip.append(workflowStripHeader, workflowStripBody);
-
-  const STATUS_ICON_MAP = { running: '⟳', 'awaiting-approval': '⏸', completed: '✓', failed: '✗', stopped: '■' };
-  const STATUS_COLOR_MAP = {
-    running: 'var(--vscode-testing-iconPassed,#73c991)',
-    'awaiting-approval': 'var(--vscode-charts-orange,#f5a623)',
-    completed: 'var(--vscode-testing-iconPassed,#73c991)',
-    failed: 'var(--vscode-testing-iconFailed,#f14c4c)',
-    stopped: 'var(--vscode-descriptionForeground)',
-  };
-
-  function renderWorkflowStrip(runs) {
-    if (!runs || runs.length === 0) {
-      workflowStrip.setAttribute('hidden', 'true');
-      return;
-    }
-    workflowStrip.removeAttribute('hidden');
-    workflowStripBody.innerHTML = '';
-    for (const run of runs.slice(0, 5)) {
-      const row = el('div', { class: 'workflow-strip-row' });
-      const icon = el('span', { class: 'workflow-strip-icon' });
-      icon.textContent = STATUS_ICON_MAP[run.status] || '○';
-      icon.style.color = STATUS_COLOR_MAP[run.status] || 'inherit';
-      const info = el('div', { class: 'workflow-strip-info' });
-      const name = el('div', { class: 'workflow-strip-name' });
-      name.textContent = run.name.length > 35 ? run.name.slice(0, 35) + '…' : run.name;
-      info.appendChild(name);
-      if (run.status === 'running' && run.progress) {
-        const bar = el('div', { class: 'workflow-strip-progress' });
-        const fill = el('div', { class: 'workflow-strip-progress-fill' });
-        const pct = Math.round((run.progress.current / Math.max(run.progress.total, 1)) * 100);
-        fill.style.width = pct + '%';
-        bar.appendChild(fill);
-        info.appendChild(bar);
-      }
-      const meta = el('div', { class: 'workflow-strip-meta' });
-      if (run.status === 'running' && run.progress) {
-        meta.textContent = 'step ' + run.progress.current + '/' + run.progress.total + ' · ' + run.mode;
-      } else {
-        const ago = run.endTime
-          ? (Date.now() - run.endTime < 60000
-              ? 'just now'
-              : Math.round((Date.now() - run.endTime) / 60000) + 'm ago')
-          : 'just now';
-        const fileStr = run.filesChanged > 0 ? run.filesChanged + ' file' + (run.filesChanged !== 1 ? 's' : '') + ' · ' : '';
-        meta.textContent = fileStr + ago;
-      }
-      info.appendChild(meta);
-      const actions = el('div', { class: 'workflow-strip-actions' });
-      const openBtn = el('button', { class: 'workflow-strip-btn', title: 'Open run' });
-      openBtn.textContent = '↗';
-      openBtn.addEventListener('click', (e) => {
-        e.stopPropagation();
-        vscode.postMessage({ type: 'openWorkflowRun', runId: run.id });
-      });
-      const rerunBtn = el('button', { class: 'workflow-strip-btn', title: 'Re-run' });
-      rerunBtn.textContent = '↺';
-      rerunBtn.addEventListener('click', (e) => {
-        e.stopPropagation();
-        vscode.postMessage({ type: 'rerunWorkflow', runId: run.id });
-      });
-      actions.append(openBtn, rerunBtn);
-      row.append(icon, info, actions);
-      workflowStripBody.appendChild(row);
-    }
-  }
+  const workflowStripHost = el('div', { class: 'workflow-strip-host' });
+  const workflowStrip = window.ChampPanels?.mountWorkflowStripPanel?.(workflowStripHost);
+  if (!workflowStrip) throw new Error('Champ Preact WorkflowStripPanel failed to mount');
 
   // -------------------------------------------------------------------
   // Operational status panel — always visible system truth bar + table
@@ -1105,7 +1015,7 @@
     }
   }
 
-  root.append(header, opStatusPanel, tabBar, actionBar, mcpPanel, activityLogHost, workflowStrip, settingsPanel, messagesWrapper, inputArea);
+  root.append(header, opStatusPanel, tabBar, actionBar, mcpPanel, activityLogHost, workflowStripHost, settingsPanel, messagesWrapper, inputArea);
 
   // -------------------------------------------------------------------
   // Provider status rendering — header indicator + model dropdown
@@ -2104,7 +2014,7 @@
         state.sessionInputTokens = 0;
         state.sessionOutputTokens = 0;
         state.estimatedCostUsd = 0;
-        renderSessionTokenCounter();
+        syncSessionTokenCounter();
         if (msg.messages && msg.messages.length > 0) {
           messagesContainer.innerHTML = '';
           for (const m of msg.messages) {
@@ -2181,19 +2091,19 @@
         sessionChrome.updateSessions(msg.sessions || [], msg.activeSessionId);
         break;
       case 'metricsUpdate':
-        renderMetrics(msg);
+        metricsFooter.update(msg);
         break;
       case 'sessionTokenUsage':
         state.sessionInputTokens = msg.sessionInputTokens || 0;
         state.sessionOutputTokens = msg.sessionOutputTokens || 0;
         state.estimatedCostUsd = msg.estimatedCostUsd || 0;
-        renderSessionTokenCounter();
+        syncSessionTokenCounter();
         break;
       case 'mcpStatus':
         renderMcpPanel(msg.servers || []);
         break;
       case 'workflowHistoryUpdate':
-        renderWorkflowStrip(msg.runs || []);
+        workflowStrip.updateRuns(msg.runs || []);
         break;
       case 'fileEditDiff': {
         const diffCard = el('div', { class: 'edit-diff-card' });
