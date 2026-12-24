@@ -359,3 +359,73 @@ fn tui_onboarding_401_auth_env_ref_never_writes_plaintext_secret() {
     let _ = std::fs::remove_dir_all(&home);
     let _ = std::fs::remove_dir_all(&ws);
 }
+
+#[test]
+fn onboarding_modal_closes_on_outside_click_and_esc_in_all_steps() {
+    use crossterm::event::{MouseButton, MouseEvent, MouseEventKind};
+
+    let ws = temp_dir("dismiss");
+    let mut st = make_tui_state(&ws);
+    let (tx, _rx) = mpsc::channel::<WorkerCmd>();
+    let abort = Arc::new(AtomicBool::new(false));
+    let mut term = Terminal::new(TestBackend::new(100, 30)).unwrap();
+
+    let click = |st: &mut TuiState, col: u16, row: u16| {
+        st.handle_mouse(
+            MouseEvent {
+                kind: MouseEventKind::Down(MouseButton::Left),
+                column: col,
+                row,
+                modifiers: crossterm::event::KeyModifiers::NONE,
+            },
+            &tx,
+            &abort,
+        );
+        st.handle_mouse(
+            MouseEvent {
+                kind: MouseEventKind::Up(MouseButton::Left),
+                column: col,
+                row,
+                modifiers: crossterm::event::KeyModifiers::NONE,
+            },
+            &tx,
+            &abort,
+        );
+    };
+
+    // Open onboarding modal and render so click_regions.modal_rect is populated
+    st.modal = OverlayModal::Onboarding(TuiState::fresh_onboarding_state());
+    term.draw(|f| draw_ui(f, &mut st)).unwrap();
+    let rect = st.click_regions.modal_rect.expect("modal_rect populated");
+
+    // Clicking inside the modal keeps it open
+    click(&mut st, rect.x + 2, rect.y + 2);
+    assert!(matches!(st.modal, OverlayModal::Onboarding(_)));
+
+    // Clicking outside the modal closes it
+    click(&mut st, 0, 0);
+    assert_eq!(st.modal, OverlayModal::None);
+
+    // Esc in EnterAuth closes the modal immediately
+    let mut ob = TuiState::fresh_onboarding_state();
+    ob.step = OnboardingStep::EnterAuth {
+        url: "http://staging-llm.example.com:8000".into(),
+        protocol: "openai-compatible".into(),
+        error: None,
+    };
+    st.modal = OverlayModal::Onboarding(ob);
+    term.draw(|f| draw_ui(f, &mut st)).unwrap();
+    assert!(buffer_text(&term).contains("Plain HTTP endpoint"));
+    st.handle_key(KeyEvent::from(KeyCode::Esc), &tx, &abort);
+    assert_eq!(st.modal, OverlayModal::None);
+
+    // Clicking outside during Saving does NOT dismiss the modal
+    let mut ob_saving = TuiState::fresh_onboarding_state();
+    ob_saving.step = OnboardingStep::Saving;
+    st.modal = OverlayModal::Onboarding(ob_saving);
+    term.draw(|f| draw_ui(f, &mut st)).unwrap();
+    click(&mut st, 0, 0);
+    assert!(matches!(st.modal, OverlayModal::Onboarding(_)));
+
+    let _ = std::fs::remove_dir_all(&ws);
+}

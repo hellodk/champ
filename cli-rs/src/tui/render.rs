@@ -536,10 +536,33 @@ fn record_list_rows(state: &mut TuiState, inner: Rect, total_rows: usize, offset
     }
 }
 
+fn modal_popup_rect(modal: &OverlayModal, compact: bool, area: Rect) -> Option<Rect> {
+    let (px, py) = match modal {
+        OverlayModal::None | OverlayModal::KeybindingsHelp => return None,
+        OverlayModal::ModelPicker { .. } => (if compact { 94 } else { 76 }, 68),
+        OverlayModal::Settings { .. } => (if compact { 90 } else { 60 }, 45),
+        OverlayModal::Sessions { .. } => (if compact { 90 } else { 65 }, 55),
+        OverlayModal::Integrations => (if compact { 90 } else { 72 }, 55),
+        OverlayModal::Plan => (if compact { 92 } else { 70 }, 55),
+        OverlayModal::Details => (if compact { 92 } else { 70 }, 65),
+        OverlayModal::Jobs { .. } => (if compact { 92 } else { 70 }, 55),
+        OverlayModal::Doctor => (if compact { 92 } else { 75 }, 65),
+        OverlayModal::Audit => (if compact { 92 } else { 75 }, 60),
+        OverlayModal::Logs => (if compact { 92 } else { 78 }, 62),
+        OverlayModal::Policy => (if compact { 92 } else { 70 }, 55),
+        OverlayModal::RoutingExplain => (if compact { 92 } else { 70 }, 45),
+        OverlayModal::Onboarding(_) => (if compact { 92 } else { 74 }, 64),
+        OverlayModal::Endpoints(_) => (if compact { 94 } else { 82 }, 64),
+        OverlayModal::ActionPalette { .. } => (if compact { 92 } else { 70 }, 60),
+    };
+    Some(centered_rect(px, py, area))
+}
+
 fn draw_overlay_modal(f: &mut Frame, state: &mut TuiState, compact: bool, area: Rect) {
     let t = state.theme;
     state.click_regions.modal_list_rows.clear();
     let area = state.modal_transition.interpolate_rect(area);
+    state.click_regions.modal_rect = modal_popup_rect(&state.modal, compact, area);
     match &state.modal {
         OverlayModal::None => {}
         OverlayModal::ModelPicker { cursor, filter } => {
@@ -1121,7 +1144,7 @@ fn draw_overlay_modal(f: &mut Frame, state: &mut TuiState, compact: bool, area: 
                             Style::default().fg(t.accent()).add_modifier(Modifier::BOLD),
                         )),
                         Line::from(Span::styled(
-                            "Enter an Ollama or OpenAI-compatible base URL (Enter=Probe, Esc=Close):",
+                            "Enter an Ollama or OpenAI-compatible URL (e.g. 127.0.0.1:11434, Enter=Probe, Esc=Close):",
                             Style::default().fg(t.muted()),
                         )),
                         Line::from(""),
@@ -1223,12 +1246,19 @@ fn draw_overlay_modal(f: &mut Frame, state: &mut TuiState, compact: bool, area: 
                             Style::default().fg(t.accent()).add_modifier(Modifier::BOLD),
                         )),
                         Line::from(Span::styled(
-                            "Enter raw API key (stored in OS Keyring) or env:VAR_NAME (Enter=Verify, Esc=Back):",
+                            "Enter raw API key (stored in OS Keyring) or env:VAR_NAME (Enter=Verify, Esc=Close):",
                             Style::default().fg(t.muted()),
                         )),
                         Line::from(""),
                         Line::from(input_spans),
                     ];
+                    if crate::provider_cmd::is_plain_http_public_url(url) {
+                        lines.push(Line::from(""));
+                        lines.push(Line::from(Span::styled(
+                            "⚠ Plain HTTP endpoint — avoid sending production keys unless over a trusted network/proxy.",
+                            Style::default().fg(t.warn()),
+                        )));
+                    }
                     if let Some(err_msg) = error {
                         lines.push(Line::from(""));
                         lines.push(Line::from(Span::styled(

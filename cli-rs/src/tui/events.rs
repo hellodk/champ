@@ -438,6 +438,17 @@ impl TuiState {
         }
     }
 
+    fn modal_dismissible_on_outside_click(&self) -> bool {
+        match &self.modal {
+            OverlayModal::None => false,
+            OverlayModal::Onboarding(ob) => !matches!(ob.step, OnboardingStep::Saving),
+            OverlayModal::Endpoints(mode) => {
+                !matches!(mode.as_ref(), EndpointModalMode::ConfirmDelete { .. })
+            }
+            _ => true,
+        }
+    }
+
     fn handle_left_click(
         &mut self,
         c: u16,
@@ -449,6 +460,15 @@ impl TuiState {
             return;
         }
         if self.modal != OverlayModal::None {
+            if let Some(modal_rect) = self.click_regions.modal_rect {
+                if !rect_contains(Some(modal_rect), c, r) {
+                    if self.modal_dismissible_on_outside_click() {
+                        self.modal = OverlayModal::None;
+                        self.show_keybindings = false;
+                    }
+                    return;
+                }
+            }
             self.handle_modal_list_click(c, r, cmd_tx);
             return;
         }
@@ -1640,12 +1660,14 @@ impl TuiState {
                         ob.error_banner = None;
                         ob.saved_api_key = None;
                         ob.saved_api_key_env = None;
+                        let display_url = crate::provider_cmd::validate_onboarding_url(&url)
+                            .unwrap_or_else(|_| url.clone());
                         let _ = cmd_tx.send(WorkerCmd::OnboardProbe {
                             url: url.clone(),
                             api_key: None,
                             api_key_env: None,
                         });
-                        ob.step = OnboardingStep::Probing { url };
+                        ob.step = OnboardingStep::Probing { url: display_url };
                     }
                 }
                 _ => {}
@@ -1660,8 +1682,8 @@ impl TuiState {
                 let target_url = url.clone();
                 match key.code {
                     KeyCode::Esc => {
-                        ob.error_banner = None;
-                        ob.step = OnboardingStep::EnterUrl;
+                        self.modal = OverlayModal::None;
+                        return;
                     }
                     KeyCode::Backspace => {
                         let cur = ob.auth_cursor.min(ob.auth_input.len());
