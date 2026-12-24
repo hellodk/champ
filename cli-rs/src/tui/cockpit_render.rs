@@ -149,14 +149,103 @@ pub fn adaptive_context_rail_lines<'a>(state: &TuiState) -> Vec<Line<'a>> {
 struct TranscriptRenderResult {
     lines: Vec<Line<'static>>,
     last_error_action_line_idx: Option<usize>,
+    item_line_ranges: Vec<(usize, usize)>,
+}
+
+pub(crate) struct TranscriptLayout {
+    pub lines: Vec<Line<'static>>,
+    pub last_error_action_line_idx: Option<usize>,
+    pub item_visual_starts: Vec<usize>,
+    pub item_visual_heights: Vec<usize>,
+    pub transcript_visual_total: usize,
+    pub total_visual_lines: usize,
+}
+
+pub(crate) fn compute_transcript_layout(state: &TuiState, width: u16) -> TranscriptLayout {
+    let rendered = transcript_lines(state);
+    let mut item_visual_starts = Vec::with_capacity(rendered.item_line_ranges.len());
+    let mut item_visual_heights = Vec::with_capacity(rendered.item_line_ranges.len());
+    let mut running_row = 0usize;
+
+    for &(start, end) in &rendered.item_line_ranges {
+        let h = wrapped_line_count(&rendered.lines[start..end], width);
+        item_visual_starts.push(running_row);
+        item_visual_heights.push(h);
+        running_row += h;
+    }
+
+    let transcript_visual_total = running_row;
+    let tail_start = rendered
+        .item_line_ranges
+        .last()
+        .map(|&(_, end)| end)
+        .unwrap_or(0);
+    let tail_h = wrapped_line_count(&rendered.lines[tail_start..], width);
+    let total_visual_lines = transcript_visual_total + tail_h;
+
+    TranscriptLayout {
+        lines: rendered.lines,
+        last_error_action_line_idx: rendered.last_error_action_line_idx,
+        item_visual_starts,
+        item_visual_heights,
+        transcript_visual_total,
+        total_visual_lines,
+    }
+}
+
+pub(crate) fn anchor_from_scroll_top(
+    layout: &TranscriptLayout,
+    scroll_top: usize,
+) -> super::state::TranscriptScrollAnchor {
+    if layout.item_visual_starts.is_empty() {
+        return super::state::TranscriptScrollAnchor {
+            item_index: 0,
+            line_offset: scroll_top,
+        };
+    }
+    if scroll_top >= layout.transcript_visual_total {
+        return super::state::TranscriptScrollAnchor {
+            item_index: layout.item_visual_starts.len(),
+            line_offset: scroll_top.saturating_sub(layout.transcript_visual_total),
+        };
+    }
+    let idx = layout
+        .item_visual_starts
+        .partition_point(|&start| start <= scroll_top)
+        .saturating_sub(1);
+    let line_offset = scroll_top.saturating_sub(layout.item_visual_starts[idx]);
+    super::state::TranscriptScrollAnchor {
+        item_index: idx,
+        line_offset,
+    }
+}
+
+pub(crate) fn scroll_top_from_anchor(
+    layout: &TranscriptLayout,
+    anchor: super::state::TranscriptScrollAnchor,
+    max_scroll: usize,
+) -> usize {
+    if anchor.item_index < layout.item_visual_starts.len() {
+        let start = layout.item_visual_starts[anchor.item_index];
+        let height = layout.item_visual_heights[anchor.item_index];
+        let clamped_offset = anchor.line_offset.min(height.saturating_sub(1));
+        start.saturating_add(clamped_offset).min(max_scroll)
+    } else {
+        layout
+            .transcript_visual_total
+            .saturating_add(anchor.line_offset)
+            .min(max_scroll)
+    }
 }
 
 fn transcript_lines(state: &TuiState) -> TranscriptRenderResult {
     let t = state.theme;
     let mut lines: Vec<Line<'static>> = Vec::new();
     let mut last_error_action_line_idx = None;
+    let mut item_line_ranges: Vec<(usize, usize)> = Vec::with_capacity(state.transcript.len());
 
     for item in &state.transcript {
+        let item_start = lines.len();
         let card_bg = match item.kind {
             TranscriptKind::User => t.user_card_bg(),
             _ => t.llm_card_bg(),
@@ -261,6 +350,7 @@ fn transcript_lines(state: &TuiState) -> TranscriptRenderResult {
         }
 
         lines.push(Line::from(""));
+        item_line_ranges.push((item_start, lines.len()));
     }
 
     if state.busy {
@@ -328,6 +418,7 @@ fn transcript_lines(state: &TuiState) -> TranscriptRenderResult {
     TranscriptRenderResult {
         lines,
         last_error_action_line_idx,
+        item_line_ranges,
     }
 }
 
@@ -670,15 +761,47 @@ pub fn draw_v8_layout(f: &mut Frame, state: &mut TuiState) {
             body_area,
         );
     } else {
-        let rendered = transcript_lines(state);
+        state.last_chat_area = Some(chat_area);
         let inner_w = chat_area.width;
         let inner_h = chat_area.height as usize;
-        let total_lines = wrapped_line_count(&rendered.lines, inner_w);
-        let max_scroll = total_lines.saturating_sub(inner_h).min(u16::MAX as usize) as u16;
-        let scroll_top = max_scroll.saturating_sub(state.scroll_from_bottom.min(max_scroll));
+        let layout = compute_transcript_layout(state, inner_w);
+        let max_scroll = layout
+            .total_visual_lines
+            .saturating_sub(inner_h)
+            .min(u16::MAX as usize) as u16;
 
-        if let Some(action_idx) = rendered.last_error_action_line_idx {
-            let rows_before = wrapped_line_count(&rendered.lines[..action_idx], inner_w) as u16;
+        let scroll_top = if state.scroll_from_bottom == 0 || max_scroll == 0 {
+            state.jump_to_bottom();
+            max_scroll
+        } else if let Some(anchor) = state.scroll_anchor.filter(|_| {
+            state.scroll_from_bottom == state.last_synced_scroll_from_bottom
+        }) {
+            let resolved =
+                scroll_top_from_anchor(&layout, anchor, max_scroll as usize) as u16;
+            let new_sfb = max_scroll.saturating_sub(resolved);
+            if new_sfb == 0 {
+                state.jump_to_bottom();
+            } else {
+                state.scroll_from_bottom = new_sfb;
+                state.last_synced_scroll_from_bottom = new_sfb;
+            }
+            resolved
+        } else {
+            let clamped = state.scroll_from_bottom.min(max_scroll);
+            let resolved = max_scroll.saturating_sub(clamped);
+            let new_sfb = max_scroll.saturating_sub(resolved);
+            if new_sfb == 0 {
+                state.jump_to_bottom();
+            } else {
+                state.scroll_from_bottom = new_sfb;
+                state.last_synced_scroll_from_bottom = new_sfb;
+                state.scroll_anchor = Some(anchor_from_scroll_top(&layout, resolved as usize));
+            }
+            resolved
+        };
+
+        if let Some(action_idx) = layout.last_error_action_line_idx {
+            let rows_before = wrapped_line_count(&layout.lines[..action_idx], inner_w) as u16;
             if rows_before >= scroll_top {
                 let rel_y = rows_before - scroll_top;
                 if rel_y < chat_area.height {
@@ -693,11 +816,39 @@ pub fn draw_v8_layout(f: &mut Frame, state: &mut TuiState) {
             }
         }
 
-        let transcript = Paragraph::new(rendered.lines)
+        let transcript = Paragraph::new(layout.lines)
             .wrap(Wrap { trim: false })
             .scroll((scroll_top, 0))
             .style(Style::default().bg(t.bg()).fg(t.fg()));
         f.render_widget(transcript, chat_area);
+
+        if state.scroll_from_bottom > 0
+            && state.unseen_new_items > 0
+            && chat_area.height >= 2
+            && chat_area.width >= 16
+        {
+            let label = if state.unseen_new_items == 1 {
+                " ↓ 1 new message (End) ".to_string()
+            } else {
+                format!(" ↓ {} new messages (End) ", state.unseen_new_items)
+            };
+            let pill_w = (label.chars().count() as u16).min(chat_area.width);
+            let pill_x = chat_area.x + chat_area.width.saturating_sub(pill_w + 1);
+            let pill_y = chat_area.y + chat_area.height.saturating_sub(1);
+            let pill_rect = Rect::new(pill_x, pill_y, pill_w, 1);
+            state.click_regions.jump_to_latest_btn = Some(pill_rect);
+            f.render_widget(Clear, pill_rect);
+            f.render_widget(
+                Paragraph::new(Line::from(Span::styled(
+                    label,
+                    Style::default()
+                        .fg(t.bg())
+                        .bg(t.accent())
+                        .add_modifier(Modifier::BOLD),
+                ))),
+                pill_rect,
+            );
+        }
     }
 
     if let Some(ra) = rail_area {
