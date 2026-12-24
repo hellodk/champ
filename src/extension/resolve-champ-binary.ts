@@ -8,9 +8,38 @@ import { promisify } from "node:util";
 
 const execFileAsync = promisify(execFile);
 
+/** Rust target triple for the running VS Code / Node host (VSIX E.1 layout). */
+export function hostTargetTriple(): string | undefined {
+  const { platform, arch } = process;
+  if (platform === "linux" && arch === "x64") {
+    return "x86_64-unknown-linux-gnu";
+  }
+  if (platform === "darwin" && arch === "arm64") {
+    return "aarch64-apple-darwin";
+  }
+  if (platform === "darwin" && arch === "x64") {
+    return "x86_64-apple-darwin";
+  }
+  if (platform === "win32" && (arch === "x64" || arch === "ia32")) {
+    return "x86_64-pc-windows-msvc";
+  }
+  return undefined;
+}
+
 export function resolveChampBinary(extensionRoot: string): string | undefined {
   const override = process.env.CHAMP_BIN?.trim();
   if (override && fs.existsSync(override)) return override;
+
+  const triple = hostTargetTriple();
+  if (triple) {
+    const windows = triple.endsWith("-msvc");
+    const staged = path.join(
+      extensionRoot,
+      "bin",
+      windows ? `champ-${triple}.exe` : `champ-${triple}`,
+    );
+    if (fs.existsSync(staged)) return staged;
+  }
 
   const name = process.platform === "win32" ? "champ.exe" : "champ";
   const candidates = [

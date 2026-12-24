@@ -23,7 +23,52 @@ export class RpcAgentAdapter implements ChatAgentHost {
   private statusListeners = new Set<AgentStatusListener>();
   private busy = false;
 
+  private sessionId: string | null = null;
+
   constructor(private readonly rpc: ChampRpcProcess) {}
+
+  /** Hydrate adapter metadata from RPC after `ChampRpcProcess.connect()`. */
+  async syncFromRpc(): Promise<void> {
+    const state = await this.rpc.getClient().getState();
+    if (typeof state.sessionId === "string" && state.sessionId.length > 0) {
+      this.sessionId = state.sessionId;
+    }
+    const mode = typeof state.mode === "string" ? state.mode : null;
+    if (mode === "ask" || mode === "agent") {
+      this.mode = mode === "ask" ? "ask" : "agent";
+    }
+    const session = await this.rpc
+      .getClient()
+      .getSession()
+      .catch(() => undefined);
+    if (session) {
+      this.applySessionTranscript(session.transcript);
+    }
+  }
+
+  private applySessionTranscript(raw: unknown): void {
+    if (!Array.isArray(raw)) return;
+    const rows: LLMMessage[] = [];
+    for (const row of raw) {
+      if (typeof row !== "object" || row === null) continue;
+      const role = (row as { role?: string }).role;
+      const content = (row as { content?: string }).content;
+      if (
+        (role === "user" || role === "assistant") &&
+        typeof content === "string" &&
+        content.trim().length > 0
+      ) {
+        rows.push({ role, content });
+      }
+    }
+    if (rows.length > 0) {
+      this.history = rows;
+    }
+  }
+
+  getSessionId(): string | null {
+    return this.sessionId;
+  }
 
   getMode(): AgentMode {
     return this.mode;

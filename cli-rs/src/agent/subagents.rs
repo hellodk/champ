@@ -14,7 +14,9 @@ use serde::Serialize;
 use serde_json::{json, Value};
 
 use super::llm::{self, LlmEndpoint};
+use super::runtime_lifecycle::{RuntimeLifecycle, TerminalStatus};
 use super::{AgentRuntimeContext, TurnHooks};
+use crate::cancel::CancelHandle;
 
 pub const MAX_SUBAGENT_DEPTH: u8 = 3;
 
@@ -73,8 +75,52 @@ pub fn run_subagent<'a>(
     auto_approve: bool,
     abort: Option<Arc<AtomicBool>>,
 ) -> Pin<Box<dyn Future<Output = Result<SubagentOutcome, String>> + Send + 'a>> {
+    let parent_cancel = abort.map(|flag| CancelHandle::from_legacy(Some(flag)));
+    run_subagent_with_cancel(
+        workspace,
+        parent_ep,
+        req,
+        parent_read_only,
+        auto_approve,
+        parent_cancel,
+    )
+}
+
+/// Run an isolated subagent with structured parent→child [`CancelHandle`] propagation
+/// and [`RuntimeLifecycle`] ownership.
+///
+/// Subagents intentionally isolate `session_id`, conversation messages, pending edits,
+/// plan items, background job ownership, and pending approval slots from the parent.
+pub fn run_subagent_with_cancel<'a>(
+    workspace: &'a Path,
+    parent_ep: &'a LlmEndpoint,
+    req: SubagentRequest,
+    parent_read_only: bool,
+    auto_approve: bool,
+    parent_cancel: Option<CancelHandle>,
+) -> Pin<Box<dyn Future<Output = Result<SubagentOutcome, String>> + Send + 'a>> {
+    let lifecycle = RuntimeLifecycle::for_subagent(parent_cancel);
+    run_subagent_with_lifecycle(
+        workspace,
+        parent_ep,
+        req,
+        parent_read_only,
+        auto_approve,
+        lifecycle,
+    )
+}
+
+pub fn run_subagent_with_lifecycle<'a>(
+    workspace: &'a Path,
+    parent_ep: &'a LlmEndpoint,
+    req: SubagentRequest,
+    parent_read_only: bool,
+    auto_approve: bool,
+    lifecycle: Arc<RuntimeLifecycle>,
+) -> Pin<Box<dyn Future<Output = Result<SubagentOutcome, String>> + Send + 'a>> {
     Box::pin(async move {
         if req.depth >= MAX_SUBAGENT_DEPTH {
+            lifecycle.close();
             return Err(format!(
                 "max subagent depth ({MAX_SUBAGENT_DEPTH}) reached for role {}",
                 req.role
@@ -83,6 +129,7 @@ pub fn run_subagent<'a>(
         let layers = match crate::policy_cmd::load_policy_layers_struct(workspace, None) {
             Ok(l) => l.with_session_rules(&req.session_policy_rules),
             Err(e) => {
+                lifecycle.close();
                 let reason = format!("subagent policy load failed (fail-closed): {e}");
                 crate::audit_log::record_tool(
                     workspace,
@@ -96,6 +143,7 @@ pub fn run_subagent<'a>(
         };
         let policy = crate::policy_cmd::evaluate_one(&layers, "subagent", &req.role, false, true);
         if policy.decision != "ALLOW" {
+            lifecycle.close();
             let reason = if policy.reason.is_empty() {
                 format!("subagent '{}' denied by policy", req.role)
             } else {
@@ -111,10 +159,33 @@ pub fn run_subagent<'a>(
             return Err(reason);
         }
 
-        let ep = if let Some(ref m) = req.model {
-            llm::switch_endpoint_model(parent_ep, m)?
-        } else {
-            parent_ep.clone()
+        let ep = match req.model.as_deref() {
+            Some(m) => match llm::switch_endpoint_model(parent_ep, m) {
+                Ok(switched) => switched,
+                Err(e) => {
+                    lifecycle.close();
+                    return Err(e);
+                }
+            },
+            None => parent_ep.clone(),
+        };
+
+        if lifecycle.is_cancelled() || lifecycle.is_closed() {
+            lifecycle.close();
+            return Ok(SubagentOutcome {
+                role: req.role,
+                model: ep.model,
+                status: TerminalStatus::Cancelled.as_str().to_string(),
+                output: String::new(),
+            });
+        }
+
+        let turn = match lifecycle.begin_turn() {
+            Ok(guard) => guard,
+            Err(e) => {
+                lifecycle.close();
+                return Err(format!("subagent lifecycle error: {e}"));
+            }
         };
 
         let child_read_only = parent_read_only || req.read_only;
@@ -126,12 +197,15 @@ pub fn run_subagent<'a>(
             .await
             .with_subagent_depth(req.depth + 1)
             .with_system_prompt(system_prompt);
+        // Subagents intentionally isolate session_id from the parent.
+        ctx.session_id = None;
         ctx.session_policy_rules = req.session_policy_rules;
         ctx.allowed_tools = req.allowed_tools;
         ctx.allowed_write_paths = req.allowed_write_paths;
         ctx.ssh_target = req.ssh_target;
         let mut hooks = TurnHooks {
-            abort,
+            abort: Some(turn.abort_flag()),
+            cancel: Some(turn.cancel_handle()),
             ..TurnHooks::default()
         };
         let mut jsonl = None;
@@ -148,8 +222,10 @@ pub fn run_subagent<'a>(
         .await;
         ctx.shutdown().await;
 
-        match res {
+        let out = match res {
             Ok((output, status)) => {
+                let terminal = TerminalStatus::from_loop_status(status, turn.is_cancelled());
+                let effective = turn.finish(terminal);
                 crate::audit_log::record_tool(
                     workspace,
                     "subagent",
@@ -160,11 +236,17 @@ pub fn run_subagent<'a>(
                 Ok(SubagentOutcome {
                     role: req.role,
                     model: ep.model,
-                    status: status.to_string(),
+                    status: effective.as_str().to_string(),
                     output,
                 })
             }
             Err(e) => {
+                let terminal = if turn.is_cancelled() {
+                    TerminalStatus::Cancelled
+                } else {
+                    TerminalStatus::Failed
+                };
+                let _ = turn.finish(terminal);
                 crate::audit_log::record_tool(
                     workspace,
                     "subagent",
@@ -174,7 +256,9 @@ pub fn run_subagent<'a>(
                 );
                 Err(e)
             }
-        }
+        };
+        lifecycle.close();
+        out
     })
 }
 
@@ -295,6 +379,99 @@ mod tests {
         .await
         .unwrap_err();
         assert!(err.contains("fail-closed"));
+
+        if let Some(v) = prev_home {
+            std::env::set_var("CHAMP_HOME", v);
+        } else {
+            std::env::remove_var("CHAMP_HOME");
+        }
+        let _ = fs::remove_dir_all(&ws);
+    }
+
+    #[tokio::test]
+    async fn subagent_inherits_parent_cancellation_and_isolates_session_and_shutdown() {
+        let _guard = crate::security::TEST_ENV_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let ws = std::env::temp_dir().join(format!("champ-sub-cancel-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&ws);
+        let home = ws.join(".home");
+        fs::create_dir_all(home.join(".champ")).unwrap();
+        let prev_home = std::env::var("CHAMP_HOME").ok();
+        std::env::set_var("CHAMP_HOME", &home);
+
+        let ep = LlmEndpoint {
+            id: "mock".into(),
+            name: "Mock".into(),
+            kind: super::llm::ProviderKind::Ollama,
+            base_url: "http://127.0.0.1:9".into(),
+            model: "llama3.2".into(),
+            api_key: None,
+            capabilities: super::llm::detect_capabilities(
+                super::llm::ProviderKind::Ollama,
+                "llama3.2",
+                None,
+            ),
+        };
+
+        let parent = RuntimeLifecycle::new(
+            crate::agent::runtime_lifecycle::InterfaceKind::Rpc,
+            Some("parent-session-123".into()),
+        );
+        let parent_turn = parent.begin_turn().unwrap();
+        let child = parent.spawn_child(
+            crate::agent::runtime_lifecycle::InterfaceKind::Subagent,
+            Some("should-be-ignored".into()),
+        );
+        assert_eq!(child.session_id(), None, "subagent must isolate session_id");
+
+        // Cancel parent before child executes -> child resolves immediately as cancelled and closes
+        assert!(parent.cancel());
+        assert!(child.is_cancelled());
+
+        let outcome = run_subagent_with_lifecycle(
+            &ws,
+            &ep,
+            SubagentRequest {
+                role: "Reviewer".into(),
+                task: "inspect".into(),
+                read_only: true,
+                max_iterations: 2,
+                model: None,
+                depth: 0,
+                session_policy_rules: Vec::new(),
+                allowed_tools: None,
+                allowed_write_paths: None,
+                ssh_target: None,
+            },
+            false,
+            true,
+            Arc::clone(&child),
+        )
+        .await
+        .expect("pre-cancelled subagent returns cancelled outcome");
+        assert_eq!(outcome.status, "cancelled");
+        assert!(child.is_closed(), "child lifecycle must close on shutdown");
+        assert!(!child.is_busy(), "child must not leave stale busy state");
+        assert_eq!(child.last_terminal_status(), Some(TerminalStatus::Closed));
+        assert_eq!(
+            parent_turn.finish(TerminalStatus::Completed),
+            TerminalStatus::Cancelled
+        );
+
+        // Cancelling a child does NOT cancel the parent or prevent parent reuse
+        let parent_turn_2 = parent.begin_turn().unwrap();
+        let child_2 = parent.spawn_child(
+            crate::agent::runtime_lifecycle::InterfaceKind::Subagent,
+            None,
+        );
+        child_2.cancel();
+        assert!(child_2.is_cancelled());
+        assert!(!parent.is_cancelled());
+        assert_eq!(
+            parent_turn_2.finish(TerminalStatus::Completed),
+            TerminalStatus::Completed
+        );
 
         if let Some(v) = prev_home {
             std::env::set_var("CHAMP_HOME", v);

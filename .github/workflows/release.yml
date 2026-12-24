@@ -354,7 +354,12 @@ jobs:
 
       - name: Build VSIX and CLI tarball
         if: steps.publish_skip.outputs.skip != 'true'
+        env:
+          NEXT: ${{ steps.version.outputs.version }}
         run: |
+          set -euo pipefail
+          chmod +x scripts/stage-vsix-champ-binaries.sh
+          bash scripts/stage-vsix-champ-binaries.sh "$NEXT"
           pnpm run compile
           pnpm exec vsce package --no-dependencies
           pnpm pack --pack-destination .
@@ -379,6 +384,7 @@ jobs:
           rm -rf "$tgz_verify_dir"
           unzip -l "$VSIX" | grep -q "extension/package.json"
           unzip -l "$VSIX" | grep -q "extension/dist/extension.js"
+          unzip -l "$VSIX" | grep -q "extension/bin/champ-x86_64-unknown-linux-gnu"
 
       - name: Sign CLI and Rust checksums
         if: steps.publish_skip.outputs.skip != 'true'

@@ -48,7 +48,7 @@ export async function createRustChatAgentIfEnabled(
   if (!binary) {
     return {
       error:
-        "champ.experimental.rustAgent is on but no native champ binary was found (set CHAMP_BIN or build cli-rs/target/release/champ).",
+        "champ.experimental.rustAgent is on but no native champ binary was found (reinstall the VSIX, set CHAMP_BIN, or build cli-rs/target/release/champ).",
     };
   }
 
@@ -79,5 +79,7 @@ export async function createRustChatAgentIfEnabled(
     return { error: `champ --rpc failed to start: ${message}` };
   }
 
-  return { agent: new RpcAgentAdapter(rpc), process: rpc };
+  const agent = new RpcAgentAdapter(rpc);
+  await agent.syncFromRpc();
+  return { agent, process: rpc };
 }

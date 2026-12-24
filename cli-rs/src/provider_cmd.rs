@@ -1417,7 +1417,7 @@ pub struct ProbeCandidateResult {
     pub error: Option<String>,
 }
 
-pub fn validate_onboarding_url(raw: &str) -> Result<String, String> {
+pub fn onboarding_url_candidates(raw: &str) -> Result<Vec<String>, String> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
         return Err("endpoint URL cannot be empty".into());
@@ -1434,24 +1434,29 @@ pub fn validate_onboarding_url(raw: &str) -> Result<String, String> {
                 false
             }
         });
-    let normalized = if has_explicit_scheme {
-        trimmed.to_string()
+    let candidates = if has_explicit_scheme {
+        vec![trimmed.to_string()]
     } else {
-        let candidate = format!("http://{trimmed}");
-        let probe =
-            reqwest::Url::parse(&candidate).map_err(|_| "invalid endpoint URL".to_string())?;
+        let http_candidate = format!("http://{trimmed}");
+        let probe = reqwest::Url::parse(&http_candidate)
+            .map_err(|_| "invalid endpoint URL".to_string())?;
         let probe_host = probe
             .host_str()
             .ok_or_else(|| "endpoint URL missing host".to_string())?
             .to_ascii_lowercase();
-        let use_https = probe.port() == Some(443) || !is_private_or_loopback_host(&probe_host);
-        if use_https {
-            format!("https://{trimmed}")
+        let https_candidate = format!("https://{trimmed}");
+        if is_private_or_loopback_host(&probe_host) {
+            if matches!(probe.port(), Some(443 | 8443)) {
+                vec![https_candidate, http_candidate]
+            } else {
+                vec![http_candidate, https_candidate]
+            }
         } else {
-            candidate
+            vec![https_candidate]
         }
     };
-    let parsed = reqwest::Url::parse(&normalized).map_err(|_| "invalid endpoint URL".to_string())?;
+    let parsed =
+        reqwest::Url::parse(&candidates[0]).map_err(|_| "invalid endpoint URL".to_string())?;
     let scheme = parsed.scheme();
     if scheme != "http" && scheme != "https" {
         return Err("endpoint URL must use http or https".into());
@@ -1481,10 +1486,29 @@ pub fn validate_onboarding_url(raw: &str) -> Result<String, String> {
     {
         return Err("metadata, unspecified, and link-local addresses are not allowed".into());
     }
-    if scheme == "http" && !is_private_or_loopback_host(&host) {
-        return Err("plain HTTP is only allowed for localhost, loopback, and LAN hosts".into());
+    Ok(candidates)
+}
+
+pub fn validate_onboarding_url(raw: &str) -> Result<String, String> {
+    let mut candidates = onboarding_url_candidates(raw)?;
+    Ok(candidates.remove(0))
+}
+
+pub fn is_plain_http_public_url(url: &str) -> bool {
+    let Ok(parsed) = reqwest::Url::parse(url.trim()) else {
+        return false;
+    };
+    if parsed.scheme() != "http" {
+        return false;
     }
-    Ok(normalized)
+    parsed
+        .host_str()
+        .is_some_and(|h| !is_private_or_loopback_host(h))
+}
+
+fn is_cgnat_v4(v4: std::net::Ipv4Addr) -> bool {
+    let octets = v4.octets();
+    octets[0] == 100 && (octets[1] & 0xc0) == 0x40
 }
 
 fn is_private_or_loopback_host(host: &str) -> bool {
@@ -1493,20 +1517,25 @@ fn is_private_or_loopback_host(host: &str) -> bool {
         .to_ascii_lowercase();
     if let Ok(ip) = clean.parse::<std::net::IpAddr>() {
         return match ip {
-            std::net::IpAddr::V4(v4) => v4.is_loopback() || v4.is_private(),
+            std::net::IpAddr::V4(v4) => v4.is_loopback() || v4.is_private() || is_cgnat_v4(v4),
             std::net::IpAddr::V6(v6) => {
                 if let Some(v4) = v6.to_ipv4_mapped() {
-                    v4.is_loopback() || v4.is_private()
+                    v4.is_loopback() || v4.is_private() || is_cgnat_v4(v4)
                 } else {
-                    v6.is_loopback()
+                    v6.is_loopback() || (v6.segments()[0] & 0xfe00) == 0xfc00
                 }
             }
         };
     }
     clean == "localhost"
+        || !clean.contains('.')
         || clean.ends_with(".localhost")
         || clean.ends_with(".local")
         || clean.ends_with(".lan")
+        || clean.ends_with(".internal")
+        || clean.ends_with(".svc")
+        || clean.ends_with(".cluster.local")
+        || clean.ends_with(".home")
 }
 
 fn probe_order_for_url(url: &str, explicit_provider: Option<&str>) -> Vec<&'static str> {
@@ -1583,6 +1612,50 @@ pub fn probe_endpoint_smart(
         auth_required: saw_auth,
         error: Some(errors.join("; ")),
     }
+}
+
+pub fn probe_onboarding_url(
+    raw: &str,
+    explicit_provider: Option<&str>,
+    secret: Option<&str>,
+) -> Result<(String, ProbeCandidateResult), String> {
+    let candidates = onboarding_url_candidates(raw)?;
+    let trimmed = raw.trim();
+    let omitted_scheme = !trimmed.contains("://");
+    let mut first_error: Option<ProbeCandidateResult> = None;
+
+    for candidate in &candidates {
+        let probe = probe_endpoint_smart(candidate, explicit_provider, secret);
+        if !probe.models.is_empty() || probe.auth_required {
+            return Ok((candidate.clone(), probe));
+        }
+        if first_error.is_none() {
+            first_error = Some(probe);
+        }
+    }
+
+    let primary = candidates[0].clone();
+    let mut result = first_error.unwrap_or(ProbeCandidateResult {
+        protocol: "openai-compatible",
+        models: Vec::new(),
+        auth_required: false,
+        error: Some("no models discovered".into()),
+    });
+    if primary.starts_with("https://") {
+        let base_err = result
+            .error
+            .unwrap_or_else(|| "no models discovered".into());
+        let hint = if omitted_scheme && candidates.len() == 1 {
+            format!(
+                "{base_err} (if this is a plain-HTTP test endpoint, enter http://{trimmed} explicitly)"
+            )
+        } else {
+            let http_alt = primary.replacen("https://", "http://", 1);
+            format!("{base_err} (if this server uses plain HTTP, try {http_alt})")
+        };
+        result.error = Some(hint);
+    }
+    Ok((primary, result))
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1756,11 +1829,6 @@ pub fn onboard_endpoint_flow(
     mut reader: Option<&mut dyn BufRead>,
     mut writer: Option<&mut dyn Write>,
 ) -> (i32, String, String) {
-    let base_url = match validate_onboarding_url(url) {
-        Ok(u) => u,
-        Err(e) => return (2, String::new(), format!("champ: {e}\n")),
-    };
-
     let ep_id = format!("ep_{}", crate::security::random_hex(4));
     let mut active_env_name = api_key_env
         .map(str::trim)
@@ -1778,7 +1846,10 @@ pub fn onboard_endpoint_flow(
             .filter(|s| !s.trim().is_empty())
     });
 
-    let mut probe = probe_endpoint_smart(&base_url, explicit_provider, initial_secret.as_deref());
+    let (base_url, mut probe) = match probe_onboarding_url(url, explicit_provider, initial_secret.as_deref()) {
+        Ok(res) => res,
+        Err(e) => return (2, String::new(), format!("champ: {e}\n")),
+    };
     let mut warnings = String::new();
 
     if probe.auth_required && initial_secret.is_none() {
@@ -2818,42 +2889,68 @@ mod tests {
     }
 
     #[test]
-    fn validate_onboarding_url_rejects_ipv6_mapped_link_local_and_public_http() {
+    fn validate_onboarding_url_rejects_disallowed_targets_and_allows_explicit_http_testing_urls() {
         assert!(validate_onboarding_url("http://[::ffff:a9fe:a9fe]/v1").is_err());
         assert!(validate_onboarding_url("http://169.254.169.254/latest").is_err());
-        assert!(validate_onboarding_url("http://8.8.8.8/v1").is_err());
-        assert!(validate_onboarding_url("http://[2001:4860:4860::8888]/v1").is_err());
+        assert!(validate_onboarding_url("http://metadata.google.internal/v1").is_err());
+        assert!(validate_onboarding_url("http://0.0.0.0:11434").is_err());
         assert!(validate_onboarding_url("http://127.0.0.1:11434").is_ok());
         assert!(validate_onboarding_url("http://[::1]:11434").is_ok());
         assert!(validate_onboarding_url("http://192.168.1.50:11434").is_ok());
+        assert!(validate_onboarding_url("http://staging-llm.example.com:8000").is_ok());
         assert!(validate_onboarding_url("https://api.openai.com/v1").is_ok());
+        assert!(is_plain_http_public_url("http://staging-llm.example.com:8000"));
+        assert!(!is_plain_http_public_url("http://127.0.0.1:11434"));
+        assert!(!is_plain_http_public_url("http://gpu-box:11434"));
+        assert!(!is_plain_http_public_url("http://100.64.1.10:11434"));
+        assert!(!is_plain_http_public_url("https://api.openai.com/v1"));
     }
 
     #[test]
     fn validate_onboarding_url_auto_prepends_scheme_when_missing() {
         assert_eq!(
+            onboarding_url_candidates("127.0.0.1:11434").unwrap(),
+            vec!["http://127.0.0.1:11434", "https://127.0.0.1:11434"]
+        );
+        assert_eq!(
+            onboarding_url_candidates("localhost:11434").unwrap(),
+            vec!["http://localhost:11434", "https://localhost:11434"]
+        );
+        assert_eq!(
+            onboarding_url_candidates("[::1]:11434").unwrap(),
+            vec!["http://[::1]:11434", "https://[::1]:11434"]
+        );
+        assert_eq!(
+            onboarding_url_candidates("192.168.1.50:11434").unwrap(),
+            vec!["http://192.168.1.50:11434", "https://192.168.1.50:11434"]
+        );
+        assert_eq!(
+            onboarding_url_candidates("100.64.1.10:11434").unwrap(),
+            vec!["http://100.64.1.10:11434", "https://100.64.1.10:11434"]
+        );
+        assert_eq!(
+            onboarding_url_candidates("gpu-box:11434").unwrap(),
+            vec!["http://gpu-box:11434", "https://gpu-box:11434"]
+        );
+        assert_eq!(
+            onboarding_url_candidates("ollama.prod.svc:11434").unwrap(),
+            vec!["http://ollama.prod.svc:11434", "https://ollama.prod.svc:11434"]
+        );
+        assert_eq!(
+            onboarding_url_candidates("192.168.1.50:443/v1").unwrap(),
+            vec!["https://192.168.1.50:443/v1", "http://192.168.1.50:443/v1"]
+        );
+        assert_eq!(
+            onboarding_url_candidates("192.168.1.50:8443/v1").unwrap(),
+            vec!["https://192.168.1.50:8443/v1", "http://192.168.1.50:8443/v1"]
+        );
+        assert_eq!(
+            onboarding_url_candidates("api.openai.com/v1").unwrap(),
+            vec!["https://api.openai.com/v1"]
+        );
+        assert_eq!(
             validate_onboarding_url("127.0.0.1:11434").unwrap(),
             "http://127.0.0.1:11434"
-        );
-        assert_eq!(
-            validate_onboarding_url("localhost:11434").unwrap(),
-            "http://localhost:11434"
-        );
-        assert_eq!(
-            validate_onboarding_url("[::1]:11434").unwrap(),
-            "http://[::1]:11434"
-        );
-        assert_eq!(
-            validate_onboarding_url("192.168.1.50:11434").unwrap(),
-            "http://192.168.1.50:11434"
-        );
-        assert_eq!(
-            validate_onboarding_url("192.168.1.50:443/v1").unwrap(),
-            "https://192.168.1.50:443/v1"
-        );
-        assert_eq!(
-            validate_onboarding_url("api.openai.com/v1").unwrap(),
-            "https://api.openai.com/v1"
         );
         assert!(validate_onboarding_url("ftp://127.0.0.1:11434").is_err());
         assert!(validate_onboarding_url("169.254.169.254/latest").is_err());
