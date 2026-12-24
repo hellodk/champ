@@ -12,15 +12,9 @@ This repo is moving to **GitFlow-lite**: day-to-day work merges into **`develop`
 
 **Agents:** open PRs with **base = `develop`**, never commit directly to `develop` or `master`.
 
-Until `develop` exists on the remote, create it once from `master` and set default branch / protection:
+Remote **`develop`** exists (created from `master`; default branch is **`develop`**). New PRs should target `develop` automatically.
 
-```bash
-git fetch origin
-git checkout master && git pull
-git checkout -b develop && git push -u origin develop
-```
-
-Then in GitHub: **Settings → Branches** — require PR + status checks on **`develop`** (not every check on every topic push).
+Maintain in GitHub **Settings → Branches**: require PR + status checks on **`develop`** (exclude optional `macOS validation` from required unless policy changes).
 
 ## CI philosophy (avoid “build everything on every push”)
 
