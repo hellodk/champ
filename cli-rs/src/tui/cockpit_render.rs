@@ -8,7 +8,10 @@ use ratatui::Frame;
 
 use super::render::wrapped_line_count;
 use super::state::{
-    job_rows, tail_chars, truncate_chars, ActiveInspector, OverlayModal, TranscriptKind, TuiState,
+    format_lsp_cockpit_badge, format_lsp_rail_diag_label, job_rows, sanitize_lsp_diagnostic_text,
+    tail_chars, truncate_chars, ActiveInspector, LspDiagnosticSeverity, LspDiagnosticsStatus,
+    OverlayModal, TranscriptKind, TuiState, MAX_LSP_DIAGNOSTICS_RENDERED,
+    MAX_LSP_DIAGNOSTIC_MSG_CHARS, MAX_LSP_INSPECTOR_BYTES,
 };
 
 pub fn format_terminal_title() -> String {
@@ -84,6 +87,24 @@ pub fn adaptive_context_rail_rows<'a>(
             } else {
                 t.fg()
             }),
+        ),
+    ]));
+
+    let diag_label = format_lsp_rail_diag_label(&state.lsp_diagnostics);
+    let diag_color = match &state.lsp_diagnostics.status {
+        LspDiagnosticsStatus::ServerError { .. } => t.err(),
+        LspDiagnosticsStatus::Stale => t.warn(),
+        LspDiagnosticsStatus::Ready if state.lsp_diagnostics.error_count() > 0 => t.err(),
+        LspDiagnosticsStatus::Ready if state.lsp_diagnostics.warning_count() > 0 => t.warn(),
+        LspDiagnosticsStatus::Loading => t.muted(),
+        LspDiagnosticsStatus::Empty | LspDiagnosticsStatus::Ready => t.ok(),
+    };
+    row_map.push((lines.len(), ActiveInspector::Lsp));
+    lines.push(Line::from(vec![
+        Span::styled("Diags  ", Style::default().fg(t.muted())),
+        Span::styled(
+            truncate_chars(&format!("{diag_label} ▸"), 21),
+            Style::default().fg(diag_color),
         ),
     ]));
 
@@ -483,15 +504,18 @@ fn composer_top_render(state: &TuiState, compact: bool) -> ComposerTopRender {
     } else {
         format!("{}/{clean_model}", state.provider_label)
     };
+    let diag_badge = format_lsp_cockpit_badge(&state.lsp_diagnostics);
     let left_prefix = if compact {
-        truncate_chars(&format!("{left_ws} | "), 22)
+        let max_ws = if diag_badge.is_some() { 14 } else { 22 };
+        truncate_chars(&format!("{left_ws} | "), max_ws)
     } else if !state.queued_prompts.is_empty() {
         format!("{} | ", truncate_chars(&left_ws, 24))
     } else {
         format!("{left_ws} | ")
     };
     let model_shown = if compact {
-        truncate_chars(&model_text, 18)
+        let max_model = if diag_badge.is_some() { 14 } else { 18 };
+        truncate_chars(&model_text, max_model)
     } else if !state.queued_prompts.is_empty() {
         truncate_chars(&model_text, 20)
     } else {
@@ -530,6 +554,10 @@ fn composer_top_render(state: &TuiState, compact: bool) -> ComposerTopRender {
     let sep_mid = "  ";
     let sep_pipe = " | ";
 
+    let diag_prefix_w = diag_badge
+        .as_ref()
+        .map(|badge| Span::raw(badge.as_str()).width().saturating_add(3) as u16)
+        .unwrap_or_default();
     let ws_w = Span::raw(&left_prefix).width() as u16;
     let model_w = Span::raw(&model_shown).width() as u16;
     let sep_mid_w = sep_mid.len() as u16;
@@ -537,11 +565,28 @@ fn composer_top_render(state: &TuiState, compact: bool) -> ComposerTopRender {
     let sep_pipe_w = sep_pipe.len() as u16;
     let mode_w = Span::raw(&mode_text).width() as u16;
 
-    let model_start = ws_w;
+    let model_start = diag_prefix_w + ws_w;
     let health_start = model_start + model_w + sep_mid_w;
     let mode_start = health_start + health_w + sep_pipe_w;
 
-    let mut spans = vec![
+    let mut spans = Vec::new();
+    if let Some(diag_badge) = &diag_badge {
+        let badge_color = match &state.lsp_diagnostics.status {
+            LspDiagnosticsStatus::ServerError { .. } => t.err(),
+            LspDiagnosticsStatus::Stale => t.warn(),
+            _ if state.lsp_diagnostics.error_count() > 0 => t.err(),
+            _ if state.lsp_diagnostics.warning_count() > 0 => t.warn(),
+            _ => t.accent(),
+        };
+        spans.push(Span::styled(
+            diag_badge.clone(),
+            Style::default()
+                .fg(badge_color)
+                .add_modifier(Modifier::BOLD),
+        ));
+        spans.push(Span::styled(" | ", Style::default().fg(t.muted())));
+    }
+    spans.extend([
         Span::styled(left_prefix, Style::default().fg(t.muted())),
         Span::styled(
             model_shown,
@@ -554,7 +599,7 @@ fn composer_top_render(state: &TuiState, compact: bool) -> ComposerTopRender {
         Span::styled(sep_pipe, Style::default().fg(t.muted())),
         Span::styled(mode_text, Style::default().fg(mode_color)),
         Span::styled(ctx_text, Style::default().fg(t.muted())),
-    ];
+    ]);
     if !state.queued_prompts.is_empty() {
         spans.push(Span::styled(
             format!(" | queued: {}", state.queued_prompts.len()),
@@ -710,56 +755,59 @@ pub fn draw_v8_layout(f: &mut Frame, state: &mut TuiState) {
             height: chat_area.height.saturating_sub(header_h),
             ..chat_area
         };
-        let body = match state.active_inspector {
-            ActiveInspector::Jobs => {
-                let rows = job_rows(&state.workspace);
-                if rows.is_empty() {
-                    "(no background jobs)".into()
-                } else {
-                    rows.join("\n")
+        if state.active_inspector == ActiveInspector::Lsp {
+            let lines = lsp_inspector_lines(state);
+            f.render_widget(
+                Paragraph::new(lines)
+                    .wrap(Wrap { trim: false })
+                    .style(Style::default().bg(t.bg()).fg(t.fg())),
+                body_area,
+            );
+        } else {
+            let body = match state.active_inspector {
+                ActiveInspector::Jobs => {
+                    let rows = job_rows(&state.workspace);
+                    if rows.is_empty() {
+                        "(no background jobs)".into()
+                    } else {
+                        rows.join("\n")
+                    }
                 }
-            }
-            ActiveInspector::Diffs => {
-                if state.changed_files.is_empty() {
-                    "(no changed files)".into()
-                } else {
-                    state.changed_files.join("\n")
+                ActiveInspector::Diffs => {
+                    if state.changed_files.is_empty() {
+                        "(no changed files)".into()
+                    } else {
+                        state.changed_files.join("\n")
+                    }
                 }
-            }
-            ActiveInspector::Plan => {
-                if state.plan_items.is_empty() {
-                    "(no active plan)".into()
-                } else {
-                    state
-                        .plan_items
-                        .iter()
-                        .map(|p| format!("[{}] {}", p.status, p.content))
-                        .collect::<Vec<_>>()
-                        .join("\n")
+                ActiveInspector::Plan => {
+                    if state.plan_items.is_empty() {
+                        "(no active plan)".into()
+                    } else {
+                        state
+                            .plan_items
+                            .iter()
+                            .map(|p| format!("[{}] {}", p.status, p.content))
+                            .collect::<Vec<_>>()
+                            .join("\n")
+                    }
                 }
-            }
-            ActiveInspector::Mcp => {
-                if state.mcp_details.is_empty() {
-                    format!("MCP: {}", state.mcp_summary)
-                } else {
-                    state.mcp_details.join("\n")
+                ActiveInspector::Mcp => {
+                    if state.mcp_details.is_empty() {
+                        format!("MCP: {}", state.mcp_summary)
+                    } else {
+                        state.mcp_details.join("\n")
+                    }
                 }
-            }
-            ActiveInspector::Lsp => {
-                if state.lsp_details.is_empty() {
-                    format!("LSP: {}", state.lsp_summary)
-                } else {
-                    state.lsp_details.join("\n")
-                }
-            }
-            ActiveInspector::Chat => String::new(),
-        };
-        f.render_widget(
-            Paragraph::new(body)
-                .wrap(Wrap { trim: false })
-                .style(Style::default().bg(t.bg()).fg(t.fg())),
-            body_area,
-        );
+                ActiveInspector::Lsp | ActiveInspector::Chat => String::new(),
+            };
+            f.render_widget(
+                Paragraph::new(body)
+                    .wrap(Wrap { trim: false })
+                    .style(Style::default().bg(t.bg()).fg(t.fg())),
+                body_area,
+            );
+        }
     } else {
         state.last_chat_area = Some(chat_area);
         let inner_w = chat_area.width;
@@ -1041,7 +1089,7 @@ pub fn draw_v8_layout(f: &mut Frame, state: &mut TuiState) {
         let help = [
             "Keyboard Shortcuts (Esc or ? to close)",
             "",
-            "  ^P        Actions & quick command palette",
+            "  ^P        Actions & quick command palette (LSP/Diagnostics, Diffs, Plan)",
             "  ^B        Toggle Context Rail / overlay drawer",
             "  Shift+Tab Cycle mode (supervised → read-only → autonomous)",
             "  ^T        Toggle Light / Dark theme",
@@ -1097,4 +1145,154 @@ fn centered_rect(percent_x: u16, percent_y: u16, r: Rect) -> Rect {
             Constraint::Percentage((100 - percent_x) / 2),
         ])
         .split(vert[1])[1]
+}
+
+/// Build structured, redacted, and output-bounded lines for the LSP Inspector view.
+pub fn lsp_inspector_lines(state: &TuiState) -> Vec<Line<'static>> {
+    let t = state.theme;
+    let snap = &state.lsp_diagnostics;
+    let (errors, warnings, infos, hints) = snap.counts();
+    let mut lines: Vec<Line<'static>> = Vec::new();
+    let mut used_bytes = 0usize;
+
+    let (status_badge, status_detail, status_color) = match &snap.status {
+        LspDiagnosticsStatus::Loading => (
+            "LOADING",
+            "Waiting for language server diagnostics…".to_string(),
+            t.muted(),
+        ),
+        LspDiagnosticsStatus::Empty => (
+            "EMPTY",
+            "No diagnostics reported — workspace is clean.".to_string(),
+            t.ok(),
+        ),
+        LspDiagnosticsStatus::Ready => (
+            "READY",
+            format!("{errors} error(s), {warnings} warning(s), {infos} info, {hints} hint(s)"),
+            if errors > 0 {
+                t.err()
+            } else if warnings > 0 {
+                t.warn()
+            } else {
+                t.ok()
+            },
+        ),
+        LspDiagnosticsStatus::Stale => (
+            "STALE",
+            format!(
+                "Cached diagnostics are stale ({errors} error(s), {warnings} warning(s)). Run lsp_diagnostics for the changed file; use wait_for_diagnostics if pending."
+            ),
+            t.warn(),
+        ),
+        LspDiagnosticsStatus::ServerError { message } => (
+            "SERVER ERROR",
+            sanitize_lsp_diagnostic_text(message, MAX_LSP_DIAGNOSTIC_MSG_CHARS),
+            t.err(),
+        ),
+    };
+
+    used_bytes += status_badge.len() + status_detail.len() + 16;
+    lines.push(Line::from(vec![
+        Span::styled(
+            format!("Diagnostics [{status_badge}] "),
+            Style::default()
+                .fg(status_color)
+                .add_modifier(Modifier::BOLD),
+        ),
+        Span::styled(status_detail, Style::default().fg(t.fg())),
+    ]));
+    lines.push(Line::from(""));
+
+    if snap.items.is_empty() {
+        let empty_msg = match &snap.status {
+            LspDiagnosticsStatus::Loading => "  Loading diagnostics from configured LSP servers…",
+            LspDiagnosticsStatus::Empty => "  No diagnostics to display.",
+            LspDiagnosticsStatus::Ready => "  No diagnostics to display.",
+            LspDiagnosticsStatus::Stale => {
+                "  Cached diagnostics are stale. Run lsp_diagnostics for the changed file; use wait_for_diagnostics if pending."
+            }
+            LspDiagnosticsStatus::ServerError { .. } => {
+                "  Diagnostics unavailable while an LSP server is in an error state."
+            }
+        };
+        lines.push(Line::from(Span::styled(
+            empty_msg.to_string(),
+            Style::default().fg(t.muted()),
+        )));
+    } else {
+        let total = snap.total_count.max(snap.items.len());
+        let mut rendered = 0usize;
+        for entry in snap.items.iter().take(MAX_LSP_DIAGNOSTICS_RENDERED) {
+            let sev_label = entry.severity.label();
+            let sev_color = match entry.severity {
+                LspDiagnosticSeverity::Error => t.err(),
+                LspDiagnosticSeverity::Warning => t.warn(),
+                LspDiagnosticSeverity::Info => t.accent(),
+                LspDiagnosticSeverity::Hint => t.muted(),
+            };
+            let file = sanitize_lsp_diagnostic_text(&entry.file, MAX_LSP_DIAGNOSTIC_MSG_CHARS);
+            let loc = format!("{file}:{}:{}", entry.line, entry.column);
+            let msg = sanitize_lsp_diagnostic_text(&entry.message, MAX_LSP_DIAGNOSTIC_MSG_CHARS);
+            let row_bytes = sev_label.len() + loc.len() + msg.len() + 10;
+            if rendered > 0 && used_bytes.saturating_add(row_bytes) > MAX_LSP_INSPECTOR_BYTES {
+                break;
+            }
+            used_bytes = used_bytes.saturating_add(row_bytes);
+            rendered += 1;
+            lines.push(Line::from(vec![
+                Span::styled(
+                    format!("  [{sev_label}] "),
+                    Style::default().fg(sev_color).add_modifier(Modifier::BOLD),
+                ),
+                Span::styled(loc, Style::default().fg(t.accent())),
+                Span::styled(format!(" — {msg}"), Style::default().fg(t.fg())),
+            ]));
+        }
+        if total > rendered {
+            lines.push(Line::from(Span::styled(
+                format!(
+                    "  … showing {rendered} of {total} diagnostics (output bounded; {} omitted)",
+                    total.saturating_sub(rendered)
+                ),
+                Style::default().fg(t.muted()),
+            )));
+        }
+    }
+
+    lines.push(Line::from(""));
+    let server_summary =
+        sanitize_lsp_diagnostic_text(&state.lsp_summary, MAX_LSP_DIAGNOSTIC_MSG_CHARS);
+    let server_header = format!("Servers ({server_summary}):");
+    used_bytes = used_bytes.saturating_add(server_header.len() + 1);
+    lines.push(Line::from(Span::styled(
+        server_header,
+        Style::default().fg(t.muted()).add_modifier(Modifier::BOLD),
+    )));
+    if state.lsp_details.is_empty() {
+        lines.push(Line::from(Span::styled(
+            "  (no LSP servers configured)".to_string(),
+            Style::default().fg(t.muted()),
+        )));
+    } else {
+        let mut omitted = 0usize;
+        for (idx, detail) in state.lsp_details.iter().enumerate() {
+            let safe = sanitize_lsp_diagnostic_text(detail, MAX_LSP_DIAGNOSTIC_MSG_CHARS);
+            let line = format!("  • {safe}");
+            let line_bytes = line.len() + 1;
+            if used_bytes.saturating_add(line_bytes) > MAX_LSP_INSPECTOR_BYTES {
+                omitted = state.lsp_details.len().saturating_sub(idx);
+                break;
+            }
+            used_bytes = used_bytes.saturating_add(line_bytes);
+            lines.push(Line::from(Span::styled(line, Style::default().fg(t.fg()))));
+        }
+        if omitted > 0 {
+            lines.push(Line::from(Span::styled(
+                format!("  … server details omitted (output bounded; {omitted} omitted)"),
+                Style::default().fg(t.muted()),
+            )));
+        }
+    }
+
+    lines
 }

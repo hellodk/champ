@@ -379,11 +379,15 @@ fn emit_integrations_sync(
 ) {
     let mcp_statuses = ctx.mcp.statuses();
     let lsp_statuses = rt.block_on(ctx.lsp.statuses());
+    let lsp_diagnostics = rt.block_on(ctx.lsp.diagnostics_snapshot_all());
     let _ = ev_tx.send(WorkerEvent::IntegrationsSync {
         mcp_summary: format_mcp_summary(&mcp_statuses),
         lsp_summary: format_lsp_summary(&lsp_statuses),
         mcp_details: format_mcp_details(&mcp_statuses),
         lsp_details: format_lsp_details(&lsp_statuses),
+    });
+    let _ = ev_tx.send(WorkerEvent::LspDiagnosticsSync {
+        snapshot: lsp_diagnostics,
     });
 }
 

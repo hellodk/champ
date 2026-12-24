@@ -76,7 +76,7 @@ pub const ACTION_PALETTE_ITEMS: &[(&str, &str)] = &[
     ("diffs", "Inspect Diffs"),
     ("plan", "Inspect Plan"),
     ("mcp", "Inspect MCP"),
-    ("lsp", "Inspect LSP"),
+    ("lsp", "Inspect LSP & Diagnostics"),
     ("doctor", "Run /doctor"),
     ("theme", "Toggle Theme (^T)"),
     ("sessions", "Sessions (/sessions)"),
@@ -556,6 +556,9 @@ impl TuiState {
         if let Some(insp) = hit_rail {
             self.active_inspector = insp;
             self.rail_overlay_open = false;
+            if matches!(insp, ActiveInspector::Lsp | ActiveInspector::Mcp) {
+                let _ = cmd_tx.send(WorkerCmd::SyncIntegrations);
+            }
         }
     }
 
@@ -1362,8 +1365,16 @@ impl TuiState {
                     Some("jobs") => self.active_inspector = ActiveInspector::Jobs,
                     Some("diffs") => self.active_inspector = ActiveInspector::Diffs,
                     Some("plan") => self.active_inspector = ActiveInspector::Plan,
-                    Some("mcp") => self.active_inspector = ActiveInspector::Mcp,
-                    Some("lsp") => self.active_inspector = ActiveInspector::Lsp,
+                    Some("mcp") => {
+                        self.active_inspector = ActiveInspector::Mcp;
+                        self.rail_overlay_open = false;
+                        let _ = cmd_tx.send(WorkerCmd::SyncIntegrations);
+                    }
+                    Some("lsp") => {
+                        self.active_inspector = ActiveInspector::Lsp;
+                        self.rail_overlay_open = false;
+                        let _ = cmd_tx.send(WorkerCmd::SyncIntegrations);
+                    }
                     Some("doctor") => self.open_doctor_modal(),
                     Some("theme") => {
                         self.theme = self.theme.toggle();

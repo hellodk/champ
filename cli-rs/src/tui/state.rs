@@ -504,6 +504,9 @@ pub enum WorkerEvent {
         mcp_details: Vec<String>,
         lsp_details: Vec<String>,
     },
+    LspDiagnosticsSync {
+        snapshot: crate::lsp_manager::LspDiagnosticsSnapshot,
+    },
     SessionLoaded {
         session_id: String,
         items: Vec<TranscriptItem>,
@@ -801,6 +804,73 @@ pub fn format_mcp_details(statuses: &[crate::mcp_client::McpServerStatus]) -> Ve
         .collect()
 }
 
+pub use crate::lsp_manager::{
+    LspDiagnosticEntry, LspDiagnosticSeverity, LspDiagnosticsSnapshot, LspDiagnosticsStatus,
+};
+
+pub const MAX_LSP_DIAGNOSTICS_RENDERED: usize = 50;
+pub const MAX_LSP_DIAGNOSTIC_MSG_CHARS: usize = 200;
+pub const MAX_LSP_INSPECTOR_BYTES: usize = 8 * 1024;
+
+/// Redact secrets/tokens and bound single-line diagnostic or server error text (#554).
+pub fn sanitize_lsp_diagnostic_text(raw: &str, max_chars: usize) -> String {
+    let single_line: String = raw
+        .chars()
+        .map(|c| match c {
+            '\r' | '\n' | '\t' => ' ',
+            other => other,
+        })
+        .collect();
+    let scrubbed = crate::security::scrub_secrets_unbounded(single_line.trim());
+    truncate_chars(&scrubbed, max_chars)
+}
+
+/// Compact inline diagnostic badge for the cockpit composer-top status strip.
+/// Returns `None` when empty or loading so the cockpit stays compact at rest.
+pub fn format_lsp_cockpit_badge(snapshot: &LspDiagnosticsSnapshot) -> Option<String> {
+    match &snapshot.status {
+        LspDiagnosticsStatus::Loading | LspDiagnosticsStatus::Empty => None,
+        LspDiagnosticsStatus::Ready => {
+            if snapshot.has_diagnostics() {
+                Some(format!("LSP {}", snapshot.compact_counts_label()))
+            } else {
+                None
+            }
+        }
+        LspDiagnosticsStatus::Stale => {
+            if snapshot.has_diagnostics() {
+                Some(format!("LSP stale {}", snapshot.compact_counts_label()))
+            } else {
+                Some("LSP stale".into())
+            }
+        }
+        LspDiagnosticsStatus::ServerError { .. } => {
+            if snapshot.has_diagnostics() {
+                Some(format!("LSP err · {}", snapshot.compact_counts_label()))
+            } else {
+                Some("LSP err".into())
+            }
+        }
+    }
+}
+
+/// Compact label for the Context Rail `Diags` row.
+pub fn format_lsp_rail_diag_label(snapshot: &LspDiagnosticsSnapshot) -> String {
+    match &snapshot.status {
+        LspDiagnosticsStatus::Loading => "loading…".into(),
+        LspDiagnosticsStatus::Empty => "0 issues".into(),
+        LspDiagnosticsStatus::Ready => snapshot.compact_counts_label(),
+        LspDiagnosticsStatus::Stale => {
+            if snapshot.has_diagnostics() {
+                format!("stale ({})", snapshot.compact_counts_label())
+            } else {
+                "stale".into()
+            }
+        }
+        LspDiagnosticsStatus::ServerError { .. } => "server err".into(),
+    }
+}
+
 pub fn format_lsp_summary(statuses: &[crate::lsp_manager::LspServerStatus]) -> String {
     if statuses.is_empty() {
         return "0 configured".into();
@@ -827,7 +897,7 @@ pub fn format_lsp_details(statuses: &[crate::lsp_manager::LspServerStatus]) -> V
             let err = s
                 .error
                 .as_deref()
-                .map(|e| format!(" — err: {e}"))
+                .map(|e| format!(" — err: {}", sanitize_lsp_diagnostic_text(e, MAX_LSP_DIAGNOSTIC_MSG_CHARS)))
                 .unwrap_or_default();
             format!("{} ({}) {state}{diags}{err}", s.id, s.command)
         })
@@ -851,6 +921,7 @@ pub struct TuiState {
     pub lsp_summary: String,
     pub mcp_details: Vec<String>,
     pub lsp_details: Vec<String>,
+    pub lsp_diagnostics: LspDiagnosticsSnapshot,
     pub theme: TuiTheme,
     pub input: String,
     pub cursor_pos: usize,
@@ -1024,6 +1095,7 @@ impl TuiState {
             lsp_summary: "syncing…".into(),
             mcp_details,
             lsp_details: Vec::new(),
+            lsp_diagnostics: LspDiagnosticsSnapshot::loading(),
             theme,
             input: String::new(),
             cursor_pos: 0,
@@ -1876,6 +1948,16 @@ impl TuiState {
                 if ok
                     && matches!(
                         name.as_str(),
+                        "edit_file" | "write_file" | "apply_hunks" | "create_file" | "delete_file"
+                    )
+                    && matches!(self.lsp_diagnostics.status, LspDiagnosticsStatus::Ready)
+                    && self.lsp_diagnostics.has_diagnostics()
+                {
+                    self.lsp_diagnostics.status = LspDiagnosticsStatus::Stale;
+                }
+                if ok
+                    && matches!(
+                        name.as_str(),
                         "edit_file" | "write_file" | "apply_hunks" | "create_file"
                     )
                     && terminal_auto_diagnostics(&self.workspace)
@@ -2057,11 +2139,41 @@ impl TuiState {
             } => {
                 if lsp_summary.contains("err") && self.attention_reason.is_none() {
                     self.attention_reason = Some(format!("LSP {lsp_summary}"));
+                } else if !lsp_summary.contains("err")
+                    && self
+                        .attention_reason
+                        .as_deref()
+                        .is_some_and(|r| r.starts_with("LSP "))
+                {
+                    self.attention_reason = None;
                 }
                 self.mcp_summary = mcp_summary;
                 self.lsp_summary = lsp_summary;
                 self.mcp_details = mcp_details;
                 self.lsp_details = lsp_details;
+            }
+            WorkerEvent::LspDiagnosticsSync { snapshot } => {
+                match &snapshot.status {
+                    LspDiagnosticsStatus::ServerError { message } => {
+                        if self.attention_reason.is_none() {
+                            self.attention_reason = Some(format!(
+                                "LSP error: {}",
+                                sanitize_lsp_diagnostic_text(message, 64)
+                            ));
+                        }
+                    }
+                    LspDiagnosticsStatus::Empty | LspDiagnosticsStatus::Ready => {
+                        if self
+                            .attention_reason
+                            .as_deref()
+                            .is_some_and(|r| r.starts_with("LSP "))
+                        {
+                            self.attention_reason = None;
+                        }
+                    }
+                    LspDiagnosticsStatus::Loading | LspDiagnosticsStatus::Stale => {}
+                }
+                self.lsp_diagnostics = snapshot;
             }
             WorkerEvent::SessionLoaded { session_id, items } => {
                 self.clear_conversation();
