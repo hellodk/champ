@@ -1840,6 +1840,13 @@ html, body {
   0%, 100% { opacity: 1; }
   50% { opacity: 0.4; }
 }
+.workflow-strip-host,
+.metrics-footer-host,
+.session-token-counter-host,
+.op-status-host {
+  display: contents;
+}
+
 .workflow-strip { border-bottom: 1px solid var(--vscode-panel-border); background: var(--vscode-sideBar-background); }
 .workflow-strip-header { display: flex; align-items: center; padding: 5px 10px 2px; }
 .workflow-strip-header > span { font-size: 10px; font-weight: 600; letter-spacing: .5px; color: var(--vscode-descriptionForeground); flex: 1; text-transform: uppercase; }
