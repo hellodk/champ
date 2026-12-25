@@ -1315,6 +1315,16 @@ impl TuiState {
         }
         if ctx.messages.len() > 1 {
             s.transcript = transcript_items_from_messages(&ctx.messages);
+            for item in &s.transcript {
+                if item.kind == TranscriptKind::User {
+                    let trimmed = item.text.trim();
+                    if !trimmed.is_empty()
+                        && s.prompt_history.last().map(|p| p.as_str()) != Some(trimmed)
+                    {
+                        s.prompt_history.push(trimmed.to_string());
+                    }
+                }
+            }
             if let Some(sid) = ctx.session_id.as_deref() {
                 s.push_item(
                     TranscriptKind::System,
@@ -1448,6 +1458,7 @@ impl TuiState {
             ("/copy".into(), "Copy last assistant response via OSC 52".into()),
             ("/copy code".into(), "Copy last fenced code block via OSC 52".into()),
             ("/mouse".into(), "Toggle mouse capture (/mouse on|off)".into()),
+            ("/sandbox".into(), "Show or set shell sandbox (/sandbox on|off|auto)".into()),
             ("/queue".into(), "Inspect or clear queued prompts (/queue clear)".into()),
             ("/clear".into(), "Clear conversation".into()),
             ("/quit".into(), "Exit Champ".into()),
@@ -1803,6 +1814,16 @@ impl TuiState {
         self.unseen_new_items = 0;
         self.streaming_unseen_counted = false;
         self.last_synced_scroll_from_bottom = 0;
+    }
+
+    pub fn page_scroll_step(&self) -> u16 {
+        self.last_chat_area
+            .map(|a| a.height.saturating_sub(2).max(6))
+            .unwrap_or(6)
+    }
+
+    pub fn jump_to_top(&mut self) {
+        self.scroll_up(u16::MAX);
     }
 
     pub fn scroll_up(&mut self, rows: u16) {

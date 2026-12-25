@@ -978,6 +978,10 @@ impl TuiState {
                     self.scroll_down(1);
                     return;
                 }
+                KeyCode::Home => {
+                    self.jump_to_top();
+                    return;
+                }
                 KeyCode::End => {
                     self.jump_to_bottom();
                     return;
@@ -1015,13 +1019,13 @@ impl TuiState {
                 self.apply_selected_autocomplete();
             }
             KeyCode::PageUp => {
-                self.scroll_up(6);
+                self.scroll_up(self.page_scroll_step());
             }
             KeyCode::PageDown => {
-                self.scroll_down(6);
+                self.scroll_down(self.page_scroll_step());
             }
             KeyCode::Up => {
-                if ac_len > 0 {
+                if ac_len > 0 && self.history_index.is_none() {
                     self.autocomplete_cursor = self.autocomplete_cursor.saturating_sub(1);
                 } else if let Some(new_pos) = move_cursor_vertical(&self.input, self.cursor_pos, true)
                 {
@@ -1043,7 +1047,7 @@ impl TuiState {
                 }
             }
             KeyCode::Down => {
-                if ac_len > 0 {
+                if ac_len > 0 && self.history_index.is_none() {
                     if self.autocomplete_cursor + 1 < ac_len {
                         self.autocomplete_cursor += 1;
                     }
@@ -1113,9 +1117,13 @@ impl TuiState {
                 self.clamp_autocomplete_cursor();
             }
             KeyCode::Home => {
-                let (line_start, _) = current_line_bounds(&self.input, self.cursor_pos);
-                self.cursor_pos = line_start;
-                self.clamp_autocomplete_cursor();
+                if self.input.is_empty() {
+                    self.jump_to_top();
+                } else {
+                    let (line_start, _) = current_line_bounds(&self.input, self.cursor_pos);
+                    self.cursor_pos = line_start;
+                    self.clamp_autocomplete_cursor();
+                }
             }
             KeyCode::End => {
                 if self.input.is_empty() && self.scroll_from_bottom > 0 {
@@ -2030,6 +2038,50 @@ impl TuiState {
         }
         if trimmed == "/mouse off" {
             self.set_mouse_capture(false);
+            return;
+        }
+        if trimmed == "/sandbox" || trimmed == "/sandbox status" {
+            let (active, label) = crate::agent::jobs::sandbox_status();
+            let badge = if active { "sandbox" } else { "host" };
+            self.push_item(
+                TranscriptKind::System,
+                format!("Shell mode: {badge} — {label}. Usage: /sandbox on|off|auto|reset"),
+            );
+            return;
+        }
+        if let Some(arg) = trimmed.strip_prefix("/sandbox ").map(str::trim) {
+            let mode = match arg.to_ascii_lowercase().as_str() {
+                "on" | "require" | "required" => {
+                    Some(crate::agent::jobs::OsIsolationMode::Required)
+                }
+                "off" | "host" | "disable" | "disabled" => {
+                    Some(crate::agent::jobs::OsIsolationMode::Disabled)
+                }
+                "auto" => Some(crate::agent::jobs::OsIsolationMode::Auto),
+                "reset" => {
+                    crate::agent::jobs::set_os_isolation_override(None);
+                    let (_, label) = crate::agent::jobs::sandbox_status();
+                    self.push_item(
+                        TranscriptKind::System,
+                        format!("Sandbox override cleared (using env): {label}"),
+                    );
+                    return;
+                }
+                _ => {
+                    self.push_item(
+                        TranscriptKind::System,
+                        "Usage: /sandbox [status|on|off|auto|reset]",
+                    );
+                    return;
+                }
+            };
+            crate::agent::jobs::set_os_isolation_override(mode);
+            let (active, label) = crate::agent::jobs::sandbox_status();
+            let badge = if active { "sandbox" } else { "host" };
+            self.push_item(
+                TranscriptKind::System,
+                format!("Shell mode set to {badge} — {label}"),
+            );
             return;
         }
         if trimmed == "/copy" {

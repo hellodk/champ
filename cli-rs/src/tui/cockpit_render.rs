@@ -586,6 +586,8 @@ fn composer_top_render(state: &TuiState, compact: bool) -> ComposerTopRender {
         ));
         spans.push(Span::styled(" | ", Style::default().fg(t.muted())));
     }
+    let (sandbox_active, sandbox_label) = crate::agent::jobs::sandbox_badge();
+    let sandbox_color = if sandbox_active { t.ok() } else { t.warn() };
     spans.extend([
         Span::styled(left_prefix, Style::default().fg(t.muted())),
         Span::styled(
@@ -598,6 +600,13 @@ fn composer_top_render(state: &TuiState, compact: bool) -> ComposerTopRender {
         Span::styled(health_label, Style::default().fg(health_color)),
         Span::styled(sep_pipe, Style::default().fg(t.muted())),
         Span::styled(mode_text, Style::default().fg(mode_color)),
+        Span::styled(sep_pipe, Style::default().fg(t.muted())),
+        Span::styled(
+            sandbox_label,
+            Style::default()
+                .fg(sandbox_color)
+                .add_modifier(Modifier::BOLD),
+        ),
         Span::styled(ctx_text, Style::default().fg(t.muted())),
     ]);
     if !state.queued_prompts.is_empty() {

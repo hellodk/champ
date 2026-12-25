@@ -317,9 +317,14 @@ fn push_preview_lines(
         ]));
     }
     if let Some(ref iso) = pv.isolation {
+        let is_sandboxed = iso.starts_with("sandbox") || iso.starts_with("os ");
+        let iso_color = if is_sandboxed { p.ok } else { p.warn };
         out.push(Line::from(vec![
-            Span::styled("Isolation: ", Style::default().fg(p.warn)),
-            Span::styled(iso.clone(), Style::default().fg(p.text)),
+            Span::styled("Sandbox: ", Style::default().fg(p.muted)),
+            Span::styled(
+                iso.clone(),
+                Style::default().fg(iso_color).add_modifier(Modifier::BOLD),
+            ),
         ]));
     }
     if pv.preview_type == "command" {
@@ -454,6 +459,33 @@ mod tests {
     fn split_command_steps_respects_quotes() {
         let steps = split_command_steps("echo \"a && b\" && printf 'c; d'; pwd");
         assert_eq!(steps, vec!["echo \"a && b\"", "printf 'c; d'", "pwd"]);
+    }
+
+    #[test]
+    fn sandbox_line_distinguishes_sandboxed_and_host_shell() {
+        let palette = ApprovalPalette::default();
+
+        let mut sandbox_pv = ToolPreview::command("ls", Some("/tmp".into()), "shell");
+        sandbox_pv.isolation = Some("sandbox — active (bubblewrap, auto)".into());
+        let sandbox_req = ApprovalRequest::new("run_terminal_cmd", &json!({}), "", Some(sandbox_pv));
+        let sandbox_lines = approval_lines(&sandbox_req, "supervised", 100);
+        let sandbox_span = sandbox_lines
+            .iter()
+            .flat_map(|l| l.spans.iter())
+            .find(|s| s.content.starts_with("sandbox"))
+            .unwrap();
+        assert_eq!(sandbox_span.style.fg, Some(palette.ok));
+
+        let mut host_pv = ToolPreview::command("ls", Some("/tmp".into()), "shell");
+        host_pv.isolation = Some("host shell (sandbox off)".into());
+        let host_req = ApprovalRequest::new("run_terminal_cmd", &json!({}), "", Some(host_pv));
+        let host_lines = approval_lines(&host_req, "supervised", 100);
+        let host_span = host_lines
+            .iter()
+            .flat_map(|l| l.spans.iter())
+            .find(|s| s.content.starts_with("host shell"))
+            .unwrap();
+        assert_eq!(host_span.style.fg, Some(palette.warn));
     }
 
     #[test]
