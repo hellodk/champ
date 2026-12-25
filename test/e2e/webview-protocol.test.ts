@@ -37,7 +37,10 @@ function extractUnionTypes(src: string, unionName: string): string[] {
 describe("WebView protocol coverage", () => {
   it("every WebviewToExtensionMessage type has a handler in chat-view-provider.ts or a dedicated sub-panel", () => {
     const messagesTs = readSrc("src/ui/messages.ts");
-    const providerTs = readSrc("src/ui/chat-view-provider.ts");
+    const providerTs =
+      readSrc("src/ui/chat-view-provider.ts") +
+      "\n" +
+      readSrc("src/ui/webview-message-router.ts");
 
     // These types are intentionally routed to dedicated sub-panels rather than
     // chat-view-provider.ts directly. Document them here so the test stays honest
@@ -93,7 +96,7 @@ describe("WebView protocol coverage", () => {
 
     expect(
       missing,
-      `These WebviewToExtensionMessage types appear to have no handler in chat-view-provider.ts or a sub-panel:\n  ${missing.join("\n  ")}\n\nAdd a handler or update the handledBySubPanel set in this test.`,
+      `These WebviewToExtensionMessage types appear to have no handler in chat-view-provider.ts, webview-message-router.ts, or a sub-panel:\n  ${missing.join("\n  ")}\n\nAdd a handler or update the handledBySubPanel set in this test.`,
     ).toHaveLength(0);
   });
 

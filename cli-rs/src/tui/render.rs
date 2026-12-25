@@ -385,6 +385,11 @@ fn draw_ui_inner(f: &mut Frame, state: &mut TuiState) {
             popup.width as usize,
             t,
         );
+        let approval_border = if state.mode_label == "read-only" {
+            t.err()
+        } else {
+            t.warn()
+        };
         let modal = Paragraph::new(lines)
             .style(modal_surface_style(t))
             .wrap(Wrap { trim: false })
@@ -392,7 +397,7 @@ fn draw_ui_inner(f: &mut Frame, state: &mut TuiState) {
                 Block::default()
                     .title(" Approval Required ")
                     .borders(Borders::ALL)
-                    .border_style(Style::default().fg(t.warn()))
+                    .border_style(Style::default().fg(approval_border))
                     .style(modal_surface_style(t)),
             );
         f.render_widget(modal, popup);
@@ -464,7 +469,7 @@ fn draw_ui_inner(f: &mut Frame, state: &mut TuiState) {
                 "{}\n\nSummary: {}\n\nOutput:\n{}",
                 card_one_line(&card),
                 rec.args_summary,
-                rec.output_tail
+                rec.expanded_output()
             );
             let title = format!(
                 " Tool details ({}/{}) — Ctrl+E next, ←/→ browse, y/c copy, Esc close ",
@@ -542,6 +547,7 @@ fn modal_popup_rect(modal: &OverlayModal, compact: bool, area: Rect) -> Option<R
         OverlayModal::ModelPicker { .. } => (if compact { 94 } else { 76 }, 68),
         OverlayModal::Settings { .. } => (if compact { 90 } else { 60 }, 45),
         OverlayModal::Sessions { .. } => (if compact { 90 } else { 65 }, 55),
+        OverlayModal::ConfirmSessionDelete { .. } => (if compact { 72 } else { 55 }, 40),
         OverlayModal::Integrations => (if compact { 90 } else { 72 }, 55),
         OverlayModal::Plan => (if compact { 92 } else { 70 }, 55),
         OverlayModal::Details => (if compact { 92 } else { 70 }, 65),
@@ -849,7 +855,7 @@ fn draw_overlay_modal(f: &mut Frame, state: &mut TuiState, compact: bool, area: 
                 .highlight_style(Style::default().fg(t.accent()).add_modifier(Modifier::BOLD))
                 .block(
                     Block::default()
-                        .title(" Sessions (Enter=Resume, k=Delete, d=IDs, Esc=Close) ")
+                        .title(" Sessions (Enter=Resume, k=Delete…, d=IDs, Esc=Close) ")
                         .borders(Borders::ALL)
                         .border_style(Style::default().fg(t.accent()))
                         .style(modal_surface_style(t)),
@@ -867,6 +873,24 @@ fn draw_overlay_modal(f: &mut Frame, state: &mut TuiState, compact: bool, area: 
             if sess_count > 0 {
                 record_list_rows(state, inner, sess_count, sess_offset);
             }
+        }
+        OverlayModal::ConfirmSessionDelete { row, .. } => {
+            let popup = centered_rect(if compact { 88 } else { 55 }, 24, area);
+            f.render_widget(Clear, popup);
+            let prompt = format!(
+                "Delete session '{}'?\nThis cannot be undone.\n\nEnter = Delete    Esc = Cancel",
+                row.id
+            );
+            let widget = Paragraph::new(prompt)
+                .wrap(Wrap { trim: true })
+                .block(
+                    Block::default()
+                        .title(" Confirm Session Deletion ")
+                        .borders(Borders::ALL)
+                        .border_style(Style::default().fg(t.err()))
+                        .style(modal_surface_style(t)),
+                );
+            f.render_widget(widget, popup);
         }
         OverlayModal::Integrations => {
             let popup = centered_rect(if compact { 90 } else { 72 }, 55, area);

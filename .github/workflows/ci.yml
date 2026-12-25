@@ -1,10 +1,18 @@
 name: CI
 
+# Run title shows culprit branch on PRs (head → base). See docs/INTEGRATION_BRANCH_CI.md.
+run-name: >-
+  ${{
+    github.event_name == 'pull_request'
+    && format('PR #{0} {1} → {2}', github.event.pull_request.number, github.head_ref, github.base_ref)
+    || format('Push {0}', github.ref_name)
+  }}
+
 on:
   push:
-    branches: [master]
+    branches: [develop, master]
   pull_request:
-    branches: [master]
+    branches: [develop, master]
   workflow_dispatch:
     inputs:
       full_platform:
@@ -19,7 +27,7 @@ permissions:
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
-  cancel-in-progress: ${{ github.ref != 'refs/heads/master' }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/master' && github.ref != 'refs/heads/develop' }}
 
 jobs:
   changes:
@@ -162,6 +170,12 @@ jobs:
     steps:
       - uses: actions/checkout@v7
       - uses: ./.github/actions/setup-node-pnpm
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: cli-rs
+      - name: Build champ for MR-2 / P.4 integration tests
+        run: cargo build --release --manifest-path cli-rs/Cargo.toml --features tui
       - run: pnpm run test:integration
 
   integration-tests-windows:
@@ -284,6 +298,17 @@ jobs:
         run: cargo test --manifest-path cli-rs/Cargo.toml --no-default-features -- --test-threads=1
       - name: Run cli-rs clippy lints
         run: cargo clippy --manifest-path cli-rs/Cargo.toml --all-targets
+      - uses: ./.github/actions/setup-node-pnpm
+      - name: Verify VSIX bundles staged champ binary (E.1)
+        run: |
+          set -euo pipefail
+          chmod +x scripts/stage-vsix-champ-binaries.sh
+          cargo build --release --manifest-path cli-rs/Cargo.toml --features tui
+          CHAMP_STAGE_VSIX_FROM_CARGO=1 bash scripts/stage-vsix-champ-binaries.sh
+          pnpm run compile
+          pnpm exec vsce package --no-dependencies --out /tmp/champ-ci-verify.vsix
+          unzip -l /tmp/champ-ci-verify.vsix | grep -q extension/bin/champ-x86_64-unknown-linux-gnu
+          rm -f /tmp/champ-ci-verify.vsix
 
   rust-cli-tests-windows:
     name: Rust CLI (windows-latest)

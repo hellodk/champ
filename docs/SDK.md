@@ -9,6 +9,16 @@ in `src/cli/rpc.ts`). The server advertises it in the `get_state` result.
 `getState()` rejects with `RpcError.code === "protocol_mismatch"` if it does
 not match.
 
+### Breaking-change policy (MR-1 / W-PARITY P.2)
+
+- Bump `RPC_PROTOCOL_VERSION` only when a wire break is unavoidable (removed
+  methods, renamed fields, semantic changes clients cannot ignore).
+- Additive changes (new optional params, new notification types, new methods)
+  stay on the current version.
+- Release notes and this doc must list the bump; extension `ChampClient` and
+  Rust `cli-rs/src/rpc.rs` constants must stay in sync (see
+  `rpc_protocol_version_matches_ts`).
+
 ## Transport
 
 - Request line in: `{ id, method, params }`.
@@ -28,6 +38,16 @@ not match.
 | `set_mode` | `{ mode }` | `{ mode }` |
 | `approve_tool` | `{ token, approved }` | `{ approved }` |
 | `list_tools` | — | `{ tools: [{ name, description? }] }` |
+
+## Notifications
+
+| Method | Params | When |
+|--------|--------|------|
+| `message.delta` | `{ text }` | Streaming assistant text |
+| `tool.started` / `tool.completed` / `tool.failed` | tool id, name, … | Tool lifecycle |
+| `approval.required` | `{ token, … }` | Supervised approval gate |
+| `error` | `{ message }` | Non-fatal turn error surfaced to UI |
+| `turn.done` | `{ id?, status, error? }` | Terminal failure notification (Rust + TS on internal errors); success is indicated by the `prompt` response |
 
 ## Error codes
 

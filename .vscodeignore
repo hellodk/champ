@@ -43,6 +43,9 @@ package-lock.json
 dist/scripts/**
 # Headless CLI is installed via `bin`, not shipped in the VS Code package.
 cli-rs/**
+# E.1: bundled native agent for MR-2 (`resolve-champ-binary.ts`).
+!bin/**
+!bin/champ-*
 dist/cli.js
 !dist/extension.js
 !webview-ui/dist/**

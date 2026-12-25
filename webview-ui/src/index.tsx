@@ -71,6 +71,63 @@ import {
   type ProviderStatusController,
   type ProviderStatusControllerDeps,
 } from "./provider-status-controller";
+import {
+  mountComposerModeModelPickers as mountComposerModeModelPickersImpl,
+  type ComposerPickersDeps,
+  type ComposerPickersHandle,
+} from "./composer-mode-model-pickers";
+import {
+  renderMarkdown,
+  highlightPendingBlocks,
+  applyHighlightToBlock,
+} from "./markdown-render";
+import {
+  createChatMessageStream,
+  type ChatMessageStreamDeps,
+  type ChatMessageStreamHandle,
+} from "./chat-message-stream";
+import {
+  appendEditSummaryPanel,
+  appendFileEditDiffCard,
+} from "./chat-edit-messages";
+import {
+  initChatSearch,
+  injectFollowUps,
+  injectRegenerateButton,
+} from "./chat-response-extras";
+import {
+  installExtensionMessageListener,
+  type ExtensionMessageListenerDeps,
+} from "./chat-extension-message-listener";
+import { el, codicon, option, iconButton } from "./dom-helpers";
+import { createSkillAutocomplete } from "./chat-skill-autocomplete";
+import {
+  bindComposerPrimaryButton,
+  createComposerInputController,
+} from "./chat-composer-input";
+import {
+  mountChatShellHeader,
+  type ChatShellHeaderHandle,
+} from "./chat-shell-header";
+import {
+  mountChatActionBar,
+  type ChatActionBarHandle,
+} from "./chat-action-bar";
+import {
+  createChatFileAttachments,
+  type ChatFileAttachmentsHandle,
+} from "./chat-file-attachments";
+import {
+  mountChatMessagesScroll,
+  type ChatMessagesScrollHandle,
+} from "./chat-messages-scroll";
+import { createAtHintPopover } from "./chat-at-hint";
+import { createTourHintController } from "./chat-tour-hint";
+import { bindComposerTextarea } from "./chat-composer-textarea-bindings";
+import { createMessageCodeCopy } from "./chat-code-copy";
+import { createAddModelDialogueController } from "./chat-add-model-dialogue";
+import { mountChatSessionTabBar } from "./chat-session-tab-mount";
+import { mountChatInputArea } from "./chat-input-area-mount";
 
 function App(): JSX.Element {
   const isMemoryPanel = (
@@ -225,6 +282,12 @@ function createProviderStatusController(
   return createProviderStatusControllerImpl(deps);
 }
 
+function mountComposerModeModelPickers(
+  deps: ComposerPickersDeps,
+): ComposerPickersHandle {
+  return mountComposerModeModelPickersImpl(deps);
+}
+
 function mountApprovalDialog(
   container: HTMLElement,
   props: ApprovalDialogProps,
@@ -317,8 +380,43 @@ declare global {
       createProviderStatusController: (
         deps: ProviderStatusControllerDeps,
       ) => ProviderStatusController;
+      mountComposerModeModelPickers: (
+        deps: ComposerPickersDeps,
+      ) => ComposerPickersHandle;
+      renderMarkdown: typeof renderMarkdown;
+      highlightPendingBlocks: typeof highlightPendingBlocks;
+      applyHighlightToBlock: typeof applyHighlightToBlock;
       injectRunButtons: typeof injectRunButtons;
       handleTerminalChunk: typeof handleTerminalChunk;
+      createChatMessageStream: (
+        deps: ChatMessageStreamDeps,
+      ) => ChatMessageStreamHandle;
+      appendFileEditDiffCard: typeof appendFileEditDiffCard;
+      appendEditSummaryPanel: typeof appendEditSummaryPanel;
+      injectRegenerateButton: typeof injectRegenerateButton;
+      injectFollowUps: typeof injectFollowUps;
+      initChatSearch: typeof initChatSearch;
+      installExtensionMessageListener: (
+        deps: ExtensionMessageListenerDeps,
+      ) => () => void;
+      el: typeof el;
+      codicon: typeof codicon;
+      option: typeof option;
+      iconButton: typeof iconButton;
+      createSkillAutocomplete: typeof createSkillAutocomplete;
+      createComposerInputController: typeof createComposerInputController;
+      mountChatShellHeader: typeof mountChatShellHeader;
+      mountChatActionBar: typeof mountChatActionBar;
+      createChatFileAttachments: typeof createChatFileAttachments;
+      mountChatMessagesScroll: typeof mountChatMessagesScroll;
+      createAtHintPopover: typeof createAtHintPopover;
+      createTourHintController: typeof createTourHintController;
+      bindComposerTextarea: typeof bindComposerTextarea;
+      createMessageCodeCopy: typeof createMessageCodeCopy;
+      createAddModelDialogueController: typeof createAddModelDialogueController;
+      mountChatSessionTabBar: typeof mountChatSessionTabBar;
+      mountChatInputArea: typeof mountChatInputArea;
+      bindComposerPrimaryButton: typeof bindComposerPrimaryButton;
     };
   }
 }
@@ -346,6 +444,58 @@ window.ChampPanels = Object.assign(window.ChampPanels ?? {}, {
   mountWorkflowStripPanel,
   mountOperationalStatusPanel,
   createProviderStatusController,
+  mountComposerModeModelPickers,
+  renderMarkdown,
+  highlightPendingBlocks,
+  applyHighlightToBlock,
   injectRunButtons,
   handleTerminalChunk,
+  createChatMessageStream,
+  appendFileEditDiffCard,
+  appendEditSummaryPanel,
+  injectRegenerateButton,
+  injectFollowUps,
+  initChatSearch,
+  installExtensionMessageListener,
+  el,
+  codicon,
+  option,
+  iconButton,
+  createSkillAutocomplete,
+  createComposerInputController,
+  mountChatShellHeader,
+  mountChatActionBar,
+  createChatFileAttachments,
+  mountChatMessagesScroll,
+  createAtHintPopover,
+  createTourHintController,
+  bindComposerTextarea,
+  createMessageCodeCopy,
+  createAddModelDialogueController,
+  mountChatSessionTabBar,
+  mountChatInputArea,
+  bindComposerPrimaryButton,
 });
+
+import { bootstrapChatShell } from "./chat-shell-bootstrap";
+
+export type {
+  ChatShellHeaderHandle,
+  ChatActionBarHandle,
+  ChatFileAttachmentsHandle,
+  ChatMessagesScrollHandle,
+};
+
+// #app chat shell — legacy static/main.js retired (#600).
+if (document.getElementById("app")) {
+  const w = window as Window & {
+    vscode?: {
+      postMessage(message: unknown): void;
+      getState(): Record<string, unknown> | undefined;
+      setState(state: Record<string, unknown>): void;
+    };
+  };
+  if (w.vscode) {
+    bootstrapChatShell(w.vscode);
+  }
+}

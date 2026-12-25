@@ -13,27 +13,18 @@ import * as path from "path";
 import * as os from "os";
 import { randomUUID } from "crypto";
 import { execFile } from "child_process";
-import {
-  upsertConfigValueInYaml,
-  upsertProviderInYaml,
-} from "../config/yaml-writer";
-import { getSettingDefinition } from "../config/settings-registry";
-import {
-  detectKnownLocalEndpoints,
-  verifyProviderConnection,
-} from "../config/onboarding-flow";
+import { upsertProviderInYaml } from "../config/yaml-writer";
 import { commandSuggestions } from "../cli/commands";
-import {
-  type AgentController,
-  PromptInjectionError,
-} from "../agent/agent-controller";
+import { PromptInjectionError } from "../agent/agent-controller";
+import type { ChatAgentHost } from "../agent/chat-agent-host";
 import { normalizeConfiguredMaxIterations } from "../agent/max-iterations";
 import { executeTerminalCommand } from "./terminal-execution";
-import {
-  collectCurrentSettingValues as collectRegistrySettingValues,
-  persistRegistrySetting as persistRegistrySettingBridge,
-} from "./webview-settings-bridge";
+import { collectCurrentSettingValues as collectRegistrySettingValues } from "./webview-settings-bridge";
 import { forwardStreamDeltaToWebview } from "./webview-tool-stream";
+import {
+  routeWebviewMessage,
+  type WebviewMessageRouterHost,
+} from "./webview-message-router";
 import { assertComplete } from "../checkpoints/checkpoint-manager";
 import {
   createStreamEnd,
@@ -47,62 +38,6 @@ import {
   createProviderStatus,
   createFirstRunWelcome,
   createSettingsRegistry,
-  isUserMessage,
-  isSetMode,
-  isNewChat,
-  isCancelRequest,
-  isRequestHistory,
-  isApprovalResponse,
-  isSkillAutocompleteRequest,
-  isOpenSettingsRequest,
-  isShowHelpRequest,
-  isSetModelRequest,
-  isFirstRunSelectRequest,
-  isFirstRunDismissRequest,
-  isAttachFileRequest,
-  isOpenFilePickerRequest,
-  isSwitchSessionRequest,
-  isNewSessionRequest,
-  isDeleteSessionRequest,
-  isRenameSessionRequest,
-  isOpenGeneratedFileRequest,
-  isReloadMcpServerRequest,
-  isMcpConfigSaveRequest,
-  isRevertEditRequest,
-  isAcceptAllEditsRequest,
-  isRevertAllEditsRequest,
-  isSetYoloModeRequest,
-  isSetAutocompleteRequest,
-  isOpenWorkflowRunRequest,
-  isRerunWorkflowRequest,
-  isRunMultiAgentRequest,
-  isRunTeamRequest,
-  isOpenConfigFileRequest,
-  isRescanModelsRequest,
-  isDetectLocalEndpointsRequest,
-  isVerifyOnboardingProviderRequest,
-  isCompleteOnboardingRequest,
-  isResetToAutoRequest,
-  isFetchMcpMarketplaceRequest,
-  isMcpMarketplaceInstallRequest,
-  isAcceptHunkAtLineRequest,
-  isRejectHunkAtLineRequest,
-  isFocusTeamAgentRequest,
-  isRunInTerminalRequest,
-  isOpenMemoryBankRequest,
-  isMemoryDeleteRequest,
-  isMemoryPinRequest,
-  isMemoryAddRequest,
-  isEditUserMessage,
-  isRegenerateResponseRequest,
-  isSaveSettingsRequest,
-  isUpdateSettingRequest,
-  isDiscoverModelsRequest,
-  isCopyToClipboardRequest,
-  isReloadProviderRequest,
-  isForceApplyDiffRequest,
-  isDismissConflictingDiffRequest,
-  isOpenDiffEditorRequest,
   createSessionList,
   createSessionTokenUsage,
   createOperationalStatus,
@@ -197,12 +132,6 @@ export type SkillVariableResolver = (
   context: ReturnType<SkillContextProvider["build"]>,
 ) => string;
 
-function formatDiscoveredBytes(bytes: number): string {
-  if (bytes >= 1e9) return `${(bytes / 1e9).toFixed(1)} GB`;
-  if (bytes >= 1e6) return `${(bytes / 1e6).toFixed(0)} MB`;
-  return `${bytes} B`;
-}
-
 export class ChatViewProvider implements vscode.WebviewViewProvider {
   public static readonly viewType = "champ.chatView";
 
@@ -268,7 +197,7 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
     });
   constructor(
     private readonly extensionUri: vscode.Uri,
-    private agent: AgentController,
+    private agent: ChatAgentHost,
     private readonly extensionVersion: string = "",
     private readonly policy?: import("../policy/engine").PolicyEngine,
   ) {
@@ -282,7 +211,7 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
    * when the active session changes so all subsequent messages route
    * to the new session's controller.
    */
-  setAgent(agent: AgentController): void {
+  setAgent(agent: ChatAgentHost): void {
     this.agent = agent;
     this.sessionGeneration += 1;
     // Clear any attachments that were pending for the previous session so they
@@ -639,535 +568,44 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
   private async handleWebviewMessage(
     msg: WebviewToExtensionMessage,
   ): Promise<void> {
-    try {
-      if (isUserMessage(msg)) {
-        await this.handleUserMessage(msg.text);
-      } else if (isEditUserMessage(msg)) {
-        // Truncate history back to the edited turn and resubmit.
-        const history = this.agent.getHistory();
-        const idx = [...history]
-          .reverse()
-          .findIndex(
-            (m) =>
-              m.role === "user" &&
-              (typeof m.content === "string"
-                ? m.content
-                : JSON.stringify(m.content)
-              ).startsWith(msg.originalText),
-          );
-        if (idx !== -1) {
-          const truncateAt = history.length - 1 - idx;
-          this.agent.truncateHistory(truncateAt);
-        }
-        await this.handleUserMessage(msg.newText);
-      } else if (isRegenerateResponseRequest(msg)) {
-        // Truncate the last assistant turn and re-run the last user message.
-        const history = this.agent.getHistory();
-        // Find the last user message before any trailing assistant turns.
-        let lastUserIdx = -1;
-        for (let i = history.length - 1; i >= 0; i--) {
-          if (history[i].role === "user") {
-            lastUserIdx = i;
-            break;
-          }
-        }
-        if (lastUserIdx !== -1) {
-          const lastUserMsg = history[lastUserIdx];
-          const lastUserText =
-            typeof lastUserMsg.content === "string"
-              ? lastUserMsg.content
-              : JSON.stringify(lastUserMsg.content);
-          // Truncate back to just before the last user turn, then resubmit.
-          this.agent.truncateHistory(lastUserIdx);
-          await this.handleUserMessage(lastUserText);
-        }
-      } else if (isDiscoverModelsRequest(msg)) {
-        try {
-          const isOllama = msg.provider === "ollama";
-          const endpoint = isOllama
-            ? `${msg.baseUrl.replace(/\/$/, "")}/api/tags`
-            : `${msg.baseUrl.replace(/\/$/, "")}/v1/models`;
-          // Key-required endpoints (MLX/OpenAI-compatible, vLLM) return 401
-          // without a Bearer key — attach the provider's stored key so the
-          // probe returns models instead of "0 models found" (#123).
-          const headers: Record<string, string> = {};
-          if (!isOllama && this.apiKeyResolver) {
-            const key = await this.apiKeyResolver(msg.provider);
-            if (key) headers.Authorization = `Bearer ${key}`;
-          }
-          const resp = await fetch(endpoint, {
-            signal: AbortSignal.timeout(5000),
-            headers,
-          });
-          if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
-          const body = (await resp.json()) as Record<string, unknown>;
-          let models: Array<{ name: string; size?: string }>;
-          if (isOllama) {
-            const items =
-              (body.models as Array<{ name: string; size?: number }>) || [];
-            models = items.map((m) => ({
-              name: m.name,
-              size: m.size ? formatDiscoveredBytes(m.size) : undefined,
-            }));
-          } else {
-            const items = (body.data as Array<{ id: string }>) || [];
-            models = items.map((m) => ({ name: m.id }));
-          }
-          this.postMessage({ type: "discoveredModels", models });
-        } catch (err) {
-          this.postMessage({
-            type: "discoveredModels",
-            models: [],
-            error: err instanceof Error ? err.message : "Connection failed",
-          });
-        }
-      } else if (isSaveSettingsRequest(msg)) {
-        // Persist provider/model/baseUrl into .champ/config.yaml (the YAML-only
-        // config source since #118), then reload. The legacy champ.* VS Code
-        // settings were removed from package.json, so writing them here throws
-        // "not a registered configuration" (#123).
-        try {
-          await this.persistProviderSettings(
-            msg.provider,
-            msg.model,
-            msg.baseUrl,
-          );
-          await vscode.commands.executeCommand("champ.reloadProvider");
-        } catch (err) {
-          // A malformed config must not be replaced by generated YAML (#179).
-          void vscode.window.showErrorMessage(
-            `Champ: cannot save config: ${err instanceof Error ? err.message : String(err)}`,
-          );
-        }
-      } else if (isUpdateSettingRequest(msg)) {
-        try {
-          const value = await persistRegistrySettingBridge(msg.key, msg.value);
-          const restartRequired = Boolean(
-            getSettingDefinition(msg.key)?.restartRequired,
-          );
-          this.postMessage({
-            type: "settingUpdateResult",
-            key: msg.key,
-            success: true,
-            value,
-            restartRequired,
-          });
-          this.broadcastSettingsRegistry({
-            ...collectRegistrySettingValues(this.operationalStatus),
-            [msg.key]: value,
-          });
-        } catch (err) {
-          const error = err instanceof Error ? err.message : String(err);
-          this.postMessage({
-            type: "settingUpdateResult",
-            key: msg.key,
-            success: false,
-            error,
-          });
-        }
-      } else if (isCopyToClipboardRequest(msg)) {
-        // navigator.clipboard is blocked in VS Code webviews — route through extension host
-        void vscode.env.clipboard.writeText(msg.text);
-      } else if (isNewChat(msg)) {
-        this.handleNewChat();
-      } else if (isCancelRequest(msg)) {
-        this.handleCancel();
-      } else if (isSetMode(msg)) {
-        // Push the mode through to the agent so it picks the right
-        // tool restrictions and system prompt on the next turn.
-        this.agent.setMode(msg.mode);
-        this.postMessage({ type: "modeChanged", mode: msg.mode });
-      } else if (isRequestHistory(msg)) {
-        this.postMessage(createConversationHistory(this.agent.getHistory()));
-        this.syncPermissionsToStatus();
-        this.postMessage(createOperationalStatus(this.operationalStatus));
-        this.broadcastSettingsRegistry();
-        // The webview just resolved — re-broadcast all state so it
-        // picks up provider status, session list, etc. that were
-        // sent before the webview was ready.
-        this.webviewReadyCallback?.();
-      } else if (isApprovalResponse(msg)) {
-        const resolve = this.pendingApprovals.get(msg.id);
-        if (resolve) {
-          this.pendingApprovals.delete(msg.id);
-          resolve(msg.approved);
-        }
-      } else if (isSkillAutocompleteRequest(msg)) {
-        this.handleSkillAutocompleteRequest(msg.prefix);
-      } else if (isOpenSettingsRequest(msg)) {
-        // The gear icon in the chat header. Opens .champ/config.yaml (creating
-        // it if needed) — that's the primary config surface. Falls back to
-        // VS Code settings if no workspace is open (generateConfig handles it).
-        void vscode.commands.executeCommand("champ.generateConfig");
-      } else if (isSetYoloModeRequest(msg)) {
-        void vscode.workspace
-          .getConfiguration("champ")
-          .update("yoloMode", msg.enabled, vscode.ConfigurationTarget.Global);
-        this.syncPermissionsToStatus(msg.enabled);
-      } else if (isSetAutocompleteRequest(msg)) {
-        void vscode.workspace
-          .getConfiguration("champ")
-          .update(
-            "autocomplete.enabled",
-            msg.enabled,
-            vscode.ConfigurationTarget.Global,
-          );
-      } else if (isShowHelpRequest(msg)) {
-        // The `?` icon in the chat header. Opens docs/USER_GUIDE.md
-        // as an editor tab via a dedicated extension command.
-        void vscode.commands.executeCommand("champ.showHelp");
-      } else if (isSetModelRequest(msg)) {
-        // The model dropdown in the bottom bar. Routes to a command
-        // that surgically rewrites the active YAML config's
-        // top-level `provider:` line. The file watcher then triggers
-        // a fresh loadProvider().
-        void vscode.commands.executeCommand(
-          "champ.setActiveModel",
-          msg.providerName,
-          ...(msg.modelName !== undefined ? [msg.modelName] : []),
-        );
-      } else if (isFirstRunSelectRequest(msg)) {
-        // The user picked a starter config template from the
-        // onboarding panel. The extension command writes the template
-        // to disk and opens it in an editor.
-        void vscode.commands.executeCommand(
-          "champ.firstRunSelect",
-          msg.templateId,
-        );
-      } else if (isFirstRunDismissRequest(msg)) {
-        // The user dismissed the onboarding panel without picking a
-        // template. The extension command sets a globalState flag so
-        // it doesn't reappear.
-        void vscode.commands.executeCommand("champ.firstRunDismiss");
-      } else if (isDetectLocalEndpointsRequest(msg)) {
-        const endpoints = await detectKnownLocalEndpoints({
-          fetch: globalThis.fetch,
-          now: () => new Date().toISOString(),
-        });
-        this.postMessage({ type: "onboardingLocalDetected", endpoints });
-      } else if (isVerifyOnboardingProviderRequest(msg)) {
-        const resolvedKey =
-          msg.apiKey?.trim() ||
-          (this.apiKeyResolver
-            ? await this.apiKeyResolver(msg.provider)
-            : undefined);
-        const result = await verifyProviderConnection(
-          {
-            provider: msg.provider,
-            baseUrl: msg.baseUrl,
-            apiKey: resolvedKey,
-            model: msg.model,
-            runToolProbe: msg.runToolProbe,
-          },
-          { fetch: globalThis.fetch, now: () => new Date().toISOString() },
-        );
-        this.postMessage({
-          type: "onboardingVerification",
-          verification: result.verification,
-          models: result.models,
-        });
-      } else if (isCompleteOnboardingRequest(msg)) {
-        try {
-          if (msg.apiKey?.trim() && this.apiKeySaver) {
-            await this.apiKeySaver(msg.provider, msg.apiKey.trim());
-          }
-          await this.persistProviderSettings(
-            msg.provider,
-            msg.model,
-            msg.baseUrl,
-          );
-          if (msg.permissionProfile) {
-            const workspaceRoot =
-              vscode.workspace.workspaceFolders?.[0]?.uri.fsPath;
-            const targetDir = workspaceRoot
-              ? path.join(workspaceRoot, ".champ")
-              : path.join(os.homedir(), ".champ");
-            const cfgPath = path.join(targetDir, "config.yaml");
-            const cfgUri = vscode.Uri.file(cfgPath);
-            let prev: string | null = null;
-            try {
-              prev = new TextDecoder().decode(
-                await vscode.workspace.fs.readFile(cfgUri),
-              );
-            } catch {
-              prev = null;
-            }
-            const nextYaml = upsertConfigValueInYaml(
-              prev,
-              "agent.permissionProfile",
-              msg.permissionProfile,
-            );
-            await vscode.workspace.fs.createDirectory(
-              vscode.Uri.file(targetDir),
-            );
-            await vscode.workspace.fs.writeFile(
-              cfgUri,
-              new TextEncoder().encode(nextYaml),
-            );
-            this.updateOperationalStatus({
-              permissions: {
-                profile: msg.permissionProfile,
-                yoloMode: msg.permissionProfile === "autonomous",
-              },
-            });
-          }
-          await vscode.commands.executeCommand("champ.firstRunDismiss");
-          await vscode.commands.executeCommand("champ.reloadProvider");
-          if (msg.enableIndexing) {
-            void vscode.commands.executeCommand("champ.indexWorkspace");
-          }
-        } catch (err) {
-          void vscode.window.showErrorMessage(
-            `Champ: cannot complete onboarding: ${err instanceof Error ? err.message : String(err)}`,
-          );
-        }
-      } else if (isAttachFileRequest(msg)) {
-        // Decode the base64 content and store it until the next
-        // user message is sent. The enrichment happens in
-        // handleUserMessage → enrichWithAttachments.
-        const isImage = /^image\/(png|jpe?g|gif|webp)$/i.test(
-          msg.mimeType ?? "",
-        );
-        if (isImage) {
-          this.pendingAttachments.push({
-            filename: msg.filename,
-            content: "",
-            mimeType: msg.mimeType,
-            isImage: true,
-            imageData: msg.contentBase64,
-          });
-        } else {
-          try {
-            const content = Buffer.from(msg.contentBase64, "base64").toString(
-              "utf-8",
-            );
-            this.pendingAttachments.push({
-              filename: msg.filename,
-              content,
-              mimeType: msg.mimeType ?? "text/plain",
-              isImage: false,
-            });
-          } catch {
-            this.postMessage(
-              createError(`Failed to decode attached file: ${msg.filename}`),
-            );
-          }
-        }
-      } else if (isOpenFilePickerRequest(msg)) {
-        // VS Code webview CSP blocks native <input type="file">.
-        // Use VS Code's showOpenDialog and read the files ourselves.
-        void (async () => {
-          const uris = await vscode.window.showOpenDialog({
-            canSelectMany: true,
-            openLabel: "Attach",
-          });
-          if (!uris || uris.length === 0) return;
-          for (const uri of uris) {
-            try {
-              const data = await vscode.workspace.fs.readFile(uri);
-              const filename = uri.path.split("/").pop() ?? "file";
-              const ext = filename.split(".").pop()?.toLowerCase() ?? "";
-              const imageMimeMap: Record<string, string> = {
-                png: "image/png",
-                jpg: "image/jpeg",
-                jpeg: "image/jpeg",
-                gif: "image/gif",
-                webp: "image/webp",
-              };
-              const mimeType = imageMimeMap[ext] ?? "text/plain";
-              const isImage = ext in imageMimeMap;
-              if (isImage) {
-                const imageData = Buffer.from(data).toString("base64");
-                this.pendingAttachments.push({
-                  filename,
-                  content: "",
-                  mimeType,
-                  isImage: true,
-                  imageData,
-                });
-              } else {
-                const content = new TextDecoder().decode(data);
-                this.pendingAttachments.push({
-                  filename,
-                  content,
-                  mimeType,
-                  isImage: false,
-                });
-              }
-              // Tell webview to show the chip.
-              this.postMessage({
-                type: "attachFileAdded" as never,
-                filename,
-              } as never);
-            } catch {
-              this.postMessage(createError(`Failed to read: ${uri.fsPath}`));
-            }
-          }
-        })();
-      } else if (isSwitchSessionRequest(msg)) {
-        void vscode.commands.executeCommand(
-          "champ.switchSession",
-          msg.sessionId,
-        );
-      } else if (isNewSessionRequest(msg)) {
-        void vscode.commands.executeCommand("champ.newSession", msg.label);
-      } else if (isDeleteSessionRequest(msg)) {
-        void vscode.commands.executeCommand(
-          "champ.deleteSession",
-          msg.sessionId,
-        );
-      } else if (isRenameSessionRequest(msg)) {
-        void vscode.commands.executeCommand(
-          "champ.renameSession",
-          msg.sessionId,
-          msg.newLabel,
-        );
-      } else if (isReloadMcpServerRequest(msg)) {
-        void vscode.commands.executeCommand(
-          "champ.reloadMcpServer",
-          msg.serverName,
-        );
-      } else if (isReloadProviderRequest(msg)) {
-        void vscode.commands.executeCommand("champ.reloadProvider");
-      } else if (isMcpConfigSaveRequest(msg)) {
-        void vscode.commands.executeCommand(
-          "champ.saveMcpConfig",
-          msg.server,
-          msg.action,
-        );
-      } else if (isOpenWorkflowRunRequest(msg)) {
-        void vscode.commands.executeCommand("champ.openWorkflowRun", msg.runId);
-      } else if (isRerunWorkflowRequest(msg)) {
-        void vscode.commands.executeCommand("champ.rerunWorkflow", msg.runId);
-      } else if (isRunMultiAgentRequest(msg)) {
-        void vscode.commands.executeCommand("champ.runMultiAgent");
-      } else if (isRunTeamRequest(msg)) {
-        void vscode.commands.executeCommand("champ.runTeam");
-      } else if (isOpenConfigFileRequest(msg)) {
-        void vscode.commands.executeCommand("champ.generateConfig");
-      } else if (isRescanModelsRequest(msg)) {
-        void vscode.commands.executeCommand("champ.rescanModels");
-      } else if (isResetToAutoRequest(msg)) {
-        void vscode.commands.executeCommand("champ.resetToAuto");
-      } else if (isOpenGeneratedFileRequest(msg)) {
-        const raw = msg.filePath;
-        const workspaceRoot =
-          vscode.workspace.workspaceFolders?.[0]?.uri.fsPath ?? "";
-        // Resolve relative paths against the workspace root.
-        const resolved = path.isAbsolute(raw)
-          ? raw
-          : path.join(workspaceRoot, raw);
-        // Prevent path traversal — only open files inside the workspace.
-        const rootWithSep = workspaceRoot.endsWith(path.sep)
-          ? workspaceRoot
-          : workspaceRoot + path.sep;
-        if (
-          workspaceRoot &&
-          resolved !== workspaceRoot &&
-          !resolved.startsWith(rootWithSep)
-        ) {
-          void vscode.window.showErrorMessage(
-            `Champ: cannot open file outside workspace: ${raw}`,
-          );
-          return;
-        }
-        const fileUri = vscode.Uri.file(resolved);
-        void vscode.workspace.openTextDocument(fileUri).then((doc) => {
-          void vscode.window.showTextDocument(doc, {
-            viewColumn: vscode.ViewColumn.Beside,
-            preview: true,
-          });
-          // Open side-by-side markdown preview for .md files.
-          if (resolved.endsWith(".md")) {
-            void vscode.commands.executeCommand(
-              "markdown.showPreviewToSide",
-              fileUri,
-            );
-          }
-        });
-      } else if (isRevertEditRequest(msg)) {
-        void this.revertFileEdit(msg.path, msg.restoreContent);
-      } else if (isAcceptAllEditsRequest(msg)) {
-        this.diffOverlayController?.clearAll();
-        this.editTracker.reset();
-        this.editRecordsByPath.clear();
-      } else if (isRevertAllEditsRequest(msg)) {
-        for (const edit of msg.edits) {
-          await this.revertFileEdit(edit.path, edit.restoreContent);
-        }
-        this.diffOverlayController?.clearAll();
-        this.editTracker.reset();
-        this.editRecordsByPath.clear();
-      } else if (isForceApplyDiffRequest(msg)) {
-        await this.diffOverlayController?.forceApply(msg.filePath);
-      } else if (isDismissConflictingDiffRequest(msg)) {
-        this.diffOverlayController?.dismissDiff(msg.filePath);
-        this.editRecordsByPath.delete(msg.filePath);
-      } else if (isOpenDiffEditorRequest(msg)) {
-        const workspaceRoot =
-          vscode.workspace.workspaceFolders?.[0]?.uri.fsPath ?? "";
-        const target = path.isAbsolute(msg.filePath)
-          ? msg.filePath
-          : path.join(workspaceRoot, msg.filePath);
-        await this.diffOverlayController?.openDiffEditor(target);
-      } else if (isFetchMcpMarketplaceRequest(msg)) {
-        void (async () => {
-          try {
-            // Read the bundled manifest from the extension package.
-            // This eliminates the supply chain risk of fetching from a remote
-            // URL that could be compromised — no network call, no external trust.
-            const manifestUri = vscode.Uri.joinPath(
-              this.extensionUri,
-              "marketplace",
-              "mcp-manifest.json",
-            );
-            const bytes = await vscode.workspace.fs.readFile(manifestUri);
-            const raw = JSON.parse(new TextDecoder().decode(bytes)) as unknown;
-            const { McpMarketplaceClient } =
-              await import("../marketplace/mcp-marketplace-client.js");
-            const entries = Array.isArray(raw)
-              ? (raw as unknown[]).filter((e) =>
-                  McpMarketplaceClient.isValidEntry(e),
-                )
-              : [];
-            this.postMessage({ type: "mcpMarketplaceEntries", entries });
-          } catch {
-            this.postMessage({ type: "mcpMarketplaceEntries", entries: [] });
-          }
-        })();
-      } else if (isMcpMarketplaceInstallRequest(msg)) {
-        void vscode.commands.executeCommand(
-          "champ.browseMcpServers",
-          msg.entry,
-        );
-      } else if (isAcceptHunkAtLineRequest(msg)) {
-        void this.resolveOverlayHunk(msg, "accept");
-      } else if (isRejectHunkAtLineRequest(msg)) {
-        void this.resolveOverlayHunk(msg, "reject");
-      } else if (isFocusTeamAgentRequest(msg)) {
-        // no-op for now
-      } else if (isRunInTerminalRequest(msg)) {
-        void this.handleRunInTerminal(msg.command, msg.executionId);
-      } else if (isOpenMemoryBankRequest(msg)) {
-        void vscode.commands.executeCommand("champ.openMemoryBank");
-      } else if (isMemoryDeleteRequest(msg)) {
-        void this.memoryBank
-          ?.delete(msg.id)
-          .then(() => this.broadcastMemoryBadge());
-      } else if (isMemoryPinRequest(msg)) {
-        const op = msg.pinned
-          ? this.memoryBank?.pin(msg.id)
-          : this.memoryBank?.unpin(msg.id);
-        void op?.then(() => this.broadcastMemoryBadge());
-      } else if (isMemoryAddRequest(msg)) {
-        void this.memoryBank
-          ?.addManual(msg.text)
-          .then(() => this.broadcastMemoryBadge());
-      }
-    } catch (err) {
-      const message = err instanceof Error ? err.message : String(err);
-      this.postMessage(createError(message));
-    }
+    await routeWebviewMessage(this.asWebviewRouterHost(), msg);
+  }
+
+  private asWebviewRouterHost(): WebviewMessageRouterHost {
+    return {
+      agent: this.agent,
+      extensionUri: this.extensionUri,
+      operationalStatus: this.operationalStatus,
+      postMessage: (m) => this.postMessage(m),
+      apiKeyResolver: this.apiKeyResolver,
+      apiKeySaver: this.apiKeySaver,
+      pendingAttachments: this.pendingAttachments,
+      pendingApprovals: this.pendingApprovals,
+      editTracker: this.editTracker,
+      editRecordsByPath: this.editRecordsByPath,
+      diffOverlayController: this.diffOverlayController,
+      memoryBank: this.memoryBank,
+      webviewReadyCallback: this.webviewReadyCallback,
+      handleUserMessage: (text) => this.handleUserMessage(text),
+      handleNewChat: () => this.handleNewChat(),
+      handleCancel: () => this.handleCancel(),
+      handleSkillAutocompleteRequest: (prefix) =>
+        this.handleSkillAutocompleteRequest(prefix),
+      persistProviderSettings: (providerId, model, baseUrl) =>
+        this.persistProviderSettings(providerId, model, baseUrl),
+      updateOperationalStatus: (patch) => this.updateOperationalStatus(patch),
+      broadcastSettingsRegistry: (overrides) =>
+        this.broadcastSettingsRegistry(overrides),
+      syncPermissionsToStatus: (yoloOverride) =>
+        this.syncPermissionsToStatus(yoloOverride),
+      revertFileEdit: (path, restoreContent) =>
+        this.revertFileEdit(path, restoreContent),
+      resolveOverlayHunk: (hunkMsg, action) =>
+        this.resolveOverlayHunk(hunkMsg, action),
+      handleRunInTerminal: (command, executionId) =>
+        this.handleRunInTerminal(command, executionId),
+      broadcastMemoryBadge: () => this.broadcastMemoryBadge(),
+    };
   }
 
   /** Broadcast memory count badge to the chat webview. */
@@ -1434,7 +872,7 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
       }) ?? null;
 
     // Attach the edit tracker so file edits are captured for diff review.
-    this.agent.setEditReviewTracker(this.editTracker);
+    this.agent.setEditReviewTracker?.(this.editTracker);
 
     console.log("[champ] stream start");
     try {
@@ -1641,6 +1079,7 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
   }
 
   private handleCancel(): void {
+    void this.agent.abortTurn?.();
     if (this.activeAbortController) {
       this.updateOperationalStatus({
         task: { state: "cancelling", currentTool: undefined },
@@ -1990,19 +1429,12 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
     // undefined because the mock Uri.joinPath returns a stub, which
     // is fine — the HTML still contains the <!DOCTYPE html> marker
     // the tests look for.
-    let scriptUri = "";
     let styleUri = "";
     let codiconUri = "";
     let componentsUri = "";
     let hljsUri = "";
     let hljsCssUri = "";
     try {
-      const scriptPath = vscode.Uri.joinPath(
-        this.extensionUri,
-        "webview-ui",
-        "dist",
-        "main.js",
-      );
       const componentsPath = vscode.Uri.joinPath(
         this.extensionUri,
         "webview-ui",
@@ -2034,7 +1466,6 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
         "dist",
         "highlight-dark.min.css",
       );
-      scriptUri = webview.asWebviewUri(scriptPath).toString();
       componentsUri = webview.asWebviewUri(componentsPath).toString();
       styleUri = webview.asWebviewUri(stylePath).toString();
       codiconUri = webview.asWebviewUri(codiconPath).toString();
@@ -2074,7 +1505,6 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
   <div id="champ-panels"></div>
   <script nonce="${nonce}">if(!window.vscode&&typeof acquireVsCodeApi==="function"){window.vscode=acquireVsCodeApi();}</script>
   <script nonce="${nonce}" src="${componentsUri}"></script>
-  <script nonce="${nonce}" src="${scriptUri}"></script>
 </body>
 </html>`;
   }

@@ -25,6 +25,8 @@ test-reports/
 *.map
 .claude/worktrees/
 .worktrees/
+/bin/champ-*
+/bin/champ.exe
 /champ-*.sh
 # Accidental nested clone of this repository (use a sibling directory instead)
 /champ/

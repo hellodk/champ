@@ -2,7 +2,7 @@
 
 > **Canonical Guide:** The single consolidated User Guide & Reference now lives in **[../README.md](../README.md)**. This file is retained as a quick cross-reference.
 
-Complete guide for the **Champ VS Code extension** and the **headless `champ` CLI**. The **native Rust `champ` binary does not require Node.js** at runtime (including `champ index --rebuild` / `--watch`). Node.js 20+ is needed only for **`champ-ts`**, extension development, or building the VS Code extension from source. The VS Code extension needs VS Code 1.95+ (embedded Node). No root access is needed.
+Complete guide for the **Champ VS Code extension** and the **headless `champ` CLI**. The **native Rust `champ` binary does not require Node.js** at runtime (including `champ index --rebuild` / `--watch`). Node.js 20+ is needed only for **extension/webview development** or running `node dist/cli.js` from a git checkout. The VS Code extension needs VS Code 1.95+ (embedded Node). No root access is needed.
 
 **Installation (all paths):** [INSTALL.md](INSTALL.md).
 
@@ -18,7 +18,9 @@ Complete guide for the **Champ VS Code extension** and the **headless `champ` CL
 | Browser automation | Remote WebDriver / optional `CHAMP_USE_TS_CLI` Playwright | Extension tools (provider-dependent) |
 | Updates | `champ update` (release binaries) | VSIX reinstall / `scripts/champ install` |
 
-Agent loop implementation: **Rust** in the CLI, **TypeScript** in the extension today — behavior is covered by parity tests; see [plans/TS_SUNSET_UX_README_PLAN.md](plans/TS_SUNSET_UX_README_PLAN.md) for convergence work.
+Agent loop implementation: **Rust** in the CLI today; **TypeScript** in the extension today — behavior is covered by parity tests.
+
+**Direction (accepted 2026-12-24):** [plans/DECISION_MAXIMUM_RUST.md](plans/DECISION_MAXIMUM_RUST.md) — extension delegates turn execution to the **same bundled `champ` binary** (RPC) for speed/efficiency; TS remains thin VS Code glue + webview UI. **MR-2** (`champ.experimental.rustAgent`, default **on**) uses the native RPC agent; set the setting `false` for the legacy TypeScript loop. See [plans/TS_SUNSET_UX_README_PLAN.md](plans/TS_SUNSET_UX_README_PLAN.md) (**G4**, **W-RUST-EXT**).
 
 ## Index
 
@@ -54,19 +56,13 @@ git clone https://github.com/hellodk/champ.git && cd champ
 CHAMP_RUST_ONLY=1 ./scripts/install-from-git.sh
 ```
 
-### Optional TypeScript (`champ-ts`)
+### v3 — no global `champ-ts`
 
-Legacy TypeScript / Ink fallback only (`champ-ts` or `CHAMP_USE_TS_CLI=1`; native Rust TUI is `champ --tui`):
+**v3.0.0** removed the published `champ-ts` npm global CLI. Use Rust `champ` only ([INSTALL.md](INSTALL.md), [DEPRECATE_TS_CLI.md](DEPRECATE_TS_CLI.md)). `CHAMP_INSTALL_TS=1` and signed npm tarball installs fail by design.
 
-```bash
-curl -fsSL https://raw.githubusercontent.com/hellodk/champ/master/scripts/install.sh | CHAMP_INSTALL_TS=1 bash
-```
+**`champ update`:** native Rust installs update via signed GitHub release binaries — `champ update`, `champ update --check`, `champ update --force`, `champ update --ref <tag>`.
 
-Add `~/.local/bin` to your shell profile if needed: `export PATH="$HOME/.local/bin:$PATH"`.
-
-**`champ update`:** native Rust installs update via signed GitHub release binaries — `champ update`, `champ update --check`, `champ update --force`, `champ update --ref <tag>`. Legacy `champ-ts` / `CHAMP_USE_TS_CLI=1` still uses the npm global tarball updater.
-
-From a developer checkout: `pnpm link --global` after `node esbuild.mjs`, or `./scripts/install-from-git.sh` for both `champ` and `champ-ts`.
+From a developer checkout: `./scripts/install-from-git.sh` installs Rust `champ` and builds local `dist/cli.js` (not a global `champ-ts`). Extension work: `pnpm install && pnpm run compile`.
 
 ### VS Code Extension
 

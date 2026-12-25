@@ -70,7 +70,9 @@ pnpm run lint && pnpm run check-types
 - Enable **CodeQL** (`javascript-typescript` matrix in `.github/workflows/codeql.yml`).
 - Enable **GitHub Secret Scanning** + **Push Protection** under repository security settings.
 - Optional `.github/workflows/security.yml` running `pnpm audit`, `google/osv-scanner-action` on `pnpm-lock.yaml`, and `semgrep ci`.
-- Protect `master` with required checks (`lint`, `typecheck`, `unit-tests`, `CodeQL`), PR review requirement, and stale review dismissal.
+- Protect **`develop`** (integration) with required Tier A/B checks (`Lint`, `Type Check`, `Unit Tests`, Rust gates). See [INTEGRATION_BRANCH_CI.md](INTEGRATION_BRANCH_CI.md).
+- Protect **`master`** (release) with the same plus release readiness; macOS via nightly or `ci:full-platform`, not necessarily required on every PR.
+- PR review requirement and stale review dismissal on both.
 
 #### Check Runs vs the legacy combined status API
 

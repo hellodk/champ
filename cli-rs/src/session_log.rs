@@ -121,14 +121,42 @@ pub struct FileCheckpointRecord {
     pub entries: Vec<FileSnapshotEntry>,
 }
 
+pub(crate) fn checkpoint_state_root(workspace: &Path) -> Result<std::path::PathBuf, String> {
+    crate::remote_ssh::effective_local_state_dir(workspace)
+        .canonicalize()
+        .map_err(|e| format!("checkpoint state error: {e}"))
+}
+
 fn checkpoints_file(workspace: &Path, session_id: &str) -> Result<std::path::PathBuf, String> {
     if !is_valid_session_id(session_id) {
         return Err(format!("invalid session id: {session_id}"));
     }
-    Ok(workspace
+    Ok(checkpoint_state_root(workspace)?
         .join(".champ")
         .join("checkpoints")
         .join(format!("{session_id}.json")))
+}
+
+pub(crate) fn ensure_checkpoint_path_under_root(root: &Path, path: &Path) -> Result<(), String> {
+    let rel = path
+        .strip_prefix(root)
+        .map_err(|_| format!("checkpoint path escapes state directory: {}", path.display()))?;
+    let mut current = root.to_path_buf();
+    for component in rel.components() {
+        current.push(component);
+        match std::fs::symlink_metadata(&current) {
+            Ok(meta) if meta.file_type().is_symlink() => {
+                return Err(format!(
+                    "refusing symlinked checkpoint store: {}",
+                    current.display()
+                ));
+            }
+            Ok(_) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(format!("failed to inspect checkpoint store: {e}")),
+        }
+    }
+    Ok(())
 }
 
 pub fn load_file_checkpoints(
@@ -136,6 +164,8 @@ pub fn load_file_checkpoints(
     session_id: &str,
 ) -> Result<Vec<FileCheckpointRecord>, String> {
     let path = checkpoints_file(workspace, session_id)?;
+    let root = checkpoint_state_root(workspace)?;
+    ensure_checkpoint_path_under_root(&root, &path)?;
     match std::fs::symlink_metadata(&path) {
         Ok(meta) if meta.file_type().is_symlink() => {
             return Err(format!(
@@ -193,7 +223,8 @@ pub fn create_file_checkpoint(
     });
     let path = checkpoints_file(workspace, session_id)?;
     let json = serde_json::to_string_pretty(&records).map_err(|e| e.to_string())?;
-    crate::security::write_atomic_secure(&path, json.as_bytes(), true)?;
+    let root = checkpoint_state_root(workspace)?;
+    crate::security::write_atomic_secure_bytes_under(&root, &path, json.as_bytes(), true)?;
     Ok(id)
 }
 
@@ -217,7 +248,8 @@ pub fn record_post_checkpoint_hashes(
     }
     let path = checkpoints_file(workspace, session_id)?;
     let json = serde_json::to_string_pretty(&records).map_err(|e| e.to_string())?;
-    crate::security::write_atomic_secure(&path, json.as_bytes(), true)
+    let root = checkpoint_state_root(workspace)?;
+    crate::security::write_atomic_secure_bytes_under(&root, &path, json.as_bytes(), true)
 }
 
 pub fn restore_file_checkpoint(
@@ -456,6 +488,27 @@ fn count_records(path: &Path) -> Result<usize, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::ffi::OsString;
+
+    struct HomeEnvGuard(Option<OsString>);
+
+    impl HomeEnvGuard {
+        fn set(home: &Path) -> Self {
+            let previous = std::env::var_os("HOME");
+            std::env::set_var("HOME", home);
+            Self(previous)
+        }
+    }
+
+    impl Drop for HomeEnvGuard {
+        fn drop(&mut self) {
+            if let Some(previous) = self.0.take() {
+                std::env::set_var("HOME", previous);
+            } else {
+                std::env::remove_var("HOME");
+            }
+        }
+    }
 
     #[test]
     fn append_creates_jsonl() {
@@ -508,6 +561,59 @@ mod tests {
         let restored = restore_file_checkpoint(&ws, "s-bin", Some(&cp)).unwrap();
         assert_eq!(restored, vec!["img.bin"]);
         assert_eq!(std::fs::read(ws.join("img.bin")).unwrap(), orig_bytes);
+        let _ = std::fs::remove_dir_all(&ws);
+    }
+
+    #[test]
+    fn checkpoint_sshfs_manifest_uses_remote_state_and_restores() {
+        let _env_lock = crate::security::TEST_ENV_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let home = std::env::temp_dir().join(format!(
+            "champ-checkpoint-sshfs-session-{}-{}",
+            std::process::id(),
+            crate::security::random_hex(4)
+        ));
+        let _ = std::fs::remove_dir_all(&home);
+        let _home_guard = HomeEnvGuard::set(&home);
+        let mount = home.join(".champ/mounts/remote-session");
+        std::fs::create_dir_all(&mount).unwrap();
+        std::fs::write(mount.join("a.txt"), "before").unwrap();
+
+        let cp_id = create_file_checkpoint(&mount, "s-sshfs", &["a.txt".into()]).unwrap();
+        let state_store =
+            home.join(".champ/remote-state/remote-session/.champ/checkpoints/s-sshfs.json");
+        assert!(state_store.is_file(), "checkpoint manifest must be in local state");
+        assert!(
+            !mount.join(".champ/checkpoints/s-sshfs.json").exists(),
+            "checkpoint manifest must not be written into the mounted workspace"
+        );
+
+        std::fs::write(mount.join("a.txt"), "after").unwrap();
+        record_post_checkpoint_hashes(&mount, "s-sshfs", &cp_id).unwrap();
+        restore_file_checkpoint(&mount, "s-sshfs", Some(&cp_id)).unwrap();
+        assert_eq!(std::fs::read_to_string(mount.join("a.txt")).unwrap(), "before");
+        drop(_home_guard);
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn checkpoint_local_workspace_keeps_store_path() {
+        let ws = std::env::temp_dir().join(format!(
+            "champ-checkpoint-local-{}-{}",
+            std::process::id(),
+            crate::security::random_hex(4)
+        ));
+        std::fs::create_dir_all(&ws).unwrap();
+
+        let ws_root = ws.canonicalize().expect("workspace canonicalize");
+        assert_eq!(
+            checkpoints_file(&ws, "s-local").unwrap(),
+            ws_root
+                .join(".champ")
+                .join("checkpoints")
+                .join("s-local.json")
+        );
         let _ = std::fs::remove_dir_all(&ws);
     }
 

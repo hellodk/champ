@@ -14,8 +14,8 @@ use champ_cli_rs::mcp_client::McpServerStatus;
 use champ_cli_rs::tui::render::{draw_ui, wrapped_line_count};
 use champ_cli_rs::tui::state::{
     format_lsp_details, format_lsp_summary, format_mcp_summary, tail_chars, EndpointModalMode,
-    EndpointRow, ModelChoiceInfo, OverlayModal, SessionRow, TranscriptKind, TuiState, TuiTheme,
-    WorkerCmd, WorkerEvent,
+    EndpointRow, ModelChoiceInfo, OverlayModal, PendingApprovalState, SessionRow, TranscriptKind,
+    TuiState, TuiTheme, WorkerCmd, WorkerEvent,
 };
 use champ_cli_rs::tui::worker::{repl_prompt_approval, repl_prompt_ask_user};
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
@@ -289,6 +289,10 @@ async fn scrollable_modals_and_searchable_model_picker() {
             id: format!("sess-{i:02}"),
             label: format!("sess-{i:02} · {i} msgs"),
             messages: i,
+            path: ws
+                .join(".champ")
+                .join("sessions")
+                .join(format!("sess-{i:02}.jsonl")),
         })
         .collect();
 
@@ -891,6 +895,10 @@ async fn modal_mouse_scroll_and_row_click_and_copy_mouse_commands() {
             id: format!("s-{i}"),
             label: format!("Session {i}"),
             messages: i + 1,
+            path: ws
+                .join(".champ")
+                .join("sessions")
+                .join(format!("s-{i}.jsonl")),
         })
         .collect();
     st.modal = OverlayModal::Sessions { cursor: 0 };
@@ -934,7 +942,15 @@ async fn modal_mouse_scroll_and_row_click_and_copy_mouse_commands() {
         &abort,
     );
     assert_eq!(st.modal, OverlayModal::None);
-    assert!(matches!(rx.try_recv().unwrap(), WorkerCmd::Slash(s) if s == format!("/session s-{row_idx}")));
+    assert!(matches!(
+        rx.try_recv().unwrap(),
+        WorkerCmd::ResumeSession { id, path }
+            if id == format!("s-{row_idx}")
+                && path == ws
+                    .join(".champ")
+                    .join("sessions")
+                    .join(format!("s-{row_idx}.jsonl"))
+    ));
 
     // Clicking a recorded tool card toggles expanded_tool
     st.tool_records.push(champ_cli_rs::tui::tool_cards::ToolRecord {
@@ -1231,6 +1247,86 @@ async fn doctor_expands_tabs_active_health_never_fakes_healthy_and_hf_paths_clea
     let doc_buf = buffer_text(&term);
     assert!(!doc_buf.contains('\t'), "doctor modal must never emit raw tabs");
     assert!(doc_buf.contains("192.168.1.64:8030"), "buf={doc_buf}");
+
+    let _ = std::fs::remove_dir_all(&ws);
+}
+
+#[tokio::test]
+async fn fullscreen_approval_keys_reply_and_clear_pending() {
+    let ws = temp_ws("approval-keys");
+    let mut st = make_state(&ws).await;
+    let (cmd_tx, _cmd_rx) = mpsc::channel();
+    let abort = Arc::new(AtomicBool::new(false));
+
+    let (approve_tx, approve_rx) = mpsc::channel();
+    st.pending_approval = Some(PendingApprovalState {
+        request: ApprovalRequest::new(
+            "write_file",
+            &serde_json::json!({ "path": "README.md" }),
+            "supervised write",
+            None,
+        ),
+        reply: approve_tx,
+    });
+
+    st.handle_key(
+        KeyEvent::new(KeyCode::Char('y'), KeyModifiers::NONE),
+        &cmd_tx,
+        &abort,
+    );
+    assert!(st.pending_approval.is_none());
+    assert!(approve_rx.recv().unwrap());
+
+    let (deny_tx, deny_rx) = mpsc::channel();
+    st.pending_approval = Some(PendingApprovalState {
+        request: ApprovalRequest::new(
+            "write_file",
+            &serde_json::json!({ "path": "README.md" }),
+            "supervised write",
+            None,
+        ),
+        reply: deny_tx,
+    });
+    st.handle_key(
+        KeyEvent::new(KeyCode::Char('n'), KeyModifiers::NONE),
+        &cmd_tx,
+        &abort,
+    );
+    assert!(st.pending_approval.is_none());
+    assert!(!deny_rx.recv().unwrap());
+
+    let _ = std::fs::remove_dir_all(&ws);
+}
+
+#[tokio::test]
+async fn sessions_modal_enter_emits_resume_session() {
+    let ws = temp_ws("sessions-enter");
+    let mut st = make_state(&ws).await;
+    let (cmd_tx, cmd_rx) = mpsc::channel();
+    let abort = Arc::new(AtomicBool::new(false));
+
+    let path = ws.join(".champ").join("sessions").join("alpha.jsonl");
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    std::fs::write(&path, b"{}\n").unwrap();
+    st.available_sessions = vec![SessionRow {
+        id: "alpha".into(),
+        label: "Alpha".into(),
+        messages: 3,
+        path: path.clone(),
+    }];
+    st.modal = OverlayModal::Sessions { cursor: 0 };
+
+    st.handle_key(
+        KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+        &cmd_tx,
+        &abort,
+    );
+    assert_eq!(st.modal, OverlayModal::None);
+    assert!(matches!(
+        cmd_rx.try_recv().unwrap(),
+        WorkerCmd::ResumeSession { id, path: p }
+            if id == "alpha" && p == path
+    ));
 
     let _ = std::fs::remove_dir_all(&ws);
 }

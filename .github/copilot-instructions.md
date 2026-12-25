@@ -27,6 +27,14 @@ Champ is a TypeScript AI coding agent for **VS Code** (`dist/extension.js` + `we
 - `test/` — `unit/`, `integration/`, `e2e/`, `eval/`, and `test/__mocks__/vscode.ts`
 - `.github/workflows/ci.yml` — Required CI gates (`lint`, `typecheck`, `unit-tests`, `integration-tests`, `e2e-tests`, `supply-chain`)
 
+## Git & CI (integration branch)
+
+- **Integrate on `develop`**; **`master`** is release-only. Branch `feat/*` / `fix/*` from `develop`; open PRs with **base `develop`** (see [docs/INTEGRATION_BRANCH_CI.md](../docs/INTEGRATION_BRANCH_CI.md)).
+- **Topic-branch pushes do not run GitHub CI** — only PRs and pushes to `develop` / `master`. Do not expect a full matrix on every push.
+- **macOS** runs on PRs only with label **`ci:full-platform`**, `workflow_dispatch`, or nightly `full-platform.yml` — not on every PR (90m timeout).
+- Local push: fast pre-push (`.husky/pre-push`); full local parity: `pnpm run test:ci:local`. Use targeted `vitest run <file>` / `cargo test` while iterating.
+- CI failure: fix the **PR head branch**; Actions run title shows `head → base`.
+
 ## Guardrails
 
 - Keep changes minimal and scoped to the assigned task.

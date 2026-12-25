@@ -261,6 +261,21 @@ export interface McpStatusMessage {
   servers: McpServerStatus[];
 }
 
+/** Native / headless LSP pool status (Rust `list_lsp` when rustAgent owns the RPC child). */
+export interface LspServerStatus {
+  id: string;
+  command: string;
+  running: boolean;
+  root?: string;
+  diagnosticsFiles: number;
+  error?: string;
+}
+
+export interface LspStatusMessage {
+  type: "lspStatus";
+  servers: LspServerStatus[];
+}
+
 export interface McpAnalyticsMessage {
   type: "mcpAnalytics";
   totalCalls: number;
@@ -576,6 +591,7 @@ export type ExtensionToWebviewMessage =
   | MetricsUpdateMessage
   | SessionTokenUsageMessage
   | McpStatusMessage
+  | LspStatusMessage
   | McpAnalyticsMessage
   | WorkflowHistoryUpdateMessage
   | FileEditDiffMessage

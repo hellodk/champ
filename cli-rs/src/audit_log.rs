@@ -1,14 +1,22 @@
 //! Hash-chained append-only audit trail for native CLI tool use (`.champ/audit.jsonl`).
 
 use std::fs::File;
-use std::io::{BufRead, BufReader, Seek, SeekFrom};
-use std::path::Path;
+use std::io::{BufRead, BufReader, Read, Seek, SeekFrom};
+use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
 use serde_json::json;
 
 const GENESIS_HASH: &str = "0000000000000000000000000000000000000000000000000000000000000000";
+pub const VERIFIED_CHAIN_STATUS: &str = "verified SHA-256 hash chain";
 static AUDIT_WRITE_LOCK: Mutex<()> = Mutex::new(());
+
+/// Canonical path to the workspace's `.champ/audit.jsonl` (redirected to local state for SSHFS mounts).
+pub fn canonical_audit_path(workspace: &Path) -> PathBuf {
+    crate::remote_ssh::effective_local_state_dir(workspace)
+        .join(".champ")
+        .join("audit.jsonl")
+}
 
 fn sha256_hex(data: &[u8]) -> String {
     crate::security::sha256_bytes(data)
@@ -124,7 +132,7 @@ pub fn record_tool_with_duration(
             return;
         }
     };
-    let path = dir.join("audit.jsonl");
+    let path = canonical_audit_path(workspace);
     let at = chrono_lite_iso();
     let scrubbed = detail.map(crate::security::scrub_secrets_in_text);
     let prev_hash = match last_audit_hash(&path) {
@@ -173,16 +181,91 @@ pub struct AuditTailEntry {
     pub detail: Option<String>,
 }
 
-fn read_audit_snapshot(workspace: &Path) -> Result<String, &'static str> {
-    let state_ws = crate::remote_ssh::effective_local_state_dir(workspace);
-    let dir = state_ws.join(".champ");
-    let path = dir.join("audit.jsonl");
+/// Atomically read a locked snapshot of the canonical `.champ/audit.jsonl` for `workspace`.
+pub fn read_audit_snapshot(workspace: &Path) -> Result<String, &'static str> {
+    let path = canonical_audit_path(workspace);
+    let Some(dir) = path.parent() else {
+        return Err("no audit log");
+    };
+    let Some(state_ws) = dir.parent() else {
+        return Err("no audit log");
+    };
     if !path.exists() {
         return Err("no audit log");
     }
     let _guard = AUDIT_WRITE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    let _file_lock = AuditFileLock::acquire(&state_ws, false).map_err(|_| "audit lock failed")?;
+    let _file_lock = AuditFileLock::acquire(state_ws, false).map_err(|_| "audit lock failed")?;
     std::fs::read_to_string(&path).map_err(|_| "no audit log")
+}
+
+/// Read up to `max_records` most-recent JSON audit events (newest-first) from the canonical
+/// audit log, bounding both disk read window and total returned serialized bytes to `max_bytes`.
+pub fn read_recent_events_json(
+    workspace: &Path,
+    max_records: usize,
+    max_bytes: usize,
+) -> Vec<serde_json::Value> {
+    if max_records == 0 || max_bytes == 0 {
+        return Vec::new();
+    }
+    let path = canonical_audit_path(workspace);
+    let Some(state_ws) = path.parent().and_then(Path::parent) else {
+        return Vec::new();
+    };
+    if !path.exists() {
+        return Vec::new();
+    }
+    let _guard = AUDIT_WRITE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let Ok(_file_lock) = AuditFileLock::acquire(state_ws, false) else {
+        return Vec::new();
+    };
+    let Ok(mut file) = File::open(&path) else {
+        return Vec::new();
+    };
+    let Ok(meta) = file.metadata() else {
+        return Vec::new();
+    };
+    let len = meta.len();
+    if len == 0 {
+        return Vec::new();
+    }
+    let tail_window = len.min(max_bytes as u64);
+    let truncated_head = len > tail_window;
+    if truncated_head && file.seek(SeekFrom::End(-(tail_window as i64))).is_err() {
+        return Vec::new();
+    }
+    let mut buf = Vec::with_capacity(tail_window as usize);
+    if file.take(tail_window).read_to_end(&mut buf).is_err() {
+        return Vec::new();
+    }
+    let text = String::from_utf8_lossy(&buf);
+    let slice = if truncated_head {
+        match text.find('\n') {
+            Some(idx) => &text[idx + 1..],
+            None => return Vec::new(),
+        }
+    } else {
+        &text
+    };
+    let mut events = Vec::new();
+    let mut total_bytes = 0usize;
+    for line in slice.lines().rev() {
+        if events.len() >= max_records {
+            break;
+        }
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if total_bytes.saturating_add(trimmed.len()) > max_bytes {
+            break;
+        }
+        if let Ok(val) = serde_json::from_str::<serde_json::Value>(trimmed) {
+            total_bytes += trimmed.len();
+            events.push(val);
+        }
+    }
+    events
 }
 
 pub fn tail_events(workspace: &Path, limit: usize) -> Vec<AuditTailEntry> {
@@ -213,9 +296,8 @@ pub fn tail_events(workspace: &Path, limit: usize) -> Vec<AuditTailEntry> {
     entries
 }
 
-/// Verify SHA-256 hash chain across `.champ/audit.jsonl`.
-pub fn verify_hash_chain(workspace: &Path) -> Result<usize, &'static str> {
-    let text = read_audit_snapshot(workspace)?;
+/// Verify SHA-256 hash chain across raw JSONL audit log contents.
+pub fn verify_hash_chain_from_str(text: &str) -> Result<usize, &'static str> {
     let mut n = 0usize;
     let mut expected_prev = GENESIS_HASH.to_string();
     let mut saw_unchained = false;
@@ -259,9 +341,15 @@ pub fn verify_hash_chain(workspace: &Path) -> Result<usize, &'static str> {
     Ok(n)
 }
 
+/// Verify SHA-256 hash chain across `.champ/audit.jsonl`.
+pub fn verify_hash_chain(workspace: &Path) -> Result<usize, &'static str> {
+    let text = read_audit_snapshot(workspace)?;
+    verify_hash_chain_from_str(&text)
+}
+
 pub fn hash_chain_status(workspace: &Path) -> &'static str {
     match verify_hash_chain(workspace) {
-        Ok(_) => "verified SHA-256 hash chain",
+        Ok(_) => VERIFIED_CHAIN_STATUS,
         Err(msg) => msg,
     }
 }

@@ -10,46 +10,63 @@ import path from "node:path";
  */
 
 const ROOT = path.resolve(__dirname, "../../..");
-const MAIN_JS = readFileSync(
-  path.join(ROOT, "webview-ui/static/main.js"),
+const BOOTSTRAP_SRC = readFileSync(
+  path.join(ROOT, "webview-ui/src/chat-shell-bootstrap.ts"),
   "utf8",
 );
 const PROVIDER = readFileSync(
   path.join(ROOT, "src/ui/chat-view-provider.ts"),
   "utf8",
 );
+const COMPONENTS_JS = readFileSync(
+  path.join(ROOT, "webview-ui/dist/components.js"),
+  "utf8",
+);
+const COMPOSER_INPUT_SRC = readFileSync(
+  path.join(ROOT, "webview-ui/src/chat-composer-input.ts"),
+  "utf8",
+);
+const MESSAGE_STREAM_SRC = readFileSync(
+  path.join(ROOT, "webview-ui/src/chat-message-stream.tsx"),
+  "utf8",
+);
+const EXTENSION_LISTENER_SRC = readFileSync(
+  path.join(ROOT, "webview-ui/src/chat-extension-message-listener.ts"),
+  "utf8",
+);
 
 describe("streaming render batching (#110)", () => {
   it("appendStreamDelta buffers and defers to the rAF scheduler", () => {
-    const fn = MAIN_JS.slice(
-      MAIN_JS.indexOf("function appendStreamDelta"),
-      MAIN_JS.indexOf("function scheduleStreamRender"),
+    const fn = MESSAGE_STREAM_SRC.slice(
+      MESSAGE_STREAM_SRC.indexOf("function appendStreamDelta"),
+      MESSAGE_STREAM_SRC.indexOf("function appendThinking"),
     );
     expect(fn).toContain("scheduleStreamRender(false)");
-    // No direct DOM re-render inside the delta path
     expect(fn).not.toContain(".innerHTML = renderMarkdown(");
     expect(fn).not.toContain("applyHighlightToBlock");
   });
 
   it("mid-stream renders skip highlighting; final pass highlights once", () => {
-    const fn = MAIN_JS.slice(
-      MAIN_JS.indexOf("function flushStreamRender"),
-      MAIN_JS.indexOf("let hljsReady"),
+    const fn = MESSAGE_STREAM_SRC.slice(
+      MESSAGE_STREAM_SRC.indexOf("function flushStreamRender"),
+      MESSAGE_STREAM_SRC.indexOf("function activateMessageEdit"),
     );
     expect(fn).toContain("isFinal");
-    // highlight only behind the final flag
     expect(fn).toMatch(
       /if \(isFinal\) \{\s*\n\s*highlightPendingBlocks\(body\);/,
     );
   });
 
   it("streamDelta message path performs no per-delta run-button scan", () => {
-    const start = MAIN_JS.indexOf("case 'streamDelta':");
-    const caseBody = MAIN_JS.slice(start, MAIN_JS.indexOf("case 'streamEnd'"));
+    const start = EXTENSION_LISTENER_SRC.indexOf('case "streamDelta"');
+    const caseBody = EXTENSION_LISTENER_SRC.slice(
+      start,
+      EXTENSION_LISTENER_SRC.indexOf('case "streamEnd"'),
+    );
     expect(caseBody).not.toContain("injectRunButtons()");
-    const endCase = MAIN_JS.slice(
-      MAIN_JS.indexOf("case 'streamEnd'"),
-      MAIN_JS.indexOf("case 'streamEnd'") + 1200,
+    const endCase = EXTENSION_LISTENER_SRC.slice(
+      EXTENSION_LISTENER_SRC.indexOf('case "streamEnd"'),
+      EXTENSION_LISTENER_SRC.indexOf('case "streamEnd"') + 1200,
     );
     expect(endCase).toContain("scheduleStreamRender(true)");
   });
@@ -63,57 +80,50 @@ describe("lazy highlight.js (#110)", () => {
     expect(PROVIDER).toContain("__CHAMP_HLJS_SRC__");
   });
 
-  it("main.js loads hljs lazily on first need", () => {
-    expect(MAIN_JS).toContain("function ensureHljs");
-    expect(MAIN_JS).toContain("__CHAMP_HLJS_SRC__");
-    // Loader must create the script element dynamically, not at parse time
-    expect(MAIN_JS).toContain("document.createElement('script')");
+  it("components.js loads hljs lazily on first highlight need", () => {
+    expect(BOOTSTRAP_SRC).not.toContain("highlightPendingBlocks");
+    expect(COMPONENTS_JS).toContain("__CHAMP_HLJS_SRC__");
+    expect(COMPONENTS_JS).toContain('document.createElement("script")');
   });
 });
 
 describe("stale-stream watchdog (#132)", () => {
   it("streamEnd clears streaming BEFORE the render/finalize steps", () => {
-    const start = MAIN_JS.indexOf("case 'streamEnd':");
-    const caseBody = MAIN_JS.slice(
-      start,
-      MAIN_JS.indexOf("case 'streamEnd'") + 1200,
-    );
-    // Defensive ordering: the cursor must not depend on render/hljs/thinking
-    // not throwing. setStreaming(false) runs first.
+    const start = EXTENSION_LISTENER_SRC.indexOf('case "streamEnd"');
+    const caseBody = EXTENSION_LISTENER_SRC.slice(start, start + 1200);
     expect(caseBody.indexOf("setStreaming(false);")).toBeLessThan(
       caseBody.indexOf("scheduleStreamRender(true)"),
     );
   });
 
   it("the error message path force-exits streaming as a safety net", () => {
-    const start = MAIN_JS.indexOf("case 'error':");
-    const caseBody = MAIN_JS.slice(
+    const start = EXTENSION_LISTENER_SRC.indexOf('case "error"');
+    const caseBody = EXTENSION_LISTENER_SRC.slice(
       start,
-      MAIN_JS.indexOf("case 'modeChanged':"),
+      EXTENSION_LISTENER_SRC.indexOf('case "modeChanged"'),
     );
     expect(caseBody).toContain("setStreaming(false)");
   });
 
   it("arms a watchdog on stream start and resets it on deltas", () => {
-    expect(MAIN_JS).toContain("STREAM_WATCHDOG_MS");
-    expect(MAIN_JS).toContain("function armStreamingWatchdog");
-    expect(MAIN_JS).toContain("function clearStreamingWatchdog");
-    // Streaming deltas re-arm the timer so a live stream never false-fires.
+    expect(MESSAGE_STREAM_SRC).toContain("STREAM_WATCHDOG_MS");
+    expect(MESSAGE_STREAM_SRC).toContain("function armStreamingWatchdog");
+    expect(MESSAGE_STREAM_SRC).toContain("function clearStreamingWatchdog");
     expect(
-      MAIN_JS.slice(
-        MAIN_JS.indexOf("function appendStreamDelta"),
-        MAIN_JS.indexOf("function scheduleStreamRender"),
+      MESSAGE_STREAM_SRC.slice(
+        MESSAGE_STREAM_SRC.indexOf("function appendStreamDelta"),
+        MESSAGE_STREAM_SRC.indexOf("function appendThinking"),
       ),
     ).toContain("armStreamingWatchdog()");
   });
 
-  it("setStreaming(false) always clears the watchdog timer", () => {
-    const fn = MAIN_JS.slice(
-      MAIN_JS.indexOf("function setStreaming("),
-      MAIN_JS.indexOf("function appendMessage"),
+  it("setStreaming toggles the stream watchdog via chat-composer-input", () => {
+    const fn = COMPOSER_INPUT_SRC.slice(
+      COMPOSER_INPUT_SRC.indexOf("function setStreaming"),
+      COMPOSER_INPUT_SRC.indexOf("function sendCurrentInput"),
     );
-    expect(fn).toContain("armStreamingWatchdog()");
-    expect(fn).toContain("clearStreamingWatchdog()");
-    expect(fn).toContain("setTimeout");
+    expect(fn).toContain("armStreamingWatchdog");
+    expect(fn).toContain("clearStreamingWatchdog");
+    expect(BOOTSTRAP_SRC).toContain("createComposerInputController");
   });
 });

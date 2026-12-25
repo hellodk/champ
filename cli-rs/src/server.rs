@@ -251,6 +251,8 @@ pub fn load_or_create_token() -> Result<String, String> {
 }
 
 const MAX_HTTP_BODY: usize = 2 * 1024 * 1024;
+const MAX_HTTP_AUDIT_EVENTS: usize = 50;
+const MAX_HTTP_AUDIT_BYTES: usize = 256 * 1024;
 const MAX_SERVER_SESSIONS: usize = 128;
 const MAX_SESSION_ID_LEN: usize = 128;
 const MAX_SERVER_RUNS: usize = 200;
@@ -544,15 +546,12 @@ pub async fn handle_http_request(
     }
 
     if method == Method::GET && path == "/v1/audit" {
-        let audit_path = state.workspace.join(".champ").join("audit.jsonl");
-        let lines: Vec<Value> = fs::read_to_string(&audit_path)
-            .unwrap_or_default()
-            .lines()
-            .rev()
-            .take(50)
-            .filter_map(|l| serde_json::from_str::<Value>(l).ok())
-            .collect();
-        return Ok(json_response(StatusCode::OK, json!({ "events": lines })));
+        let events = crate::audit_log::read_recent_events_json(
+            &state.workspace,
+            MAX_HTTP_AUDIT_EVENTS,
+            MAX_HTTP_AUDIT_BYTES,
+        );
+        return Ok(json_response(StatusCode::OK, json!({ "events": events })));
     }
 
     if method == Method::GET && path == "/runs" {
@@ -1560,6 +1559,39 @@ pub fn run_connect_cli(argv: &[String]) -> i32 {
 mod tests {
     use super::*;
 
+    struct TemporaryHome {
+        path: PathBuf,
+        original_home: Option<std::ffi::OsString>,
+    }
+
+    impl TemporaryHome {
+        fn new() -> Self {
+            let path = std::env::temp_dir().join(format!(
+                "champ-server-test-home-{}-{}",
+                std::process::id(),
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap()
+                    .as_nanos()
+            ));
+            fs::create_dir_all(&path).unwrap();
+            let original_home = std::env::var_os("HOME");
+            std::env::set_var("HOME", &path);
+            Self { path, original_home }
+        }
+    }
+
+    impl Drop for TemporaryHome {
+        fn drop(&mut self) {
+            if let Some(home) = self.original_home.take() {
+                std::env::set_var("HOME", home);
+            } else {
+                std::env::remove_var("HOME");
+            }
+            let _ = fs::remove_dir_all(&self.path);
+        }
+    }
+
     #[tokio::test]
     async fn http_server_enforces_bearer_auth_and_serves_health_metrics_models() {
         let ws = std::env::temp_dir().join(format!("champ-srv-{}", std::process::id()));
@@ -1616,6 +1648,94 @@ mod tests {
 
         task.abort();
         let _ = fs::remove_dir_all(&ws);
+    }
+
+    #[tokio::test]
+    async fn http_server_audit_reads_sshfs_redirected_state_with_record_and_byte_bounds() {
+        let _env_lock = crate::security::TEST_ENV_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let home = TemporaryHome::new();
+        let mount_id = format!(
+            "server-audit-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        );
+        let ws = home.path.join(".champ").join("mounts").join(&mount_id);
+        fs::create_dir_all(&ws).unwrap();
+        let expected_state = home.path.join(".champ").join("remote-state").join(&mount_id);
+        let effective_state = crate::remote_ssh::effective_local_state_dir(&ws);
+        assert_eq!(effective_state, expected_state);
+        let audit_path = crate::audit_log::canonical_audit_path(&ws);
+        assert_eq!(audit_path, expected_state.join(".champ").join("audit.jsonl"));
+        fs::create_dir_all(audit_path.parent().unwrap()).unwrap();
+
+        let small_lines = (0..MAX_HTTP_AUDIT_EVENTS + 10)
+            .map(|idx| json!({ "event": idx }).to_string())
+            .collect::<Vec<_>>();
+        fs::write(&audit_path, format!("{}\n", small_lines.join("\n"))).unwrap();
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let state = Arc::new(ServerState::new(&ws, &Flags::default(), "audit-token".into()));
+        let st_bg = Arc::clone(&state);
+        let task = tokio::spawn(async move {
+            loop {
+                let Ok((stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let io = TokioIo::new(stream);
+                let st = Arc::clone(&st_bg);
+                tokio::spawn(async move {
+                    let svc = service_fn(move |req| handle_http_request(Arc::clone(&st), req));
+                    let _ = http1::Builder::new().serve_connection(io, svc).await;
+                });
+            }
+        });
+
+        let client = Client::new();
+        let response = client
+            .get(format!("http://{addr}/v1/audit"))
+            .bearer_auth("audit-token")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), reqwest::StatusCode::OK);
+        let body: Value = response.json().await.unwrap();
+        let events = body["events"].as_array().unwrap();
+        assert_eq!(events.len(), MAX_HTTP_AUDIT_EVENTS);
+        assert_eq!(events[0]["event"], MAX_HTTP_AUDIT_EVENTS + 9);
+        assert!(!ws.join(".champ").join("audit.jsonl").exists());
+
+        let large_lines = (0..MAX_HTTP_AUDIT_EVENTS + 10)
+            .map(|idx| json!({ "event": idx, "detail": "x".repeat(6 * 1024) }).to_string())
+            .collect::<Vec<_>>();
+        fs::write(&audit_path, format!("{}\n", large_lines.join("\n"))).unwrap();
+        let response = client
+            .get(format!("http://{addr}/v1/audit"))
+            .bearer_auth("audit-token")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), reqwest::StatusCode::OK);
+        let body: Value = response.json().await.unwrap();
+        let events = body["events"].as_array().unwrap();
+        let returned_event_bytes = events
+            .iter()
+            .map(|event| serde_json::to_vec(event).unwrap().len())
+            .sum::<usize>();
+        assert!(events.len() <= MAX_HTTP_AUDIT_EVENTS);
+        assert!(returned_event_bytes <= MAX_HTTP_AUDIT_BYTES);
+        assert_eq!(
+            events.first().and_then(|event| event["event"].as_u64()),
+            Some((MAX_HTTP_AUDIT_EVENTS + 9) as u64)
+        );
+        assert!(!ws.join(".champ").join("audit.jsonl").exists());
+
+        task.abort();
     }
 
     #[tokio::test]

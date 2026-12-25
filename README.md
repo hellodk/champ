@@ -42,7 +42,7 @@ This `README.md` is the **single comprehensive User Guide & Reference** for Cham
   - [VS Code Extension](#vs-code-extension)
 - [Config & Environment Variables](#config--environment-variables)
 - [SSH Remote Development & System Dependencies](#ssh-remote-development--system-dependencies)
-- [Migration from champ-ts (pre-v3)](#migration-from-champ-ts-pre-v3)
+- [Migration from champ-ts](#migration-from-champ-ts)
 - [Development](#development)
 - [License](#license)
 
@@ -67,13 +67,13 @@ Honest **UX-only** snapshot (terminal + IDE surfaces, not model quality). Scores
 | Dimension | Typical terminal agent | Typical IDE chat extension | Typical git-diff agent | **Champ** |
 |-----------|------------------------|----------------------------|------------------------|-----------|
 | **Terminal polish** | Often high | — | Low (by design) | **Mid–high** — Ratatui TUI/REPL/RPC; legacy Ink TUI deprecated for v3 |
-| **IDE polish** | Weak / optional | Often high (chat-native) | — | **Mid** — broad panels (MCP, teams, memory); chat shell still migrating off legacy `main.js` to Preact |
+| **IDE polish** | Weak / optional | Often high (chat-native) | — | **Mid** — broad panels (MCP, teams, memory); chat shell is Preact + typed bootstrap (`chat-shell-bootstrap.ts`) |
 | **Approvals & trust** | Varies | Often strong diff review | Git diff review | **Strong** — structured previews, policy profiles, Bubblewrap, hash-chained audit |
 | **Local / offline LLM** | Often cloud-first | Provider-dependent | API-flexible | **Strong** — Ollama defaults, endpoint-first onboarding, **no Node for the Rust CLI** |
 | **Complexity** | Medium | Low–medium in VS Code | **Low** | **High** — many commands, TUI screens, extension panels; payoff is depth for self-hosted teams |
 
 **Strengths:** security-visible UX, local-first installs, terminal **and** IDE breadth (sessions, teams, MCP, LSP tools, checkpoints).  
-**Gaps vs polished daily drivers:** split legacy paths (`champ-ts` / Ink until v3), dual agent runtimes (Rust CLI vs TS extension), smaller public adoption than mainstream agents.
+**Gaps vs polished daily drivers:** extension still carries a legacy TS agent loop behind `champ.experimental.rustAgent: false`, smaller public adoption than mainstream agents.
 
 ---
 
@@ -83,24 +83,25 @@ Honest **UX-only** snapshot (terminal + IDE surfaces, not model quality). Scores
 |-----|---------|
 | Self-hosted / regulated team pilot with local LLMs, want approvals + audit | **Good fit** — pin a release, run `champ doctor`, use Rust `champ` as the default CLI |
 | Polished single-vendor terminal **or** IDE daily driver with one UX everywhere | **Not yet** — Champ is wider but less single-stack coherent |
-| Enterprise SLA with one behavior everywhere CLI↔IDE | **Late beta** — track [Engineering roadmap](#engineering-roadmap); expect `champ-ts` removal in **v3.0.0** |
+| Enterprise SLA with one behavior everywhere CLI↔IDE | **Late beta** — track [Engineering roadmap](#engineering-roadmap); extension default agent is native RPC (v3.0) |
 
 ---
 
 ## Engineering roadmap
 
-Champ is converging on **one headless path** (native Rust `champ`) and **one IDE path** (VS Code extension). Legacy `champ-ts` / Ink remain opt-in until **v3.0.0**.
+Champ ships **one headless path** (native Rust `champ`) and **one IDE path** (VS Code extension with default native RPC agent). **v3.0.0** removed the published `champ-ts` npm global CLI.
 
 | Track | GitHub | Status (Dec 2026) |
 |-------|--------|-------------------|
 | **README & positioning** | [#528](https://github.com/hellodk/champ/issues/528) | **Landed** — comparison table, quickstart, migration timeline (PR #524) |
-| **Rust zero-delegate** | [#527](https://github.com/hellodk/champ/issues/527) | **Done** — `ts_delegate` removed; use `champ-ts` for legacy TS CLI |
-| **Ratatui P0 parity** | [#526](https://github.com/hellodk/champ/issues/526) | **Open** — terminal-only daily driver without Ink |
-| **TS CLI sunset (v3)** | [#525](https://github.com/hellodk/champ/issues/525) | **Open** — delete `champ-ts`, Ink, and delegate env vars |
+| **Rust zero-delegate** | [#527](https://github.com/hellodk/champ/issues/527) | **Closed** — `ts_delegate` removed; Rust-only integration gate |
+| **Ratatui P0 parity** | [#526](https://github.com/hellodk/champ/issues/526) | **Closed** — W-VERIFY V.1 (#619) |
+| **TS CLI sunset (v3)** | [#525](https://github.com/hellodk/champ/issues/525) | **Closed** — metadata-only npm; no global `champ-ts` (#621) |
+| **Webview main.js retirement** | [#600](https://github.com/hellodk/champ/issues/600) | **Closed** — `chat-shell-bootstrap.ts` (#621) |
 
 **Plans & gates:** [TS sunset + UX plan](docs/plans/TS_SUNSET_UX_README_PLAN.md) (execution order), [Engineering roadmap](docs/IMPLEMENTATION_PLAN.md) (CI gates and workstream table). Sync GitHub epics with `scripts/create-ts-sunset-roadmap-github-issues.sh --apply`.
 
-**Release cadence:** conventional commits on `master` open an auto-merge version PR ([Releasing](docs/RELEASING.md)); patch **v2.22.x** carries LSP/CLI hardening, **v2.23.x** will widen deprecation warnings, **v3.0.0** removes the TypeScript CLI surface.
+**Release cadence:** conventional commits on `master` open an auto-merge version PR ([Releasing](docs/RELEASING.md)); **v3.0.0** on `develop` removes the published TypeScript global CLI; **v2.22.x** remains the last line with optional `champ-ts` install.
 
 ---
 
@@ -112,7 +113,7 @@ Champ is converging on **one headless path** (native Rust `champ`) and **one IDE
 | macOS (arm64 / x64) | ✅ | ✅ | Release + CI |
 | Windows (MSVC) | ✅ | ✅ | `scripts/install.ps1`; CI on `windows-latest` |
 | WSL2 | ✅ | ✅ | Recommended inside WSL for Linux tooling |
-| Node.js | **Not required** for Rust `champ` | Bundled with VS Code 1.95+ | Node 20+ only for legacy `champ-ts` or extension development |
+| Node.js | **Not required** for Rust `champ` | Bundled with VS Code 1.95+ | Node 20+ for extension/webview development only |
 
 ---
 
@@ -209,7 +210,7 @@ Model replies go to **stdout**; diagnostics, approval prompts, and logs go to **
 
 ## Native Rust TUI & REPL
 
-`champ` / `champ --tui` run the **native Ratatui** terminal UI in the Rust binary. **Node.js is not required** and the CLI does not spawn `champ-ts` for the default TUI path. Legacy Ink remains opt-in via `champ-ts` only ([Migration from champ-ts](#migration-from-champ-ts-pre-v3)).
+`champ` / `champ --tui` run the **native Ratatui** terminal UI in the Rust binary. **Node.js is not required** and the CLI does not spawn a TypeScript TUI. See [Migration from champ-ts](#migration-from-champ-ts) for upgrades from v2.
 
 Launch modes:
 
@@ -581,22 +582,17 @@ When targeting an `ssh://` workspace, the TUI automatically surfaces the Adaptiv
 
 ---
 
-## Migration from champ-ts (pre-v3)
+## Migration from champ-ts
 
 The native Rust `champ` binary handles the agent loop, Ratatui TUI/REPL/RPC, `champ setup`, `champ doctor`, providers, **`champ index --rebuild` / `--watch`**, MCP, LSP, plugins, teams, policy, review, and server workflows with **zero Node.js runtime dependency**.
 
 | Milestone | What changes |
 |-----------|----------------|
-| **Now (v2.22.x)** | Default install is Rust-only; `champ-ts` is optional (`CHAMP_INSTALL_TS=1`) |
-| **v2.23.x** | `champ-ts` install warns; Ratatui is the only documented TUI |
-| **v3.0.0** | **`champ-ts` / Ink TUI removed**; `CHAMP_USE_TS_CLI` and `CHAMP_INSTALL_TS` drop from user docs |
+| **v2.22.x and earlier** | Optional global `champ-ts` via `CHAMP_INSTALL_TS=1` |
+| **v3.0.0 (current on develop)** | **No published `champ-ts`** — registry tarball is metadata-only; `install.sh` rejects `CHAMP_INSTALL_TS=1` and signed tarball installs ([#621](https://github.com/hellodk/champ/pull/621)) |
+| **Git checkout dev** | `node dist/cli.js` remains for extension/CLI development only; not installed globally |
 
-Legacy escape hatch until removal:
-
-- Install via `./scripts/install.sh` with `CHAMP_INSTALL_TS=1`, then run **`champ-ts`** (Ink TUI: `CHAMP_USE_INK_TUI=1`).
-- Or set `CHAMP_USE_TS_CLI=1` to forward from `champ` to the TypeScript bundle (Playwright browser adapter, optional Ink).
-
-Node.js is required **only** for extension development and these legacy CLI paths — not for the recommended Rust install.
+Upgrade: reinstall with `curl …/install.sh | bash` (or release asset). Remove stale global `champ-ts` if present. Node.js is required **only** for extension/webview development — not for the Rust CLI.
 
 ---
 
@@ -618,14 +614,11 @@ cargo test --no-default-features
 cargo clippy --all-targets -- -D warnings
 ```
 
-**Package local TS CLI bundle:**
+**Local headless CLI dev bundle (not published as `champ-ts` in v3):**
 
 ```bash
 node esbuild.mjs --production
-pnpm pack --pack-destination .
-prefix="${CHAMP_PREFIX:-$HOME/.local}"
-PATH="$prefix/bin:$PATH" pnpm add -g --global-dir "$prefix/pnpm-global" --global-bin-dir "$prefix/bin" ./champ-*.tgz
-champ --version
+node dist/cli.js --version
 ```
 
 Repo hygiene: local-only trees belong under [`deprecated/`](deprecated/README.md), not the repository root.

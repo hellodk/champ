@@ -2,7 +2,7 @@
   "name": "champ",
   "displayName": "Champ - AI Coding Agent",
   "description": "AI coding agent with local LLM support, multi-agent orchestration, and autonomous workflows",
-  "version": "2.30.5",
+  "version": "3.0.0",
   "publisher": "champ-oss",
   "license": "MIT",
   "icon": "media/icon.png",
@@ -38,9 +38,6 @@
     "onChatParticipant:champ.default"
   ],
   "main": "./dist/extension.js",
-  "bin": {
-    "champ-ts": "dist/cli.js"
-  },
   "contributes": {
     "chatParticipants": [
       {
@@ -379,6 +376,11 @@
           "type": "boolean",
           "default": true,
           "description": "Automatically inject the active editor file as context when no @-references are present in the user's message."
+        },
+        "champ.experimental.rustAgent": {
+          "type": "boolean",
+          "default": true,
+          "markdownDescription": "**MR-2 (default on):** Run sidebar chat turns via native `champ --rpc` instead of the in-process TypeScript agent loop. Set `false` to use the legacy TypeScript agent loop. Requires a `champ` binary (`CHAMP_BIN` or `cli-rs/target/release/champ` in dev)."
         }
       }
     },
@@ -425,7 +427,7 @@
     "lint": "eslint src/ test/ --ext .ts,.tsx",
     "format": "prettier --write 'src/**/*.ts' 'test/**/*.ts' 'webview-ui/src/**/*.tsx'",
     "prepare": "husky",
-    "postinstall": "node -e \"const v=require('./package.json').version; console.warn('[champ] champ-ts npm bin is deprecated (removed in v3.0.0). End users should install the native Rust CLI: https://github.com/hellodk/champ#install (v'+v+').');\""
+    "w-verify:v1-live": "bash scripts/w-verify-v1-live-session.sh"
   },
   "devDependencies": {
     "@playwright/test": "^1.66.1",

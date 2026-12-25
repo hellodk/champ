@@ -15,6 +15,44 @@ use crate::agent::tool_preview::ApprovalRequest;
 use crate::agent::AgentRuntimeContext;
 use crate::tui::tool_cards::{card_one_line, ToolRecord};
 
+#[cfg(test)]
+mod session_discovery_tests {
+    use super::{TuiSessionDiscoveryState, TuiSessionDiscoveryWorker};
+    use std::fs;
+
+    #[test]
+    fn session_discovery_keeps_initial_tui_list_empty_while_scan_is_pending() {
+        let workspace = std::env::temp_dir().join(format!(
+            "champ-tui-session-discovery-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&workspace);
+        let sessions_dir = crate::session::sessions_dir(&workspace);
+        fs::create_dir_all(&sessions_dir).unwrap();
+        fs::write(
+            sessions_dir.join("sess-initial.jsonl"),
+            "{\"kind\":\"header\",\"id\":\"sess-initial\",\"createdAt\":1}\n",
+        )
+        .unwrap();
+
+        let mut state = TuiSessionDiscoveryState::default();
+        assert!(state.sessions().is_empty());
+        assert!(!state.is_pending());
+        let generation = state.begin_refresh().unwrap();
+        let worker = TuiSessionDiscoveryWorker::new();
+        worker.request(generation, workspace.clone()).unwrap();
+        assert!(state.sessions().is_empty());
+        assert!(state.is_pending());
+        assert!(state.begin_refresh().is_none());
+
+        let (result_generation, result) = worker.result_rx.recv().unwrap();
+        assert!(state.complete(result_generation, result.unwrap()));
+        assert_eq!(state.sessions().len(), 1);
+        assert!(!state.is_pending());
+        let _ = fs::remove_dir_all(workspace);
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TuiTheme {
     Dark,
@@ -273,6 +311,7 @@ pub enum OverlayModal {
     Settings { cursor: usize },
     Integrations,
     Sessions { cursor: usize },
+    ConfirmSessionDelete { cursor: usize, row: SessionRow },
     Jobs { cursor: usize },
     Plan,
     Details,
@@ -430,11 +469,126 @@ pub fn capability_tags(caps: &crate::agent::providers::ModelCapabilities) -> Vec
     tags
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SessionRow {
     pub id: String,
     pub label: String,
     pub messages: usize,
+    pub path: PathBuf,
+}
+
+#[derive(Debug, Default)]
+struct TuiSessionDiscoveryState {
+    generation: u64,
+    pending: bool,
+    sessions: Vec<SessionRow>,
+    report: Option<String>,
+}
+
+impl TuiSessionDiscoveryState {
+    #[cfg(test)]
+    fn sessions(&self) -> &[SessionRow] {
+        &self.sessions
+    }
+
+    #[cfg(test)]
+    fn is_pending(&self) -> bool {
+        self.pending
+    }
+
+    fn begin_refresh(&mut self) -> Option<u64> {
+        if self.pending {
+            return None;
+        }
+        self.generation = self.generation.wrapping_add(1);
+        self.pending = true;
+        self.report = None;
+        Some(self.generation)
+    }
+
+    fn complete(
+        &mut self,
+        generation: u64,
+        discovery: crate::session::BoundedSessionDiscovery,
+    ) -> bool {
+        if generation != self.generation || !self.pending {
+            return false;
+        }
+        self.sessions = discovery
+            .sessions
+            .into_iter()
+            .map(|session| SessionRow {
+                label: format!(
+                    "{} · {} msgs",
+                    truncate_chars(&session.id, 12),
+                    session.messages
+                ),
+                id: session.id,
+                messages: session.messages,
+                path: session.path,
+            })
+            .collect();
+        self.report = if discovery.omitted_entries > 0
+            || discovery.oversized_entries > 0
+            || discovery.invalid_entries > 0
+        {
+            Some(format!(
+                "{} omitted by entry/byte budgets, {} oversized, {} invalid.",
+                discovery.omitted_entries, discovery.oversized_entries, discovery.invalid_entries
+            ))
+        } else {
+            None
+        };
+        self.pending = false;
+        true
+    }
+
+    fn fail(&mut self, generation: u64, error: String) -> bool {
+        if generation != self.generation || !self.pending {
+            return false;
+        }
+        self.pending = false;
+        self.report = Some(format!("scan failed: {error}"));
+        true
+    }
+}
+
+struct TuiSessionDiscoveryWorker {
+    request_tx: mpsc::SyncSender<(u64, PathBuf)>,
+    result_rx: mpsc::Receiver<(u64, Result<crate::session::BoundedSessionDiscovery, String>)>,
+}
+
+impl TuiSessionDiscoveryWorker {
+    fn new() -> Self {
+        let (request_tx, request_rx) = mpsc::sync_channel::<(u64, PathBuf)>(1);
+        let (result_tx, result_rx) = mpsc::channel();
+        std::thread::spawn(move || {
+            while let Ok((generation, workspace)) = request_rx.recv() {
+                let result = crate::session::discover_sessions_bounded(
+                    &workspace,
+                    crate::session::TUI_SESSION_DISCOVERY_BUDGET,
+                );
+                if result_tx.send((generation, result)).is_err() {
+                    break;
+                }
+            }
+        });
+        Self {
+            request_tx,
+            result_rx,
+        }
+    }
+
+    fn request(&self, generation: u64, workspace: PathBuf) -> Result<(), String> {
+        self.request_tx
+            .try_send((generation, workspace))
+            .map_err(|error| match error {
+                mpsc::TrySendError::Full(_) => "session discovery worker is busy".to_string(),
+                mpsc::TrySendError::Disconnected(_) => {
+                    "session discovery worker stopped".to_string()
+                }
+            })
+    }
 }
 
 #[derive(Debug)]
@@ -502,6 +656,9 @@ pub enum WorkerEvent {
         mcp_details: Vec<String>,
         lsp_details: Vec<String>,
     },
+    LspDiagnosticsSync {
+        snapshot: crate::lsp_manager::LspDiagnosticsSnapshot,
+    },
     SessionLoaded {
         session_id: String,
         items: Vec<TranscriptItem>,
@@ -553,6 +710,10 @@ pub struct OnboardProbeSnapshot {
 pub enum WorkerCmd {
     Prompt(String),
     Slash(String),
+    ResumeSession {
+        id: String,
+        path: PathBuf,
+    },
     Shell(String),
     SyncIntegrations,
     RunSetup,
@@ -795,6 +956,73 @@ pub fn format_mcp_details(statuses: &[crate::mcp_client::McpServerStatus]) -> Ve
         .collect()
 }
 
+pub use crate::lsp_manager::{
+    LspDiagnosticEntry, LspDiagnosticSeverity, LspDiagnosticsSnapshot, LspDiagnosticsStatus,
+};
+
+pub const MAX_LSP_DIAGNOSTICS_RENDERED: usize = 50;
+pub const MAX_LSP_DIAGNOSTIC_MSG_CHARS: usize = 200;
+pub const MAX_LSP_INSPECTOR_BYTES: usize = 8 * 1024;
+
+/// Redact secrets/tokens and bound single-line diagnostic or server error text (#554).
+pub fn sanitize_lsp_diagnostic_text(raw: &str, max_chars: usize) -> String {
+    let single_line: String = raw
+        .chars()
+        .map(|c| match c {
+            '\r' | '\n' | '\t' => ' ',
+            other => other,
+        })
+        .collect();
+    let scrubbed = crate::security::scrub_secrets_unbounded(single_line.trim());
+    truncate_chars(&scrubbed, max_chars)
+}
+
+/// Compact inline diagnostic badge for the cockpit composer-top status strip.
+/// Returns `None` when empty or loading so the cockpit stays compact at rest.
+pub fn format_lsp_cockpit_badge(snapshot: &LspDiagnosticsSnapshot) -> Option<String> {
+    match &snapshot.status {
+        LspDiagnosticsStatus::Loading | LspDiagnosticsStatus::Empty => None,
+        LspDiagnosticsStatus::Ready => {
+            if snapshot.has_diagnostics() {
+                Some(format!("LSP {}", snapshot.compact_counts_label()))
+            } else {
+                None
+            }
+        }
+        LspDiagnosticsStatus::Stale => {
+            if snapshot.has_diagnostics() {
+                Some(format!("LSP stale {}", snapshot.compact_counts_label()))
+            } else {
+                Some("LSP stale".into())
+            }
+        }
+        LspDiagnosticsStatus::ServerError { .. } => {
+            if snapshot.has_diagnostics() {
+                Some(format!("LSP err · {}", snapshot.compact_counts_label()))
+            } else {
+                Some("LSP err".into())
+            }
+        }
+    }
+}
+
+/// Compact label for the Context Rail `Diags` row.
+pub fn format_lsp_rail_diag_label(snapshot: &LspDiagnosticsSnapshot) -> String {
+    match &snapshot.status {
+        LspDiagnosticsStatus::Loading => "loading…".into(),
+        LspDiagnosticsStatus::Empty => "0 issues".into(),
+        LspDiagnosticsStatus::Ready => snapshot.compact_counts_label(),
+        LspDiagnosticsStatus::Stale => {
+            if snapshot.has_diagnostics() {
+                format!("stale ({})", snapshot.compact_counts_label())
+            } else {
+                "stale".into()
+            }
+        }
+        LspDiagnosticsStatus::ServerError { .. } => "server err".into(),
+    }
+}
+
 pub fn format_lsp_summary(statuses: &[crate::lsp_manager::LspServerStatus]) -> String {
     if statuses.is_empty() {
         return "0 configured".into();
@@ -821,7 +1049,7 @@ pub fn format_lsp_details(statuses: &[crate::lsp_manager::LspServerStatus]) -> V
             let err = s
                 .error
                 .as_deref()
-                .map(|e| format!(" — err: {e}"))
+                .map(|e| format!(" — err: {}", sanitize_lsp_diagnostic_text(e, MAX_LSP_DIAGNOSTIC_MSG_CHARS)))
                 .unwrap_or_default();
             format!("{} ({}) {state}{diags}{err}", s.id, s.command)
         })
@@ -845,6 +1073,7 @@ pub struct TuiState {
     pub lsp_summary: String,
     pub mcp_details: Vec<String>,
     pub lsp_details: Vec<String>,
+    pub lsp_diagnostics: LspDiagnosticsSnapshot,
     pub theme: TuiTheme,
     pub input: String,
     pub cursor_pos: usize,
@@ -882,6 +1111,8 @@ pub struct TuiState {
     pub model_infos: Vec<ModelChoiceInfo>,
     pub available_endpoints: Vec<EndpointRow>,
     pub available_sessions: Vec<SessionRow>,
+    session_discovery_state: TuiSessionDiscoveryState,
+    session_discovery_worker: TuiSessionDiscoveryWorker,
     pub available_skills: Vec<(String, String)>,
     pub available_files: Vec<String>,
     pub autocomplete_cursor: usize,
@@ -950,15 +1181,6 @@ impl TuiState {
                 },
             );
         }
-        let sessions = crate::session::list_sessions(workspace)
-            .unwrap_or_default()
-            .into_iter()
-            .map(|s| SessionRow {
-                label: format!("{} · {} msgs", truncate_chars(&s.id, 12), s.messages),
-                id: s.id,
-                messages: s.messages,
-            })
-            .collect();
         let loaded_skills = crate::skills::load_cli_skills(workspace, false, None);
         let available_skills = loaded_skills
             .skills
@@ -995,6 +1217,7 @@ impl TuiState {
         let route_label = crate::routing_state::last_snapshot()
             .map(|s| format!("{} · {}", s.task_type, s.endpoint_id))
             .unwrap_or_else(|| ctx.endpoint.name.clone());
+        let session_discovery_worker = TuiSessionDiscoveryWorker::new();
 
         let mut s = Self {
             workspace: workspace.to_path_buf(),
@@ -1017,6 +1240,7 @@ impl TuiState {
             lsp_summary: "syncing…".into(),
             mcp_details,
             lsp_details: Vec::new(),
+            lsp_diagnostics: LspDiagnosticsSnapshot::loading(),
             theme,
             input: String::new(),
             cursor_pos: 0,
@@ -1060,7 +1284,9 @@ impl TuiState {
             available_models: models,
             model_infos,
             available_endpoints: Vec::new(),
-            available_sessions: sessions,
+            available_sessions: Vec::new(),
+            session_discovery_state: TuiSessionDiscoveryState::default(),
+            session_discovery_worker,
             available_skills,
             available_files,
             autocomplete_cursor: 0,
@@ -1102,6 +1328,7 @@ impl TuiState {
                 );
             }
         }
+        s.refresh_sessions();
         s
     }
 
@@ -1377,15 +1604,45 @@ impl TuiState {
     }
 
     pub fn refresh_sessions(&mut self) {
-        self.available_sessions = crate::session::list_sessions(&self.workspace)
-            .unwrap_or_default()
-            .into_iter()
-            .map(|s| SessionRow {
-                label: format!("{} · {} msgs", truncate_chars(&s.id, 12), s.messages),
-                id: s.id,
-                messages: s.messages,
-            })
-            .collect();
+        let Some(generation) = self.session_discovery_state.begin_refresh() else {
+            return;
+        };
+        if let Err(error) = self
+            .session_discovery_worker
+            .request(generation, self.workspace.clone())
+        {
+            if self.session_discovery_state.fail(generation, error) {
+                self.apply_session_discovery_report(self.session_discovery_state.report.clone());
+            }
+        }
+    }
+
+    pub fn poll_session_discovery(&mut self) {
+        while let Ok((generation, result)) = self.session_discovery_worker.result_rx.try_recv() {
+            let accepted = match result {
+                Ok(discovery) => {
+                    if !self.session_discovery_state.complete(generation, discovery) {
+                        false
+                    } else {
+                        self.available_sessions = self.session_discovery_state.sessions.clone();
+                        true
+                    }
+                }
+                Err(error) => self.session_discovery_state.fail(generation, error),
+            };
+            if accepted {
+                self.apply_session_discovery_report(self.session_discovery_state.report.clone());
+            }
+        }
+    }
+
+    fn apply_session_discovery_report(&mut self, report: Option<String>) {
+        if let Some(report) = report {
+            self.push_item(
+                TranscriptKind::System,
+                format!("Session discovery: {report}"),
+            );
+        }
     }
 
     pub fn refresh_endpoints(&mut self) {
@@ -1868,6 +2125,16 @@ impl TuiState {
                 if ok
                     && matches!(
                         name.as_str(),
+                        "edit_file" | "write_file" | "apply_hunks" | "create_file" | "delete_file"
+                    )
+                    && matches!(self.lsp_diagnostics.status, LspDiagnosticsStatus::Ready)
+                    && self.lsp_diagnostics.has_diagnostics()
+                {
+                    self.lsp_diagnostics.status = LspDiagnosticsStatus::Stale;
+                }
+                if ok
+                    && matches!(
+                        name.as_str(),
                         "edit_file" | "write_file" | "apply_hunks" | "create_file"
                     )
                     && terminal_auto_diagnostics(&self.workspace)
@@ -2049,11 +2316,41 @@ impl TuiState {
             } => {
                 if lsp_summary.contains("err") && self.attention_reason.is_none() {
                     self.attention_reason = Some(format!("LSP {lsp_summary}"));
+                } else if !lsp_summary.contains("err")
+                    && self
+                        .attention_reason
+                        .as_deref()
+                        .is_some_and(|r| r.starts_with("LSP "))
+                {
+                    self.attention_reason = None;
                 }
                 self.mcp_summary = mcp_summary;
                 self.lsp_summary = lsp_summary;
                 self.mcp_details = mcp_details;
                 self.lsp_details = lsp_details;
+            }
+            WorkerEvent::LspDiagnosticsSync { snapshot } => {
+                match &snapshot.status {
+                    LspDiagnosticsStatus::ServerError { message } => {
+                        if self.attention_reason.is_none() {
+                            self.attention_reason = Some(format!(
+                                "LSP error: {}",
+                                sanitize_lsp_diagnostic_text(message, 64)
+                            ));
+                        }
+                    }
+                    LspDiagnosticsStatus::Empty | LspDiagnosticsStatus::Ready => {
+                        if self
+                            .attention_reason
+                            .as_deref()
+                            .is_some_and(|r| r.starts_with("LSP "))
+                        {
+                            self.attention_reason = None;
+                        }
+                    }
+                    LspDiagnosticsStatus::Loading | LspDiagnosticsStatus::Stale => {}
+                }
+                self.lsp_diagnostics = snapshot;
             }
             WorkerEvent::SessionLoaded { session_id, items } => {
                 self.clear_conversation();

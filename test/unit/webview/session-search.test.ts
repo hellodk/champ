@@ -3,8 +3,8 @@ import { readFileSync } from "node:fs";
 import path from "node:path";
 
 const ROOT = path.resolve(__dirname, "../../..");
-const MAIN_JS = readFileSync(
-  path.join(ROOT, "webview-ui/static/main.js"),
+const BOOTSTRAP_SRC = readFileSync(
+  path.join(ROOT, "webview-ui/src/chat-shell-bootstrap.ts"),
   "utf8",
 );
 const COMPONENTS_JS = readFileSync(
@@ -18,9 +18,9 @@ const MAIN_CSS = readFileSync(
 
 describe("webview session search (#192)", () => {
   it("delegates session tabs and overflow menu to ChampPanels.mountSessionTabBar", () => {
-    expect(MAIN_JS).toContain("window.ChampPanels?.mountSessionTabBar");
-    expect(MAIN_JS).not.toContain("function filterSessions");
-    expect(MAIN_JS).not.toContain("function renderSessionList");
+    expect(BOOTSTRAP_SRC).toContain("mountChatSessionTabBar");
+    expect(BOOTSTRAP_SRC).not.toContain("function filterSessions");
+    expect(BOOTSTRAP_SRC).not.toContain("function renderSessionList");
     expect(COMPONENTS_JS).toContain("mountSessionTabBar");
     expect(COMPONENTS_JS).toContain("session-search-input");
     expect(COMPONENTS_JS).toContain("Filter sessions");

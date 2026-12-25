@@ -127,17 +127,9 @@ fi
 echo "champ install-from-git: installing dependencies" >&2
 "${PNPM_CMD[@]}" install --frozen-lockfile --ignore-scripts
 
-echo "champ install-from-git: building CLI" >&2
+echo "champ install-from-git: building local dist/cli.js (repo dev only; v3 does not install champ-ts globally)" >&2
 node esbuild.mjs --production
 
-TARBALL="$SRC/champ-$VER.tgz"
-rm -f "$TARBALL"
-"${PNPM_CMD[@]}" pack --pack-destination "$SRC" >/dev/null
-if [ ! -f "$TARBALL" ]; then
-  echo "champ install-from-git: expected $TARBALL after pnpm pack" >&2
-  exit 1
-fi
-
-export CHAMP_INSTALL_TARBALL="$TARBALL"
 export CHAMP_VERSION="$VER"
+export CHAMP_INSTALL_RUST_BIN
 exec bash "$SRC/scripts/install.sh"

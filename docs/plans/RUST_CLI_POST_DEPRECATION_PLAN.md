@@ -20,9 +20,12 @@
 | Release artifacts | Static binary per supported OS/arch | **Partial** — linux gnu + macOS arm64 |
 | CI green on merge | Full matrix including Windows | **Gap** — failures on PR #397 at last check |
 
-**Explicit non-goals (separate milestones):**
+**Extension direction (2026-12-24 — proposed):** [DECISION_MAXIMUM_RUST.md](DECISION_MAXIMUM_RUST.md) — maximize Rust for the **agent runtime** inside the VSIX (bundled `champ` + RPC); keep a **thin** TypeScript extension host and JS webview. Pending joint review before implementation defaults change.
 
-- Rewriting the VS Code extension off TypeScript (`dist/extension.js`).
+**Explicit non-goals:**
+
+- Pure-Rust VS Code extension with zero Node entrypoint (platform constraint).
+- Rust-native webview UI (Preact/HTML remains).
 - Parity-testing every Ink screen in ratatui before any Ink removal.
 
 ---
@@ -198,12 +201,20 @@ Items requested in the archived conversation (Jira, Confluence, architecture, se
 
 ---
 
-## 9. Workstream G — VS Code extension (out of CLI deprecation scope)
+## 9. Workstream G — VS Code extension (converge on Rust agent)
 
-Track separately when CLI north star is met on Linux/macOS/Windows:
+Linked to **W-RUST-EXT** in [TS_SUNSET_UX_README_PLAN.md](TS_SUNSET_UX_README_PLAN.md) and [DECISION_MAXIMUM_RUST.md](DECISION_MAXIMUM_RUST.md).
 
-- Extension continues to bundle TS; no change required for Rust CLI merge.
-- Future: optional “extension uses Rust `champ` subprocess for agent” — needs RPC stability guarantees (`cli-rs/src/rpc.rs`).
+| # | Task | Notes |
+|---|------|--------|
+| G.1 | RPC contract + versioning | `cli-rs/src/rpc.rs`; consumer: extension RPC client |
+| G.2 | Bundle release `champ` per OS/arch in VSIX | Reuse `rust-binaries` artifacts |
+| G.3 | Extension turn execution → `champ --rpc` | Behind `champ.experimental.rustAgent`, then default |
+| G.4 | Delete duplicate TS agent loop when parity green | Keep glue: webview, Chat API, diffs, secrets |
+
+**Prerequisite:** CLI north star stable on Linux/macOS/Windows (index/LSP gaps in §3–5 as needed for IDE parity).
+
+**Motivation:** single native runtime for speed/efficiency; one place to fix agent behavior (`cli-rs/`).
 
 ---
 

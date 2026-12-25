@@ -4,7 +4,7 @@
 
 ## Install
 
-See **[INSTALL.md](INSTALL.md)** for release (`curl | bash`), git (`CHAMP_RUST_ONLY=1`), and optional `champ-ts`.
+See **[INSTALL.md](INSTALL.md)** for release (`curl | bash`) and git (`CHAMP_RUST_ONLY=1` or dev checkout).
 
 Quick manual build:
 

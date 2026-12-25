@@ -19,6 +19,52 @@ use crate::session;
 
 pub const RPC_PROTOCOL_VERSION: u32 = 1;
 
+/// Methods exposed by the public TS SDK (`src/sdk/contract.ts` `RPC_METHODS`).
+pub const RPC_SDK_METHODS: &[&str] = &[
+    "prompt",
+    "abort",
+    "get_state",
+    "get_session",
+    "set_model",
+    "set_mode",
+    "approve_tool",
+    "list_tools",
+];
+
+/// Additional methods on the Rust `champ --rpc` server (documented extensions).
+pub const RPC_EXTENSION_METHODS: &[&str] = &[
+    "compact",
+    "list_models",
+    "list_mcp",
+    "list_lsp",
+    "load_session",
+    "hydrate_transcript",
+];
+
+/// Notifications in the public SDK contract.
+pub const RPC_SDK_NOTIFICATIONS: &[&str] = &[
+    "message.delta",
+    "tool.started",
+    "tool.completed",
+    "tool.failed",
+    "usage",
+    "error",
+    "approval.required",
+    "turn.done",
+];
+
+/// Rust-only notifications not yet mirrored in `src/cli/rpc.ts`.
+pub const RPC_EXTENSION_NOTIFICATIONS: &[&str] = &["plan.updated"];
+
+/// Server `error.code` strings (`reply_error`).
+pub const RPC_SERVER_ERROR_CODES: &[&str] = &[
+    "invalid_params",
+    "unknown_method",
+    "busy",
+    "no_pending_approval",
+    "internal_error",
+];
+
 const MODES: &[&str] = &[
     "agent",
     "ask",
@@ -269,6 +315,12 @@ pub fn run_rpc_with_io<R: BufRead, W: Write + Send + 'static>(
                     .clone();
                 runtime.reply_ok(id, json!({ "servers": servers }));
             }
+            "load_session" => {
+                handle_load_session(workspace, Arc::clone(&runtime), id, &params)
+            }
+            "hydrate_transcript" => {
+                handle_hydrate_transcript(Arc::clone(&runtime), id, &params)
+            }
             "list_tools" => {
                 let tools = runtime
                     .snapshot
@@ -338,15 +390,202 @@ fn handle_compact(runtime: Arc<RpcRuntime>, id: Option<Value>) {
     });
 }
 
+fn llm_message_content(message: &Value) -> Option<String> {
+    let content = message.get("content")?;
+    if let Some(text) = content.as_str() {
+        return Some(text.to_string());
+    }
+    let blocks = content.as_array()?;
+    let mut parts = Vec::new();
+    for block in blocks {
+        if block.get("type").and_then(|t| t.as_str()) == Some("text") {
+            if let Some(text) = block.get("text").and_then(|t| t.as_str()) {
+                parts.push(text);
+            }
+        }
+    }
+    if parts.is_empty() {
+        None
+    } else {
+        Some(parts.join(""))
+    }
+}
+
+/// User/assistant rows for extension MR-2 history hydration (`get_session.transcript`).
+fn clear_agent_session_shell(ctx: &mut AgentRuntimeContext, session_id: &str) {
+    ctx.session_id = Some(session_id.to_string());
+    ctx.messages = vec![json!({
+        "role": "system",
+        "content": ctx.system_prompt
+    })];
+    ctx.plan_items.clear();
+    ctx.pending_edits.clear();
+    ctx.files_read.clear();
+    ctx.last_file_checkpoint_id = None;
+    ctx.last_turn_edited_paths.clear();
+    ctx.allowed_tools = None;
+    ctx.pending_approvals.clear();
+}
+
+fn apply_transcript_rows(ctx: &mut AgentRuntimeContext, transcript: &[Value]) {
+    let sid = ctx
+        .session_id
+        .as_deref()
+        .filter(|s| !s.is_empty())
+        .unwrap_or("session")
+        .to_string();
+    clear_agent_session_shell(ctx, &sid);
+    for row in transcript {
+        let role = row.get("role").and_then(|r| r.as_str()).unwrap_or("");
+        let content = row
+            .get("content")
+            .and_then(|c| c.as_str())
+            .unwrap_or("")
+            .trim();
+        if (role == "user" || role == "assistant") && !content.is_empty() {
+            ctx.messages
+                .push(json!({ "role": role, "content": content }));
+        }
+    }
+}
+
+fn handle_load_session(
+    workspace: &Path,
+    runtime: Arc<RpcRuntime>,
+    id: Option<Value>,
+    params: &Value,
+) {
+    let Some(session_id) = params
+        .get("sessionId")
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.is_empty())
+    else {
+        runtime.reply_error(id, "invalid_params", "load_session requires sessionId");
+        return;
+    };
+    if !session::is_valid_session_id(session_id) {
+        runtime.reply_error(id, "invalid_params", "invalid sessionId");
+        return;
+    }
+    if runtime.lifecycle.is_busy() {
+        runtime.reply_error(id, "busy", "cannot load session while a prompt is running");
+        return;
+    }
+
+    let st = Arc::clone(&runtime);
+    let outcome = st.rt.block_on(async {
+        let mut guard = st.ctx.lock().await;
+        let jsonl = session::sessions_dir(workspace).join(format!("{session_id}.jsonl"));
+        let from_disk = if jsonl.exists() {
+            match guard.load_session(session_id) {
+                Ok(_) => true,
+                Err(_) => {
+                    clear_agent_session_shell(&mut guard, session_id);
+                    false
+                }
+            }
+        } else {
+            clear_agent_session_shell(&mut guard, session_id);
+            false
+        };
+        let message_count = guard.messages.len().saturating_sub(1);
+        st.lifecycle.set_session_id(Some(session_id.to_string()));
+        (from_disk, message_count)
+    });
+
+    let (from_disk, message_count) = outcome;
+    runtime.reply_ok(
+        id,
+        json!({
+            "sessionId": session_id,
+            "messageCount": message_count,
+            "fromDisk": from_disk,
+        }),
+    );
+}
+
+fn handle_hydrate_transcript(runtime: Arc<RpcRuntime>, id: Option<Value>, params: &Value) {
+    let transcript = params
+        .get("transcript")
+        .and_then(|v| v.as_array())
+        .cloned()
+        .unwrap_or_default();
+    let session_id = params.get("sessionId").and_then(|v| v.as_str());
+    if let Some(sid) = session_id {
+        if !session::is_valid_session_id(sid) {
+            runtime.reply_error(id, "invalid_params", "invalid sessionId");
+            return;
+        }
+    }
+    if runtime.lifecycle.is_busy() {
+        runtime.reply_error(
+            id,
+            "busy",
+            "cannot hydrate transcript while a prompt is running",
+        );
+        return;
+    }
+
+    let st = Arc::clone(&runtime);
+    let message_count = st.rt.block_on(async {
+        let mut guard = st.ctx.lock().await;
+        if let Some(sid) = session_id {
+            guard.session_id = Some(sid.to_string());
+            st.lifecycle.set_session_id(Some(sid.to_string()));
+        }
+        apply_transcript_rows(&mut guard, &transcript);
+        guard.messages.len().saturating_sub(1)
+    });
+
+    let effective_id = session_id
+        .map(str::to_string)
+        .or_else(|| runtime.lifecycle.session_id())
+        .unwrap_or_default();
+
+    runtime.reply_ok(
+        id,
+        json!({
+            "sessionId": effective_id,
+            "messageCount": message_count,
+        }),
+    );
+}
+
+fn session_transcript_for_rpc(messages: &[Value], max_rows: usize) -> Vec<Value> {
+    let mut rows = Vec::new();
+    for message in messages {
+        let role = message.get("role").and_then(|r| r.as_str()).unwrap_or("");
+        if role != "user" && role != "assistant" {
+            continue;
+        }
+        let Some(content) = llm_message_content(message) else {
+            continue;
+        };
+        let trimmed = content.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        rows.push(json!({ "role": role, "content": trimmed }));
+    }
+    if rows.len() > max_rows {
+        rows.drain(0..rows.len() - max_rows);
+    }
+    rows
+}
+
 fn handle_get_session(workspace: &Path, runtime: Arc<RpcRuntime>, id: Option<Value>) {
     let session_id = runtime.lifecycle.session_id().unwrap_or_default();
     if session_id.is_empty() {
         runtime.reply_ok(
             id,
-            json!({ "sessionId": Value::Null, "messages": 0, "checkpoints": 0 }),
+            json!({ "sessionId": Value::Null, "messages": 0, "checkpoints": 0, "transcript": [] }),
         );
         return;
     }
+    let transcript = runtime.rt.block_on(async {
+        let guard = runtime.ctx.lock().await;
+        session_transcript_for_rpc(&guard.messages, 200)
+    });
     match session::list_sessions(workspace) {
         Ok(sessions) => {
             if let Some(summary) = sessions.into_iter().find(|s| s.id == session_id) {
@@ -357,12 +596,18 @@ fn handle_get_session(workspace: &Path, runtime: Arc<RpcRuntime>, id: Option<Val
                         "messages": summary.messages,
                         "checkpoints": summary.checkpoints,
                         "lastActivityAt": summary.last_activity_at,
+                        "transcript": transcript,
                     }),
                 );
             } else {
                 runtime.reply_ok(
                     id,
-                    json!({ "sessionId": session_id, "messages": 0, "checkpoints": 0 }),
+                    json!({
+                        "sessionId": session_id,
+                        "messages": 0,
+                        "checkpoints": 0,
+                        "transcript": transcript,
+                    }),
                 );
             }
         }
@@ -861,7 +1106,7 @@ fn handle_prompt(
                     response_id,
                     json!({
                         "text": reply,
-                        "status": if aborted { "cancelled" } else { status },
+                        "status": if aborted { effective.as_str() } else { status },
                         "aborted": aborted,
                     }),
                 );
@@ -874,6 +1119,7 @@ fn handle_prompt(
                 };
                 let _ = turn.finish(terminal);
                 st.notify("error", json!({ "message": e }));
+                notify_turn_done(&st, response_id.as_ref(), "failed", Some(e.as_str()));
                 st.reply_ok(
                     response_id,
                     json!({ "text": "", "status": "failed", "aborted": was_aborted, "error": e }),
@@ -883,6 +1129,22 @@ fn handle_prompt(
     });
 }
 
+fn turn_done_params(id: Option<&Value>, status: &str, error: Option<&str>) -> Value {
+    let mut params = json!({ "status": status });
+    if let Some(id) = id {
+        params["id"] = id.clone();
+    }
+    if let Some(message) = error {
+        params["error"] = json!(message);
+    }
+    params
+}
+
+/// Terminal failure notification (`src/cli/rpc.ts` parity on thrown/internal errors).
+fn notify_turn_done(st: &RpcRuntime, id: Option<&Value>, status: &str, error: Option<&str>) {
+    st.notify("turn.done", turn_done_params(id, status, error));
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -890,6 +1152,14 @@ mod tests {
     #[test]
     fn rpc_protocol_version_matches_ts() {
         assert_eq!(RPC_PROTOCOL_VERSION, 1);
+    }
+
+    #[test]
+    fn turn_done_params_match_ts_terminal_failure_shape() {
+        let params = turn_done_params(Some(&json!(7)), "failed", Some("boom"));
+        assert_eq!(params["id"], json!(7));
+        assert_eq!(params["status"], "failed");
+        assert_eq!(params["error"], "boom");
     }
 
     #[test]
@@ -969,6 +1239,22 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&ws);
+    }
+
+    #[test]
+    fn session_transcript_for_rpc_keeps_user_and_assistant_only() {
+        let messages = vec![
+            json!({"role":"system","content":"hidden"}),
+            json!({"role":"user","content":" hello "}),
+            json!({"role":"tool","content":"x"}),
+            json!({"role":"assistant","content":" world "}),
+        ];
+        let rows = session_transcript_for_rpc(&messages, 10);
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0]["role"], "user");
+        assert_eq!(rows[0]["content"], "hello");
+        assert_eq!(rows[1]["role"], "assistant");
+        assert_eq!(rows[1]["content"], "world");
     }
 
     #[test]

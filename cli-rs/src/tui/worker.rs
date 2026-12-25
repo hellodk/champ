@@ -379,11 +379,15 @@ fn emit_integrations_sync(
 ) {
     let mcp_statuses = ctx.mcp.statuses();
     let lsp_statuses = rt.block_on(ctx.lsp.statuses());
+    let lsp_diagnostics = rt.block_on(ctx.lsp.diagnostics_snapshot_all());
     let _ = ev_tx.send(WorkerEvent::IntegrationsSync {
         mcp_summary: format_mcp_summary(&mcp_statuses),
         lsp_summary: format_lsp_summary(&lsp_statuses),
         mcp_details: format_mcp_details(&mcp_statuses),
         lsp_details: format_lsp_details(&lsp_statuses),
+    });
+    let _ = ev_tx.send(WorkerEvent::LspDiagnosticsSync {
+        snapshot: lsp_diagnostics,
     });
 }
 
@@ -901,6 +905,28 @@ pub fn run_tui_sync(workspace: &Path, flags: &Flags) -> i32 {
                     });
                     emit_integrations_sync(&ctx, &rt_w, &ev_tx);
                 }
+                WorkerCmd::ResumeSession { id, path } => {
+                    match ctx.load_session_from_path(&id, &path) {
+                        Ok(_) => {
+                            let _ = ev_tx.send(WorkerEvent::SessionLoaded {
+                                session_id: id,
+                                items: transcript_items_from_messages(&ctx.messages),
+                            });
+                        }
+                        Err(e) => {
+                            let _ = ev_tx.send(WorkerEvent::Info(format!("error: {e}")));
+                        }
+                    }
+                    let _ = ev_tx.send(WorkerEvent::SlashFinished {
+                        provider: ctx.endpoint.kind.as_str().to_string(),
+                        model: ctx.endpoint.model.clone(),
+                        context_window: ctx.endpoint.capabilities.context_window,
+                        tokens_est: ctx.token_calibration.estimate_messages_tokens(&ctx.messages),
+                        mode_label: current_mode_label(&ctx),
+                        route_label: route_label_from_state(),
+                    });
+                    emit_integrations_sync(&ctx, &rt_w, &ev_tx);
+                }
                 WorkerCmd::Shell(shell_cmd) => {
                     run_tui_bang_shell(&mut ctx, &rt_w, &ev_tx, &abort_worker, &shell_cmd);
                     emit_integrations_sync(&ctx, &rt_w, &ev_tx);
@@ -1278,6 +1304,7 @@ pub fn run_tui_sync(workspace: &Path, flags: &Flags) -> i32 {
         while let Ok(ev) = ev_rx.try_recv() {
             state.apply_worker_event(ev);
         }
+        state.poll_session_discovery();
         state.dispatch_queued_if_ready(&cmd_tx, &abort_flag);
         if state.mouse_capture_enabled != last_mouse_capture {
             last_mouse_capture = state.mouse_capture_enabled;

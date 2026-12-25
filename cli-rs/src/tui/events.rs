@@ -11,8 +11,28 @@ use ratatui::layout::Rect;
 use super::state::{
     doctor_dot_label, is_always_allow_approval_input, job_rows, next_char_boundary,
     prev_char_boundary, ActiveInspector, EndpointModalMode, ModelPickerRow, OnboardingStep,
-    OverlayModal, TextSelection, TranscriptKind, TuiState, TuiTheme, WorkerCmd,
+    OverlayModal, SessionRow, TextSelection, TranscriptKind, TuiState, TuiTheme, WorkerCmd,
 };
+
+enum SessionDeleteConfirmation {
+    Confirmed(Result<(), String>),
+    Cancelled,
+    Pending,
+}
+
+fn resolve_session_delete_confirmation(
+    workspace: &std::path::Path,
+    row: &SessionRow,
+    code: KeyCode,
+) -> SessionDeleteConfirmation {
+    match code {
+        KeyCode::Enter => SessionDeleteConfirmation::Confirmed(
+            crate::session::delete_session_from_path(workspace, &row.id, &row.path),
+        ),
+        KeyCode::Esc => SessionDeleteConfirmation::Cancelled,
+        _ => SessionDeleteConfirmation::Pending,
+    }
+}
 
 fn extract_selected_text(lines: &[String], start: (u16, u16), end: (u16, u16)) -> String {
     let (s, e) = if (start.1, start.0) <= (end.1, end.0) {
@@ -56,7 +76,7 @@ pub const ACTION_PALETTE_ITEMS: &[(&str, &str)] = &[
     ("diffs", "Inspect Diffs"),
     ("plan", "Inspect Plan"),
     ("mcp", "Inspect MCP"),
-    ("lsp", "Inspect LSP"),
+    ("lsp", "Inspect LSP & Diagnostics"),
     ("doctor", "Run /doctor"),
     ("theme", "Toggle Theme (^T)"),
     ("sessions", "Sessions (/sessions)"),
@@ -449,6 +469,15 @@ impl TuiState {
         }
     }
 
+    fn set_expanded_tool(&mut self, idx: Option<usize>) {
+        self.expanded_tool = idx;
+        if let Some(idx) = idx {
+            if let Some(rec) = self.tool_records.get_mut(idx) {
+                rec.load_spill(&self.workspace);
+            }
+        }
+    }
+
     fn handle_left_click(
         &mut self,
         c: u16,
@@ -479,11 +508,12 @@ impl TuiState {
             .find(|(rect, _)| rect_contains(Some(*rect), c, r))
         {
             let idx = *tool_idx;
-            self.expanded_tool = if self.expanded_tool == Some(idx) {
+            let next = if self.expanded_tool == Some(idx) {
                 None
             } else {
                 Some(idx)
             };
+            self.set_expanded_tool(next);
             return;
         }
         if rect_contains(self.click_regions.jump_to_latest_btn, c, r) {
@@ -536,6 +566,9 @@ impl TuiState {
         if let Some(insp) = hit_rail {
             self.active_inspector = insp;
             self.rail_overlay_open = false;
+            if matches!(insp, ActiveInspector::Lsp | ActiveInspector::Mcp) {
+                let _ = cmd_tx.send(WorkerCmd::SyncIntegrations);
+            }
         }
     }
 
@@ -843,11 +876,12 @@ impl TuiState {
             && matches!(key.code, KeyCode::Char('e') | KeyCode::Char('E'))
         {
             if !self.tool_records.is_empty() {
-                self.expanded_tool = match self.expanded_tool {
+                let next = match self.expanded_tool {
                     None => Some(self.tool_records.len() - 1),
                     Some(0) => None,
                     Some(idx) => Some(idx - 1),
                 };
+                self.set_expanded_tool(next);
             }
             return;
         }
@@ -859,19 +893,27 @@ impl TuiState {
                     return;
                 }
                 KeyCode::Left | KeyCode::Up => {
-                    self.expanded_tool = Some(idx.saturating_sub(1));
+                    self.set_expanded_tool(Some(idx.saturating_sub(1)));
                     return;
                 }
                 KeyCode::Right | KeyCode::Down => {
                     let last = self.tool_records.len().saturating_sub(1);
-                    self.expanded_tool = Some((idx + 1).min(last));
+                    let next = (idx + 1).min(last);
+                    self.set_expanded_tool(Some(next));
                     return;
                 }
-                KeyCode::Char('y') | KeyCode::Char('Y') | KeyCode::Char('c') | KeyCode::Char('C')
+                KeyCode::Char('y')
+                | KeyCode::Char('Y')
+                | KeyCode::Char('c')
+                | KeyCode::Char('C')
                     if is_plain_char(key) =>
                 {
-                    if let Some(rec) = self.tool_records.get(idx) {
-                        let text = rec.output_tail.clone();
+                    let text = if let Some(rec) = self.tool_records.get_mut(idx) {
+                        Some(rec.expanded_output())
+                    } else {
+                        None
+                    };
+                    if let Some(text) = text {
                         let _ = super::clipboard::copy_osc52(&text);
                         self.push_item(
                             TranscriptKind::System,
@@ -1101,6 +1143,40 @@ impl TuiState {
     }
 
     fn handle_modal_key(&mut self, key: KeyEvent, cmd_tx: &mpsc::Sender<WorkerCmd>) {
+        if let OverlayModal::ConfirmSessionDelete { cursor, row } = self.modal.clone() {
+            match resolve_session_delete_confirmation(&self.workspace, &row, key.code) {
+                SessionDeleteConfirmation::Confirmed(result) => {
+                    match result {
+                        Ok(()) => {
+                            self.available_sessions.retain(|session| session.path != row.path);
+                            self.push_item(
+                                TranscriptKind::System,
+                                format!("Deleted session {}.", row.id),
+                            );
+                        }
+                        Err(e) => {
+                            self.push_item(
+                                TranscriptKind::System,
+                                format!("Delete failed: {e}"),
+                            );
+                        }
+                    }
+                    let next_cursor = if self.available_sessions.is_empty() {
+                        0
+                    } else {
+                        cursor.min(self.available_sessions.len() - 1)
+                    };
+                    self.modal = OverlayModal::Sessions {
+                        cursor: next_cursor,
+                    };
+                }
+                SessionDeleteConfirmation::Cancelled => {
+                    self.modal = OverlayModal::Sessions { cursor };
+                }
+                SessionDeleteConfirmation::Pending => {}
+            }
+            return;
+        }
         if matches!(self.modal, OverlayModal::ModelPicker { .. }) {
             self.handle_model_picker_key(key, cmd_tx);
             return;
@@ -1169,25 +1245,12 @@ impl TuiState {
                 _ => {}
             },
             KeyCode::Char('k') | KeyCode::Char('K') if is_plain_char(key) => {
-                if let OverlayModal::Sessions { cursor } = &mut self.modal {
+                if let OverlayModal::Sessions { cursor } = &self.modal {
                     if let Some(row) = self.available_sessions.get(*cursor).cloned() {
-                        match crate::session::delete_session(&self.workspace, &row.id) {
-                            Ok(()) => {
-                                self.available_sessions.retain(|s| s.id != row.id);
-                                if self.available_sessions.is_empty() {
-                                    *cursor = 0;
-                                } else {
-                                    *cursor = (*cursor).min(self.available_sessions.len() - 1);
-                                }
-                                self.push_item(
-                                    TranscriptKind::System,
-                                    format!("Deleted session {}.", row.id),
-                                );
-                            }
-                            Err(e) => {
-                                self.push_item(TranscriptKind::System, format!("Delete failed: {e}"));
-                            }
-                        }
+                        self.modal = OverlayModal::ConfirmSessionDelete {
+                            cursor: *cursor,
+                            row,
+                        };
                     }
                 }
             }
@@ -1246,7 +1309,10 @@ impl TuiState {
                             return;
                         }
                         if let Some(row) = self.available_sessions.get(cursor).cloned() {
-                            let _ = cmd_tx.send(WorkerCmd::Slash(format!("/session {}", row.id)));
+                            let _ = cmd_tx.send(WorkerCmd::ResumeSession {
+                                id: row.id,
+                                path: row.path,
+                            });
                         }
                     }
                     _ => {}
@@ -1318,8 +1384,16 @@ impl TuiState {
                     Some("jobs") => self.active_inspector = ActiveInspector::Jobs,
                     Some("diffs") => self.active_inspector = ActiveInspector::Diffs,
                     Some("plan") => self.active_inspector = ActiveInspector::Plan,
-                    Some("mcp") => self.active_inspector = ActiveInspector::Mcp,
-                    Some("lsp") => self.active_inspector = ActiveInspector::Lsp,
+                    Some("mcp") => {
+                        self.active_inspector = ActiveInspector::Mcp;
+                        self.rail_overlay_open = false;
+                        let _ = cmd_tx.send(WorkerCmd::SyncIntegrations);
+                    }
+                    Some("lsp") => {
+                        self.active_inspector = ActiveInspector::Lsp;
+                        self.rail_overlay_open = false;
+                        let _ = cmd_tx.send(WorkerCmd::SyncIntegrations);
+                    }
                     Some("doctor") => self.open_doctor_modal(),
                     Some("theme") => {
                         self.theme = self.theme.toggle();
@@ -2182,5 +2256,55 @@ impl TuiState {
         self.streaming_buf.clear();
         abort_flag.store(false, Ordering::SeqCst);
         let _ = cmd_tx.send(WorkerCmd::Prompt(trimmed.to_string()));
+    }
+}
+
+#[cfg(test)]
+mod session_identity_tests {
+    use super::*;
+    use std::fs;
+    use std::path::PathBuf;
+
+    fn temp_session_workspace() -> (PathBuf, SessionRow) {
+        let workspace = std::env::temp_dir().join(format!(
+            "champ-tui-session-identity-{}",
+            std::process::id()
+        ));
+        let dir = workspace.join(".champ").join("sessions");
+        let _ = fs::remove_dir_all(&workspace);
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("sess-delete.jsonl");
+        fs::write(&path, "{\"kind\":\"header\",\"id\":\"sess-delete\"}\n").unwrap();
+        let row = SessionRow {
+            id: "sess-delete".into(),
+            label: "sess-delete".into(),
+            messages: 0,
+            path,
+        };
+        (workspace, row)
+    }
+
+    #[test]
+    fn session_identity_tui_delete_requires_confirmation_and_cancel_preserves_file() {
+        let (workspace, row) = temp_session_workspace();
+
+        assert!(matches!(
+            resolve_session_delete_confirmation(&workspace, &row, KeyCode::Char('k')),
+            SessionDeleteConfirmation::Pending
+        ));
+        assert!(row.path.exists());
+
+        assert!(matches!(
+            resolve_session_delete_confirmation(&workspace, &row, KeyCode::Esc),
+            SessionDeleteConfirmation::Cancelled
+        ));
+        assert!(row.path.exists());
+
+        assert!(matches!(
+            resolve_session_delete_confirmation(&workspace, &row, KeyCode::Enter),
+            SessionDeleteConfirmation::Confirmed(Ok(()))
+        ));
+        assert!(!row.path.exists());
+        let _ = fs::remove_dir_all(workspace);
     }
 }

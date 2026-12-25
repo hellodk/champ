@@ -91,6 +91,129 @@ pub struct LspServerStatus {
     pub error: Option<String>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+pub enum LspDiagnosticSeverity {
+    Error,
+    Warning,
+    Info,
+    Hint,
+}
+
+impl LspDiagnosticSeverity {
+    pub fn from_lsp_code(code: u64) -> Self {
+        match code {
+            1 => Self::Error,
+            2 => Self::Warning,
+            3 => Self::Info,
+            4 => Self::Hint,
+            _ => Self::Error,
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Error => "error",
+            Self::Warning => "warning",
+            Self::Info => "info",
+            Self::Hint => "hint",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LspDiagnosticEntry {
+    pub file: String,
+    pub line: u32,
+    pub column: u32,
+    pub severity: LspDiagnosticSeverity,
+    pub message: String,
+    pub server_id: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum LspDiagnosticsStatus {
+    Loading,
+    Empty,
+    Ready,
+    Stale,
+    ServerError { message: String },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LspDiagnosticsSnapshot {
+    pub status: LspDiagnosticsStatus,
+    pub items: Vec<LspDiagnosticEntry>,
+    pub total_count: usize,
+}
+
+impl LspDiagnosticsSnapshot {
+    pub fn loading() -> Self {
+        Self {
+            status: LspDiagnosticsStatus::Loading,
+            items: Vec::new(),
+            total_count: 0,
+        }
+    }
+
+    pub fn empty() -> Self {
+        Self {
+            status: LspDiagnosticsStatus::Empty,
+            items: Vec::new(),
+            total_count: 0,
+        }
+    }
+
+    pub fn counts(&self) -> (usize, usize, usize, usize) {
+        let mut errors = 0usize;
+        let mut warnings = 0usize;
+        let mut infos = 0usize;
+        let mut hints = 0usize;
+        for item in &self.items {
+            match item.severity {
+                LspDiagnosticSeverity::Error => errors += 1,
+                LspDiagnosticSeverity::Warning => warnings += 1,
+                LspDiagnosticSeverity::Info => infos += 1,
+                LspDiagnosticSeverity::Hint => hints += 1,
+            }
+        }
+        (errors, warnings, infos, hints)
+    }
+
+    pub fn error_count(&self) -> usize {
+        self.counts().0
+    }
+
+    pub fn warning_count(&self) -> usize {
+        self.counts().1
+    }
+
+    pub fn has_diagnostics(&self) -> bool {
+        !self.items.is_empty()
+    }
+
+    pub fn compact_counts_label(&self) -> String {
+        let (e, w, i, h) = self.counts();
+        let mut parts = Vec::new();
+        if e > 0 {
+            parts.push(format!("{e}E"));
+        }
+        if w > 0 {
+            parts.push(format!("{w}W"));
+        }
+        if i > 0 && parts.len() < 2 {
+            parts.push(format!("{i}I"));
+        }
+        if h > 0 && parts.len() < 2 {
+            parts.push(format!("{h}H"));
+        }
+        if parts.is_empty() {
+            "0 issues".to_string()
+        } else {
+            parts.join(" ")
+        }
+    }
+}
+
 pub fn default_lsp_servers() -> Vec<LspServerDef> {
     vec![
         LspServerDef {
@@ -2168,6 +2291,107 @@ impl LspManager {
         out
     }
 
+    /// Return a lightweight, non-blocking snapshot of current cached LSP diagnostics
+    /// across active sessions without spawning new servers.
+    pub async fn diagnostics_snapshot_all(&self) -> LspDiagnosticsSnapshot {
+        let sessions: Vec<((String, PathBuf), Arc<LspSession>)> = {
+            let guard = self.sessions.lock().await;
+            guard.iter().map(|(k, v)| (k.clone(), Arc::clone(v))).collect()
+        };
+        let errors = self.errors.lock().await.clone();
+
+        let mut items = Vec::new();
+        let mut any_pending = false;
+        let mut any_stale = false;
+
+        for ((server_id, _), sess) in &sessions {
+            let state = sess.diag_state.lock().await;
+            for doc in state.docs.values() {
+                if doc.sync_in_progress || doc.pending_publishes > 0 {
+                    any_pending = true;
+                }
+            }
+            for (key, rec) in &state.diagnostics {
+                if rec.stale {
+                    any_stale = true;
+                }
+                let uri = if rec.uri.is_empty() {
+                    key.as_str()
+                } else {
+                    rec.uri.as_str()
+                };
+                let rel = uri_to_rel(&self.workspace, uri);
+                for d in &rec.diagnostics {
+                    let sev = LspDiagnosticSeverity::from_lsp_code(
+                        d.get("severity").and_then(|v| v.as_u64()).unwrap_or(1),
+                    );
+                    let line = d
+                        .get("range")
+                        .and_then(|r| r.get("start"))
+                        .and_then(|s| s.get("line"))
+                        .and_then(|v| v.as_u64())
+                        .unwrap_or(0)
+                        .saturating_add(1) as u32;
+                    let column = d
+                        .get("range")
+                        .and_then(|r| r.get("start"))
+                        .and_then(|s| s.get("character"))
+                        .and_then(|v| v.as_u64())
+                        .unwrap_or(0)
+                        .saturating_add(1) as u32;
+                    let message = d
+                        .get("message")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("")
+                        .to_string();
+                    items.push(LspDiagnosticEntry {
+                        file: rel.clone(),
+                        line,
+                        column,
+                        severity: sev,
+                        message,
+                        server_id: Some(server_id.clone()),
+                    });
+                }
+            }
+        }
+
+        items.sort_by(|a, b| {
+            a.severity
+                .cmp(&b.severity)
+                .then_with(|| a.file.cmp(&b.file))
+                .then_with(|| a.line.cmp(&b.line))
+                .then_with(|| a.column.cmp(&b.column))
+                .then_with(|| a.message.cmp(&b.message))
+        });
+
+        let total_count = items.len();
+        let status = if !errors.is_empty() {
+            let mut errs: Vec<String> = errors
+                .iter()
+                .map(|(id, msg)| format!("{id}: {msg}"))
+                .collect();
+            errs.sort();
+            LspDiagnosticsStatus::ServerError {
+                message: errs.join("; "),
+            }
+        } else if any_stale {
+            LspDiagnosticsStatus::Stale
+        } else if any_pending && items.is_empty() {
+            LspDiagnosticsStatus::Loading
+        } else if items.is_empty() {
+            LspDiagnosticsStatus::Empty
+        } else {
+            LspDiagnosticsStatus::Ready
+        };
+
+        LspDiagnosticsSnapshot {
+            status,
+            items,
+            total_count,
+        }
+    }
+
     pub async fn shutdown(&self) {
         let drained: Vec<Arc<LspSession>> = {
             let mut guard = self.sessions.lock().await;
@@ -3368,20 +3592,21 @@ while True:
     elif method == "shutdown":
         send_msg({"jsonrpc":"2.0","id":mid,"result":None})
 "#;
-        fs::write(ws.join("pending_lsp.py"), script).unwrap();
+        let mock_lsp = ws.join(".champ/pending_lsp.py");
+        fs::write(&mock_lsp, script).unwrap();
         fs::write(
             ws.join(".champ/lsp.json"),
             json!({
                 "servers": {
                     "rust": {
                         "command": "python3",
-                        "args": [ws.join("pending_lsp.py").to_string_lossy(), "slow"],
+                        "args": [mock_lsp.to_string_lossy(), "slow"],
                         "fileExtensions": [".rs"],
                         "rootPatterns": ["main.rs"]
                     },
                     "python": {
                         "command": "python3",
-                        "args": [ws.join("pending_lsp.py").to_string_lossy(), "fast"],
+                        "args": [mock_lsp.to_string_lossy(), "fast"],
                         "fileExtensions": [".py"],
                         "rootPatterns": ["app.py"]
                     }

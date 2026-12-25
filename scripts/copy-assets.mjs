@@ -15,10 +15,6 @@ function cp(src, dest) {
 
 // 1. Hand-written source files (in webview-ui/static/, tracked in git)
 cp(
-  path.join(root, "webview-ui/static/main.js"),
-  path.join(root, "webview-ui/dist/main.js"),
-);
-cp(
   path.join(root, "webview-ui/static/main.css"),
   path.join(root, "webview-ui/dist/main.css"),
 );
