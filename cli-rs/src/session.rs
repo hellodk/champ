@@ -6,62 +6,54 @@ use std::path::{Path, PathBuf};
 use serde_json::{json, Value};
 
 fn validated_sessions_dir(workspace: &Path) -> Result<PathBuf, String> {
-    #[cfg(not(unix))]
-    {
-        let _ = workspace;
-        return Err("session path validation is unsupported on this platform".to_string());
+    let workspace_canon = fs::canonicalize(workspace)
+        .map_err(|e| format!("failed to resolve workspace {}: {e}", workspace.display()))?;
+    let ws_meta = fs::symlink_metadata(&workspace_canon)
+        .map_err(|e| format!("failed to inspect workspace {}: {e}", workspace_canon.display()))?;
+    if !ws_meta.file_type().is_dir() {
+        return Err(format!(
+            "workspace is not a directory: {}",
+            workspace_canon.display()
+        ));
     }
-    #[cfg(unix)]
-    {
-        let workspace_canon = fs::canonicalize(workspace)
-            .map_err(|e| format!("failed to resolve workspace {}: {e}", workspace.display()))?;
-        let ws_meta = fs::symlink_metadata(&workspace_canon)
-            .map_err(|e| format!("failed to inspect workspace {}: {e}", workspace_canon.display()))?;
-        if !ws_meta.file_type().is_dir() {
-            return Err(format!(
-                "workspace is not a directory: {}",
-                workspace_canon.display()
-            ));
-        }
 
-        let champ = workspace_canon.join(".champ");
-        match fs::symlink_metadata(&champ) {
-            Ok(meta) => {
-                if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
-                    return Err(format!(
-                        "session path component is a symlink or not a directory: {}",
-                        champ.display()
-                    ));
-                }
+    let champ = workspace_canon.join(".champ");
+    match fs::symlink_metadata(&champ) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
+                return Err(format!(
+                    "session path component is a symlink or not a directory: {}",
+                    champ.display()
+                ));
             }
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(champ.join("sessions")),
-            Err(e) => return Err(format!("failed to inspect {}: {e}", champ.display())),
         }
-
-        let sessions = champ.join("sessions");
-        match fs::symlink_metadata(&sessions) {
-            Ok(meta) => {
-                if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
-                    return Err(format!(
-                        "session directory is a symlink or not a directory: {}",
-                        sessions.display()
-                    ));
-                }
-            }
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(sessions),
-            Err(e) => return Err(format!("failed to inspect {}: {e}", sessions.display())),
-        }
-
-        let sessions_canon = fs::canonicalize(&sessions)
-            .map_err(|e| format!("failed to resolve sessions directory {}: {e}", sessions.display()))?;
-        if !sessions_canon.starts_with(&workspace_canon) {
-            return Err(format!(
-                "sessions directory escapes workspace: {}",
-                sessions.display()
-            ));
-        }
-        Ok(sessions)
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(champ.join("sessions")),
+        Err(e) => return Err(format!("failed to inspect {}: {e}", champ.display())),
     }
+
+    let sessions = champ.join("sessions");
+    match fs::symlink_metadata(&sessions) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
+                return Err(format!(
+                    "session directory is a symlink or not a directory: {}",
+                    sessions.display()
+                ));
+            }
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(sessions),
+        Err(e) => return Err(format!("failed to inspect {}: {e}", sessions.display())),
+    }
+
+    let sessions_canon = fs::canonicalize(&sessions)
+        .map_err(|e| format!("failed to resolve sessions directory {}: {e}", sessions.display()))?;
+    if !sessions_canon.starts_with(&workspace_canon) {
+        return Err(format!(
+            "sessions directory escapes workspace: {}",
+            sessions.display()
+        ));
+    }
+    Ok(sessions)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

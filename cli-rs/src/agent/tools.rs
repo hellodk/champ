@@ -2593,7 +2593,11 @@ mod tests {
         assert!(ok_text.contains("hello"));
         assert!(ok_text.contains("exit=0"));
 
-        let err = run_shell(&ws, "echo oops >&2; exit 2").await;
+        #[cfg(windows)]
+        let fail_cmd = "echo oops 1>&2 & exit /b 2";
+        #[cfg(not(windows))]
+        let fail_cmd = "echo oops >&2; exit 2";
+        let err = run_shell(&ws, fail_cmd).await;
         assert!(err.is_err(), "expected Err on exit=2, got {err:?}");
         let err_text = err.unwrap_err();
         assert!(err_text.contains("stderr:"));
