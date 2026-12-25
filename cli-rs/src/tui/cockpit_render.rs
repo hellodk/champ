@@ -1536,9 +1536,11 @@ pub fn draw_v8_layout(f: &mut Frame, state: &mut TuiState) {
             55,
             area,
         ));
+        state.click_regions.modal_rect = Some(popup);
         f.render_widget(Clear, popup);
         f.render_widget(
             Paragraph::new(help)
+                .scroll((state.modal_scroll.min(u16::MAX as usize) as u16, 0))
                 .wrap(Wrap { trim: false })
                 .style(Style::default().bg(t.llm_card_bg()).fg(t.fg()))
                 .block(

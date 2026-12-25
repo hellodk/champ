@@ -202,6 +202,7 @@ impl TuiState {
     }
 
     pub fn open_doctor_modal(&mut self) {
+        self.modal_scroll = 0;
         if let Some(tx) = self.worker_tx.clone() {
             self.doctor_report = "Running Champ Doctor against active endpoint…".into();
             self.modal = OverlayModal::Doctor;
@@ -312,7 +313,18 @@ impl TuiState {
             _ => 0,
         };
         match &mut self.modal {
-            OverlayModal::None => false,
+            OverlayModal::None => {
+                if self.show_keybindings {
+                    if delta < 0 {
+                        self.modal_scroll = self.modal_scroll.saturating_sub(3);
+                    } else {
+                        self.modal_scroll = self.modal_scroll.saturating_add(3);
+                    }
+                    true
+                } else {
+                    false
+                }
+            }
             OverlayModal::ModelPicker { cursor, .. } => {
                 step_cursor(cursor, model_len);
                 true
@@ -320,10 +332,8 @@ impl TuiState {
             OverlayModal::Onboarding(ob) => {
                 if let OnboardingStep::SelectModel { models, cursor, .. } = &mut ob.step {
                     step_cursor(cursor, models.len());
-                    true
-                } else {
-                    false
                 }
+                true
             }
             OverlayModal::Sessions { cursor } => {
                 step_cursor(cursor, sessions_len);
@@ -344,10 +354,8 @@ impl TuiState {
             OverlayModal::Endpoints(mode) => {
                 if let EndpointModalMode::List { cursor } = mode.as_mut() {
                     step_cursor(cursor, endpoints_len);
-                    true
-                } else {
-                    false
                 }
+                true
             }
             OverlayModal::Logs => {
                 if delta < 0 {
@@ -357,7 +365,22 @@ impl TuiState {
                 }
                 true
             }
-            _ => false,
+            OverlayModal::Doctor
+            | OverlayModal::Details
+            | OverlayModal::Plan
+            | OverlayModal::Integrations
+            | OverlayModal::Audit
+            | OverlayModal::Policy
+            | OverlayModal::RoutingExplain
+            | OverlayModal::KeybindingsHelp => {
+                if delta < 0 {
+                    self.modal_scroll = self.modal_scroll.saturating_sub(3);
+                } else {
+                    self.modal_scroll = self.modal_scroll.saturating_add(3);
+                }
+                true
+            }
+            OverlayModal::ConfirmSessionDelete { .. } => true,
         }
     }
 
@@ -433,9 +456,13 @@ impl TuiState {
                     cmd_tx,
                 );
             }
+            OverlayModal::Jobs { cursor } => {
+                *cursor = idx;
+            }
             OverlayModal::Endpoints(mode) => {
                 if let EndpointModalMode::List { cursor } = mode.as_mut() {
                     *cursor = idx;
+                    self.handle_endpoints_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
                 }
             }
             _ => {}
@@ -472,17 +499,29 @@ impl TuiState {
         if self.pending_approval.is_some() || self.pending_question.is_some() {
             return;
         }
-        if self.modal != OverlayModal::None {
+        if self.modal != OverlayModal::None || self.show_keybindings {
             if let Some(modal_rect) = self.click_regions.modal_rect {
                 if !rect_contains(Some(modal_rect), c, r) {
-                    if self.modal_dismissible_on_outside_click() {
+                    if self.modal_dismissible_on_outside_click() || self.show_keybindings {
                         self.modal = OverlayModal::None;
                         self.show_keybindings = false;
+                        self.modal_scroll = 0;
                     }
                     return;
                 }
             }
             self.handle_modal_list_click(c, r, cmd_tx);
+            return;
+        }
+        if let Some((_, ac_idx)) = self
+            .click_regions
+            .autocomplete_rows
+            .iter()
+            .find(|(rect, _)| rect_contains(Some(*rect), c, r))
+            .copied()
+        {
+            self.autocomplete_cursor = ac_idx;
+            self.apply_selected_autocomplete();
             return;
         }
         if let Some((_, tool_idx)) = self
@@ -573,19 +612,48 @@ impl TuiState {
         match mouse.kind {
             MouseEventKind::ScrollUp => {
                 if !self.scroll_active_modal(-1) {
-                    self.text_selection = None;
-                    self.scroll_up(3);
+                    if rect_contains(
+                        self.click_regions.autocomplete_popup_rect,
+                        mouse.column,
+                        mouse.row,
+                    ) && !self.active_autocomplete().is_empty()
+                    {
+                        self.autocomplete_cursor = self.autocomplete_cursor.saturating_sub(1);
+                    } else {
+                        self.text_selection = None;
+                        self.scroll_up(3);
+                    }
                 }
             }
             MouseEventKind::ScrollDown => {
                 if !self.scroll_active_modal(1) {
-                    self.text_selection = None;
-                    self.scroll_down(3);
+                    let ac_len = self.active_autocomplete().len();
+                    if rect_contains(
+                        self.click_regions.autocomplete_popup_rect,
+                        mouse.column,
+                        mouse.row,
+                    ) && ac_len > 0
+                    {
+                        if self.autocomplete_cursor + 1 < ac_len {
+                            self.autocomplete_cursor += 1;
+                        }
+                    } else {
+                        self.text_selection = None;
+                        self.scroll_down(3);
+                    }
                 }
             }
             MouseEventKind::Moved => {
                 if self.modal != OverlayModal::None {
                     self.handle_modal_list_hover(mouse.column, mouse.row);
+                } else if let Some((_, ac_idx)) = self
+                    .click_regions
+                    .autocomplete_rows
+                    .iter()
+                    .find(|(rect, _)| rect_contains(Some(*rect), mouse.column, mouse.row))
+                    .copied()
+                {
+                    self.autocomplete_cursor = ac_idx;
                 }
             }
             MouseEventKind::Down(MouseButton::Left) => {
@@ -1036,18 +1104,31 @@ impl TuiState {
             }
             KeyCode::F(3) => self.modal = OverlayModal::Settings { cursor: 0 },
             KeyCode::F(4) => {
+                self.modal_scroll = 0;
                 self.modal = OverlayModal::Integrations;
                 let _ = cmd_tx.send(WorkerCmd::SyncIntegrations);
             }
-            KeyCode::F(5) => self.modal = OverlayModal::Plan,
+            KeyCode::F(5) => {
+                self.modal_scroll = 0;
+                self.modal = OverlayModal::Plan;
+            }
             KeyCode::F(6) => {
                 self.refresh_sessions();
                 self.modal = OverlayModal::Sessions { cursor: 0 };
             }
             KeyCode::F(7) => self.modal = OverlayModal::Jobs { cursor: 0 },
-            KeyCode::F(8) => self.modal = OverlayModal::RoutingExplain,
-            KeyCode::F(9) => self.modal = OverlayModal::Audit,
-            KeyCode::F(10) => self.modal = OverlayModal::Policy,
+            KeyCode::F(8) => {
+                self.modal_scroll = 0;
+                self.modal = OverlayModal::RoutingExplain;
+            }
+            KeyCode::F(9) => {
+                self.modal_scroll = 0;
+                self.modal = OverlayModal::Audit;
+            }
+            KeyCode::F(10) => {
+                self.modal_scroll = 0;
+                self.modal = OverlayModal::Policy;
+            }
             KeyCode::F(12) => {
                 self.open_doctor_modal();
             }
@@ -1239,6 +1320,7 @@ impl TuiState {
         match key.code {
             KeyCode::Esc => {
                 self.modal = OverlayModal::None;
+                self.modal_scroll = 0;
             }
             KeyCode::Char('d') | KeyCode::Char('D') if is_plain_char(key) => {
                 self.show_technical_details = !self.show_technical_details;
@@ -1263,6 +1345,16 @@ impl TuiState {
                 OverlayModal::Logs => {
                     self.logs_scroll = self.logs_scroll.saturating_sub(1);
                 }
+                OverlayModal::Doctor
+                | OverlayModal::Details
+                | OverlayModal::Plan
+                | OverlayModal::Integrations
+                | OverlayModal::Audit
+                | OverlayModal::Policy
+                | OverlayModal::RoutingExplain
+                | OverlayModal::KeybindingsHelp => {
+                    self.modal_scroll = self.modal_scroll.saturating_sub(1);
+                }
                 _ => {}
             },
             KeyCode::Down => match &mut self.modal {
@@ -1284,6 +1376,16 @@ impl TuiState {
                 }
                 OverlayModal::Logs => {
                     self.logs_scroll = self.logs_scroll.saturating_add(1);
+                }
+                OverlayModal::Doctor
+                | OverlayModal::Details
+                | OverlayModal::Plan
+                | OverlayModal::Integrations
+                | OverlayModal::Audit
+                | OverlayModal::Policy
+                | OverlayModal::RoutingExplain
+                | OverlayModal::KeybindingsHelp => {
+                    self.modal_scroll = self.modal_scroll.saturating_add(1);
                 }
                 _ => {}
             },
@@ -1375,6 +1477,7 @@ impl TuiState {
         match key.code {
             KeyCode::Esc => {
                 self.modal = OverlayModal::None;
+                self.modal_scroll = 0;
             }
             KeyCode::Up => {
                 cur = cur.saturating_sub(1);
@@ -1961,6 +2064,7 @@ impl TuiState {
         match key.code {
             KeyCode::Esc => {
                 self.modal = OverlayModal::None;
+                self.modal_scroll = 0;
             }
             KeyCode::Up => {
                 cur = cur.saturating_sub(1);
@@ -2214,15 +2318,18 @@ impl TuiState {
             return;
         }
         if trimmed == "/integrations" {
+            self.modal_scroll = 0;
             self.modal = OverlayModal::Integrations;
             let _ = cmd_tx.send(WorkerCmd::SyncIntegrations);
             return;
         }
         if trimmed == "/plan" {
+            self.modal_scroll = 0;
             self.modal = OverlayModal::Plan;
             return;
         }
         if trimmed == "/details" {
+            self.modal_scroll = 0;
             self.modal = OverlayModal::Details;
             return;
         }

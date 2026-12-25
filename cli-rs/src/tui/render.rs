@@ -339,6 +339,8 @@ fn draw_ui_inner(f: &mut Frame, state: &mut TuiState) {
         }
     }
 
+    state.click_regions.autocomplete_popup_rect = None;
+    state.click_regions.autocomplete_rows.clear();
     let ac_items = state.active_autocomplete();
     if !ac_items.is_empty() && area.height >= 12 {
         let h = (ac_items.len() as u16 + 2).min(8);
@@ -350,20 +352,40 @@ fn draw_ui_inner(f: &mut Frame, state: &mut TuiState) {
             .min(ac_items.len().saturating_sub(1));
         let list_items: Vec<ListItem> = ac_items
             .iter()
-            .enumerate()
-            .map(|(i, s)| {
-                let prefix = if i == selected_ac { "▶ " } else { "  " };
-                ListItem::new(format!("{prefix}{s}"))
-            })
+            .map(|s| ListItem::new(format!("  {s}")))
             .collect();
-        let ac_list = List::new(list_items).style(modal_surface_style(t)).block(
-            Block::default()
-                .title(" Suggestions (Tab=Complete) ")
-                .borders(Borders::ALL)
-                .border_style(Style::default().fg(t.accent()))
-                .style(modal_surface_style(t)),
+        let ac_list = List::new(list_items)
+            .style(modal_surface_style(t))
+            .highlight_symbol("▶ ")
+            .highlight_style(Style::default().fg(t.accent()).add_modifier(Modifier::BOLD))
+            .block(
+                Block::default()
+                    .title(" Suggestions (Tab=Complete, Click/Scroll) ")
+                    .borders(Borders::ALL)
+                    .border_style(Style::default().fg(t.accent()))
+                    .style(modal_surface_style(t)),
+            );
+        let mut list_state = ListState::default().with_selected(Some(selected_ac));
+        let inner = Rect::new(
+            popup.x.saturating_add(1),
+            popup.y.saturating_add(1),
+            popup.width.saturating_sub(2),
+            popup.height.saturating_sub(2),
         );
-        f.render_widget(ac_list, popup);
+        f.render_stateful_widget(ac_list, popup, &mut list_state);
+        state.click_regions.autocomplete_popup_rect = Some(popup);
+        let ac_offset = list_state.offset();
+        let max_vis = inner.height as usize;
+        for vis in 0..max_vis {
+            let idx = ac_offset + vis;
+            if idx >= ac_items.len() {
+                break;
+            }
+            state.click_regions.autocomplete_rows.push((
+                Rect::new(inner.x, inner.y + vis as u16, inner.width, 1),
+                idx,
+            ));
+        }
     }
 
     if let Some(pending) = &state.pending_approval {
@@ -559,11 +581,12 @@ fn record_list_rows(state: &mut TuiState, inner: Rect, total_rows: usize, offset
 
 fn modal_popup_rect(modal: &OverlayModal, compact: bool, area: Rect) -> Option<Rect> {
     let (px, py) = match modal {
-        OverlayModal::None | OverlayModal::KeybindingsHelp => return None,
+        OverlayModal::None => return None,
+        OverlayModal::KeybindingsHelp => (if compact { 92 } else { 72 }, 55),
         OverlayModal::ModelPicker { .. } => (if compact { 94 } else { 76 }, 68),
         OverlayModal::Settings { .. } => (if compact { 90 } else { 60 }, 45),
         OverlayModal::Sessions { .. } => (if compact { 90 } else { 65 }, 55),
-        OverlayModal::ConfirmSessionDelete { .. } => (if compact { 72 } else { 55 }, 40),
+        OverlayModal::ConfirmSessionDelete { .. } => (if compact { 88 } else { 55 }, 24),
         OverlayModal::Integrations => (if compact { 90 } else { 72 }, 55),
         OverlayModal::Plan => (if compact { 92 } else { 70 }, 55),
         OverlayModal::Details => (if compact { 92 } else { 70 }, 65),
@@ -584,7 +607,11 @@ fn draw_overlay_modal(f: &mut Frame, state: &mut TuiState, compact: bool, area: 
     let t = state.theme;
     state.click_regions.modal_list_rows.clear();
     let area = state.modal_transition.interpolate_rect(area);
-    state.click_regions.modal_rect = modal_popup_rect(&state.modal, compact, area);
+    if state.modal != OverlayModal::None {
+        state.click_regions.modal_rect = modal_popup_rect(&state.modal, compact, area);
+    } else if !state.show_keybindings {
+        state.click_regions.modal_rect = None;
+    }
     match &state.modal {
         OverlayModal::None => {}
         OverlayModal::ModelPicker { cursor, filter } => {
@@ -931,6 +958,7 @@ fn draw_overlay_modal(f: &mut Frame, state: &mut TuiState, compact: bool, area: 
             }
             let p = Paragraph::new(lines.join("\n"))
                 .style(modal_surface_style(t))
+                .scroll((state.modal_scroll.min(u16::MAX as usize) as u16, 0))
                 .wrap(Wrap { trim: false })
                 .block(
                     Block::default()
@@ -949,8 +977,8 @@ fn draw_overlay_modal(f: &mut Frame, state: &mut TuiState, compact: bool, area: 
                     "  No plan items recorded yet (todo_write updates appear here).",
                 )]
             } else {
-                state
-                    .plan_items
+                let start = state.modal_scroll.min(state.plan_items.len().saturating_sub(1));
+                state.plan_items[start..]
                     .iter()
                     .map(|item| {
                         let mark = match item.status.as_str() {
@@ -976,6 +1004,7 @@ fn draw_overlay_modal(f: &mut Frame, state: &mut TuiState, compact: bool, area: 
             f.render_widget(Clear, popup);
             let p = Paragraph::new(context_rail_lines(state))
                 .style(modal_surface_style(t))
+                .scroll((state.modal_scroll.min(u16::MAX as usize) as u16, 0))
                 .wrap(Wrap { trim: false })
                 .block(
                     Block::default()
@@ -1035,6 +1064,7 @@ fn draw_overlay_modal(f: &mut Frame, state: &mut TuiState, compact: bool, area: 
             };
             let p = Paragraph::new(body)
                 .style(modal_surface_style(t))
+                .scroll((state.modal_scroll.min(u16::MAX as usize) as u16, 0))
                 .wrap(Wrap { trim: false })
                 .block(
                     Block::default()
@@ -1068,6 +1098,7 @@ fn draw_overlay_modal(f: &mut Frame, state: &mut TuiState, compact: bool, area: 
             };
             let p = Paragraph::new(expand_tabs_for_tui(&body))
                 .style(modal_surface_style(t))
+                .scroll((state.modal_scroll.min(u16::MAX as usize) as u16, 0))
                 .wrap(Wrap { trim: false })
                 .block(
                     Block::default()
@@ -1127,6 +1158,7 @@ fn draw_overlay_modal(f: &mut Frame, state: &mut TuiState, compact: bool, area: 
             );
             let p = Paragraph::new(expand_tabs_for_tui(&body))
                 .style(modal_surface_style(t))
+                .scroll((state.modal_scroll.min(u16::MAX as usize) as u16, 0))
                 .wrap(Wrap { trim: false })
                 .block(
                     Block::default()
@@ -1143,6 +1175,7 @@ fn draw_overlay_modal(f: &mut Frame, state: &mut TuiState, compact: bool, area: 
             let body = crate::routing_state::explain_text();
             let p = Paragraph::new(expand_tabs_for_tui(&body))
                 .style(modal_surface_style(t))
+                .scroll((state.modal_scroll.min(u16::MAX as usize) as u16, 0))
                 .wrap(Wrap { trim: false })
                 .block(
                     Block::default()

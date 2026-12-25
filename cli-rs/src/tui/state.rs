@@ -411,6 +411,8 @@ pub struct TuiClickRegions {
     pub modal_rect: Option<Rect>,
     pub jump_to_latest_btn: Option<Rect>,
     pub modal_list_rows: Vec<(Rect, usize)>,
+    pub autocomplete_popup_rect: Option<Rect>,
+    pub autocomplete_rows: Vec<(Rect, usize)>,
     pub tool_card_rows: Vec<(Rect, usize)>,
 }
 
@@ -1297,6 +1299,7 @@ pub struct TuiState {
     pub show_keybindings: bool,
     pub mouse_capture_enabled: bool,
     pub logs_scroll: usize,
+    pub modal_scroll: usize,
     pub worker_tx: Option<mpsc::Sender<WorkerCmd>>,
     pub active_endpoint_id: String,
     pub endpoint_health: HashMap<String, EndpointHealthStatus>,
@@ -1481,6 +1484,7 @@ impl TuiState {
             show_keybindings: false,
             mouse_capture_enabled: super::clipboard::mouse_enabled_from_env(),
             logs_scroll: 0,
+            modal_scroll: 0,
             worker_tx: None,
             active_endpoint_id: ctx.endpoint.id.clone(),
             endpoint_health: HashMap::new(),

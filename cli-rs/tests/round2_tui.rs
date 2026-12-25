@@ -1450,3 +1450,220 @@ async fn sessions_modal_enter_emits_resume_session() {
 
     let _ = std::fs::remove_dir_all(&ws);
 }
+
+#[tokio::test]
+async fn autocomplete_endpoints_jobs_and_readonly_modal_mouse_integration() {
+    use champ_cli_rs::tui::state::{EndpointModalMode, EndpointRow};
+    use crossterm::event::{MouseButton, MouseEvent, MouseEventKind};
+
+    let ws = temp_ws("mouse-integration-extended");
+    let mut st = make_state(&ws).await;
+    let (tx, _rx) = mpsc::channel();
+    let abort = Arc::new(AtomicBool::new(false));
+    let mut term = Terminal::new(TestBackend::new(100, 30)).unwrap();
+
+    // 1. Autocomplete popup: hover, scroll wheel inside popup, and click-to-complete
+    st.input = "/".into();
+    st.cursor_pos = 1;
+    term.draw(|f| draw_ui(f, &mut st)).unwrap();
+    let ac_popup = st
+        .click_regions
+        .autocomplete_popup_rect
+        .expect("autocomplete popup rect should be recorded");
+    assert!(st.click_regions.autocomplete_rows.len() >= 2);
+    let (row1_rect, row1_idx) = st.click_regions.autocomplete_rows[1];
+
+    // Hover moves cursor
+    st.handle_mouse(
+        MouseEvent {
+            kind: MouseEventKind::Moved,
+            column: row1_rect.x + 1,
+            row: row1_rect.y,
+            modifiers: KeyModifiers::NONE,
+        },
+        &tx,
+        &abort,
+    );
+    assert_eq!(st.autocomplete_cursor, row1_idx);
+
+    // Wheel scroll down inside popup advances cursor without scrolling transcript
+    let before_transcript = st.scroll_from_bottom;
+    st.handle_mouse(
+        MouseEvent {
+            kind: MouseEventKind::ScrollDown,
+            column: ac_popup.x + 2,
+            row: ac_popup.y + 1,
+            modifiers: KeyModifiers::NONE,
+        },
+        &tx,
+        &abort,
+    );
+    assert_eq!(st.scroll_from_bottom, before_transcript);
+    assert_eq!(st.autocomplete_cursor, row1_idx + 1);
+
+    // Left-click completes the clicked suggestion
+    let expected_cmd = st.active_autocomplete()[row1_idx]
+        .split_whitespace()
+        .next()
+        .unwrap()
+        .to_string();
+    st.handle_mouse(
+        MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: row1_rect.x + 1,
+            row: row1_rect.y,
+            modifiers: KeyModifiers::NONE,
+        },
+        &tx,
+        &abort,
+    );
+    st.handle_mouse(
+        MouseEvent {
+            kind: MouseEventKind::Up(MouseButton::Left),
+            column: row1_rect.x + 1,
+            row: row1_rect.y,
+            modifiers: KeyModifiers::NONE,
+        },
+        &tx,
+        &abort,
+    );
+    assert_eq!(st.input, format!("{expected_cmd} "));
+
+    // 2. /endpoints left-click opens Edit modal (instead of only moving cursor)
+    st.available_endpoints = vec![
+        EndpointRow {
+            id: "ep-1".into(),
+            name: "First".into(),
+            provider: "openai".into(),
+            base_url: "https://example.invalid/v1".into(),
+            enabled: true,
+            credential_label: "set".into(),
+            model_count: 1,
+        },
+        EndpointRow {
+            id: "ep-2".into(),
+            name: "Second".into(),
+            provider: "openai".into(),
+            base_url: "https://example.invalid/v2".into(),
+            enabled: true,
+            credential_label: "set".into(),
+            model_count: 2,
+        },
+    ];
+    st.modal = OverlayModal::Endpoints(Box::new(EndpointModalMode::List { cursor: 0 }));
+    term.draw(|f| draw_ui(f, &mut st)).unwrap();
+    let (ep_rect, _) = st.click_regions.modal_list_rows[1];
+    st.handle_mouse(
+        MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: ep_rect.x + 1,
+            row: ep_rect.y,
+            modifiers: KeyModifiers::NONE,
+        },
+        &tx,
+        &abort,
+    );
+    st.handle_mouse(
+        MouseEvent {
+            kind: MouseEventKind::Up(MouseButton::Left),
+            column: ep_rect.x + 1,
+            row: ep_rect.y,
+            modifiers: KeyModifiers::NONE,
+        },
+        &tx,
+        &abort,
+    );
+    assert!(matches!(
+        &st.modal,
+        OverlayModal::Endpoints(mode) if matches!(mode.as_ref(), EndpointModalMode::Edit { id, .. } if id == "ep-2")
+    ));
+
+    // 3. /jobs left-click moves cursor to clicked row (records hitboxes when JobManager has rows)
+    st.modal = OverlayModal::Jobs { cursor: 0 };
+    st.click_regions.modal_rect = Some(ratatui::layout::Rect::new(10, 5, 70, 16));
+    st.click_regions.modal_list_rows = vec![
+        (ratatui::layout::Rect::new(11, 6, 68, 1), 0),
+        (ratatui::layout::Rect::new(11, 7, 68, 1), 1),
+    ];
+    let (job_rect, job_idx) = st.click_regions.modal_list_rows[1];
+    st.handle_mouse(
+        MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: job_rect.x + 1,
+            row: job_rect.y,
+            modifiers: KeyModifiers::NONE,
+        },
+        &tx,
+        &abort,
+    );
+    st.handle_mouse(
+        MouseEvent {
+            kind: MouseEventKind::Up(MouseButton::Left),
+            column: job_rect.x + 1,
+            row: job_rect.y,
+            modifiers: KeyModifiers::NONE,
+        },
+        &tx,
+        &abort,
+    );
+    assert_eq!(st.modal, OverlayModal::Jobs { cursor: job_idx });
+
+    // 4. Read-only modals capture wheel scroll without bleeding to transcript
+    for modal in [
+        OverlayModal::Doctor,
+        OverlayModal::Details,
+        OverlayModal::Plan,
+        OverlayModal::Integrations,
+        OverlayModal::Audit,
+        OverlayModal::Policy,
+        OverlayModal::RoutingExplain,
+        OverlayModal::KeybindingsHelp,
+    ] {
+        st.modal = modal;
+        st.modal_scroll = 0;
+        let before = st.scroll_from_bottom;
+        st.handle_mouse(
+            MouseEvent {
+                kind: MouseEventKind::ScrollDown,
+                column: 50,
+                row: 15,
+                modifiers: KeyModifiers::NONE,
+            },
+            &tx,
+            &abort,
+        );
+        assert_eq!(st.scroll_from_bottom, before);
+        assert!(st.modal_scroll > 0);
+    }
+
+    // 5. Keybindings overlay opened via show_keybindings dismisses on outside click
+    st.modal = OverlayModal::None;
+    st.show_keybindings = true;
+    st.modal_scroll = 3;
+    term.draw(|f| draw_ui(f, &mut st)).unwrap();
+    assert!(st.click_regions.modal_rect.is_some());
+    st.handle_mouse(
+        MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: 0,
+            row: 0,
+            modifiers: KeyModifiers::NONE,
+        },
+        &tx,
+        &abort,
+    );
+    st.handle_mouse(
+        MouseEvent {
+            kind: MouseEventKind::Up(MouseButton::Left),
+            column: 0,
+            row: 0,
+            modifiers: KeyModifiers::NONE,
+        },
+        &tx,
+        &abort,
+    );
+    assert!(!st.show_keybindings);
+    assert_eq!(st.modal_scroll, 0);
+
+    let _ = std::fs::remove_dir_all(&ws);
+}
