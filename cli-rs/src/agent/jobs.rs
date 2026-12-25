@@ -9,6 +9,8 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use serde::Serialize;
 use tokio::io::AsyncReadExt;
 
+use super::wall_clock::{job_wall_clock_timeout, max_active_jobs};
+
 const MAX_LOG_BYTES: usize = 512 * 1024;
 const MAX_COMPLETED_JOBS: usize = 100;
 
@@ -23,6 +25,8 @@ pub struct JobSnapshot {
     pub pid: Option<u32>,
     pub exit_code: Option<i32>,
     pub started_at: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub deadline_at: Option<u64>,
     pub truncated: bool,
     pub output_bytes: usize,
 }
@@ -37,6 +41,7 @@ struct JobEntry {
     pid: Option<u32>,
     exit_code: Option<i32>,
     started_at: u64,
+    deadline_at: Option<u64>,
     log: Vec<u8>,
     truncated: bool,
     kill_requested: bool,
@@ -54,6 +59,7 @@ impl JobEntry {
             pid: self.pid,
             exit_code: self.exit_code,
             started_at: self.started_at,
+            deadline_at: self.deadline_at,
             truncated: self.truncated,
             output_bytes: self.log.len(),
         }
@@ -101,6 +107,16 @@ impl JobManager {
         owner_id: Option<&str>,
         command: &str,
     ) -> Result<JobSnapshot, String> {
+        {
+            let map = self.jobs.lock().expect("jobs lock");
+            if count_active_locked(&map) >= max_active_jobs() {
+                return Err(format!(
+                    "too many active background jobs ({}/{}); wait for jobs to finish or kill one",
+                    count_active_locked(&map),
+                    max_active_jobs()
+                ));
+            }
+        }
         let canon_ws = canonical_workspace(workspace);
         let mut cmd = build_shell_command(&canon_ws, command)?;
         cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
@@ -114,6 +130,8 @@ impl JobManager {
         };
         let id = format!("job-{}-{}", now_secs(), seq_num);
         let (kill_tx, mut kill_rx) = tokio::sync::oneshot::channel::<()>();
+        let started_at = now_secs();
+        let deadline_at = job_wall_clock_timeout().map(|d| started_at.saturating_add(d.as_secs()));
 
         let entry = JobEntry {
             id: id.clone(),
@@ -124,7 +142,8 @@ impl JobManager {
             status: "running".into(),
             pid,
             exit_code: None,
-            started_at: now_secs(),
+            started_at,
+            deadline_at,
             log: Vec::new(),
             truncated: false,
             kill_requested: false,
@@ -174,44 +193,75 @@ impl JobManager {
 
         let mgr_wait = Arc::clone(self);
         let id_wait = id.clone();
+        let wall_timeout = job_wall_clock_timeout();
         tokio::spawn(async move {
-            tokio::select! {
-                biased;
-                _ = &mut kill_rx => {
-                    terminate_process_group(pid);
-                    let _ = child.kill().await;
-                    let code = child.wait().await.ok().and_then(|s| s.code());
-                    let mut map = mgr_wait.jobs.lock().expect("jobs lock");
-                    if let Some(j) = map.get_mut(&id_wait) {
-                        j.exit_code = code;
-                        j.status = "killed".into();
-                        j.kill_tx = None;
-                    }
-                    prune_completed_locked(&mut map);
+            let drain_io = async |out: Option<tokio::task::JoinHandle<()>>,
+                                  err: Option<tokio::task::JoinHandle<()>>| {
+                if let Some(h) = out {
+                    let _ = tokio::time::timeout(std::time::Duration::from_secs(2), h).await;
                 }
-                res = child.wait() => {
-                    let code = res.ok().and_then(|s| s.code());
-                    if let Some(h) = out_task {
-                        let _ = tokio::time::timeout(std::time::Duration::from_secs(2), h).await;
+                if let Some(h) = err {
+                    let _ = tokio::time::timeout(std::time::Duration::from_secs(2), h).await;
+                }
+            };
+            let finalize = |code: Option<i32>, status: &'static str| {
+                mark_job_done(&mgr_wait, &id_wait, code, status);
+            };
+            let exit_status = |code: Option<i32>| -> &'static str {
+                let kill_requested = mgr_wait
+                    .jobs
+                    .lock()
+                    .expect("jobs lock")
+                    .get(&id_wait)
+                    .is_some_and(|j| j.kill_requested);
+                if kill_requested {
+                    "killed"
+                } else if code == Some(0) {
+                    "completed"
+                } else {
+                    "failed"
+                }
+            };
+            match wall_timeout {
+                Some(dur) => tokio::select! {
+                    biased;
+                    _ = &mut kill_rx => {
+                        terminate_process_group(pid);
+                        let _ = child.kill().await;
+                        finalize(child.wait().await.ok().and_then(|s| s.code()), "killed");
                     }
-                    if let Some(h) = err_task {
-                        let _ = tokio::time::timeout(std::time::Duration::from_secs(2), h).await;
-                    }
-                    let mut map = mgr_wait.jobs.lock().expect("jobs lock");
-                    if let Some(j) = map.get_mut(&id_wait) {
-                        j.exit_code = code;
-                        j.status = if j.kill_requested {
-                            "killed"
-                        } else if code == Some(0) {
-                            "completed"
-                        } else {
-                            "failed"
+                    _ = tokio::time::sleep(dur) => {
+                        terminate_process_group(pid);
+                        let _ = child.kill().await;
+                        let code = child.wait().await.ok().and_then(|s| s.code());
+                        {
+                            let mut map = mgr_wait.jobs.lock().expect("jobs lock");
+                            if let Some(j) = map.get_mut(&id_wait) {
+                                j.kill_requested = true;
+                            }
                         }
-                        .into();
-                        j.kill_tx = None;
+                        drain_io(out_task, err_task).await;
+                        finalize(code, "timed_out");
                     }
-                    prune_completed_locked(&mut map);
-                }
+                    res = child.wait() => {
+                        let code = res.ok().and_then(|s| s.code());
+                        drain_io(out_task, err_task).await;
+                        finalize(code, exit_status(code));
+                    }
+                },
+                None => tokio::select! {
+                    biased;
+                    _ = &mut kill_rx => {
+                        terminate_process_group(pid);
+                        let _ = child.kill().await;
+                        finalize(child.wait().await.ok().and_then(|s| s.code()), "killed");
+                    }
+                    res = child.wait() => {
+                        let code = res.ok().and_then(|s| s.code());
+                        drain_io(out_task, err_task).await;
+                        finalize(code, exit_status(code));
+                    }
+                },
             }
         });
 
@@ -362,11 +412,81 @@ fn canonical_workspace(workspace: &Path) -> PathBuf {
         .unwrap_or_else(|_| workspace.to_path_buf())
 }
 
+pub fn is_job_active(status: &str) -> bool {
+    !matches!(
+        status,
+        "completed" | "failed" | "killed" | "timed_out" | "exited"
+    )
+}
+
+pub fn format_job_line(j: &JobSnapshot) -> String {
+    let elapsed = now_secs().saturating_sub(j.started_at);
+    let deadline_note = if j.deadline_at.is_some() {
+        format!(
+            "timeout at {}s",
+            j.deadline_at
+                .unwrap_or(j.started_at)
+                .saturating_sub(j.started_at)
+        )
+    } else {
+        "no timeout configured".into()
+    };
+    format!(
+        "{} [{}] elapsed={}s · {} · {}",
+        j.id, j.status, elapsed, deadline_note, j.command
+    )
+}
+
+pub fn background_job_attention_message(workspace: &Path) -> Option<String> {
+    let jobs: Vec<JobSnapshot> = JobManager::global()
+        .list(Some(workspace))
+        .into_iter()
+        .filter(|j| is_job_active(&j.status))
+        .collect();
+    let cap = max_active_jobs();
+    if jobs.len() >= cap {
+        return Some(format!(
+            "at cap ({}/{}); new background commands may be rejected",
+            jobs.len(),
+            cap
+        ));
+    }
+    let stuck_after = super::wall_clock::job_stuck_warn_after().as_secs();
+    let now = now_secs();
+    if jobs
+        .iter()
+        .any(|j| now.saturating_sub(j.started_at) >= stuck_after)
+    {
+        return Some(format!(
+            "running longer than {stuck_after}s — inspect /tasks or kill_terminal_job"
+        ));
+    }
+    None
+}
+
+fn count_active_locked(map: &HashMap<String, JobEntry>) -> usize {
+    map.values().filter(|e| e.kill_tx.is_some()).count()
+}
+
+fn mark_job_done(mgr: &JobManager, id: &str, code: Option<i32>, status: &str) {
+    let mut map = mgr.jobs.lock().expect("jobs lock");
+    if let Some(j) = map.get_mut(id) {
+        j.exit_code = code;
+        j.status = status.into();
+        j.kill_tx = None;
+    }
+    prune_completed_locked(&mut map);
+}
+
 fn prune_completed_locked(map: &mut HashMap<String, JobEntry>) {
     let completed: Vec<(u64, u64, String)> = map
         .iter()
         .filter(|(_, e)| {
-            e.kill_tx.is_none() && matches!(e.status.as_str(), "completed" | "failed" | "killed")
+            e.kill_tx.is_none()
+                && matches!(
+                    e.status.as_str(),
+                    "completed" | "failed" | "killed" | "timed_out"
+                )
         })
         .map(|(k, e)| (e.started_at, e.seq, k.clone()))
         .collect();
@@ -655,6 +775,36 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn rejects_jobs_over_max_active_cap() {
+        let _env_guard = crate::security::TEST_ENV_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        std::env::set_var("CHAMP_MAX_ACTIVE_JOBS", "2");
+        let mgr = Arc::new(JobManager::new());
+        let ws = std::env::temp_dir();
+        let _ = mgr.start(&ws, "sleep 30").await.unwrap();
+        let _ = mgr.start(&ws, "sleep 30").await.unwrap();
+        let third = mgr.start(&ws, "sleep 30").await;
+        std::env::remove_var("CHAMP_MAX_ACTIVE_JOBS");
+        assert!(third.is_err());
+        let _ = mgr.kill_all();
+    }
+
+    #[tokio::test]
+    async fn kills_background_job_at_wall_clock_timeout() {
+        let _env_guard = crate::security::TEST_ENV_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        std::env::set_var("CHAMP_JOB_WALL_CLOCK_TIMEOUT_SECS", "2");
+        let mgr = Arc::new(JobManager::new());
+        let ws = std::env::temp_dir();
+        let snap = mgr.start(&ws, "sleep 3600").await.unwrap();
+        let (after, _) = wait_for_job(&mgr, &snap.id, |j| j.status == "timed_out").await;
+        std::env::remove_var("CHAMP_JOB_WALL_CLOCK_TIMEOUT_SECS");
+        assert_eq!(after.status, "timed_out");
+    }
+
+    #[tokio::test]
     async fn kills_long_running_background_job() {
         let mgr = Arc::new(JobManager::new());
         let ws = std::env::temp_dir();
@@ -703,6 +853,10 @@ mod tests {
 
     #[tokio::test]
     async fn log_truncates_and_concurrent_kill_all_terminates_jobs_and_children() {
+        let _env_guard = crate::security::TEST_ENV_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        std::env::set_var("CHAMP_MAX_ACTIVE_JOBS", "8");
         let mgr = Arc::new(JobManager::new());
         let ws = std::env::temp_dir();
 
@@ -743,6 +897,7 @@ mod tests {
             let (st, _) = wait_for_job(&mgr, &id, |j| j.status == "killed").await;
             assert_eq!(st.status, "killed");
         }
+        std::env::remove_var("CHAMP_MAX_ACTIVE_JOBS");
     }
 
     #[test]

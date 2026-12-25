@@ -4,6 +4,7 @@ use std::path::PathBuf;
 use std::sync::atomic::AtomicBool;
 use std::sync::{mpsc, Arc};
 
+use champ_cli_rs::agent::jobs::JobManager;
 use champ_cli_rs::agent::providers::{detect_capabilities, LlmEndpoint, ProviderKind};
 use champ_cli_rs::agent::tools::TodoItem;
 use champ_cli_rs::agent::AgentRuntimeContext;
@@ -11,7 +12,8 @@ use champ_cli_rs::remote_ssh::{parse_ssh_workspace_spec, SshTransportMetrics};
 use champ_cli_rs::tui::cockpit_render::format_terminal_title;
 use champ_cli_rs::tui::render::draw_ui;
 use champ_cli_rs::tui::state::{
-    ActiveInspector, OverlayModal, TranscriptKind, TuiState, TuiTheme, WorkerCmd, WorkerEvent,
+    job_rows, ActiveInspector, OverlayModal, TranscriptKind, TuiState, TuiTheme, WorkerCmd,
+    WorkerEvent,
 };
 use champ_cli_rs::tui::worker::parse_bang_shell_command;
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
@@ -347,5 +349,42 @@ fn shift_tab_and_mouse_click_cycle_permission_mode_and_bang_shell_parity() {
     );
     assert_eq!(parse_bang_shell_command("!ls -ltr"), Some(Ok("ls -ltr")));
 
+    let _ = std::fs::remove_dir_all(&ws);
+}
+
+#[test]
+fn job_tray_shows_elapsed_no_timeout_and_stuck_attention_strip() {
+    let _env_guard = champ_cli_rs::security::TEST_ENV_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let prev_stuck = std::env::var("CHAMP_JOB_STUCK_WARN_SECS").ok();
+    std::env::set_var("CHAMP_JOB_STUCK_WARN_SECS", "0");
+    std::env::remove_var("CHAMP_JOB_WALL_CLOCK_TIMEOUT_SECS");
+    let ws = temp_ws("job-tray-honest").canonicalize().unwrap();
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    rt.block_on(async {
+        JobManager::global().start(&ws, "sleep 600").await.unwrap();
+    });
+    let mut st = build_state(&ws, TuiTheme::Light);
+    assert_eq!(st.active_job_count(), 1);
+    let rows = job_rows(&ws);
+    assert!(
+        rows.iter()
+            .any(|r| r.contains("no timeout configured") && r.contains("elapsed=")),
+        "job_rows: {rows:?}"
+    );
+    st.refresh_background_job_attention();
+    assert!(st.attention_reason.as_ref().is_some_and(|r| r.contains("Background jobs:")));
+    let mut term = Terminal::new(TestBackend::new(88, 40)).unwrap();
+    term.draw(|f| draw_ui(f, &mut st)).unwrap();
+    let text = buffer_text(&term);
+    assert!(text.contains("Background jobs"));
+    assert!(text.contains("Attention:"));
+    JobManager::global().kill_workspace(&ws);
+    if let Some(v) = prev_stuck {
+        std::env::set_var("CHAMP_JOB_STUCK_WARN_SECS", v);
+    } else {
+        std::env::remove_var("CHAMP_JOB_STUCK_WARN_SECS");
+    }
     let _ = std::fs::remove_dir_all(&ws);
 }

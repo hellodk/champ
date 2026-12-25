@@ -4,6 +4,7 @@ pub mod jobs;
 pub mod jsonl;
 pub mod llm;
 pub mod loop_guard;
+pub mod wall_clock;
 pub mod output_buffer;
 pub mod providers;
 pub mod recovery;
@@ -893,6 +894,20 @@ fn stdin_is_tty() -> bool {
     std::io::stdin().is_terminal()
 }
 
+async fn finish_budget_limited_turn(
+    turn_sm: &mut turn_state::TurnStateMachine,
+    ctx: &AgentRuntimeContext,
+    session_id: Option<&str>,
+    detail: &str,
+) -> Result<(String, &'static str), String> {
+    let _ = run_lifecycle_hooks(HookEvent::Stop, session_id, None, &ctx.workspace).await;
+    advance_turn_phase(turn_sm, turn_state::TurnPhase::Completed)?;
+    Ok((
+        wall_clock::synthesize_budget_exhausted_answer(detail),
+        "budget_exhausted",
+    ))
+}
+
 #[allow(clippy::too_many_arguments)]
 pub async fn run_loop_with_ctx(
     ctx: &mut AgentRuntimeContext,
@@ -930,6 +945,9 @@ pub async fn run_loop_with_ctx(
         print_stdout_deltas.unwrap_or_else(|| jsonl.is_none() && hooks.on_text.is_none());
 
     let mut loop_guard = loop_guard::LoopGuard::default();
+    let mut loop_guard_triggers: u32 = 0;
+    let turn_started = std::time::Instant::now();
+    let turn_budget = wall_clock::turn_wall_clock_budget();
     let mut turn_sm = turn_state::TurnStateMachine::new(
         ctx.session_id
             .clone()
@@ -942,6 +960,18 @@ pub async fn run_loop_with_ctx(
         if hooks.is_cancelled() {
             advance_turn_phase(&mut turn_sm, turn_state::TurnPhase::Cancelled)?;
             return Ok(("".into(), "cancelled"));
+        }
+        if turn_started.elapsed() >= turn_budget {
+            return finish_budget_limited_turn(
+                &mut turn_sm,
+                ctx,
+                session_id,
+                &format!(
+                    "Global turn wall-clock budget ({:.0}s) was exhausted at iteration {iter}.",
+                    turn_budget.as_secs_f64()
+                ),
+            )
+            .await;
         }
 
         advance_turn_phase(&mut turn_sm, turn_state::TurnPhase::CompactingContext)?;
@@ -1371,9 +1401,23 @@ pub async fn run_loop_with_ctx(
             }));
         }
         if let Some(trigger) = loop_trigger {
+            loop_guard_triggers = loop_guard_triggers.saturating_add(1);
+            let guidance = trigger.guidance_message();
+            if loop_guard_triggers >= wall_clock::loop_guard_hard_stop_after() {
+                return finish_budget_limited_turn(
+                    &mut turn_sm,
+                    ctx,
+                    session_id,
+                    &format!(
+                        "Loop guard escalated to a hard stop after {} triggers.\n{guidance}",
+                        loop_guard_triggers
+                    ),
+                )
+                .await;
+            }
             ctx.messages.push(json!({
                 "role": "user",
-                "content": format!("[Runtime notice] {}", trigger.guidance_message())
+                "content": format!("[Runtime notice] {guidance}")
             }));
         }
         if was_aborted {
@@ -1396,13 +1440,15 @@ pub async fn run_loop_with_ctx(
         ctx.pending_edits.clear();
     }
     let _ = run_lifecycle_hooks(HookEvent::Stop, ctx.session_id.as_deref(), None, &ctx.workspace).await;
-    advance_turn_phase(
+    finish_budget_limited_turn(
         &mut turn_sm,
-        turn_state::TurnPhase::Failed {
-            reason: "max iterations reached".into(),
-        },
-    )?;
-    Err("max iterations reached".into())
+        ctx,
+        session_id,
+        &format!(
+            "Agent reached the iteration limit ({max_iter}) without producing a final answer."
+        ),
+    )
+    .await
 }
 
 fn is_potentially_mutating_shell_args(args: &Value) -> bool {
@@ -3180,6 +3226,53 @@ while True:
 
         ctx.shutdown().await;
         let _ = srv.await;
+        let _ = std::fs::remove_dir_all(&ws);
+    }
+
+    #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
+    async fn turn_wall_clock_budget_stops_looping_agent_with_budget_status() {
+        let _env_guard = crate::security::TEST_ENV_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let prev = std::env::var("CHAMP_TURN_WALL_CLOCK_BUDGET_SECS").ok();
+        std::env::set_var("CHAMP_TURN_WALL_CLOCK_BUDGET_SECS", "1");
+        let ws = std::env::temp_dir().join(format!("champ-turn-budget-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&ws);
+        std::fs::create_dir_all(&ws).unwrap();
+        std::fs::write(ws.join("x.txt"), "hi").unwrap();
+        let mut responses = Vec::new();
+        for _ in 0..40 {
+            responses.push(sse_tool_calls_reply(&[(
+                "lr",
+                "read_file",
+                r#"{"path":"x.txt"}"#,
+            )]));
+        }
+        let (url, srv) = spawn_mock_openai_sse_server(responses).await;
+        let mut ctx = AgentRuntimeContext::new(&ws, mock_endpoint(url), false, true).await;
+        let mut hooks = TurnHooks::default();
+        let (reply, status) = run_loop_with_ctx(
+            &mut ctx,
+            "loop",
+            None,
+            50,
+            true,
+            &mut hooks,
+            &mut None,
+            Some(false),
+        )
+        .await
+        .unwrap();
+        assert_eq!(status, "budget_exhausted");
+        assert!(reply.contains("budget exhausted"));
+        ctx.shutdown().await;
+        let _ = srv.abort();
+        if let Some(v) = prev {
+            std::env::set_var("CHAMP_TURN_WALL_CLOCK_BUDGET_SECS", v);
+        } else {
+            std::env::remove_var("CHAMP_TURN_WALL_CLOCK_BUDGET_SECS");
+        }
         let _ = std::fs::remove_dir_all(&ws);
     }
 

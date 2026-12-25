@@ -223,10 +223,18 @@ fn jobs_workspace_scoping_prevents_cross_workspace_idor_and_enforces_bwrap() {
         assert_eq!(final_snap.status, "killed");
 
         // Natural exit pruning keeps completed jobs bounded <= 100.
+        std::env::set_var("CHAMP_MAX_ACTIVE_JOBS", "32");
         let mgr = Arc::new(JobManager::new());
         for i in 0..105 {
-            let _ = mgr.start(&ws_a, &format!("echo job-{i}")).await.unwrap();
+            while let Err(e) = mgr.start(&ws_a, &format!("echo job-{i}")).await {
+                assert!(
+                    e.contains("too many active background jobs"),
+                    "unexpected start failure: {e}"
+                );
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
         }
+        std::env::remove_var("CHAMP_MAX_ACTIVE_JOBS");
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
         loop {
             let running = mgr
