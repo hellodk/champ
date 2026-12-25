@@ -59,7 +59,10 @@ impl DiffViewComponent {
                         Style::default().fg(tokens.error).bg(tokens.diff_del_bg),
                     ))
                 } else {
-                    Line::from(Span::styled(owned, Style::default().fg(tokens.fg_secondary)))
+                    Line::from(Span::styled(
+                        owned,
+                        Style::default().fg(tokens.fg_secondary),
+                    ))
                 }
             })
             .collect()
@@ -111,11 +114,15 @@ mod tests {
 
     #[test]
     fn renders_unified_diff_across_small_and_wide_backends() {
-        let diff = "--- a/src/lib.rs\n+++ b/src/lib.rs\n@@ -1,2 +1,2 @@\n-old line\n+new line\n context";
+        let diff =
+            "--- a/src/lib.rs\n+++ b/src/lib.rs\n@@ -1,2 +1,2 @@\n-old line\n+new line\n context";
         let mut comp = DiffViewComponent::new("src/lib.rs", diff);
         let tokens = ThemeTokens::dark();
 
-        assert_eq!(comp.handle_key(KeyEvent::from(KeyCode::Char('j'))), EventResult::Consumed);
+        assert_eq!(
+            comp.handle_key(KeyEvent::from(KeyCode::Char('j'))),
+            EventResult::Consumed
+        );
         assert_eq!(comp.scroll, 1);
 
         for (w, h) in [(60, 12), (120, 20)] {

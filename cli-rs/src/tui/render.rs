@@ -10,8 +10,8 @@ use ratatui::Frame;
 
 use super::approval_ui;
 use super::state::{
-    format_model_display_name, job_rows, short_host_from_url, truncate_chars,
-    EndpointHealthStatus, EndpointModalMode, ModelPickerRow, OverlayModal, TuiState,
+    format_model_display_name, job_rows, short_host_from_url, truncate_chars, EndpointHealthStatus,
+    EndpointModalMode, ModelPickerRow, OverlayModal, TuiState,
 };
 use super::tool_cards::card_one_line;
 
@@ -51,7 +51,11 @@ fn health_style(t: super::state::TuiTheme, status: &EndpointHealthStatus) -> Sty
     }
 }
 
-fn apply_selection_highlight(buf: &mut ratatui::buffer::Buffer, start: (u16, u16), end: (u16, u16)) {
+fn apply_selection_highlight(
+    buf: &mut ratatui::buffer::Buffer,
+    start: (u16, u16),
+    end: (u16, u16),
+) {
     let (s, e) = if (start.1, start.0) <= (end.1, end.0) {
         (start, end)
     } else {
@@ -190,7 +194,10 @@ pub fn context_rail_lines<'a>(state: &TuiState) -> Vec<Line<'a>> {
         Line::from(vec![
             Span::styled("Model: ", Style::default().fg(t.muted())),
             Span::styled(
-                truncate_chars(&format!("{} · {}", state.provider_label, state.model_label), 24),
+                truncate_chars(
+                    &format!("{} · {}", state.provider_label, state.model_label),
+                    24,
+                ),
                 Style::default().fg(t.accent()),
             ),
         ]),
@@ -200,7 +207,10 @@ pub fn context_rail_lines<'a>(state: &TuiState) -> Vec<Line<'a>> {
         ]),
         Line::from(vec![
             Span::styled("Context: ", Style::default().fg(t.muted())),
-            Span::styled(format!("{pct}% ({}t)", state.tokens_est), Style::default().fg(t.fg())),
+            Span::styled(
+                format!("{pct}% ({}t)", state.tokens_est),
+                Style::default().fg(t.fg()),
+            ),
         ]),
         Line::from(vec![
             Span::styled("MCP: ", Style::default().fg(t.muted())),
@@ -333,14 +343,11 @@ fn draw_ui_inner(f: &mut Frame, state: &mut TuiState) {
     if !ac_items.is_empty() && area.height >= 12 {
         let h = (ac_items.len() as u16 + 2).min(8);
         let popup_y = area.y + area.height.saturating_sub(6 + h);
-        let popup = Rect::new(
-            area.x,
-            popup_y,
-            area.width.min(72),
-            h,
-        );
+        let popup = Rect::new(area.x, popup_y, area.width.min(72), h);
         f.render_widget(Clear, popup);
-        let selected_ac = state.autocomplete_cursor.min(ac_items.len().saturating_sub(1));
+        let selected_ac = state
+            .autocomplete_cursor
+            .min(ac_items.len().saturating_sub(1));
         let list_items: Vec<ListItem> = ac_items
             .iter()
             .enumerate()
@@ -349,15 +356,13 @@ fn draw_ui_inner(f: &mut Frame, state: &mut TuiState) {
                 ListItem::new(format!("{prefix}{s}"))
             })
             .collect();
-        let ac_list = List::new(list_items)
-            .style(modal_surface_style(t))
-            .block(
-                Block::default()
-                    .title(" Suggestions (Tab=Complete) ")
-                    .borders(Borders::ALL)
-                    .border_style(Style::default().fg(t.accent()))
-                    .style(modal_surface_style(t)),
-            );
+        let ac_list = List::new(list_items).style(modal_surface_style(t)).block(
+            Block::default()
+                .title(" Suggestions (Tab=Complete) ")
+                .borders(Borders::ALL)
+                .border_style(Style::default().fg(t.accent()))
+                .style(modal_surface_style(t)),
+        );
         f.render_widget(ac_list, popup);
     }
 
@@ -496,8 +501,12 @@ fn draw_ui_inner(f: &mut Frame, state: &mut TuiState) {
             if w > 2 && area.height > 1 {
                 let toast_rect = Rect::new(area.right().saturating_sub(w + 1), area.y, w, 1);
                 f.render_widget(
-                    Paragraph::new(label)
-                        .style(Style::default().bg(t.ok()).fg(t.bg()).add_modifier(Modifier::BOLD)),
+                    Paragraph::new(label).style(
+                        Style::default()
+                            .bg(t.ok())
+                            .fg(t.bg())
+                            .add_modifier(Modifier::BOLD),
+                    ),
                     toast_rect,
                 );
             }
@@ -655,9 +664,7 @@ fn draw_overlay_modal(f: &mut Frame, state: &mut TuiState, compact: bool, area: 
                         list_items.push(ListItem::new(Line::from(vec![
                             Span::styled(
                                 format!("── {endpoint_name}  "),
-                                Style::default()
-                                    .fg(t.fg())
-                                    .add_modifier(Modifier::BOLD),
+                                Style::default().fg(t.fg()).add_modifier(Modifier::BOLD),
                             ),
                             Span::styled(health.badge(), health_style(t, &health)),
                             Span::styled(meta, Style::default().fg(t.muted())),
@@ -673,7 +680,11 @@ fn draw_overlay_modal(f: &mut Frame, state: &mut TuiState, compact: bool, area: 
                             selected_visual_idx = Some(visual_idx);
                         }
                         let prefix = if is_sel { "▶ " } else { "  " };
-                        let active = if state.is_active_model(info) { "* " } else { "  " };
+                        let active = if state.is_active_model(info) {
+                            "* "
+                        } else {
+                            "  "
+                        };
                         let caps = if info.capabilities.is_empty() {
                             String::new()
                         } else {
@@ -690,9 +701,7 @@ fn draw_overlay_modal(f: &mut Frame, state: &mut TuiState, compact: bool, area: 
                         let model_text =
                             truncate_chars(&format!("{prefix}{active}{display_model}"), max_w);
                         let style = if is_sel {
-                            Style::default()
-                                .fg(t.accent())
-                                .add_modifier(Modifier::BOLD)
+                            Style::default().fg(t.accent()).add_modifier(Modifier::BOLD)
                         } else {
                             Style::default().fg(t.fg())
                         };
@@ -716,9 +725,7 @@ fn draw_overlay_modal(f: &mut Frame, state: &mut TuiState, compact: bool, area: 
                         }
                         let prefix = if is_sel { "▶ " } else { "  " };
                         let style = if is_sel {
-                            Style::default()
-                                .fg(t.accent())
-                                .add_modifier(Modifier::BOLD)
+                            Style::default().fg(t.accent()).add_modifier(Modifier::BOLD)
                         } else {
                             Style::default().fg(t.accent())
                         };
@@ -735,9 +742,7 @@ fn draw_overlay_modal(f: &mut Frame, state: &mut TuiState, compact: bool, area: 
                         }
                         let prefix = if is_sel { "▶ " } else { "  " };
                         let style = if is_sel {
-                            Style::default()
-                                .fg(t.accent())
-                                .add_modifier(Modifier::BOLD)
+                            Style::default().fg(t.accent()).add_modifier(Modifier::BOLD)
                         } else {
                             Style::default().fg(t.accent())
                         };
@@ -791,15 +796,13 @@ fn draw_overlay_modal(f: &mut Frame, state: &mut TuiState, compact: bool, area: 
                     ListItem::new(format!("{prefix}{label}"))
                 })
                 .collect();
-            let list = List::new(items)
-                .style(modal_surface_style(t))
-                .block(
-                    Block::default()
-                        .title(" Settings (Enter=Apply, Esc=Close) ")
-                        .borders(Borders::ALL)
-                        .border_style(Style::default().fg(t.accent()))
-                        .style(modal_surface_style(t)),
-                );
+            let list = List::new(items).style(modal_surface_style(t)).block(
+                Block::default()
+                    .title(" Settings (Enter=Apply, Esc=Close) ")
+                    .borders(Borders::ALL)
+                    .border_style(Style::default().fg(t.accent()))
+                    .style(modal_surface_style(t)),
+            );
             let inner = Rect::new(
                 popup.x.saturating_add(1),
                 popup.y.saturating_add(1),
@@ -866,23 +869,19 @@ fn draw_overlay_modal(f: &mut Frame, state: &mut TuiState, compact: bool, area: 
                 "Delete session '{}'?\nThis cannot be undone.\n\nEnter = Delete    Esc = Cancel",
                 row.id
             );
-            let widget = Paragraph::new(prompt)
-                .wrap(Wrap { trim: true })
-                .block(
-                    Block::default()
-                        .title(" Confirm Session Deletion ")
-                        .borders(Borders::ALL)
-                        .border_style(Style::default().fg(t.err()))
-                        .style(modal_surface_style(t)),
-                );
+            let widget = Paragraph::new(prompt).wrap(Wrap { trim: true }).block(
+                Block::default()
+                    .title(" Confirm Session Deletion ")
+                    .borders(Borders::ALL)
+                    .border_style(Style::default().fg(t.err()))
+                    .style(modal_surface_style(t)),
+            );
             f.render_widget(widget, popup);
         }
         OverlayModal::Integrations => {
             let popup = centered_rect(if compact { 90 } else { 72 }, 55, area);
             f.render_widget(Clear, popup);
-            let mut lines = vec![
-                format!("MCP Servers: {}", state.mcp_summary),
-            ];
+            let mut lines = vec![format!("MCP Servers: {}", state.mcp_summary)];
             if state.mcp_details.is_empty() {
                 lines.push("  (no MCP servers configured)".into());
             } else {
@@ -941,15 +940,13 @@ fn draw_overlay_modal(f: &mut Frame, state: &mut TuiState, compact: bool, area: 
                     })
                     .collect()
             };
-            let list = List::new(items)
-                .style(modal_surface_style(t))
-                .block(
-                    Block::default()
-                        .title(" Active Plan (Esc=Close) ")
-                        .borders(Borders::ALL)
-                        .border_style(Style::default().fg(t.accent()))
-                        .style(modal_surface_style(t)),
-                );
+            let list = List::new(items).style(modal_surface_style(t)).block(
+                Block::default()
+                    .title(" Active Plan (Esc=Close) ")
+                    .borders(Borders::ALL)
+                    .border_style(Style::default().fg(t.accent()))
+                    .style(modal_surface_style(t)),
+            );
             f.render_widget(list, popup);
         }
         OverlayModal::Details => {
@@ -972,7 +969,10 @@ fn draw_overlay_modal(f: &mut Frame, state: &mut TuiState, compact: bool, area: 
             f.render_widget(Clear, popup);
             let rows = job_rows(&state.workspace);
             let (items, selected): (Vec<ListItem>, Option<usize>) = if rows.is_empty() {
-                (vec![ListItem::new("  No background jobs (.champ/jobs).")], None)
+                (
+                    vec![ListItem::new("  No background jobs (.champ/jobs).")],
+                    None,
+                )
             } else {
                 let sel = (*cursor).min(rows.len().saturating_sub(1));
                 let list_items = rows.into_iter().map(ListItem::new).collect();
@@ -1086,14 +1086,18 @@ fn draw_overlay_modal(f: &mut Frame, state: &mut TuiState, compact: bool, area: 
             let popup = centered_rect(if compact { 92 } else { 70 }, 55, area);
             f.render_widget(Clear, popup);
             let (code, text, _) = crate::policy_cmd::run_policy(&state.workspace, false);
-            let warn_block = match crate::policy_cmd::load_policy_layers_struct(&state.workspace, None)
-            {
-                Ok(layers) if !layers.warnings.is_empty() => {
-                    format!("Warnings ({}):\n  - {}\n\n", layers.warnings.len(), layers.warnings.join("\n  - "))
-                }
-                Err(e) => format!("Policy error:\n  {e}\n\n"),
-                Ok(_) => String::new(),
-            };
+            let warn_block =
+                match crate::policy_cmd::load_policy_layers_struct(&state.workspace, None) {
+                    Ok(layers) if !layers.warnings.is_empty() => {
+                        format!(
+                            "Warnings ({}):\n  - {}\n\n",
+                            layers.warnings.len(),
+                            layers.warnings.join("\n  - ")
+                        )
+                    }
+                    Err(e) => format!("Policy error:\n  {e}\n\n"),
+                    Ok(_) => String::new(),
+                };
             let body = format!(
                 "Active permission profile: {}\nPolicy file: {}\n\n{}{}\n(exit code {})\n",
                 state.mode_label, state.policy_path, warn_block, text, code
@@ -1185,7 +1189,10 @@ fn draw_overlay_modal(f: &mut Frame, state: &mut TuiState, compact: bool, area: 
                             .x
                             .saturating_add(2 + Line::raw(before).width() as u16)
                             .min(inner.right().saturating_sub(1));
-                        let cy = inner.y.saturating_add(3).min(inner.bottom().saturating_sub(1));
+                        let cy = inner
+                            .y
+                            .saturating_add(3)
+                            .min(inner.bottom().saturating_sub(1));
                         f.set_cursor_position((cx, cy));
                     }
                 }
@@ -1231,9 +1238,13 @@ fn draw_overlay_modal(f: &mut Frame, state: &mut TuiState, compact: bool, area: 
                         0
                     } else if ob.auth_input.trim_start().starts_with("env:") {
                         let (before, after) = ob.auth_input.split_at(cur);
-                        input_spans.push(Span::styled(before.to_string(), Style::default().fg(t.fg())));
+                        input_spans.push(Span::styled(
+                            before.to_string(),
+                            Style::default().fg(t.fg()),
+                        ));
                         input_spans.push(Span::styled(caret, Style::default().fg(t.accent())));
-                        input_spans.push(Span::styled(after.to_string(), Style::default().fg(t.fg())));
+                        input_spans
+                            .push(Span::styled(after.to_string(), Style::default().fg(t.fg())));
                         Line::raw(before).width() as u16
                     } else {
                         let before_n = ob.auth_input[..cur].chars().count();
@@ -1293,7 +1304,10 @@ fn draw_overlay_modal(f: &mut Frame, state: &mut TuiState, compact: bool, area: 
                             .x
                             .saturating_add(2 + typed_w)
                             .min(inner.right().saturating_sub(1));
-                        let cy = inner.y.saturating_add(3).min(inner.bottom().saturating_sub(1));
+                        let cy = inner
+                            .y
+                            .saturating_add(3)
+                            .min(inner.bottom().saturating_sub(1));
                         f.set_cursor_position((cx, cy));
                     }
                 }
@@ -1337,7 +1351,10 @@ fn draw_overlay_modal(f: &mut Frame, state: &mut TuiState, compact: bool, area: 
                         .map(|(i, m)| {
                             let sel = if i == *cursor { "▶ " } else { "  " };
                             let label = if m.is_auto {
-                                format!("Auto Mode (recommended — {})", format_model_display_name(best_chat))
+                                format!(
+                                    "Auto Mode (recommended — {})",
+                                    format_model_display_name(best_chat)
+                                )
                             } else {
                                 format_model_display_name(&m.id)
                             };
@@ -1353,9 +1370,7 @@ fn draw_overlay_modal(f: &mut Frame, state: &mut TuiState, compact: bool, area: 
                                 ""
                             };
                             let style = if i == *cursor {
-                                Style::default()
-                                    .fg(t.accent())
-                                    .add_modifier(Modifier::BOLD)
+                                Style::default().fg(t.accent()).add_modifier(Modifier::BOLD)
                             } else if m.embed_only {
                                 Style::default().fg(t.muted())
                             } else {
@@ -1397,10 +1412,7 @@ fn draw_overlay_modal(f: &mut Frame, state: &mut TuiState, compact: bool, area: 
                         "Saving endpoint & switching active model…",
                         Style::default().fg(t.accent()),
                     ))];
-                    f.render_widget(
-                        Paragraph::new(lines).style(modal_surface_style(t)),
-                        inner,
-                    );
+                    f.render_widget(Paragraph::new(lines).style(modal_surface_style(t)), inner);
                 }
             }
         }
@@ -1446,9 +1458,7 @@ fn draw_overlay_modal(f: &mut Frame, state: &mut TuiState, compact: bool, area: 
                                         .unwrap_or(EndpointHealthStatus::Unknown)
                                 };
                                 let name_style = if i == *cursor {
-                                    Style::default()
-                                        .fg(t.accent())
-                                        .add_modifier(Modifier::BOLD)
+                                    Style::default().fg(t.accent()).add_modifier(Modifier::BOLD)
                                 } else {
                                     Style::default().fg(t.fg())
                                 };
@@ -1458,7 +1468,10 @@ fn draw_overlay_modal(f: &mut Frame, state: &mut TuiState, compact: bool, area: 
                                     String::new()
                                 };
                                 ListItem::new(Line::from(vec![
-                                    Span::styled(format!("{prefix}{}{id_part}  ", ep.name), name_style),
+                                    Span::styled(
+                                        format!("{prefix}{}{id_part}  ", ep.name),
+                                        name_style,
+                                    ),
                                     Span::styled(health.badge(), health_style(t, &health)),
                                     Span::styled(
                                         format!(
@@ -1502,7 +1515,11 @@ fn draw_overlay_modal(f: &mut Frame, state: &mut TuiState, compact: bool, area: 
                         };
                         if let Some(detail) = health.detail() {
                             Line::from(Span::styled(
-                                format!("⚠ {}: {} — press p to re-test", ep.name, truncate_chars(detail, 70)),
+                                format!(
+                                    "⚠ {}: {} — press p to re-test",
+                                    ep.name,
+                                    truncate_chars(detail, 70)
+                                ),
                                 Style::default().fg(t.err()),
                             ))
                         } else {
@@ -1536,9 +1553,7 @@ fn draw_overlay_modal(f: &mut Frame, state: &mut TuiState, compact: bool, area: 
                 } => {
                     let field_style = |idx: usize| {
                         if *field == idx {
-                            Style::default()
-                                .fg(t.accent())
-                                .add_modifier(Modifier::BOLD)
+                            Style::default().fg(t.accent()).add_modifier(Modifier::BOLD)
                         } else {
                             Style::default().fg(t.fg())
                         }
@@ -1556,7 +1571,10 @@ fn draw_overlay_modal(f: &mut Frame, state: &mut TuiState, compact: bool, area: 
                     let cred_caret = if *field == 3 { caret } else { "" };
                     let cred_line = if *field == 3 && credential_input.is_empty() {
                         Line::from(vec![
-                            Span::styled(format!("{}Credential:       ", marker(3)), field_style(3)),
+                            Span::styled(
+                                format!("{}Credential:       ", marker(3)),
+                                field_style(3),
+                            ),
                             Span::styled(cred_caret, Style::default().fg(t.accent())),
                             Span::styled(cred_display.clone(), Style::default().fg(t.muted())),
                         ])
@@ -1576,7 +1594,10 @@ fn draw_overlay_modal(f: &mut Frame, state: &mut TuiState, compact: bool, area: 
                         )),
                         Line::from(""),
                         Line::from(vec![
-                            Span::styled(format!("{}Name:             {name}", marker(0)), field_style(0)),
+                            Span::styled(
+                                format!("{}Name:             {name}", marker(0)),
+                                field_style(0),
+                            ),
                             Span::styled(name_caret, Style::default().fg(t.accent())),
                         ]),
                         Line::from(vec![

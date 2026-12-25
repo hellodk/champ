@@ -87,11 +87,7 @@ pub fn compaction_ratio() -> f64 {
         .unwrap_or(0.85)
 }
 
-pub fn needs_compaction_with_ratio(
-    messages: &[Value],
-    context_window: usize,
-    ratio: f64,
-) -> bool {
+pub fn needs_compaction_with_ratio(messages: &[Value], context_window: usize, ratio: f64) -> bool {
     needs_compaction_calibrated(messages, context_window, ratio, 4.0)
 }
 
@@ -127,7 +123,10 @@ fn slice_preserving_tail(text: &str, limit: usize) -> String {
 }
 
 fn flatten_message(msg: &Value) -> String {
-    let role = msg.get("role").and_then(|v| v.as_str()).unwrap_or("unknown");
+    let role = msg
+        .get("role")
+        .and_then(|v| v.as_str())
+        .unwrap_or("unknown");
     let mut text = msg
         .get("content")
         .and_then(|v| v.as_str())
@@ -215,8 +214,7 @@ fn safe_split_index(messages: &[Value], force: bool) -> usize {
         return split;
     }
     let mut fwd = tail_target;
-    while fwd < messages.len()
-        && messages[fwd].get("role").and_then(|v| v.as_str()) != Some("user")
+    while fwd < messages.len() && messages[fwd].get("role").and_then(|v| v.as_str()) != Some("user")
     {
         fwd += 1;
     }
@@ -305,7 +303,10 @@ pub async fn compact_messages_with_options(
     ratio: f64,
     abort: Option<&std::sync::atomic::AtomicBool>,
 ) -> CompactionReport {
-    compact_messages_calibrated(ep, messages, workspace, session_id, force, ratio, 4.0, abort).await
+    compact_messages_calibrated(
+        ep, messages, workspace, session_id, force, ratio, 4.0, abort,
+    )
+    .await
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -472,7 +473,9 @@ mod tests {
         };
         let mut msgs = vec![json!({"role": "system", "content": "sys"})];
         for i in 0..10 {
-            msgs.push(json!({"role": "user", "content": format!("question {i} {}", "x".repeat(200))}));
+            msgs.push(
+                json!({"role": "user", "content": format!("question {i} {}", "x".repeat(200))}),
+            );
             msgs.push(json!({"role": "assistant", "content": format!("answer {i}")}));
         }
         // Append a tool call + result pair at the tail
@@ -488,7 +491,10 @@ mod tests {
         assert!(report.dropped_count > 0);
         assert_eq!(msgs[0]["role"], "system");
         assert_eq!(msgs[1]["role"], "user");
-        assert!(msgs[1]["content"].as_str().unwrap().contains("Compacted conversation summary"));
+        assert!(msgs[1]["content"]
+            .as_str()
+            .unwrap()
+            .contains("Compacted conversation summary"));
         assert_eq!(
             msgs.iter()
                 .filter(|m| m.get("role").and_then(|r| r.as_str()) == Some("system"))
@@ -548,7 +554,9 @@ mod tests {
         ep.capabilities.context_window = 4_000;
         let mut msgs = vec![json!({"role": "system", "content": "sys"})];
         for i in 0..50 {
-            msgs.push(json!({"role": "user", "content": format!("step {i} {}", "code ".repeat(40))}));
+            msgs.push(
+                json!({"role": "user", "content": format!("step {i} {}", "code ".repeat(40))}),
+            );
             msgs.push(json!({
                 "role": "assistant",
                 "content": null,

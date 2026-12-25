@@ -357,7 +357,10 @@ async fn tools_reject_empty_old_string_bound_read_file_and_format_grep_context()
 
 #[tokio::test]
 async fn doctor_checks_http_health_bwrap_and_ssh_deps() {
-    assert_eq!(parse_openssh_version("OpenSSH_8.9p1 Ubuntu-3"), Some((8, 9)));
+    assert_eq!(
+        parse_openssh_version("OpenSSH_8.9p1 Ubuntu-3"),
+        Some((8, 9))
+    );
     assert!(check_openssh_meets_min("OpenSSH_8.4p1").is_ok());
     assert!(check_openssh_meets_min("OpenSSH_8.3p1").is_err());
 
@@ -375,7 +378,9 @@ async fn doctor_checks_http_health_bwrap_and_ssh_deps() {
                         Response::builder()
                             .status(StatusCode::OK)
                             .header("Content-Type", "application/json")
-                            .body(Full::new(Bytes::from(r#"{"models":[{"name":"llama3.2"}]}"#)))
+                            .body(Full::new(Bytes::from(
+                                r#"{"models":[{"name":"llama3.2"}]}"#,
+                            )))
                             .unwrap(),
                     )
                 });
@@ -565,10 +570,22 @@ async fn index_metadata_and_keyword_search_ignore_worktrees_and_git() {
     fs::create_dir_all(ws.join(".champ/checkpoints")).unwrap();
     fs::create_dir_all(ws.join("node_modules/x")).unwrap();
     fs::write(ws.join("src_lib.rs"), "pub fn unique_needle_symbol() {}\n").unwrap();
-    fs::write(ws.join(".champ/rules/rust.md"), "Prefer Result over panic.\n").unwrap();
+    fs::write(
+        ws.join(".champ/rules/rust.md"),
+        "Prefer Result over panic.\n",
+    )
+    .unwrap();
     fs::write(ws.join(".git/packed"), "unique_needle_symbol\n").unwrap();
-    fs::write(ws.join(".worktrees/wt5/src_lib.rs"), "unique_needle_symbol\n").unwrap();
-    fs::write(ws.join(".champ/state.json"), r#"{"x":"unique_needle_symbol"}"#).unwrap();
+    fs::write(
+        ws.join(".worktrees/wt5/src_lib.rs"),
+        "unique_needle_symbol\n",
+    )
+    .unwrap();
+    fs::write(
+        ws.join(".champ/state.json"),
+        r#"{"x":"unique_needle_symbol"}"#,
+    )
+    .unwrap();
     fs::write(
         ws.join(".champ/sessions/s1.jsonl"),
         r#"{"content":"unique_needle_symbol"}"#,
@@ -596,7 +613,9 @@ async fn index_metadata_and_keyword_search_ignore_worktrees_and_git() {
         "scan_workspace_metadata must ignore .worktrees and internal .champ runtime files: {meta:?}"
     );
 
-    let out = codebase_search(&ws, "unique_needle_symbol", 5).await.unwrap();
+    let out = codebase_search(&ws, "unique_needle_symbol", 5)
+        .await
+        .unwrap();
     assert!(out.contains("src_lib.rs"));
     assert!(!out.contains(".git/"));
     assert!(!out.contains(".worktrees/"));
@@ -717,7 +736,10 @@ fn usage_includes_all_commands_shell_escape_and_ts_fallback() {
         "plugin list|inspect <name>",
         "server [--host <h> --port <p>] [--allow-remote]",
     ] {
-        assert!(USAGE.contains(exact), "USAGE missing exact signature: {exact}");
+        assert!(
+            USAGE.contains(exact),
+            "USAGE missing exact signature: {exact}"
+        );
     }
     for stale in [
         "mcp list|add|remove",
@@ -725,6 +747,9 @@ fn usage_includes_all_commands_shell_escape_and_ts_fallback() {
         "plugin list|install|remove",
         "server [--host <h> --port <p> --token <t>]",
     ] {
-        assert!(!USAGE.contains(stale), "USAGE contains stale signature: {stale}");
+        assert!(
+            !USAGE.contains(stale),
+            "USAGE contains stale signature: {stale}"
+        );
     }
 }

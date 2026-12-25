@@ -62,7 +62,11 @@ fn index_status_and_lsp_list_run_without_ts_delegate() {
 fn index_rebuild_smoke_without_node_on_path() {
     let home = temp_dir("rebuild-home");
     let ws = temp_dir("rebuild-ws");
-    fs::write(ws.join("lib.rs"), "pub fn hello() -> &'static str { \"hi\" }\n").unwrap();
+    fs::write(
+        ws.join("lib.rs"),
+        "pub fn hello() -> &'static str { \"hi\" }\n",
+    )
+    .unwrap();
     fs::create_dir_all(home.join(".champ")).unwrap();
     fs::write(
         home.join(".champ/config.yaml"),

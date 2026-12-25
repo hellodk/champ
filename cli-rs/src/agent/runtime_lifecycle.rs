@@ -254,7 +254,12 @@ pub struct RuntimeLifecycle {
 impl RuntimeLifecycle {
     /// Create a new root lifecycle for the given interface and optional session identity.
     pub fn new(interface: InterfaceKind, session_id: Option<String>) -> Arc<Self> {
-        Self::with_parent_cancel(interface, session_id, None, Arc::new(AtomicBool::new(false)))
+        Self::with_parent_cancel(
+            interface,
+            session_id,
+            None,
+            Arc::new(AtomicBool::new(false)),
+        )
     }
 
     /// Create a new lifecycle bridged to an existing legacy `Arc<AtomicBool>` abort flag.
@@ -562,11 +567,8 @@ impl RuntimeLifecycle {
             if let Some(pending) = inner.pending_approval.take() {
                 let _ = pending.tx.send(false);
             }
-            let live: Vec<Arc<RuntimeLifecycle>> = inner
-                .children
-                .iter()
-                .filter_map(Weak::upgrade)
-                .collect();
+            let live: Vec<Arc<RuntimeLifecycle>> =
+                inner.children.iter().filter_map(Weak::upgrade).collect();
             inner.children.retain(|w| w.strong_count() > 0);
             (was_busy, live)
         };
@@ -590,11 +592,8 @@ impl RuntimeLifecycle {
             if let Some(pending) = inner.pending_approval.take() {
                 let _ = pending.tx.send(false);
             }
-            let live: Vec<Arc<RuntimeLifecycle>> = inner
-                .children
-                .iter()
-                .filter_map(Weak::upgrade)
-                .collect();
+            let live: Vec<Arc<RuntimeLifecycle>> =
+                inner.children.iter().filter_map(Weak::upgrade).collect();
             inner.children.clear();
             live
         };
@@ -721,7 +720,10 @@ mod tests {
             assert_eq!(res.decision, ApprovalDecision::Approved);
             assert!(ticket.wait_blocking(&lc, Duration::from_millis(5)));
             assert!(!lc.has_pending_approval());
-            assert_eq!(turn.finish(TerminalStatus::Completed), TerminalStatus::Completed);
+            assert_eq!(
+                turn.finish(TerminalStatus::Completed),
+                TerminalStatus::Completed
+            );
             assert!(!lc.is_busy());
             assert_eq!(lc.last_terminal_status(), Some(TerminalStatus::Completed));
 
@@ -731,7 +733,10 @@ mod tests {
             let res = lc.deny(Some(&ticket.token)).unwrap();
             assert_eq!(res.decision, ApprovalDecision::Denied);
             assert!(!ticket.wait_blocking(&lc, Duration::from_millis(5)));
-            assert_eq!(turn.finish(TerminalStatus::Completed), TerminalStatus::Completed);
+            assert_eq!(
+                turn.finish(TerminalStatus::Completed),
+                TerminalStatus::Completed
+            );
             assert!(!lc.is_busy());
             assert!(!lc.has_pending_approval());
 
@@ -742,7 +747,10 @@ mod tests {
             assert!(turn.is_cancelled());
             assert!(!lc.has_pending_approval());
             assert!(!ticket.wait_blocking(&lc, Duration::from_millis(5)));
-            assert_eq!(turn.finish(TerminalStatus::Completed), TerminalStatus::Cancelled);
+            assert_eq!(
+                turn.finish(TerminalStatus::Completed),
+                TerminalStatus::Cancelled
+            );
             assert!(!lc.is_busy());
             assert!(!lc.is_cancelled(), "abort flag resets after turn completes");
             assert_eq!(lc.last_terminal_status(), Some(TerminalStatus::Cancelled));
@@ -755,7 +763,10 @@ mod tests {
             assert!(!lc.is_busy());
             assert!(!lc.has_pending_approval());
             assert!(!ticket.wait_blocking(&lc, Duration::from_millis(5)));
-            assert_eq!(turn.finish(TerminalStatus::Completed), TerminalStatus::Closed);
+            assert_eq!(
+                turn.finish(TerminalStatus::Completed),
+                TerminalStatus::Closed
+            );
             assert_eq!(lc.last_terminal_status(), Some(TerminalStatus::Closed));
             assert_eq!(lc.begin_turn().err(), Some(LifecycleError::Closed));
             assert_eq!(lc.approve(None).err(), Some(ApprovalError::Closed));
@@ -771,7 +782,10 @@ mod tests {
             lc.register_approval(Some("edit_file")).unwrap()
         };
         assert!(!lc.is_busy(), "drop must clear busy");
-        assert!(!lc.has_pending_approval(), "drop must clear pending approval");
+        assert!(
+            !lc.has_pending_approval(),
+            "drop must clear pending approval"
+        );
         assert!(!ticket.wait_blocking(&lc, Duration::from_millis(5)));
         assert_eq!(lc.last_terminal_status(), Some(TerminalStatus::Failed));
     }
@@ -795,7 +809,10 @@ mod tests {
         assert!(child_a.is_cancelled());
         assert!(!parent.is_cancelled());
         assert!(!child_b.is_cancelled());
-        assert_eq!(turn_a.finish(TerminalStatus::Completed), TerminalStatus::Cancelled);
+        assert_eq!(
+            turn_a.finish(TerminalStatus::Completed),
+            TerminalStatus::Cancelled
+        );
 
         // Cancelling parent cascades immediately to child_b and denies child_b's pending approval
         let ticket_b = child_b.register_approval(Some("write_file")).unwrap();
@@ -803,7 +820,10 @@ mod tests {
         assert!(child_b.is_cancelled());
         assert!(!child_b.has_pending_approval());
         assert!(!ticket_b.wait_blocking(&child_b, Duration::from_millis(5)));
-        assert_eq!(turn_b.finish(TerminalStatus::Completed), TerminalStatus::Cancelled);
+        assert_eq!(
+            turn_b.finish(TerminalStatus::Completed),
+            TerminalStatus::Cancelled
+        );
         assert_eq!(
             parent_turn.finish(TerminalStatus::Completed),
             TerminalStatus::Cancelled
@@ -821,7 +841,10 @@ mod tests {
         let lc = RuntimeLifecycle::new(InterfaceKind::Server, Some("http-1".into()));
         let turn = lc.begin_turn().unwrap();
         assert_eq!(lc.begin_turn().err(), Some(LifecycleError::Busy));
-        assert_eq!(turn.finish(TerminalStatus::Completed), TerminalStatus::Completed);
+        assert_eq!(
+            turn.finish(TerminalStatus::Completed),
+            TerminalStatus::Completed
+        );
         assert!(lc.begin_turn().is_ok());
     }
 

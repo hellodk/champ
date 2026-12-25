@@ -29,8 +29,8 @@ use super::cockpit_render;
 use super::render::draw_ui;
 use super::state::{
     format_lsp_details, format_lsp_summary, format_mcp_details, format_mcp_summary,
-    route_label_from_state, transcript_items_from_messages, OnboardModelRow,
-    OnboardProbeSnapshot, OnboardSavedInfo, TuiState, TuiTheme, WorkerCmd, WorkerEvent,
+    route_label_from_state, transcript_items_from_messages, OnboardModelRow, OnboardProbeSnapshot,
+    OnboardSavedInfo, TuiState, TuiTheme, WorkerCmd, WorkerEvent,
 };
 
 pub fn parse_bang_shell_command(raw: &str) -> Option<Result<&str, &'static str>> {
@@ -179,7 +179,11 @@ async fn handle_slash_command_with_events(
             if arg.is_empty() {
                 let models = list_configured_models();
                 if models.is_empty() {
-                    Some(format!("Current: {}/{}", ctx.endpoint.kind.as_str(), ctx.endpoint.model))
+                    Some(format!(
+                        "Current: {}/{}",
+                        ctx.endpoint.kind.as_str(),
+                        ctx.endpoint.model
+                    ))
                 } else {
                     Some(
                         models
@@ -232,7 +236,10 @@ async fn handle_slash_command_with_events(
             } else if matches!(trimmed_arg, "off" | "disconnect" | "local") {
                 let prev = ctx.ssh_target.take();
                 match prev {
-                    Some(t) => Some(format!("Disconnected from {} (back to local workspace).", t.display_uri)),
+                    Some(t) => Some(format!(
+                        "Disconnected from {} (back to local workspace).",
+                        t.display_uri
+                    )),
                     None => Some("Already operating on local workspace.".into()),
                 }
             } else {
@@ -513,19 +520,17 @@ pub fn probe_rows_from_models(models: &[serde_json::Value]) -> Vec<OnboardModelR
         embed_only: false,
     }];
     for m in models {
-        let id = m.get("id").and_then(|v| v.as_str()).unwrap_or("").to_string();
+        let id = m
+            .get("id")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_string();
         if id.is_empty() {
             continue;
         }
         let cs = m.get("capabilitySet");
-        let chat = cs
-            .and_then(|c| c.get("chat"))
-            .and_then(|v| v.as_str())
-            == Some("yes");
-        let tools = cs
-            .and_then(|c| c.get("tools"))
-            .and_then(|v| v.as_str())
-            == Some("yes");
+        let chat = cs.and_then(|c| c.get("chat")).and_then(|v| v.as_str()) == Some("yes");
+        let tools = cs.and_then(|c| c.get("tools")).and_then(|v| v.as_str()) == Some("yes");
         let embed = cs
             .and_then(|c| c.get("embeddings"))
             .and_then(|v| v.as_str())
@@ -578,9 +583,7 @@ pub fn execute_onboard_probe(
         });
     }
     if probe.models.is_empty() {
-        return Err(probe
-            .error
-            .unwrap_or_else(|| "no models discovered".into()));
+        return Err(probe.error.unwrap_or_else(|| "no models discovered".into()));
     }
     Ok(OnboardProbeSnapshot {
         url: base,
@@ -606,8 +609,7 @@ pub fn execute_onboard_save(
     let credential = if let Some(env_var) = api_key_env.map(str::trim).filter(|s| !s.is_empty()) {
         serde_json::json!({ "kind": "env", "name": env_var })
     } else if let Some(secret) = api_key.map(str::trim).filter(|s| !s.is_empty()) {
-        let (cred, _warn) =
-            crate::provider_cmd::store_secret_in_keyring_or_env_ref(&ep_id, secret);
+        let (cred, _warn) = crate::provider_cmd::store_secret_in_keyring_or_env_ref(&ep_id, secret);
         cred
     } else {
         serde_json::Value::Null
@@ -697,7 +699,9 @@ fn run_tui_bang_shell(
                 provider: ctx.endpoint.kind.as_str().to_string(),
                 model: ctx.endpoint.model.clone(),
                 context_window: ctx.endpoint.capabilities.context_window,
-                tokens_est: ctx.token_calibration.estimate_messages_tokens(&ctx.messages),
+                tokens_est: ctx
+                    .token_calibration
+                    .estimate_messages_tokens(&ctx.messages),
                 mode_label: current_mode_label(ctx),
                 route_label: route_label_from_state(),
             });
@@ -716,7 +720,9 @@ fn run_tui_bang_shell(
                 provider: ctx.endpoint.kind.as_str().to_string(),
                 model: ctx.endpoint.model.clone(),
                 context_window: ctx.endpoint.capabilities.context_window,
-                tokens_est: ctx.token_calibration.estimate_messages_tokens(&ctx.messages),
+                tokens_est: ctx
+                    .token_calibration
+                    .estimate_messages_tokens(&ctx.messages),
                 mode_label: current_mode_label(ctx),
                 route_label: route_label_from_state(),
             });
@@ -785,17 +791,14 @@ pub fn run_tui_sync(workspace: &Path, flags: &Flags) -> i32 {
     }
 
     let mut state = TuiState::new(workspace, &ctx, TuiTheme::from_flag(flags.theme.as_deref()));
-    let ssh_spec_raw = flags
-        .ssh_workspace
-        .clone()
-        .or_else(|| {
-            let s = workspace.to_string_lossy().to_string();
-            if crate::remote_ssh::is_ssh_workspace_spec(&s) {
-                Some(s)
-            } else {
-                None
-            }
-        });
+    let ssh_spec_raw = flags.ssh_workspace.clone().or_else(|| {
+        let s = workspace.to_string_lossy().to_string();
+        if crate::remote_ssh::is_ssh_workspace_spec(&s) {
+            Some(s)
+        } else {
+            None
+        }
+    });
     if let Some(raw_ssh) = ssh_spec_raw {
         match crate::remote_ssh::parse_ssh_workspace_spec(&raw_ssh) {
             Ok(mut spec) => {
@@ -808,8 +811,10 @@ pub fn run_tui_sync(workspace: &Path, flags: &Flags) -> i32 {
                         } else {
                             // Never pretend to be connected when SSH probe fails.
                             ctx.ssh_target = None;
-                            state.attention_reason =
-                                metrics.last_error.clone().or(Some("SSH unreachable".into()));
+                            state.attention_reason = metrics
+                                .last_error
+                                .clone()
+                                .or(Some("SSH unreachable".into()));
                         }
                         state.ssh_info = Some(metrics);
                     }
@@ -899,7 +904,9 @@ pub fn run_tui_sync(workspace: &Path, flags: &Flags) -> i32 {
                         provider: ctx.endpoint.kind.as_str().to_string(),
                         model: ctx.endpoint.model.clone(),
                         context_window: ctx.endpoint.capabilities.context_window,
-                        tokens_est: ctx.token_calibration.estimate_messages_tokens(&ctx.messages),
+                        tokens_est: ctx
+                            .token_calibration
+                            .estimate_messages_tokens(&ctx.messages),
                         mode_label: current_mode_label(&ctx),
                         route_label: route_label_from_state(),
                     });
@@ -921,7 +928,9 @@ pub fn run_tui_sync(workspace: &Path, flags: &Flags) -> i32 {
                         provider: ctx.endpoint.kind.as_str().to_string(),
                         model: ctx.endpoint.model.clone(),
                         context_window: ctx.endpoint.capabilities.context_window,
-                        tokens_est: ctx.token_calibration.estimate_messages_tokens(&ctx.messages),
+                        tokens_est: ctx
+                            .token_calibration
+                            .estimate_messages_tokens(&ctx.messages),
                         mode_label: current_mode_label(&ctx),
                         route_label: route_label_from_state(),
                     });
@@ -1081,10 +1090,8 @@ pub fn run_tui_sync(workspace: &Path, flags: &Flags) -> i32 {
                     ));
                     match res {
                         Ok((reply, status)) => {
-                            let terminal = TerminalStatus::from_loop_status(
-                                status,
-                                turn_guard.is_cancelled(),
-                            );
+                            let terminal =
+                                TerminalStatus::from_loop_status(status, turn_guard.is_cancelled());
                             let effective = turn_guard.finish(terminal);
                             let is_cancelled = effective == TerminalStatus::Cancelled;
                             if !is_cancelled {
@@ -1107,7 +1114,9 @@ pub fn run_tui_sync(workspace: &Path, flags: &Flags) -> i32 {
                                 provider: ctx.endpoint.kind.as_str().to_string(),
                                 model: ctx.endpoint.model.clone(),
                                 context_window: ctx.endpoint.capabilities.context_window,
-                                tokens_est: ctx.token_calibration.estimate_messages_tokens(&ctx.messages),
+                                tokens_est: ctx
+                                    .token_calibration
+                                    .estimate_messages_tokens(&ctx.messages),
                                 mode_label: current_mode_label(&ctx),
                                 route_label: route_label_from_state(),
                             });
@@ -1127,7 +1136,9 @@ pub fn run_tui_sync(workspace: &Path, flags: &Flags) -> i32 {
                                 provider: ctx.endpoint.kind.as_str().to_string(),
                                 model: ctx.endpoint.model.clone(),
                                 context_window: ctx.endpoint.capabilities.context_window,
-                                tokens_est: ctx.token_calibration.estimate_messages_tokens(&ctx.messages),
+                                tokens_est: ctx
+                                    .token_calibration
+                                    .estimate_messages_tokens(&ctx.messages),
                                 mode_label: current_mode_label(&ctx),
                                 route_label: route_label_from_state(),
                             });
@@ -1148,11 +1159,7 @@ pub fn run_tui_sync(workspace: &Path, flags: &Flags) -> i32 {
                     api_key_env,
                 } => {
                     let result = std::thread::spawn(move || {
-                        execute_onboard_probe(
-                            &url,
-                            api_key.as_deref(),
-                            api_key_env.as_deref(),
-                        )
+                        execute_onboard_probe(&url, api_key.as_deref(), api_key_env.as_deref())
                     })
                     .join();
                     match result {
@@ -1314,8 +1321,7 @@ pub fn run_tui_sync(workspace: &Path, flags: &Flags) -> i32 {
                 let _ = execute!(terminal.backend_mut(), DisableMouseCapture);
             }
         }
-        let modal_open =
-            state.modal != super::state::OverlayModal::None || state.show_keybindings;
+        let modal_open = state.modal != super::state::OverlayModal::None || state.show_keybindings;
         if modal_open && !prev_modal_open {
             state.modal_transition = super::animations::TransitionState::start();
         }
@@ -1620,8 +1626,7 @@ pub fn run_repl_sync(workspace: &Path, flags: &Flags) -> i32 {
                 let stdin = io::stdin();
                 let mut reader = stdin.lock();
                 let mut stderr = io::stderr();
-                let (approved, allow_sess) =
-                    repl_prompt_approval(req, &mut reader, &mut stderr);
+                let (approved, allow_sess) = repl_prompt_approval(req, &mut reader, &mut stderr);
                 if approved && allow_sess && req.allow_session_cache && !req.tool_name.is_empty() {
                     if let Ok(mut guard) = allowed_for_approve.lock() {
                         guard.insert(req.tool_name.clone());

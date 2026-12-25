@@ -176,10 +176,7 @@ mod tests {
                 .set_string(0, 0, text, ratatui::style::Style::default());
         });
         let row = text_to_cell_row(text, 24);
-        let jie_col = row
-            .iter()
-            .position(|s| s.as_str() == "界")
-            .expect("界");
+        let jie_col = row.iter().position(|s| s.as_str() == "界").expect("界");
         let y = snap.area.y;
         let text = extract_selected_text(&snap, (jie_col as u16, y), ((jie_col + 1) as u16, y));
         assert_eq!(text, "界");

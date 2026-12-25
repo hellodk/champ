@@ -3,8 +3,8 @@
 use std::path::PathBuf;
 
 use champ_cli_rs::rpc::{
-    RPC_EXTENSION_METHODS, RPC_EXTENSION_NOTIFICATIONS, RPC_PROTOCOL_VERSION,
-    RPC_SDK_METHODS, RPC_SDK_NOTIFICATIONS, RPC_SERVER_ERROR_CODES,
+    RPC_EXTENSION_METHODS, RPC_EXTENSION_NOTIFICATIONS, RPC_PROTOCOL_VERSION, RPC_SDK_METHODS,
+    RPC_SDK_NOTIFICATIONS, RPC_SERVER_ERROR_CODES,
 };
 use serde::Deserialize;
 
@@ -40,5 +40,8 @@ fn rpc_contract_fixture_matches_rust_constants() {
 
 fn assert_strings_eq(actual: &[String], expected: &[&str]) {
     let a: Vec<&str> = actual.iter().map(String::as_str).collect();
-    assert_eq!(a, expected, "fixture drift — update rpc.rs and rpc-contract-v1.json together");
+    assert_eq!(
+        a, expected,
+        "fixture drift — update rpc.rs and rpc-contract-v1.json together"
+    );
 }

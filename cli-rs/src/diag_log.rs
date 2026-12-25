@@ -104,7 +104,14 @@ pub fn append_log(level: LogLevel, component: &str, message: &str) {
         return;
     }
     let path = default_log_path();
-    let _ = append_log_to_path(&path, level, max_level, component, message, DEFAULT_MAX_BYTES);
+    let _ = append_log_to_path(
+        &path,
+        level,
+        max_level,
+        component,
+        message,
+        DEFAULT_MAX_BYTES,
+    );
 }
 
 pub fn append_log_to_path(
@@ -263,8 +270,24 @@ mod tests {
 
         let dir = temp_log_dir("filter");
         let path = dir.join("champ.log");
-        append_log_to_path(&path, LogLevel::Debug, LogLevel::Info, "test", "hidden", 1024).unwrap();
-        append_log_to_path(&path, LogLevel::Warn, LogLevel::Info, "test", "visible", 1024).unwrap();
+        append_log_to_path(
+            &path,
+            LogLevel::Debug,
+            LogLevel::Info,
+            "test",
+            "hidden",
+            1024,
+        )
+        .unwrap();
+        append_log_to_path(
+            &path,
+            LogLevel::Warn,
+            LogLevel::Info,
+            "test",
+            "visible",
+            1024,
+        )
+        .unwrap();
         let lines = tail_lines_from_path(&path, 10);
         assert_eq!(lines.len(), 1);
         assert!(lines[0].contains("[WARN]"));
@@ -298,7 +321,15 @@ mod tests {
         let path = dir.join("champ.log");
         let payload = "x".repeat(80);
         append_log_to_path(&path, LogLevel::Info, LogLevel::Info, "rot", &payload, 64).unwrap();
-        append_log_to_path(&path, LogLevel::Info, LogLevel::Info, "rot", "after-rot", 64).unwrap();
+        append_log_to_path(
+            &path,
+            LogLevel::Info,
+            LogLevel::Info,
+            "rot",
+            "after-rot",
+            64,
+        )
+        .unwrap();
         assert!(backup_log_path(&path).exists(), "backup .1 should exist");
         let lines = tail_lines_from_path(&path, 10);
         assert_eq!(lines.len(), 1);

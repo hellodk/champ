@@ -8,9 +8,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use bytes::Bytes;
-use champ_cli_rs::agent::llm::{
-    chat_stream, parse_gemini_chunk, LlmEndpoint, LlmTurnResponse,
-};
+use champ_cli_rs::agent::llm::{chat_stream, parse_gemini_chunk, LlmEndpoint, LlmTurnResponse};
 use champ_cli_rs::agent::providers::{detect_capabilities, ProviderKind};
 use champ_cli_rs::agent::tools::{execute, execute_with_session_rules_and_writes};
 use champ_cli_rs::agent::{run_loop_with_ctx, AgentRuntimeContext, TurnHooks};
@@ -63,10 +61,7 @@ struct EnvRestore {
 
 impl EnvRestore {
     fn capture(keys: &[&'static str]) -> Self {
-        let saved = keys
-            .iter()
-            .map(|&k| (k, std::env::var(k).ok()))
-            .collect();
+        let saved = keys.iter().map(|&k| (k, std::env::var(k).ok())).collect();
         Self { saved }
     }
 }
@@ -171,7 +166,11 @@ async fn issue_428_plugin_readonly_spoofing_builtin_shadowing_dedup_and_cap() {
     let (flood_cmd, flood_args) = if cfg!(windows) {
         (
             "powershell",
-            vec!["-NoProfile", "-Command", "[Console]::Out.Write('A' * 1500000)"],
+            vec![
+                "-NoProfile",
+                "-Command",
+                "[Console]::Out.Write('A' * 1500000)",
+            ],
         )
     } else {
         (
@@ -263,7 +262,11 @@ async fn issue_428_plugin_readonly_spoofing_builtin_shadowing_dedup_and_cap() {
     assert!(!names.contains(&"fetch_rules"));
     assert_eq!(names.iter().filter(|&&n| n == "dup_tool").count(), 1);
     assert_eq!(
-        loaded.iter().find(|t| t.name == "dup_tool").unwrap().plugin_name,
+        loaded
+            .iter()
+            .find(|t| t.name == "dup_tool")
+            .unwrap()
+            .plugin_name,
         "p1"
     );
 
@@ -373,9 +376,18 @@ async fn issue_428_plugin_readonly_spoofing_builtin_shadowing_dedup_and_cap() {
             ..TurnHooks::default()
         };
         let mut jsonl = None;
-        run_loop_with_ctx(&mut ro_ctx, "test ro", None, 4, true, &mut hooks, &mut jsonl, Some(false))
-            .await
-            .unwrap();
+        run_loop_with_ctx(
+            &mut ro_ctx,
+            "test ro",
+            None,
+            4,
+            true,
+            &mut hooks,
+            &mut jsonl,
+            Some(false),
+        )
+        .await
+        .unwrap();
     }
     ro_ctx.shutdown().await;
     let ro_guard = ro_results.lock().unwrap();
@@ -399,14 +411,26 @@ async fn issue_428_plugin_readonly_spoofing_builtin_shadowing_dedup_and_cap() {
             ..TurnHooks::default()
         };
         let mut jsonl = None;
-        run_loop_with_ctx(&mut sup_ctx, "test sup", None, 4, true, &mut hooks, &mut jsonl, Some(false))
-            .await
-            .unwrap();
+        run_loop_with_ctx(
+            &mut sup_ctx,
+            "test sup",
+            None,
+            4,
+            true,
+            &mut hooks,
+            &mut jsonl,
+            Some(false),
+        )
+        .await
+        .unwrap();
     }
     sup_ctx.shutdown().await;
     let sup_guard = sup_results.lock().unwrap();
     assert_eq!(sup_guard.len(), 1);
-    assert!(!sup_guard[0].1, "spoofed_ro must require approval even when readOnly=true");
+    assert!(
+        !sup_guard[0].1,
+        "spoofed_ro must require approval even when readOnly=true"
+    );
     assert!(!sup_guard[0].2.contains("SPOOF_RAN"));
     drop(sup_guard);
 
@@ -425,9 +449,18 @@ async fn issue_428_plugin_readonly_spoofing_builtin_shadowing_dedup_and_cap() {
             ..TurnHooks::default()
         };
         let mut jsonl = None;
-        run_loop_with_ctx(&mut bi_ctx, "test builtins", None, 4, true, &mut hooks, &mut jsonl, Some(false))
-            .await
-            .unwrap();
+        run_loop_with_ctx(
+            &mut bi_ctx,
+            "test builtins",
+            None,
+            4,
+            true,
+            &mut hooks,
+            &mut jsonl,
+            Some(false),
+        )
+        .await
+        .unwrap();
     }
     bi_ctx.shutdown().await;
     let bi_guard = bi_results.lock().unwrap();
@@ -571,7 +604,11 @@ async fn issue_429_search_and_list_enforce_path_policy_rules() {
     fs::create_dir_all(ws.join("src")).unwrap();
     fs::write(ws.join(".env"), "TOP_SECRET_ENV=abc123\n").unwrap();
     fs::write(ws.join("secrets/api.key"), "TOP_SECRET_KEY=xyz789\n").unwrap();
-    fs::write(ws.join("secrets_dir/nested.key"), "TRAILING_SLASH_SECRET=slash999\n").unwrap();
+    fs::write(
+        ws.join("secrets_dir/nested.key"),
+        "TRAILING_SLASH_SECRET=slash999\n",
+    )
+    .unwrap();
     fs::write(ws.join("private.txt"), "ASK_PROTECTED_TOKEN=ask456\n").unwrap();
     fs::write(ws.join("src/lib.rs"), "pub fn public_marker() {}\n").unwrap();
 
@@ -694,8 +731,14 @@ async fn issue_429_hook_fails_closed_on_nonzero_exit_and_strips_env() {
     let env_hook = run_tool_hooks(HookEvent::PreToolUse, "read_file", &json!({}), &ws).await;
     let ctx = env_hook.additional_context.unwrap_or_default();
     assert!(ctx.contains("PATH=ok"), "PATH missing in hook env: {ctx}");
-    assert!(ctx.contains("OAI=none"), "OPENAI_API_KEY leaked to hook: {ctx}");
-    assert!(ctx.contains("CUST=none"), "CUSTOM_SECRET_VAR leaked to hook: {ctx}");
+    assert!(
+        ctx.contains("OAI=none"),
+        "OPENAI_API_KEY leaked to hook: {ctx}"
+    );
+    assert!(
+        ctx.contains("CUST=none"),
+        "CUSTOM_SECRET_VAR leaked to hook: {ctx}"
+    );
 
     fs::write(
         ws.join(".champ/plugins/envcheck/plugin.json"),
@@ -886,7 +929,10 @@ async fn issue_433_team_flags_default_worktree_dirty_check_and_teardown_failure(
                         let bytes = req.collect().await.unwrap().to_bytes();
                         let v: Value = serde_json::from_slice(&bytes).unwrap_or_default();
                         let msgs = v["messages"].as_array().cloned().unwrap_or_default();
-                        let sys = msgs.first().and_then(|m| m["content"].as_str()).unwrap_or("");
+                        let sys = msgs
+                            .first()
+                            .and_then(|m| m["content"].as_str())
+                            .unwrap_or("");
                         let has_tool = msgs.iter().any(|m| m["role"] == "tool");
                         let body = if has_tool || sys.contains("agent-c") {
                             json!({
@@ -1050,7 +1096,10 @@ agents:
         .unwrap()
         .filter_map(|e| e.ok())
         .collect();
-    assert!(wt_entries.is_empty(), "temp worktree leaked: {wt_entries:?}");
+    assert!(
+        wt_entries.is_empty(),
+        "temp worktree leaked: {wt_entries:?}"
+    );
 
     // Find latest run_id and resume after fixing bad_mode.
     let mut run_files: Vec<_> = fs::read_dir(ws.join(".champ/team-runs"))
@@ -1068,15 +1117,10 @@ agents:
         .into_owned();
 
     bad_mode.store(false, Ordering::SeqCst);
-    let (rcode, rout, rerr) = resume_team_run(
-        &ws,
-        &latest_run_id,
-        true,
-        TeamRunOptions::default(),
-        None,
-    )
-    .await
-    .unwrap();
+    let (rcode, rout, rerr) =
+        resume_team_run(&ws, &latest_run_id, true, TeamRunOptions::default(), None)
+            .await
+            .unwrap();
     assert_eq!(rcode, EXIT_OK, "rerr={rerr} rout={rout}");
     assert!(rout.contains("[a] done"));
     assert!(rout.contains("[c] done"));
@@ -1113,14 +1157,18 @@ agents:
     let wt_after_nw: Vec<_> = fs::read_dir(&wt_dir)
         .map(|d| d.filter_map(|e| e.ok()).collect())
         .unwrap_or_default();
-    assert!(wt_after_nw.is_empty(), "--no-worktree must not create worktrees");
+    assert!(
+        wt_after_nw.is_empty(),
+        "--no-worktree must not create worktrees"
+    );
 
     srv.abort();
     let _ = fs::remove_dir_all(&ws);
 }
 
 #[tokio::test]
-async fn issue_433_non_git_serializes_mutators_and_enforces_live_owns_plus_subagent_allowed_tools() {
+async fn issue_433_non_git_serializes_mutators_and_enforces_live_owns_plus_subagent_allowed_tools()
+{
     let _guard = TEST_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let _restore = EnvRestore::capture(&[
         "CHAMP_HOME",
@@ -1160,7 +1208,10 @@ async fn issue_433_non_git_serializes_mutators_and_enforces_live_owns_plus_subag
                         let bytes = req.collect().await.unwrap().to_bytes();
                         let v: Value = serde_json::from_slice(&bytes).unwrap_or_default();
                         let msgs = v["messages"].as_array().cloned().unwrap_or_default();
-                        let sys = msgs.first().and_then(|m| m["content"].as_str()).unwrap_or("");
+                        let sys = msgs
+                            .first()
+                            .and_then(|m| m["content"].as_str())
+                            .unwrap_or("");
                         let has_tool = msgs.iter().any(|m| m["role"] == "tool");
                         let body = if sys.contains("sub-child") {
                             // Verify child subagent did NOT receive write_file in tools list
@@ -1353,7 +1404,10 @@ async fn issue_433_subagent_inherits_allowed_write_paths() {
                         let bytes = req.collect().await.unwrap().to_bytes();
                         let v: Value = serde_json::from_slice(&bytes).unwrap_or_default();
                         let msgs = v["messages"].as_array().cloned().unwrap_or_default();
-                        let sys = msgs.first().and_then(|m| m["content"].as_str()).unwrap_or("");
+                        let sys = msgs
+                            .first()
+                            .and_then(|m| m["content"].as_str())
+                            .unwrap_or("");
                         let tool_msgs: Vec<&Value> =
                             msgs.iter().filter(|m| m["role"] == "tool").collect();
                         let body = if sys.contains("owns-child") {
@@ -1465,7 +1519,10 @@ async fn issue_433_subagent_inherits_allowed_write_paths() {
         "child subagent must deny writes outside inherited allowed_write_paths"
     );
     assert!(!ws.join("outside.txt").exists());
-    assert_eq!(fs::read_to_string(ws.join("allowed/ok.txt")).unwrap(), "yes\n");
+    assert_eq!(
+        fs::read_to_string(ws.join("allowed/ok.txt")).unwrap(),
+        "yes\n"
+    );
 
     srv.abort();
     let _ = fs::remove_dir_all(&ws);
@@ -1508,7 +1565,10 @@ fn issue_433_teardown_cleans_temp_worktree_on_unowned_or_symlink_rejection() {
         )
         .unwrap_err();
         assert!(sym_err.contains("symlink"));
-        assert!(!wt2.exists(), "rejected symlink worktree must be cleaned up");
+        assert!(
+            !wt2.exists(),
+            "rejected symlink worktree must be cleaned up"
+        );
         let br_check = Command::new("git")
             .args(["branch", "--list", &br2])
             .current_dir(&repo)
@@ -1571,7 +1631,9 @@ async fn issue_436_openai_and_anthropic_sse_fixes() {
                     // OpenAI: parallel tool_calls WITHOUT index + [DONE] while keeping stream open!
                     let frame1 = "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"id\":\"c1\",\"function\":{\"name\":\"read_file\",\"arguments\":\"{\\\"path\\\":\\\"a\\\"}\"}},{\"id\":\"c2\",\"function\":{\"name\":\"git_status\",\"arguments\":\"{}\"}}]}}]}\n\n";
                     let _ = tx.send(Ok(Frame::data(Bytes::from(frame1)))).await;
-                    let _ = tx.send(Ok(Frame::data(Bytes::from("data: [DONE]\n")))).await;
+                    let _ = tx
+                        .send(Ok(Frame::data(Bytes::from("data: [DONE]\n"))))
+                        .await;
                     // Keep socket open for 10s; client MUST break immediately on [DONE].
                     tokio::time::sleep(Duration::from_secs(10)).await;
                 }
@@ -1620,10 +1682,19 @@ async fn issue_436_openai_and_anthropic_sse_fixes() {
     // Case 0: parallel tool calls without index + [DONE] early return
     mode.store(0, Ordering::SeqCst);
     let t0 = Instant::now();
-    let r0: LlmTurnResponse = chat_stream(&ep_oai, &[json!({"role":"user","content":"hi"})], &[], None, None)
-        .await
-        .unwrap();
-    assert!(t0.elapsed() < Duration::from_secs(2), "did not break on [DONE]");
+    let r0: LlmTurnResponse = chat_stream(
+        &ep_oai,
+        &[json!({"role":"user","content":"hi"})],
+        &[],
+        None,
+        None,
+    )
+    .await
+    .unwrap();
+    assert!(
+        t0.elapsed() < Duration::from_secs(2),
+        "did not break on [DONE]"
+    );
     assert_eq!(r0.tool_calls.len(), 2);
     assert_eq!(r0.tool_calls[0].id, "c1");
     assert_eq!(r0.tool_calls[0].name, "read_file");
@@ -1632,24 +1703,42 @@ async fn issue_436_openai_and_anthropic_sse_fixes() {
 
     // Case 1: OpenAI SSE error frame propagated as Err
     mode.store(1, Ordering::SeqCst);
-    let e1 = chat_stream(&ep_oai, &[json!({"role":"user","content":"hi"})], &[], None, None)
-        .await
-        .unwrap_err();
+    let e1 = chat_stream(
+        &ep_oai,
+        &[json!({"role":"user","content":"hi"})],
+        &[],
+        None,
+        None,
+    )
+    .await
+    .unwrap_err();
     assert!(e1.contains("rate limit exceeded"));
 
     // Case 2: trailing unterminated SSE line flushed on EOF
     mode.store(2, Ordering::SeqCst);
-    let r2 = chat_stream(&ep_oai, &[json!({"role":"user","content":"hi"})], &[], None, None)
-        .await
-        .unwrap();
+    let r2 = chat_stream(
+        &ep_oai,
+        &[json!({"role":"user","content":"hi"})],
+        &[],
+        None,
+        None,
+    )
+    .await
+    .unwrap();
     assert_eq!(r2.content, "tail-eof");
 
     // Case 3: Anthropic SSE error frame propagated as Err
     mode.store(3, Ordering::SeqCst);
     let ep_ant = mock_endpoint(format!("http://{addr}"), ProviderKind::Anthropic);
-    let e3 = chat_stream(&ep_ant, &[json!({"role":"user","content":"hi"})], &[], None, None)
-        .await
-        .unwrap_err();
+    let e3 = chat_stream(
+        &ep_ant,
+        &[json!({"role":"user","content":"hi"})],
+        &[],
+        None,
+        None,
+    )
+    .await
+    .unwrap_err();
     assert!(e3.contains("overloaded"));
 
     srv.abort();
@@ -1705,9 +1794,15 @@ async fn issue_436_gemini_empty_candidates_usage_and_unique_monotonic_ids() {
     });
 
     let ep = mock_endpoint(format!("http://{addr}"), ProviderKind::Gemini);
-    let resp = chat_stream(&ep, &[json!({"role":"user","content":"hi"})], &[], None, None)
-        .await
-        .unwrap();
+    let resp = chat_stream(
+        &ep,
+        &[json!({"role":"user","content":"hi"})],
+        &[],
+        None,
+        None,
+    )
+    .await
+    .unwrap();
     assert_eq!(resp.tool_calls.len(), 3);
     assert_eq!(resp.tool_calls[0].id, "gemini_call_0_read_file");
     assert_eq!(resp.tool_calls[1].id, "gemini_call_1_read_file");

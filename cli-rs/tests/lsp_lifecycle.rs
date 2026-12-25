@@ -131,11 +131,8 @@ impl FakeLspServer {
     async fn handle_initialize(&mut self, capabilities: Value) {
         let init = self.recv_expect().await;
         assert_eq!(init["method"], "initialize");
-        self.send_response(
-            init["id"].clone(),
-            json!({ "capabilities": capabilities }),
-        )
-        .await;
+        self.send_response(init["id"].clone(), json!({ "capabilities": capabilities }))
+            .await;
         let initialized = self.recv_expect().await;
         assert_eq!(initialized["method"], "initialized");
     }
@@ -178,7 +175,10 @@ async fn setup_connected_manager(
     capabilities: Value,
     request_timeout: Duration,
 ) -> (Arc<LspManager>, FakeLspServer) {
-    ws.write_file("Cargo.toml", "[package]\nname = \"demo\"\nversion = \"0.1.0\"\n");
+    ws.write_file(
+        "Cargo.toml",
+        "[package]\nname = \"demo\"\nversion = \"0.1.0\"\n",
+    );
     let def = rust_server_def();
     let mgr = Arc::new(LspManager::with_servers(ws.path(), vec![def.clone()]));
     let (client_stream, server_stream) = tokio::io::duplex(256 * 1024);
@@ -324,7 +324,10 @@ async fn out_of_order_versioned_diagnostics_and_stale_generation_rejected() {
     assert_eq!(final_state.stale_diagnostics, 0);
     assert_eq!(final_state.pending_requests, 0);
     assert_eq!(final_state.doc_versions.values().copied().next(), Some(3));
-    assert_eq!(final_state.doc_synced_gens.values().copied().next(), Some(3));
+    assert_eq!(
+        final_state.doc_synced_gens.values().copied().next(),
+        Some(3)
+    );
 }
 
 #[tokio::test]

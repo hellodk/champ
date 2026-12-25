@@ -59,7 +59,10 @@ fn buffer_text(term: &Terminal<TestBackend>) -> String {
 #[test]
 fn default_theme_is_light_and_toggleable() {
     assert!(matches!(TuiTheme::from_flag(None), TuiTheme::Light));
-    assert!(matches!(TuiTheme::from_flag(Some("light")), TuiTheme::Light));
+    assert!(matches!(
+        TuiTheme::from_flag(Some("light")),
+        TuiTheme::Light
+    ));
     assert!(matches!(TuiTheme::from_flag(Some("dark")), TuiTheme::Dark));
     assert_eq!(TuiTheme::Light.toggle(), TuiTheme::Dark);
     assert_eq!(TuiTheme::Dark.toggle(), TuiTheme::Light);
@@ -374,7 +377,10 @@ fn job_tray_shows_elapsed_no_timeout_and_stuck_attention_strip() {
         "job_rows: {rows:?}"
     );
     st.refresh_background_job_attention();
-    assert!(st.attention_reason.as_ref().is_some_and(|r| r.contains("Background jobs:")));
+    assert!(st
+        .attention_reason
+        .as_ref()
+        .is_some_and(|r| r.contains("Background jobs:")));
     let mut term = Terminal::new(TestBackend::new(88, 40)).unwrap();
     term.draw(|f| draw_ui(f, &mut st)).unwrap();
     let text = buffer_text(&term);

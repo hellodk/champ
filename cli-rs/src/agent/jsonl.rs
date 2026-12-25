@@ -19,10 +19,7 @@ impl JsonlEventSink {
         let mut event = input;
         if let Some(obj) = event.as_object_mut() {
             obj.insert("v".into(), json!(JSONL_PROTOCOL_VERSION));
-            obj.insert(
-                "at".into(),
-                json!(iso_timestamp()),
-            );
+            obj.insert("at".into(), json!(iso_timestamp()));
         }
         let mut stdout = io::stdout().lock();
         writeln!(stdout, "{}", event)?;

@@ -276,11 +276,7 @@ pub fn record_agent_edits(cwd: &Path, edits: &[PendingEdit]) -> Result<Option<St
         return Ok(None);
     }
     let mut doc = read_doc(cwd);
-    let id = format!(
-        "rev_{:x}_{}",
-        now_ms(),
-        std::process::id()
-    );
+    let id = format!("rev_{:x}_{}", now_ms(), std::process::id());
     let created = iso_now();
     let mut base_hashes = std::collections::BTreeMap::new();
     let mut file_statuses = std::collections::BTreeMap::new();

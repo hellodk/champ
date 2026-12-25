@@ -4,7 +4,6 @@ pub mod jobs;
 pub mod jsonl;
 pub mod llm;
 pub mod loop_guard;
-pub mod wall_clock;
 pub mod output_buffer;
 pub mod providers;
 pub mod recovery;
@@ -16,6 +15,7 @@ pub mod tool_preview;
 pub mod tools;
 pub mod turn_state;
 pub mod verify;
+pub mod wall_clock;
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -111,7 +111,8 @@ impl ThinkingTagRouter {
                     continue;
                 }
                 let keep = self.pending.len().min("</think>".len().saturating_sub(1));
-                let flush_len = floor_char_boundary(&self.pending, self.pending.len().saturating_sub(keep));
+                let flush_len =
+                    floor_char_boundary(&self.pending, self.pending.len().saturating_sub(keep));
                 if flush_len > 0 {
                     reasoning.push_str(&self.pending[..flush_len]);
                     self.pending.drain(..flush_len);
@@ -123,7 +124,8 @@ impl ThinkingTagRouter {
                 self.in_think = true;
             } else {
                 let keep = self.pending.len().min("<think>".len().saturating_sub(1));
-                let flush_len = floor_char_boundary(&self.pending, self.pending.len().saturating_sub(keep));
+                let flush_len =
+                    floor_char_boundary(&self.pending, self.pending.len().saturating_sub(keep));
                 if flush_len > 0 {
                     visible.push_str(&self.pending[..flush_len]);
                     self.pending.drain(..flush_len);
@@ -314,8 +316,8 @@ impl AgentRuntimeContext {
             .clone()
             .ok_or_else(|| "no active session id to rewind".to_string())?;
         let restored = restore_and_consume_file_checkpoint(&self.workspace, &sid, cp_id)?;
-        let remaining = crate::session_log::load_file_checkpoints(&self.workspace, &sid)
-            .unwrap_or_default();
+        let remaining =
+            crate::session_log::load_file_checkpoints(&self.workspace, &sid).unwrap_or_default();
         self.last_file_checkpoint_id = remaining.last().map(|r| r.id.clone());
         self.pending_edits.clear();
         self.files_read.clear();
@@ -330,11 +332,7 @@ impl AgentRuntimeContext {
                 .filter(|m| m.get("role").and_then(|v| v.as_str()) == Some("user"))
                 .count();
             self.messages.truncate(last_user);
-            crate::session_log::truncate_session_to_turn_count(
-                &self.workspace,
-                &sid,
-                keep_turns,
-            )?;
+            crate::session_log::truncate_session_to_turn_count(&self.workspace, &sid, keep_turns)?;
         }
         Ok(restored)
     }
@@ -606,8 +604,8 @@ fn validate_explicit_endpoint_id(endpoint_id: &str) -> Result<(), String> {
     if trimmed.is_empty() {
         return Err("endpoint cannot be empty".into());
     }
-    let reg = crate::config_cmd::read_providers_document()
-        .unwrap_or_else(|_| serde_json::json!({}));
+    let reg =
+        crate::config_cmd::read_providers_document().unwrap_or_else(|_| serde_json::json!({}));
     let exists = reg
         .get("endpoints")
         .and_then(|v| v.as_array())
@@ -871,7 +869,8 @@ pub async fn run_turn(
                 } else {
                     "completed"
                 };
-                let _ = sink.session_completed_with_usage(final_status, Some(&ctx.cumulative_usage));
+                let _ =
+                    sink.session_completed_with_usage(final_status, Some(&ctx.cumulative_usage));
             }
             Err(msg) => {
                 let _ = sink.error(msg);
@@ -981,12 +980,7 @@ pub async fn run_loop_with_ctx(
             turn_state::TurnPhase::StreamingModel { attempt: 1 },
         )?;
         let ep = ctx.endpoint.clone();
-        crate::routing_state::record_coding_turn(
-            &ep.id,
-            ep.kind.as_str(),
-            &ep.model,
-            &ep.name,
-        );
+        crate::routing_state::record_coding_turn(&ep.id, ep.kind.as_str(), &ep.model, &ep.name);
         let abort_ref = hooks.abort.as_deref();
         let mut router = ThinkingTagRouter::default();
 
@@ -1011,29 +1005,34 @@ pub async fn run_loop_with_ctx(
             }
         };
 
-        let mut resp =
-            match llm::chat_stream(&ep, &ctx.messages, &tools, Some(&mut delta_cb), abort_ref)
-                .await
-            {
-                Ok(r) => r,
-                Err(e) if e == "aborted" => {
-                    advance_turn_phase(&mut turn_sm, turn_state::TurnPhase::Cancelled)?;
-                    return Ok(("".into(), "cancelled"));
+        let mut resp = match llm::chat_stream(
+            &ep,
+            &ctx.messages,
+            &tools,
+            Some(&mut delta_cb),
+            abort_ref,
+        )
+        .await
+        {
+            Ok(r) => r,
+            Err(e) if e == "aborted" => {
+                advance_turn_phase(&mut turn_sm, turn_state::TurnPhase::Cancelled)?;
+                return Ok(("".into(), "cancelled"));
+            }
+            Err(e) => {
+                advance_turn_phase(
+                    &mut turn_sm,
+                    turn_state::TurnPhase::Failed { reason: e.clone() },
+                )?;
+                if let Some(sink) = jsonl.as_mut() {
+                    let _ = sink.error(&e);
                 }
-                Err(e) => {
-                    advance_turn_phase(
-                        &mut turn_sm,
-                        turn_state::TurnPhase::Failed { reason: e.clone() },
-                    )?;
-                    if let Some(sink) = jsonl.as_mut() {
-                        let _ = sink.error(&e);
-                    }
-                    if let Some(cb) = hooks.on_text.as_mut() {
-                        cb("");
-                    }
-                    return Err(e);
+                if let Some(cb) = hooks.on_text.as_mut() {
+                    cb("");
                 }
-            };
+                return Err(e);
+            }
+        };
         let (tail_vis, tail_reason) = router.finish();
         if !tail_reason.is_empty() {
             if let Some(cb) = hooks.on_reasoning.as_mut() {
@@ -1054,7 +1053,8 @@ pub async fn run_loop_with_ctx(
         resp.content = strip_thinking_tags(&resp.content);
 
         if let Some(ref u) = resp.usage {
-            ctx.token_calibration.observe(&ctx.messages, u.prompt_tokens);
+            ctx.token_calibration
+                .observe(&ctx.messages, u.prompt_tokens);
             ctx.last_usage = Some(u.clone());
             ctx.cumulative_usage.prompt_tokens += u.prompt_tokens;
             ctx.cumulative_usage.completion_tokens += u.completion_tokens;
@@ -1120,8 +1120,11 @@ pub async fn run_loop_with_ctx(
             {
                 println!();
             }
-            if let (Some(sid), Some(cp_id)) = (ctx.session_id.as_deref(), turn_file_cp_id.as_deref()) {
-                let _ = crate::session_log::record_post_checkpoint_hashes(&ctx.workspace, sid, cp_id);
+            if let (Some(sid), Some(cp_id)) =
+                (ctx.session_id.as_deref(), turn_file_cp_id.as_deref())
+            {
+                let _ =
+                    crate::session_log::record_post_checkpoint_hashes(&ctx.workspace, sid, cp_id);
             }
             for edit in &ctx.pending_edits {
                 if !ctx.last_turn_edited_paths.contains(&edit.path) {
@@ -1192,12 +1195,14 @@ pub async fn run_loop_with_ctx(
                                 "Automatic post-edit verification failed (`{}` exited {:?}{timeout_note}). Fix the issues and verify again.\n\nOutput:\n{}",
                                 vr.command, vr.exit_code, vr.output_tail
                             );
-                            ctx.messages.push(json!({ "role": "user", "content": feedback }));
+                            ctx.messages
+                                .push(json!({ "role": "user", "content": feedback }));
                             continue;
                         }
-                        if let Ok(Some(rev_id)) =
-                            crate::review_cmd::record_agent_edits(&ctx.workspace, &ctx.pending_edits)
-                        {
+                        if let Ok(Some(rev_id)) = crate::review_cmd::record_agent_edits(
+                            &ctx.workspace,
+                            &ctx.pending_edits,
+                        ) {
                             if jsonl.is_none() && hooks.on_text.is_none() {
                                 eprintln!(
                                     "champ: recorded review {rev_id} — \"champ review list\" to inspect"
@@ -1232,7 +1237,13 @@ pub async fn run_loop_with_ctx(
                 }
                 ctx.pending_edits.clear();
             }
-            let _ = run_lifecycle_hooks(HookEvent::Stop, ctx.session_id.as_deref(), None, &ctx.workspace).await;
+            let _ = run_lifecycle_hooks(
+                HookEvent::Stop,
+                ctx.session_id.as_deref(),
+                None,
+                &ctx.workspace,
+            )
+            .await;
             advance_turn_phase(&mut turn_sm, turn_state::TurnPhase::Completed)?;
             return Ok((resp.content, "success"));
         }
@@ -1374,16 +1385,9 @@ pub async fn run_loop_with_ctx(
             } else if jsonl.is_none() && hooks.on_text.is_none() {
                 eprintln!("[tool] {name}");
             }
-            let args_str = arg_res
-                .as_ref()
-                .map(|v| v.to_string())
-                .unwrap_or_default();
+            let args_str = arg_res.as_ref().map(|v| v.to_string()).unwrap_or_default();
             let mutated = match name.as_str() {
-                "write_file"
-                | "create_file"
-                | "edit_file"
-                | "apply_hunks"
-                | "apply_patch"
+                "write_file" | "create_file" | "edit_file" | "apply_hunks" | "apply_patch"
                 | "delete_file" => true,
                 "run_command" | "run_terminal_cmd" => arg_res
                     .as_ref()
@@ -1433,13 +1437,17 @@ pub async fn run_loop_with_ctx(
         crate::review_cmd::record_agent_edits(&ctx.workspace, &ctx.pending_edits)
     {
         if jsonl.is_none() && hooks.on_text.is_none() {
-            eprintln!(
-                "champ: recorded review {rev_id} — \"champ review list\" to inspect"
-            );
+            eprintln!("champ: recorded review {rev_id} — \"champ review list\" to inspect");
         }
         ctx.pending_edits.clear();
     }
-    let _ = run_lifecycle_hooks(HookEvent::Stop, ctx.session_id.as_deref(), None, &ctx.workspace).await;
+    let _ = run_lifecycle_hooks(
+        HookEvent::Stop,
+        ctx.session_id.as_deref(),
+        None,
+        &ctx.workspace,
+    )
+    .await;
     finish_budget_limited_turn(
         &mut turn_sm,
         ctx,
@@ -1697,11 +1705,7 @@ pub fn ensure_turn_file_checkpoint(
                         .ok()
                         .as_deref()
                         == Some(rel.as_str())
-                        || e.path
-                            .trim()
-                            .replace('\\', "/")
-                            .trim_start_matches("./")
-                            == rel.as_str()
+                        || e.path.trim().replace('\\', "/").trim_start_matches("./") == rel.as_str()
                 });
                 if !already {
                     let entry = snapshot_entry_for_path(workspace, session_id, existing_id, rel)?;
@@ -1717,7 +1721,9 @@ pub fn ensure_turn_file_checkpoint(
             let new_id = format!("fcp-{}-{}", now_ms_i64(), crate::security::random_hex(4));
             let mut entries = Vec::with_capacity(unique.len());
             for rel in &unique {
-                entries.push(snapshot_entry_for_path(workspace, session_id, &new_id, rel)?);
+                entries.push(snapshot_entry_for_path(
+                    workspace, session_id, &new_id, rel,
+                )?);
             }
             records.push(crate::session_log::FileCheckpointRecord {
                 id: new_id.clone(),
@@ -1731,7 +1737,9 @@ pub fn ensure_turn_file_checkpoint(
         let new_id = format!("fcp-{}-{}", now_ms_i64(), crate::security::random_hex(4));
         let mut entries = Vec::with_capacity(unique.len());
         for rel in &unique {
-            entries.push(snapshot_entry_for_path(workspace, session_id, &new_id, rel)?);
+            entries.push(snapshot_entry_for_path(
+                workspace, session_id, &new_id, rel,
+            )?);
         }
         records.push(crate::session_log::FileCheckpointRecord {
             id: new_id.clone(),
@@ -1794,10 +1802,7 @@ fn restore_and_consume_file_checkpoint(
                 let (blobs_dir, blob_path) =
                     binary_blob_path(workspace, session_id, &target.id, &norm_entry)?;
                 if !blob_path.exists() {
-                    return Err(format!(
-                        "missing binary checkpoint blob for {}",
-                        entry.path
-                    ));
+                    return Err(format!("missing binary checkpoint blob for {}", entry.path));
                 }
                 if std::fs::symlink_metadata(&blob_path)
                     .map(|m| m.file_type().is_symlink())
@@ -1827,7 +1832,8 @@ fn restore_and_consume_file_checkpoint(
     for rec in consumed {
         for entry in rec.entries {
             if let Ok(norm) = normalize_checkpoint_rel_path(workspace, &entry.path) {
-                if let Ok((_, blob_path)) = binary_blob_path(workspace, session_id, &rec.id, &norm) {
+                if let Ok((_, blob_path)) = binary_blob_path(workspace, session_id, &rec.id, &norm)
+                {
                     if crate::session_log::ensure_checkpoint_path_under_root(
                         &state_root,
                         &blob_path,
@@ -1862,15 +1868,15 @@ fn commit_agent_changes(
         return Err("no agent-modified files to commit".into());
     }
     let mut add_cmd = std::process::Command::new("git");
-    add_cmd.arg("add").arg("--").args(&unique).current_dir(workspace);
+    add_cmd
+        .arg("add")
+        .arg("--")
+        .args(&unique)
+        .current_dir(workspace);
     crate::security::strip_sensitive_env_std(&mut add_cmd);
     let add_out = add_cmd.output().map_err(|e| e.to_string())?;
     if !add_out.status.success() {
-        return Err(
-            String::from_utf8_lossy(&add_out.stderr)
-                .trim()
-                .to_string(),
-        );
+        return Err(String::from_utf8_lossy(&add_out.stderr).trim().to_string());
     }
     let msg_raw: String = user_task.trim().chars().take(240).collect();
     let msg = if msg_raw.is_empty() {
@@ -1885,11 +1891,9 @@ fn commit_agent_changes(
     crate::security::strip_sensitive_env_std(&mut commit_cmd);
     let commit_out = commit_cmd.output().map_err(|e| e.to_string())?;
     if !commit_out.status.success() {
-        return Err(
-            String::from_utf8_lossy(&commit_out.stderr)
-                .trim()
-                .to_string(),
-        );
+        return Err(String::from_utf8_lossy(&commit_out.stderr)
+            .trim()
+            .to_string());
     }
     let mut rev_cmd = std::process::Command::new("git");
     rev_cmd
@@ -1913,8 +1917,10 @@ fn is_mutating_file_tool(name: &str) -> bool {
 }
 
 fn is_disk_observing_tool(name: &str) -> bool {
-    matches!(name, "run_tests" | "run_terminal_cmd" | "git_status" | "git_diff" | "git_log")
-        || LspManager::is_lsp_tool(name)
+    matches!(
+        name,
+        "run_tests" | "run_terminal_cmd" | "git_status" | "git_diff" | "git_log"
+    ) || LspManager::is_lsp_tool(name)
 }
 
 fn is_mcp_tool_explicitly_allowed_by_user_policy(ctx: &AgentRuntimeContext, name: &str) -> bool {
@@ -2130,19 +2136,13 @@ async fn execute_tool_batch(
                 ctx.session_id.as_deref(),
                 ctx.last_file_checkpoint_id.as_deref(),
             ) {
-                let _ = crate::session_log::record_post_checkpoint_hashes(&ctx.workspace, sid, cp_id);
+                let _ =
+                    crate::session_log::record_post_checkpoint_hashes(&ctx.workspace, sid, cp_id);
             }
         }
-        let outcome = execute_one_tool_lifecycle(
-            ctx,
-            call_id,
-            name,
-            args,
-            headless,
-            hooks,
-            Some(out_budget),
-        )
-        .await;
+        let outcome =
+            execute_one_tool_lifecycle(ctx, call_id, name, args, headless, hooks, Some(out_budget))
+                .await;
         out[i] = Some(outcome.into_batch_pair());
         if hooks.is_cancelled() {
             aborted = true;
@@ -2231,7 +2231,8 @@ async fn execute_one_tool_lifecycle(
 ) -> tool_lifecycle::ToolLifecycleOutcome {
     let runtime_auth = check_runtime_tool_allowed(ctx, name, args);
     let is_mcp = ctx.mcp.has_tool(name);
-    let plugin_tool = if !tools::is_builtin_tool(name) && !LspManager::is_lsp_tool(name) && !is_mcp {
+    let plugin_tool = if !tools::is_builtin_tool(name) && !LspManager::is_lsp_tool(name) && !is_mcp
+    {
         crate::plugins::find_custom_tool(&ctx.workspace, name)
     } else {
         None
@@ -2694,7 +2695,9 @@ mod tests {
         let _ = std::fs::remove_dir_all(&ws);
     }
 
-    async fn spawn_mock_openai_sse_server(responses: Vec<String>) -> (String, tokio::task::JoinHandle<()>) {
+    async fn spawn_mock_openai_sse_server(
+        responses: Vec<String>,
+    ) -> (String, tokio::task::JoinHandle<()>) {
         use bytes::Bytes;
         use http_body_util::{BodyExt, Full};
         use hyper::server::conn::http1;
@@ -2797,26 +2800,30 @@ mod tests {
         std::fs::write(mount.join("img.bin"), original).unwrap();
 
         let mut cp_id = None;
-        let cp_id = ensure_turn_file_checkpoint(
-            &mount,
-            "s-agent-sshfs",
-            &mut cp_id,
-            &["img.bin".into()],
-        )
-        .unwrap()
-        .unwrap();
+        let cp_id =
+            ensure_turn_file_checkpoint(&mount, "s-agent-sshfs", &mut cp_id, &["img.bin".into()])
+                .unwrap()
+                .unwrap();
         let state_checkpoints = home.join(".champ/remote-state/remote-agent/.champ/checkpoints");
         let manifest = state_checkpoints.join("s-agent-sshfs.json");
-        assert!(manifest.is_file(), "checkpoint manifest must be in local state");
+        assert!(
+            manifest.is_file(),
+            "checkpoint manifest must be in local state"
+        );
         assert!(
             !mount.join(".champ/checkpoints/s-agent-sshfs.json").exists(),
             "checkpoint manifest must not be written into the mounted workspace"
         );
         let blobs = state_checkpoints.join("s-agent-sshfs-blobs");
         let blob_count = std::fs::read_dir(&blobs).unwrap().count();
-        assert_eq!(blob_count, 1, "binary snapshot must be stored in local state");
+        assert_eq!(
+            blob_count, 1,
+            "binary snapshot must be stored in local state"
+        );
         assert!(
-            !mount.join(".champ/checkpoints/s-agent-sshfs-blobs").exists(),
+            !mount
+                .join(".champ/checkpoints/s-agent-sshfs-blobs")
+                .exists(),
             "binary snapshot must not be written into the mounted workspace"
         );
 
@@ -2898,9 +2905,21 @@ mod tests {
         let (base_url, srv) = spawn_mock_openai_sse_server(vec![
             sse_tool_calls_reply(&[
                 ("call_schema_bad", "read_file", r#"{}"#),
-                ("call_prev", "write_file", r#"{"path":"should_not_exist.txt","content":"x"}"#),
-                ("call_dup", "write_file", r#"{"path":"once.txt","content":"first"}"#),
-                ("call_dup", "write_file", r#"{"path":"once.txt","content":"second"}"#),
+                (
+                    "call_prev",
+                    "write_file",
+                    r#"{"path":"should_not_exist.txt","content":"x"}"#,
+                ),
+                (
+                    "call_dup",
+                    "write_file",
+                    r#"{"path":"once.txt","content":"first"}"#,
+                ),
+                (
+                    "call_dup",
+                    "write_file",
+                    r#"{"path":"once.txt","content":"second"}"#,
+                ),
             ]),
             sse_text_reply("all checked"),
         ])
@@ -2927,10 +2946,18 @@ mod tests {
             ..Default::default()
         };
 
-        let (reply, status) =
-            run_loop_with_ctx(&mut ctx, "test dedup & schema", None, 4, true, &mut hooks, &mut None, Some(false))
-                .await
-                .unwrap();
+        let (reply, status) = run_loop_with_ctx(
+            &mut ctx,
+            "test dedup & schema",
+            None,
+            4,
+            true,
+            &mut hooks,
+            &mut None,
+            Some(false),
+        )
+        .await
+        .unwrap();
         assert_eq!(status, "success");
         assert_eq!(reply, "all checked");
         assert!(
@@ -2944,15 +2971,15 @@ mod tests {
         );
         drop(hooks);
         let recorded = tool_results.lock().unwrap();
-        assert!(recorded
-            .iter()
-            .any(|(id, ok, out)| id == "call_schema_bad" && !ok && out.contains("missing required parameter(s): path")));
-        assert!(recorded
-            .iter()
-            .any(|(id, ok, out)| id == "call_prev" && !ok && out.contains("duplicate tool call id 'call_prev'")));
-        assert!(recorded
-            .iter()
-            .any(|(id, ok, out)| id == "call_dup" && !ok && out.contains("duplicate tool call id 'call_dup'")));
+        assert!(recorded.iter().any(|(id, ok, out)| id == "call_schema_bad"
+            && !ok
+            && out.contains("missing required parameter(s): path")));
+        assert!(recorded.iter().any(|(id, ok, out)| id == "call_prev"
+            && !ok
+            && out.contains("duplicate tool call id 'call_prev'")));
+        assert!(recorded.iter().any(|(id, ok, out)| id == "call_dup"
+            && !ok
+            && out.contains("duplicate tool call id 'call_dup'")));
         drop(recorded);
 
         ctx.shutdown().await;
@@ -2995,9 +3022,17 @@ mod tests {
 
         // Part A: broken edit -> verify fails -> fix edit -> verify reruns and passes.
         let (url_a, srv_a) = spawn_mock_openai_sse_server(vec![
-            sse_tool_calls_reply(&[("w1", "write_file", r#"{"path":"state.txt","content":"BAD\n"}"#)]),
+            sse_tool_calls_reply(&[(
+                "w1",
+                "write_file",
+                r#"{"path":"state.txt","content":"BAD\n"}"#,
+            )]),
             sse_text_reply("first attempt"),
-            sse_tool_calls_reply(&[("w2", "write_file", r#"{"path":"state.txt","content":"GOOD\n"}"#)]),
+            sse_tool_calls_reply(&[(
+                "w2",
+                "write_file",
+                r#"{"path":"state.txt","content":"GOOD\n"}"#,
+            )]),
             sse_text_reply("fixed"),
         ])
         .await;
@@ -3022,7 +3057,11 @@ mod tests {
 
         // Part B: broken edit -> verify fails -> model claims done without fixing -> must return Err, never success.
         let (url_b, srv_b) = spawn_mock_openai_sse_server(vec![
-            sse_tool_calls_reply(&[("w3", "write_file", r#"{"path":"state.txt","content":"STILL_BAD\n"}"#)]),
+            sse_tool_calls_reply(&[(
+                "w3",
+                "write_file",
+                r#"{"path":"state.txt","content":"STILL_BAD\n"}"#,
+            )]),
             sse_text_reply("claiming done 1"),
             sse_text_reply("claiming done 2"),
             sse_text_reply("claiming done 3"),
@@ -3046,14 +3085,18 @@ mod tests {
         drop(_verify_env);
 
         let err_b = res_b.expect_err("failed verification must not produce success");
-        assert!(err_b.contains("Automatic post-edit verification failed"), "got: {err_b}");
+        assert!(
+            err_b.contains("Automatic post-edit verification failed"),
+            "got: {err_b}"
+        );
         let _ = std::fs::remove_dir_all(&ws);
     }
 
     #[tokio::test]
     #[allow(clippy::await_holding_lock)]
     async fn lsp_tool_execution_cancels_immediately_via_turn_hooks() {
-        let ws = std::env::temp_dir().join(format!("champ-agent-lsp-cancel-{}", std::process::id()));
+        let ws =
+            std::env::temp_dir().join(format!("champ-agent-lsp-cancel-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&ws);
         std::fs::create_dir_all(ws.join(".champ")).unwrap();
         std::fs::write(ws.join("main.rs"), "fn main() {}\n").unwrap();
@@ -3288,7 +3331,11 @@ while True:
         .expect_err("jumping from PreparingContext straight to ExecutingTools must fail");
         assert!(err.contains("turn-state lifecycle violation"), "got: {err}");
 
-        advance_turn_phase(&mut sm, turn_state::TurnPhase::StreamingModel { attempt: 1 }).unwrap();
+        advance_turn_phase(
+            &mut sm,
+            turn_state::TurnPhase::StreamingModel { attempt: 1 },
+        )
+        .unwrap();
         advance_turn_phase(&mut sm, turn_state::TurnPhase::Completed).unwrap();
         let term_err = advance_turn_phase(
             &mut sm,
@@ -3300,22 +3347,18 @@ while True:
 
     #[tokio::test]
     async fn transcript_integrity_across_skills_resume_and_model_switch() {
-        let ws = std::env::temp_dir().join(format!(
-            "champ-transcript-integrity-{}",
-            std::process::id()
-        ));
+        let ws =
+            std::env::temp_dir().join(format!("champ-transcript-integrity-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&ws);
         std::fs::create_dir_all(&ws).unwrap();
 
-        let mut ctx = AgentRuntimeContext::new(
-            &ws,
-            mock_endpoint("http://127.0.0.1:1".into()),
-            false,
-            true,
-        )
-        .await;
-        ctx.messages.push(json!({"role": "user", "content": "hello"}));
-        ctx.messages.push(json!({"role": "assistant", "content": "hi there"}));
+        let mut ctx =
+            AgentRuntimeContext::new(&ws, mock_endpoint("http://127.0.0.1:1".into()), false, true)
+                .await;
+        ctx.messages
+            .push(json!({"role": "user", "content": "hello"}));
+        ctx.messages
+            .push(json!({"role": "assistant", "content": "hi there"}));
 
         // 1. Mid-conversation skill activation merges into index 0 system message.
         let skill1 = crate::skills::Skill {
@@ -3344,7 +3387,10 @@ while True:
             .iter()
             .filter(|m| m.get("role").and_then(|r| r.as_str()) == Some("system"))
             .count();
-        assert_eq!(sys_count, 1, "must keep exactly one canonical system message");
+        assert_eq!(
+            sys_count, 1,
+            "must keep exactly one canonical system message"
+        );
         assert_eq!(ctx.messages[0]["role"], "system");
         let sys_content = ctx.messages[0]["content"].as_str().unwrap();
         assert!(sys_content.contains("Active skill /terraform-audit"));
@@ -3379,14 +3425,11 @@ while True:
             .as_str()
             .unwrap()
             .contains("prior work done"));
-        assert!(ctx
-            .messages
-            .iter()
-            .any(|m| m["role"] == "user"
-                && m["content"]
-                    .as_str()
-                    .unwrap_or("")
-                    .contains("[Runtime notice] Loop guard triggered")));
+        assert!(ctx.messages.iter().any(|m| m["role"] == "user"
+            && m["content"]
+                .as_str()
+                .unwrap_or("")
+                .contains("[Runtime notice] Loop guard triggered")));
 
         // 3. Strict OpenAI-compatible mock server that returns HTTP 404
         //    {'error': 'System message must be at the beginning.'} if any system message
@@ -3435,9 +3478,9 @@ while True:
                     .get("messages")
                     .and_then(|m| m.as_array())
                     .is_some_and(|arr| {
-                        arr.iter()
-                            .enumerate()
-                            .any(|(i, m)| i > 0 && m.get("role").and_then(|r| r.as_str()) == Some("system"))
+                        arr.iter().enumerate().any(|(i, m)| {
+                            i > 0 && m.get("role").and_then(|r| r.as_str()) == Some("system")
+                        })
                     });
                 let response = if has_misplaced_system {
                     let err_body = r#"{"error":{"message":"{'error': 'System message must be at the beginning.'}"}}"#;
@@ -3458,13 +3501,9 @@ while True:
             }
         });
 
-        let mut live_ctx = AgentRuntimeContext::new(
-            &ws,
-            mock_endpoint(format!("http://{addr}")),
-            false,
-            true,
-        )
-        .await;
+        let mut live_ctx =
+            AgentRuntimeContext::new(&ws, mock_endpoint(format!("http://{addr}")), false, true)
+                .await;
         // Inject a legacy malformed mid-conversation system message (simulating the pre-fix bug).
         live_ctx
             .messages
@@ -3499,21 +3538,14 @@ while True:
 
     #[tokio::test]
     async fn tool_specs_prune_unavailable_optional_tools_on_terraform_repo() {
-        let ws = std::env::temp_dir().join(format!(
-            "champ-tool-prune-tf-{}",
-            std::process::id()
-        ));
+        let ws = std::env::temp_dir().join(format!("champ-tool-prune-tf-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&ws);
         std::fs::create_dir_all(&ws).unwrap();
         std::fs::write(ws.join("main.tf"), "resource \"null_resource\" \"x\" {}\n").unwrap();
 
-        let mut ctx = AgentRuntimeContext::new(
-            &ws,
-            mock_endpoint("http://127.0.0.1:1".into()),
-            false,
-            true,
-        )
-        .await;
+        let mut ctx =
+            AgentRuntimeContext::new(&ws, mock_endpoint("http://127.0.0.1:1".into()), false, true)
+                .await;
         let names: Vec<String> = ctx
             .tool_specs()
             .iter()
@@ -3529,13 +3561,9 @@ while True:
 
         // Adding a Rust source file makes LSP tools applicable.
         std::fs::write(ws.join("lib.rs"), "pub fn ok() {}\n").unwrap();
-        let mut rust_ctx = AgentRuntimeContext::new(
-            &ws,
-            mock_endpoint("http://127.0.0.1:1".into()),
-            false,
-            true,
-        )
-        .await;
+        let mut rust_ctx =
+            AgentRuntimeContext::new(&ws, mock_endpoint("http://127.0.0.1:1".into()), false, true)
+                .await;
         let rust_names: Vec<String> = rust_ctx
             .tool_specs()
             .iter()
@@ -3553,15 +3581,16 @@ while True:
         let _env_guard = crate::security::TEST_ENV_LOCK
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-        let ws = std::env::temp_dir().join(format!(
-            "champ-tf-20file-scan-{}",
-            std::process::id()
-        ));
+        let ws = std::env::temp_dir().join(format!("champ-tf-20file-scan-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&ws);
         std::fs::create_dir_all(ws.join(".terraform/providers")).unwrap();
         std::fs::create_dir_all(ws.join("modules")).unwrap();
         std::fs::write(ws.join(".terraform/providers/aws"), "provider-binary").unwrap();
-        std::fs::write(ws.join("terraform.tfstate"), "{\"secret_key\":\"do-not-leak\"}").unwrap();
+        std::fs::write(
+            ws.join("terraform.tfstate"),
+            "{\"secret_key\":\"do-not-leak\"}",
+        )
+        .unwrap();
 
         let mut tf_paths = Vec::new();
         for i in 0..20 {
@@ -3688,13 +3717,9 @@ while True:
             }
         });
 
-        let mut ctx = AgentRuntimeContext::new(
-            &ws,
-            mock_endpoint(format!("http://{addr}")),
-            true,
-            true,
-        )
-        .await;
+        let mut ctx =
+            AgentRuntimeContext::new(&ws, mock_endpoint(format!("http://{addr}")), true, true)
+                .await;
         assert_eq!(ctx.refresh_runtime_context_window().await, Some(16_384));
         assert_eq!(ctx.endpoint.capabilities.context_window, 16_384);
 
@@ -3715,7 +3740,11 @@ while True:
         assert!(reply.contains("20 Terraform modules"));
 
         let reqs = captured_requests.lock().unwrap().clone();
-        assert_eq!(reqs.len(), 4, "20-file scan should complete in 4 model round-trips");
+        assert_eq!(
+            reqs.len(),
+            4,
+            "20-file scan should complete in 4 model round-trips"
+        );
         for req in &reqs {
             let msgs = req["messages"].as_array().unwrap();
             assert_eq!(msgs[0]["role"], "system");
@@ -3783,8 +3812,16 @@ while True:
 
         // Parallel batch: two allowed reads followed by a policy-denied read.
         let calls = vec![
-            ("c1".into(), "read_file".into(), Ok(json!({"path": "a.txt"}))),
-            ("c2".into(), "read_file".into(), Ok(json!({"path": "b.txt"}))),
+            (
+                "c1".into(),
+                "read_file".into(),
+                Ok(json!({"path": "a.txt"})),
+            ),
+            (
+                "c2".into(),
+                "read_file".into(),
+                Ok(json!({"path": "b.txt"})),
+            ),
             (
                 "c3".into(),
                 "read_file".into(),
@@ -3828,19 +3865,31 @@ while True:
         assert_eq!(crate::audit_log::verify_hash_chain(&ws_ser), Ok(3));
         // Both workspaces record 2 ALLOW/ok + 1 DENY/denied.
         assert_eq!(
-            par_audit.iter().filter(|e| e.policy == "ALLOW" && e.outcome == "ok").count(),
+            par_audit
+                .iter()
+                .filter(|e| e.policy == "ALLOW" && e.outcome == "ok")
+                .count(),
             2
         );
         assert_eq!(
-            ser_audit.iter().filter(|e| e.policy == "ALLOW" && e.outcome == "ok").count(),
+            ser_audit
+                .iter()
+                .filter(|e| e.policy == "ALLOW" && e.outcome == "ok")
+                .count(),
             2
         );
         assert_eq!(
-            par_audit.iter().filter(|e| e.policy == "DENY" && e.outcome == "denied").count(),
+            par_audit
+                .iter()
+                .filter(|e| e.policy == "DENY" && e.outcome == "denied")
+                .count(),
             1
         );
         assert_eq!(
-            ser_audit.iter().filter(|e| e.policy == "DENY" && e.outcome == "denied").count(),
+            ser_audit
+                .iter()
+                .filter(|e| e.policy == "DENY" && e.outcome == "denied")
+                .count(),
             1
         );
         assert!(ctx_par.pending_approvals.is_empty());

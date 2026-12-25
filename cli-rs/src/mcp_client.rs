@@ -111,9 +111,7 @@ async fn read_http_response_limited(
     let mut buf = Vec::new();
     while let Some(chunk) = resp.chunk().await.map_err(|e| e.to_string())? {
         if buf.len().saturating_add(chunk.len()) > max_bytes {
-            return Err(format!(
-                "MCP HTTP response exceeded {max_bytes}-byte limit"
-            ));
+            return Err(format!("MCP HTTP response exceeded {max_bytes}-byte limit"));
         }
         buf.extend_from_slice(&chunk);
     }
@@ -285,7 +283,10 @@ pub fn is_disallowed_ip(ip: &std::net::IpAddr) -> bool {
                 return is_disallowed_ip(&std::net::IpAddr::V4(v4));
             }
             // NAT64 well-known (64:ff9b::/96) and local-use (64:ff9b:1::/48)
-            if segs[0] == 0x0064 && segs[1] == 0xff9b && (segs[2..6] == [0, 0, 0, 0] || segs[2] == 0x0001) {
+            if segs[0] == 0x0064
+                && segs[1] == 0xff9b
+                && (segs[2..6] == [0, 0, 0, 0] || segs[2] == 0x0001)
+            {
                 return true;
             }
             // 6to4 (2002::/16) carrying embedded IPv4
@@ -309,7 +310,8 @@ pub fn is_disallowed_ip(ip: &std::net::IpAddr) -> bool {
                 || (segs[0] == 0x2001 && segs[1] == 0x0db8) // 2001:db8::/32 documentation
                 || (segs[0] == 0x2001 && segs[1] == 0x0002 && segs[2] == 0) // 2001:2::/48 benchmarking
                 || (segs[0] == 0x2001 && segs[1] == 0) // 2001::/32 Teredo
-                || (segs[0] == 0x0100 && segs[1] == 0 && segs[2] == 0 && segs[3] == 0) // 100::/64 discard
+                || (segs[0] == 0x0100 && segs[1] == 0 && segs[2] == 0 && segs[3] == 0)
+            // 100::/64 discard
         }
     }
 }
@@ -759,7 +761,8 @@ impl ConnectedServer {
                     .unwrap_or("")
                     .to_ascii_lowercase();
                 if ct.contains("text/event-stream") {
-                    let bytes = read_http_response_limited(resp, MAX_MCP_HTTP_RESPONSE_BYTES).await?;
+                    let bytes =
+                        read_http_response_limited(resp, MAX_MCP_HTTP_RESPONSE_BYTES).await?;
                     let body = String::from_utf8_lossy(&bytes);
                     let mut parser = SseEventParser::new();
                     for line in body.lines() {
@@ -788,7 +791,8 @@ impl ConnectedServer {
                     }
                     Err("MCP HTTP SSE response contained no matching id".into())
                 } else {
-                    let bytes = read_http_response_limited(resp, MAX_MCP_HTTP_RESPONSE_BYTES).await?;
+                    let bytes =
+                        read_http_response_limited(resp, MAX_MCP_HTTP_RESPONSE_BYTES).await?;
                     let msg: Value = serde_json::from_slice(&bytes).map_err(|e| e.to_string())?;
                     extract_rpc_result(msg)
                 }
@@ -839,14 +843,15 @@ impl ConnectedServer {
                         }
                     }
                 }
-                let msg = match tokio::time::timeout(Duration::from_secs(MCP_TIMEOUT_SECS), rx).await {
-                    Ok(Ok(m)) => m,
-                    Ok(Err(_)) => return Err("mcp sse stream closed".to_string()),
-                    Err(_) => {
-                        sse.pending.lock().await.remove(&id);
-                        return Err(format!("mcp sse request {method} timed out"));
-                    }
-                };
+                let msg =
+                    match tokio::time::timeout(Duration::from_secs(MCP_TIMEOUT_SECS), rx).await {
+                        Ok(Ok(m)) => m,
+                        Ok(Err(_)) => return Err("mcp sse stream closed".to_string()),
+                        Err(_) => {
+                            sse.pending.lock().await.remove(&id);
+                            return Err(format!("mcp sse request {method} timed out"));
+                        }
+                    };
                 extract_rpc_result(msg)
             }
         }
@@ -950,9 +955,7 @@ impl McpManager {
     pub fn connect_workspace(workspace: &Path) -> Self {
         let ws = workspace.to_path_buf();
         match tokio::runtime::Handle::try_current() {
-            Ok(handle)
-                if handle.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread =>
-            {
+            Ok(handle) if handle.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread => {
                 tokio::task::block_in_place(|| handle.block_on(Self::connect_workspace_async(&ws)))
             }
             Ok(_) => {
@@ -1393,11 +1396,12 @@ async fn connect_one(cfg: &McpServerConfig) -> Result<ConnectedServer, String> {
                         if let Some((ev_type, data)) = parser.feed_line(&line) {
                             let d = data.trim();
                             if ev_type == "endpoint" {
-                                let resolved = if d.starts_with("http://") || d.starts_with("https://") {
-                                    d.to_string()
-                                } else {
-                                    resolve_relative_url(&base_sse, d)
-                                };
+                                let resolved =
+                                    if d.starts_with("http://") || d.starts_with("https://") {
+                                        d.to_string()
+                                    } else {
+                                        resolve_relative_url(&base_sse, d)
+                                    };
                                 if same_origin(&base_sse, &resolved)
                                     && validate_sse_gateway_url_async(&resolved).await.is_ok()
                                 {
@@ -1568,7 +1572,11 @@ pub fn run_mcp_cli(workspace: &Path, argv: &[String]) -> (i32, String, String) {
         }
         "call" => {
             let Some(tool_name) = argv.get(2) else {
-                return (2, String::new(), "usage: champ mcp call <qualified_tool> [json_args]\n".into());
+                return (
+                    2,
+                    String::new(),
+                    "usage: champ mcp call <qualified_tool> [json_args]\n".into(),
+                );
             };
             let args: Value = argv
                 .get(3)
@@ -1654,10 +1662,7 @@ mod tests {
         let _restore = EnvRestore::capture(&["PATH", "ANTHROPIC_API_KEY"]);
         std::env::set_var("PATH", "/usr/bin");
         std::env::set_var("ANTHROPIC_API_KEY", "secret");
-        let env = build_safe_mcp_env(&HashMap::from([(
-            "SERVER_TOKEN".into(),
-            "explicit".into(),
-        )]));
+        let env = build_safe_mcp_env(&HashMap::from([("SERVER_TOKEN".into(), "explicit".into())]));
         assert_eq!(env.get("PATH"), Some(&"/usr/bin".to_string()));
         assert_eq!(env.get("SERVER_TOKEN"), Some(&"explicit".to_string()));
         assert!(!env.contains_key("ANTHROPIC_API_KEY"));
@@ -1714,21 +1719,25 @@ mod tests {
             .unwrap_or_else(|e| e.into_inner());
         let _restore = EnvRestore::capture(&["CHAMP_ALLOW_PRIVATE_MCP"]);
         std::env::remove_var("CHAMP_ALLOW_PRIVATE_MCP");
-        assert!(build_pinned_http_client("http://127.0.0.1:9999/mcp").await.is_err());
+        assert!(build_pinned_http_client("http://127.0.0.1:9999/mcp")
+            .await
+            .is_err());
 
         // Start local HTTP server that responds with 302 redirect to localhost metadata/loopback.
+        use bytes::Bytes;
+        use http_body_util::Full;
         use hyper::server::conn::http1;
         use hyper::service::service_fn;
         use hyper::{Response, StatusCode};
         use hyper_util::rt::TokioIo;
-        use http_body_util::Full;
-        use bytes::Bytes;
 
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let srv = tokio::spawn(async move {
             loop {
-                let Ok((stream, _)) = listener.accept().await else { break };
+                let Ok((stream, _)) = listener.accept().await else {
+                    break;
+                };
                 let io = TokioIo::new(stream);
                 tokio::spawn(async move {
                     let svc = service_fn(|_req| async {

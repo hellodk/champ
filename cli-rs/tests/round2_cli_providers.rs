@@ -14,9 +14,7 @@ use champ_cli_rs::agent::{ensure_turn_file_checkpoint, AgentRuntimeContext};
 use champ_cli_rs::args::{parse_args, ParseResult};
 use champ_cli_rs::board_cmd::run_board;
 use champ_cli_rs::config_cmd::read_providers_document;
-use champ_cli_rs::provider_cmd::{
-    onboard_endpoint_flow, run_model, run_models, run_provider,
-};
+use champ_cli_rs::provider_cmd::{onboard_endpoint_flow, run_model, run_models, run_provider};
 use champ_cli_rs::routing_state;
 use champ_cli_rs::security::{scrub_secrets_in_text, scrub_secrets_unbounded, TEST_ENV_LOCK};
 use champ_cli_rs::session::{
@@ -205,7 +203,8 @@ fn issue_430_unbounded_redacted_export_and_spaced_jsonl_parse_log() {
     fs::write(dir.join("big-sess.jsonl"), &log).unwrap();
 
     // Also test empty spaced JSONL gets pruned while populated spaced JSONL stays
-    let empty_log = "{ \"v\": 1, \"kind\": \"header\", \"id\": \"empty-spaced\", \"createdAt\": 500 }\n";
+    let empty_log =
+        "{ \"v\": 1, \"kind\": \"header\", \"id\": \"empty-spaced\", \"createdAt\": 500 }\n";
     fs::write(dir.join("empty-spaced.jsonl"), empty_log).unwrap();
 
     let listed = list_sessions(&ws).unwrap();
@@ -336,7 +335,8 @@ fn issue_432_and_440_session_reset_and_multiturn_binary_checkpoint_rewind() {
     assert!(ctx.allowed_tools.is_none());
 
     // Push a second user turn and create checkpoint across iteration 1 + iteration 2
-    ctx.messages.push(json!({ "role": "user", "content": "edit files" }));
+    ctx.messages
+        .push(json!({ "role": "user", "content": "edit files" }));
     let mut turn_cp_id: Option<String> = None;
     ensure_turn_file_checkpoint(
         &ws,
@@ -424,8 +424,10 @@ fn issue_432_multiturn_rewind_preserves_prior_turns() {
     fs::write(ws.join("f.txt"), "turn2").unwrap();
 
     // Turn 3 user+assistant + turn 3 snapshot before mutating for turn 3
-    ctx.messages.push(json!({ "role": "user", "content": "u3" }));
-    ctx.messages.push(json!({ "role": "assistant", "content": "a3" }));
+    ctx.messages
+        .push(json!({ "role": "user", "content": "u3" }));
+    ctx.messages
+        .push(json!({ "role": "assistant", "content": "a3" }));
     champ_cli_rs::session_log::append_agent_turn(&ws, Some("s3"), "llama3.2", "u3", "a3").unwrap();
     let mut cp3: Option<String> = None;
     ensure_turn_file_checkpoint(&ws, "s3", &mut cp3, &["f.txt".into()]).unwrap();
@@ -434,13 +436,25 @@ fn issue_432_multiturn_rewind_preserves_prior_turns() {
     // First rewind pops turn 3 and leaves turn 1 + turn 2 intact (system + 4 msgs)
     ctx.rewind_last_turn(None).unwrap();
     assert_eq!(fs::read_to_string(ws.join("f.txt")).unwrap(), "turn2");
-    assert_eq!(ctx.messages.iter().filter(|m| m["role"] != "system").count(), 4);
+    assert_eq!(
+        ctx.messages
+            .iter()
+            .filter(|m| m["role"] != "system")
+            .count(),
+        4
+    );
     assert_eq!(load_session_messages(&ws, "s3").unwrap().len(), 4);
 
     // Second rewind pops turn 2 and leaves turn 1 intact (system + 2 msgs)
     ctx.rewind_last_turn(cp2.as_deref()).unwrap();
     assert_eq!(fs::read_to_string(ws.join("f.txt")).unwrap(), "turn1");
-    assert_eq!(ctx.messages.iter().filter(|m| m["role"] != "system").count(), 2);
+    assert_eq!(
+        ctx.messages
+            .iter()
+            .filter(|m| m["role"] != "system")
+            .count(),
+        2
+    );
     assert_eq!(load_session_messages(&ws, "s3").unwrap().len(), 2);
 
     let _ = fs::remove_dir_all(&ws);
@@ -604,7 +618,10 @@ fn issue_435_provider_crud_discover_onboard_and_models_commands() {
 
     let doc = read_providers_document().unwrap();
     let raw_doc = doc.to_string();
-    assert!(!raw_doc.contains("secret-tok-99"), "must not store plaintext secret");
+    assert!(
+        !raw_doc.contains("secret-tok-99"),
+        "must not store plaintext secret"
+    );
     let onboarded_id = doc["endpoints"][0]["id"].as_str().unwrap().to_string();
     assert_eq!(doc["assignments"]["embedding"]["model"], "nomic-embed-text");
 
@@ -665,7 +682,8 @@ fn issue_435_provider_crud_discover_onboard_and_models_commands() {
     assert_eq!(anth["models"].as_array().unwrap().len(), 2);
 
     // 4. provider discover <id> updates endpoint models in registry
-    let (dc, dout, derr) = run_provider(&["provider".into(), "discover".into(), onboarded_id.clone()]);
+    let (dc, dout, derr) =
+        run_provider(&["provider".into(), "discover".into(), onboarded_id.clone()]);
     assert_eq!(dc, 0, "err={derr}");
     assert!(dout.contains(&format!("{onboarded_id}/qwen2.5-coder:14b")));
 
@@ -721,10 +739,7 @@ fn issue_435_provider_crud_discover_onboard_and_models_commands() {
     assert!(rout.contains("Cleared assignments: coding"));
     let doc3 = read_providers_document().unwrap();
     assert!(doc3["assignments"].get("coding").is_none());
-    assert_eq!(
-        doc3["pools"][0]["endpointIds"].as_array().unwrap().len(),
-        1
-    );
+    assert_eq!(doc3["pools"][0]["endpointIds"].as_array().unwrap().len(), 1);
 
     std::env::remove_var("MOCK_API_KEY");
     stop.store(true, Ordering::SeqCst);
@@ -746,7 +761,12 @@ fn issue_435_and_440_board_json_and_id_collision_after_remove() {
     // Adding after removing t_1 must yield t_3 (NOT collide with existing t_2!)
     let (c3, out3, e3) = run_board(
         &ws,
-        &["board".into(), "add".into(), "Third".into(), "--json".into()],
+        &[
+            "board".into(),
+            "add".into(),
+            "Third".into(),
+            "--json".into(),
+        ],
     );
     assert_eq!(c3, 0, "{e3}");
     let added: serde_json::Value = serde_json::from_str(&out3).unwrap();
@@ -861,7 +881,8 @@ fn issue_432_and_448_tui_session_sync_lsp_shadow_and_bang_shell() {
         ctx.read_only = false;
 
         // 2. `/lsp` is NOT shadowed even if a skill named "lsp" exists while busy
-        st.available_skills.push(("lsp".into(), "shadow skill".into()));
+        st.available_skills
+            .push(("lsp".into(), "shadow skill".into()));
         st.busy = true;
         st.submit_text("/lsp", &tx, &abort);
         assert!(matches!(rx.try_recv().unwrap(), WorkerCmd::Slash(s) if s == "/lsp"));
@@ -912,7 +933,10 @@ fn issue_432_and_448_tui_session_sync_lsp_shadow_and_bang_shell() {
         assert!(st.changed_files.is_empty());
         assert!(st.plan_items.is_empty());
         assert!(st.transcript.iter().any(|t| t.text == "restored user"));
-        assert!(st.transcript.iter().any(|t| t.text.contains("Loaded session 's-new'")));
+        assert!(st
+            .transcript
+            .iter()
+            .any(|t| t.text.contains("Loaded session 's-new'")));
 
         st.changed_files.push("x.rs".into());
         st.apply_worker_event(WorkerEvent::Rewound {
@@ -920,7 +944,10 @@ fn issue_432_and_448_tui_session_sync_lsp_shadow_and_bang_shell() {
             items: vec![],
         });
         assert!(st.changed_files.is_empty());
-        assert!(st.transcript.iter().any(|t| t.text.contains("Rewound turn and restored: x.rs")));
+        assert!(st
+            .transcript
+            .iter()
+            .any(|t| t.text.contains("Rewound turn and restored: x.rs")));
     });
 
     let _ = fs::remove_dir_all(&ws);
@@ -985,8 +1012,13 @@ fn issue_440_and_448_cli_flag_scoping_and_endpoint_validation() {
     let cps = champ_cli_rs::session_log::load_file_checkpoints(&ws, "s-norm").unwrap();
     assert_eq!(cps.len(), 1);
     assert_eq!(cps[0].entries.len(), 1);
-    assert!(ensure_turn_file_checkpoint(&ws, "s-norm", &mut cp_id, &[".champ/policy.json".into()]).is_err());
-    assert!(ensure_turn_file_checkpoint(&ws, "s-norm", &mut cp_id, &[".git/config".into()]).is_err());
+    assert!(
+        ensure_turn_file_checkpoint(&ws, "s-norm", &mut cp_id, &[".champ/policy.json".into()])
+            .is_err()
+    );
+    assert!(
+        ensure_turn_file_checkpoint(&ws, "s-norm", &mut cp_id, &[".git/config".into()]).is_err()
+    );
 
     // index --embedding-provider unknown_ep exits 2
     let out_idx = Command::new(champ_bin())

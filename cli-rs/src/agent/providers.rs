@@ -110,7 +110,11 @@ pub fn detect_capabilities(
             supports_reasoning: m.contains("2.5") || m.contains("thinking") || m.contains("3"),
         },
         ProviderKind::OpenAi => ModelCapabilities {
-            context_window: if m.starts_with("o1") || m.starts_with("o3") || m.starts_with("o4") || m.contains("gpt-4.1") {
+            context_window: if m.starts_with("o1")
+                || m.starts_with("o3")
+                || m.starts_with("o4")
+                || m.contains("gpt-4.1")
+            {
                 200_000
             } else {
                 128_000
@@ -225,7 +229,10 @@ pub fn has_explicit_context_window(endpoint_id: &str, model: &str) -> bool {
     }
     ep.get("models")
         .and_then(|v| v.as_array())
-        .and_then(|arr| arr.iter().find(|m| m.get("id").and_then(|s| s.as_str()) == Some(model)))
+        .and_then(|arr| {
+            arr.iter()
+                .find(|m| m.get("id").and_then(|s| s.as_str()) == Some(model))
+        })
         .and_then(|entry| entry.get("contextWindow"))
         .and_then(|v| v.as_u64())
         .is_some()
@@ -300,7 +307,12 @@ pub(crate) fn parse_openai_models_context(body: &Value, model: &str) -> Option<u
         if id != target {
             continue;
         }
-        for key in ["max_model_len", "context_length", "context_window", "max_input_tokens"] {
+        for key in [
+            "max_model_len",
+            "context_length",
+            "context_window",
+            "max_input_tokens",
+        ] {
             if let Some(ctx) = entry.get(key).and_then(|v| v.as_u64()) {
                 if ctx >= 1_024 {
                     return Some(ctx as usize);
@@ -651,7 +663,13 @@ fn endpoint_score_for_preference(ep: &Value, preference: &str) -> i64 {
             if !is_cloud {
                 score += 200;
             }
-            if model.contains("mini") || model.contains("flash") || model.contains("haiku") || model.contains("3b") || model.contains("7b") || model.contains("8b") {
+            if model.contains("mini")
+                || model.contains("flash")
+                || model.contains("haiku")
+                || model.contains("3b")
+                || model.contains("7b")
+                || model.contains("8b")
+            {
                 score += 100;
             }
         }
@@ -709,7 +727,11 @@ fn resolve_from_registry<'a>(
         let ep = endpoints
             .iter()
             .find(|e| e.get("id").and_then(|v| v.as_str()) == Some(prov))
-            .or_else(|| endpoints.iter().find(|e| provider_matches_override(e, prov)))?;
+            .or_else(|| {
+                endpoints
+                    .iter()
+                    .find(|e| provider_matches_override(e, prov))
+            })?;
         return Some((ep, None));
     }
 
@@ -736,7 +758,10 @@ fn resolve_from_registry<'a>(
         }
     }
 
-    let enabled: Vec<&Value> = endpoints.iter().filter(|e| is_endpoint_enabled(e)).collect();
+    let enabled: Vec<&Value> = endpoints
+        .iter()
+        .filter(|e| is_endpoint_enabled(e))
+        .collect();
     let pool_source = if enabled.is_empty() {
         endpoints.iter().collect::<Vec<&Value>>()
     } else {
@@ -751,7 +776,10 @@ fn resolve_from_registry<'a>(
     // 2. Selection (pinned target, or auto routing scope/pool)
     if let Some(sel) = reg.get("selection").and_then(|v| v.as_object()) {
         if let Some(pinned) = sel.get("pinned").and_then(|v| v.as_object()) {
-            let pin_ep = pinned.get("endpointId").and_then(|v| v.as_str()).unwrap_or("");
+            let pin_ep = pinned
+                .get("endpointId")
+                .and_then(|v| v.as_str())
+                .unwrap_or("");
             let pin_model = pinned
                 .get("modelId")
                 .and_then(|v| v.as_str())
@@ -788,10 +816,8 @@ fn resolve_from_registry<'a>(
                     }
                     "pool" => {
                         let pool_id = scope.get("poolId").and_then(|v| v.as_str()).unwrap_or("");
-                        if let Some(pool) = reg
-                            .get("pools")
-                            .and_then(|p| p.as_array())
-                            .and_then(|arr| {
+                        if let Some(pool) =
+                            reg.get("pools").and_then(|p| p.as_array()).and_then(|arr| {
                                 arr.iter().find(|p| {
                                     p.get("id").and_then(|v| v.as_str()) == Some(pool_id)
                                         || p.get("name").and_then(|v| v.as_str()) == Some(pool_id)
@@ -818,11 +844,14 @@ fn resolve_from_registry<'a>(
                                 .copied()
                                 .filter(|e| {
                                     let id = e.get("id").and_then(|v| v.as_str()).unwrap_or("");
-                                    let prov = e.get("provider").and_then(|v| v.as_str()).unwrap_or("");
-                                    pool_ids.contains(&id) && (allow_cloud || !is_cloud_provider_str(prov))
+                                    let prov =
+                                        e.get("provider").and_then(|v| v.as_str()).unwrap_or("");
+                                    pool_ids.contains(&id)
+                                        && (allow_cloud || !is_cloud_provider_str(prov))
                                 })
                                 .collect();
-                            if let Some(picked) = pick_from_candidates(&candidates, reg, task, pref) {
+                            if let Some(picked) = pick_from_candidates(&candidates, reg, task, pref)
+                            {
                                 return Some(picked);
                             }
                         }
@@ -840,7 +869,8 @@ fn resolve_from_registry<'a>(
                                 allow_cloud || !is_cloud_provider_str(prov)
                             })
                             .collect();
-                        if let Some(picked) = pick_from_candidates(&candidates, reg, task, sel_pref) {
+                        if let Some(picked) = pick_from_candidates(&candidates, reg, task, sel_pref)
+                        {
                             return Some(picked);
                         }
                     }
@@ -907,9 +937,7 @@ pub fn resolve_endpoint_with_workspace(
         .or(env_provider.as_deref())
         .map(str::to_string);
     let eff_base_override = base_url_override.or(env_url.as_deref());
-    let mut eff_model_override = model_override
-        .or(env_model.as_deref())
-        .map(str::to_string);
+    let mut eff_model_override = model_override.or(env_model.as_deref()).map(str::to_string);
 
     let reg = read_providers_document().unwrap_or_else(|_| serde_json::json!({}));
     let endpoints = reg
@@ -1139,8 +1167,7 @@ pub fn list_configured_models() -> Vec<ConfiguredModel> {
             continue;
         }
         for m in models {
-            let Some(model_id) = m.get("id").and_then(|v| v.as_str()).or_else(|| m.as_str())
-            else {
+            let Some(model_id) = m.get("id").and_then(|v| v.as_str()).or_else(|| m.as_str()) else {
                 continue;
             };
             out.push(ConfiguredModel {
@@ -1172,17 +1199,17 @@ pub fn switch_endpoint_model(current: &LlmEndpoint, target: &str) -> Result<LlmE
         if !right_t.is_empty() {
             // 1. Explicit configured endpoint id/name prefix (supports `ep_1/meta-llama/Llama-3`).
             let reg = read_providers_document().unwrap_or_else(|_| serde_json::json!({}));
-            let is_configured_ep = reg
-                .get("endpoints")
-                .and_then(|v| v.as_array())
-                .is_some_and(|eps| {
-                    eps.iter().any(|e| {
-                        e.get("id").and_then(|v| v.as_str()) == Some(left_t)
-                            || e.get("name")
-                                .and_then(|v| v.as_str())
-                                .is_some_and(|n| n.eq_ignore_ascii_case(left_t))
-                    })
-                });
+            let is_configured_ep =
+                reg.get("endpoints")
+                    .and_then(|v| v.as_array())
+                    .is_some_and(|eps| {
+                        eps.iter().any(|e| {
+                            e.get("id").and_then(|v| v.as_str()) == Some(left_t)
+                                || e.get("name")
+                                    .and_then(|v| v.as_str())
+                                    .is_some_and(|n| n.eq_ignore_ascii_case(left_t))
+                        })
+                    });
             if is_configured_ep {
                 return resolve_endpoint_with_overrides(Some(left_t), Some(right_t), None, None);
             }
@@ -1232,7 +1259,8 @@ mod tests {
 
     #[test]
     fn capability_detection_identifies_providers_and_overrides() {
-        let claude = detect_capabilities(ProviderKind::Anthropic, "claude-3-7-sonnet-20250219", None);
+        let claude =
+            detect_capabilities(ProviderKind::Anthropic, "claude-3-7-sonnet-20250219", None);
         assert_eq!(claude.context_window, 200_000);
         assert!(claude.supports_tools);
         assert!(claude.supports_reasoning);
@@ -1295,13 +1323,19 @@ mod tests {
         let show_model_info_only = serde_json::json!({
             "model_info": { "llama.context_length": 32768 }
         });
-        assert_eq!(parse_ollama_show_context(&show_model_info_only), Some(32_768));
+        assert_eq!(
+            parse_ollama_show_context(&show_model_info_only),
+            Some(32_768)
+        );
 
         let oai_models = serde_json::json!({
             "data": [
                 { "id": "qwen-9b", "max_model_len": 24576 }
             ]
         });
-        assert_eq!(parse_openai_models_context(&oai_models, "qwen-9b"), Some(24_576));
+        assert_eq!(
+            parse_openai_models_context(&oai_models, "qwen-9b"),
+            Some(24_576)
+        );
     }
 }

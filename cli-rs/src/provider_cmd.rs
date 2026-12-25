@@ -52,36 +52,37 @@ fn split_flags_and_positionals(argv: &[String]) -> Result<(Vec<String>, Provider
         } else {
             (arg, None)
         };
-        let take_val = |i: &mut usize, inline: Option<String>, flag: &str| -> Result<String, String> {
-            if let Some(v) = inline {
-                return Ok(v);
-            }
-            let Some(next) = argv.get(*i + 1) else {
-                return Err(format!("missing value for {flag}"));
+        let take_val =
+            |i: &mut usize, inline: Option<String>, flag: &str| -> Result<String, String> {
+                if let Some(v) = inline {
+                    return Ok(v);
+                }
+                let Some(next) = argv.get(*i + 1) else {
+                    return Err(format!("missing value for {flag}"));
+                };
+                if next.starts_with('-') {
+                    return Err(format!(
+                        "missing value for {flag}: \"{next}\" looks like a flag"
+                    ));
+                }
+                *i += 1;
+                Ok(next.clone())
             };
-            if next.starts_with('-') {
-                return Err(format!(
-                    "missing value for {flag}: \"{next}\" looks like a flag"
-                ));
-            }
-            *i += 1;
-            Ok(next.clone())
-        };
         match name {
             "--provider" => flags.provider = Some(take_val(&mut i, inline, "--provider")?),
             "--name" => flags.name = Some(take_val(&mut i, inline, "--name")?),
             "--endpoint" => flags.endpoint = Some(take_val(&mut i, inline, "--endpoint")?),
             "--base-url" => flags.base_url = Some(take_val(&mut i, inline, "--base-url")?),
             "--model" => flags.model = Some(take_val(&mut i, inline, "--model")?),
-            "--add-model" => flags.add_models.push(take_val(&mut i, inline, "--add-model")?),
+            "--add-model" => flags
+                .add_models
+                .push(take_val(&mut i, inline, "--add-model")?),
             "--remove-model" => {
                 flags
                     .remove_models
                     .push(take_val(&mut i, inline, "--remove-model")?)
             }
-            "--api-key-env" => {
-                flags.api_key_env = Some(take_val(&mut i, inline, "--api-key-env")?)
-            }
+            "--api-key-env" => flags.api_key_env = Some(take_val(&mut i, inline, "--api-key-env")?),
             "--api-key" => flags.api_key = Some(take_val(&mut i, inline, "--api-key")?),
             "--preference" => {
                 let p = take_val(&mut i, inline, "--preference")?;
@@ -199,10 +200,7 @@ fn resolve_credential_secret(credential: &Value) -> Option<String> {
     }
 }
 
-pub fn store_secret_in_keyring_or_env_ref(
-    id: &str,
-    secret: &str,
-) -> (Value, Option<String>) {
+pub fn store_secret_in_keyring_or_env_ref(id: &str, secret: &str) -> (Value, Option<String>) {
     #[cfg(not(any(target_os = "linux", target_os = "macos")))]
     let _ = secret;
     #[cfg(target_os = "linux")]
@@ -384,7 +382,11 @@ pub fn classify_discovered_model(provider: &str, model_id: &str) -> Value {
     } else {
         "no"
     };
-    let images = if caps.supports_vision { "yes" } else { "unknown" };
+    let images = if caps.supports_vision {
+        "yes"
+    } else {
+        "unknown"
+    };
     json!({
         "id": model_id,
         "contextWindow": caps.context_window,
@@ -606,7 +608,11 @@ fn run_provider_add(argv: &[String]) -> (i32, String, String) {
     }
 
     let mut warnings = String::new();
-    let credential = if let Some(env) = flags.api_key_env.as_deref().filter(|s| !s.trim().is_empty()) {
+    let credential = if let Some(env) = flags
+        .api_key_env
+        .as_deref()
+        .filter(|s| !s.trim().is_empty())
+    {
         json!({ "kind": "env", "name": env.trim() })
     } else if let Some(secret) = flags.api_key.as_deref().filter(|s| !s.trim().is_empty()) {
         let (cred, warn) = store_secret_in_keyring_or_env_ref(&id, secret.trim());
@@ -624,7 +630,11 @@ fn run_provider_add(argv: &[String]) -> (i32, String, String) {
     }
     for m in &flags.add_models {
         let t = m.trim();
-        if !t.is_empty() && !models.iter().any(|x| x.get("id").and_then(|v| v.as_str()) == Some(t)) {
+        if !t.is_empty()
+            && !models
+                .iter()
+                .any(|x| x.get("id").and_then(|v| v.as_str()) == Some(t))
+        {
             models.push(classify_discovered_model(&provider, t));
         }
     }
@@ -776,7 +786,10 @@ fn run_provider_edit(argv: &[String]) -> (i32, String, String) {
             obj.insert("credential".into(), Value::Null);
         } else if let Some(ref env) = flags.api_key_env {
             if !env.trim().is_empty() {
-                obj.insert("credential".into(), json!({ "kind": "env", "name": env.trim() }));
+                obj.insert(
+                    "credential".into(),
+                    json!({ "kind": "env", "name": env.trim() }),
+                );
             }
         } else if let Some(ref secret) = flags.api_key {
             if !secret.trim().is_empty() {
@@ -1255,7 +1268,10 @@ fn run_provider_discover_args(argv: &[String]) -> (i32, String, String) {
 }
 
 fn discover_models_for_endpoint(ep: &Value) -> Result<Vec<Value>, String> {
-    let provider = ep.get("provider").and_then(|v| v.as_str()).unwrap_or("openai-compatible");
+    let provider = ep
+        .get("provider")
+        .and_then(|v| v.as_str())
+        .unwrap_or("openai-compatible");
     let norm_prov = normalize_provider(provider).unwrap_or("openai-compatible");
     let base_url = ep
         .get("baseUrl")
@@ -1272,8 +1288,8 @@ fn discover_models_for_endpoint(ep: &Value) -> Result<Vec<Value>, String> {
         .timeout(std::time::Duration::from_millis(REQUEST_TIMEOUT_MS))
         .build()
         .unwrap_or_else(|_| Client::new());
-    let (_, payload) = block_on(http_get_json_status(&client, &url, &headers))
-        .map_err(|(_, e)| e)?;
+    let (_, payload) =
+        block_on(http_get_json_status(&client, &url, &headers)).map_err(|(_, e)| e)?;
     let ids = match norm_prov {
         "ollama" => parse_ollama_tags(&payload),
         "gemini" => parse_gemini_models(&payload),
@@ -1424,10 +1440,7 @@ pub fn onboarding_url_candidates(raw: &str) -> Result<Vec<String>, String> {
     }
     let has_explicit_scheme = trimmed.contains("://")
         || (!trimmed.starts_with('[') && {
-            let authority = trimmed
-                .split(['/', '?', '#'])
-                .next()
-                .unwrap_or(trimmed);
+            let authority = trimmed.split(['/', '?', '#']).next().unwrap_or(trimmed);
             if let Some((_, after_colon)) = authority.split_once(':') {
                 after_colon.is_empty() || !after_colon.chars().all(|c| c.is_ascii_digit())
             } else {
@@ -1438,8 +1451,8 @@ pub fn onboarding_url_candidates(raw: &str) -> Result<Vec<String>, String> {
         vec![trimmed.to_string()]
     } else {
         let http_candidate = format!("http://{trimmed}");
-        let probe = reqwest::Url::parse(&http_candidate)
-            .map_err(|_| "invalid endpoint URL".to_string())?;
+        let probe =
+            reqwest::Url::parse(&http_candidate).map_err(|_| "invalid endpoint URL".to_string())?;
         let probe_host = probe
             .host_str()
             .ok_or_else(|| "endpoint URL missing host".to_string())?
@@ -1783,7 +1796,10 @@ pub fn save_onboarded_endpoint(
                     );
                 }
             }
-            (best_chat_model.clone(), format!("Auto (best: {best_chat_model})"))
+            (
+                best_chat_model.clone(),
+                format!("Auto (best: {best_chat_model})"),
+            )
         }
         Some(model_id) => {
             if let Some(assign) = doc.get_mut("assignments").and_then(|v| v.as_object_mut()) {
@@ -1846,10 +1862,11 @@ pub fn onboard_endpoint_flow(
             .filter(|s| !s.trim().is_empty())
     });
 
-    let (base_url, mut probe) = match probe_onboarding_url(url, explicit_provider, initial_secret.as_deref()) {
-        Ok(res) => res,
-        Err(e) => return (2, String::new(), format!("champ: {e}\n")),
-    };
+    let (base_url, mut probe) =
+        match probe_onboarding_url(url, explicit_provider, initial_secret.as_deref()) {
+            Ok(res) => res,
+            Err(e) => return (2, String::new(), format!("champ: {e}\n")),
+        };
     let mut warnings = String::new();
 
     if probe.auth_required && initial_secret.is_none() {
@@ -2825,10 +2842,7 @@ mod tests {
             .and_then(|a| a.first())
             .unwrap();
         assert_eq!(ep.get("id").and_then(|v| v.as_str()), Some("ep_test"));
-        assert_eq!(
-            ep.get("provider").and_then(|v| v.as_str()),
-            Some("ollama")
-        );
+        assert_eq!(ep.get("provider").and_then(|v| v.as_str()), Some("ollama"));
 
         let (code, list_out, _) = run_provider_list();
         assert_eq!(code, 0);
@@ -2843,10 +2857,8 @@ mod tests {
         let _guard = crate::security::TEST_ENV_LOCK
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-        let home = std::env::temp_dir().join(format!(
-            "champ-rs-provider-list-{}",
-            std::process::id()
-        ));
+        let home =
+            std::env::temp_dir().join(format!("champ-rs-provider-list-{}", std::process::id()));
         let _ = fs::remove_dir_all(&home);
         fs::create_dir_all(home.join(".champ")).unwrap();
         let _restore = EnvVarsRestore {
@@ -2899,7 +2911,9 @@ mod tests {
         assert!(validate_onboarding_url("http://192.168.1.50:11434").is_ok());
         assert!(validate_onboarding_url("http://staging-llm.example.com:8000").is_ok());
         assert!(validate_onboarding_url("https://api.openai.com/v1").is_ok());
-        assert!(is_plain_http_public_url("http://staging-llm.example.com:8000"));
+        assert!(is_plain_http_public_url(
+            "http://staging-llm.example.com:8000"
+        ));
         assert!(!is_plain_http_public_url("http://127.0.0.1:11434"));
         assert!(!is_plain_http_public_url("http://gpu-box:11434"));
         assert!(!is_plain_http_public_url("http://100.64.1.10:11434"));
@@ -2934,7 +2948,10 @@ mod tests {
         );
         assert_eq!(
             onboarding_url_candidates("ollama.prod.svc:11434").unwrap(),
-            vec!["http://ollama.prod.svc:11434", "https://ollama.prod.svc:11434"]
+            vec![
+                "http://ollama.prod.svc:11434",
+                "https://ollama.prod.svc:11434"
+            ]
         );
         assert_eq!(
             onboarding_url_candidates("192.168.1.50:443/v1").unwrap(),
@@ -2942,7 +2959,10 @@ mod tests {
         );
         assert_eq!(
             onboarding_url_candidates("192.168.1.50:8443/v1").unwrap(),
-            vec!["https://192.168.1.50:8443/v1", "http://192.168.1.50:8443/v1"]
+            vec![
+                "https://192.168.1.50:8443/v1",
+                "http://192.168.1.50:8443/v1"
+            ]
         );
         assert_eq!(
             onboarding_url_candidates("api.openai.com/v1").unwrap(),
@@ -2992,10 +3012,8 @@ mod tests {
         let _guard = crate::security::TEST_ENV_LOCK
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-        let home = std::env::temp_dir().join(format!(
-            "champ-rs-provider-rotate-{}",
-            std::process::id()
-        ));
+        let home =
+            std::env::temp_dir().join(format!("champ-rs-provider-rotate-{}", std::process::id()));
         let _ = fs::remove_dir_all(&home);
         fs::create_dir_all(home.join(".champ")).unwrap();
         let _restore = EnvVarsRestore {

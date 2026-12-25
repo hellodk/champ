@@ -1,6 +1,6 @@
 pub mod agent;
-pub mod args;
 pub mod allowlist;
+pub mod args;
 pub mod audit_bundle;
 pub mod audit_log;
 pub mod board_cmd;
@@ -24,9 +24,9 @@ pub mod plugins;
 pub mod policy_cmd;
 pub mod provider_cmd;
 pub mod providers;
+pub mod release_signing;
 pub mod remote_ssh;
 pub mod review_cmd;
-pub mod release_signing;
 pub mod routing_cmd;
 pub mod routing_state;
 pub mod rpc;
@@ -41,11 +41,11 @@ pub mod smart_router;
 pub mod storage;
 pub mod team_cmd;
 pub mod team_runner;
-pub mod update_cmd;
 #[cfg(feature = "tui")]
 pub mod tui;
 #[cfg(feature = "tui")]
 pub mod tui_app;
+pub mod update_cmd;
 
 pub const USAGE: &str = r#"champ — headless Champ agent CLI
 

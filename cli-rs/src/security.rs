@@ -251,7 +251,10 @@ fn check_no_symlink_components_under(root: &Path, dest: &Path) -> Result<(), Str
     if root.file_name().and_then(|n| n.to_str()) == Some(".champ") {
         if let Ok(meta) = fs::symlink_metadata(root) {
             if meta.file_type().is_symlink() {
-                return Err(format!("refusing to write through symlink: {}", root.display()));
+                return Err(format!(
+                    "refusing to write through symlink: {}",
+                    root.display()
+                ));
             }
         }
     }
@@ -266,7 +269,10 @@ fn check_no_symlink_components_under(root: &Path, dest: &Path) -> Result<(), Str
         cur.push(comp);
         if let Ok(meta) = fs::symlink_metadata(&cur) {
             if meta.file_type().is_symlink() {
-                return Err(format!("refusing to write through symlink: {}", cur.display()));
+                return Err(format!(
+                    "refusing to write through symlink: {}",
+                    cur.display()
+                ));
             }
         }
     }
@@ -290,7 +296,10 @@ fn check_champ_ancestors_no_symlink(dest: &Path) -> Result<(), String> {
         for p in walk.into_iter().rev() {
             if let Ok(meta) = fs::symlink_metadata(p) {
                 if meta.file_type().is_symlink() {
-                    return Err(format!("refusing to write through symlink: {}", p.display()));
+                    return Err(format!(
+                        "refusing to write through symlink: {}",
+                        p.display()
+                    ));
                 }
             }
         }
@@ -322,18 +331,22 @@ pub fn write_atomic_secure(dest: &Path, data: &[u8], secret: bool) -> Result<(),
     let _ = secret;
     if let Ok(meta) = fs::symlink_metadata(dest) {
         if meta.file_type().is_symlink() {
-            return Err(format!("refusing to write through symlink: {}", dest.display()));
+            return Err(format!(
+                "refusing to write through symlink: {}",
+                dest.display()
+            ));
         }
     }
     check_champ_ancestors_no_symlink(dest)?;
     if let Some(parent) = dest.parent() {
         fs::create_dir_all(parent).map_err(|e| e.to_string())?;
     }
-    let fname = dest
-        .file_name()
-        .and_then(|s| s.to_str())
-        .unwrap_or("file");
-    let tmp = dest.with_file_name(format!(".{fname}.tmp-{}-{}", std::process::id(), random_hex(8)));
+    let fname = dest.file_name().and_then(|s| s.to_str()).unwrap_or("file");
+    let tmp = dest.with_file_name(format!(
+        ".{fname}.tmp-{}-{}",
+        std::process::id(),
+        random_hex(8)
+    ));
 
     let mut opts = OpenOptions::new();
     opts.write(true).create_new(true);
@@ -368,15 +381,15 @@ fn check_all_ancestors_no_symlink(dest: &Path) -> Result<(), String> {
         .map(PathBuf::from);
     let mut cur = Some(dest);
     while let Some(p) = cur {
-        if p == stop_temp.as_path()
-            || stop_home.as_deref() == Some(p)
-            || p.parent().is_none()
-        {
+        if p == stop_temp.as_path() || stop_home.as_deref() == Some(p) || p.parent().is_none() {
             break;
         }
         if let Ok(meta) = fs::symlink_metadata(p) {
             if meta.file_type().is_symlink() {
-                return Err(format!("refusing to write through symlink: {}", p.display()));
+                return Err(format!(
+                    "refusing to write through symlink: {}",
+                    p.display()
+                ));
             }
         }
         cur = p.parent();
