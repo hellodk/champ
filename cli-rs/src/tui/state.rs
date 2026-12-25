@@ -1427,13 +1427,7 @@ impl TuiState {
         if term_width < 100 {
             return false;
         }
-        if let Some(pinned) = self.rail_pinned_override {
-            return pinned;
-        }
-        self.ssh_info.is_some()
-            || !self.changed_files.is_empty()
-            || !self.plan_items.is_empty()
-            || self.active_job_count() > 0
+        self.rail_pinned_override.unwrap_or(true)
     }
 
     pub fn plan_done_count(&self) -> usize {

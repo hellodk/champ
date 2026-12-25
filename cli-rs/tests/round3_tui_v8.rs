@@ -142,13 +142,19 @@ fn adaptive_cockpit_rail_overlay_attention_and_inspector() {
     let (tx, _rx) = mpsc::channel::<WorkerCmd>();
     let abort = Arc::new(AtomicBool::new(false));
 
-    // Idle healthy local state hides Context Rail at 120x36
-    assert!(!st.should_show_context_rail(120));
+    // Wide terminals (>= 100 cols) keep Context Rail visible by default unless hidden with Ctrl+B
+    assert!(st.should_show_context_rail(120));
     let mut term = Terminal::new(TestBackend::new(120, 36)).unwrap();
+    term.draw(|f| draw_ui(f, &mut st)).unwrap();
+    assert!(buffer_text(&term).contains("CONTEXT"));
+
+    // Explicit toggle hides the Context Rail at 120x36
+    st.toggle_context_rail();
+    assert!(!st.should_show_context_rail(120));
     term.draw(|f| draw_ui(f, &mut st)).unwrap();
     assert!(!buffer_text(&term).contains("CONTEXT"));
 
-    // Attention strip appears at rest when attention_reason is set
+    // Attention strip appears when attention_reason is set and rail is hidden
     st.attention_reason = Some("Endpoint unreachable".into());
     term.draw(|f| draw_ui(f, &mut st)).unwrap();
     let att_text = buffer_text(&term);
@@ -156,6 +162,7 @@ fn adaptive_cockpit_rail_overlay_attention_and_inspector() {
     assert!(att_text.contains("[^B Context]"));
     assert!(att_text.contains("[/doctor]"));
     st.attention_reason = None;
+    st.rail_pinned_override = None;
 
     // Adding plan items auto-surfaces Context Rail at >= 100 cols
     st.plan_items.push(TodoItem {
