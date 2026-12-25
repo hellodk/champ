@@ -199,11 +199,11 @@ Production UX milestone #364 closed; **line-count and manual QA debt remains**.
 | Step | Action |
 |------|--------|
 | E.1 | Bundle platform `champ` binary in VSIX (existing release triples); health-check on activation — **in progress:** `stage-vsix-champ-binaries.sh`, `bin/champ-<triple>` in release VSIX, `resolve-champ-binary.ts` + `probeChampBinary` |
-| E.2 | Replace in-process TS agent loop with RPC client (`src/agent/` → thin adapter); retain fallback behind setting until MR-2 exit — **started:** `RpcAgentAdapter` behind `champ.experimental.rustAgent` |
-| E.3 | Route index rebuild / heavy tool execution through Rust where duplicated today (`src/indexing/` mutate paths) — **MR-3** — **started:** `native-index.ts` + `champ.indexWorkspace` / auto-index |
-| E.4 | LOC budget on `src/ui/chat-view-provider.ts` + agent glue; delete dead TS paths when RPC default — **MR-4** |
+| E.2 | Replace in-process TS agent loop with RPC client (`src/agent/` → thin adapter); legacy TS loop opt-in via `champ.experimental.rustAgent: false` — **shipped (default on):** `RpcAgentAdapter` ([#619](https://github.com/hellodk/champ/pull/619)) |
+| E.3 | Route index rebuild / heavy tool execution through Rust where duplicated today — **MR-3 done:** [#617](https://github.com/hellodk/champ/pull/617) (`native-index.ts`, Rust LSP/MCP when `rustAgent` owns RPC) |
+| E.4 | LOC budget on `src/ui/chat-view-provider.ts` + agent glue; delete dead TS paths when RPC default — **MR-4** (`mr4-loc-budget.test.ts`) |
 
-**Decision gate:** Do not flip RPC default until joint review checklist in [DECISION_MAXIMUM_RUST.md](DECISION_MAXIMUM_RUST.md) §7 is **Accepted**.
+**Decision gate:** Joint review checklist in [DECISION_MAXIMUM_RUST.md](DECISION_MAXIMUM_RUST.md) §7 — **Accepted**; MR-2 default-on shipped after W-VERIFY V.1.
 
 ---
 
@@ -245,7 +245,7 @@ Production UX milestone #364 closed; **line-count and manual QA debt remains**.
 | 4 | [#526](https://github.com/hellodk/champ/issues/526) — Ratatui chat + approvals P0 | W-RAT T.2–T.3 | **Closed** — W-VERIFY V.1 automated gate ([sign-off](W-VERIFY_V1_ENGINEER_SIGNOFF_2026-12-25.md)) |
 | 5 | #526 — Ratatui sessions + models | W-RAT T.4 | **Closed** — `worker-sessions-v1.json` + `worker-models-v1.json` in shared fixture harness |
 | 6 | #524 — README comparison + quickstart + tests | W-DOCS · [#528](https://github.com/hellodk/champ/issues/528) | **Merged** |
-| 7 | [#526](https://github.com/hellodk/champ/issues/526) / W-WV — `main.js` shrink + provider extraction | W-WV W.1 (W.2 done) | **Open** — `main.js` &lt;1500 lines (V.3); `chat-view-provider.ts` ~1528 + `webview-message-router.ts` |
+| 7 | W-WV — `main.js` shrink + provider extraction | W-WV W.1–W.3 | **Done** — [#592](https://github.com/hellodk/champ/pull/592); `main.js` ~374 lines; MR-4 / [#600](https://github.com/hellodk/champ/issues/600) for `main.js` retirement |
 | 8 | W-VERIFY V.1 manual QA sign-off | W-VERIFY | **Done** — automated gate [2026-12-25](W-VERIFY_V1_ENGINEER_SIGNOFF_2026-12-25.md); live session script optional |
 | 9 | `v2.23.x` — deprecation warnings | W-NPM Phase A | **Partial** — `postinstall` + `install.sh` notices shipped in v2.22.x; CHANGELOG sweep in v2.23 PR |
 | 10 | [#525](https://github.com/hellodk/champ/issues/525) — remove `ts_delegate`, Ink, npm CLI (`v3.0`) | W-INK + W-NPM Phase B | **Planned** |
@@ -305,7 +305,7 @@ Production UX milestone issues (#336–#341, …) remain separate — use `scrip
 ## 14. Definition of done (program level)
 
 - [ ] **G1:** No published user path requires `node`, `champ-ts`, or Ink (closes with [#525](https://github.com/hellodk/champ/issues/525)).
-- [ ] **G2:** Single default TUI (Ratatui), webview shell thinned, CLI↔IDE documented — **partial:** #524 landed budget gate, `USER_GUIDE` matrix, zero-delegate gates, LSP fixes; [#526](https://github.com/hellodk/champ/issues/526) + W-VERIFY V.1 remain.
-- [ ] **G4:** Maximum Rust — extension chat uses bundled `champ` RPC by default; TS duplicate agent loop retired — **proposed:** [DECISION_MAXIMUM_RUST.md](DECISION_MAXIMUM_RUST.md) accepted + MR-2…MR-4 shipped.
+- [x] **G2:** Single default TUI (Ratatui), webview shell thinned, CLI↔IDE documented — #524 + W-WV W.1–W.3 + [#526](https://github.com/hellodk/champ/issues/526) closed (W-VERIFY V.1).
+- [ ] **G4:** Maximum Rust — extension chat uses bundled `champ` RPC by default; TS duplicate agent loop retired — **partial:** MR-2/MR-3 shipped; **MR-4** glue shrink + optional TS loop removal ([#337](https://github.com/hellodk/champ/issues/337)).
 - [x] **G3:** README is the single entrypoint with honest category comparison and v3 migration notes ([#528](https://github.com/hellodk/champ/issues/528) / #524).
 - [x] [DEPRECATE_TS_CLI.md](../DEPRECATE_TS_CLI.md) points here for Phase 5+; [IMPLEMENTATION_PLAN.md](../IMPLEMENTATION_PLAN.md) §4 records epic + workstream status.
