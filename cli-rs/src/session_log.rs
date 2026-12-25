@@ -606,9 +606,13 @@ mod tests {
         ));
         std::fs::create_dir_all(&ws).unwrap();
 
+        let ws_root = ws.canonicalize().expect("workspace canonicalize");
         assert_eq!(
             checkpoints_file(&ws, "s-local").unwrap(),
-            ws.join(".champ/checkpoints/s-local.json")
+            ws_root
+                .join(".champ")
+                .join("checkpoints")
+                .join("s-local.json")
         );
         let _ = std::fs::remove_dir_all(&ws);
     }
