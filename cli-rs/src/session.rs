@@ -59,7 +59,7 @@ fn validated_sessions_dir(workspace: &Path) -> Result<Option<PathBuf>, String> {
                     path.display()
                 ))
             }
-            Ok(metadata) if !metadata.file_type().is_dir() => {
+            Ok(metadata) if metadata.file_type().is_symlink() || !metadata.file_type().is_dir() => {
                 return Err(format!(
                     "session {label} path is not a real directory: {}",
                     path.display()
@@ -200,15 +200,13 @@ pub fn list_sessions(workspace: &Path) -> Result<Vec<SessionSummary>, String> {
         let Ok(metadata) = fs::symlink_metadata(&path) else {
             continue;
         };
-        if !metadata.file_type().is_file() {
+        if metadata.file_type().is_symlink() || !metadata.file_type().is_file() {
             continue;
         }
-        let raw = match crate::agent::contained_fs::ContainedPath::open_read(
-            &crate::remote_ssh::effective_local_state_dir(workspace),
-            &format!(".champ/sessions/{id}.jsonl"),
-        )
-        .and_then(|safe| safe.read_to_string())
-        {
+        if ensure_session_path_contained(workspace, id, &path).is_err() {
+            continue;
+        }
+        let raw = match read_validated_session_file(workspace, id, &path) {
             Ok(s) => s,
             Err(_) => continue,
         };
@@ -273,12 +271,26 @@ pub fn discover_sessions_bounded(
         }
 
         let metadata = match fs::symlink_metadata(&path) {
-            Ok(metadata) if metadata.file_type().is_file() => metadata,
+            Ok(metadata) if metadata.file_type().is_file() && !metadata.file_type().is_symlink() => {
+                metadata
+            }
             _ => {
                 discovery.invalid_entries += 1;
                 continue;
             }
         };
+        let Some(id) = path
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .filter(|id| is_valid_session_id(id))
+        else {
+            discovery.invalid_entries += 1;
+            continue;
+        };
+        if ensure_session_path_contained(workspace, id, &path).is_err() {
+            discovery.invalid_entries += 1;
+            continue;
+        }
         let file_bytes = metadata.len();
         if file_bytes > budget.max_entry_bytes {
             discovery.oversized_entries += 1;
@@ -321,12 +333,12 @@ pub fn discover_sessions_bounded(
             }
         };
         let parsed = parse_log(&raw);
-        let Some(id) = parsed.id.filter(|id| is_valid_session_id(id)) else {
+        let Some(header_id) = parsed.id.filter(|header_id| is_valid_session_id(header_id)) else {
             discovery.invalid_entries += 1;
             continue;
         };
         discovery.sessions.push(SessionSummary {
-            id,
+            id: header_id,
             model: parsed.model,
             messages: parsed.messages,
             checkpoints: parsed.checkpoints,
@@ -589,40 +601,91 @@ fn resolve_session_path(workspace: &Path, session_id: &str) -> Result<Option<Pat
     }
 }
 
-fn read_validated_session_file(
+fn ensure_session_path_contained(
     workspace: &Path,
     session_id: &str,
     path: &Path,
-) -> Result<String, String> {
+) -> Result<PathBuf, String> {
     if !is_valid_session_id(session_id) {
         return Err(format!("invalid session id: {session_id}"));
     }
     let dir = validated_sessions_dir(workspace)?
         .ok_or_else(|| "session directory does not exist".to_string())?;
     let filename_id = path.file_stem().and_then(|s| s.to_str());
-    if path.parent() != Some(dir.as_path())
-        || path.extension().and_then(|s| s.to_str()) != Some("jsonl")
-        || filename_id != Some(session_id)
+    if path.extension().and_then(|s| s.to_str()) != Some("jsonl") || filename_id != Some(session_id)
     {
         return Err(format!(
             "session path does not match session id: {}",
             path.display()
         ));
     }
-    let metadata = fs::symlink_metadata(path)
+    let Some(parent) = path.parent() else {
+        return Err(format!(
+            "session path does not match session id: {}",
+            path.display()
+        ));
+    };
+    let parent_meta = fs::symlink_metadata(parent)
+        .map_err(|e| format!("failed to inspect session parent {}: {e}", parent.display()))?;
+    if parent_meta.file_type().is_symlink() || !parent_meta.file_type().is_dir() {
+        return Err(format!(
+            "session path does not match session id: {}",
+            path.display()
+        ));
+    }
+    let parent_canon = fs::canonicalize(parent)
+        .map_err(|e| format!("failed to resolve session parent {}: {e}", parent.display()))?;
+    let sessions_canon = fs::canonicalize(&dir)
+        .map_err(|e| format!("failed to resolve sessions directory {}: {e}", dir.display()))?;
+    if parent_canon != sessions_canon {
+        return Err(format!(
+            "session path does not match session id: {}",
+            path.display()
+        ));
+    }
+    let meta = fs::symlink_metadata(path)
         .map_err(|e| format!("failed to inspect {}: {e}", path.display()))?;
-    if !metadata.file_type().is_file() {
+    if meta.file_type().is_symlink() || !meta.file_type().is_file() {
         return Err(format!(
             "session path is not a regular file: {}",
             path.display()
         ));
     }
+    let workspace_canon = fs::canonicalize(crate::remote_ssh::effective_local_state_dir(workspace))
+        .map_err(|e| format!("failed to resolve workspace {}: {e}", workspace.display()))?;
+    let path_canon = fs::canonicalize(path)
+        .map_err(|e| format!("failed to resolve session path {}: {e}", path.display()))?;
+    if !path_canon.starts_with(&workspace_canon) {
+        return Err(format!(
+            "session path escapes workspace: {}",
+            path.display()
+        ));
+    }
+    if !path_canon.starts_with(&sessions_canon) {
+        return Err(format!(
+            "session path escapes sessions directory: {}",
+            path.display()
+        ));
+    }
+    Ok(path_canon)
+}
+
+fn read_validated_session_file(
+    workspace: &Path,
+    session_id: &str,
+    path: &Path,
+) -> Result<String, String> {
+    let _ = ensure_session_path_contained(workspace, session_id, path)?;
+    #[cfg(unix)]
     let raw = crate::agent::contained_fs::ContainedPath::open_read(
         &crate::remote_ssh::effective_local_state_dir(workspace),
         &format!(".champ/sessions/{session_id}.jsonl"),
     )
     .and_then(|safe| safe.read_to_string())
     .map_err(|e| format!("failed to read {}: {e}", path.display()))?;
+    #[cfg(not(unix))]
+    let raw =
+        fs::read_to_string(path).map_err(|e| format!("failed to read {}: {e}", path.display()))?;
     let header_id = parse_log(&raw).id;
     if header_id.as_deref() != Some(session_id) {
         return Err(format!(
@@ -820,6 +883,9 @@ pub fn sessions_report(workspace: &Path) -> Result<String, String> {
 }
 
 pub fn export_session(workspace: &Path, session_id: &str, redact: bool) -> Result<String, String> {
+    if !is_valid_session_id(session_id) {
+        return Err(format!("invalid session id: {session_id}"));
+    }
     let path = resolve_session_path(workspace, session_id)?
         .ok_or_else(|| format!("session not found: {session_id}"))?;
     let raw = read_validated_session_file(workspace, session_id, &path)?;
@@ -910,8 +976,27 @@ pub fn import_session_file(
         "messages": messages_val,
     });
     let body = format!("{header}\n{record}\n");
-    let dest = sessions_dir(workspace).join(format!("{candidate_id}.jsonl"));
+    let dir = match validated_sessions_dir(workspace)? {
+        Some(d) => d,
+        None => {
+            let d = sessions_dir(workspace);
+            fs::create_dir_all(&d).map_err(|e| format!("failed to create {}: {e}", d.display()))?;
+            validated_sessions_dir(workspace)?
+                .ok_or_else(|| format!("failed to resolve {}", d.display()))?
+        }
+    };
+    let dest = dir.join(format!("{candidate_id}.jsonl"));
+    if let Ok(meta) = fs::symlink_metadata(&dest) {
+        if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+            return Err(format!(
+                "session path is not a regular file: {}",
+                dest.display()
+            ));
+        }
+    }
     crate::security::write_atomic_secure(&dest, body.as_bytes(), true)?;
+    // Re-validate containment after write (atomic rename may have replaced target).
+    let _ = ensure_session_path_contained(workspace, &candidate_id, &dest)?;
     Ok(candidate_id)
 }
 
@@ -1093,7 +1178,10 @@ mod tests {
         let sessions = list_sessions(&ws).unwrap();
         assert_eq!(sessions.len(), 1);
         assert_eq!(sessions[0].id, "beta");
-        assert_eq!(sessions[0].path, dir.join("beta.jsonl"));
+        assert_eq!(
+            fs::canonicalize(&sessions[0].path).unwrap(),
+            fs::canonicalize(dir.join("beta.jsonl")).unwrap()
+        );
         assert_eq!(
             load_session_messages(&ws, &sessions[0].id).unwrap()[0]["content"],
             "right file"

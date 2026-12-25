@@ -8,6 +8,7 @@
 use std::collections::{HashSet, VecDeque};
 
 const DEFAULT_IDENTICAL_FAILURE_LIMIT: usize = 3;
+const DEFAULT_INFRA_FAILURE_LIMIT: usize = 3;
 const DEFAULT_OSCILLATION_WINDOW: usize = 8;
 const DEFAULT_READ_ONLY_SPIN_LIMIT: usize = 64;
 const DEFAULT_STAGNANT_READ_LIMIT: usize = 6;
@@ -16,6 +17,7 @@ const DEFAULT_STAGNANT_READ_LIMIT: usize = 6;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum LoopGuardTrigger {
     RepeatedFailure { tool: String, count: usize },
+    RepeatedInfrastructureFailure { category: String, count: usize },
     OscillationCycle { tools: (String, String) },
     ReadOnlySpin { consecutive_reads: usize },
 }
@@ -26,6 +28,10 @@ impl LoopGuardTrigger {
             Self::RepeatedFailure { tool, count } => format!(
                 "Doom-loop guard triggered: tool '{tool}' failed {count} consecutive times with identical arguments. \
                  Stop repeating identical arguments, inspect the error, and try a different approach or explain the blocker."
+            ),
+            Self::RepeatedInfrastructureFailure { category, count } => format!(
+                "Loop guard triggered: hit the same environment/infrastructure failure ('{category}') {count} consecutive times across commands. \
+                 Stop probing the same unavailable resource, switch to a different strategy, or clearly report the environment constraint to the user."
             ),
             Self::OscillationCycle { tools: (a, b) } => format!(
                 "Loop guard triggered: detected repeating oscillation between '{a}' and '{b}' without progress. \
@@ -39,6 +45,33 @@ impl LoopGuardTrigger {
     }
 }
 
+/// Group recurring environment/infrastructure failures across different shell commands.
+pub fn classify_infrastructure_failure(output: &str) -> Option<&'static str> {
+    let lower = output.to_ascii_lowercase();
+    if lower.contains("docker.sock")
+        && (lower.contains("no such file or directory") || lower.contains("cannot access"))
+    {
+        return Some("docker_socket_missing");
+    }
+    if lower.contains("cannot connect to the docker daemon")
+        || lower.contains("failed to connect to the docker api")
+    {
+        return Some("docker_daemon_unreachable");
+    }
+    if lower.contains("temporary failure in name resolution")
+        || lower.contains("could not resolve host")
+    {
+        return Some("dns_resolution_failed");
+    }
+    if lower.contains("pipe-to-shell blocked") {
+        return Some("sandbox_blocked");
+    }
+    if lower.contains("command timed out after") {
+        return Some("command_timed_out");
+    }
+    None
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 struct CallSignature {
     tool: String,
@@ -49,10 +82,13 @@ struct CallSignature {
 #[derive(Debug, Clone)]
 pub struct LoopGuard {
     identical_failure_limit: usize,
+    infra_failure_limit: usize,
     read_only_spin_limit: usize,
     stagnant_read_limit: usize,
     last_failure: Option<CallSignature>,
     consecutive_failures: usize,
+    last_infra_failure: Option<&'static str>,
+    consecutive_infra_failures: usize,
     recent_calls: VecDeque<CallSignature>,
     seen_read_calls: HashSet<CallSignature>,
     stagnant_read_calls: usize,
@@ -72,10 +108,13 @@ impl LoopGuard {
     pub fn new(identical_failure_limit: usize, read_only_spin_limit: usize) -> Self {
         Self {
             identical_failure_limit: identical_failure_limit.max(2),
+            infra_failure_limit: DEFAULT_INFRA_FAILURE_LIMIT,
             read_only_spin_limit: read_only_spin_limit.max(4),
             stagnant_read_limit: DEFAULT_STAGNANT_READ_LIMIT,
             last_failure: None,
             consecutive_failures: 0,
+            last_infra_failure: None,
+            consecutive_infra_failures: 0,
             recent_calls: VecDeque::with_capacity(DEFAULT_OSCILLATION_WINDOW),
             seen_read_calls: HashSet::new(),
             stagnant_read_calls: 0,
@@ -91,6 +130,19 @@ impl LoopGuard {
         succeeded: bool,
         mutated_workspace: bool,
     ) -> Option<LoopGuardTrigger> {
+        self.record_call_with_output(tool, args_json, succeeded, mutated_workspace, "")
+    }
+
+    /// Record a completed tool call including its output text so repeated infrastructure
+    /// failures across different commands can be grouped and stopped.
+    pub fn record_call_with_output(
+        &mut self,
+        tool: &str,
+        args_json: &str,
+        succeeded: bool,
+        mutated_workspace: bool,
+        output: &str,
+    ) -> Option<LoopGuardTrigger> {
         let sig = CallSignature {
             tool: tool.to_string(),
             normalized_args: normalize_args(args_json),
@@ -105,10 +157,12 @@ impl LoopGuard {
             }
         }
 
-        // 1. Repeated identical failures.
+        // 1. Repeated identical failures and grouped infrastructure failures.
         if succeeded {
             self.last_failure = None;
             self.consecutive_failures = 0;
+            self.last_infra_failure = None;
+            self.consecutive_infra_failures = 0;
         } else {
             if self.last_failure.as_ref() == Some(&sig) {
                 self.consecutive_failures += 1;
@@ -124,6 +178,27 @@ impl LoopGuard {
                     tool: tool.to_string(),
                     count,
                 });
+            }
+
+            if let Some(category) = classify_infrastructure_failure(output) {
+                if self.last_infra_failure == Some(category) {
+                    self.consecutive_infra_failures += 1;
+                } else {
+                    self.last_infra_failure = Some(category);
+                    self.consecutive_infra_failures = 1;
+                }
+                if self.consecutive_infra_failures >= self.infra_failure_limit {
+                    let count = self.consecutive_infra_failures;
+                    self.last_infra_failure = None;
+                    self.consecutive_infra_failures = 0;
+                    return Some(LoopGuardTrigger::RepeatedInfrastructureFailure {
+                        category: category.to_string(),
+                        count,
+                    });
+                }
+            } else {
+                self.last_infra_failure = None;
+                self.consecutive_infra_failures = 0;
             }
         }
 
@@ -303,5 +378,73 @@ mod tests {
             trigger,
             Some(LoopGuardTrigger::ReadOnlySpin { .. })
         ));
+    }
+
+    #[test]
+    fn groups_repeated_infrastructure_failures_across_distinct_commands() {
+        let mut guard = LoopGuard::default();
+        assert!(guard
+            .record_call_with_output(
+                "run_terminal_cmd",
+                r#"{"command":"ls /var/run/docker.sock"}"#,
+                false,
+                false,
+                "ls: cannot access '/var/run/docker.sock': No such file or directory\nexit=2\n",
+            )
+            .is_none());
+        assert!(guard
+            .record_call_with_output(
+                "run_terminal_cmd",
+                r#"{"command":"ls /run/docker.sock"}"#,
+                false,
+                false,
+                "ls: cannot access '/run/docker.sock': No such file or directory\nexit=2\n",
+            )
+            .is_none());
+        let trigger = guard.record_call_with_output(
+            "run_terminal_cmd",
+            r#"{"command":"stat /run/docker.sock"}"#,
+            false,
+            false,
+            "stat: cannot access '/run/docker.sock': No such file or directory\nexit=1\n",
+        );
+        assert_eq!(
+            trigger,
+            Some(LoopGuardTrigger::RepeatedInfrastructureFailure {
+                category: "docker_socket_missing".into(),
+                count: 3,
+            })
+        );
+    }
+
+    #[test]
+    fn classifies_dns_and_daemon_failures() {
+        assert_eq!(
+            classify_infrastructure_failure(
+                "stderr:\nCannot connect to the Docker daemon at tcp://127.0.0.1:2375.\nexit=1\n"
+            ),
+            Some("docker_daemon_unreachable")
+        );
+        assert_eq!(
+            classify_infrastructure_failure(
+                "Error: <urlopen error [Errno -3] Temporary failure in name resolution>\nexit=1\n"
+            ),
+            Some("dns_resolution_failed")
+        );
+        assert_eq!(
+            classify_infrastructure_failure("unexpected exit code\nexit=6\n"),
+            None
+        );
+        assert_eq!(
+            classify_infrastructure_failure("error: pipe-to-shell blocked"),
+            Some("sandbox_blocked")
+        );
+        assert_eq!(
+            classify_infrastructure_failure(
+                "command timed out after 30s and its process group was terminated"
+            ),
+            Some("command_timed_out")
+        );
+        assert_eq!(classify_infrastructure_failure("all good\nexit=0\n"), None);
     }
 }

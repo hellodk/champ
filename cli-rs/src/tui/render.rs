@@ -13,7 +13,7 @@ use super::state::{
     format_model_display_name, job_rows, short_host_from_url, truncate_chars, EndpointHealthStatus,
     EndpointModalMode, ModelPickerRow, OverlayModal, TuiState,
 };
-use super::tool_cards::card_one_line;
+use super::tool_cards::card_one_line_with_max_width;
 
 /// Replace raw `\t` characters with space-padded columns so terminal tab-stop
 /// expansion can never push Ratatui modal borders out of alignment or leave
@@ -476,9 +476,10 @@ fn draw_ui_inner(f: &mut Frame, state: &mut TuiState) {
             let popup = centered_rect(if compact { 92 } else { 75 }, 50, area);
             f.render_widget(Clear, popup);
             let card = rec.to_card();
+            let card_max_width = (popup.width.saturating_sub(4) as usize).max(20);
             let body = format!(
                 "{}\n\nSummary: {}\n\nOutput:\n{}",
-                card_one_line(&card),
+                card_one_line_with_max_width(&card, card_max_width),
                 rec.args_summary,
                 rec.expanded_output()
             );

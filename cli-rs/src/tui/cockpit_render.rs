@@ -695,7 +695,7 @@ fn composer_top_render(state: &TuiState, compact: bool) -> ComposerTopRender {
         let max_ws = if diag_badge.is_some() { 14 } else { 22 };
         truncate_chars(&format!("{left_ws} | "), max_ws)
     } else if !state.queued_prompts.is_empty() {
-        format!("{} | ", truncate_chars(&left_ws, 24))
+        format!("{} | ", truncate_chars(&left_ws, 16))
     } else {
         format!("{left_ws} | ")
     };
@@ -703,7 +703,7 @@ fn composer_top_render(state: &TuiState, compact: bool) -> ComposerTopRender {
         let max_model = if diag_badge.is_some() { 14 } else { 18 };
         truncate_chars(&model_text, max_model)
     } else if !state.queued_prompts.is_empty() {
-        truncate_chars(&model_text, 20)
+        truncate_chars(&model_text, 16)
     } else {
         truncate_chars(&model_text, 38)
     };
