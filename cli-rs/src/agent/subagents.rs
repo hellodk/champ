@@ -25,6 +25,7 @@ pub struct SubagentRequest {
     pub role: String,
     pub task: String,
     pub read_only: bool,
+    pub permission_profile: crate::policy_cmd::PermissionProfile,
     pub max_iterations: u32,
     pub model: Option<String>,
     pub depth: u8,
@@ -118,6 +119,18 @@ pub fn run_subagent_with_lifecycle<'a>(
     auto_approve: bool,
     lifecycle: Arc<RuntimeLifecycle>,
 ) -> Pin<Box<dyn Future<Output = Result<SubagentOutcome, String>> + Send + 'a>> {
+    run_subagent_with_activity(workspace, parent_ep, req, parent_read_only, auto_approve, lifecycle, None)
+}
+
+pub fn run_subagent_with_activity<'a>(
+    workspace: &'a Path,
+    parent_ep: &'a LlmEndpoint,
+    req: SubagentRequest,
+    parent_read_only: bool,
+    auto_approve: bool,
+    lifecycle: Arc<RuntimeLifecycle>,
+    on_activity: Option<Box<dyn FnMut(String) + Send + 'static>>,
+) -> Pin<Box<dyn Future<Output = Result<SubagentOutcome, String>> + Send + 'a>> {
     Box::pin(async move {
         if req.depth >= MAX_SUBAGENT_DEPTH {
             lifecycle.close();
@@ -188,16 +201,25 @@ pub fn run_subagent_with_lifecycle<'a>(
             }
         };
 
-        let child_read_only = parent_read_only || req.read_only;
+        let child_read_only = parent_read_only || req.read_only || req.permission_profile.read_only();
+        let child_auto_approve = auto_approve && req.permission_profile.auto_approve();
         let system_prompt = format!(
             "You are a focused Champ subagent acting as '{}'. Complete the delegated task thoroughly using your tools and return a concise, factual summary of findings and changes.",
             req.role
         );
         let mut ctx =
-            AgentRuntimeContext::new(workspace, ep.clone(), child_read_only, auto_approve)
+            AgentRuntimeContext::new(workspace, ep.clone(), child_read_only, child_auto_approve)
                 .await
                 .with_subagent_depth(req.depth + 1)
                 .with_system_prompt(system_prompt);
+        // The resolved profile is a floor: a child cannot elevate a supervised/read-only parent.
+        ctx.permission_profile = if child_read_only {
+            crate::policy_cmd::PermissionProfile::ReadOnly
+        } else if child_auto_approve {
+            crate::policy_cmd::PermissionProfile::Autonomous
+        } else {
+            crate::policy_cmd::PermissionProfile::Supervised
+        };
         // Subagents intentionally isolate session_id from the parent.
         ctx.session_id = None;
         ctx.session_policy_rules = req.session_policy_rules;
@@ -207,6 +229,11 @@ pub fn run_subagent_with_lifecycle<'a>(
         let mut hooks = TurnHooks {
             abort: Some(turn.abort_flag()),
             cancel: Some(turn.cancel_handle()),
+            on_tool_start: on_activity.map(|mut callback| {
+                Box::new(move |_id: &str, name: &str, _args: &serde_json::Value| {
+                    callback(format!("Running {name}"));
+                }) as Box<dyn FnMut(&str, &str, &serde_json::Value) + Send>
+            }),
             ..TurnHooks::default()
         };
         let mut jsonl = None;
@@ -333,6 +360,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
     async fn run_subagent_fails_closed_when_user_policy_is_corrupt() {
         let _guard = crate::security::TEST_ENV_LOCK
             .lock()
@@ -365,6 +393,7 @@ mod tests {
                 role: "Reviewer".into(),
                 task: "check".into(),
                 read_only: true,
+                permission_profile: crate::policy_cmd::PermissionProfile::ReadOnly,
                 max_iterations: 2,
                 model: None,
                 depth: 0,
@@ -390,6 +419,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
     async fn subagent_inherits_parent_cancellation_and_isolates_session_and_shutdown() {
         let _guard = crate::security::TEST_ENV_LOCK
             .lock()
@@ -437,6 +467,7 @@ mod tests {
                 role: "Reviewer".into(),
                 task: "inspect".into(),
                 read_only: true,
+                permission_profile: crate::policy_cmd::PermissionProfile::ReadOnly,
                 max_iterations: 2,
                 model: None,
                 depth: 0,

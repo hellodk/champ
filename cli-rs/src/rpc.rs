@@ -19,6 +19,70 @@ use crate::session;
 
 pub const RPC_PROTOCOL_VERSION: u32 = 1;
 
+/// Maximum bytes retained for one NDJSON request line on `champ --rpc` stdin.
+/// Excess bytes are drained to the next newline without allocation.
+pub const MAX_RPC_LINE_BYTES: usize = 16 * 1024 * 1024;
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum BoundedLine {
+    Line(String),
+    TooLong,
+}
+
+/// Read one newline-delimited frame while retaining at most `max` bytes.
+/// On overflow, drains the remainder of the frame so subsequent frames stay aligned.
+pub fn read_bounded_rpc_line<R: BufRead>(
+    reader: &mut R,
+    max: usize,
+) -> io::Result<Option<BoundedLine>> {
+    let mut kept: Vec<u8> = Vec::new();
+    let mut overflow = false;
+    loop {
+        let available = reader.fill_buf()?;
+        if available.is_empty() {
+            if overflow {
+                return Ok(Some(BoundedLine::TooLong));
+            }
+            if kept.is_empty() {
+                return Ok(None);
+            }
+            return Ok(Some(BoundedLine::Line(decode_line(kept))));
+        }
+        if let Some(pos) = available.iter().position(|&b| b == b'\n') {
+            if !overflow && kept.len().saturating_add(pos) > max {
+                overflow = true;
+                kept.clear();
+            }
+            if !overflow {
+                kept.extend_from_slice(&available[..pos]);
+            }
+            reader.consume(pos + 1);
+            return Ok(Some(if overflow {
+                BoundedLine::TooLong
+            } else {
+                BoundedLine::Line(decode_line(kept))
+            }));
+        }
+        let len = available.len();
+        if !overflow {
+            if kept.len().saturating_add(len) > max {
+                overflow = true;
+                kept.clear();
+            } else {
+                kept.extend_from_slice(available);
+            }
+        }
+        reader.consume(len);
+    }
+}
+
+fn decode_line(mut bytes: Vec<u8>) -> String {
+    if bytes.last() == Some(&b'\r') {
+        bytes.pop();
+    }
+    String::from_utf8_lossy(&bytes).into_owned()
+}
+
 /// Methods exposed by the public TS SDK (`src/sdk/contract.ts` `RPC_METHODS`).
 pub const RPC_SDK_METHODS: &[&str] = &[
     "prompt",
@@ -216,8 +280,15 @@ pub fn run_rpc_with_io<R: BufRead, W: Write + Send + 'static>(
         api_key: None,
         capabilities: llm::detect_capabilities(llm::ProviderKind::Ollama, "unknown", None),
     });
-    let ro = agent::permission_read_only(flags);
-    let auto = flags.yes || flags.permission_profile.as_deref() == Some("autonomous");
+    let profile = match crate::policy_cmd::resolve_permission_profile_for_flags(flags) {
+        Ok(profile) => profile,
+        Err(error) => {
+            eprintln!("champ: {error}");
+            return 2;
+        }
+    };
+    let ro = profile.read_only();
+    let auto = profile.auto_approve();
     let mut ctx = rt.block_on(AgentRuntimeContext::new(workspace, initial_ep, ro, auto));
     if let Some(id) = flags.session.as_deref() {
         let _ = ctx.load_session(id);
@@ -266,7 +337,24 @@ pub fn run_rpc_with_io<R: BufRead, W: Write + Send + 'static>(
         writer: Mutex::new(Box::new(writer)),
     });
 
-    for line in reader.lines().map_while(Result::ok) {
+    let mut reader = reader;
+    loop {
+        let frame = match read_bounded_rpc_line(&mut reader, MAX_RPC_LINE_BYTES) {
+            Ok(Some(frame)) => frame,
+            Ok(None) => break,
+            Err(_) => break,
+        };
+        let line = match frame {
+            BoundedLine::Line(line) => line,
+            BoundedLine::TooLong => {
+                runtime.reply_error(
+                    None,
+                    "invalid_request",
+                    &format!("request line exceeds {MAX_RPC_LINE_BYTES} bytes"),
+                );
+                continue;
+            }
+        };
         let trimmed = line.trim();
         if trimmed.is_empty() {
             continue;
@@ -940,7 +1028,17 @@ fn handle_approve_tool(runtime: Arc<RpcRuntime>, id: Option<Value>, params: &Val
             return;
         }
     };
-    let token = params.get("token").and_then(|v| v.as_str());
+    let token = match params.get("token").and_then(|v| v.as_str()) {
+        Some(t) if !t.trim().is_empty() => Some(t),
+        _ => {
+            runtime.reply_error(
+                id,
+                "invalid_params",
+                "approve_tool requires token",
+            );
+            return;
+        }
+    };
     match runtime.lifecycle.resolve_approval(token, approved) {
         Ok(_) => runtime.reply_ok(id, json!({ "approved": approved })),
         Err(ApprovalError::NoPendingApproval) => {
@@ -1358,5 +1456,187 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&ws);
+    }
+
+    struct SharedBuf(Arc<Mutex<Vec<u8>>>);
+
+    impl std::io::Write for SharedBuf {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(buf);
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    fn test_approval_runtime(ws: &std::path::Path) -> (Arc<RpcRuntime>, Arc<Mutex<Vec<u8>>>) {
+        let buf = Arc::new(Mutex::new(Vec::<u8>::new()));
+        let rt = Arc::new(tokio::runtime::Runtime::new().unwrap());
+        let ep = llm::LlmEndpoint {
+            id: "test".into(),
+            name: "test".into(),
+            kind: llm::ProviderKind::Ollama,
+            base_url: "http://127.0.0.1:11434".into(),
+            model: "llama3.2".into(),
+            api_key: None,
+            capabilities: llm::detect_capabilities(llm::ProviderKind::Ollama, "llama3.2", None),
+        };
+        let ctx = rt.block_on(AgentRuntimeContext::new(ws, ep, false, false));
+        (
+            Arc::new(RpcRuntime {
+                rt,
+                ctx: Arc::new(tokio::sync::Mutex::new(ctx)),
+                snapshot: Mutex::new(RpcSnapshot {
+                    model: "llama3.2".into(),
+                    provider: "ollama".into(),
+                    tools: Vec::new(),
+                    mcp_servers: json!([]),
+                    lsp_servers: json!([]),
+                }),
+                lifecycle: RuntimeLifecycle::new(InterfaceKind::Rpc, Some("rpc-tokens".into())),
+                mode: Mutex::new("agent".into()),
+                worker: Mutex::new(None),
+                writer: Mutex::new(Box::new(SharedBuf(Arc::clone(&buf)))),
+            }),
+            buf,
+        )
+    }
+
+    #[test]
+    fn approve_tool_rejects_missing_empty_and_duplicate_tokens() {
+        let ws = std::env::temp_dir().join(format!("champ-rpc-tokens-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&ws);
+        std::fs::create_dir_all(&ws).unwrap();
+        let (runtime, buf) = test_approval_runtime(&ws);
+
+        let _turn = runtime.lifecycle.begin_turn().unwrap();
+        let ticket = runtime
+            .lifecycle
+            .register_approval(Some("edit_file"))
+            .unwrap();
+        let token = ticket.token.clone();
+
+        handle_approve_tool(Arc::clone(&runtime), Some(json!(1)), &json!({"approved": true}));
+        assert_eq!(
+            String::from_utf8(buf.lock().unwrap().clone()).unwrap(),
+            "{\"error\":{\"code\":\"invalid_params\",\"message\":\"approve_tool requires token\"},\"id\":1,\"ok\":false}\n"
+        );
+        assert!(runtime.lifecycle.has_pending_approval());
+
+        handle_approve_tool(
+            Arc::clone(&runtime),
+            Some(json!(2)),
+            &json!({"approved": true, "token": ""}),
+        );
+        assert!(runtime.lifecycle.has_pending_approval());
+
+        handle_approve_tool(
+            Arc::clone(&runtime),
+            Some(json!(3)),
+            &json!({"approved": true, "token": token}),
+        );
+        assert!(!runtime.lifecycle.has_pending_approval());
+        assert!(ticket.wait_blocking(&runtime.lifecycle, Duration::from_millis(5)));
+
+        handle_approve_tool(
+            Arc::clone(&runtime),
+            Some(json!(4)),
+            &json!({"approved": true, "token": token}),
+        );
+        assert_eq!(
+            String::from_utf8(buf.lock().unwrap().clone())
+                .unwrap()
+                .matches("no_pending_approval")
+                .count(),
+            1
+        );
+
+        drop(_turn);
+        let _ = std::fs::remove_dir_all(&ws);
+    }
+
+    #[test]
+    fn two_sequential_approvals_resolve_with_own_tokens() {
+        let ws = std::env::temp_dir().join(format!("champ-rpc-seq-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&ws);
+        std::fs::create_dir_all(&ws).unwrap();
+        let (runtime, _buf) = test_approval_runtime(&ws);
+        let _turn = runtime.lifecycle.begin_turn().unwrap();
+
+        let first = runtime
+            .lifecycle
+            .register_approval(Some("edit_file"))
+            .unwrap();
+        handle_approve_tool(
+            Arc::clone(&runtime),
+            Some(json!(1)),
+            &json!({"approved": true, "token": first.token}),
+        );
+        assert!(first.wait_blocking(&runtime.lifecycle, Duration::from_millis(5)));
+
+        let second = runtime
+            .lifecycle
+            .register_approval(Some("write_file"))
+            .unwrap();
+        handle_approve_tool(
+            Arc::clone(&runtime),
+            Some(json!(2)),
+            &json!({"approved": false, "token": second.token}),
+        );
+        assert!(!second.wait_blocking(&runtime.lifecycle, Duration::from_millis(5)));
+        assert!(!runtime.lifecycle.has_pending_approval());
+
+        drop(_turn);
+        let _ = std::fs::remove_dir_all(&ws);
+    }
+
+    #[test]
+    fn bounded_rpc_line_reader_accepts_exact_limit_and_rejects_limit_plus_one() {
+        let exact = "x".repeat(16);
+        let mut input = std::io::Cursor::new(format!("{exact}\n{}\n", "y".repeat(17)));
+        assert_eq!(
+            read_bounded_rpc_line(&mut input, 16).unwrap(),
+            Some(BoundedLine::Line(exact))
+        );
+        assert_eq!(
+            read_bounded_rpc_line(&mut input, 16).unwrap(),
+            Some(BoundedLine::TooLong)
+        );
+        assert_eq!(read_bounded_rpc_line(&mut input, 16).unwrap(), None);
+    }
+
+    #[test]
+    fn bounded_rpc_line_reader_drains_oversize_line_without_newline_allocation() {
+        struct ChunkedReader {
+            chunks: Vec<Vec<u8>>,
+            idx: usize,
+        }
+        impl std::io::Read for ChunkedReader {
+            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                if self.idx >= self.chunks.len() {
+                    return Ok(0);
+                }
+                let n = buf.len().min(self.chunks[self.idx].len());
+                buf[..n].copy_from_slice(&self.chunks[self.idx][..n]);
+                self.chunks[self.idx].drain(..n);
+                if self.chunks[self.idx].is_empty() {
+                    self.idx += 1;
+                }
+                Ok(n)
+            }
+        }
+        let mut chunks: Vec<Vec<u8>> = (0..64).map(|_| vec![b'z'; 8]).collect();
+        chunks.push(b"\n{\"id\":1}\n".to_vec());
+        let mut reader = std::io::BufReader::with_capacity(4, ChunkedReader { chunks, idx: 0 });
+        assert_eq!(
+            read_bounded_rpc_line(&mut reader, 16).unwrap(),
+            Some(BoundedLine::TooLong)
+        );
+        assert_eq!(
+            read_bounded_rpc_line(&mut reader, 16).unwrap(),
+            Some(BoundedLine::Line("{\"id\":1}".into()))
+        );
+        assert_eq!(read_bounded_rpc_line(&mut reader, 16).unwrap(), None);
     }
 }

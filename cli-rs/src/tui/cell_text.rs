@@ -50,8 +50,8 @@ fn extract_row_cell_range(row: &[String], x0: usize, x1: usize) -> String {
     expand_to_grapheme_cell_bounds(row, &mut x0, &mut x1);
 
     let mut out = String::new();
-    for x in x0..=x1 {
-        let sym = row[x].as_str();
+    for cell in &row[x0..=x1] {
+        let sym = cell.as_str();
         if !sym.is_empty() {
             out.push_str(sym);
         }

@@ -577,7 +577,7 @@ pub fn path_matches_owns(rel_path: &str, owns: &[String]) -> bool {
     })
 }
 
-fn check_allowed_write_path(
+pub(crate) fn check_allowed_write_path(
     workspace: &Path,
     path: &Path,
     allowed_write_paths: Option<&[String]>,
@@ -595,7 +595,7 @@ fn check_allowed_write_path(
     Ok(())
 }
 
-fn check_protected_write_path(workspace: &Path, path: &Path) -> Result<(), String> {
+pub(crate) fn check_protected_write_path(workspace: &Path, path: &Path) -> Result<(), String> {
     let rel = strip_prefix(workspace, path).replace('\\', "/");
     let lower = rel.trim_start_matches("./").to_ascii_lowercase();
     if matches!(
@@ -624,6 +624,11 @@ fn check_protected_write_path(workspace: &Path, path: &Path) -> Result<(), Strin
         return Err(format!("refusing to modify protected security file: {rel}"));
     }
     Ok(())
+}
+
+pub(crate) fn read_contained_text(workspace: &Path, rel: &str) -> Result<String, String> {
+    let contained = super::contained_fs::ContainedPath::open_read(workspace, rel)?;
+    contained.read_to_string()
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -662,6 +667,7 @@ pub async fn preflight_hooks_and_policy(
     auto_approve: bool,
     requires_approval: bool,
     approve: Option<&mut (dyn FnMut(&super::tool_preview::ApprovalRequest) -> bool + Send)>,
+    allowed_write_paths: Option<&[String]>,
 ) -> Result<(String, Value, Option<String>), String> {
     let pre = run_tool_hooks(HookEvent::PreToolUse, name, args, workspace).await;
     if let Some(reason) = pre.blocked {
@@ -685,7 +691,12 @@ pub async fn preflight_hooks_and_policy(
         return Err(eval.reason);
     }
     if eval.decision == "ASK" {
-        let preview = super::tool_preview::build_tool_preview(workspace, name, &effective_args);
+        let preview = super::tool_preview::build_tool_preview_with_owns(
+            workspace,
+            name,
+            &effective_args,
+            allowed_write_paths,
+        );
         let cacheable = crate::policy_cmd::is_session_cacheable_ask(
             &layers,
             Some(workspace),
@@ -818,6 +829,7 @@ pub async fn execute_with_session_rules_and_writes(
         auto_approve,
         requires,
         approve,
+        allowed_write_paths,
     )
     .await?;
     let started = std::time::Instant::now();
@@ -938,7 +950,7 @@ pub(super) async fn execute_inner_with_context(
             use std::io::Read;
 
             let rel = arg_str(args, "path")?;
-            let path = resolve_in_workspace(workspace, &rel)?;
+            let contained = super::contained_fs::ContainedPath::open_read(workspace, &rel)?;
             let start_line = args
                 .get("start_line")
                 .or_else(|| args.get("startLine"))
@@ -955,7 +967,7 @@ pub(super) async fn execute_inner_with_context(
                 if e < s {
                     return Err("end_line must be >= start_line".into());
                 }
-                let file = fs::File::open(&path).map_err(|err| err.to_string())?;
+                let file = contained.open_read_file()?;
                 let mut reader = std::io::BufReader::with_capacity(8192, file);
                 let mut out = Vec::new();
                 let mut out_bytes = 0usize;
@@ -1007,7 +1019,7 @@ pub(super) async fn execute_inner_with_context(
                 });
             }
 
-            let file = fs::File::open(&path).map_err(|e| e.to_string())?;
+            let file = contained.open_read_file()?;
             let mut buf = Vec::with_capacity(8192);
             file.take((MAX_READ + 1) as u64)
                 .read_to_end(&mut buf)
@@ -1085,7 +1097,12 @@ pub(super) async fn execute_inner_with_context(
                 }
                 let remaining = MAX_READ.saturating_sub(total_bytes);
                 let read_cap = remaining.min(per_file_cap);
-                let Ok(file) = fs::File::open(&resolved) else {
+                let Ok(contained) = super::contained_fs::ContainedPath::open_read(workspace, rel)
+                else {
+                    sections.push(format!("=== {rel} ===\n[error: unable to open file]"));
+                    continue;
+                };
+                let Ok(file) = contained.open_read_file() else {
                     sections.push(format!("=== {rel} ===\n[error: unable to open file]"));
                     continue;
                 };
@@ -1470,11 +1487,10 @@ pub(super) async fn execute_inner_with_context(
             })
         }
         "architecture_overview" => {
-            let path = match resolve_in_workspace(workspace, "docs/ARCHITECTURE.md") {
-                Ok(p) if p.is_file() => p,
-                _ => return Ok("docs/ARCHITECTURE.md not found in workspace\n".into()),
+            let text = match read_contained_text(workspace, "docs/ARCHITECTURE.md") {
+                Ok(t) => t,
+                Err(_) => return Ok("docs/ARCHITECTURE.md not found in workspace\n".into()),
             };
-            let text = fs::read_to_string(&path).map_err(|e| e.to_string())?;
             let mut preview: String = text.chars().take(12_000).collect();
             if let Some(blurb) = crate::index_cmd::index_metadata_blurb(workspace) {
                 preview.push_str("\n\n");
@@ -1501,11 +1517,13 @@ pub(super) async fn execute_inner_with_context(
             let path = resolve_in_workspace_for_write(workspace, &rel)?;
             check_protected_write_path(workspace, &path)?;
             check_allowed_write_path(workspace, &path, allowed_write_paths)?;
-            let old_content = fs::read_to_string(&path).unwrap_or_default();
-            if let Some(parent) = path.parent() {
-                fs::create_dir_all(parent).map_err(|e| e.to_string())?;
-            }
-            fs::write(&path, content.as_bytes()).map_err(|e| e.to_string())?;
+            let contained = super::contained_fs::ContainedPath::open_write(workspace, &rel)?;
+            let old_content = match contained.read_existing_to_string() {
+                Ok(text) => text,
+                Err(error) if error.contains("No such file or directory") => String::new(),
+                Err(error) => return Err(error),
+            };
+            contained.write_bytes(content.as_bytes())?;
             let rel_stored = strip_prefix(workspace, &path);
             pending_edits.push(crate::review_cmd::PendingEdit {
                 path: rel_stored.clone(),
@@ -1528,7 +1546,8 @@ pub(super) async fn execute_inner_with_context(
             let path = resolve_in_workspace_for_write(workspace, &rel)?;
             check_protected_write_path(workspace, &path)?;
             check_allowed_write_path(workspace, &path, allowed_write_paths)?;
-            let text = fs::read_to_string(&path).map_err(|e| e.to_string())?;
+            let contained = super::contained_fs::ContainedPath::open_write(workspace, &rel)?;
+            let text = contained.read_existing_to_string()?;
             if !text.contains(&old) {
                 return Err("old_string not found".into());
             }
@@ -1537,7 +1556,7 @@ pub(super) async fn execute_inner_with_context(
             } else {
                 text.replacen(&old, &new, 1)
             };
-            fs::write(&path, &updated).map_err(|e| e.to_string())?;
+            contained.write_bytes(updated.as_bytes())?;
             let rel_stored = strip_prefix(workspace, &path);
             pending_edits.push(crate::review_cmd::PendingEdit {
                 path: rel_stored.clone(),
@@ -1558,26 +1577,10 @@ pub(super) async fn execute_inner_with_context(
             let path = resolve_in_workspace_for_write(workspace, &rel)?;
             check_protected_write_path(workspace, &path)?;
             check_allowed_write_path(workspace, &path, allowed_write_paths)?;
-            let orig = fs::read_to_string(&path).map_err(|e| e.to_string())?;
-            let mut updated = orig.clone();
-            for (idx, h) in hunks.iter().enumerate() {
-                let old = h
-                    .get("old_string")
-                    .and_then(|v| v.as_str())
-                    .ok_or_else(|| format!("hunk {idx} missing old_string"))?;
-                if old.is_empty() {
-                    return Err(format!("hunk {idx}: old_string cannot be empty"));
-                }
-                let new = h
-                    .get("new_string")
-                    .and_then(|v| v.as_str())
-                    .ok_or_else(|| format!("hunk {idx} missing new_string"))?;
-                if !updated.contains(old) {
-                    return Err(format!("hunk {idx}: old_string not found"));
-                }
-                updated = updated.replacen(old, new, 1);
-            }
-            fs::write(&path, &updated).map_err(|e| e.to_string())?;
+            let contained = super::contained_fs::ContainedPath::open_write(workspace, &rel)?;
+            let orig = contained.read_existing_to_string()?;
+            let updated = super::tool_preview::plan_hunks(&orig, hunks)?;
+            contained.write_bytes(updated.as_bytes())?;
             let rel_stored = strip_prefix(workspace, &path);
             let old_lines = orig.lines().count();
             let new_lines = updated.lines().count();
@@ -1701,11 +1704,9 @@ pub(super) async fn execute_inner_with_context(
             let path = resolve_in_workspace_for_write(workspace, &rel)?;
             check_protected_write_path(workspace, &path)?;
             check_allowed_write_path(workspace, &path, allowed_write_paths)?;
-            if path.is_dir() {
-                return Err("delete_file only removes files, not directories".into());
-            }
-            let old_content = fs::read_to_string(&path).unwrap_or_default();
-            fs::remove_file(&path).map_err(|e| e.to_string())?;
+            let contained = super::contained_fs::ContainedPath::open_unlink(workspace, &rel)?;
+            let old_content = contained.read_existing_to_string().unwrap_or_default();
+            contained.unlink_file()?;
             let rel_stored = strip_prefix(workspace, &path);
             pending_edits.push(crate::review_cmd::PendingEdit {
                 path: rel_stored.clone(),
@@ -2293,6 +2294,68 @@ mod tests {
             assert!(!ws.join("nested/demo.rs").exists());
         });
 
+        let _ = fs::remove_dir_all(&ws);
+    }
+
+    #[tokio::test]
+    async fn apply_hunks_rejects_ambiguous_and_overlapping_matches_without_writing() {
+        let ws = std::env::temp_dir().join(format!("champ-tools-hunks-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&ws);
+        fs::create_dir_all(&ws).unwrap();
+        let orig = "timeout = 30\nkeep\ntimeout = 30\n";
+        fs::write(ws.join("cfg.txt"), orig).unwrap();
+        let mut pending = Vec::new();
+
+        let ambiguous = execute_inner(
+            &ws,
+            "apply_hunks",
+            &json!({"path": "cfg.txt", "hunks": [
+                {"old_string": "timeout = 30", "new_string": "timeout = 60"}
+            ]}),
+            true,
+            &mut pending,
+            None,
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            ambiguous.contains("Ambiguous match"),
+            "got: {ambiguous}"
+        );
+        assert_eq!(fs::read_to_string(ws.join("cfg.txt")).unwrap(), orig);
+
+        // Overlapping hunks: second hunk is made ambiguous/unmatched by the first.
+        let overlapping = execute_inner(
+            &ws,
+            "apply_hunks",
+            &json!({"path": "cfg.txt", "hunks": [
+                {"old_string": "timeout = 30\nkeep", "new_string": "changed"},
+                {"old_string": "timeout = 30", "new_string": "timeout = 60"}
+            ]}),
+            true,
+            &mut pending,
+            None,
+        )
+        .await;
+        assert!(overlapping.is_ok(), "one remaining unique match should succeed: {overlapping:?}");
+        assert_eq!(fs::read_to_string(ws.join("cfg.txt")).unwrap(), "changed\ntimeout = 60\n");
+
+        // Zero matches rejects deterministically and leaves bytes unchanged.
+        let before = fs::read_to_string(ws.join("cfg.txt")).unwrap();
+        let missing = execute_inner(
+            &ws,
+            "apply_hunks",
+            &json!({"path": "cfg.txt", "hunks": [
+                {"old_string": "NOPE", "new_string": "X"}
+            ]}),
+            true,
+            &mut pending,
+            None,
+        )
+        .await
+        .unwrap_err();
+        assert!(missing.contains("old_string not found"), "got: {missing}");
+        assert_eq!(fs::read_to_string(ws.join("cfg.txt")).unwrap(), before);
         let _ = fs::remove_dir_all(&ws);
     }
 

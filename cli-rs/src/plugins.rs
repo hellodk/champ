@@ -593,6 +593,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
     async fn loads_and_executes_plugin_custom_tool() {
         let _guard = crate::security::TEST_ENV_LOCK
             .lock()

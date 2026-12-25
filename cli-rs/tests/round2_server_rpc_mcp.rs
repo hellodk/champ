@@ -1592,7 +1592,7 @@ async fn mcp_http_multiline_sse_response_parsing() {
     let mut p = SseEventParser::new();
     assert!(p.feed_line("data: {\"a\":").is_none());
     assert!(p.feed_line("data: 1}").is_none());
-    let (ev, data) = p.flush().unwrap();
+    let (ev, data) = p.flush().unwrap().unwrap();
     assert_eq!(ev, "");
     assert_eq!(data, "{\"a\":\n1}");
 }

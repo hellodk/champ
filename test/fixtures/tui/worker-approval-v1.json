@@ -27,7 +27,8 @@
         "content": "-# Old title\n+# New title\n unchanged context",
         "label": "README.md",
         "targetPaths": ["README.md"],
-        "warning": "overwrites existing file"
+        "warning": "overwrites existing file",
+        "trusted": true
       }
     }
   ],

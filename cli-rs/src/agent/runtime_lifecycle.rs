@@ -6,7 +6,7 @@
 //! |---|---|---|---|---|
 //! | **CLI** (`champ "<task>"`) | Caller `--session` flag (optional); single-turn process lifetime | Inline TTY prompt or `--yes`/policy; none in headless `--json` | Process/turn `CancelHandle` (closed on exit) | `Completed`, `Cancelled`, `Failed`, `Closed` |
 //! | **TUI / REPL** (`champ --tui`, `--repl`) | Long-lived interactive session in `AgentRuntimeContext` (switchable via `/session`) | Modal/REPL prompt owned by UI loop; auto-denied on Ctrl+C/Ctrl+D/exit | Per-turn cancel on Ctrl+C; session `close()` on Ctrl+D/`/quit` | `Completed`, `Cancelled`, `Failed`, `Closed` |
-//! | **RPC** (`champ --rpc`) | Long-lived NDJSON session (`--session` or generated `rust_<ms>`) | Single active token-bearing pending approval owned by `RuntimeLifecycle`; auto-denied on `abort`/EOF/turn end | Per-turn cancel on `abort` (session reusable); `close()` on EOF/shutdown | `Completed`, `Cancelled`, `Failed`, `Closed` |
+//! | **RPC** (`champ --rpc`) | Long-lived NDJSON session (`--session` or generated `rust_<ms>`) | Token-scoped `HashMap<String, PendingApprovalSlot>` owned by `RuntimeLifecycle`; auto-denied on `abort`/EOF/turn end | Per-turn cancel on `abort` (session reusable); `close()` on EOF/shutdown | `Completed`, `Cancelled`, `Failed`, `Closed` |
 //! | **HTTP Server** (`champ server`) | Per-session slot keyed by validated `sessionId` with LRU eviction + `SessionLeaseRegistry` | Non-interactive (policy / `--permission-profile`); no interactive prompt | Per-turn cancel on `POST /v1/sessions/:id/abort`; `close()` on `DELETE /v1/sessions/:id` or eviction | `Completed`, `Cancelled`, `Failed`, `Closed` |
 //! | **Subagent** (`delegate_task`) | Intentionally isolated (`session_id = None`); never mutates parent session log | Headless/isolated; inherits `read_only` (monotonically stricter) and `auto_approve`, never shares parent approval slot | Child `CancelHandle` derived from parent turn; parent cancel/close cascades to child, child cancel never cancels parent | `Completed`, `Cancelled`, `Failed`, `Closed` |
 //!
@@ -20,6 +20,7 @@
 //!   clears `busy`, denies any stale pending approval, and records a terminal status (`Cancelled`
 //!   if cancelled, otherwise `Failed`), preventing leaked busy/pending state on early return or panic.
 
+use std::collections::HashMap;
 use std::fmt;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc, Mutex, Weak};
@@ -195,10 +196,15 @@ pub struct LifecycleSnapshot {
 }
 
 struct PendingApprovalSlot {
-    token: String,
     #[allow(dead_code)]
     tool_name: Option<String>,
     tx: mpsc::Sender<bool>,
+}
+
+fn deny_all_pending(pending: &mut HashMap<String, PendingApprovalSlot>) {
+    for (_, slot) in pending.drain() {
+        let _ = slot.tx.send(false);
+    }
 }
 
 struct LifecycleInner {
@@ -209,7 +215,7 @@ struct LifecycleInner {
     last_terminal_status: Option<TerminalStatus>,
     session_cancel: CancelHandle,
     turn_cancel: CancelHandle,
-    pending_approval: Option<PendingApprovalSlot>,
+    pending_approvals: HashMap<String, PendingApprovalSlot>,
     approval_seq: u64,
     turn_seq: u64,
     children: Vec<Weak<RuntimeLifecycle>>,
@@ -305,7 +311,7 @@ impl RuntimeLifecycle {
                 last_terminal_status: None,
                 session_cancel,
                 turn_cancel,
-                pending_approval: None,
+                pending_approvals: HashMap::new(),
                 approval_seq: 0,
                 turn_seq: 0,
                 children: Vec::new(),
@@ -419,11 +425,12 @@ impl RuntimeLifecycle {
     }
 
     pub fn has_pending_approval(&self) -> bool {
-        self.inner
+        !self
+            .inner
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .pending_approval
-            .is_some()
+            .pending_approvals
+            .is_empty()
     }
 
     pub fn snapshot(&self) -> LifecycleSnapshot {
@@ -435,7 +442,7 @@ impl RuntimeLifecycle {
             LifecyclePhase::Closed
         } else if inner.busy && aborting {
             LifecyclePhase::Cancelling
-        } else if inner.pending_approval.is_some() {
+        } else if !inner.pending_approvals.is_empty() {
             LifecyclePhase::AwaitingApproval
         } else if inner.busy {
             LifecyclePhase::Busy
@@ -449,7 +456,7 @@ impl RuntimeLifecycle {
             busy: inner.busy,
             aborting,
             closed: inner.closed,
-            pending_approval_token: inner.pending_approval.as_ref().map(|p| p.token.clone()),
+            pending_approval_token: inner.pending_approvals.keys().min().cloned(),
             last_terminal_status: inner.last_terminal_status,
             active_turn_seq: inner.turn_seq,
         }
@@ -464,9 +471,7 @@ impl RuntimeLifecycle {
         if inner.busy {
             return Err(LifecycleError::Busy);
         }
-        if let Some(stale) = inner.pending_approval.take() {
-            let _ = stale.tx.send(false);
-        }
+        deny_all_pending(&mut inner.pending_approvals);
         inner.busy = true;
         inner.turn_seq = inner.turn_seq.saturating_add(1);
         inner.turn_cancel = inner.session_cancel.child();
@@ -480,8 +485,9 @@ impl RuntimeLifecycle {
         })
     }
 
-    /// Register a pending approval for the current turn.
-    /// Any previously unconsumed pending approval is denied and replaced.
+    /// Register a pending approval for the current turn, keyed by a unique token.
+    /// Multiple pending approvals coexist and are resolved independently by token;
+    /// cancel/close/turn-end denies every remaining token.
     pub fn register_approval(
         &self,
         tool_name: Option<&str>,
@@ -493,9 +499,6 @@ impl RuntimeLifecycle {
         inner.approval_seq = inner.approval_seq.saturating_add(1);
         let token = format!("approval-{}", inner.approval_seq);
         let (tx, rx) = mpsc::channel();
-        if let Some(prev) = inner.pending_approval.take() {
-            let _ = prev.tx.send(false);
-        }
         let cancelled = inner.turn_cancel.is_cancelled()
             || inner.session_cancel.is_cancelled()
             || self.abort_flag.load(Ordering::SeqCst);
@@ -503,11 +506,13 @@ impl RuntimeLifecycle {
             let _ = tx.send(false);
             return Ok(PendingApprovalTicket { token, rx });
         }
-        inner.pending_approval = Some(PendingApprovalSlot {
-            token: token.clone(),
-            tool_name: tool_name.map(str::to_string),
-            tx,
-        });
+        inner.pending_approvals.insert(
+            token.clone(),
+            PendingApprovalSlot {
+                tool_name: tool_name.map(str::to_string),
+                tx,
+            },
+        );
         Ok(PendingApprovalTicket { token, rx })
     }
 
@@ -531,21 +536,30 @@ impl RuntimeLifecycle {
         if inner.closed {
             return Err(ApprovalError::Closed);
         }
-        let Some(pending) = inner.pending_approval.take() else {
-            return Err(ApprovalError::NoPendingApproval);
-        };
-        if let Some(provided) = token {
-            if provided != pending.token {
-                let expected = pending.token.clone();
-                inner.pending_approval = Some(pending);
-                return Err(ApprovalError::TokenMismatch {
-                    expected,
-                    provided: provided.to_string(),
-                });
+        let resolved_token = match token {
+            Some(provided) => {
+                let Some(pending) = inner.pending_approvals.remove(provided) else {
+                    if let Some(expected) = inner.pending_approvals.keys().min().cloned() {
+                        return Err(ApprovalError::TokenMismatch {
+                            expected,
+                            provided: provided.to_string(),
+                        });
+                    }
+                    return Err(ApprovalError::NoPendingApproval);
+                };
+                let _ = pending.tx.send(approved);
+                provided.to_string()
             }
-        }
-        let resolved_token = pending.token;
-        let _ = pending.tx.send(approved);
+            None => {
+                let Some(resolved_token) = inner.pending_approvals.keys().min().cloned() else {
+                    return Err(ApprovalError::NoPendingApproval);
+                };
+                if let Some(pending) = inner.pending_approvals.remove(&resolved_token) {
+                    let _ = pending.tx.send(approved);
+                }
+                resolved_token
+            }
+        };
         Ok(ApprovalResolution {
             token: resolved_token,
             decision: if approved {
@@ -564,9 +578,7 @@ impl RuntimeLifecycle {
             let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
             let was_busy = inner.busy;
             inner.turn_cancel.cancel();
-            if let Some(pending) = inner.pending_approval.take() {
-                let _ = pending.tx.send(false);
-            }
+            deny_all_pending(&mut inner.pending_approvals);
             let live: Vec<Arc<RuntimeLifecycle>> =
                 inner.children.iter().filter_map(Weak::upgrade).collect();
             inner.children.retain(|w| w.strong_count() > 0);
@@ -589,9 +601,7 @@ impl RuntimeLifecycle {
             inner.last_terminal_status = Some(TerminalStatus::Closed);
             inner.session_cancel.cancel();
             inner.turn_cancel.cancel();
-            if let Some(pending) = inner.pending_approval.take() {
-                let _ = pending.tx.send(false);
-            }
+            deny_all_pending(&mut inner.pending_approvals);
             let live: Vec<Arc<RuntimeLifecycle>> =
                 inner.children.iter().filter_map(Weak::upgrade).collect();
             inner.children.clear();
@@ -604,14 +614,8 @@ impl RuntimeLifecycle {
 
     fn clear_pending_approval_if_matches(&self, token: &str) {
         let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        if inner
-            .pending_approval
-            .as_ref()
-            .is_some_and(|p| p.token == token)
-        {
-            if let Some(pending) = inner.pending_approval.take() {
-                let _ = pending.tx.send(false);
-            }
+        if let Some(pending) = inner.pending_approvals.remove(token) {
+            let _ = pending.tx.send(false);
         }
     }
 
@@ -620,9 +624,7 @@ impl RuntimeLifecycle {
         if inner.turn_seq != turn_seq {
             return inner.last_terminal_status.unwrap_or(status);
         }
-        if let Some(pending) = inner.pending_approval.take() {
-            let _ = pending.tx.send(false);
-        }
+        deny_all_pending(&mut inner.pending_approvals);
         inner.busy = false;
         inner.children.retain(|w| w.strong_count() > 0);
         if inner.closed {
@@ -771,6 +773,44 @@ mod tests {
             assert_eq!(lc.begin_turn().err(), Some(LifecycleError::Closed));
             assert_eq!(lc.approve(None).err(), Some(ApprovalError::Closed));
         }
+    }
+
+    #[test]
+    fn multiple_pending_approvals_are_resolved_independently_by_token() {
+        let lc = RuntimeLifecycle::new(InterfaceKind::Rpc, Some("s-multi".into()));
+        let _turn = lc.begin_turn().unwrap();
+        let first = lc.register_approval(Some("edit_file")).unwrap();
+        let first_token = first.token.clone();
+        let second = lc.register_approval(Some("write_file")).unwrap();
+        let second_token = second.token.clone();
+        assert_ne!(first_token, second_token);
+
+        assert!(matches!(
+            lc.approve(Some(&first_token)).unwrap().decision,
+            ApprovalDecision::Approved
+        ));
+        assert!(lc.has_pending_approval());
+        assert!(first.wait_blocking(&lc, Duration::from_millis(5)));
+        assert_eq!(lc.snapshot().pending_approval_token.as_deref(), Some(second_token.as_str()));
+
+        assert!(matches!(
+            lc.approve(Some(&second_token)).unwrap().decision,
+            ApprovalDecision::Approved
+        ));
+        assert!(second.wait_blocking(&lc, Duration::from_millis(5)));
+        assert!(!lc.has_pending_approval());
+        assert!(matches!(
+            lc.approve(Some(&first_token)).unwrap_err(),
+            ApprovalError::NoPendingApproval
+        ));
+
+        // Cancel must deny every remaining token-scoped approval.
+        let a = lc.register_approval(Some("edit_file")).unwrap();
+        let b = lc.register_approval(Some("delete_file")).unwrap();
+        lc.cancel();
+        assert!(!a.wait_blocking(&lc, Duration::from_millis(5)));
+        assert!(!b.wait_blocking(&lc, Duration::from_millis(5)));
+        assert!(!lc.has_pending_approval());
     }
 
     #[test]

@@ -51,7 +51,11 @@ pub fn approval_policy_summary(permission_profile: &str) -> &'static str {
     }
 }
 
-fn approval_hint_line(permission_profile: &str, p: ApprovalPalette) -> Line<'static> {
+fn approval_hint_line(
+    req: &ApprovalRequest,
+    permission_profile: &str,
+    p: ApprovalPalette,
+) -> Line<'static> {
     if permission_profile == "read-only" {
         Line::from(vec![
             Span::styled(
@@ -62,6 +66,19 @@ fn approval_hint_line(permission_profile: &str, p: ApprovalPalette) -> Line<'sta
                 " deny · read-only policy blocks approval",
                 Style::default().fg(p.muted),
             ),
+        ])
+    } else if !req.allow_session_cache || req.tool_name.trim().is_empty() {
+        Line::from(vec![
+            Span::styled(
+                "[y]",
+                Style::default().fg(p.ok).add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(" allow once  ", Style::default().fg(p.muted)),
+            Span::styled(
+                "[n/Esc]",
+                Style::default().fg(p.err).add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(" deny", Style::default().fg(p.muted)),
         ])
     } else {
         Line::from(vec![
@@ -74,7 +91,12 @@ fn approval_hint_line(permission_profile: &str, p: ApprovalPalette) -> Line<'sta
                 "[a]",
                 Style::default().fg(p.accent).add_modifier(Modifier::BOLD),
             ),
-            Span::styled(" always (session)  ", Style::default().fg(p.muted)),
+            Span::styled(" allow tool this session  ", Style::default().fg(p.muted)),
+            Span::styled(
+                "[A]",
+                Style::default().fg(p.accent).add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(" persist allowlist  ", Style::default().fg(p.muted)),
             Span::styled(
                 "[n/Esc]",
                 Style::default().fg(p.err).add_modifier(Modifier::BOLD),
@@ -227,7 +249,7 @@ fn approval_lines_themed(
         ]));
     }
     lines.push(Line::from(""));
-    lines.push(approval_hint_line(permission_profile, p));
+    lines.push(approval_hint_line(req, permission_profile, p));
     lines
 }
 
@@ -332,6 +354,15 @@ fn push_preview_lines(
             ),
         ]));
     }
+    if !pv.trusted {
+        if let Some(ref err) = pv.validation_error {
+            out.push(Line::from(vec![Span::styled(
+                format!("Validation: {err}"),
+                Style::default().fg(p.err),
+            )]));
+        }
+        return;
+    }
     if pv.preview_type == "command" {
         push_command_preview_lines(out, pv, width, p);
         return;
@@ -372,6 +403,18 @@ impl ApprovalPalette {
 impl Default for ApprovalPalette {
     fn default() -> Self {
         Self::from_theme(TuiTheme::Dark)
+    }
+}
+
+fn truncate(s: &str, max: usize) -> String {
+    if max == 0 {
+        return String::new();
+    }
+    let chars: String = s.chars().take(max).collect();
+    if chars.chars().count() < s.chars().count() {
+        format!("{chars}…")
+    } else {
+        chars
     }
 }
 
@@ -505,16 +548,82 @@ mod tests {
         assert!(text.contains("read-only policy blocks approval"));
         assert!(!text.contains("[y] allow once"));
     }
-}
 
-fn truncate(s: &str, max: usize) -> String {
-    if max == 0 {
-        return String::new();
+    fn render_modal(req: &ApprovalRequest, profile: &str, width: u16, height: u16) -> String {
+        use ratatui::{backend::TestBackend, Terminal};
+        let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
+        terminal
+            .draw(|frame| {
+                let area = frame.area();
+                let lines = approval_lines(req, profile, area.width as usize);
+                let para = ratatui::widgets::Paragraph::new(lines);
+                frame.render_widget(para, area);
+            })
+            .unwrap();
+        let buf = terminal.backend().buffer();
+        (0..height)
+            .map(|y| {
+                (0..width)
+                    .map(|x| buf[(x, y)].symbol())
+                    .collect::<String>()
+                    .trim_end()
+                    .to_string()
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
     }
-    let chars: String = s.chars().take(max).collect();
-    if chars.chars().count() < s.chars().count() {
-        format!("{chars}…")
-    } else {
-        chars
+
+    #[test]
+    fn approval_modal_shows_warnings_and_truthful_key_labels() {
+        let mut preview = ToolPreview::diff("-old\n+new", "a.txt", vec!["a.txt".into()]);
+        preview.warning = Some(
+            "Preview incomplete: 1 hunk(s) did not match target content. Preview truncated: showing first 40 removed and 40 added lines (not a unified diff)."
+                .into(),
+        );
+        let req = ApprovalRequest::new(
+            "apply_hunks",
+            &json!({"path": "a.txt"}),
+            "supervised policy requires confirmation",
+            Some(preview),
+        );
+        let rendered = render_modal(&req, "supervised", 140, 12);
+        assert!(rendered.contains("[y] allow once"));
+        assert!(rendered.contains("[a] allow tool this session"));
+        assert!(rendered.contains("[A] persist allowlist"));
+        assert!(rendered.contains("Preview incomplete: 1 hunk(s) did not match target content."));
+        assert!(rendered.contains("Preview truncated: showing first 40 removed and 40 added lines"));
+        assert!(!rendered.contains("always (session)"));
+    }
+
+    #[test]
+    fn non_cacheable_and_empty_tool_hide_session_and_persist_keys() {
+        let req = ApprovalRequest::new(
+            "run_terminal_cmd",
+            &json!({}),
+            "scoped rule",
+            None,
+        )
+        .with_session_cache(false);
+        let rendered = render_modal(&req, "supervised", 120, 10);
+        assert!(rendered.contains("[y] allow once  [n/Esc] deny"));
+        assert!(!rendered.contains("[a] allow tool this session"));
+        assert!(!rendered.contains("[A] persist allowlist"));
+
+        let empty = ApprovalRequest::new("", &json!({}), "scoped rule", None);
+        let rendered_empty = render_modal(&empty, "supervised", 120, 10);
+        assert!(!rendered_empty.contains("[a] allow tool this session"));
+    }
+
+    #[test]
+    fn untrusted_preview_renders_explicit_unavailable_message() {
+        let mut preview = ToolPreview::diff("", "write secret.txt", vec!["secret.txt".into()]);
+        preview.trusted = false;
+        preview.validation_error = Some("path escapes workspace".into());
+        preview.warning = Some(crate::agent::tool_preview::PREVIEW_UNAVAILABLE.into());
+        preview.content = crate::agent::tool_preview::PREVIEW_UNAVAILABLE.into();
+        let req = ApprovalRequest::new("write_file", &json!({}), "ask", Some(preview));
+        let rendered = render_modal(&req, "supervised", 120, 10);
+        assert!(rendered.contains("Preview unavailable — path not validated or outside workspace."));
+        assert!(rendered.contains("Validation: path escapes workspace"));
     }
 }

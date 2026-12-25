@@ -1,6 +1,101 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PermissionProfile {
+    ReadOnly,
+    Supervised,
+    Autonomous,
+}
+
+impl PermissionProfile {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::ReadOnly => "read-only",
+            Self::Supervised => "supervised",
+            Self::Autonomous => "autonomous",
+        }
+    }
+
+    pub fn read_only(self) -> bool {
+        self == Self::ReadOnly
+    }
+
+    pub fn auto_approve(self) -> bool {
+        self == Self::Autonomous
+    }
+}
+
+pub fn resolve_permission_profile(
+    flag: Option<&str>,
+    config: Option<&str>,
+    env: Option<&str>,
+    yes: bool,
+) -> Result<PermissionProfile, String> {
+    match flag.or(config).or(env) {
+        Some("read-only") => Ok(PermissionProfile::ReadOnly),
+        Some("supervised") => Ok(PermissionProfile::Supervised),
+        Some("autonomous") => Ok(PermissionProfile::Autonomous),
+        Some(other) => Err(format!(
+            "unknown permission profile '{other}' (expected read-only, supervised, or autonomous)"
+        )),
+        None if yes => Ok(PermissionProfile::Autonomous),
+        None => Ok(PermissionProfile::Supervised),
+    }
+}
+
+pub fn resolve_permission_profile_for_flags(
+    flags: &crate::args::Flags,
+) -> Result<PermissionProfile, String> {
+    let config_profile = configured_permission_profile()?;
+    resolve_permission_profile(
+        flags.permission_profile.as_deref(),
+        config_profile.as_deref(),
+        std::env::var("CHAMP_PERMISSION_PROFILE").ok().as_deref(),
+        flags.yes,
+    )
+}
+
+fn configured_permission_profile() -> Result<Option<String>, String> {
+    let path = crate::config_cmd::config_path();
+    let bytes = match std::fs::read(&path) {
+        Ok(bytes) => bytes,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(format!("failed to read config {}: {error}", path.display())),
+    };
+    let doc: serde_yaml::Value = serde_yaml::from_slice(&bytes)
+        .map_err(|error| format!("invalid config {}: {error}", path.display()))?;
+    let Some(value) = doc
+        .get("agent")
+        .and_then(|agent| agent.get("permissionProfile"))
+    else {
+        return Ok(None);
+    };
+    let profile = value.as_str().ok_or_else(|| {
+        format!(
+            "config agent.permissionProfile must be a string (config: {})",
+            path.display()
+        )
+    })?;
+    Ok(Some(profile.to_string()))
+}
+
+pub fn permission_profile_lock_reason(
+    flags: &crate::args::Flags,
+    profile: PermissionProfile,
+) -> Option<String> {
+    let explicit_policy = flags.permission_profile.is_some()
+        || configured_permission_profile().ok().flatten().is_some()
+        || std::env::var_os("CHAMP_PERMISSION_PROFILE").is_some();
+    if explicit_policy {
+        Some(format!("startup policy: {}", profile.as_str()))
+    } else if flags.yes {
+        Some("--yes".into())
+    } else {
+        None
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PolicyRule {
     pub scope: String,
@@ -259,18 +354,6 @@ pub fn allow_shell_prefix_for_session_rule(command: &str) -> Option<PolicyRule> 
         decision: "ALLOW".into(),
         reason: Some("session prefix-scoped shell allow".into()),
     })
-}
-
-/// Returns the synthetic session rules for the `edit-only` / `workspace-write` profile:
-/// denies shell execution while allowing workspace editing tools.
-pub fn edit_only_profile_rules() -> Vec<PolicyRule> {
-    vec![PolicyRule {
-        scope: "session".into(),
-        kind: "shell".into(),
-        target: "*".into(),
-        decision: "DENY".into(),
-        reason: Some("edit-only profile blocks shell execution".into()),
-    }]
 }
 
 fn extract_host(url_or_host: &str) -> &str {
@@ -774,6 +857,25 @@ pub fn run_policy(cwd: &Path, validate_only: bool) -> (i32, String, String) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn permission_profile_resolution_uses_explicit_precedence_over_yes() {
+        let cases = [
+            (Some("read-only"), Some("autonomous"), None, true, Some(PermissionProfile::ReadOnly)),
+            (None, Some("supervised"), Some("autonomous"), true, Some(PermissionProfile::Supervised)),
+            (None, None, Some("read-only"), true, Some(PermissionProfile::ReadOnly)),
+            (None, None, None, true, Some(PermissionProfile::Autonomous)),
+            (None, None, None, false, Some(PermissionProfile::Supervised)),
+            (Some("invalid"), None, None, false, None),
+        ];
+        for (flag, config, env, yes, expected) in cases {
+            let actual = resolve_permission_profile(flag, config, env, yes).ok();
+            assert_eq!(actual, expected, "flag={flag:?}, config={config:?}, env={env:?}, yes={yes}");
+            if let Some(profile) = actual {
+                assert_eq!(profile.auto_approve(), profile == PermissionProfile::Autonomous);
+            }
+        }
+    }
     use std::fs;
 
     fn tmp(name: &str) -> PathBuf {
@@ -1036,10 +1138,5 @@ mod tests {
         assert_eq!(shell_ev.decision, "ALLOW");
         assert_eq!(shell_ev.source, "session");
 
-        let edit_only = PolicyLayers::default().with_session_rules(&edit_only_profile_rules());
-        assert_eq!(
-            evaluate_one(&edit_only, "shell", "ls", false, false).decision,
-            "DENY"
-        );
     }
 }

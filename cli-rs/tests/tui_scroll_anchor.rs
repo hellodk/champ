@@ -308,7 +308,7 @@ async fn render_new_message_indicator_jump_to_latest_and_resize_reflow() {
     );
 
     // Resize terminal narrower (reflow) and verify logical anchor item stays at top of viewport
-    let mut narrow_term = Terminal::new(TestBackend::new(54, 20)).unwrap();
+    let mut narrow_term = Terminal::new(TestBackend::new(60, 20)).unwrap();
     narrow_term.draw(|f| draw_ui(f, &mut st)).unwrap();
     assert_eq!(
         st.scroll_anchor.map(|a| a.item_index),

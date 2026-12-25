@@ -306,6 +306,7 @@ mod tests {
     use super::*;
 
     #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
     async fn pre_tool_use_exit_2_blocks_tool() {
         let _guard = crate::security::TEST_ENV_LOCK
             .lock()

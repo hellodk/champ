@@ -653,12 +653,12 @@ pub fn probe_bwrap_isolation() -> Result<String, String> {
             .output()
             .map_err(|e| {
                 format!(
-                    "`{bwrap_bin}` unavailable ({e}). Install bubblewrap (`sudo apt install bubblewrap` or `sudo dnf install bubblewrap`) or unset CHAMP_REQUIRE_OS_ISOLATION"
+                    "`{bwrap_bin}` unavailable ({e}). Install bubblewrap or explicitly set CHAMP_REQUIRE_OS_ISOLATION=0 to opt out"
                 )
             })?;
         if !out.status.success() {
             return Err(format!(
-                "`{bwrap_bin} --version` failed with status {}. Install bubblewrap (`sudo apt install bubblewrap`)",
+                "`{bwrap_bin} --version` failed with status {}. Install bubblewrap or explicitly set CHAMP_REQUIRE_OS_ISOLATION=0 to opt out",
                 out.status
             ));
         }
@@ -714,7 +714,24 @@ pub fn build_shell_command_std(
             })?;
             true
         }
-        OsIsolationMode::Auto => auto_bwrap_available(),
+        OsIsolationMode::Auto => {
+            #[cfg(target_os = "linux")]
+            {
+                if !auto_bwrap_available() {
+                    let detail = probe_bwrap_runtime_sandbox()
+                        .err()
+                        .unwrap_or_else(|| "runtime probe unavailable".into());
+                    return Err(format!(
+                        "OS isolation unavailable in Auto mode; refusing to run shell on the host: {detail}. Install bubblewrap or explicitly set CHAMP_REQUIRE_OS_ISOLATION=0 to opt out."
+                    ));
+                }
+                true
+            }
+            #[cfg(not(target_os = "linux"))]
+            {
+                false
+            }
+        }
     };
     if use_bwrap {
         #[cfg(target_os = "linux")]
@@ -796,6 +813,72 @@ fn now_secs() -> u64 {
 mod tests {
     use super::*;
 
+    struct HostShellOptOut {
+        _lock: std::sync::MutexGuard<'static, ()>,
+        previous: Option<std::ffi::OsString>,
+    }
+
+    impl Drop for HostShellOptOut {
+        fn drop(&mut self) {
+            if let Some(value) = self.previous.take() {
+                std::env::set_var("CHAMP_REQUIRE_OS_ISOLATION", value);
+            } else {
+                std::env::remove_var("CHAMP_REQUIRE_OS_ISOLATION");
+            }
+        }
+    }
+
+    fn host_shell_opt_out() -> HostShellOptOut {
+        let lock = crate::security::TEST_ENV_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let previous = std::env::var_os("CHAMP_REQUIRE_OS_ISOLATION");
+        std::env::set_var("CHAMP_REQUIRE_OS_ISOLATION", "0");
+        HostShellOptOut {
+            _lock: lock,
+            previous,
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn auto_isolation_fails_closed_when_bwrap_is_unavailable() {
+        struct Restore(Vec<(&'static str, Option<std::ffi::OsString>)>);
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                for (key, value) in self.0.drain(..) {
+                    if let Some(value) = value {
+                        std::env::set_var(key, value);
+                    } else {
+                        std::env::remove_var(key);
+                    }
+                }
+            }
+        }
+        let _env_guard = crate::security::TEST_ENV_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let _restore = Restore(
+            ["CHAMP_REQUIRE_OS_ISOLATION", "CHAMP_BWRAP_BIN"]
+                .into_iter()
+                .map(|key| (key, std::env::var_os(key)))
+                .collect(),
+        );
+        std::env::set_var("CHAMP_BWRAP_BIN", "/definitely/missing/champ-bwrap");
+        std::env::remove_var("CHAMP_REQUIRE_OS_ISOLATION");
+        let ws = std::env::temp_dir();
+        assert!(
+            build_shell_command_std(&ws, "true").is_err(),
+            "Auto must never silently run the host shell when bwrap is unavailable"
+        );
+
+        std::env::set_var("CHAMP_REQUIRE_OS_ISOLATION", "0");
+        assert!(build_shell_command_std(&ws, "true").is_ok());
+
+        std::env::set_var("CHAMP_REQUIRE_OS_ISOLATION", "1");
+        assert!(build_shell_command_std(&ws, "true").is_err());
+    }
+
     async fn wait_for_job(
         mgr: &JobManager,
         id: &str,
@@ -813,6 +896,7 @@ mod tests {
 
     #[tokio::test]
     async fn runs_reads_and_completes_background_job() {
+        let _host_shell = host_shell_opt_out();
         let mgr = Arc::new(JobManager::new());
         let ws = std::env::temp_dir();
         let snap = mgr.start(&ws, "echo hello-bg && sleep 0.05").await.unwrap();
@@ -824,9 +908,7 @@ mod tests {
 
     #[tokio::test]
     async fn rejects_jobs_over_max_active_cap() {
-        let _env_guard = crate::security::TEST_ENV_LOCK
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
+        let _host_shell = host_shell_opt_out();
         std::env::set_var("CHAMP_MAX_ACTIVE_JOBS", "2");
         let mgr = Arc::new(JobManager::new());
         let ws = std::env::temp_dir();
@@ -840,9 +922,7 @@ mod tests {
 
     #[tokio::test]
     async fn kills_background_job_at_wall_clock_timeout() {
-        let _env_guard = crate::security::TEST_ENV_LOCK
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
+        let _host_shell = host_shell_opt_out();
         std::env::set_var("CHAMP_JOB_WALL_CLOCK_TIMEOUT_SECS", "2");
         let mgr = Arc::new(JobManager::new());
         let ws = std::env::temp_dir();
@@ -854,6 +934,7 @@ mod tests {
 
     #[tokio::test]
     async fn kills_long_running_background_job() {
+        let _host_shell = host_shell_opt_out();
         let mgr = Arc::new(JobManager::new());
         let ws = std::env::temp_dir();
         let snap = mgr.start(&ws, "sleep 30").await.unwrap();
@@ -865,6 +946,7 @@ mod tests {
 
     #[tokio::test]
     async fn kill_workspace_terminates_active_jobs() {
+        let _host_shell = host_shell_opt_out();
         let mgr = Arc::new(JobManager::new());
         let ws = std::env::temp_dir().join(format!("champ-jobs-ws-{}", std::process::id()));
         let _ = std::fs::create_dir_all(&ws);
@@ -879,6 +961,7 @@ mod tests {
 
     #[tokio::test]
     async fn kill_owner_only_terminates_matching_owner_jobs() {
+        let _host_shell = host_shell_opt_out();
         let mgr = Arc::new(JobManager::new());
         let ws = std::env::temp_dir().join(format!("champ-jobs-owner-{}", std::process::id()));
         let _ = std::fs::create_dir_all(&ws);
@@ -909,9 +992,7 @@ mod tests {
 
     #[tokio::test]
     async fn log_truncates_and_concurrent_kill_all_terminates_jobs_and_children() {
-        let _env_guard = crate::security::TEST_ENV_LOCK
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
+        let _host_shell = host_shell_opt_out();
         std::env::set_var("CHAMP_MAX_ACTIVE_JOBS", "8");
         let mgr = Arc::new(JobManager::new());
         let ws = std::env::temp_dir();

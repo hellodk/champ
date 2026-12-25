@@ -1,16 +1,16 @@
 # Shell Sandboxing & Command Guard Rails
 
-Champ layers three independent controls for shell execution:
+Champ uses three shell-execution controls with different security properties:
 
 1. **Policy & Approval Gate (`policy_cmd.rs`)** — Evaluates `shell`, `path`, `tool`, `mcp`, `network`, `plugin`, and `subagent` rules across `managed`, `user`, and `workspace` layers, with interactive approval in `supervised` mode.
-2. **Command Classifier (`cli-rs/src/agent/sandbox.rs`)** — A **UX guard rail**, *not* a hard security boundary. It splits chained commands (`;`, `&&`, `||`, `|`) while respecting quotes and warns/blocks obvious destructive patterns (`sudo`, `rm -rf /`, `rm -r -f /`, `git reset --hard`, `git push --force`, `git clean -fd`, `find / -delete`, `chmod -R 777 /`, `chown -R ... /`, `shred`, `truncate -s 0`, pipe-to-shell, `mkfs`/`dd`).
-3. **OS Isolation (`cli-rs/src/agent/jobs.rs`)** — Kernel-level containment around shell execution and sensitive environment variable stripping (`strip_sensitive_env_std` / `strip_sensitive_env_tokio`).
+2. **Command Classifier (`cli-rs/src/agent/sandbox.rs`)** — A best-effort **UX guard rail only**, not a security boundary. It recognizes chained commands and common interpreter `-c`/`-e` payloads, then warns/blocks obvious destructive patterns.
+3. **OS Isolation (`cli-rs/src/agent/jobs.rs`)** — Linux bubblewrap isolation is the shell security boundary when available. Sensitive environment variables are stripped independently (`strip_sensitive_env_std` / `strip_sensitive_env_tokio`).
 
 ## Linux (`bubblewrap`)
 
-- **Default behavior (`Auto`)**: When `bwrap` is installed and the runtime unprivileged namespace probe succeeds, `build_shell_command` / `build_shell_command_std` enable OS isolation automatically.
+- **Default behavior (`Auto`)**: `build_shell_command` / `build_shell_command_std` enable OS isolation only when `bwrap` is installed and the runtime namespace probe succeeds. If it does not, shell execution fails closed instead of running on the host.
 - **Fail-closed (`CHAMP_REQUIRE_OS_ISOLATION=1`)**: Fails closed if `bwrap` is unavailable or cannot create namespaces.
-- **Explicit opt-out (`CHAMP_REQUIRE_OS_ISOLATION=0`)**: Runs on the host shell without `bwrap` (still strips sensitive environment variables).
+- **Explicit opt-out (`CHAMP_REQUIRE_OS_ISOLATION=0`)**: Deliberately runs on the host shell without `bwrap` (still strips sensitive environment variables). This is an operator opt-out.
 - **Network**: Isolated by default under `bwrap`; opt in with `CHAMP_ISOLATION_ALLOW_NETWORK=1`.
 - **Diagnostics**: Active status is reported in `champ doctor` and the TUI details/context view.
 
@@ -22,7 +22,7 @@ Champ layers three independent controls for shell execution:
 
 ### macOS (`sandbox-exec` / Seatbelt)
 - Generate a minimal per-workspace SBPL profile allowing read access to system paths (`/usr`, `/bin`, `/System`, `/Library`), read/write access to the canonical workspace and a temporary directory, and denying outbound network unless `CHAMP_ISOLATION_ALLOW_NETWORK=1`.
-- Probe `/usr/bin/sandbox-exec` once at startup before enabling `Auto` mode; fail closed if `CHAMP_REQUIRE_OS_ISOLATION=1` and unavailable.
+- `Auto` currently runs without bubblewrap on non-Linux platforms; do not treat that as OS isolation. `CHAMP_REQUIRE_OS_ISOLATION=1` fails closed there.
 - Note: `sandbox-exec` is marked deprecated by Apple but remains present on macOS; evaluate Endpoint Security / App Sandbox alternatives if Apple removes it.
 
 ### Windows (Job Objects / AppContainer)
