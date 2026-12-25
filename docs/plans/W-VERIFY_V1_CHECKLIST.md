@@ -1,6 +1,7 @@
 # W-VERIFY V.1 — Ratatui terminal QA (manual)
 
-**Gate:** [#526](https://github.com/hellodk/champ/issues/526) **closed** (2026-12-25) — engineer automated sign-off on `develop` @ `5cea172`; optional live session script remains for product QA.  
+**Gate:** [#526](https://github.com/hellodk/champ/issues/526) **closed** (2026-12-25) — engineer automated sign-off on `develop` @ `5cea172`.  
+**Live session helper:** `pnpm run w-verify:v1-live` → `scripts/w-verify-v1-live-session.sh` (automated matrix + manual script for product QA).  
 **Install:** Rust-only — `CHAMP_INSTALL_TS=0` curl `install.sh` or release asset; no `champ-ts` on PATH.  
 **CI automation:** `cargo test --test tui_shared_fixture all_worker_fixtures_survive_wverify_terminal_matrix --features tui` covers cols/rows **60×20, 80×28, 100×40, 140×40** for every `worker-*.json` fixture (optional per-fixture `matrix_contains` for narrow terminals).
 

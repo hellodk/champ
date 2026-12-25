@@ -477,9 +477,25 @@ window.ChampPanels = Object.assign(window.ChampPanels ?? {}, {
   bindComposerPrimaryButton,
 });
 
+import { bootstrapChatShell } from "./chat-shell-bootstrap";
+
 export type {
   ChatShellHeaderHandle,
   ChatActionBarHandle,
   ChatFileAttachmentsHandle,
   ChatMessagesScrollHandle,
 };
+
+// #app chat shell — legacy static/main.js retired (#600).
+if (document.getElementById("app")) {
+  const w = window as Window & {
+    vscode?: {
+      postMessage(message: unknown): void;
+      getState(): Record<string, unknown> | undefined;
+      setState(state: Record<string, unknown>): void;
+    };
+  };
+  if (w.vscode) {
+    bootstrapChatShell(w.vscode);
+  }
+}

@@ -263,9 +263,17 @@ if [ -n "$RUST_BIN" ] && [ -z "$LOCAL_TARBALL" ]; then
   exit 0
 fi
 
-CHAMP_INSTALL_TS="${CHAMP_INSTALL_TS:-0}"
+if [ "${CHAMP_INSTALL_TS:-0}" = "1" ]; then
+  echo "champ install: CHAMP_INSTALL_TS / champ-ts npm global removed in v3.0.0 — use native Rust \`champ\` only (https://github.com/hellodk/champ#install)" >&2
+  exit 1
+fi
 
-# GitHub release: Rust `champ` by default (no Node). Optional TS via CHAMP_INSTALL_TS=1.
+if [ -n "$LOCAL_TARBALL" ]; then
+  echo "champ install: signed npm tarball install removed in v3.0.0 — use GitHub Rust release or CHAMP_INSTALL_RUST_BIN" >&2
+  exit 1
+fi
+
+# GitHub release: Rust `champ` only (no Node, no champ-ts).
 if [ -z "$LOCAL_TARBALL" ] && [ -z "$RUST_BIN" ]; then
   BIN_DIR="${CHAMP_PREFIX:-$HOME/.local}/bin"
   CHAMP_BIN="$BIN_DIR/champ"
@@ -276,18 +284,14 @@ if [ -z "$LOCAL_TARBALL" ] && [ -z "$RUST_BIN" ]; then
     export PATH="$BIN_DIR:$PATH"
     hash -r 2>/dev/null || true
     REPORTED_RAW="$("$CHAMP_BIN" --version 2>/dev/null || true)"
-    if [ "$CHAMP_INSTALL_TS" != "1" ]; then
-      echo "champ install: installed native Rust CLI to $CHAMP_BIN (no Node required)" >&2
-      echo "champ install: champ-ts (legacy Ink CLI) is deprecated — removed in v3.0.0; optional install: CHAMP_INSTALL_TS=1" >&2
-      printf '%s\n' "$REPORTED_RAW"
-      exit 0
-    fi
-    RUST_BIN="$CHAMP_BIN"
-    echo "champ install: Rust CLI at $CHAMP_BIN; installing champ-ts from signed tarball…" >&2
+    echo "champ install: installed native Rust CLI to $CHAMP_BIN (no Node required)" >&2
+    printf '%s\n' "$REPORTED_RAW"
+    exit 0
   elif [ "$rust_status" -eq 2 ]; then
     exit 1
   else
-    echo "champ install: Rust release asset unavailable — using signed npm tarball (champ-ts)" >&2
+    echo "champ install: Rust release asset unavailable for this platform — cannot install (champ-ts npm fallback removed in v3)" >&2
+    exit 1
   fi
 fi
 

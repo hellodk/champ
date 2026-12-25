@@ -290,8 +290,7 @@ describe("ChatViewProvider", () => {
 
       // Capture the callback the provider passes to processMessage.
       let capturedRequestApproval:
-        | ((description: string) => Promise<boolean>)
-        | undefined;
+        ((description: string) => Promise<boolean>) | undefined;
       (agent.processMessage as ReturnType<typeof vi.fn>).mockImplementation(
         async (_text: string, opts: never) => {
           capturedRequestApproval = (
@@ -335,8 +334,7 @@ describe("ChatViewProvider", () => {
       provider.resolveWebviewView(view as never, {} as never, {} as never);
 
       let capturedRequestApproval:
-        | ((description: string) => Promise<boolean>)
-        | undefined;
+        ((description: string) => Promise<boolean>) | undefined;
       (agent.processMessage as ReturnType<typeof vi.fn>).mockImplementation(
         async (_text: string, opts: never) => {
           capturedRequestApproval = (
@@ -1366,15 +1364,13 @@ describe("ChatViewProvider", () => {
       expect(writtenPayloads).not.toContain("sk-onboarding-secret-999");
     });
 
-    it("loads components.js before main.js with single acquireVsCodeApi bootstrap", () => {
+    it("loads components.js only with single acquireVsCodeApi bootstrap (#600)", () => {
       const view = createMockWebviewView(postMessage);
       provider.resolveWebviewView(view as never, {} as never, {} as never);
       const html = view.webview.html;
       expect(html).toContain("window.vscode=acquireVsCodeApi()");
-      const compIdx = html.indexOf("components.js");
-      const mainIdx = html.indexOf("main.js");
-      expect(compIdx).toBeGreaterThan(-1);
-      expect(mainIdx).toBeGreaterThan(compIdx);
+      expect(html).toContain("components.js");
+      expect(html).not.toContain("main.js");
     });
   });
 });

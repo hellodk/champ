@@ -111,7 +111,7 @@ Phases 0–4 above are complete on `feat/rust-phase2`. Remaining north-star work
 | 5.1 | `champ-ts` npm bin + `postinstall` deprecation notice | **Done** (v2.22.x) |
 | 5.2 | `install.sh` Rust-first; `CHAMP_INSTALL_TS=1` opt-in | **Done** |
 | 5.3 | Remove `ts_delegate` / `CHAMP_USE_TS_CLI` from `cli-rs` | **Done** ([#527](https://github.com/hellodk/champ/issues/527)) |
-| 5.4 | Retire Ink `src/tui/` from runtime; Ratatui-only default | Open ([#526](https://github.com/hellodk/champ/issues/526)) |
-| 5.5 | npm tarball extension-only or stop publishing global CLI | Open ([#525](https://github.com/hellodk/champ/issues/525)) |
+| 5.4 | Retire Ink `src/tui/` from runtime; Ratatui-only default | **Done** — Ratatui default; Ink dev-only in local `dist/cli.js` build |
+| 5.5 | npm tarball extension-only or stop publishing global CLI | **Done** — v3.0.0 metadata-only npm pack; `champ-ts` bin removed ([#525](https://github.com/hellodk/champ/issues/525)) |
 
 Sequencing: **[plans/TS_SUNSET_UX_README_PLAN.md](plans/TS_SUNSET_UX_README_PLAN.md)** §7–8 (W-RAT → W-RUST R.5 → W-NPM Phase B).

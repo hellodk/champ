@@ -5,7 +5,7 @@ import { resolve } from "node:path";
 const root = resolve(process.cwd());
 
 describe("Rust CLI Phase 3 (TS deprecation)", () => {
-  it("deprecation plan marks phase 3 complete and npm bin is champ-ts", () => {
+  it("v3.0 removes champ-ts npm bin (#525)", () => {
     const plan = readFileSync(
       resolve(root, "docs/DEPRECATE_TS_CLI.md"),
       "utf8",
@@ -15,16 +15,17 @@ describe("Rust CLI Phase 3 (TS deprecation)", () => {
     );
     const pkg = JSON.parse(
       readFileSync(resolve(root, "package.json"), "utf8"),
-    ) as { bin?: Record<string, string> };
-    expect(pkg.bin?.["champ-ts"]).toBe("dist/cli.js");
+    ) as { bin?: Record<string, string>; version: string };
+    expect(pkg.version.startsWith("3.")).toBe(true);
+    expect(pkg.bin?.["champ-ts"]).toBeUndefined();
     expect(pkg.bin?.champ).toBeUndefined();
   });
 
   it("install.sh defaults to Rust release binary without Node", () => {
     const installer = readFileSync(resolve(root, "scripts/install.sh"), "utf8");
     expect(installer).toMatch(/install_rust_from_github_release/);
+    expect(installer).toMatch(/removed in v3/);
     expect(installer).toMatch(/CHAMP_INSTALL_TS/);
-    expect(installer).toMatch(/champ-ts/);
     expect(installer).toMatch(/no Node required/i);
   });
 
