@@ -245,10 +245,10 @@ Production UX milestone #364 closed; **line-count and manual QA debt remains**.
 | 4 | [#526](https://github.com/hellodk/champ/issues/526) — Ratatui chat + approvals P0 | W-RAT T.2–T.3 | **Closed** — W-VERIFY V.1 automated gate ([sign-off](W-VERIFY_V1_ENGINEER_SIGNOFF_2026-12-25.md)) |
 | 5 | #526 — Ratatui sessions + models | W-RAT T.4 | **Closed** — `worker-sessions-v1.json` + `worker-models-v1.json` in shared fixture harness |
 | 6 | #524 — README comparison + quickstart + tests | W-DOCS · [#528](https://github.com/hellodk/champ/issues/528) | **Merged** |
-| 7 | W-WV — `main.js` shrink + provider extraction | W-WV W.1–W.3 | **Done** — [#592](https://github.com/hellodk/champ/pull/592); `main.js` ~374 lines; MR-4 / [#600](https://github.com/hellodk/champ/issues/600) for `main.js` retirement |
-| 8 | W-VERIFY V.1 manual QA sign-off | W-VERIFY | **Done** — automated gate [2026-12-25](W-VERIFY_V1_ENGINEER_SIGNOFF_2026-12-25.md); live session script optional |
+| 7 | W-WV — `main.js` shrink + provider extraction | W-WV W.1–W.3 | **Done** — [#592](https://github.com/hellodk/champ/pull/592) shrink; [#621](https://github.com/hellodk/champ/pull/621) retires `static/main.js` ([#600](https://github.com/hellodk/champ/issues/600)) |
+| 8 | W-VERIFY V.1 manual QA sign-off | W-VERIFY | **Done** — automated gate [2026-12-25](W-VERIFY_V1_ENGINEER_SIGNOFF_2026-12-25.md); `pnpm run w-verify:v1-live` ([#621](https://github.com/hellodk/champ/pull/621)) |
 | 9 | `v2.23.x` — deprecation warnings | W-NPM Phase A | **Partial** — `postinstall` + `install.sh` notices shipped in v2.22.x; CHANGELOG sweep in v2.23 PR |
-| 10 | [#525](https://github.com/hellodk/champ/issues/525) — remove `ts_delegate`, Ink, npm CLI (`v3.0`) | W-INK + W-NPM Phase B | **Planned** |
+| 10 | [#525](https://github.com/hellodk/champ/issues/525) — remove `ts_delegate`, Ink, npm CLI (`v3.0`) | W-INK + W-NPM Phase B | **Done** — v3.0.0 metadata-only npm ([#621](https://github.com/hellodk/champ/pull/621)) |
 | 11 | Extension Rust RPC default (MR-2) | W-RUST-EXT · W-PARITY P.3 | **Shipped** — `champ.experimental.rustAgent` default `true` after W-VERIFY V.1 |
 
 Keep PRs &lt; ~400 lines of meaningful diff where possible ([IMPLEMENTATION_PLAN.md](../IMPLEMENTATION_PLAN.md) policy).
@@ -304,7 +304,7 @@ Production UX milestone issues (#336–#341, …) remain separate — use `scrip
 
 ## 14. Definition of done (program level)
 
-- [ ] **G1:** No published user path requires `node`, `champ-ts`, or Ink (closes with [#525](https://github.com/hellodk/champ/issues/525)).
+- [x] **G1:** No published user path requires `node`, `champ-ts`, or Ink — v3.0.0 npm metadata-only; `install.sh` rejects legacy TS install ([#525](https://github.com/hellodk/champ/issues/525) / [#621](https://github.com/hellodk/champ/pull/621)); Ink remains dev-only in local `dist/cli.js`.
 - [x] **G2:** Single default TUI (Ratatui), webview shell thinned, CLI↔IDE documented — #524 + W-WV W.1–W.3 + [#526](https://github.com/hellodk/champ/issues/526) closed (W-VERIFY V.1).
 - [ ] **G4:** Maximum Rust — extension chat uses bundled `champ` RPC by default; TS duplicate agent loop retired — **partial:** MR-2/MR-3 shipped; **MR-4** glue shrink + optional TS loop removal ([#337](https://github.com/hellodk/champ/issues/337)).
 - [x] **G3:** README is the single entrypoint with honest category comparison and v3 migration notes ([#528](https://github.com/hellodk/champ/issues/528) / #524).

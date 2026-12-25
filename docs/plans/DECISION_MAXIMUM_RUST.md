@@ -60,11 +60,11 @@ flowchart LR
 
 | Phase | Scope | Exit criteria |
 |-------|--------|---------------|
-| **MR-0** | Ratatui P0 + zero `champ-ts` on CLI paths ([#526](https://github.com/hellodk/champ/issues/526), [#525](https://github.com/hellodk/champ/issues/525)) | **Partial** — Ratatui P0 signed off (W-VERIFY V.1); `champ-ts` removal tracked in [#525](https://github.com/hellodk/champ/issues/525) |
+| **MR-0** | Ratatui P0 + zero `champ-ts` on CLI paths ([#526](https://github.com/hellodk/champ/issues/526), [#525](https://github.com/hellodk/champ/issues/525)) | **Done** — W-VERIFY V.1; v3.0.0 removes published `champ-ts` ([#621](https://github.com/hellodk/champ/pull/621)) |
 | **MR-1** | RPC contract freeze + parity tests (W-PARITY P.2) | **Done** — v1 fixture + TS/Rust parity tests + SDK breaking-change policy; Rust `champ --rpc` emits `turn.done` on terminal agent failures (TS parity) |
 | **MR-2** | Extension delegates **turn execution** to `champ --rpc` behind `champ.experimental.rustAgent` (W-PARITY P.3 → promoted default) | **Shipped (default on)** — `RpcAgentAdapter`, multi-session `load_session` / `hydrate_transcript`, webview history sync; `champ.experimental.rustAgent` defaults `true` after W-VERIFY V.1 |
 | **MR-3** | Move extension-only hot paths: index rebuild trigger, LSP-bridge tools, MCP process spawn — **orchestration in TS, execution in Rust** | **Done** ([#617](https://github.com/hellodk/champ/pull/617)) — `champ index` routing; with `rustAgent`, extension skips TS MCP spawn (`list_mcp`), releases TS LSP pool and surfaces `list_lsp` |
-| **MR-4** | Shrink TS surface: minimal `extension.ts`, split providers to glue; webview stays thin shell ([#337](https://github.com/hellodk/champ/issues/337) / [#600](https://github.com/hellodk/champ/issues/600)) | **In progress** — `mr4-loc-budget.test.ts`; **#600 done** (`chat-shell-bootstrap.ts`, no `static/main.js`); extension glue shrink |
+| **MR-4** | Shrink TS surface: minimal `extension.ts`, split providers to glue; webview stays thin shell ([#337](https://github.com/hellodk/champ/issues/337) / [#600](https://github.com/hellodk/champ/issues/600)) | **In progress** — `mr4-loc-budget.test.ts`; **#600 closed** ([#621](https://github.com/hellodk/champ/pull/621)); extension glue shrink |
 
 Phases MR-2+ are **new scope** relative to v3 “TS CLI removal only.”
 

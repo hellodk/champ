@@ -39,7 +39,7 @@
 
 | Role | Name | Date | Notes |
 |------|------|------|-------|
-| Engineer | CI automation | 2026-12-25 | Full W-VERIFY V.1 automated matrix (see `W-VERIFY_V1_ENGINEER_SIGNOFF_2026-12-25.md`); live session script optional |
+| Engineer | CI automation | 2026-12-25 | Full W-VERIFY V.1 automated matrix (see `W-VERIFY_V1_ENGINEER_SIGNOFF_2026-12-25.md`); `pnpm run w-verify:v1-live` ([#621](https://github.com/hellodk/champ/pull/621)) |
 | Product | | | |
 
 Store completed copy under `local-plans/` (gitignored) if needed; link issue #526 when closing.

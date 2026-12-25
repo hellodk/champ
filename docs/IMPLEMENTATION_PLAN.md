@@ -63,7 +63,7 @@ All P0, P1, and P2 remediation items from the 2026-12-06 review have been implem
 | [#356](https://github.com/hellodk/champ/issues/356) | Responsive workspace context rail | **Implemented & unit-tested**: `ContextRail` on 120+ cols / 28+ rows, `chatTranscriptWidth(columns, rows)` wired into `app.tsx`, short-height & compact collapse tests. |
 | [#341](https://github.com/hellodk/champ/issues/341) | Incremental module decomposition | **Extracted & unit-tested**: `team-run-checkpoints.ts`, `src/tui/input-router.ts`, `src/tui/screens/chat-controller.ts`, `src/agent/team-worktree-lifecycle.ts`, `src/cli/session-commands.ts`, `src/extension-helpers.ts` secret helpers. |
 | [#336](https://github.com/hellodk/champ/issues/336) | VS Code settings & onboarding parity | **Implemented & unit-tested**: `SETTINGS_REGISTRY` bridge + `restartRequired` + `agent.yoloMode` alignment, `OnboardingPanel` URL validation & partial-readiness UI, `apiKeySaver` SecretStorage persistence on onboarding completion, `USER_GUIDE.md`/`CONFIG.md` aligned. |
-| [#337](https://github.com/hellodk/champ/issues/337) | Legacy webview DOM → Preact | **Implemented & unit-tested**: `ChatComposer`, `ToolActivityCard`, `MessageEditor`, `SkillDropdown`, and `EmptyState` migrated to Preact (`webview-ui/src/components/`) with `components.js` loaded before `main.js` and `build-sync.test.ts` parity assertions. |
+| [#337](https://github.com/hellodk/champ/issues/337) | Legacy webview DOM → Preact | **Closed** — Preact owns chat UI; `chat-shell-bootstrap.ts` in `components.js` (no `static/main.js`); `build-sync.test.ts` parity assertions. |
 
 The issue tracker is the source of truth for acceptance and closure. Close only
 the items whose acceptance criteria, CI checks, and manual QA (§5) are satisfied.
@@ -85,17 +85,18 @@ the items whose acceptance criteria, CI checks, and manual QA (§5) are satisfie
 | [#526](https://github.com/hellodk/champ/issues/526) | `ratatui-p0-parity` | Ratatui-only TUI: chat, approvals, sessions, models | **Closed** — W-VERIFY V.1 automated gate + engineer sign-off ([#619](https://github.com/hellodk/champ/pull/619)) |
 | [#527](https://github.com/hellodk/champ/issues/527) | `rust-zero-delegate` | Native hot paths; delete `ts_delegate` | **Done** — `ts_delegate.rs` removed; `CHAMP_USE_TS_CLI` warns + native path |
 | [#528](https://github.com/hellodk/champ/issues/528) | `readme-ga-positioning` | README comparison, quickstart, sunset copy | **Closed** (#524 + readme-comprehensive tests) |
+| [#600](https://github.com/hellodk/champ/issues/600) | `mainjs-retirement` | Retire legacy `main.js`; typed bootstrap in bundle | **Closed** ([#621](https://github.com/hellodk/champ/pull/621)) |
 
 ### 4.2 Workstream status
 
 | Workstream | Delivered (merged) | Outstanding |
 |------------|-------------------|-------------|
 | **W-GATE** — CI + release | **Done** — #523/#524/#521; #532 PR CI; #534 queued-runner skip + LSP; **G.4** P0 triples in `release.yml` + `install.sh` Windows/Git Bash detect; **v2.22.2** ([#533](https://github.com/hellodk/champ/pull/533)) | Post-release smoke (G.5): `install.sh` → `champ doctor` on each triple |
-| **W-RUST** — zero delegate | `zero_ts_delegate_gate.rs`; `test/integration/rust-no-ts-delegate.integration.test.ts`; `ts_delegate` removed (#527) | Browser/Playwright native path (#525) |
-| **W-RAT** — Ratatui P0 | Native TUI default; #526 closed | Ink removal ships with #525 (v3.0) |
-| **W-WV** — webview shrink | W.1–W.3 + **#600**: `chat-shell-bootstrap.ts` in `components.js`; `static/main.js` removed | MR-4 LOC budgets on extension glue |
-| **W-DOCS** — README | #524: category comparison table, 3-step quickstart, migration table, `USER_GUIDE` CLI↔IDE matrix | `docs/INSTALL.md` lockstep when v2.23 deprecation ships |
-| **W-INK / W-NPM** | Install warns; `CHAMP_INSTALL_TS=1` opt-in | Phase A **v2.23.x** warnings; Phase B **v3.0.0** removal (#525) |
+| **W-RUST** — zero delegate | `zero_ts_delegate_gate.rs`; `test/integration/rust-no-ts-delegate.integration.test.ts`; `ts_delegate` removed (#527) | Browser/Playwright native path (post-v3 follow-up) |
+| **W-RAT** — Ratatui P0 | Native TUI default; #526 closed; published Ink/`champ-ts` paths removed (#525 / v3.0) | — |
+| **W-WV** — webview shrink | W.1–W.3 + **#600** closed: `chat-shell-bootstrap.ts` in `components.js`; `static/main.js` removed | MR-4 LOC budgets on extension glue |
+| **W-DOCS** — README | #524: category comparison table, 3-step quickstart, migration table, `USER_GUIDE` CLI↔IDE matrix | `docs/INSTALL.md` lockstep for v3 install copy |
+| **W-INK / W-NPM** | v3.0.0 metadata-only npm; `CHAMP_INSTALL_TS` / tarball install hard-fail ([#621](https://github.com/hellodk/champ/pull/621)) | v2.23.x deprecation notice sweep (optional) |
 | **W-VERIFY** | V.1 automated matrix + [engineer sign-off](plans/W-VERIFY_V1_ENGINEER_SIGNOFF_2026-12-25.md); V.2 bootstrap line CI; `pnpm run w-verify:v1-live` | Product live `champ --tui` session (manual) |
 | **W-PARITY** / **W-RUST-EXT** | P.2 contract; P.3/E.2 **MR-2 default on** ([#619](https://github.com/hellodk/champ/pull/619)); E.3 **MR-3** ([#617](https://github.com/hellodk/champ/pull/617)) | **MR-4** LOC budgets + TS glue shrink ([#337](https://github.com/hellodk/champ/issues/337) / [#600](https://github.com/hellodk/champ/issues/600)) |
 
@@ -111,5 +112,6 @@ the items whose acceptance criteria, CI checks, and manual QA (§5) are satisfie
 | [#592](https://github.com/hellodk/champ/pull/592) | W-WV W.1 `main.js` bootstrap + Ratatui models fixture |
 | [#617](https://github.com/hellodk/champ/pull/617) | MR-3 Rust index/LSP/MCP delegation when `rustAgent` is on |
 | [#619](https://github.com/hellodk/champ/pull/619) | MR-2 default-on; W-VERIFY V.1 sign-off; closes #526 |
+| [#621](https://github.com/hellodk/champ/pull/621) | #600 `main.js` retirement; v3.0.0 npm metadata-only (#525); `w-verify:v1-live` |
 
 Close epics only when plan §14 definition-of-done boxes are satisfied and required CI is green on `master`.
