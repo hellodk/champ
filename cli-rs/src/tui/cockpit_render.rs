@@ -336,7 +336,7 @@ fn compute_transcript_prefix_layout(state: &TuiState, width: u16) -> TranscriptP
             return prefix.clone();
         }
     }
-    let rendered = transcript_prefix_lines(state);
+    let rendered = transcript_prefix_lines(state, width);
     let mut item_visual_starts = Vec::with_capacity(rendered.item_line_ranges.len());
     let mut item_visual_heights = Vec::with_capacity(rendered.item_line_ranges.len());
     let mut running_row = 0usize;
@@ -367,7 +367,7 @@ fn compute_transcript_prefix_layout(state: &TuiState, width: u16) -> TranscriptP
 
 pub(crate) fn compute_transcript_layout(state: &TuiState, width: u16) -> TranscriptLayout {
     let prefix = compute_transcript_prefix_layout(state, width);
-    let tail_lines = live_tail_lines(state);
+    let tail_lines = live_tail_lines(state, width);
     let tail_h = wrapped_line_count(&tail_lines, width);
     let total_visual_lines = prefix.transcript_visual_total + tail_h;
 
@@ -428,8 +428,103 @@ pub(crate) fn scroll_top_from_anchor(
     }
 }
 
-fn transcript_prefix_lines(state: &TuiState) -> TranscriptRenderResult {
+fn parse_inline_markdown_spans(
+    text: &str,
+    base: Style,
+    code_style: Style,
+) -> Vec<Span<'static>> {
+    let mut spans = Vec::new();
+    let mut buf = String::new();
+    let bytes = text.as_bytes();
+    let mut i = 0;
+
+    let flush = |buf: &mut String, style: Style, out: &mut Vec<Span<'static>>| {
+        if !buf.is_empty() {
+            out.push(Span::styled(std::mem::take(buf), style));
+        }
+    };
+
+    while i < text.len() {
+        if bytes[i] == b'`' {
+            if let Some(rel_end) = text[i + 1..].find('`') {
+                flush(&mut buf, base, &mut spans);
+                let code = &text[i + 1..i + 1 + rel_end];
+                spans.push(Span::styled(code.to_string(), code_style));
+                i += rel_end + 2;
+                continue;
+            }
+        }
+        if text[i..].starts_with("**") {
+            if let Some(rel_end) = text[i + 2..].find("**") {
+                if rel_end > 0 {
+                    flush(&mut buf, base, &mut spans);
+                    let bold = &text[i + 2..i + 2 + rel_end];
+                    spans.push(Span::styled(
+                        bold.to_string(),
+                        base.add_modifier(Modifier::BOLD),
+                    ));
+                    i += rel_end + 4;
+                    continue;
+                }
+            }
+        }
+        let ch = text[i..].chars().next().unwrap();
+        buf.push(ch);
+        i += ch.len_utf8();
+    }
+    flush(&mut buf, base, &mut spans);
+    if spans.is_empty() {
+        spans.push(Span::styled(String::new(), base));
+    }
+    spans
+}
+
+fn wrap_line_for_gutter(line: &str, max_content_width: usize) -> Vec<String> {
+    if max_content_width == 0 || line.is_empty() {
+        return vec![line.to_string()];
+    }
+    let mut out = Vec::new();
+    let mut current = String::new();
+    let mut current_w = 0usize;
+
+    for token in line.split_inclusive(' ') {
+        let tok_w = Span::raw(token).width();
+        if current_w > 0 && current_w + tok_w > max_content_width {
+            out.push(current.trim_end().to_string());
+            current.clear();
+            current_w = 0;
+        }
+        if tok_w > max_content_width && current_w == 0 {
+            let mut chunk = String::new();
+            let mut chunk_w = 0usize;
+            for ch in token.chars() {
+                let cw = Span::raw(ch.to_string()).width().max(1);
+                if chunk_w > 0 && chunk_w + cw > max_content_width {
+                    out.push(std::mem::take(&mut chunk));
+                    chunk_w = 0;
+                }
+                chunk.push(ch);
+                chunk_w += cw;
+            }
+            if !chunk.is_empty() {
+                current = chunk;
+                current_w = chunk_w;
+            }
+        } else {
+            current.push_str(token);
+            current_w += tok_w;
+        }
+    }
+    if !current.is_empty() || out.is_empty() {
+        out.push(current.trim_end().to_string());
+    }
+    out
+}
+
+fn transcript_prefix_lines(state: &TuiState, width: u16) -> TranscriptRenderResult {
     let t = state.theme;
+    // Reserve 2 cols for left "▎ " gutter and 1 col right margin.
+    let content_w = (width as usize).saturating_sub(3);
     let mut lines: Vec<Line<'static>> = Vec::new();
     let mut last_error_action_line_idx = None;
     let mut item_line_ranges: Vec<(usize, usize)> = Vec::with_capacity(state.transcript.len());
@@ -474,15 +569,32 @@ fn transcript_prefix_lines(state: &TuiState) -> TranscriptRenderResult {
             lines.push(Line::from(spans).style(row_style));
         }
 
+        let base_text_style = Style::default().fg(text_fg).bg(card_bg);
+        let code_style = Style::default()
+            .fg(t.accent())
+            .bg(t.user_card_bg());
         for raw_l in item.text.split('\n') {
             let l = raw_l.strip_suffix('\r').unwrap_or(raw_l);
-            lines.push(
-                Line::from(vec![
-                    Span::styled("▎", Style::default().fg(bar_color).bg(card_bg)),
-                    Span::styled(format!(" {l}"), Style::default().fg(text_fg).bg(card_bg)),
-                ])
-                .style(row_style),
-            );
+            let wrapped_rows = if width > 0 {
+                wrap_line_for_gutter(l, content_w)
+            } else {
+                vec![l.to_string()]
+            };
+            for row_text in wrapped_rows {
+                let mut spans = vec![
+                    Span::styled("▎ ", Style::default().fg(bar_color).bg(card_bg)),
+                ];
+                if item.kind == TranscriptKind::Assistant {
+                    spans.extend(parse_inline_markdown_spans(
+                        &row_text,
+                        base_text_style,
+                        code_style,
+                    ));
+                } else {
+                    spans.push(Span::styled(row_text, base_text_style));
+                }
+                lines.push(Line::from(spans).style(row_style));
+            }
         }
 
         if let Some(err) = &item.inline_error {
@@ -553,7 +665,7 @@ fn transcript_prefix_lines(state: &TuiState) -> TranscriptRenderResult {
     }
 }
 
-fn live_tail_lines(state: &TuiState) -> Vec<Line<'static>> {
+fn live_tail_lines(state: &TuiState, width: u16) -> Vec<Line<'static>> {
     let t = state.theme;
     let mut lines: Vec<Line<'static>> = Vec::new();
     if state.busy {
@@ -612,18 +724,28 @@ fn live_tail_lines(state: &TuiState) -> Vec<Line<'static>> {
 
     if !state.streaming_buf.is_empty() {
         let llm_style = Style::default().bg(t.llm_card_bg());
+        let base_text_style = Style::default().fg(t.fg()).bg(t.llm_card_bg());
+        let code_style = Style::default().fg(t.accent()).bg(t.user_card_bg());
+        let content_w = (width as usize).saturating_sub(3);
         for raw_l in state.streaming_buf.split('\n') {
             let l = raw_l.strip_suffix('\r').unwrap_or(raw_l);
-            lines.push(
-                Line::from(vec![
-                    Span::styled("▎", Style::default().fg(t.hairline()).bg(t.llm_card_bg())),
-                    Span::styled(
-                        format!(" {l}"),
-                        Style::default().fg(t.fg()).bg(t.llm_card_bg()),
-                    ),
-                ])
-                .style(llm_style),
-            );
+            let wrapped_rows = if width > 0 {
+                wrap_line_for_gutter(l, content_w)
+            } else {
+                vec![l.to_string()]
+            };
+            for row_text in wrapped_rows {
+                let mut spans = vec![Span::styled(
+                    "▎ ",
+                    Style::default().fg(t.hairline()).bg(t.llm_card_bg()),
+                )];
+                spans.extend(parse_inline_markdown_spans(
+                    &row_text,
+                    base_text_style,
+                    code_style,
+                ));
+                lines.push(Line::from(spans).style(llm_style));
+            }
         }
     }
 
@@ -710,7 +832,11 @@ fn composer_top_render(state: &TuiState, compact: bool) -> ComposerTopRender {
     let health_label = match state.doctor_dot.as_str() {
         "ok" => {
             if let Some(ms) = state.health_latency_ms {
-                format!("● Healthy ({ms}ms)")
+                if ms == 0 {
+                    "● Healthy (<1ms)".to_string()
+                } else {
+                    format!("● Healthy ({ms}ms)")
+                }
             } else {
                 "● Healthy".to_string()
             }
