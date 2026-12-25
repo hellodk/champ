@@ -160,6 +160,7 @@ dependencies = [
  "thiserror",
  "tokio",
  "tokio-util",
+ "unicode-segmentation",
  "walkdir",
 ]
 
