@@ -8,7 +8,7 @@ import { execFileSync, spawnSync } from "node:child_process";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
-import { buildCli } from "../helpers/cli-harness";
+import { buildCli, CLI_PATH } from "../helpers/cli-harness";
 import { pnpmInvocation } from "../helpers/pnpm-invocation";
 
 const ROOT = path.resolve(__dirname, "../..");
@@ -76,10 +76,13 @@ describe("clean production browser packaging", () => {
 
       const packageDir = path.join(installDir, "package");
       expect(fs.existsSync(path.join(packageDir, "node_modules"))).toBe(false);
-      const cliPath = path.join(packageDir, "dist", "cli.js");
+      // v3 npm is metadata-only (#525); browser CLI behavior is exercised via local dist/cli.js.
+      expect(fs.existsSync(path.join(packageDir, "dist", "cli.js"))).toBe(
+        false,
+      );
       const result = spawnSync(
         process.execPath,
-        [cliPath, "browser", "check"],
+        [CLI_PATH, "browser", "check"],
         {
           cwd: installDir,
           encoding: "utf8",

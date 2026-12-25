@@ -1,45 +1,88 @@
-/*
- * Champ chat UI — vanilla JS webview entry point.
- *
- * Thin bootstrap: acquire vscode API, mount ChampPanels layout, wire stream listener.
+/**
+ * Chat webview shell bootstrap (#337 / #600).
+ * Replaces legacy hand-written `static/main.js` — runs from `index.tsx` after ChampPanels is attached.
  */
-(function () {
-  'use strict';
+import type { ChatMessageStreamHandle } from "./chat-message-stream";
+import type { ComposerPickersHandle } from "./composer-mode-model-pickers";
 
-  const vscode = window.vscode || acquireVsCodeApi();
-  window.vscode = vscode;
+interface VsCodeApi {
+  postMessage(message: unknown): void;
+  getState(): Record<string, unknown> | undefined;
+  setState(state: Record<string, unknown>): void;
+}
 
-  if (!window.ChampPanels?.renderMarkdown || !window.ChampPanels?.highlightPendingBlocks) {
-    throw new Error('ChampPanels markdown bridge missing (load components.js first)');
+interface ChatShellState {
+  mode: string;
+  messages: Array<{
+    role: string;
+    text: string;
+    toolCalls?: Array<unknown>;
+  }>;
+  streaming: boolean;
+  streamingHasText: boolean;
+  currentAssistantMessage: HTMLElement | null;
+  reasoningContent: string;
+  isThinking: boolean;
+  hasThinking: boolean;
+  thinkingBlock: HTMLElement | null;
+  messageQueue: string[];
+  inputHistory: string[];
+  historyIndex: number;
+  historyDraft: string;
+  activeSessionId: string | null;
+  skillSuggestions: unknown[];
+  skillHighlight: number;
+  lastSkillPrefix: string | null;
+  providerStatus: {
+    state: string;
+    providerName?: string;
+    modelName?: string;
+    errorMessage?: string;
+    available: Array<{
+      providerName: string;
+      modelName: string;
+      label: string;
+      unavailable?: string;
+    }>;
+  };
+  yoloMode: boolean;
+  autocompleteEnabled: boolean;
+  sessionInputTokens: number;
+  sessionOutputTokens: number;
+  estimatedCostUsd: number;
+  operationalStatus: unknown;
+  operationalDetailsOpen: boolean;
+}
+
+function panels() {
+  const p = window.ChampPanels;
+  if (!p?.renderMarkdown || !p.mountChatShellHeader) {
+    throw new Error("ChampPanels missing (bootstrap order bug)");
   }
-  if (!window.ChampPanels?.mountChatShellHeader) {
-    throw new Error('ChampPanels shell helpers missing (load components.js first)');
-  }
-  const state = {
-    mode: 'agent',
-    messages: /** @type {Array<{role: string, text: string, toolCalls?: Array<any>}>} */ ([]),
+  return p;
+}
+
+export function bootstrapChatShell(vscode: VsCodeApi): void {
+  const P = panels();
+  const state: ChatShellState = {
+    mode: "agent",
+    messages: [],
     streaming: false,
     streamingHasText: false,
-    currentAssistantMessage: /** @type {HTMLElement|null} */ (null),
-    reasoningContent: '',
+    currentAssistantMessage: null,
+    reasoningContent: "",
     isThinking: false,
     hasThinking: false,
-    thinkingBlock: /** @type {HTMLElement|null} */ (null),
-    messageQueue: /** @type {string[]} */ ([]),
-    inputHistory: /** @type {string[]} */ ([]),
+    thinkingBlock: null,
+    messageQueue: [],
+    inputHistory: [],
     historyIndex: -1,
-    historyDraft: '',
+    historyDraft: "",
     activeSessionId: null,
     skillSuggestions: [],
     skillHighlight: -1,
     lastSkillPrefix: null,
-    providerStatus: {
-      state: 'loading',
-      providerName: undefined,
-      modelName: undefined,
-      errorMessage: undefined,
-      available: /** @type {Array<{providerName: string, modelName: string, label: string, unavailable?: string}>} */ ([]),
-    },
+    providerStatus: { state: "loading", available: [] },
     yoloMode: false,
     autocompleteEnabled: true,
     sessionInputTokens: 0,
@@ -49,7 +92,8 @@
     operationalDetailsOpen: false,
   };
 
-  const root = document.getElementById('app');
+  const root = document.getElementById("app");
+  if (!root) return;
 
   const {
     header,
@@ -60,20 +104,20 @@
     renderSettingsPanel,
     updateMemoryBadge,
     setOpenSessionOverflowMenu,
-  } = window.ChampPanels.mountChatShellHeader({
+  } = P.mountChatShellHeader({
     getState: () => state,
     postMessage: (m) => vscode.postMessage(m),
     mountSettingsPanel: (container, props) =>
-      window.ChampPanels?.mountSettingsPanel?.(container, props),
+      P.mountSettingsPanel(container, props),
   });
 
   let renderEmptyState = () => {};
-  const addModelDialogueHook = { open: () => {} };
+  const addModelDialogueHook: { open: () => void } = { open: () => {} };
 
-  const { tabBar, sessionChrome } = window.ChampPanels.mountChatSessionTabBar({
+  const { tabBar, sessionChrome } = P.mountChatSessionTabBar({
     postMessage: (m) => vscode.postMessage(m),
     mountSessionTabBar: (container, callbacks) =>
-      window.ChampPanels.mountSessionTabBar(container, callbacks),
+      P.mountSessionTabBar(container, callbacks),
     setOpenSessionOverflowMenu,
   });
 
@@ -83,52 +127,46 @@
     getUserScrolledUp,
     showScrollPill,
     scrollMessagesToBottom,
-  } = window.ChampPanels.mountChatMessagesScroll();
+  } = P.mountChatMessagesScroll();
 
-  const {
-    actionBar,
-    activityLogHost,
-    mcpPanel,
-    activityLog,
-    renderMcpPanel,
-  } = window.ChampPanels.mountChatActionBar({
-    postMessage: (m) => vscode.postMessage(m),
-    getMessagesContainer: () => messagesContainer,
-    getMessages: () => state.messages,
-    sessionChrome,
-    mountMcpPanel: (container, props) =>
-      window.ChampPanels?.mountMcpPanel?.(container, props),
-    mountActivityLogPanel: (container) =>
-      window.ChampPanels?.mountActivityLogPanel?.(container),
-  });
+  const { actionBar, activityLogHost, mcpPanel, activityLog, renderMcpPanel } =
+    P.mountChatActionBar({
+      postMessage: (m) => vscode.postMessage(m),
+      getMessagesContainer: () => messagesContainer,
+      getMessages: () => state.messages,
+      sessionChrome,
+      mountMcpPanel: (container, props) => P.mountMcpPanel(container, props),
+      mountActivityLogPanel: (container) => P.mountActivityLogPanel(container),
+    });
 
-  const fileAttachments = window.ChampPanels.createChatFileAttachments({
+  const fileAttachments = P.createChatFileAttachments({
     postMessage: (m) => vscode.postMessage(m),
   });
 
-  /** @type {import('../src/composer-mode-model-pickers').ComposerPickersHandle | null} */
-  let composerPickers = null;
+  let composerPickers: ComposerPickersHandle | null = null;
 
-  const inputMount = window.ChampPanels.mountChatInputArea({
+  const inputMount = P.mountChatInputArea({
     state,
     postMessage: (m) => vscode.postMessage(m),
     modelChip,
     onAddLocalModel: () => addModelDialogueHook.open(),
-    onAfterModeChange: () => { if (state.messages.length === 0) renderEmptyState(); },
+    onAfterModeChange: () => {
+      if (state.messages.length === 0) renderEmptyState();
+    },
     fileAttachments,
     mountChatComposer: (container, props) =>
-      window.ChampPanels.mountChatComposer(container, props),
+      P.mountChatComposer(container, props),
     mountSkillDropdown: (container, props) =>
-      window.ChampPanels.mountSkillDropdown(container, props),
+      P.mountSkillDropdown(container, props),
   });
   composerPickers = inputMount.composerPickers;
   Object.assign(
     addModelDialogueHook,
-    window.ChampPanels.createAddModelDialogueController({
+    P.createAddModelDialogueController({
       mountAddModelDialogue: (container, props) =>
-        window.ChampPanels?.mountAddModelDialogue?.(container, props),
+        P.mountAddModelDialogue(container, props),
       setPickerLabelsAfterSave: (model) =>
-        composerPickers.setPickerLabelsAfterSave(model),
+        composerPickers!.setPickerLabelsAfterSave(model),
     }),
   );
 
@@ -167,28 +205,28 @@
     inputArea,
   );
 
-  const { showTourHintIfNeeded } = window.ChampPanels.createTourHintController({
+  const { showTourHintIfNeeded } = P.createTourHintController({
     messagesContainer,
   });
 
-  const providerStatusChrome = window.ChampPanels?.createProviderStatusController?.({
+  const providerStatusChrome = P.createProviderStatusController({
     headerSubtitle,
     headerLeft,
     modelChip,
     modelPickerBtn: composerPickers.parts.modelPickerBtn,
-    getModelAutoMode: () => composerPickers.getModelAutoMode(),
+    getModelAutoMode: () => composerPickers!.getModelAutoMode(),
     postMessage: (msg) => vscode.postMessage(msg),
   });
-  if (!providerStatusChrome) throw new Error('Champ provider status controller failed to mount');
 
   function renderProviderStatus() {
     providerStatusChrome.update(state.providerStatus);
   }
   renderProviderStatus();
 
-  /** @type {import('../src/chat-message-stream').ChatMessageStreamHandle | null} */
-  let chatStream = null;
-  let appendMessage = () => { throw new Error('chat stream not ready'); };
+  let chatStream: ChatMessageStreamHandle | null = null;
+  let appendMessage = (): HTMLElement => {
+    throw new Error("chat stream not ready");
+  };
   let appendStreamDelta = () => {};
   let appendThinking = () => {};
   let finalizeThinkingBlock = () => {};
@@ -202,12 +240,12 @@
   let updatePrimaryBtn = () => {};
   let autoResizeTextarea = () => {};
   let sendCurrentInput = () => {};
-  let setStreaming = () => {};
+  let setStreaming = (_streaming: boolean) => {};
   let updateQueueBadge = () => {};
   let saveInputHistory = () => {};
-  let loadInputHistory = () => [];
+  let loadInputHistory = (): string[] => [];
 
-  chatStream = window.ChampPanels.createChatMessageStream({
+  chatStream = P.createChatMessageStream({
     messagesContainer,
     state,
     getUserScrolledUp,
@@ -217,7 +255,9 @@
     setStreaming: (streaming) => setStreaming(streaming),
     onWatchdogFire: () => {
       if (state.streaming) {
-        console.warn('[champ] stream watchdog fired: no deltas for 180s — forcing streaming off');
+        console.warn(
+          "[champ] stream watchdog fired: no deltas for 180s — forcing streaming off",
+        );
         setStreaming(false);
       }
     },
@@ -225,35 +265,22 @@
     sendCurrentInput: () => sendCurrentInput(),
     onEmptyPromptSelect: (text) => {
       textarea.value = text;
-      textarea.dispatchEvent(new Event('input'));
+      textarea.dispatchEvent(new Event("input"));
       textarea.focus();
     },
   });
-  ({
-    appendMessage,
-    appendStreamDelta,
-    appendThinking,
-    finalizeThinkingBlock,
-    scheduleStreamRender,
-    appendToolCallCard,
-    updateToolCallResult,
-    showError,
-    showPiiNotice,
-    showApprovalDialog,
-    renderEmptyState,
-  } = {
-    appendMessage: chatStream.appendMessage.bind(chatStream),
-    appendStreamDelta: chatStream.appendStreamDelta.bind(chatStream),
-    appendThinking: chatStream.appendThinking.bind(chatStream),
-    finalizeThinkingBlock: chatStream.finalizeThinkingBlock.bind(chatStream),
-    scheduleStreamRender: chatStream.scheduleStreamRender.bind(chatStream),
-    appendToolCallCard: chatStream.appendToolCallCard.bind(chatStream),
-    updateToolCallResult: chatStream.updateToolCallResult.bind(chatStream),
-    showError: chatStream.showError.bind(chatStream),
-    showPiiNotice: chatStream.showPiiNotice.bind(chatStream),
-    showApprovalDialog: chatStream.showApprovalDialog.bind(chatStream),
-    renderEmptyState: chatStream.renderEmptyState.bind(chatStream),
-  });
+
+  appendMessage = chatStream.appendMessage.bind(chatStream);
+  appendStreamDelta = chatStream.appendStreamDelta.bind(chatStream);
+  appendThinking = chatStream.appendThinking.bind(chatStream);
+  finalizeThinkingBlock = chatStream.finalizeThinkingBlock.bind(chatStream);
+  scheduleStreamRender = chatStream.scheduleStreamRender.bind(chatStream);
+  appendToolCallCard = chatStream.appendToolCallCard.bind(chatStream);
+  updateToolCallResult = chatStream.updateToolCallResult.bind(chatStream);
+  showError = chatStream.showError.bind(chatStream);
+  showPiiNotice = chatStream.showPiiNotice.bind(chatStream);
+  showApprovalDialog = chatStream.showApprovalDialog.bind(chatStream);
+  renderEmptyState = chatStream.renderEmptyState.bind(chatStream);
   renderEmptyState();
 
   ({
@@ -264,7 +291,7 @@
     loadInputHistory,
     sendCurrentInput,
     setStreaming,
-  } = window.ChampPanels.createComposerInputController({
+  } = P.createComposerInputController({
     state,
     getTextarea: () => textarea,
     primaryBtn,
@@ -282,14 +309,14 @@
     getChatStream: () => chatStream,
   }));
 
-  window.ChampPanels.bindComposerPrimaryButton(primaryBtn, {
+  P.bindComposerPrimaryButton(primaryBtn, {
     isStreaming: () => state.streaming,
-    cancelRequest: () => vscode.postMessage({ type: 'cancelRequest' }),
+    cancelRequest: () => vscode.postMessage({ type: "cancelRequest" }),
     sendCurrentInput: () => sendCurrentInput(),
     setStreaming: (s) => setStreaming(s),
   });
 
-  window.ChampPanels.bindComposerTextarea({
+  P.bindComposerTextarea({
     state,
     getTextarea: () => textarea,
     getSkillDropdown: () => skillDropdown,
@@ -306,23 +333,23 @@
 
   bindTextareaPaste(textarea);
 
-  function mountOnboardingPanel(templates) {
-    messagesContainer.innerHTML = '';
-    window.ChampPanels?.mountOnboarding?.(messagesContainer, {
-      templates: templates || [],
+  function mountOnboardingPanel(templates: unknown) {
+    messagesContainer.innerHTML = "";
+    P.mountOnboarding(messagesContainer, {
+      templates: (templates as never) || [],
       onDismiss: renderEmptyState,
       onComplete: renderEmptyState,
     });
   }
 
   const { injectRunButtons, bindDelegatedCodeCopyClick } =
-    window.ChampPanels.createMessageCodeCopy({
+    P.createMessageCodeCopy({
       messagesContainer,
       postMessage: (m) => vscode.postMessage(m),
     });
   bindDelegatedCodeCopyClick();
 
-  window.ChampPanels.installExtensionMessageListener({
+  P.installExtensionMessageListener({
     state,
     postMessage: (m) => vscode.postMessage(m),
     messagesContainer,
@@ -369,7 +396,10 @@
     if (s.inputHistories) {
       // Populated when sessionList arrives.
     }
-  } catch {}
-  window.ChampPanels?.initChatSearch?.();
-  vscode.postMessage({ type: 'requestHistory' });
-})();
+  } catch {
+    /* optional */
+  }
+
+  P.initChatSearch();
+  vscode.postMessage({ type: "requestHistory" });
+}

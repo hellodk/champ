@@ -1429,19 +1429,12 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
     // undefined because the mock Uri.joinPath returns a stub, which
     // is fine — the HTML still contains the <!DOCTYPE html> marker
     // the tests look for.
-    let scriptUri = "";
     let styleUri = "";
     let codiconUri = "";
     let componentsUri = "";
     let hljsUri = "";
     let hljsCssUri = "";
     try {
-      const scriptPath = vscode.Uri.joinPath(
-        this.extensionUri,
-        "webview-ui",
-        "dist",
-        "main.js",
-      );
       const componentsPath = vscode.Uri.joinPath(
         this.extensionUri,
         "webview-ui",
@@ -1473,7 +1466,6 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
         "dist",
         "highlight-dark.min.css",
       );
-      scriptUri = webview.asWebviewUri(scriptPath).toString();
       componentsUri = webview.asWebviewUri(componentsPath).toString();
       styleUri = webview.asWebviewUri(stylePath).toString();
       codiconUri = webview.asWebviewUri(codiconPath).toString();
@@ -1513,7 +1505,6 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
   <div id="champ-panels"></div>
   <script nonce="${nonce}">if(!window.vscode&&typeof acquireVsCodeApi==="function"){window.vscode=acquireVsCodeApi();}</script>
   <script nonce="${nonce}" src="${componentsUri}"></script>
-  <script nonce="${nonce}" src="${scriptUri}"></script>
 </body>
 </html>`;
   }

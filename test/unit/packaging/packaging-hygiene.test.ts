@@ -142,38 +142,32 @@ describe("packaging + repo hygiene (#102)", () => {
     // licence/readme npm always includes. Everything else is dead weight, and
     // `.champ/` is user/team state that must never leave the machine.
     expect(packed.length).toBeGreaterThan(0);
-    const allowed = new Set([
-      "package.json",
-      "README.md",
-      "LICENSE",
-      "dist/cli.js",
-    ]);
+    const allowed = new Set(["package.json", "README.md", "LICENSE"]);
     expect(packed.filter((p) => !allowed.has(p))).toEqual([]);
-    // A tarball whose `bin` target is missing installs a command that cannot
-    // run. `prepack` builds it, so no `--ignore-scripts` here (review 4c).
-    expect(packed).toContain("dist/cli.js");
+    expect(packed).not.toContain("dist/cli.js");
   }, 30_000);
 
-  it("declares the CLI-only npm payload and keeps vsce off it (#139)", () => {
+  it("declares v3 npm metadata-only payload and keeps vsce off it (#525 / #139)", () => {
     const npmignore = readLines(".npmignore");
     expect(npmignore).toContain("*");
-    expect(npmignore).toContain("!dist/");
-    expect(npmignore).toContain("!dist/cli.js");
+    expect(npmignore).toContain("!package.json");
+    expect(npmignore).not.toContain("!dist/cli.js");
     expect(readLines(".vscodeignore")).toContain(".npmignore");
 
-    // `files` would also filter the VSIX (vsce honours manifest.files), so the
-    // npm payload must stay declared in .npmignore only.
     const manifest = JSON.parse(
       readFileSync(path.join(ROOT, "package.json"), "utf8"),
     ) as {
+      bin?: Record<string, string>;
       files?: unknown;
       engines?: Record<string, string>;
       scripts?: Record<string, string>;
+      version: string;
     };
+    expect(manifest.version.startsWith("3.")).toBe(true);
+    expect(manifest.bin).toBeUndefined();
     expect(manifest.files).toBeUndefined();
     expect(manifest.engines?.node).toBe(">=20");
-    // `npm pack` from a clean checkout must build the bin it points at
-    // (review 4c) — CI runs this suite without a prior build.
+    // prepack still builds extension/cli for VSIX and dev tests; not shipped via npm.
     expect(manifest.scripts?.prepack).toBe("node esbuild.mjs --production");
   });
 

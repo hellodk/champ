@@ -25,13 +25,13 @@ describe("rust-no-ts-delegate gate (#rust-zero-delegate)", () => {
     expect(existsSync(delegate)).toBe(false);
   });
 
-  it("install.sh defaults to Rust-only with deprecation notice for champ-ts", () => {
+  it("install.sh rejects champ-ts / npm tarball paths in v3", () => {
     const installer = readFileSync(
       path.join(ROOT, "scripts/install.sh"),
       "utf8",
     );
-    expect(installer).toMatch(/CHAMP_INSTALL_TS="\$\{CHAMP_INSTALL_TS:-0\}"/);
-    expect(installer).toMatch(/deprecated/);
-    expect(installer).toMatch(/v3\.0\.0/);
+    expect(installer).toMatch(/CHAMP_INSTALL_TS/);
+    expect(installer).toMatch(/removed in v3/);
+    expect(installer).toMatch(/CHAMP_INSTALL_TARBALL/);
   });
 });

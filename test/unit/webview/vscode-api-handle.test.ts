@@ -6,17 +6,13 @@ import path from "node:path";
  * Regression tests for the blank-webview crash.
  *
  * VS Code allows acquireVsCodeApi() to be called EXACTLY ONCE per webview.
- * main.js calls it at load; components.js loads immediately after. If any
- * module in components.js calls it a second time at module-evaluation time,
- * the whole bundle throws and the webview renders blank.
- *
- * The contract is: main.js publishes its handle on window.vscode, and every
- * component reads that handle instead of acquiring its own.
+ * Inline HTML sets window.vscode; components.js (incl. chat-shell-bootstrap) must
+ * read that handle and never acquire a second instance at module-evaluation time.
  */
 
 const ROOT = path.resolve(__dirname, "../../..");
-const MAIN_JS = path.join(ROOT, "webview-ui/static/main.js");
 const COMPONENTS_JS = path.join(ROOT, "webview-ui/dist/components.js");
+const BOOTSTRAP_SRC = path.join(ROOT, "webview-ui/src/chat-shell-bootstrap.ts");
 
 interface VsCodeApi {
   postMessage: (msg: unknown) => void;
@@ -24,10 +20,6 @@ interface VsCodeApi {
   setState: (s: unknown) => void;
 }
 
-/**
- * Install a stub that mirrors real VS Code behaviour: the second call
- * throws. Without this, a double-acquire is invisible to tests.
- */
 function installSingleUseApiStub(): {
   acquisitions: () => number;
   api: VsCodeApi;
@@ -52,12 +44,6 @@ function installSingleUseApiStub(): {
   return { acquisitions: () => acquisitions, api };
 }
 
-/**
- * Evaluate a bundle in the jsdom global scope. main.js builds the entire
- * chat UI and may throw later on missing DOM — that is not what these
- * tests are about, so DOM-shaped failures after the API handshake are
- * swallowed and reported instead of failing the test.
- */
 function evaluateInGlobalScope(src: string): Error | null {
   try {
     new Function(src)();
@@ -78,34 +64,30 @@ describe("webview VS Code API handle", () => {
     delete (globalThis as unknown as Record<string, unknown>).acquireVsCodeApi;
   });
 
-  it("main.js publishes its acquired handle on window.vscode", () => {
-    const stub = installSingleUseApiStub();
-    evaluateInGlobalScope(readFileSync(MAIN_JS, "utf8"));
-
-    expect(stub.acquisitions()).toBe(1);
-    expect((window as unknown as { vscode?: VsCodeApi }).vscode).toBe(stub.api);
+  it("chat shell bootstrap receives vscode from window, not acquireVsCodeApi", () => {
+    const bootstrap = readFileSync(BOOTSTRAP_SRC, "utf8");
+    expect(bootstrap).toContain("bootstrapChatShell(vscode");
+    expect(bootstrap).not.toContain("acquireVsCodeApi");
   });
 
-  it("components.js evaluates without acquiring the API a second time", () => {
+  it("components.js evaluates without acquiring the API when window.vscode is preset", () => {
     expect(
       existsSync(COMPONENTS_JS),
       "components.js missing — run `pnpm run build:webview`",
     ).toBe(true);
 
     const stub = installSingleUseApiStub();
-    evaluateInGlobalScope(readFileSync(MAIN_JS, "utf8"));
+    (window as unknown as { vscode: VsCodeApi }).vscode = stub.api;
 
     const componentsError = evaluateInGlobalScope(
       readFileSync(COMPONENTS_JS, "utf8"),
     );
 
     expect(componentsError).toBeNull();
-    expect(stub.acquisitions()).toBe(1);
+    expect(stub.acquisitions()).toBe(0);
   });
 
   it("every panel component reads window.vscode before acquiring", () => {
-    // MemoryPanel was the sole panel acquiring the handle at module scope;
-    // the others all use a lazy getVsCode() called on interaction.
     const panels = [
       "DiffOverlayPanel",
       "AgentGraphPanel",

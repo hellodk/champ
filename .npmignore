@@ -1,15 +1,6 @@
-# Published npm payload for the headless CLI (#139).
-#
-# `dist/cli.js` is a standalone bundle: it inlines dependencies except
-# Playwright (a production dependency loaded lazily for the browser tool), so
-# the package is that bundle plus the
-# manifest and the licence/readme npm always includes. Without this file npm
-# falls back to "everything not in .gitignore" and ships the whole repository —
-# src/, test/, docs/, the VS Code extension bundle, and `.champ/` (user/team
-# state that must never leave the machine).
-#
-# npm-only: `vsce` reads .vscodeignore and must not be affected.
+# v3.0.0 (#525): npm no longer ships the legacy champ-ts / dist/cli.js global CLI.
+# VSIX is the IDE distribution; headless users install native Rust `champ` via install.sh.
 *
-!dist/
-dist/*
-!dist/cli.js
+!package.json
+!README.md
+!LICENSE

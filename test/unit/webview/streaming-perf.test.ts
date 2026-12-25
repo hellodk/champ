@@ -10,8 +10,8 @@ import path from "node:path";
  */
 
 const ROOT = path.resolve(__dirname, "../../..");
-const MAIN_JS = readFileSync(
-  path.join(ROOT, "webview-ui/static/main.js"),
+const BOOTSTRAP_SRC = readFileSync(
+  path.join(ROOT, "webview-ui/src/chat-shell-bootstrap.ts"),
   "utf8",
 );
 const PROVIDER = readFileSync(
@@ -81,7 +81,7 @@ describe("lazy highlight.js (#110)", () => {
   });
 
   it("components.js loads hljs lazily on first highlight need", () => {
-    expect(MAIN_JS).toContain("highlightPendingBlocks");
+    expect(BOOTSTRAP_SRC).not.toContain("highlightPendingBlocks");
     expect(COMPONENTS_JS).toContain("__CHAMP_HLJS_SRC__");
     expect(COMPONENTS_JS).toContain('document.createElement("script")');
   });
@@ -124,6 +124,6 @@ describe("stale-stream watchdog (#132)", () => {
     );
     expect(fn).toContain("armStreamingWatchdog");
     expect(fn).toContain("clearStreamingWatchdog");
-    expect(MAIN_JS).toContain("createComposerInputController");
+    expect(BOOTSTRAP_SRC).toContain("createComposerInputController");
   });
 });

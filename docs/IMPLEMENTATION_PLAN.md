@@ -81,7 +81,7 @@ the items whose acceptance criteria, CI checks, and manual QA (§5) are satisfie
 
 | GitHub | Roadmap ID | Scope | Status |
 |--------|------------|-------|--------|
-| [#525](https://github.com/hellodk/champ/issues/525) | `ts-cli-sunset-v3` | Remove `champ-ts`, Ink, `ts_delegate` in **v3.0.0** | **Open** — #526 closed, #527 done; v3.0 breaking removal |
+| [#525](https://github.com/hellodk/champ/issues/525) | `ts-cli-sunset-v3` | Remove `champ-ts`, Ink, `ts_delegate` in **v3.0.0** | **Done** — v3.0.0 metadata-only npm; `champ-ts` bin + install tarball path removed; Ink dev-only in local `dist/cli.js` |
 | [#526](https://github.com/hellodk/champ/issues/526) | `ratatui-p0-parity` | Ratatui-only TUI: chat, approvals, sessions, models | **Closed** — W-VERIFY V.1 automated gate + engineer sign-off ([#619](https://github.com/hellodk/champ/pull/619)) |
 | [#527](https://github.com/hellodk/champ/issues/527) | `rust-zero-delegate` | Native hot paths; delete `ts_delegate` | **Done** — `ts_delegate.rs` removed; `CHAMP_USE_TS_CLI` warns + native path |
 | [#528](https://github.com/hellodk/champ/issues/528) | `readme-ga-positioning` | README comparison, quickstart, sunset copy | **Closed** (#524 + readme-comprehensive tests) |
@@ -93,10 +93,10 @@ the items whose acceptance criteria, CI checks, and manual QA (§5) are satisfie
 | **W-GATE** — CI + release | **Done** — #523/#524/#521; #532 PR CI; #534 queued-runner skip + LSP; **G.4** P0 triples in `release.yml` + `install.sh` Windows/Git Bash detect; **v2.22.2** ([#533](https://github.com/hellodk/champ/pull/533)) | Post-release smoke (G.5): `install.sh` → `champ doctor` on each triple |
 | **W-RUST** — zero delegate | `zero_ts_delegate_gate.rs`; `test/integration/rust-no-ts-delegate.integration.test.ts`; `ts_delegate` removed (#527) | Browser/Playwright native path (#525) |
 | **W-RAT** — Ratatui P0 | Native TUI default; #526 closed | Ink removal ships with #525 (v3.0) |
-| **W-WV** — webview shrink | W.1–W.3: [#592](https://github.com/hellodk/champ/pull/592) merged; `main.js` ~374 lines; `postmessage-secrets-regression.test.ts`; `webview-message-router.ts` | [#600](https://github.com/hellodk/champ/issues/600) — retire `main.js` after Preact owns shell (#337) |
+| **W-WV** — webview shrink | W.1–W.3 + **#600**: `chat-shell-bootstrap.ts` in `components.js`; `static/main.js` removed | MR-4 LOC budgets on extension glue |
 | **W-DOCS** — README | #524: category comparison table, 3-step quickstart, migration table, `USER_GUIDE` CLI↔IDE matrix | `docs/INSTALL.md` lockstep when v2.23 deprecation ships |
 | **W-INK / W-NPM** | Install warns; `CHAMP_INSTALL_TS=1` opt-in | Phase A **v2.23.x** warnings; Phase B **v3.0.0** removal (#525) |
-| **W-VERIFY** | V.1 automated matrix + [engineer sign-off](plans/W-VERIFY_V1_ENGINEER_SIGNOFF_2026-12-25.md); V.2 `main.js` 1500-line CI | Optional live `champ --tui` session script (product) |
+| **W-VERIFY** | V.1 automated matrix + [engineer sign-off](plans/W-VERIFY_V1_ENGINEER_SIGNOFF_2026-12-25.md); V.2 bootstrap line CI; `pnpm run w-verify:v1-live` | Product live `champ --tui` session (manual) |
 | **W-PARITY** / **W-RUST-EXT** | P.2 contract; P.3/E.2 **MR-2 default on** ([#619](https://github.com/hellodk/champ/pull/619)); E.3 **MR-3** ([#617](https://github.com/hellodk/champ/pull/617)) | **MR-4** LOC budgets + TS glue shrink ([#337](https://github.com/hellodk/champ/issues/337) / [#600](https://github.com/hellodk/champ/issues/600)) |
 
 ### 4.3 Recent merge record

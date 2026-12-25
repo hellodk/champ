@@ -240,13 +240,13 @@ describe("champ CLI — end to end", () => {
     TIMEOUT,
   );
 
-  it("ships as an executable, vscode-free bin artifact", () => {
+  it("ships local dist/cli.js dev artifact without npm champ-ts bin (#525)", () => {
     const artifact = path.join(ROOT, "dist", "cli.js");
     const source = fs.readFileSync(artifact, "utf8");
     expect(source.startsWith("#!/usr/bin/env node")).toBe(true);
     // Headless guarantee: nothing in the bundle can require the VS Code API.
     expect(source).not.toContain('require("vscode")');
-    // Executable, so `bin` installs and local runs both work (POSIX mode bits).
+    // Executable for local dev runs (POSIX mode bits); npm no longer publishes it.
     if (process.platform !== "win32") {
       expect(fs.statSync(artifact).mode & 0o111).not.toBe(0);
     }
@@ -254,7 +254,9 @@ describe("champ CLI — end to end", () => {
     const manifest = JSON.parse(
       fs.readFileSync(path.join(ROOT, "package.json"), "utf8"),
     ) as { bin?: Record<string, string>; version?: string };
-    expect(manifest.bin?.["champ-ts"]).toBe("dist/cli.js");
+    expect(manifest.version?.startsWith("3.")).toBe(true);
+    expect(manifest.bin?.["champ-ts"]).toBeUndefined();
+    expect(manifest.bin?.champ).toBeUndefined();
   });
 });
 
