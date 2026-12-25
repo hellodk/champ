@@ -260,6 +260,32 @@ impl TuiState {
         });
     }
 
+    pub fn toggle_sandbox_mode(&mut self) {
+        let next = match crate::agent::jobs::os_isolation_mode() {
+            crate::agent::jobs::OsIsolationMode::Disabled => {
+                crate::agent::jobs::OsIsolationMode::Required
+            }
+            crate::agent::jobs::OsIsolationMode::Required => {
+                crate::agent::jobs::OsIsolationMode::Disabled
+            }
+            crate::agent::jobs::OsIsolationMode::Auto => {
+                let (active, _) = crate::agent::jobs::sandbox_status();
+                if active {
+                    crate::agent::jobs::OsIsolationMode::Disabled
+                } else {
+                    crate::agent::jobs::OsIsolationMode::Required
+                }
+            }
+        };
+        crate::agent::jobs::set_os_isolation_override(Some(next));
+        let (active, label) = crate::agent::jobs::sandbox_status();
+        let badge = if active { "sandbox" } else { "host" };
+        self.push_item(
+            TranscriptKind::System,
+            format!("Shell mode set to {badge} — {label}"),
+        );
+    }
+
     pub fn toggle_mouse_capture(&mut self) {
         self.set_mouse_capture(!self.mouse_capture_enabled);
     }
@@ -495,6 +521,10 @@ impl TuiState {
         }
         if rect_contains(self.click_regions.composer_mode, c, r) {
             self.cycle_permission_mode(cmd_tx);
+            return;
+        }
+        if rect_contains(self.click_regions.composer_sandbox, c, r) {
+            self.toggle_sandbox_mode();
             return;
         }
         if rect_contains(self.click_regions.composer_health, c, r)
@@ -2300,7 +2330,8 @@ impl TuiState {
                     | "/mode"
                     | "/skill"
                     | "/allow-session"
-            ) || is_custom_skill;
+            ) || (cmd_word == "/sessions" && trimmed != "/sessions")
+                || is_custom_skill;
             if self.busy && is_mutating {
                 self.push_item(
                     TranscriptKind::System,

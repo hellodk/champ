@@ -263,6 +263,7 @@ pub struct TuiClickRegions {
     pub composer_model: Option<Rect>,
     pub composer_health: Option<Rect>,
     pub composer_mode: Option<Rect>,
+    pub composer_sandbox: Option<Rect>,
     pub attention_drawer_btn: Option<Rect>,
     pub attention_doctor_btn: Option<Rect>,
     pub rail_rows: Vec<(Rect, ActiveInspector)>,
@@ -1144,6 +1145,7 @@ pub struct TuiState {
     pub git_branch: Option<String>,
     pub show_keybindings: bool,
     pub mouse_capture_enabled: bool,
+    pub pending_terminal_clear: bool,
     pub logs_scroll: usize,
     pub worker_tx: Option<mpsc::Sender<WorkerCmd>>,
     pub active_endpoint_id: String,
@@ -1321,6 +1323,7 @@ impl TuiState {
             git_branch: Self::detect_git_branch(workspace),
             show_keybindings: false,
             mouse_capture_enabled: super::clipboard::mouse_enabled_from_env(),
+            pending_terminal_clear: false,
             logs_scroll: 0,
             worker_tx: None,
             active_endpoint_id: ctx.endpoint.id.clone(),
@@ -1468,8 +1471,10 @@ impl TuiState {
             ("/theme".into(), "Switch theme (/theme light|dark)".into()),
             ("/settings".into(), "Open settings & theme".into()),
             ("/compact".into(), "Compact context window".into()),
-            ("/session".into(), "Load or list sessions".into()),
-            ("/sessions".into(), "Browse & resume sessions".into()),
+            (
+                "/sessions".into(),
+                "Browse, list, or resume sessions (/sessions <id>)".into(),
+            ),
             (
                 "/rewind".into(),
                 "Restore last file + message checkpoint".into(),
@@ -1807,6 +1812,11 @@ impl TuiState {
         self.expanded_tool = None;
         self.plan_items.clear();
         self.changed_files.clear();
+        self.tokens_est = 0;
+        self.attention_reason = None;
+        self.last_failed_prompt = None;
+        self.text_selection = None;
+        self.pending_terminal_clear = true;
         self.jump_to_bottom();
     }
 

@@ -279,7 +279,7 @@ async fn handle_slash_command_with_events(
                 Some("Nothing to compact yet.".into())
             }
         }
-        "/session" => {
+        "/session" | "/sessions" => {
             if arg.is_empty() {
                 Some(
                     crate::session::sessions_report(&ctx.workspace)
@@ -1329,6 +1329,10 @@ pub fn run_tui_sync(workspace: &Path, flags: &Flags) -> i32 {
         state.modal_transition.tick();
         state.toasts.tick();
         state.tick = state.tick.wrapping_add(1);
+        if state.pending_terminal_clear {
+            state.pending_terminal_clear = false;
+            let _ = terminal.clear();
+        }
         let _ = terminal.draw(|f| draw_ui(f, &mut state));
 
         if event::poll(Duration::from_millis(60)).unwrap_or(false) {
