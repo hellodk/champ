@@ -380,7 +380,12 @@ jobs:
           node -e "const p=require('./package.json'); if (p.version !== process.env.NEXT) { process.stderr.write('package.json version mismatch\n'); process.exit(1); }"
           tgz_verify_dir="$(mktemp -d)"
           tar -xzf "champ-cli-${NEXT}.tgz" -C "$tgz_verify_dir"
-          test "$(node "${tgz_verify_dir}/package/dist/cli.js" --version)" = "champ ${NEXT}"
+          # v3 npm is metadata-only (#525): tarball carries manifest/readme, not dist/cli.js.
+          test "$(node -p "require('${tgz_verify_dir}/package/package.json').version")" = "${NEXT}"
+          if tar -tzf "champ-cli-${NEXT}.tgz" | grep -q 'package/dist/cli.js'; then
+            echo "packed tarball must not ship dist/cli.js (metadata-only)" >&2
+            exit 1
+          fi
           rm -rf "$tgz_verify_dir"
           unzip -l "$VSIX" | grep -q "extension/package.json"
           unzip -l "$VSIX" | grep -q "extension/dist/extension.js"

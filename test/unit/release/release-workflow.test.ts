@@ -115,6 +115,10 @@ describe("release automation", () => {
     );
     expect(workflow).toContain("node dist/cli.js --version");
     expect(workflow).toContain("p.version !== process.env.NEXT");
+    expect(workflow).toContain("metadata-only (#525)");
+    expect(workflow).toContain(
+      "require('${tgz_verify_dir}/package/package.json').version",
+    );
   });
 
   it("publishes both artifacts atomically from the master commit without duplicate asset basenames", () => {
