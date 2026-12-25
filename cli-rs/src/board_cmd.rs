@@ -76,7 +76,10 @@ pub fn run_board(workspace: &Path, argv: &[String]) -> (i32, String, String) {
             format!("champ: unknown option \"{bad_flag}\" for board\n"),
         );
     }
-    let sub = pos.get(1).copied().unwrap_or(if json_mode { "list" } else { "" });
+    let sub = pos
+        .get(1)
+        .copied()
+        .unwrap_or(if json_mode { "list" } else { "" });
     let path = board_path(workspace);
     match sub {
         "list" => match load(&path) {

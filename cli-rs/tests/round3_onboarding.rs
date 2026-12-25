@@ -134,7 +134,10 @@ fn tui_onboarding_anonymous_ollama_auto_mode_and_embed_only_block() {
     assert_eq!(snap.protocol, "ollama");
     assert!(!snap.auth_required);
     assert!(snap.models[0].is_auto);
-    assert!(snap.models.iter().any(|m| m.id == "qwen3-coder:30b" && !m.embed_only));
+    assert!(snap
+        .models
+        .iter()
+        .any(|m| m.id == "qwen3-coder:30b" && !m.embed_only));
     assert!(snap
         .models
         .iter()
@@ -154,7 +157,10 @@ fn tui_onboarding_anonymous_ollama_auto_mode_and_embed_only_block() {
     st.handle_key(KeyEvent::from(KeyCode::Down), &tx, &abort); // qwen3-coder:30b
     st.handle_key(KeyEvent::from(KeyCode::Down), &tx, &abort); // nomic-embed-text:latest
     st.handle_key(KeyEvent::from(KeyCode::Enter), &tx, &abort);
-    assert!(rx.try_recv().is_err(), "embed-only selection must not dispatch OnboardSave");
+    assert!(
+        rx.try_recv().is_err(),
+        "embed-only selection must not dispatch OnboardSave"
+    );
     if let OverlayModal::Onboarding(ref ob) = st.modal {
         assert!(ob
             .error_banner
@@ -345,8 +351,11 @@ fn tui_onboarding_401_auth_env_ref_never_writes_plaintext_secret() {
     assert_eq!(saved.selected_model, "gpt-4o-mini");
 
     // Verify providers.json stores env ref and NEVER plaintext secret
-    let raw_providers = std::fs::read_to_string(home.join(".champ").join("providers.json")).unwrap();
-    assert!(raw_providers.contains("\"kind\": \"env\"") || raw_providers.contains("\"kind\":\"env\""));
+    let raw_providers =
+        std::fs::read_to_string(home.join(".champ").join("providers.json")).unwrap();
+    assert!(
+        raw_providers.contains("\"kind\": \"env\"") || raw_providers.contains("\"kind\":\"env\"")
+    );
     assert!(raw_providers.contains("CHAMP_WAVE3_TEST_KEY"));
     assert!(!raw_providers.contains(secret_val));
 

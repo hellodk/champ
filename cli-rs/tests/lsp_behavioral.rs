@@ -31,7 +31,11 @@ fn lsp_server_selection_and_project_root_discovery() {
     let _ = fs::remove_dir_all(&ws);
     let crate_dir = ws.join("crates/core/src");
     fs::create_dir_all(&crate_dir).unwrap();
-    fs::write(ws.join("crates/core/Cargo.toml"), "[package]\nname=\"core\"\n").unwrap();
+    fs::write(
+        ws.join("crates/core/Cargo.toml"),
+        "[package]\nname=\"core\"\n",
+    )
+    .unwrap();
     let rs_file = crate_dir.join("lib.rs");
     fs::write(&rs_file, "pub fn answer() -> u32 { 42 }\n").unwrap();
 

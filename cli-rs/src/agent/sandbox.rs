@@ -237,7 +237,11 @@ mod tests {
         ];
         for cmd in allowed {
             let res = check_command(cmd);
-            assert!(res.allowed, "expected allowed: {cmd:?} (reason={:?})", res.reason);
+            assert!(
+                res.allowed,
+                "expected allowed: {cmd:?} (reason={:?})",
+                res.reason
+            );
         }
     }
 }

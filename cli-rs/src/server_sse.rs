@@ -15,7 +15,10 @@ pub struct SequencedEvent {
 
 impl SequencedEvent {
     pub fn to_sse_frame(&self) -> String {
-        format!("id: {}\nevent: {}\ndata: {}\n\n", self.id, self.event, self.data)
+        format!(
+            "id: {}\nevent: {}\ndata: {}\n\n",
+            self.id, self.event, self.data
+        )
     }
 }
 
@@ -74,7 +77,11 @@ pub struct SessionLeaseRegistry {
 
 impl SessionLeaseRegistry {
     /// Attempt to acquire an exclusive mutation lease for `session_id`.
-    pub fn try_acquire(&self, session_id: &str, client_id: &str) -> Result<SessionLeaseGuard<'_>, String> {
+    pub fn try_acquire(
+        &self,
+        session_id: &str,
+        client_id: &str,
+    ) -> Result<SessionLeaseGuard<'_>, String> {
         let mut guard = self
             .active_owners
             .lock()
@@ -129,7 +136,9 @@ mod tests {
         assert_eq!(replayed.len(), 2);
         assert_eq!(replayed[0].id, 2);
         assert_eq!(replayed[1].id, 3);
-        assert!(replayed[1].to_sse_frame().starts_with("id: 3\nevent: done\n"));
+        assert!(replayed[1]
+            .to_sse_frame()
+            .starts_with("id: 3\nevent: done\n"));
     }
 
     #[test]

@@ -153,7 +153,9 @@ impl ServerState {
 
     async fn get_or_create_session(&self, id: &str) -> Result<Arc<SessionSlot>, SessionLookupErr> {
         if !is_valid_http_session_id(id) {
-            return Err(SessionLookupErr::InvalidId(format!("invalid session id: {id}")));
+            return Err(SessionLookupErr::InvalidId(format!(
+                "invalid session id: {id}"
+            )));
         }
         {
             let guard = self.sessions.lock().await;
@@ -363,7 +365,9 @@ impl BodyReadErr {
                 StatusCode::REQUEST_TIMEOUT,
                 json!({ "error": "request body read timed out" }),
             ),
-            Self::BadRequest(msg) => json_response(StatusCode::BAD_REQUEST, json!({ "error": msg })),
+            Self::BadRequest(msg) => {
+                json_response(StatusCode::BAD_REQUEST, json!({ "error": msg }))
+            }
         }
     }
 }
@@ -484,7 +488,8 @@ pub async fn handle_http_request(
     if method == Method::GET && path == "/v1/tools" {
         let ro = agent::permission_read_only(&state.flags);
         let auto = server_auto_approve(&state.flags);
-        let mut mcp = crate::mcp_client::McpManager::connect_workspace_async(&state.workspace).await;
+        let mut mcp =
+            crate::mcp_client::McpManager::connect_workspace_async(&state.workspace).await;
         let mut tools = crate::agent::tools::tool_specs(ro, Some(&mcp));
         mcp.shutdown().await;
         tools.extend(crate::lsp_manager::LspManager::tool_specs());
@@ -634,9 +639,9 @@ pub async fn handle_http_request(
         }
         runs_guard.insert(run_id.clone(), rec);
         drop(runs_guard);
-        let _ = state.event_tx.send(
-            json!({ "type": "run.started", "runId": run_id, "team": team }).to_string(),
-        );
+        let _ = state
+            .event_tx
+            .send(json!({ "type": "run.started", "runId": run_id, "team": team }).to_string());
 
         let st = Arc::clone(&state);
         let rid = run_id.clone();
@@ -807,7 +812,13 @@ pub async fn handle_http_request(
                 json!({ "error": "invalid sessionId" }),
             ));
         }
-        return Ok(run_session_prompt(&state, &sid, &message, body.get("model").and_then(|v| v.as_str())).await);
+        return Ok(run_session_prompt(
+            &state,
+            &sid,
+            &message,
+            body.get("model").and_then(|v| v.as_str()),
+        )
+        .await);
     }
 
     if path.starts_with("/v1/sessions/") {
@@ -1034,10 +1045,7 @@ fn async_stream_sse(
             async move {
                 if let Some(rec) = init_opt {
                     let chunk = format!("data: {}\n\n", json!(rec));
-                    let done = matches!(
-                        rec.status.as_str(),
-                        "completed" | "failed" | "cancelled"
-                    );
+                    let done = matches!(rec.status.as_str(), "completed" | "failed" | "cancelled");
                     let next_rx = if done { None } else { rx_opt };
                     return Some((
                         Ok::<_, std::convert::Infallible>(Frame::data(Bytes::from(chunk))),
@@ -1054,12 +1062,10 @@ fn async_stream_sse(
                                     .and_then(|r| r.as_str())
                                     .is_some_and(|s| s == target);
                                 if matches {
-                                    let done = v
-                                        .get("status")
-                                        .and_then(|s| s.as_str())
-                                        .is_some_and(|st| {
-                                            matches!(st, "completed" | "failed" | "cancelled")
-                                        });
+                                    let done =
+                                        v.get("status").and_then(|s| s.as_str()).is_some_and(
+                                            |st| matches!(st, "completed" | "failed" | "cancelled"),
+                                        );
                                     let chunk = format!("data: {msg}\n\n");
                                     let next_rx = if done { None } else { Some(r) };
                                     return Some((
@@ -1072,10 +1078,7 @@ fn async_stream_sse(
                         Err(broadcast::error::RecvError::Lagged(skipped)) => {
                             let latest = st.runs.lock().await.get(&target).cloned();
                             let done = latest.as_ref().is_none_or(|rec| {
-                                matches!(
-                                    rec.status.as_str(),
-                                    "completed" | "failed" | "cancelled"
-                                )
+                                matches!(rec.status.as_str(), "completed" | "failed" | "cancelled")
                             });
                             let payload = json!({
                                 "type": "run.resync",
@@ -1086,10 +1089,7 @@ fn async_stream_sse(
                             });
                             let chunk = format!("event: resync\ndata: {payload}\n\n");
                             let next_rx = if done { None } else { Some(r) };
-                            return Some((
-                                Ok(Frame::data(Bytes::from(chunk))),
-                                (None, next_rx),
-                            ));
+                            return Some((Ok(Frame::data(Bytes::from(chunk))), (None, next_rx)));
                         }
                         Err(broadcast::error::RecvError::Closed) => return None,
                     }
@@ -1114,7 +1114,10 @@ pub struct ServerCliOptions {
     pub flags: Flags,
 }
 
-pub fn parse_server_cli_options(flags: &Flags, argv: &[String]) -> Result<ServerCliOptions, String> {
+pub fn parse_server_cli_options(
+    flags: &Flags,
+    argv: &[String],
+) -> Result<ServerCliOptions, String> {
     let mut port: u16 = std::env::var("CHAMP_SERVER_PORT")
         .ok()
         .and_then(|s| s.parse().ok())
@@ -1462,12 +1465,18 @@ pub fn run_connect_cli(argv: &[String]) -> i32 {
         }
     }
     let Some(base_url) = url else {
-        eprintln!("usage: champ connect <http://host:port> [--token <tok>] [--session <id>] [prompt]");
+        eprintln!(
+            "usage: champ connect <http://host:port> [--token <tok>] [--session <id>] [prompt]"
+        );
         return 2;
     };
     let tok = token
         .or_else(|| std::env::var("CHAMP_SERVER_TOKEN").ok())
-        .or_else(|| fs::read_to_string(token_path()).ok().map(|s| s.trim().to_string()))
+        .or_else(|| {
+            fs::read_to_string(token_path())
+                .ok()
+                .map(|s| s.trim().to_string())
+        })
         .unwrap_or_default();
     if tok.is_empty() {
         eprintln!("error: no bearer token found (--token, CHAMP_SERVER_TOKEN, or ~/.champ/server-token.txt)");
@@ -1577,7 +1586,10 @@ mod tests {
             fs::create_dir_all(&path).unwrap();
             let original_home = std::env::var_os("HOME");
             std::env::set_var("HOME", &path);
-            Self { path, original_home }
+            Self {
+                path,
+                original_home,
+            }
         }
     }
 
@@ -1600,11 +1612,17 @@ mod tests {
 
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
-        let state = Arc::new(ServerState::new(&ws, &Flags::default(), "secret-tok-123".into()));
+        let state = Arc::new(ServerState::new(
+            &ws,
+            &Flags::default(),
+            "secret-tok-123".into(),
+        ));
         let st_bg = Arc::clone(&state);
         let task = tokio::spawn(async move {
             loop {
-                let Ok((stream, _)) = listener.accept().await else { break };
+                let Ok((stream, _)) = listener.accept().await else {
+                    break;
+                };
                 let io = TokioIo::new(stream);
                 let st = Arc::clone(&st_bg);
                 tokio::spawn(async move {
@@ -1666,11 +1684,18 @@ mod tests {
         );
         let ws = home.path.join(".champ").join("mounts").join(&mount_id);
         fs::create_dir_all(&ws).unwrap();
-        let expected_state = home.path.join(".champ").join("remote-state").join(&mount_id);
+        let expected_state = home
+            .path
+            .join(".champ")
+            .join("remote-state")
+            .join(&mount_id);
         let effective_state = crate::remote_ssh::effective_local_state_dir(&ws);
         assert_eq!(effective_state, expected_state);
         let audit_path = crate::audit_log::canonical_audit_path(&ws);
-        assert_eq!(audit_path, expected_state.join(".champ").join("audit.jsonl"));
+        assert_eq!(
+            audit_path,
+            expected_state.join(".champ").join("audit.jsonl")
+        );
         fs::create_dir_all(audit_path.parent().unwrap()).unwrap();
 
         let small_lines = (0..MAX_HTTP_AUDIT_EVENTS + 10)
@@ -1680,7 +1705,11 @@ mod tests {
 
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
-        let state = Arc::new(ServerState::new(&ws, &Flags::default(), "audit-token".into()));
+        let state = Arc::new(ServerState::new(
+            &ws,
+            &Flags::default(),
+            "audit-token".into(),
+        ));
         let st_bg = Arc::clone(&state);
         let task = tokio::spawn(async move {
             loop {
@@ -1748,7 +1777,9 @@ mod tests {
         let llm_addr = llm_listener.local_addr().unwrap();
         let llm_srv = tokio::spawn(async move {
             loop {
-                let Ok((stream, _)) = llm_listener.accept().await else { break };
+                let Ok((stream, _)) = llm_listener.accept().await else {
+                    break;
+                };
                 let io = TokioIo::new(stream);
                 tokio::spawn(async move {
                     let svc = service_fn(|_req: Request<hyper::body::Incoming>| async move {
@@ -1782,7 +1813,9 @@ mod tests {
         let st_bg = Arc::clone(&state);
         let task = tokio::spawn(async move {
             loop {
-                let Ok((stream, _)) = listener.accept().await else { break };
+                let Ok((stream, _)) = listener.accept().await else {
+                    break;
+                };
                 let io = TokioIo::new(stream);
                 let st = Arc::clone(&st_bg);
                 tokio::spawn(async move {
@@ -1828,7 +1861,9 @@ mod tests {
                 let res = c
                     .post(format!("http://{addr}/chat"))
                     .bearer_auth("tok-conc-999")
-                    .json(&json!({ "message": format!("hi {i}"), "sessionId": format!("sess-{i}") }))
+                    .json(
+                        &json!({ "message": format!("hi {i}"), "sessionId": format!("sess-{i}") }),
+                    )
                     .send()
                     .await
                     .unwrap();
@@ -1868,7 +1903,9 @@ mod tests {
         let st_bg = Arc::clone(&state);
         let task = tokio::spawn(async move {
             loop {
-                let Ok((stream, _)) = listener.accept().await else { break };
+                let Ok((stream, _)) = listener.accept().await else {
+                    break;
+                };
                 let io = TokioIo::new(stream);
                 let st = Arc::clone(&st_bg);
                 tokio::spawn(async move {
@@ -1889,7 +1926,10 @@ mod tests {
             .unwrap();
         assert_eq!(abort_res.status(), reqwest::StatusCode::OK);
         assert!(turn.is_cancelled());
-        assert_eq!(turn.finish(TerminalStatus::Completed), TerminalStatus::Cancelled);
+        assert_eq!(
+            turn.finish(TerminalStatus::Completed),
+            TerminalStatus::Cancelled
+        );
         assert!(!slot.lifecycle.is_busy());
 
         // DELETE /v1/sessions/:id closes the lifecycle and removes the slot
@@ -1901,7 +1941,10 @@ mod tests {
             .unwrap();
         assert_eq!(del_res.status(), reqwest::StatusCode::OK);
         assert!(slot.lifecycle.is_closed());
-        assert_eq!(slot.lifecycle.last_terminal_status(), Some(TerminalStatus::Closed));
+        assert_eq!(
+            slot.lifecycle.last_terminal_status(),
+            Some(TerminalStatus::Closed)
+        );
         assert!(!state.has_session("lc-sess-1").await);
 
         task.abort();

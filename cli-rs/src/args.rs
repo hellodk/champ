@@ -99,21 +99,42 @@ pub enum ReviewCommand {
 pub enum ParseResult {
     Help,
     Version,
-    Sessions { cwd: String },
+    Sessions {
+        cwd: String,
+    },
     SessionExport {
         cwd: String,
         id: String,
         redact: bool,
     },
-    SessionPrune { cwd: String },
+    SessionPrune {
+        cwd: String,
+    },
     RoutingExplain,
-    Logs { tail: usize, clear: bool },
-    ListSkills { cwd: String, no_skills: bool },
-    Policy { cwd: String, command: PolicyCommand },
-    Config { cwd: String, command: ConfigCommand },
-    Review { cwd: String, command: ReviewCommand },
+    Logs {
+        tail: usize,
+        clear: bool,
+    },
+    ListSkills {
+        cwd: String,
+        no_skills: bool,
+    },
+    Policy {
+        cwd: String,
+        command: PolicyCommand,
+    },
+    Config {
+        cwd: String,
+        command: ConfigCommand,
+    },
+    Review {
+        cwd: String,
+        command: ReviewCommand,
+    },
     /// `champ index` / `champ index --status` (read-only; mutating flags stay on TS).
-    Index { cwd: String },
+    Index {
+        cwd: String,
+    },
     Team {
         cwd: String,
         argv: Vec<String>,
@@ -132,7 +153,9 @@ pub enum ParseResult {
         prefix: Option<String>,
     },
     /// Native parser handled flags; execute via the TypeScript CLI.
-    DelegateTs { cwd: String },
+    DelegateTs {
+        cwd: String,
+    },
     Error(String),
 }
 
@@ -145,8 +168,8 @@ fn flag_default(cwd: &str) -> Flags {
 
 const TOP_LEVEL_COMMANDS: &[&str] = &[
     "index", "doctor", "team", "board", "update", "browser", "provider", "models", "model",
-    "config", "policy", "review", "setup", "mcp", "lsp", "plugin", "server", "connect",
-    "sessions", "routing", "logs",
+    "config", "policy", "review", "setup", "mcp", "lsp", "plugin", "server", "connect", "sessions",
+    "routing", "logs",
 ];
 
 fn take_value(
@@ -191,9 +214,7 @@ fn parse_config_command(positionals: &[String], flags: &Flags) -> ParseResult {
             }
             ParseResult::Config {
                 cwd: flags.cwd.clone(),
-                command: ConfigCommand::Get {
-                    key: key.clone(),
-                },
+                command: ConfigCommand::Get { key: key.clone() },
             }
         }
         Some("set") => {
@@ -235,7 +256,9 @@ fn parse_config_command(positionals: &[String], flags: &Flags) -> ParseResult {
                 return ParseResult::Error("config export requires --redact".to_string());
             }
             if positionals.len() != 2 {
-                return ParseResult::Error("unexpected arguments for \"config export\"".to_string());
+                return ParseResult::Error(
+                    "unexpected arguments for \"config export\"".to_string(),
+                );
             }
             ParseResult::Config {
                 cwd: flags.cwd.clone(),
@@ -308,10 +331,7 @@ fn parse_command(head: &str, positionals: &[String], flags: &Flags) -> ParseResu
         }
         "index" => {
             if positionals.get(1).is_some_and(|s| s == "search") {
-                let has_query = positionals
-                    .iter()
-                    .skip(2)
-                    .any(|a| a != "--explain");
+                let has_query = positionals.iter().skip(2).any(|a| a != "--explain");
                 if !has_query {
                     return ParseResult::Error(
                         "\"index search\" requires a query string".to_string(),
@@ -337,10 +357,8 @@ fn parse_command(head: &str, positionals: &[String], flags: &Flags) -> ParseResu
             if flags.repl || flags.tui {
                 return ParseResult::Error("cannot combine team with --tui or --repl".to_string());
             }
-            let non_flag: Vec<&String> = positionals
-                .iter()
-                .filter(|a| !a.starts_with('-'))
-                .collect();
+            let non_flag: Vec<&String> =
+                positionals.iter().filter(|a| !a.starts_with('-')).collect();
             let sub = non_flag.get(1).map(|s| s.as_str());
             match sub {
                 Some("list") | Some("history") => {
@@ -360,9 +378,7 @@ fn parse_command(head: &str, positionals: &[String], flags: &Flags) -> ParseResu
                 }
                 Some("resume") => {
                     if non_flag.len() != 3 {
-                        return ParseResult::Error(
-                            "\"team resume\" requires a run id".to_string(),
-                        );
+                        return ParseResult::Error("\"team resume\" requires a run id".to_string());
                     }
                 }
                 Some(other) => {
@@ -438,9 +454,7 @@ fn parse_command(head: &str, positionals: &[String], flags: &Flags) -> ParseResu
                     }
                     "--tail" => {
                         let Some(val) = positionals.get(i + 1) else {
-                            return ParseResult::Error(
-                                "missing value for \"--tail\"".to_string(),
-                            );
+                            return ParseResult::Error("missing value for \"--tail\"".to_string());
                         };
                         match val.parse::<usize>() {
                             Ok(n) => tail = n,
@@ -577,7 +591,9 @@ fn parse_command(head: &str, positionals: &[String], flags: &Flags) -> ParseResu
         }
         "board" => {
             if flags.tui || flags.repl || flags.rpc {
-                return ParseResult::Error("cannot combine board with --tui, --repl, or --rpc".to_string());
+                return ParseResult::Error(
+                    "cannot combine board with --tui, --repl, or --rpc".to_string(),
+                );
             }
             ParseResult::DelegateTs {
                 cwd: flags.cwd.clone(),
@@ -585,7 +601,9 @@ fn parse_command(head: &str, positionals: &[String], flags: &Flags) -> ParseResu
         }
         "setup" => {
             if flags.tui || flags.repl || flags.rpc {
-                return ParseResult::Error("cannot combine setup with --tui, --repl, or --rpc".to_string());
+                return ParseResult::Error(
+                    "cannot combine setup with --tui, --repl, or --rpc".to_string(),
+                );
             }
             if positionals.len() > 1 {
                 return ParseResult::Error(format!(
@@ -599,7 +617,9 @@ fn parse_command(head: &str, positionals: &[String], flags: &Flags) -> ParseResu
         }
         "update" => {
             if flags.tui || flags.repl || flags.rpc {
-                return ParseResult::Error("cannot combine update with --tui, --repl, or --rpc".to_string());
+                return ParseResult::Error(
+                    "cannot combine update with --tui, --repl, or --rpc".to_string(),
+                );
             }
             if positionals.len() > 1 {
                 return ParseResult::Error(format!(
@@ -728,7 +748,9 @@ pub fn parse_args(argv: &[String], stdin_is_tty: bool, cwd: &str) -> ParseResult
                             i += 2;
                             continue;
                         }
-                        Err(e) => return ParseResult::Error(format!("invalid --workspace SSH URI: {e}")),
+                        Err(e) => {
+                            return ParseResult::Error(format!("invalid --workspace SSH URI: {e}"))
+                        }
                     }
                 }
             }
@@ -748,7 +770,9 @@ pub fn parse_args(argv: &[String], stdin_is_tty: bool, cwd: &str) -> ParseResult
                             i += 2;
                             continue;
                         }
-                        Err(e) => return ParseResult::Error(format!("invalid --mount SSH target: {e}")),
+                        Err(e) => {
+                            return ParseResult::Error(format!("invalid --mount SSH target: {e}"))
+                        }
                     }
                 }
             }
@@ -824,7 +848,9 @@ pub fn parse_args(argv: &[String], stdin_is_tty: bool, cwd: &str) -> ParseResult
                 if crate::remote_ssh::is_ssh_workspace_spec(&v) {
                     match crate::remote_ssh::parse_ssh_workspace_spec(&v) {
                         Ok(target) => flags.ssh_workspace = Some(target.display_uri),
-                        Err(e) => return ParseResult::Error(format!("invalid --workspace SSH URI: {e}")),
+                        Err(e) => {
+                            return ParseResult::Error(format!("invalid --workspace SSH URI: {e}"))
+                        }
                     }
                 } else {
                     flags.cwd = v;
@@ -838,7 +864,9 @@ pub fn parse_args(argv: &[String], stdin_is_tty: bool, cwd: &str) -> ParseResult
                 flags.ssh_mount = true;
                 match crate::remote_ssh::parse_ssh_workspace_spec(&v) {
                     Ok(target) => flags.ssh_workspace = Some(target.display_uri),
-                    Err(e) => return ParseResult::Error(format!("invalid --mount SSH target: {e}")),
+                    Err(e) => {
+                        return ParseResult::Error(format!("invalid --mount SSH target: {e}"))
+                    }
                 }
             }
             "--ssh" => {
@@ -987,10 +1015,14 @@ pub fn parse_args(argv: &[String], stdin_is_tty: bool, cwd: &str) -> ParseResult
                     return ParseResult::Error("ref cannot be empty".to_string());
                 }
                 if t.starts_with('-') {
-                    return ParseResult::Error(format!("invalid ref \"{t}\" — cannot start with \"-\""));
+                    return ParseResult::Error(format!(
+                        "invalid ref \"{t}\" — cannot start with \"-\""
+                    ));
                 }
                 if t.chars().any(char::is_whitespace) {
-                    return ParseResult::Error(format!("invalid ref \"{t}\" — cannot contain whitespace"));
+                    return ParseResult::Error(format!(
+                        "invalid ref \"{t}\" — cannot contain whitespace"
+                    ));
                 }
                 flags.git_ref = Some(t.to_string());
             }
@@ -1004,10 +1036,14 @@ pub fn parse_args(argv: &[String], stdin_is_tty: bool, cwd: &str) -> ParseResult
                     return ParseResult::Error("repo cannot be empty".to_string());
                 }
                 if t.starts_with('-') {
-                    return ParseResult::Error(format!("invalid repo \"{t}\" — cannot start with \"-\""));
+                    return ParseResult::Error(format!(
+                        "invalid repo \"{t}\" — cannot start with \"-\""
+                    ));
                 }
                 if t.chars().any(char::is_whitespace) {
-                    return ParseResult::Error(format!("invalid repo \"{t}\" — cannot contain whitespace"));
+                    return ParseResult::Error(format!(
+                        "invalid repo \"{t}\" — cannot contain whitespace"
+                    ));
                 }
                 let ok_https = reqwest::Url::parse(t).is_ok_and(|u| {
                     u.scheme() == "https" && u.host_str().is_some_and(|h| !h.is_empty())
@@ -1101,9 +1137,17 @@ pub fn parse_args(argv: &[String], stdin_is_tty: bool, cwd: &str) -> ParseResult
             "--clear-credential" | "--enabled" | "--disabled" => {
                 provider_only_flags.push(name);
             }
-            "--status" | "--rebuild" | "--clear" | "--watch" | "--read-only" | "--explain"
-            | "--apply-worktree-diff" | "--worktree"
-            | "--preserve-worktree" | "--no-worktree" | "--auto-approve" => {
+            "--status"
+            | "--rebuild"
+            | "--clear"
+            | "--watch"
+            | "--read-only"
+            | "--explain"
+            | "--apply-worktree-diff"
+            | "--worktree"
+            | "--preserve-worktree"
+            | "--no-worktree"
+            | "--auto-approve" => {
                 // Subcommand-specific flags kept as positionals.
                 positionals.push(arg);
             }
@@ -1191,9 +1235,7 @@ pub fn parse_args(argv: &[String], stdin_is_tty: bool, cwd: &str) -> ParseResult
         && (flags.commit || flags.file.is_some())
     {
         if flags.commit {
-            return ParseResult::Error(
-                "--commit only supports one-shot agent runs".to_string(),
-            );
+            return ParseResult::Error("--commit only supports one-shot agent runs".to_string());
         }
         return ParseResult::Error("--file only supports one-shot agent runs".to_string());
     }
@@ -1538,7 +1580,9 @@ mod tests {
 
     #[test]
     fn known_command_delegates_to_ts_cli() {
-        for cmd in ["setup", "doctor", "provider", "models", "model", "board", "browser"] {
+        for cmd in [
+            "setup", "doctor", "provider", "models", "model", "board", "browser",
+        ] {
             let r = parse_args(&args(&[cmd]), true, "/ws");
             assert!(
                 matches!(r, ParseResult::DelegateTs { .. }),
@@ -1585,11 +1629,7 @@ mod tests {
                 ..
             }
         ));
-        let r = parse_args(
-            &args(&["config", "export", "--redact"]),
-            true,
-            "/ws",
-        );
+        let r = parse_args(&args(&["config", "export", "--redact"]), true, "/ws");
         assert!(matches!(
             r,
             ParseResult::Config {
@@ -1864,13 +1904,14 @@ mod tests {
             other => panic!("expected Run, got {other:?}"),
         }
 
-        match parse_args(&args(&["--ssh", "ssh://prod-alias/srv/app", "--mount"]), true, "/ws") {
+        match parse_args(
+            &args(&["--ssh", "ssh://prod-alias/srv/app", "--mount"]),
+            true,
+            "/ws",
+        ) {
             ParseResult::Run(f) => {
                 assert!(f.ssh_mount);
-                assert_eq!(
-                    f.ssh_workspace.as_deref(),
-                    Some("ssh://prod-alias/srv/app")
-                );
+                assert_eq!(f.ssh_workspace.as_deref(), Some("ssh://prod-alias/srv/app"));
             }
             other => panic!("expected Run, got {other:?}"),
         }

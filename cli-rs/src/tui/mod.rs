@@ -2,6 +2,7 @@
 
 pub mod animations;
 pub mod approval_ui;
+pub mod cell_text;
 pub mod clipboard;
 pub mod cockpit_render;
 pub mod components;

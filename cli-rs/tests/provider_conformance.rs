@@ -157,7 +157,11 @@ async fn conformance_all_providers_surface_auth_401_and_respect_cancellation() {
         let err = chat_stream(&ep, &msgs, &[], None, None)
             .await
             .expect_err("401 should fail");
-        assert!(err.contains("401"), "{}: expected 401 in '{err}'", kind.as_str());
+        assert!(
+            err.contains("401"),
+            "{}: expected 401 in '{err}'",
+            kind.as_str()
+        );
 
         let abort = Arc::new(AtomicBool::new(true));
         abort.store(true, Ordering::SeqCst);

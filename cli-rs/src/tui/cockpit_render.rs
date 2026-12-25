@@ -26,9 +26,7 @@ pub fn adaptive_context_rail_rows<'a>(
     let mut lines = vec![Line::from(vec![
         Span::styled(
             "CONTEXT ",
-            Style::default()
-                .fg(t.accent())
-                .add_modifier(Modifier::BOLD),
+            Style::default().fg(t.accent()).add_modifier(Modifier::BOLD),
         ),
         Span::styled("[^B]", Style::default().fg(t.muted())),
     ])];
@@ -45,7 +43,11 @@ pub fn adaptive_context_rail_rows<'a>(
             Span::styled("SSH    ", Style::default().fg(t.muted())),
             Span::styled(
                 truncate_chars(
-                    &format!("{} · {mode_tag} · {}ms", ssh.target.ssh_destination(), ssh.latency_ms),
+                    &format!(
+                        "{} · {mode_tag} · {}ms",
+                        ssh.target.ssh_destination(),
+                        ssh.latency_ms
+                    ),
                     21,
                 ),
                 Style::default().fg(color),
@@ -408,7 +410,13 @@ fn transcript_lines(state: &TuiState) -> TranscriptRenderResult {
         let single_line: String = state
             .reasoning_buf
             .chars()
-            .map(|c| if c == '\n' || c == '\r' || c == '\t' { ' ' } else { c })
+            .map(|c| {
+                if c == '\n' || c == '\r' || c == '\t' {
+                    ' '
+                } else {
+                    c
+                }
+            })
             .collect();
         lines.push(
             Line::from(vec![
@@ -429,7 +437,10 @@ fn transcript_lines(state: &TuiState) -> TranscriptRenderResult {
             lines.push(
                 Line::from(vec![
                     Span::styled("▎", Style::default().fg(t.hairline()).bg(t.llm_card_bg())),
-                    Span::styled(format!(" {l}"), Style::default().fg(t.fg()).bg(t.llm_card_bg())),
+                    Span::styled(
+                        format!(" {l}"),
+                        Style::default().fg(t.fg()).bg(t.llm_card_bg()),
+                    ),
                 ])
                 .style(llm_style),
             );
@@ -444,9 +455,8 @@ fn transcript_lines(state: &TuiState) -> TranscriptRenderResult {
 }
 
 fn whisper_footer(state: &TuiState, compact: bool, wide: bool) -> String {
-    let active = state.ssh_info.is_some()
-        || state.active_job_count() > 0
-        || !state.changed_files.is_empty();
+    let active =
+        state.ssh_info.is_some() || state.active_job_count() > 0 || !state.changed_files.is_empty();
     if compact || !wide {
         "? shortcuts · ! shell · / cmd · ^P actions  |  ^B context · ^C abort".into()
     } else if active {
@@ -590,9 +600,7 @@ fn composer_top_render(state: &TuiState, compact: bool) -> ComposerTopRender {
         Span::styled(left_prefix, Style::default().fg(t.muted())),
         Span::styled(
             model_shown,
-            Style::default()
-                .fg(t.accent())
-                .add_modifier(Modifier::BOLD),
+            Style::default().fg(t.accent()).add_modifier(Modifier::BOLD),
         ),
         Span::styled(sep_mid, Style::default().fg(t.muted())),
         Span::styled(health_label, Style::default().fg(health_color)),
@@ -648,6 +656,7 @@ pub fn draw_v8_layout(f: &mut Frame, state: &mut TuiState) {
     state.last_term_width = area.width;
     state.click_regions = Default::default();
     state.input_inner_rect = None;
+    state.refresh_background_job_attention();
 
     let compact = area.width < 80;
     let wide = area.width >= 100;
@@ -737,9 +746,7 @@ pub fn draw_v8_layout(f: &mut Frame, state: &mut TuiState) {
             Span::styled("← Esc Back to Chat · ", Style::default().fg(t.muted())),
             Span::styled(
                 title,
-                Style::default()
-                    .fg(t.accent())
-                    .add_modifier(Modifier::BOLD),
+                Style::default().fg(t.accent()).add_modifier(Modifier::BOLD),
             ),
         ]))
         .block(
@@ -821,11 +828,11 @@ pub fn draw_v8_layout(f: &mut Frame, state: &mut TuiState) {
         let scroll_top = if state.scroll_from_bottom == 0 || max_scroll == 0 {
             state.jump_to_bottom();
             max_scroll
-        } else if let Some(anchor) = state.scroll_anchor.filter(|_| {
-            state.scroll_from_bottom == state.last_synced_scroll_from_bottom
-        }) {
-            let resolved =
-                scroll_top_from_anchor(&layout, anchor, max_scroll as usize) as u16;
+        } else if let Some(anchor) = state
+            .scroll_anchor
+            .filter(|_| state.scroll_from_bottom == state.last_synced_scroll_from_bottom)
+        {
+            let resolved = scroll_top_from_anchor(&layout, anchor, max_scroll as usize) as u16;
             let new_sfb = max_scroll.saturating_sub(resolved);
             if new_sfb == 0 {
                 state.jump_to_bottom();
@@ -981,21 +988,22 @@ pub fn draw_v8_layout(f: &mut Frame, state: &mut TuiState) {
         let jobs = crate::agent::jobs::JobManager::global()
             .list(Some(&state.workspace))
             .into_iter()
-            .filter(|j| {
-                !matches!(
-                    j.status.as_str(),
-                    "completed" | "failed" | "killed" | "exited"
-                )
-            })
+            .filter(|j| crate::agent::jobs::is_job_active(&j.status))
             .collect::<Vec<_>>();
         let mut tray_lines = Vec::new();
+        tray_lines.push(Line::from(vec![Span::styled(
+            format!(
+                "Background jobs ({} active / {} max)",
+                jobs.len(),
+                crate::agent::wall_clock::max_active_jobs()
+            ),
+            Style::default().fg(t.muted()),
+        )]));
         for j in jobs.iter().take(2) {
+            let line = crate::agent::jobs::format_job_line(j);
             tray_lines.push(Line::from(vec![
                 Span::styled("● ", Style::default().fg(t.accent())),
-                Span::styled(
-                    format!("Agent({}) · {}", j.id, truncate_chars(&j.command, 48)),
-                    Style::default().fg(t.fg()),
-                ),
+                Span::styled(truncate_chars(&line, 96), Style::default().fg(t.fg())),
             ]));
         }
         if jobs.len() > 2 {
@@ -1066,9 +1074,7 @@ pub fn draw_v8_layout(f: &mut Frame, state: &mut TuiState) {
             Line::from(vec![
                 Span::styled(
                     prefix,
-                    Style::default()
-                        .fg(t.accent())
-                        .add_modifier(Modifier::BOLD),
+                    Style::default().fg(t.accent()).add_modifier(Modifier::BOLD),
                 ),
                 Span::styled(line_str.to_string(), Style::default().fg(t.fg())),
             ])
@@ -1102,9 +1108,11 @@ pub fn draw_v8_layout(f: &mut Frame, state: &mut TuiState) {
             "  @file     Attach file or workspace context",
         ]
         .join("\n");
-        let popup = state
-            .modal_transition
-            .interpolate_rect(centered_rect(if compact { 92 } else { 72 }, 55, area));
+        let popup = state.modal_transition.interpolate_rect(centered_rect(
+            if compact { 92 } else { 72 },
+            55,
+            area,
+        ));
         f.render_widget(Clear, popup);
         f.render_widget(
             Paragraph::new(help)

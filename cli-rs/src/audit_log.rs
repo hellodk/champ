@@ -37,7 +37,16 @@ fn entry_hash(
     duration_ms: Option<u64>,
 ) -> String {
     // Canonical JSON array avoids delimiter collisions and preserves Option<str> distinction.
-    let canonical = json!([at, kind, tool, policy, outcome, detail, prev_hash, duration_ms]);
+    let canonical = json!([
+        at,
+        kind,
+        tool,
+        policy,
+        outcome,
+        detail,
+        prev_hash,
+        duration_ms
+    ]);
     sha256_hex(canonical.to_string().as_bytes())
 }
 
@@ -47,11 +56,7 @@ impl AuditFileLock {
     fn acquire(workspace: &Path, exclusive: bool) -> Result<Self, String> {
         let lock_path = workspace.join(".champ").join(".audit.lock");
         let f = crate::security::open_no_symlink_rw_under(workspace, &lock_path)?;
-        let res = if exclusive {
-            f.lock()
-        } else {
-            f.lock_shared()
-        };
+        let res = if exclusive { f.lock() } else { f.lock_shared() };
         if let Err(err) = res {
             return Err(format!("lock {}: {err}", lock_path.display()));
         }
@@ -167,7 +172,9 @@ pub fn record_tool_with_duration(
     if let Some(ms) = duration_ms {
         line["durationMs"] = json!(ms);
     }
-    if let Err(e) = crate::security::append_line_no_symlink_under(&state_ws, &path, &line.to_string()) {
+    if let Err(e) =
+        crate::security::append_line_no_symlink_under(&state_ws, &path, &line.to_string())
+    {
         eprintln!("champ: audit write failed: {e}");
     }
 }
@@ -284,12 +291,17 @@ pub fn tail_events(workspace: &Path, limit: usize) -> Vec<AuditTailEntry> {
         entries.push(AuditTailEntry {
             at: v.get("at").and_then(|x| x.as_str()).unwrap_or("").into(),
             tool: v.get("tool").and_then(|x| x.as_str()).unwrap_or("").into(),
-            policy: v.get("policy").and_then(|x| x.as_str()).unwrap_or("").into(),
-            outcome: v.get("outcome").and_then(|x| x.as_str()).unwrap_or("").into(),
-            detail: v
-                .get("detail")
+            policy: v
+                .get("policy")
                 .and_then(|x| x.as_str())
-                .map(str::to_string),
+                .unwrap_or("")
+                .into(),
+            outcome: v
+                .get("outcome")
+                .and_then(|x| x.as_str())
+                .unwrap_or("")
+                .into(),
+            detail: v.get("detail").and_then(|x| x.as_str()).map(str::to_string),
         });
     }
     entries.reverse();

@@ -58,8 +58,7 @@ impl SqliteSessionStore {
     /// Non-destructively import legacy `.champ/sessions/*.jsonl` files into SQLite.
     /// Existing sessions already present in SQLite are skipped.
     pub fn import_legacy_jsonl_dir(&self, workspace: &Path) -> ChampResult<usize> {
-        let summaries = crate::session::list_sessions(workspace)
-            .map_err(ChampError::session)?;
+        let summaries = crate::session::list_sessions(workspace).map_err(ChampError::session)?;
         let mut imported = 0usize;
         for summary in summaries {
             if self.get_session(&summary.id)?.is_some() {
@@ -227,7 +226,10 @@ impl SessionStore for SqliteSessionStore {
         validate_id(id)?;
         let trimmed = new_title.trim();
         if trimmed.is_empty() {
-            return Err(ChampError::validation("title", "session title cannot be empty"));
+            return Err(ChampError::validation(
+                "title",
+                "session title cannot be empty",
+            ));
         }
         let conn = self.lock_conn()?;
         let changed = conn
@@ -323,7 +325,8 @@ impl SessionStore for SqliteSessionStore {
 
         let mut out = Vec::new();
         for raw in rows {
-            let s = raw.map_err(|e| ChampError::session(format!("read message row failed: {e}")))?;
+            let s =
+                raw.map_err(|e| ChampError::session(format!("read message row failed: {e}")))?;
             let val: Value = serde_json::from_str(&s)
                 .map_err(|e| ChampError::session(format!("corrupt message json: {e}")))?;
             out.push(val);
@@ -374,7 +377,9 @@ impl SessionStore for SqliteSessionStore {
                  WHERE session_id = ?1
                  ORDER BY updated_at ASC",
             )
-            .map_err(|e| ChampError::session(format!("prepare list_tool_executions failed: {e}")))?;
+            .map_err(|e| {
+                ChampError::session(format!("prepare list_tool_executions failed: {e}"))
+            })?;
 
         let rows = stmt
             .query_map(params![session_id], |row| {
@@ -506,7 +511,9 @@ impl SessionStore for SqliteSessionStore {
             )
             .optional()
             .map_err(|e| ChampError::session(format!("fork source lookup failed: {e}")))?
-            .ok_or_else(|| ChampError::session(format!("source session '{source_id}' not found")))?;
+            .ok_or_else(|| {
+                ChampError::session(format!("source session '{source_id}' not found"))
+            })?;
 
         tx.execute(
             "INSERT INTO sessions (id, title, created_at, updated_at, parent_session_id, active_provider, active_model)
@@ -541,7 +548,12 @@ mod tests {
     fn crud_checkpoints_search_and_fork_work_transactional() {
         let store = SqliteSessionStore::open_in_memory().unwrap();
         let s = store
-            .upsert_session("sess-alpha", Some("Fix auth bug"), Some("anthropic"), Some("claude-3-7-sonnet"))
+            .upsert_session(
+                "sess-alpha",
+                Some("Fix auth bug"),
+                Some("anthropic"),
+                Some("claude-3-7-sonnet"),
+            )
             .unwrap();
         assert_eq!(s.id, "sess-alpha");
         assert_eq!(s.title.as_deref(), Some("Fix auth bug"));
@@ -568,7 +580,9 @@ mod tests {
         assert_eq!(hits.len(), 1);
         assert_eq!(hits[0].session_id, "sess-alpha");
 
-        assert!(store.rename_session("sess-alpha", "OAuth Refresh Fix").unwrap());
+        assert!(store
+            .rename_session("sess-alpha", "OAuth Refresh Fix")
+            .unwrap());
         let forked = store.fork_session("sess-alpha", "sess-beta").unwrap();
         assert_eq!(forked.parent_session_id.as_deref(), Some("sess-alpha"));
         assert_eq!(forked.message_count, 2);

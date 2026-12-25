@@ -286,10 +286,7 @@ fn extract_host(url_or_host: &str) -> &str {
         .rsplit_once('@')
         .map(|(_, h)| h)
         .unwrap_or(authority);
-    host_port
-        .split(':')
-        .next()
-        .unwrap_or(host_port)
+    host_port.split(':').next().unwrap_or(host_port)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -378,8 +375,7 @@ pub fn evaluate_one(
     for (scope, rules) in scoped {
         for rule in rules {
             let matched = if kind == "network" {
-                pattern_matches(&rule.target, id)
-                    || pattern_matches(&rule.target, extract_host(id))
+                pattern_matches(&rule.target, id) || pattern_matches(&rule.target, extract_host(id))
             } else {
                 pattern_matches(&rule.target, id)
             };
@@ -451,14 +447,11 @@ fn worst_evaluation(evaluations: &[PolicyEvaluation]) -> PolicyEvaluation {
     if let Some(ask) = evaluations.iter().find(|e| e.decision == "ASK") {
         return ask.clone();
     }
-    evaluations
-        .first()
-        .cloned()
-        .unwrap_or(PolicyEvaluation {
-            decision: "ALLOW".into(),
-            source: "default".into(),
-            reason: "no matching policy rule".into(),
-        })
+    evaluations.first().cloned().unwrap_or(PolicyEvaluation {
+        decision: "ALLOW".into(),
+        source: "default".into(),
+        reason: "no matching policy rule".into(),
+    })
 }
 
 fn lexical_normalize_path(raw: &str) -> String {
@@ -600,7 +593,13 @@ pub fn is_path_readable_under_policy(
 ) -> bool {
     let effective_headless = headless && !auto_approve;
     let norm = normalize_policy_path(Some(cwd), rel_path);
-    let mut evals = vec![evaluate_one(layers, "path", &norm, false, effective_headless)];
+    let mut evals = vec![evaluate_one(
+        layers,
+        "path",
+        &norm,
+        false,
+        effective_headless,
+    )];
     if norm != rel_path {
         evals.push(evaluate_one(
             layers,
@@ -677,7 +676,9 @@ pub fn enforce_tool_policy(
     args: &serde_json::Value,
     headless: bool,
     auto_approve: bool,
-    mut approve: Option<&mut (dyn FnMut(&crate::agent::tool_preview::ApprovalRequest) -> bool + Send)>,
+    mut approve: Option<
+        &mut (dyn FnMut(&crate::agent::tool_preview::ApprovalRequest) -> bool + Send),
+    >,
 ) -> Result<PolicyEvaluation, String> {
     let layers = load_policy_layers_struct(cwd, None)?;
     let requires = tool_requires_approval(tool_name);
@@ -706,7 +707,8 @@ pub fn enforce_tool_policy(
                 return Err("policy: headless mode cannot request approval".into());
             }
             let preview = crate::agent::tool_preview::build_tool_preview(cwd, tool_name, args);
-            let cacheable = is_session_cacheable_ask(&layers, Some(cwd), tool_name, args, &evaluation);
+            let cacheable =
+                is_session_cacheable_ask(&layers, Some(cwd), tool_name, args, &evaluation);
             let req = crate::agent::tool_preview::ApprovalRequest::new(
                 tool_name,
                 args,
@@ -903,11 +905,13 @@ mod tests {
         assert!(base.session.is_empty());
         assert_eq!(merged.session.len(), 2);
 
-        let ev_write = evaluate_tool_call(&merged, "write_file", &serde_json::json!({}), true, false);
+        let ev_write =
+            evaluate_tool_call(&merged, "write_file", &serde_json::json!({}), true, false);
         assert_eq!(ev_write.decision, "ALLOW");
         assert_eq!(ev_write.source, "session");
 
-        let ev_del = evaluate_tool_call(&merged, "delete_file", &serde_json::json!({}), true, false);
+        let ev_del =
+            evaluate_tool_call(&merged, "delete_file", &serde_json::json!({}), true, false);
         assert_eq!(ev_del.decision, "DENY");
         assert_eq!(ev_del.source, "managed");
     }
@@ -1010,7 +1014,13 @@ mod tests {
             ..Default::default()
         };
 
-        let net = evaluate_one(&layers, "network", "https://api.example.com/v1/items", false, false);
+        let net = evaluate_one(
+            &layers,
+            "network",
+            "https://api.example.com/v1/items",
+            false,
+            false,
+        );
         assert_eq!(net.decision, "DENY");
         assert_eq!(net.source, "user");
 

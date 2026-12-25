@@ -614,9 +614,7 @@ pub fn validate_tar_listing(listing: &str, expected_bin_name: &str) -> Result<St
         }
         let clean = entry.trim_start_matches("./").trim_end_matches('/');
         if clean.split('/').any(|seg| seg == "..") {
-            return Err(format!(
-                "refusing tar archive traversal entry \"{entry}\""
-            ));
+            return Err(format!("refusing tar archive traversal entry \"{entry}\""));
         }
         if !entry.ends_with('/') {
             let basename = clean.rsplit('/').next().unwrap_or("");
@@ -694,8 +692,11 @@ fn extract_and_install_release_binary(
         let extract_dir = stage_dir.join("unpacked");
         create_private_dir(&extract_dir)?;
         let extract_str = extract_dir.to_string_lossy().to_string();
-        let (ext_code, _, ext_err) =
-            transport.run_command("tar", &["-xzf", &archive_str, "-C", &extract_str], &stage_dir)?;
+        let (ext_code, _, ext_err) = transport.run_command(
+            "tar",
+            &["-xzf", &archive_str, "-C", &extract_str],
+            &stage_dir,
+        )?;
         if ext_code != 0 {
             return Err(format!("tar extraction failed: {}", ext_err.trim()));
         }
@@ -1153,11 +1154,9 @@ pub fn run_update_with_deps(
                                         err,
                                     )
                                 }
-                                Err(e) => (
-                                    1,
-                                    out,
-                                    format!("champ: failed to install binary: {e}\n"),
-                                ),
+                                Err(e) => {
+                                    (1, out, format!("champ: failed to install binary: {e}\n"))
+                                }
                             }
                         } else {
                             (
@@ -1170,11 +1169,9 @@ pub fn run_update_with_deps(
                             )
                         }
                     }
-                    Ok((_, _, stderr_s)) => (
-                        1,
-                        out,
-                        format!("champ: cargo build failed: {stderr_s}\n"),
-                    ),
+                    Ok((_, _, stderr_s)) => {
+                        (1, out, format!("champ: cargo build failed: {stderr_s}\n"))
+                    }
                     Err(e) => (1, out, format!("champ: cargo build failed: {e}\n")),
                 }
             } else {
@@ -1290,9 +1287,7 @@ mod tests {
         assert!(parse_update_options(&["update".into(), "--ref=-evil".into()]).is_err());
         assert!(parse_update_options(&["update".into(), "--ref=a b".into()]).is_err());
         assert!(parse_update_options(&["update".into(), "--repo=".into()]).is_err());
-        assert!(
-            parse_update_options(&["update".into(), "--repo=ext::sh -c evil".into()]).is_err()
-        );
+        assert!(parse_update_options(&["update".into(), "--repo=ext::sh -c evil".into()]).is_err());
         assert!(
             parse_update_options(&["update".into(), "--repo=file:///tmp/repo".into()]).is_err()
         );
@@ -1348,13 +1343,25 @@ mod tests {
             dry_run: true,
             ..Default::default()
         };
-        let (code, out, err) =
-            run_update_with_deps(&opts, &ws, "2.16.4", "unknown", "https://api.test", &transport);
+        let (code, out, err) = run_update_with_deps(
+            &opts,
+            &ws,
+            "2.16.4",
+            "unknown",
+            "https://api.test",
+            &transport,
+        );
         assert_eq!(code, 0, "err={err}");
         assert!(out.contains("[dry-run] Update available: champ 2.16.4 -> 2.20.0 (v2.20.0)"));
 
-        let (code2, out2, err2) =
-            run_update_with_deps(&opts, &ws, "2.20.0", "unknown", "https://api.test", &transport);
+        let (code2, out2, err2) = run_update_with_deps(
+            &opts,
+            &ws,
+            "2.20.0",
+            "unknown",
+            "https://api.test",
+            &transport,
+        );
         assert_eq!(code2, 0, "err={err2}");
         assert!(out2.contains("[dry-run] Already up to date: champ 2.20.0 (v2.20.0)."));
 
@@ -1570,7 +1577,8 @@ mod tests {
         let prefix_dir = tmp.join("prefix");
         fs::create_dir_all(&src_dir).unwrap();
         let bin_name = expected_binary_name();
-        let fake_script = b"#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then echo \"champ 2.20.0\"; exit 0; fi\n";
+        let fake_script =
+            b"#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then echo \"champ 2.20.0\"; exit 0; fi\n";
         fs::write(src_dir.join(bin_name), fake_script).unwrap();
         let archive_path = tmp.join("pkg.tar.gz");
         let tar_create = Command::new("tar")
@@ -1627,12 +1635,7 @@ mod tests {
                 }
                 RealUpdateTransport.run_command(program, args, cwd)
             }
-            fn verify_signature(
-                &self,
-                _c: &[u8],
-                _s: &[u8],
-                _p: &str,
-            ) -> Result<(), String> {
+            fn verify_signature(&self, _c: &[u8], _s: &[u8], _p: &str) -> Result<(), String> {
                 Ok(())
             }
         }
@@ -1671,8 +1674,14 @@ mod tests {
             prefix: Some(prefix_dir.to_string_lossy().to_string()),
             ..Default::default()
         };
-        let (code, out, err) =
-            run_update_with_deps(&opts, &tmp, "2.16.4", "unknown", "https://api.test", &transport);
+        let (code, out, err) = run_update_with_deps(
+            &opts,
+            &tmp,
+            "2.16.4",
+            "unknown",
+            "https://api.test",
+            &transport,
+        );
         assert_eq!(code, 0, "err={err}");
         assert!(out.contains("Updated champ 2.20.0 (v2.20.0)"));
         let installed = prefix_dir.join("bin").join(bin_name);

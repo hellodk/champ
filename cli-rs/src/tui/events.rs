@@ -34,38 +34,6 @@ fn resolve_session_delete_confirmation(
     }
 }
 
-fn extract_selected_text(lines: &[String], start: (u16, u16), end: (u16, u16)) -> String {
-    let (s, e) = if (start.1, start.0) <= (end.1, end.0) {
-        (start, end)
-    } else {
-        (end, start)
-    };
-    let mut out = Vec::new();
-    for y in s.1..=e.1 {
-        let Some(line) = lines.get(y as usize) else {
-            continue;
-        };
-        let chars: Vec<char> = line.chars().collect();
-        if chars.is_empty() {
-            out.push(String::new());
-            continue;
-        }
-        let x0 = if y == s.1 { (s.0 as usize).min(chars.len()) } else { 0 };
-        let x1 = if y == e.1 {
-            (e.0 as usize).saturating_add(1).min(chars.len())
-        } else {
-            chars.len()
-        };
-        if x0 < x1 {
-            let slice: String = chars[x0..x1].iter().collect();
-            out.push(slice.trim_end().to_string());
-        } else {
-            out.push(String::new());
-        }
-    }
-    out.join("\n").trim().to_string()
-}
-
 pub const ACTION_PALETTE_ITEMS: &[(&str, &str)] = &[
     ("model", "Switch Model (/model)"),
     ("onboard", "Onboard New Endpoint (/onboard)"),
@@ -97,15 +65,16 @@ pub fn filtered_palette_actions(filter: &str) -> Vec<(&'static str, &'static str
 }
 
 fn rect_contains(rect: Option<Rect>, col: u16, row: u16) -> bool {
-    rect.is_some_and(|r| {
-        col >= r.x && col < r.right() && row >= r.y && row < r.bottom()
-    })
+    rect.is_some_and(|r| col >= r.x && col < r.right() && row >= r.y && row < r.bottom())
 }
 
 fn current_line_bounds(text: &str, cursor_pos: usize) -> (usize, usize) {
     let pos = cursor_pos.min(text.len());
     let start = text[..pos].rfind('\n').map(|i| i + 1).unwrap_or(0);
-    let end = text[pos..].find('\n').map(|i| pos + i).unwrap_or(text.len());
+    let end = text[pos..]
+        .find('\n')
+        .map(|i| pos + i)
+        .unwrap_or(text.len());
     (start, end)
 }
 
@@ -155,7 +124,8 @@ fn move_cursor_vertical(text: &str, cursor_pos: usize, up: bool) -> Option<usize
 }
 
 fn is_plain_char(key: KeyEvent) -> bool {
-    !key.modifiers.intersects(KeyModifiers::CONTROL | KeyModifiers::ALT)
+    !key.modifiers
+        .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT)
 }
 
 impl TuiState {
@@ -423,7 +393,10 @@ impl TuiState {
         match &mut self.modal {
             OverlayModal::ModelPicker { cursor, .. } => {
                 *cursor = idx;
-                self.handle_model_picker_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE), cmd_tx);
+                self.handle_model_picker_key(
+                    KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+                    cmd_tx,
+                );
             }
             OverlayModal::Onboarding(ob) => {
                 if let OnboardingStep::SelectModel { cursor, .. } = &mut ob.step {
@@ -627,13 +600,15 @@ impl TuiState {
                 let sel = self.text_selection.take();
                 if let Some(s) = sel {
                     if s.start != (c, r) && s.start != s.end {
-                        let text = extract_selected_text(&self.last_frame_lines, s.start, (c, r));
+                        let text = super::cell_text::extract_selected_text(
+                            &self.last_frame_cells,
+                            s.start,
+                            (c, r),
+                        );
                         if !text.is_empty() {
                             let _ = super::clipboard::copy_osc52(&text);
-                            self.copy_toast = Some((
-                                format!("Copied {} chars", text.chars().count()),
-                                self.tick,
-                            ));
+                            self.copy_toast =
+                                Some((format!("Copied {} chars", text.chars().count()), self.tick));
                         }
                         return;
                     }
@@ -666,7 +641,9 @@ impl TuiState {
             self.cycle_permission_mode(cmd_tx);
             return;
         }
-        if key.code == KeyCode::Char('?') && self.input.is_empty() && self.modal == OverlayModal::None
+        if key.code == KeyCode::Char('?')
+            && self.input.is_empty()
+            && self.modal == OverlayModal::None
         {
             self.show_keybindings = !self.show_keybindings;
             return;
@@ -767,7 +744,8 @@ impl TuiState {
                         }
                     } else {
                         self.session_allowed_tools.insert(tool_name.clone());
-                        let _ = cmd_tx.send(WorkerCmd::Slash(format!("/allow-session {tool_name}")));
+                        let _ =
+                            cmd_tx.send(WorkerCmd::Slash(format!("/allow-session {tool_name}")));
                         self.push_item(
                             TranscriptKind::System,
                             format!("Always allowing '{tool_name}' for this session."),
@@ -1027,7 +1005,8 @@ impl TuiState {
             KeyCode::Up => {
                 if ac_len > 0 {
                     self.autocomplete_cursor = self.autocomplete_cursor.saturating_sub(1);
-                } else if let Some(new_pos) = move_cursor_vertical(&self.input, self.cursor_pos, true)
+                } else if let Some(new_pos) =
+                    move_cursor_vertical(&self.input, self.cursor_pos, true)
                 {
                     self.cursor_pos = new_pos;
                     self.clamp_autocomplete_cursor();
@@ -1069,7 +1048,11 @@ impl TuiState {
                     self.autocomplete_cursor = 0;
                 }
             }
-            KeyCode::Enter if key.modifiers.intersects(KeyModifiers::SHIFT | KeyModifiers::ALT) => {
+            KeyCode::Enter
+                if key
+                    .modifiers
+                    .intersects(KeyModifiers::SHIFT | KeyModifiers::ALT) =>
+            {
                 let pos = self.cursor_pos.min(self.input.len());
                 self.input.insert(pos, '\n');
                 self.cursor_pos = pos + 1;
@@ -1148,17 +1131,15 @@ impl TuiState {
                 SessionDeleteConfirmation::Confirmed(result) => {
                     match result {
                         Ok(()) => {
-                            self.available_sessions.retain(|session| session.path != row.path);
+                            self.available_sessions
+                                .retain(|session| session.path != row.path);
                             self.push_item(
                                 TranscriptKind::System,
                                 format!("Deleted session {}.", row.id),
                             );
                         }
                         Err(e) => {
-                            self.push_item(
-                                TranscriptKind::System,
-                                format!("Delete failed: {e}"),
-                            );
+                            self.push_item(TranscriptKind::System, format!("Delete failed: {e}"));
                         }
                     }
                     let next_cursor = if self.available_sessions.is_empty() {
@@ -1428,13 +1409,15 @@ impl TuiState {
                 }
                 KeyCode::Up | KeyCode::Char('k') => {
                     cursor = cursor.saturating_sub(1);
-                    self.modal = OverlayModal::Endpoints(Box::new(EndpointModalMode::List { cursor }));
+                    self.modal =
+                        OverlayModal::Endpoints(Box::new(EndpointModalMode::List { cursor }));
                 }
                 KeyCode::Down | KeyCode::Char('j') => {
                     if cursor + 1 < self.available_endpoints.len() {
                         cursor += 1;
                     }
-                    self.modal = OverlayModal::Endpoints(Box::new(EndpointModalMode::List { cursor }));
+                    self.modal =
+                        OverlayModal::Endpoints(Box::new(EndpointModalMode::List { cursor }));
                 }
                 KeyCode::Char('n') | KeyCode::Char('N') if is_plain_char(key) => {
                     self.modal = OverlayModal::Onboarding(TuiState::fresh_onboarding_state());
@@ -1464,7 +1447,11 @@ impl TuiState {
                 }
                 KeyCode::Char('t') | KeyCode::Char('T') if is_plain_char(key) => {
                     if let Some(ep) = self.available_endpoints.get(cursor).cloned() {
-                        let flag = if ep.enabled { "--disabled" } else { "--enabled" };
+                        let flag = if ep.enabled {
+                            "--disabled"
+                        } else {
+                            "--enabled"
+                        };
                         let argv = vec![
                             "provider".to_string(),
                             "edit".to_string(),
@@ -1494,12 +1481,11 @@ impl TuiState {
                 }
                 KeyCode::Char('d') | KeyCode::Char('D') | KeyCode::Delete => {
                     if let Some(ep) = self.available_endpoints.get(cursor).cloned() {
-                        self.modal = OverlayModal::Endpoints(Box::new(
-                            EndpointModalMode::ConfirmDelete {
+                        self.modal =
+                            OverlayModal::Endpoints(Box::new(EndpointModalMode::ConfirmDelete {
                                 id: ep.id,
                                 name: ep.name,
-                            },
-                        ));
+                            }));
                     }
                 }
                 _ => {}
@@ -1522,8 +1508,9 @@ impl TuiState {
                             .iter()
                             .position(|e| e.id == id)
                             .unwrap_or(0);
-                        self.modal =
-                            OverlayModal::Endpoints(Box::new(EndpointModalMode::List { cursor: cur }));
+                        self.modal = OverlayModal::Endpoints(Box::new(EndpointModalMode::List {
+                            cursor: cur,
+                        }));
                         return;
                     }
                     KeyCode::Up | KeyCode::BackTab => {
@@ -1627,9 +1614,10 @@ impl TuiState {
                                         msg.to_string()
                                     },
                                 );
-                                self.modal = OverlayModal::Endpoints(Box::new(
-                                    EndpointModalMode::List { cursor: cur },
-                                ));
+                                self.modal =
+                                    OverlayModal::Endpoints(Box::new(EndpointModalMode::List {
+                                        cursor: cur,
+                                    }));
                                 return;
                             } else {
                                 error = Some(err.trim().to_string());
@@ -2037,11 +2025,16 @@ impl TuiState {
             return;
         }
         if trimmed == "/copy" {
-            if let Some(text) = super::clipboard::last_assistant_text(&self.transcript).map(str::to_string) {
+            if let Some(text) =
+                super::clipboard::last_assistant_text(&self.transcript).map(str::to_string)
+            {
                 let _ = super::clipboard::copy_osc52(&text);
                 self.push_item(
                     TranscriptKind::System,
-                    format!("Copied last assistant response ({} bytes) via OSC 52.", text.len()),
+                    format!(
+                        "Copied last assistant response ({} bytes) via OSC 52.",
+                        text.len()
+                    ),
                 );
             } else {
                 self.push_item(TranscriptKind::System, "No assistant response to copy.");
@@ -2222,7 +2215,13 @@ impl TuiState {
                     .any(|(name, _)| format!("/{}", name.trim_start_matches('/')) == cmd_word);
             let is_mutating = matches!(
                 cmd_word,
-                "/compact" | "/rewind" | "/session" | "/model" | "/mode" | "/skill" | "/allow-session"
+                "/compact"
+                    | "/rewind"
+                    | "/session"
+                    | "/model"
+                    | "/mode"
+                    | "/skill"
+                    | "/allow-session"
             ) || is_custom_skill;
             if self.busy && is_mutating {
                 self.push_item(
@@ -2266,10 +2265,8 @@ mod session_identity_tests {
     use std::path::PathBuf;
 
     fn temp_session_workspace() -> (PathBuf, SessionRow) {
-        let workspace = std::env::temp_dir().join(format!(
-            "champ-tui-session-identity-{}",
-            std::process::id()
-        ));
+        let workspace =
+            std::env::temp_dir().join(format!("champ-tui-session-identity-{}", std::process::id()));
         let dir = workspace.join(".champ").join("sessions");
         let _ = fs::remove_dir_all(&workspace);
         fs::create_dir_all(&dir).unwrap();

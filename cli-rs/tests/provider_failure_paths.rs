@@ -87,7 +87,10 @@ fn provider_test_reports_http_failure_codes() {
         ("401 Unauthorized", r#"{"error":"invalid api key"}"#),
         ("403 Forbidden", r#"{"error":"forbidden"}"#),
         ("429 Too Many Requests", r#"{"error":"rate limited"}"#),
-        ("500 Internal Server Error", r#"{"error":"server exploded"}"#),
+        (
+            "500 Internal Server Error",
+            r#"{"error":"server exploded"}"#,
+        ),
         ("200 OK", r#"{not-valid-json"#),
     ];
 

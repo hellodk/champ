@@ -640,17 +640,43 @@ async fn server_localhost_bind_cli_options_and_header_timeout() {
     // Reject unknown flags, missing values, and invalid numeric values; accept leading `--cwd /dir server`.
     assert!(parse_server_cli_options(
         &Flags::default(),
-        &["server".into(), "--permisson-profile".into(), "autonomous".into()],
+        &[
+            "server".into(),
+            "--permisson-profile".into(),
+            "autonomous".into()
+        ],
     )
     .is_err());
-    assert!(parse_server_cli_options(&Flags::default(), &["server".into(), "--read-only".into()]).is_err());
-    assert!(parse_server_cli_options(&Flags::default(), &["server".into(), "--port".into()]).is_err());
-    assert!(parse_server_cli_options(&Flags::default(), &["server".into(), "--host".into()]).is_err());
-    assert!(parse_server_cli_options(&Flags::default(), &["server".into(), "--permission-profile".into()]).is_err());
-    assert!(parse_server_cli_options(&Flags::default(), &["server".into(), "--max-iter".into()]).is_err());
+    assert!(
+        parse_server_cli_options(&Flags::default(), &["server".into(), "--read-only".into()])
+            .is_err()
+    );
+    assert!(
+        parse_server_cli_options(&Flags::default(), &["server".into(), "--port".into()]).is_err()
+    );
+    assert!(
+        parse_server_cli_options(&Flags::default(), &["server".into(), "--host".into()]).is_err()
+    );
+    assert!(parse_server_cli_options(
+        &Flags::default(),
+        &["server".into(), "--permission-profile".into()]
+    )
+    .is_err());
+    assert!(
+        parse_server_cli_options(&Flags::default(), &["server".into(), "--max-iter".into()])
+            .is_err()
+    );
     assert!(parse_server_cli_options(&Flags::default(), &["--cwd".into()]).is_err());
-    assert!(parse_server_cli_options(&Flags::default(), &["server".into(), "--port".into(), "abc".into()]).is_err());
-    assert!(parse_server_cli_options(&Flags::default(), &["server".into(), "--max-iter".into(), "xyz".into()]).is_err());
+    assert!(parse_server_cli_options(
+        &Flags::default(),
+        &["server".into(), "--port".into(), "abc".into()]
+    )
+    .is_err());
+    assert!(parse_server_cli_options(
+        &Flags::default(),
+        &["server".into(), "--max-iter".into(), "xyz".into()]
+    )
+    .is_err());
 
     let global_cwd_opts = parse_server_cli_options(
         &Flags::default(),
@@ -1255,13 +1281,8 @@ fn rpc_set_model_supports_endpoint_id_and_org_model_with_provider() {
     assert_eq!(sw2.model, "meta-llama/Llama-3.1-8B-Instruct");
 
     // 3. provider field carrying endpoint_id + org/model
-    let sw3 = resolve_model_switch(
-        &current,
-        "Qwen/Qwen2.5-72B-Instruct",
-        Some("ep-vllm"),
-        None,
-    )
-    .unwrap();
+    let sw3 =
+        resolve_model_switch(&current, "Qwen/Qwen2.5-72B-Instruct", Some("ep-vllm"), None).unwrap();
     assert_eq!(sw3.id, "ep-vllm");
     assert_eq!(sw3.model, "Qwen/Qwen2.5-72B-Instruct");
 
@@ -1364,15 +1385,16 @@ async fn mcp_sse_shared_post_url_multiline_data_and_fast_fail_on_dead_stream() {
                             let _ = tx.send("event: endpoint\ndata: /post-v1\n\n".to_string());
                             *slot.lock().await = Some(tx);
                             let rx_shared = Arc::new(tokio::sync::Mutex::new(rx));
-                            let stream = futures_util::stream::unfold(rx_shared, |rx_lock| async move {
-                                let msg = rx_lock.lock().await.recv().await?;
-                                Some((
-                                    Ok::<_, std::convert::Infallible>(hyper::body::Frame::data(
-                                        Bytes::from(msg),
-                                    )),
-                                    rx_lock,
-                                ))
-                            });
+                            let stream =
+                                futures_util::stream::unfold(rx_shared, |rx_lock| async move {
+                                    let msg = rx_lock.lock().await.recv().await?;
+                                    Some((
+                                        Ok::<_, std::convert::Infallible>(
+                                            hyper::body::Frame::data(Bytes::from(msg)),
+                                        ),
+                                        rx_lock,
+                                    ))
+                                });
                             let body = http_body_util::StreamBody::new(stream);
                             return Ok::<_, std::convert::Infallible>(
                                 Response::builder()
@@ -1404,17 +1426,24 @@ async fn mcp_sse_shared_post_url_multiline_data_and_fast_fail_on_dead_stream() {
                                             "serverInfo": { "name": "sse-mock", "version": "1.0" }
                                         }
                                     });
-                                    let _ = tx.send(format!("event: message\ndata: {resp_json}\n\n"));
+                                    let _ =
+                                        tx.send(format!("event: message\ndata: {resp_json}\n\n"));
                                 }
                                 "notifications/initialized" => {
                                     // Rotate endpoint dynamically after handshake!
-                                    let _ = tx.send("event: endpoint\ndata: /post-v2\n\n".to_string());
+                                    let _ =
+                                        tx.send("event: endpoint\ndata: /post-v2\n\n".to_string());
                                 }
                                 "tools/list" => {
                                     // Split JSON across multiple SSE data: lines!
-                                    let part1 = format!(r#"{{"jsonrpc":"2.0","id":{},"result":{{"tools":["#, id.unwrap());
+                                    let part1 = format!(
+                                        r#"{{"jsonrpc":"2.0","id":{},"result":{{"tools":["#,
+                                        id.unwrap()
+                                    );
                                     let part2 = r#"{"name":"ping","description":"ping","inputSchema":{"type":"object","properties":{}}}]}}"#;
-                                    let _ = tx.send(format!("event: message\ndata: {part1}\ndata: {part2}\n\n"));
+                                    let _ = tx.send(format!(
+                                        "event: message\ndata: {part1}\ndata: {part2}\n\n"
+                                    ));
                                 }
                                 _ => {
                                     if let Some(rid) = id {
@@ -1522,10 +1551,8 @@ async fn mcp_http_multiline_sse_response_parsing() {
                             "result": res
                         }))
                         .unwrap();
-                        let data_block: String = full
-                            .lines()
-                            .map(|l| format!("data: {l}\n"))
-                            .collect();
+                        let data_block: String =
+                            full.lines().map(|l| format!("data: {l}\n")).collect();
                         format!(": keepalive\nevent: message\n{data_block}\n")
                     } else {
                         String::new()
@@ -1843,7 +1870,14 @@ fn mcp_server_bounded_stdin_and_validation_preserving_auto_approve_false() {
         json!({"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {"name": "write_file", "arguments": {"path": "x.txt", "content": "no"}}}),
     );
     let mut out = Vec::new();
-    let code = run_mcp_server_with_io(&ws, false, false, BufReader::new(input.as_bytes()), &mut out, 256);
+    let code = run_mcp_server_with_io(
+        &ws,
+        false,
+        false,
+        BufReader::new(input.as_bytes()),
+        &mut out,
+        256,
+    );
     assert_eq!(code, 0);
 
     let lines: Vec<Value> = String::from_utf8(out)

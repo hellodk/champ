@@ -106,7 +106,10 @@ mod tests {
     #[test]
     fn extracts_last_fenced_code_block() {
         let md = "Intro\n```rust\nfn a() {}\n```\nMiddle\n```sh\necho hi\n```\nEnd";
-        assert_eq!(extract_last_fenced_code_block(md).as_deref(), Some("echo hi"));
+        assert_eq!(
+            extract_last_fenced_code_block(md).as_deref(),
+            Some("echo hi")
+        );
         assert_eq!(extract_last_fenced_code_block("no code blocks"), None);
     }
 

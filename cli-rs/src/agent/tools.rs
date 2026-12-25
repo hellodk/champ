@@ -98,7 +98,13 @@ pub fn budget_tool_output_with_spill(
     if let Some(ws) = workspace {
         let safe_id: String = call_id
             .chars()
-            .map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' { c } else { '_' })
+            .map(|c| {
+                if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                    c
+                } else {
+                    '_'
+                }
+            })
             .take(48)
             .collect();
         let file_name = if safe_id.is_empty() {
@@ -108,15 +114,15 @@ pub fn budget_tool_output_with_spill(
         };
         let spill_rel = format!(".champ/tool-outputs/{file_name}");
         let spill_abs = ws.join(&spill_rel);
-        if crate::security::write_atomic_secure_bytes_under(ws, &spill_abs, output.as_bytes(), true).is_ok() {
+        if crate::security::write_atomic_secure_bytes_under(ws, &spill_abs, output.as_bytes(), true)
+            .is_ok()
+        {
             return format!(
                 "{head}\n\n... [output truncated ({total_chars} chars, budget {budget}); full output saved to {spill_rel} — use read_file with start_line/end_line to inspect] ...\n\n{tail}"
             );
         }
     }
-    format!(
-        "{head}\n\n... [output truncated ({total_chars} chars, budget {budget})] ...\n\n{tail}"
-    )
+    format!("{head}\n\n... [output truncated ({total_chars} chars, budget {budget})] ...\n\n{tail}")
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -158,7 +164,11 @@ pub fn parse_todo_items(args: &Value) -> Result<Vec<TodoItem>, String> {
                 "todos[{idx}] invalid status \"{status}\" (expected pending|in_progress|completed)"
             ));
         }
-        items.push(TodoItem { id, content, status });
+        items.push(TodoItem {
+            id,
+            content,
+            status,
+        });
     }
     Ok(items)
 }
@@ -675,8 +685,7 @@ pub async fn preflight_hooks_and_policy(
         return Err(eval.reason);
     }
     if eval.decision == "ASK" {
-        let preview =
-            super::tool_preview::build_tool_preview(workspace, name, &effective_args);
+        let preview = super::tool_preview::build_tool_preview(workspace, name, &effective_args);
         let cacheable = crate::policy_cmd::is_session_cacheable_ask(
             &layers,
             Some(workspace),
@@ -684,13 +693,9 @@ pub async fn preflight_hooks_and_policy(
             &effective_args,
             &eval,
         );
-        let req = super::tool_preview::ApprovalRequest::new(
-            name,
-            &effective_args,
-            &eval.reason,
-            preview,
-        )
-        .with_session_cache(cacheable);
+        let req =
+            super::tool_preview::ApprovalRequest::new(name, &effective_args, &eval.reason, preview)
+                .with_session_cache(cacheable);
         let allowed = super::tool_preview::request_tool_approval(headless, approve, &req);
         if !allowed {
             let reason = format!("approval required for {name} ({})", eval.reason);
@@ -867,8 +872,10 @@ fn load_search_policy_layers(
     workspace: &Path,
     session_rules: &[crate::policy_cmd::PolicyRule],
 ) -> Result<crate::policy_cmd::PolicyLayers, String> {
-    Ok(crate::policy_cmd::load_policy_layers_struct(workspace, None)?
-        .with_session_rules(session_rules))
+    Ok(
+        crate::policy_cmd::load_policy_layers_struct(workspace, None)?
+            .with_session_rules(session_rules),
+    )
 }
 
 fn entry_readable_under_policy(
@@ -1232,11 +1239,7 @@ pub(super) async fn execute_inner_with_context(
                     continue;
                 }
                 let suffix = if is_dir { "/" } else { "" };
-                names.push(format!(
-                    "{}{}",
-                    entry.file_name().to_string_lossy(),
-                    suffix
-                ));
+                names.push(format!("{}{}", entry.file_name().to_string_lossy(), suffix));
             }
             names.sort();
             Ok(names.join("\n") + "\n")
@@ -1422,9 +1425,7 @@ pub(super) async fn execute_inner_with_context(
                             if w_idx > 0 {
                                 out.push("--".into());
                             }
-                            for (idx, line_text) in
-                                lines.iter().enumerate().take(hi + 1).skip(lo)
-                            {
+                            for (idx, line_text) in lines.iter().enumerate().take(hi + 1).skip(lo) {
                                 let sep = if matched_set.contains(&idx) { ':' } else { '-' };
                                 out.push(format!("{rel_p}{sep}{}{sep}{line_text}", idx + 1));
                                 if out.len() >= MAX_GREP_MATCHES {
@@ -1718,7 +1719,11 @@ pub(super) async fn execute_inner_with_context(
             let rel = arg_str(args, "path").unwrap_or_else(|_| ".".into());
             let path = resolve_in_workspace(workspace, &rel)?;
             let rel_path = strip_prefix(workspace, &path);
-            let target_arg = if rel_path.is_empty() { "." } else { rel_path.as_str() };
+            let target_arg = if rel_path.is_empty() {
+                "."
+            } else {
+                rel_path.as_str()
+            };
             let stat = run_git_args(workspace, &["diff", "--stat"]).await?;
             let diff = run_git_args(workspace, &["diff", "--", target_arg]).await?;
             let mut combined =
@@ -1729,7 +1734,11 @@ pub(super) async fn execute_inner_with_context(
             Ok(combined)
         }
         "git_log" => {
-            let n = args.get("n").and_then(|v| v.as_u64()).unwrap_or(20).min(500);
+            let n = args
+                .get("n")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(20)
+                .min(500);
             let n_str = n.to_string();
             run_git_args(workspace, &["log", "--oneline", "-n", &n_str]).await
         }
@@ -1791,7 +1800,11 @@ pub(super) async fn execute_inner_with_context(
                 snap.status,
                 snap.exit_code,
                 snap.truncated,
-                if out.is_empty() { "(no output yet)\n" } else { &out }
+                if out.is_empty() {
+                    "(no output yet)\n"
+                } else {
+                    &out
+                }
             ))
         }
         "kill_terminal_job" => {
@@ -1903,7 +1916,12 @@ fn strip_prefix(workspace: &Path, path: &Path) -> String {
         .into_owned()
 }
 
-fn grep_tree(root: &Path, query: &str, workspace: &Path, hits: &mut Vec<String>) -> Result<(), String> {
+fn grep_tree(
+    root: &Path,
+    query: &str,
+    workspace: &Path,
+    hits: &mut Vec<String>,
+) -> Result<(), String> {
     for entry in WalkDir::new(root)
         .into_iter()
         .filter_entry(|e| !e.file_name().to_string_lossy().starts_with('.'))
@@ -1951,7 +1969,12 @@ fn grep_name_under(
     let text = fs::read_to_string(&p).map_err(|e| e.to_string())?;
     for (i, line) in text.lines().enumerate() {
         if line.to_lowercase().contains(query) {
-            hits.push(format!("{}:{}:{}", strip_prefix(workspace, &p), i + 1, line.trim()));
+            hits.push(format!(
+                "{}:{}:{}",
+                strip_prefix(workspace, &p),
+                i + 1,
+                line.trim()
+            ));
         }
     }
     Ok(())
@@ -2024,8 +2047,11 @@ async fn format_process_output(
                 None => (Vec::new(), 0, false),
             }
         };
-        let (status, (stdout_bytes, stdout_total, stdout_trunc), (stderr_bytes, stderr_total, stderr_trunc)) =
-            tokio::join!(child.wait(), out_fut, err_fut);
+        let (
+            status,
+            (stdout_bytes, stdout_total, stdout_trunc),
+            (stderr_bytes, stderr_total, stderr_trunc),
+        ) = tokio::join!(child.wait(), out_fut, err_fut);
         let status = status.map_err(|e| e.to_string())?;
         Ok::<_, String>((
             status,
@@ -2038,10 +2064,17 @@ async fn format_process_output(
         ))
     };
 
-    let (status, stdout_bytes, stdout_total, stdout_trunc, stderr_bytes, stderr_total, stderr_trunc) =
-        tokio::time::timeout(timeout, run)
-            .await
-            .map_err(|_| format!("command timed out after {}s", timeout.as_secs()))??;
+    let (
+        status,
+        stdout_bytes,
+        stdout_total,
+        stdout_trunc,
+        stderr_bytes,
+        stderr_total,
+        stderr_trunc,
+    ) = tokio::time::timeout(timeout, run)
+        .await
+        .map_err(|_| format!("command timed out after {}s", timeout.as_secs()))??;
 
     let mut text = String::new();
     text.push_str(&String::from_utf8_lossy(&stdout_bytes));
@@ -2149,8 +2182,11 @@ mod tests {
 
         #[cfg(unix)]
         {
-            std::os::unix::fs::symlink("/tmp/dangling-target-should-never-write", ws.join("dangling"))
-                .unwrap();
+            std::os::unix::fs::symlink(
+                "/tmp/dangling-target-should-never-write",
+                ws.join("dangling"),
+            )
+            .unwrap();
             assert!(resolve_in_workspace_for_write(&ws, "dangling").is_err());
         }
 
@@ -2340,7 +2376,11 @@ mod tests {
 
         fs::write(ws.join("main.tf"), "resource \"aws_s3_bucket\" \"b\" {}\n").unwrap();
         fs::write(ws.join("variables.tf"), "variable \"env\" {}\n").unwrap();
-        fs::write(ws.join("modules/vpc/main.tf"), "resource \"aws_vpc\" \"v\" {}\n").unwrap();
+        fs::write(
+            ws.join("modules/vpc/main.tf"),
+            "resource \"aws_vpc\" \"v\" {}\n",
+        )
+        .unwrap();
         fs::write(ws.join("vendor/helper/lib.go"), "package helper\n").unwrap();
         fs::write(ws.join(".terraform/providers/bin"), "secret-provider-bin").unwrap();
         fs::write(ws.join(".terragrunt-cache/abc/main.tf"), "cached").unwrap();
@@ -2349,16 +2389,9 @@ mod tests {
         fs::write(ws.join("prod.tfplan"), "binary-plan").unwrap();
 
         let mut pending = Vec::new();
-        let inv = execute_inner(
-            &ws,
-            "repo_inventory",
-            &json!({}),
-            true,
-            &mut pending,
-            None,
-        )
-        .await
-        .unwrap();
+        let inv = execute_inner(&ws, "repo_inventory", &json!({}), true, &mut pending, None)
+            .await
+            .unwrap();
 
         assert!(inv.contains("Total files: 4"), "inv={inv}");
         assert!(inv.contains(".tf: 3"), "inv={inv}");

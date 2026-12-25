@@ -9,10 +9,10 @@ use ratatui::layout::Rect;
 use ratatui::style::Color;
 
 use crate::agent::jobs::JobManager;
-use crate::remote_ssh::SshTransportMetrics;
 use crate::agent::llm::list_configured_models;
 use crate::agent::tool_preview::ApprovalRequest;
 use crate::agent::AgentRuntimeContext;
+use crate::remote_ssh::SshTransportMetrics;
 use crate::tui::tool_cards::{card_one_line, ToolRecord};
 
 #[cfg(test)]
@@ -220,7 +220,9 @@ pub struct OnboardModelRow {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum OnboardingStep {
     EnterUrl,
-    Probing { url: String },
+    Probing {
+        url: String,
+    },
     EnterAuth {
         url: String,
         protocol: String,
@@ -287,7 +289,9 @@ pub struct EndpointRow {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum EndpointModalMode {
-    List { cursor: usize },
+    List {
+        cursor: usize,
+    },
     Edit {
         id: String,
         field: usize,
@@ -331,7 +335,9 @@ pub enum EndpointHealthStatus {
     #[default]
     Unknown,
     Checking,
-    Online { latency_ms: u64 },
+    Online {
+        latency_ms: u64,
+    },
     AuthError(String),
     Offline(String),
     Disabled,
@@ -832,13 +838,7 @@ pub fn job_rows(workspace: &Path) -> Vec<String> {
     JobManager::global()
         .list(Some(workspace))
         .into_iter()
-        .map(|j| {
-            let pid = j
-                .pid
-                .map(|p| p.to_string())
-                .unwrap_or_else(|| "-".to_string());
-            format!("{} [{}] pid={} {}", j.id, j.status, pid, j.command)
-        })
+        .map(|j| crate::agent::jobs::format_job_line(&j))
         .collect()
 }
 
@@ -945,13 +945,20 @@ pub fn format_mcp_details(statuses: &[crate::mcp_client::McpServerStatus]) -> Ve
     statuses
         .iter()
         .map(|s| {
-            let state = if s.connected { "connected" } else { "disconnected" };
+            let state = if s.connected {
+                "connected"
+            } else {
+                "disconnected"
+            };
             let err = s
                 .error
                 .as_deref()
                 .map(|e| format!(" — err: {e}"))
                 .unwrap_or_default();
-            format!("{} [{}] {state} ({} tools){err}", s.name, s.transport, s.tool_count)
+            format!(
+                "{} [{}] {state} ({} tools){err}",
+                s.name, s.transport, s.tool_count
+            )
         })
         .collect()
 }
@@ -1049,7 +1056,12 @@ pub fn format_lsp_details(statuses: &[crate::lsp_manager::LspServerStatus]) -> V
             let err = s
                 .error
                 .as_deref()
-                .map(|e| format!(" — err: {}", sanitize_lsp_diagnostic_text(e, MAX_LSP_DIAGNOSTIC_MSG_CHARS)))
+                .map(|e| {
+                    format!(
+                        " — err: {}",
+                        sanitize_lsp_diagnostic_text(e, MAX_LSP_DIAGNOSTIC_MSG_CHARS)
+                    )
+                })
                 .unwrap_or_default();
             format!("{} ({}) {state}{diags}{err}", s.id, s.command)
         })
@@ -1137,7 +1149,7 @@ pub struct TuiState {
     pub active_endpoint_id: String,
     pub endpoint_health: HashMap<String, EndpointHealthStatus>,
     pub text_selection: Option<TextSelection>,
-    pub last_frame_lines: Vec<String>,
+    pub last_frame_cells: super::cell_text::FrameCellSnapshot,
     pub copy_toast: Option<(String, usize)>,
     pub toasts: super::components::toast::ToastQueue,
     pub modal_transition: super::animations::TransitionState,
@@ -1202,7 +1214,9 @@ impl TuiState {
         }
         .to_string();
 
-        let tokens_est = ctx.token_calibration.estimate_messages_tokens(&ctx.messages);
+        let tokens_est = ctx
+            .token_calibration
+            .estimate_messages_tokens(&ctx.messages);
         let doctor_dot = if !ctx.endpoint.base_url.is_empty() || !ctx.endpoint.model.is_empty() {
             "checking".to_string()
         } else {
@@ -1213,7 +1227,8 @@ impl TuiState {
             .join("policy.json")
             .display()
             .to_string();
-        let needs_onboarding = configured.is_empty() && crate::agent::llm::resolve_endpoint().is_err();
+        let needs_onboarding =
+            configured.is_empty() && crate::agent::llm::resolve_endpoint().is_err();
         let route_label = crate::routing_state::last_snapshot()
             .map(|s| format!("{} · {}", s.task_type, s.endpoint_id))
             .unwrap_or_else(|| ctx.endpoint.name.clone());
@@ -1311,7 +1326,7 @@ impl TuiState {
             active_endpoint_id: ctx.endpoint.id.clone(),
             endpoint_health: HashMap::new(),
             text_selection: None,
-            last_frame_lines: Vec::new(),
+            last_frame_cells: super::cell_text::FrameCellSnapshot::default(),
             copy_toast: None,
             toasts: super::components::toast::ToastQueue::default(),
             modal_transition: super::animations::TransitionState::completed(),
@@ -1322,10 +1337,7 @@ impl TuiState {
         if ctx.messages.len() > 1 {
             s.transcript = transcript_items_from_messages(&ctx.messages);
             if let Some(sid) = ctx.session_id.as_deref() {
-                s.push_item(
-                    TranscriptKind::System,
-                    format!("Loaded session '{sid}'."),
-                );
+                s.push_item(TranscriptKind::System, format!("Loaded session '{sid}'."));
             }
         }
         s.refresh_sessions();
@@ -1369,13 +1381,33 @@ impl TuiState {
         JobManager::global()
             .list(Some(&self.workspace))
             .into_iter()
-            .filter(|j| {
-                !matches!(
-                    j.status.as_str(),
-                    "completed" | "failed" | "killed" | "exited"
-                )
-            })
+            .filter(|j| crate::agent::jobs::is_job_active(&j.status))
             .count()
+    }
+
+    pub fn refresh_background_job_attention(&mut self) {
+        const PREFIX: &str = "Background jobs:";
+        match crate::agent::jobs::background_job_attention_message(&self.workspace) {
+            Some(msg) => {
+                if self.attention_reason.is_none()
+                    || self
+                        .attention_reason
+                        .as_deref()
+                        .is_some_and(|r| r.starts_with(PREFIX))
+                {
+                    self.attention_reason = Some(format!("{PREFIX} {msg}"));
+                }
+            }
+            None => {
+                if self
+                    .attention_reason
+                    .as_deref()
+                    .is_some_and(|r| r.starts_with(PREFIX))
+                {
+                    self.attention_reason = None;
+                }
+            }
+        }
     }
 
     pub fn should_show_context_rail(&self, term_width: u16) -> bool {
@@ -1394,7 +1426,9 @@ impl TuiState {
     pub fn plan_done_count(&self) -> usize {
         self.plan_items
             .iter()
-            .filter(|p| p.status.eq_ignore_ascii_case("completed") || p.status.eq_ignore_ascii_case("done"))
+            .filter(|p| {
+                p.status.eq_ignore_ascii_case("completed") || p.status.eq_ignore_ascii_case("done")
+            })
             .count()
     }
 
@@ -1412,15 +1446,24 @@ impl TuiState {
             ("/help".into(), "Show commands & keybindings".into()),
             ("/model".into(), "Switch model mid-session".into()),
             ("/onboard".into(), "Onboard a new LLM endpoint".into()),
-            ("/endpoints".into(), "Manage configured LLM endpoints (edit/delete)".into()),
-            ("/doctor".into(), "Run connectivity & dependency diagnostics".into()),
+            (
+                "/endpoints".into(),
+                "Manage configured LLM endpoints (edit/delete)".into(),
+            ),
+            (
+                "/doctor".into(),
+                "Run connectivity & dependency diagnostics".into(),
+            ),
             ("/mode".into(), "Set permission profile".into()),
             ("/theme".into(), "Switch theme (/theme light|dark)".into()),
             ("/settings".into(), "Open settings & theme".into()),
             ("/compact".into(), "Compact context window".into()),
             ("/session".into(), "Load or list sessions".into()),
             ("/sessions".into(), "Browse & resume sessions".into()),
-            ("/rewind".into(), "Restore last file + message checkpoint".into()),
+            (
+                "/rewind".into(),
+                "Restore last file + message checkpoint".into(),
+            ),
             ("/plan".into(), "Inspect current task plan".into()),
             ("/details".into(), "Show workspace runtime context".into()),
             ("/skill".into(), "Activate a skill".into()),
@@ -1431,10 +1474,22 @@ impl TuiState {
             ("/jobs".into(), "List background jobs".into()),
             ("/tasks".into(), "Inspect active background jobs".into()),
             ("/logs".into(), "View recent diagnostic log entries".into()),
-            ("/copy".into(), "Copy last assistant response via OSC 52".into()),
-            ("/copy code".into(), "Copy last fenced code block via OSC 52".into()),
-            ("/mouse".into(), "Toggle mouse capture (/mouse on|off)".into()),
-            ("/queue".into(), "Inspect or clear queued prompts (/queue clear)".into()),
+            (
+                "/copy".into(),
+                "Copy last assistant response via OSC 52".into(),
+            ),
+            (
+                "/copy code".into(),
+                "Copy last fenced code block via OSC 52".into(),
+            ),
+            (
+                "/mouse".into(),
+                "Toggle mouse capture (/mouse on|off)".into(),
+            ),
+            (
+                "/queue".into(),
+                "Inspect or clear queued prompts (/queue clear)".into(),
+            ),
             ("/clear".into(), "Clear conversation".into()),
             ("/quit".into(), "Exit Champ".into()),
         ];
@@ -1449,7 +1504,9 @@ impl TuiState {
             return cmds;
         }
         cmds.into_iter()
-            .filter(|(c, d)| c.to_ascii_lowercase().contains(&q) || d.to_ascii_lowercase().contains(&q))
+            .filter(|(c, d)| {
+                c.to_ascii_lowercase().contains(&q) || d.to_ascii_lowercase().contains(&q)
+            })
             .collect()
     }
 
@@ -1742,9 +1799,10 @@ impl TuiState {
     pub fn apply_selected_autocomplete(&mut self) -> bool {
         if self.input.starts_with('/') && !self.input.chars().any(char::is_whitespace) {
             let matches = self.list_slash_commands(&self.input);
-            let Some((cmd, _)) =
-                matches.get(self.autocomplete_cursor.min(matches.len().saturating_sub(1)))
-            else {
+            let Some((cmd, _)) = matches.get(
+                self.autocomplete_cursor
+                    .min(matches.len().saturating_sub(1)),
+            ) else {
                 return false;
             };
             self.input = format!("{cmd} ");
@@ -1763,13 +1821,15 @@ impl TuiState {
                 let token = &prefix_slice[at_pos..];
                 if !token.contains(char::is_whitespace) {
                     let matches = self.list_at_suggestions(token);
-                    let Some(chosen) =
-                        matches.get(self.autocomplete_cursor.min(matches.len().saturating_sub(1)))
-                    else {
+                    let Some(chosen) = matches.get(
+                        self.autocomplete_cursor
+                            .min(matches.len().saturating_sub(1)),
+                    ) else {
                         return false;
                     };
                     let replacement = format!("{chosen} ");
-                    self.input.replace_range(at_pos..self.cursor_pos, &replacement);
+                    self.input
+                        .replace_range(at_pos..self.cursor_pos, &replacement);
                     self.cursor_pos = at_pos + replacement.len();
                     self.autocomplete_cursor = 0;
                     return true;
@@ -1810,8 +1870,9 @@ impl TuiState {
             self.scroll_from_bottom = next;
             self.last_synced_scroll_from_bottom = next;
             let scroll_top = max_scroll.saturating_sub(next) as usize;
-            self.scroll_anchor =
-                Some(super::cockpit_render::anchor_from_scroll_top(&layout, scroll_top));
+            self.scroll_anchor = Some(super::cockpit_render::anchor_from_scroll_top(
+                &layout, scroll_top,
+            ));
         } else {
             let next = self.scroll_from_bottom.saturating_add(rows);
             self.scroll_from_bottom = next;
@@ -1846,8 +1907,9 @@ impl TuiState {
             self.scroll_from_bottom = clamped;
             self.last_synced_scroll_from_bottom = clamped;
             let scroll_top = max_scroll.saturating_sub(clamped) as usize;
-            self.scroll_anchor =
-                Some(super::cockpit_render::anchor_from_scroll_top(&layout, scroll_top));
+            self.scroll_anchor = Some(super::cockpit_render::anchor_from_scroll_top(
+                &layout, scroll_top,
+            ));
         } else {
             self.capture_scroll_anchor_unrendered();
         }
@@ -1870,8 +1932,9 @@ impl TuiState {
         let scroll_top = layout
             .total_visual_lines
             .saturating_sub(self.scroll_from_bottom as usize);
-        self.scroll_anchor =
-            Some(super::cockpit_render::anchor_from_scroll_top(&layout, scroll_top));
+        self.scroll_anchor = Some(super::cockpit_render::anchor_from_scroll_top(
+            &layout, scroll_top,
+        ));
     }
 
     fn prepare_for_transcript_append(&mut self) -> bool {
@@ -1894,8 +1957,9 @@ impl TuiState {
                 self.scroll_from_bottom = clamped;
                 self.last_synced_scroll_from_bottom = clamped;
                 let scroll_top = max_scroll.saturating_sub(clamped) as usize;
-                self.scroll_anchor =
-                    Some(super::cockpit_render::anchor_from_scroll_top(&layout, scroll_top));
+                self.scroll_anchor = Some(super::cockpit_render::anchor_from_scroll_top(
+                    &layout, scroll_top,
+                ));
             } else {
                 self.last_synced_scroll_from_bottom = self.scroll_from_bottom;
                 self.capture_scroll_anchor_unrendered();
@@ -2112,10 +2176,8 @@ impl TuiState {
                         format!("{mark}: {snippet}"),
                     );
                 }
-                if matches!(
-                    name.as_str(),
-                    "wait_for_diagnostics" | "lsp_diagnostics"
-                ) && summary.to_ascii_lowercase().contains("error")
+                if matches!(name.as_str(), "wait_for_diagnostics" | "lsp_diagnostics")
+                    && summary.to_ascii_lowercase().contains("error")
                 {
                     self.push_item(
                         TranscriptKind::System,
@@ -2202,20 +2264,24 @@ impl TuiState {
                     } else if !ok {
                         crate::diag_log::log_error(
                             "tui_turn",
-                            &format!("provider={} model={} error={}", self.provider_label, self.model_label, message),
+                            &format!(
+                                "provider={} model={} error={}",
+                                self.provider_label, self.model_label, message
+                            ),
                         );
                         self.attention_reason = Some(message.clone());
                         let attached_inline = if !had_streamed {
                             if let Some(last) = self.transcript.last_mut() {
                                 if last.kind == TranscriptKind::User {
                                     self.last_failed_prompt = Some(last.text.clone());
-                                    let code_hint = if message.to_ascii_lowercase().contains("refused")
-                                        || message.to_ascii_lowercase().contains("connect")
-                                    {
-                                        "ECONNREFUSED"
-                                    } else {
-                                        "ERROR"
-                                    };
+                                    let code_hint =
+                                        if message.to_ascii_lowercase().contains("refused")
+                                            || message.to_ascii_lowercase().contains("connect")
+                                        {
+                                            "ECONNREFUSED"
+                                        } else {
+                                            "ERROR"
+                                        };
                                     last.inline_error = Some(InlineFailureAction {
                                         title: format!("Request Failed · {}", self.provider_label),
                                         code_or_time: code_hint.to_string(),
@@ -2296,7 +2362,11 @@ impl TuiState {
                         self.doctor_dot = "ok".into();
                         self.health_latency_ms = Some(*latency_ms);
                     }
-                    Some(EndpointHealthStatus::AuthError(_) | EndpointHealthStatus::Offline(_) | EndpointHealthStatus::Disabled) => {
+                    Some(
+                        EndpointHealthStatus::AuthError(_)
+                        | EndpointHealthStatus::Offline(_)
+                        | EndpointHealthStatus::Disabled,
+                    ) => {
                         self.doctor_dot = "down".into();
                         self.health_latency_ms = None;
                     }
@@ -2392,9 +2462,7 @@ impl TuiState {
                                 error: snap.error,
                             };
                         } else if snap.models.is_empty() {
-                            st.error_banner = snap
-                                .error
-                                .or(Some("No models discovered".into()));
+                            st.error_banner = snap.error.or(Some("No models discovered".into()));
                             st.step = OnboardingStep::EnterUrl;
                         } else {
                             let friendly = derive_friendly_endpoint_name(&snap.protocol, &snap.url);

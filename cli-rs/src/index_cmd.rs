@@ -122,7 +122,7 @@ pub fn read_index_manifest(index_path: &Path) -> Option<IndexManifest> {
             }
         }
     }
-  if let Ok(meta) = fs::symlink_metadata(index_path) {
+    if let Ok(meta) = fs::symlink_metadata(index_path) {
         if meta.file_type().is_symlink() {
             if let Ok(real) = fs::canonicalize(index_path) {
                 let sibling = real.parent()?.join("manifest.json");
@@ -164,8 +164,7 @@ fn parse_index_manifest(raw: &str) -> Option<IndexManifest> {
     if !files_val.is_object() {
         return None;
     }
-    let files: HashMap<String, IndexFileState> =
-        serde_json::from_value(files_val.clone()).ok()?;
+    let files: HashMap<String, IndexFileState> = serde_json::from_value(files_val.clone()).ok()?;
     for state in files.values() {
         if state.sha256.is_empty() {
             return None;
@@ -182,9 +181,7 @@ fn parse_index_manifest(raw: &str) -> Option<IndexManifest> {
             .get("embeddingIdentity")
             .and_then(|v| v.as_str())
             .map(str::to_string),
-        embedding_dimension: parsed
-            .get("embeddingDimension")
-            .and_then(|v| v.as_u64()),
+        embedding_dimension: parsed.get("embeddingDimension").and_then(|v| v.as_u64()),
         ignore_fingerprint,
         chunk_count,
         files,
@@ -353,10 +350,7 @@ mod chrono {
 
 fn unix_from_utc(dt: ParsedDt) -> Option<i64> {
     let days = days_from_civil(dt.year, dt.month, dt.day)?;
-    let secs = days * 86_400
-        + dt.hour as i64 * 3600
-        + dt.minute as i64 * 60
-        + dt.second as i64;
+    let secs = days * 86_400 + dt.hour as i64 * 3600 + dt.minute as i64 * 60 + dt.second as i64;
     Some(secs)
 }
 
@@ -481,7 +475,9 @@ fn index_status(workspace: &Path) -> Result<IndexStatusReport, String> {
         });
     };
 
-    let model_id = configured_model.clone().unwrap_or_else(|| manifest.embedding_model_id.clone());
+    let model_id = configured_model
+        .clone()
+        .unwrap_or_else(|| manifest.embedding_model_id.clone());
     if configured_model.is_none() {
         return Ok(IndexStatusReport {
             index_path,
@@ -937,9 +933,8 @@ pub fn sha256_hex(data: &[u8]) -> String {
                 .wrapping_add(w[i - 7])
                 .wrapping_add(s1);
         }
-        let (mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut hh) = (
-            h[0], h[1], h[2], h[3], h[4], h[5], h[6], h[7],
-        );
+        let (mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut hh) =
+            (h[0], h[1], h[2], h[3], h[4], h[5], h[6], h[7]);
         for i in 0..64 {
             let s1 = rotr(e, 6) ^ rotr(e, 11) ^ rotr(e, 25);
             let ch = (e & f) ^ ((!e) & g);
@@ -1124,7 +1119,11 @@ fn detect_declaration(ext: &str, line: &str) -> Option<(String, &'static str)> {
         }
         "go" => {
             if let Some(rest) = t.strip_prefix("func ") {
-                let clean = rest.strip_prefix('(').and_then(|r| r.split_once(')')).map(|x| x.1.trim_start()).unwrap_or(rest);
+                let clean = rest
+                    .strip_prefix('(')
+                    .and_then(|r| r.split_once(')'))
+                    .map(|x| x.1.trim_start())
+                    .unwrap_or(rest);
                 return extract_ident(clean).map(|s| (s, "function"));
             }
             if let Some(rest) = t.strip_prefix("type ") {
@@ -1193,8 +1192,7 @@ pub async fn run_index_rebuild(workspace: &Path) -> Result<String, String> {
     if identity_matches {
         if let Ok(existing) = load_vector_index(&index_path) {
             let dim_ok = existing.iter().all(|ch| {
-                !ch.embedding.is_empty()
-                    && expected_dim.is_none_or(|d| ch.embedding.len() == d)
+                !ch.embedding.is_empty() && expected_dim.is_none_or(|d| ch.embedding.len() == d)
             });
             if dim_ok {
                 for ch in existing {
@@ -1222,7 +1220,9 @@ pub async fn run_index_rebuild(workspace: &Path) -> Result<String, String> {
         let unchanged = prev_manifest
             .as_ref()
             .and_then(|m| m.files.get(rel))
-            .is_some_and(|prev| prev.sha256 == state.sha256 && m_model_ok(&prev_manifest, &ep.model));
+            .is_some_and(|prev| {
+                prev.sha256 == state.sha256 && m_model_ok(&prev_manifest, &ep.model)
+            });
 
         if unchanged {
             if let Some(reused) = cached_by_file.remove(rel) {
@@ -1410,7 +1410,10 @@ where
     false
 }
 
-pub async fn run_index_watch(workspace: &Path, max_cycles: Option<usize>) -> Result<String, String> {
+pub async fn run_index_watch(
+    workspace: &Path,
+    max_cycles: Option<usize>,
+) -> Result<String, String> {
     let ignore_patterns = indexing_ignore_patterns(workspace)?;
     let initial = run_index_rebuild(workspace).await?;
     eprint!("{initial}");
@@ -1575,11 +1578,7 @@ mod tests {
         std::env::set_var("CHAMP_HOME", &home);
         let cfg = home.join(".champ").join("config.yaml");
         fs::create_dir_all(cfg.parent().unwrap()).unwrap();
-        fs::write(
-            &cfg,
-            "indexing:\n  embeddingModel: embed-model\n",
-        )
-        .unwrap();
+        fs::write(&cfg, "indexing:\n  embeddingModel: embed-model\n").unwrap();
         std::env::set_var("CHAMP_CONFIG", &cfg);
 
         let out = run_index_status(&ws).unwrap();
@@ -1630,16 +1629,11 @@ mod tests {
         let cur_meta = scan_workspace_metadata(&ws, &patterns).unwrap();
 
         let mut read_count = 0usize;
-        let changed = watch_detect_content_changes(
-            &ws,
-            &mut prev_meta,
-            &prev_hashes,
-            &cur_meta,
-            |p| {
+        let changed =
+            watch_detect_content_changes(&ws, &mut prev_meta, &prev_hashes, &cur_meta, |p| {
                 read_count += 1;
                 fs::read(p)
-            },
-        );
+            });
         assert!(!changed);
         assert_eq!(read_count, 0);
 
@@ -1656,32 +1650,22 @@ mod tests {
                 )
             })
             .collect();
-        let changed_touch = watch_detect_content_changes(
-            &ws,
-            &mut prev_meta,
-            &prev_hashes,
-            &bumped,
-            |p| {
+        let changed_touch =
+            watch_detect_content_changes(&ws, &mut prev_meta, &prev_hashes, &bumped, |p| {
                 read_count += 1;
                 fs::read(p)
-            },
-        );
+            });
         assert!(!changed_touch);
         assert_eq!(read_count, 1);
 
         // Simulate actual content modification
         fs::write(ws.join("main.rs"), "fn main() { println!(\"hi\"); }\n").unwrap();
         let modified_meta = scan_workspace_metadata(&ws, &patterns).unwrap();
-        let changed_edit = watch_detect_content_changes(
-            &ws,
-            &mut prev_meta,
-            &prev_hashes,
-            &modified_meta,
-            |p| {
+        let changed_edit =
+            watch_detect_content_changes(&ws, &mut prev_meta, &prev_hashes, &modified_meta, |p| {
                 read_count += 1;
                 fs::read(p)
-            },
-        );
+            });
         assert!(changed_edit);
         let _ = fs::remove_dir_all(&ws);
     }

@@ -467,7 +467,11 @@ async fn path_deny_cannot_be_bypassed_via_dotdot_or_symlinks_and_audit_detects_t
     fs::create_dir_all(home.join(".champ")).unwrap();
     fs::create_dir_all(ws.join("sub")).unwrap();
     fs::write(ws.join(".env"), "SECRET=top\n").unwrap();
-    fs::write(home.join(".champ/policy.json"), r#"[{"kind":"path","target":".env","decision":"DENY","reason":"protected env"}]"#).unwrap();
+    fs::write(
+        home.join(".champ/policy.json"),
+        r#"[{"kind":"path","target":".env","decision":"DENY","reason":"protected env"}]"#,
+    )
+    .unwrap();
     let prev_home = std::env::var("CHAMP_HOME").ok();
     std::env::set_var("CHAMP_HOME", &home);
 

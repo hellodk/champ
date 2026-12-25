@@ -853,10 +853,7 @@ mod tests {
                 text.contains(&format!("name: {name}\n")),
                 "{name} frontmatter name mismatch"
             );
-            assert!(
-                text.contains("description: "),
-                "{name} missing description"
-            );
+            assert!(text.contains("description: "), "{name} missing description");
             assert!(
                 text.contains("{{userInput}}"),
                 "{name} missing {{userInput}} placeholder"
