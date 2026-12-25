@@ -23,7 +23,7 @@
 | 28 | auto | auto | auto | auto |
 | 40 | auto | auto | auto | auto |
 
-**auto** = `cargo test --test tui_shared_fixture all_worker_fixtures_survive_wverify_terminal_matrix` (2026-12-24 on PR head).
+**auto** = `cargo test --test tui_shared_fixture all_worker_fixtures_survive_wverify_terminal_matrix` (2026-12-25 on `develop` @ `16eafe4`).
 
 ## Session script
 
@@ -38,7 +38,7 @@
 
 | Role | Name | Date | Notes |
 |------|------|------|-------|
-| Engineer | CI automation | 2026-12-23 | Terminal matrix + worker fixtures in `tui_shared_fixture.rs`; interactive sign-off still optional |
+| Engineer | CI automation | 2026-12-25 | Full W-VERIFY V.1 automated matrix (see `W-VERIFY_V1_ENGINEER_SIGNOFF_2026-12-25.md`); live session script optional |
 | Product | | | |
 
 Store completed copy under `local-plans/` (gitignored) if needed; link issue #526 when closing.

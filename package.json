@@ -382,8 +382,8 @@
         },
         "champ.experimental.rustAgent": {
           "type": "boolean",
-          "default": false,
-          "markdownDescription": "**Experimental (MR-2):** Run sidebar chat turns via native `champ --rpc` instead of the in-process TypeScript agent loop. Requires a `champ` binary (`CHAMP_BIN` or `cli-rs/target/release/champ` in dev)."
+          "default": true,
+          "markdownDescription": "**MR-2 (default on):** Run sidebar chat turns via native `champ --rpc` instead of the in-process TypeScript agent loop. Set `false` to use the legacy TypeScript agent loop. Requires a `champ` binary (`CHAMP_BIN` or `cli-rs/target/release/champ` in dev)."
         }
       }
     },

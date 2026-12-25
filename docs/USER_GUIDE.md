@@ -20,7 +20,7 @@ Complete guide for the **Champ VS Code extension** and the **headless `champ` CL
 
 Agent loop implementation: **Rust** in the CLI today; **TypeScript** in the extension today — behavior is covered by parity tests.
 
-**Direction (accepted 2026-12-24):** [plans/DECISION_MAXIMUM_RUST.md](plans/DECISION_MAXIMUM_RUST.md) — extension will delegate turn execution to the **same bundled `champ` binary** (RPC) for speed/efficiency; TS remains thin VS Code glue + webview UI. **MR-2** (`champ.experimental.rustAgent`) ships before default-on. See [plans/TS_SUNSET_UX_README_PLAN.md](plans/TS_SUNSET_UX_README_PLAN.md) (**G4**, **W-RUST-EXT**).
+**Direction (accepted 2026-12-24):** [plans/DECISION_MAXIMUM_RUST.md](plans/DECISION_MAXIMUM_RUST.md) — extension delegates turn execution to the **same bundled `champ` binary** (RPC) for speed/efficiency; TS remains thin VS Code glue + webview UI. **MR-2** (`champ.experimental.rustAgent`, default **on**) uses the native RPC agent; set the setting `false` for the legacy TypeScript loop. See [plans/TS_SUNSET_UX_README_PLAN.md](plans/TS_SUNSET_UX_README_PLAN.md) (**G4**, **W-RUST-EXT**).
 
 ## Index
 

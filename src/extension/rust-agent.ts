@@ -66,7 +66,7 @@ export function isExperimentalRustAgentEnabled(): boolean {
   return (
     vscode.workspace
       .getConfiguration("champ")
-      .get<boolean>("experimental.rustAgent") ?? false
+      .get<boolean>("experimental.rustAgent") ?? true
   );
 }
 
