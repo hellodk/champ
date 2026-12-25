@@ -189,7 +189,7 @@ Production UX milestone #364 closed; **line-count and manual QA debt remains**.
 |------|--------|
 | P.1 | Document **supported** feature matrix: Rust CLI vs VS Code extension ([USER_GUIDE.md](../USER_GUIDE.md) table) — **done** |
 | P.2 | JSONL/RPC contract version in `cli-rs/src/rpc.rs` + `docs/SDK.md`; breaking change policy — **done:** `test/fixtures/rpc/rpc-contract-v1.json` + `rpc-contract-parity` tests |
-| P.3 | Extension `AgentController` delegates turn execution to bundled `champ --rpc` — flag `champ.experimental.rustAgent`, then default-on after parity sign-off (**MR-2**, [DECISION_MAXIMUM_RUST.md](DECISION_MAXIMUM_RUST.md)) — **started:** `RpcAgentAdapter`, `ChampRpcProcess`, `champ.experimental.rustAgent` setting |
+| P.3 | Extension `AgentController` delegates turn execution to bundled `champ --rpc` — `champ.experimental.rustAgent` default **on** after W-VERIFY V.1 (**MR-2**, [DECISION_MAXIMUM_RUST.md](DECISION_MAXIMUM_RUST.md)) — **shipped:** `RpcAgentAdapter`, `ChampRpcProcess` |
 | P.4 | Parity suite: same golden turns for CLI TUI, headless RPC, and extension-backed RPC (latency + tool traces) — **in progress:** fixture + TS contract test + `golden_turn_rpc.rs` + `golden-turn-rpc-extension.integration.test.ts` (latency traces TBD) |
 
 ### W-RUST-EXT — Extension host minimization
@@ -242,14 +242,14 @@ Production UX milestone #364 closed; **line-count and manual QA debt remains**.
 | 1 | #523 — CI + LSP/turn-state fixes | W-GATE | **Merged** |
 | 2 | — Windows + macOS x64 release artifacts | W-GATE G.4 | **Merged** ([#534](https://github.com/hellodk/champ/pull/534) + [#533](https://github.com/hellodk/champ/pull/533)); `install.sh` detects `x86_64-pc-windows-msvc` on Git Bash |
 | 3 | #524 — Rust no-delegate gates + install deprecation | W-RUST R.1 (partial R.2) | **Merged** |
-| 4 | [#526](https://github.com/hellodk/champ/issues/526) — Ratatui chat + approvals P0 | W-RAT T.2–T.3 | **Open** |
-| 5 | #526 — Ratatui sessions + models | W-RAT T.4 | **In progress** — `worker-sessions-v1.json` + `worker-models-v1.json` in shared fixture harness |
+| 4 | [#526](https://github.com/hellodk/champ/issues/526) — Ratatui chat + approvals P0 | W-RAT T.2–T.3 | **Closed** — W-VERIFY V.1 automated gate ([sign-off](W-VERIFY_V1_ENGINEER_SIGNOFF_2026-12-25.md)) |
+| 5 | #526 — Ratatui sessions + models | W-RAT T.4 | **Closed** — `worker-sessions-v1.json` + `worker-models-v1.json` in shared fixture harness |
 | 6 | #524 — README comparison + quickstart + tests | W-DOCS · [#528](https://github.com/hellodk/champ/issues/528) | **Merged** |
 | 7 | [#526](https://github.com/hellodk/champ/issues/526) / W-WV — `main.js` shrink + provider extraction | W-WV W.1 (W.2 done) | **Open** — `main.js` &lt;1500 lines (V.3); `chat-view-provider.ts` ~1528 + `webview-message-router.ts` |
-| 8 | W-VERIFY V.1 manual QA sign-off | W-VERIFY | **Partial** — CI matrix + approval/session keys; optional human sign-off via `W-VERIFY_V1_SIGNOFF.md` |
+| 8 | W-VERIFY V.1 manual QA sign-off | W-VERIFY | **Done** — automated gate [2026-12-25](W-VERIFY_V1_ENGINEER_SIGNOFF_2026-12-25.md); live session script optional |
 | 9 | `v2.23.x` — deprecation warnings | W-NPM Phase A | **Partial** — `postinstall` + `install.sh` notices shipped in v2.22.x; CHANGELOG sweep in v2.23 PR |
 | 10 | [#525](https://github.com/hellodk/champ/issues/525) — remove `ts_delegate`, Ink, npm CLI (`v3.0`) | W-INK + W-NPM Phase B | **Planned** |
-| 11 | **TBD epic** — extension Rust RPC default (MR-2…) | W-RUST-EXT · W-PARITY P.3–P.4 | **Accepted** — [DECISION_MAXIMUM_RUST.md](DECISION_MAXIMUM_RUST.md); MR-0 first |
+| 11 | Extension Rust RPC default (MR-2) | W-RUST-EXT · W-PARITY P.3 | **Shipped** — `champ.experimental.rustAgent` default `true` after W-VERIFY V.1 |
 
 Keep PRs &lt; ~400 lines of meaningful diff where possible ([IMPLEMENTATION_PLAN.md](../IMPLEMENTATION_PLAN.md) policy).
 
