@@ -10,9 +10,8 @@ describe("Rust CLI Phase 3 (TS deprecation)", () => {
       resolve(root, "docs/DEPRECATE_TS_CLI.md"),
       "utf8",
     );
-    expect(plan).toMatch(
-      /Phase 3 — Deprecate[\s\S]*install_rust_from_github_release/,
-    );
+    expect(plan).toMatch(/Phase 3 — Deprecate[\s\S]*v3\.0\.0/);
+    expect(plan).toMatch(/CHAMP_INSTALL_TS=1.*removed/i);
     const pkg = JSON.parse(
       readFileSync(resolve(root, "package.json"), "utf8"),
     ) as { bin?: Record<string, string>; version: string };
@@ -47,7 +46,7 @@ describe("Rust CLI Phase 3 (TS deprecation)", () => {
       "utf8",
     );
     expect(smoke).toMatch(/doctor/);
-    expect(smoke).toMatch(/index status/);
+    expect(smoke).toMatch(/index --status/);
     expect(smoke).not.toMatch(/champ-ts/);
   });
 

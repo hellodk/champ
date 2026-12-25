@@ -25,7 +25,7 @@ git config user.name "smoke"
 echo "# smoke" > README.md
 git add README.md && git commit -q -m "init"
 
-echo "== index status (native) =="
-"$BIN" index status
+echo "== index --status (native) =="
+"$BIN" index --status
 
 echo "release-install-smoke: ok"

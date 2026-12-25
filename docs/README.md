@@ -4,7 +4,7 @@
 
 | Guide | Covers |
 |---|---|
-| [Installation](INSTALL.md) | **Rust-first** release install, `CHAMP_RUST_ONLY` git build, optional `champ-ts`, VS Code `.vsix`, first-run local setup |
+| [Installation](INSTALL.md) | **Rust-first** release install, `CHAMP_RUST_ONLY` git build, VS Code `.vsix`, v3 (no global `champ-ts`) |
 | [Local Champ](LOCAL_CHAMP.md) | Default security-first SKU: native binary, Ollama defaults, policy, native tools |
 | [Security positioning](SECURITY_POSITIONING.md) | How Champ’s policy, audit, and sandbox layers compare to other coding agents |
 | [User Guide](USER_GUIDE.md) | Provider setup, VS Code modes/tools/@-context, headless CLI, skills, rules, agent teams, custom agents, MCP, shortcuts, and troubleshooting |

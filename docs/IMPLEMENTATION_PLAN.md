@@ -83,7 +83,7 @@ the items whose acceptance criteria, CI checks, and manual QA (§5) are satisfie
 |--------|------------|-------|--------|
 | [#525](https://github.com/hellodk/champ/issues/525) | `ts-cli-sunset-v3` | Remove `champ-ts`, Ink, `ts_delegate` in **v3.0.0** | **Done** — v3.0.0 metadata-only npm; `champ-ts` bin + install tarball path removed; Ink dev-only in local `dist/cli.js` |
 | [#526](https://github.com/hellodk/champ/issues/526) | `ratatui-p0-parity` | Ratatui-only TUI: chat, approvals, sessions, models | **Closed** — W-VERIFY V.1 automated gate + engineer sign-off ([#619](https://github.com/hellodk/champ/pull/619)) |
-| [#527](https://github.com/hellodk/champ/issues/527) | `rust-zero-delegate` | Native hot paths; delete `ts_delegate` | **Done** — `ts_delegate.rs` removed; `CHAMP_USE_TS_CLI` warns + native path |
+| [#527](https://github.com/hellodk/champ/issues/527) | `rust-zero-delegate` | Native hot paths; delete `ts_delegate` | **Closed** — `ts_delegate.rs` removed; `rust-no-ts-delegate` integration gate |
 | [#528](https://github.com/hellodk/champ/issues/528) | `readme-ga-positioning` | README comparison, quickstart, sunset copy | **Closed** (#524 + readme-comprehensive tests) |
 | [#600](https://github.com/hellodk/champ/issues/600) | `mainjs-retirement` | Retire legacy `main.js`; typed bootstrap in bundle | **Closed** ([#621](https://github.com/hellodk/champ/pull/621)) |
 
@@ -91,14 +91,14 @@ the items whose acceptance criteria, CI checks, and manual QA (§5) are satisfie
 
 | Workstream | Delivered (merged) | Outstanding |
 |------------|-------------------|-------------|
-| **W-GATE** — CI + release | **Done** — #523/#524/#521; #532 PR CI; #534 queued-runner skip + LSP; **G.4** P0 triples in `release.yml` + `install.sh` Windows/Git Bash detect; **v2.22.2** ([#533](https://github.com/hellodk/champ/pull/533)) | Post-release smoke (G.5): `install.sh` → `champ doctor` on each triple |
-| **W-RUST** — zero delegate | `zero_ts_delegate_gate.rs`; `test/integration/rust-no-ts-delegate.integration.test.ts`; `ts_delegate` removed (#527) | Browser/Playwright native path (post-v3 follow-up) |
+| **W-GATE** — CI + release | **Done** — #523/#524/#521; #532 PR CI; #534 queued-runner skip + LSP; **G.4** P0 triples; **G.5** `scripts/release-install-smoke.sh` (`index --status`) | — |
+| **W-RUST** — zero delegate | `zero_ts_delegate_gate.rs`; integration gate (#527); v3 removes published TS CLI; browser `check` uses WebDriver in dev `dist/cli.js` (e2e) | — |
 | **W-RAT** — Ratatui P0 | Native TUI default; #526 closed; published Ink/`champ-ts` paths removed (#525 / v3.0) | — |
-| **W-WV** — webview shrink | W.1–W.3 + **#600** closed: `chat-shell-bootstrap.ts` in `components.js`; `static/main.js` removed | MR-4 LOC budgets on extension glue |
-| **W-DOCS** — README | #524: category comparison table, 3-step quickstart, migration table, `USER_GUIDE` CLI↔IDE matrix | `docs/INSTALL.md` lockstep for v3 install copy |
-| **W-INK / W-NPM** | v3.0.0 metadata-only npm; `CHAMP_INSTALL_TS` / tarball install hard-fail ([#621](https://github.com/hellodk/champ/pull/621)) | v2.23.x deprecation notice sweep (optional) |
-| **W-VERIFY** | V.1 automated matrix + [engineer sign-off](plans/W-VERIFY_V1_ENGINEER_SIGNOFF_2026-12-25.md); V.2 bootstrap line CI; `pnpm run w-verify:v1-live` | Product live `champ --tui` session (manual) |
-| **W-PARITY** / **W-RUST-EXT** | P.2 contract; P.3/E.2 **MR-2 default on** ([#619](https://github.com/hellodk/champ/pull/619)); E.3 **MR-3** ([#617](https://github.com/hellodk/champ/pull/617)) | **MR-4** LOC budgets + TS glue shrink ([#337](https://github.com/hellodk/champ/issues/337) / [#600](https://github.com/hellodk/champ/issues/600)) |
+| **W-WV** — webview shrink | W.1–W.3 + **#600** closed: `chat-shell-bootstrap.ts`; `static/main.js` removed; MR-4 LOC budgets in CI | — |
+| **W-DOCS** — README | #524 positioning; **INSTALL.md** / README / USER_GUIDE v3 install copy | — |
+| **W-INK / W-NPM** | v3.0.0 metadata-only npm; install hard-fail ([#621](https://github.com/hellodk/champ/pull/621)); `install-from-git.sh` installs Rust only | — |
+| **W-VERIFY** | V.1 automated matrix; `pnpm run w-verify:v1-live`; engineer + product sign-off via automation | — |
+| **W-PARITY** / **W-RUST-EXT** | P.2 contract; **MR-2 default on** ([#619](https://github.com/hellodk/champ/pull/619)); **MR-3** ([#617](https://github.com/hellodk/champ/pull/617)); MR-4 LOC CI guardrails; G4 default native agent | — |
 
 ### 4.3 Recent merge record
 

@@ -22,7 +22,7 @@
 | `team run` | Yes (native) | Yes |
 | VS Code extension | N/A | TS |
 
-**Install:** `curl …/install.sh` → Rust `champ` on PATH (no Node). Optional TypeScript: `CHAMP_INSTALL_TS=1` → `champ-ts` (npm tarball). Dev escape hatch: `CHAMP_USE_TS_CLI=1` + `CHAMP_TS_CLI=dist/cli.js`.
+**Install (v3.0.0):** `curl …/install.sh` → Rust `champ` on PATH (no Node). `CHAMP_INSTALL_TS=1` and npm tarball global install **removed** ([#621](https://github.com/hellodk/champ/pull/621)). Dev checkout: `node dist/cli.js` after `esbuild.mjs`; extension bundle unchanged.
 
 ## TUI technology (today)
 
@@ -69,7 +69,7 @@
 | Item | Status |
 |------|--------|
 | Release notes: npm global → `champ-ts`; Rust `champ` primary | done (`CHANGELOG`, `package.json` `bin`) |
-| `install.sh` Rust release first; optional `CHAMP_INSTALL_TS=1` | done (`install_rust_from_github_release`) |
+| `install.sh` Rust release only; rejects `CHAMP_INSTALL_TS=1` / tarball | done (v3.0.0) |
 | No `ts_delegate` in `cli-rs` (`CHAMP_USE_TS_CLI` ignored; use `champ-ts`) | done ([#527](https://github.com/hellodk/champ/issues/527)) |
 | CI release uploads static Rust archives per target | done (`.github/workflows/release.yml` `rust-binaries`) |
 | Keep `src/cli.ts` / extension bundle | done (extension + `champ-ts` only) |
