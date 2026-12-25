@@ -433,7 +433,11 @@ mod tests {
         let res = run_verify_command_with_timeout(&ws, cmd, Duration::from_millis(250));
         assert!(!res.passed);
         assert!(res.timed_out);
-        assert!(res.output_tail.contains("timed out"), "got: {}", res.output_tail);
+        assert!(
+            res.output_tail.contains("timed out"),
+            "got: {}",
+            res.output_tail
+        );
         let _ = fs::remove_dir_all(&ws);
     }
 

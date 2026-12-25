@@ -55,8 +55,12 @@ pub fn verify_signature(checksum_bytes: &[u8], signature: &[u8], public_key_pem:
 }
 
 /// Match artifact bytes to a `sha256sum`-format checksum file.
-pub fn verify_artifact_digest(artifact: &[u8], checksum_file: &[u8]) -> Result<ChecksumLine, String> {
-    let line = parse_checksum_file(checksum_file).ok_or_else(|| "malformed checksum file".to_string())?;
+pub fn verify_artifact_digest(
+    artifact: &[u8],
+    checksum_file: &[u8],
+) -> Result<ChecksumLine, String> {
+    let line =
+        parse_checksum_file(checksum_file).ok_or_else(|| "malformed checksum file".to_string())?;
     let actual = hex_digest(artifact);
     if actual != line.digest_hex {
         return Err(format!(

@@ -40,7 +40,10 @@ fn parse_ssh_workspace_spec_matrix() {
 
 #[test]
 fn remote_rel_path_prevents_traversal_and_option_injection() {
-    assert_eq!(validate_remote_rel_path("src/lib.rs").unwrap(), "src/lib.rs");
+    assert_eq!(
+        validate_remote_rel_path("src/lib.rs").unwrap(),
+        "src/lib.rs"
+    );
     assert_eq!(validate_remote_rel_path(".").unwrap(), ".");
     assert!(validate_remote_rel_path("../secret").is_err());
     assert!(validate_remote_rel_path("a/../../etc/passwd").is_err());
@@ -78,7 +81,10 @@ fn structured_dependency_remediation_covers_all_tools_without_raw_os_error() {
         let dep = format_missing_tool_remediation(tool);
         let msg = format_dependency_error_message(&dep);
         assert!(msg.contains(tool), "missing tool name for {tool}: {msg}");
-        assert!(msg.contains("Fix:"), "missing remediation for {tool}: {msg}");
+        assert!(
+            msg.contains("Fix:"),
+            "missing remediation for {tool}: {msg}"
+        );
         assert!(!msg.contains("os error 2"), "raw os error leaked: {msg}");
 
         let spawn_err = std::io::Error::from(std::io::ErrorKind::NotFound);
@@ -92,7 +98,11 @@ fn structured_dependency_remediation_covers_all_tools_without_raw_os_error() {
 fn cli_args_parse_ssh_workspace_targets() {
     let to_vec = |xs: &[&str]| xs.iter().map(|s| s.to_string()).collect::<Vec<_>>();
 
-    match parse_args(&to_vec(&["ssh://ops@prod-01:2222/etc/nginx"]), true, "/local") {
+    match parse_args(
+        &to_vec(&["ssh://ops@prod-01:2222/etc/nginx"]),
+        true,
+        "/local",
+    ) {
         ParseResult::Run(f) => {
             assert_eq!(
                 f.ssh_workspace.as_deref(),
@@ -116,11 +126,7 @@ fn cli_args_parse_ssh_workspace_targets() {
         other => panic!("expected Run, got {other:?}"),
     }
 
-    match parse_args(
-        &to_vec(&["--cwd", "ssh://dev@host/app"]),
-        true,
-        "/local",
-    ) {
+    match parse_args(&to_vec(&["--cwd", "ssh://dev@host/app"]), true, "/local") {
         ParseResult::Run(f) => {
             assert_eq!(f.ssh_workspace.as_deref(), Some("ssh://dev@host/app"));
             assert_eq!(f.cwd, "/local");

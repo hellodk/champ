@@ -120,7 +120,9 @@ impl JobManager {
         let canon_ws = canonical_workspace(workspace);
         let mut cmd = build_shell_command(&canon_ws, command)?;
         cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
-        let mut child = cmd.spawn().map_err(|e| format!("failed to spawn job: {e}"))?;
+        let mut child = cmd
+            .spawn()
+            .map_err(|e| format!("failed to spawn job: {e}"))?;
         let pid = child.id();
 
         let seq_num = {
@@ -195,15 +197,16 @@ impl JobManager {
         let id_wait = id.clone();
         let wall_timeout = job_wall_clock_timeout();
         tokio::spawn(async move {
-            let drain_io = async |out: Option<tokio::task::JoinHandle<()>>,
-                                  err: Option<tokio::task::JoinHandle<()>>| {
-                if let Some(h) = out {
-                    let _ = tokio::time::timeout(std::time::Duration::from_secs(2), h).await;
-                }
-                if let Some(h) = err {
-                    let _ = tokio::time::timeout(std::time::Duration::from_secs(2), h).await;
-                }
-            };
+            let drain_io =
+                async |out: Option<tokio::task::JoinHandle<()>>,
+                       err: Option<tokio::task::JoinHandle<()>>| {
+                    if let Some(h) = out {
+                        let _ = tokio::time::timeout(std::time::Duration::from_secs(2), h).await;
+                    }
+                    if let Some(h) = err {
+                        let _ = tokio::time::timeout(std::time::Duration::from_secs(2), h).await;
+                    }
+                };
             let finalize = |code: Option<i32>, status: &'static str| {
                 mark_job_done(&mgr_wait, &id_wait, code, status);
             };
@@ -681,8 +684,12 @@ pub fn probe_bwrap_runtime_sandbox() -> Result<String, String> {
                 cmd.args(["--ro-bind", ro, ro]);
             }
         }
-        cmd.args(["--dev", "/dev", "--proc", "/proc", "--tmpfs", "/tmp", "--", "true"]);
-        let out = cmd.output().map_err(|e| format!("{ver}: runtime probe failed ({e})"))?;
+        cmd.args([
+            "--dev", "/dev", "--proc", "/proc", "--tmpfs", "/tmp", "--", "true",
+        ]);
+        let out = cmd
+            .output()
+            .map_err(|e| format!("{ver}: runtime probe failed ({e})"))?;
         if !out.status.success() {
             let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
             return Err(format!(
@@ -875,8 +882,14 @@ mod tests {
         let mgr = Arc::new(JobManager::new());
         let ws = std::env::temp_dir().join(format!("champ-jobs-owner-{}", std::process::id()));
         let _ = std::fs::create_dir_all(&ws);
-        let parent_job = mgr.start_owned(&ws, Some("parent-agent"), "sleep 60").await.unwrap();
-        let child_job = mgr.start_owned(&ws, Some("child-agent"), "sleep 60").await.unwrap();
+        let parent_job = mgr
+            .start_owned(&ws, Some("parent-agent"), "sleep 60")
+            .await
+            .unwrap();
+        let child_job = mgr
+            .start_owned(&ws, Some("child-agent"), "sleep 60")
+            .await
+            .unwrap();
         assert_eq!(parent_job.owner_id.as_deref(), Some("parent-agent"));
         assert_eq!(child_job.owner_id.as_deref(), Some("child-agent"));
 
@@ -885,7 +898,9 @@ mod tests {
 
         let (child_after, _) = wait_for_job(&mgr, &child_job.id, |j| j.status == "killed").await;
         assert_eq!(child_after.status, "killed");
-        let (parent_after, _) = mgr.read_in_workspace(&ws, &parent_job.id, None, None).unwrap();
+        let (parent_after, _) = mgr
+            .read_in_workspace(&ws, &parent_job.id, None, None)
+            .unwrap();
         assert_eq!(parent_after.status, "running");
 
         let _ = mgr.kill_owner("parent-agent");
@@ -943,8 +958,14 @@ mod tests {
 
     #[test]
     fn os_isolation_mode_resolution() {
-        assert_eq!(resolve_os_isolation_mode_from_value(None), OsIsolationMode::Auto);
-        assert_eq!(resolve_os_isolation_mode_from_value(Some("")), OsIsolationMode::Auto);
+        assert_eq!(
+            resolve_os_isolation_mode_from_value(None),
+            OsIsolationMode::Auto
+        );
+        assert_eq!(
+            resolve_os_isolation_mode_from_value(Some("")),
+            OsIsolationMode::Auto
+        );
         assert_eq!(
             resolve_os_isolation_mode_from_value(Some("1")),
             OsIsolationMode::Required

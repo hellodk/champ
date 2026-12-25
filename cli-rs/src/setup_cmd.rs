@@ -5,7 +5,9 @@ use serde_json::{json, Value};
 use serde_yaml::Value as YamlValue;
 
 use crate::config_cmd::{config_path, read_providers_document, write_providers_document};
-use crate::local_profile::{ensure_local_defaults, local_profile_readme_hint, LOCAL_BASE_URL, LOCAL_MODEL};
+use crate::local_profile::{
+    ensure_local_defaults, local_profile_readme_hint, LOCAL_BASE_URL, LOCAL_MODEL,
+};
 use crate::provider_cmd::{
     classify_discovered_model, normalize_provider, probe_endpoint_smart, probe_onboarding_url,
     store_secret_in_keyring_or_env_ref,
@@ -37,7 +39,9 @@ pub fn run_setup_with_args(argv: &[String]) -> (i32, String, String) {
             );
         }
     }
-    let quick_yes = argv.iter().any(|a| a == "--yes" || a == "-y" || a == "--ollama");
+    let quick_yes = argv
+        .iter()
+        .any(|a| a == "--yes" || a == "-y" || a == "--ollama");
     let non_interactive = quick_yes
         || argv.iter().any(|a| a == "--non-interactive")
         || (!argv.iter().any(|a| a == "--interactive") && !io::stdin().is_terminal());
@@ -71,7 +75,10 @@ fn prompt_line(label: &str, default: &str) -> Result<String, String> {
     }
     out.flush().map_err(|e| e.to_string())?;
     let mut line = String::new();
-    let n = io::stdin().lock().read_line(&mut line).map_err(|e| e.to_string())?;
+    let n = io::stdin()
+        .lock()
+        .read_line(&mut line)
+        .map_err(|e| e.to_string())?;
     if n == 0 {
         return Ok(default.to_string());
     }
@@ -83,7 +90,9 @@ fn prompt_line(label: &str, default: &str) -> Result<String, String> {
     }
 }
 
-fn default_for_provider(provider: &str) -> (&'static str, &'static str, &'static str, &'static str) {
+fn default_for_provider(
+    provider: &str,
+) -> (&'static str, &'static str, &'static str, &'static str) {
     match provider {
         "anthropic" => (
             "https://api.anthropic.com",
@@ -103,7 +112,12 @@ fn default_for_provider(provider: &str) -> (&'static str, &'static str, &'static
             "OPENAI_API_KEY",
             "text-embedding-3-small",
         ),
-        "vllm" => ("http://127.0.0.1:8000", "Qwen/Qwen2.5-Coder-7B-Instruct", "", ""),
+        "vllm" => (
+            "http://127.0.0.1:8000",
+            "Qwen/Qwen2.5-Coder-7B-Instruct",
+            "",
+            "",
+        ),
         "llamacpp" => ("http://127.0.0.1:8080", "qwen2.5-coder", "", ""),
         _ => (LOCAL_BASE_URL, LOCAL_MODEL, "", "nomic-embed-text"),
     }

@@ -132,8 +132,9 @@ impl StageRule {
     pub fn exception_detail(self) -> Option<(&'static str, &'static str)> {
         match self {
             Self::Required => None,
-            Self::RequiredWithException { code, rationale }
-            | Self::Exempt { code, rationale } => Some((code, rationale)),
+            Self::RequiredWithException { code, rationale } | Self::Exempt { code, rationale } => {
+                Some((code, rationale))
+            }
         }
     }
 }
@@ -537,7 +538,13 @@ where
 
     // Stage 2: PreToolUse operator hooks (may block, rewrite args, or add context).
     stages.push(LifecycleStage::PreHook);
-    let pre = run_tool_hooks(HookEvent::PreToolUse, inv.tool_name, inv.args, inv.workspace).await;
+    let pre = run_tool_hooks(
+        HookEvent::PreToolUse,
+        inv.tool_name,
+        inv.args,
+        inv.workspace,
+    )
+    .await;
     if let Some(reason) = pre.blocked {
         audit_log::record_tool_with_duration(
             inv.workspace,
@@ -908,7 +915,9 @@ mod tests {
         }
         // Ordinary has zero exceptions; specialized classes declare explicit reviewed exceptions.
         assert!(contract_for(ToolClass::Ordinary).exceptions().is_empty());
-        assert!(!contract_for(ToolClass::ParallelRead).exceptions().is_empty());
+        assert!(!contract_for(ToolClass::ParallelRead)
+            .exceptions()
+            .is_empty());
         assert!(!contract_for(ToolClass::Lsp).exceptions().is_empty());
         assert!(!contract_for(ToolClass::McpPlugin).exceptions().is_empty());
         assert!(!contract_for(ToolClass::Subagent).exceptions().is_empty());
@@ -918,15 +927,78 @@ mod tests {
     #[test]
     fn classify_tool_maps_every_tool_class() {
         let cases = [
-            ("read_file", json!({"path":"a.rs"}), false, false, false, ToolClass::Ordinary),
-            ("read_file", json!({"path":"a.rs"}), false, false, true, ToolClass::ParallelRead),
-            ("lsp_hover", json!({"path":"a.rs"}), false, false, false, ToolClass::Lsp),
-            ("mcp_srv_echo", json!({}), true, false, false, ToolClass::McpPlugin),
-            ("custom_plug", json!({}), false, true, false, ToolClass::McpPlugin),
-            ("delegate_task", json!({"role":"r","task":"t"}), false, false, false, ToolClass::Subagent),
-            ("run_terminal_cmd", json!({"command":"echo hi","background":true}), false, false, false, ToolClass::Background),
-            ("read_terminal_job", json!({"jobId":"j1"}), false, false, false, ToolClass::Background),
-            ("run_terminal_cmd", json!({"command":"echo hi","background":false}), false, false, false, ToolClass::Ordinary),
+            (
+                "read_file",
+                json!({"path":"a.rs"}),
+                false,
+                false,
+                false,
+                ToolClass::Ordinary,
+            ),
+            (
+                "read_file",
+                json!({"path":"a.rs"}),
+                false,
+                false,
+                true,
+                ToolClass::ParallelRead,
+            ),
+            (
+                "lsp_hover",
+                json!({"path":"a.rs"}),
+                false,
+                false,
+                false,
+                ToolClass::Lsp,
+            ),
+            (
+                "mcp_srv_echo",
+                json!({}),
+                true,
+                false,
+                false,
+                ToolClass::McpPlugin,
+            ),
+            (
+                "custom_plug",
+                json!({}),
+                false,
+                true,
+                false,
+                ToolClass::McpPlugin,
+            ),
+            (
+                "delegate_task",
+                json!({"role":"r","task":"t"}),
+                false,
+                false,
+                false,
+                ToolClass::Subagent,
+            ),
+            (
+                "run_terminal_cmd",
+                json!({"command":"echo hi","background":true}),
+                false,
+                false,
+                false,
+                ToolClass::Background,
+            ),
+            (
+                "read_terminal_job",
+                json!({"jobId":"j1"}),
+                false,
+                false,
+                false,
+                ToolClass::Background,
+            ),
+            (
+                "run_terminal_cmd",
+                json!({"command":"echo hi","background":false}),
+                false,
+                false,
+                false,
+                ToolClass::Ordinary,
+            ),
         ];
         for (name, args, is_mcp, is_plugin, is_par, expected) in cases {
             assert_eq!(
@@ -965,12 +1037,37 @@ mod tests {
         }
 
         let cases = [
-            (ToolClass::Ordinary, "read_file", json!({"path": "a.txt"}), false),
-            (ToolClass::ParallelRead, "read_file", json!({"path": "a.txt"}), false),
-            (ToolClass::Lsp, "lsp_hover", json!({"path": "a.rs", "line": 1, "character": 0}), false),
+            (
+                ToolClass::Ordinary,
+                "read_file",
+                json!({"path": "a.txt"}),
+                false,
+            ),
+            (
+                ToolClass::ParallelRead,
+                "read_file",
+                json!({"path": "a.txt"}),
+                false,
+            ),
+            (
+                ToolClass::Lsp,
+                "lsp_hover",
+                json!({"path": "a.rs", "line": 1, "character": 0}),
+                false,
+            ),
             (ToolClass::McpPlugin, "mcp_demo_tool", json!({}), true),
-            (ToolClass::Subagent, "delegate_task", json!({"role": "r", "task": "t"}), true),
-            (ToolClass::Background, "run_terminal_cmd", json!({"command": "echo ok", "background": true}), true),
+            (
+                ToolClass::Subagent,
+                "delegate_task",
+                json!({"role": "r", "task": "t"}),
+                true,
+            ),
+            (
+                ToolClass::Background,
+                "run_terminal_cmd",
+                json!({"command": "echo ok", "background": true}),
+                true,
+            ),
         ];
 
         let tracker = PendingApprovalTracker::new();
@@ -999,7 +1096,12 @@ mod tests {
             )
             .await;
 
-            assert_eq!(outcome.status, ToolCallStatus::Succeeded, "class {:?}", class);
+            assert_eq!(
+                outcome.status,
+                ToolCallStatus::Succeeded,
+                "class {:?}",
+                class
+            );
             assert!(outcome.ok());
             assert_eq!(outcome.stages_executed.len(), LifecycleStage::ALL.len());
             assert!(
@@ -1022,7 +1124,11 @@ mod tests {
                     });
                 assert!(has_ctx, "PostToolUse context must attach for {:?}", class);
             }
-            assert!(tracker.is_empty(), "no leaked pending approval for {:?}", class);
+            assert!(
+                tracker.is_empty(),
+                "no leaked pending approval for {:?}",
+                class
+            );
         }
 
         let audit_entries = audit_log::tail_events(&ws, 20);
@@ -1306,9 +1412,9 @@ mod tests {
         // Verify all 4 terminal outcomes landed in chronological order in the hash-chained audit log.
         let events = audit_log::tail_events(&ws, 10);
         assert_eq!(events.len(), 4);
-        assert_eq!(events[0].outcome, "denied");    // c-deny
+        assert_eq!(events[0].outcome, "denied"); // c-deny
         assert_eq!(events[1].outcome, "cancelled"); // c-cancel-ask
-        assert_eq!(events[2].outcome, "error");     // c-fail
+        assert_eq!(events[2].outcome, "error"); // c-fail
         assert_eq!(events[3].outcome, "cancelled"); // c-cancel-pre
         assert_eq!(audit_log::verify_hash_chain(&ws), Ok(4));
 

@@ -37,7 +37,12 @@ fn validate_atlassian_base_url(base: &str) -> Result<(), String> {
     Ok(())
 }
 
-fn resolve_var(envs: &[&str], section: &str, cfg_key: &str, err_msg: &str) -> Result<String, String> {
+fn resolve_var(
+    envs: &[&str],
+    section: &str,
+    cfg_key: &str,
+    err_msg: &str,
+) -> Result<String, String> {
     for name in envs {
         if let Ok(val) = std::env::var(name) {
             if !val.trim().is_empty() {
@@ -277,7 +282,10 @@ mod tests {
         let mut buf = String::new();
         extract_adf_text(&adf, &mut buf, 100);
         assert_eq!(buf, "Fix crash");
-        assert_eq!(strip_html_tags("<p>Hello <b>world</b></p>", 100), "Hello world");
+        assert_eq!(
+            strip_html_tags("<p>Hello <b>world</b></p>", 100),
+            "Hello world"
+        );
         assert_eq!(urlencoding("project = ABC"), "project%20%3D%20ABC");
     }
 }

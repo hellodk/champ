@@ -347,10 +347,7 @@ pub struct SessionReplay {
 
 /// Load session history for agent resume, matching TS `SessionLog.replay()` +
 /// `resumedHistory()` (checkpoint bounding + optional summary/elided context).
-pub fn load_session_replay(
-    workspace: &Path,
-    session_id: &str,
-) -> Result<SessionReplay, String> {
+pub fn load_session_replay(workspace: &Path, session_id: &str) -> Result<SessionReplay, String> {
     let Some(path) = resolve_session_path(workspace, session_id)? else {
         return Ok(SessionReplay {
             messages: Vec::new(),
@@ -443,10 +440,7 @@ fn load_checkpoint_resume_system_from_path(
 /// All `messages` records are concatenated in order. If a checkpoint exists, only
 /// messages after the newest checkpoint's `upTo` index are returned (matches TS
 /// `SessionLog.replay()` bounding).
-pub fn load_session_messages(
-    workspace: &Path,
-    session_id: &str,
-) -> Result<Vec<Value>, String> {
+pub fn load_session_messages(workspace: &Path, session_id: &str) -> Result<Vec<Value>, String> {
     let Some(path) = resolve_session_path(workspace, session_id)? else {
         return Ok(Vec::new());
     };
@@ -619,9 +613,7 @@ fn normalize_tool_call_boundaries(msgs: &[Value]) -> Vec<Value> {
                     }
                     let all_matched = !expected_ids.is_empty()
                         && expected_ids.len() == tool_calls.len()
-                        && expected_ids
-                            .iter()
-                            .all(|id| matched_ids.contains(*id));
+                        && expected_ids.iter().all(|id| matched_ids.contains(*id));
                     if all_matched {
                         out.push(msg.clone());
                         out.extend(matched_tools);
@@ -653,7 +645,10 @@ fn flatten_message_content(content: &Value) -> String {
             .filter_map(|block| {
                 let ty = block.get("type").and_then(|t| t.as_str())?;
                 match ty {
-                    "text" => block.get("text").and_then(|t| t.as_str()).map(str::to_string),
+                    "text" => block
+                        .get("text")
+                        .and_then(|t| t.as_str())
+                        .map(str::to_string),
                     "tool_result" => block
                         .get("content")
                         .and_then(|c| c.as_str())
@@ -793,8 +788,12 @@ pub fn import_session_file(
     import_path: &Path,
     session_id_override: Option<&str>,
 ) -> Result<String, String> {
-    let raw = fs::read_to_string(import_path)
-        .map_err(|e| format!("failed to read import session {}: {e}", import_path.display()))?;
+    let raw = fs::read_to_string(import_path).map_err(|e| {
+        format!(
+            "failed to read import session {}: {e}",
+            import_path.display()
+        )
+    })?;
     let parsed: Value = serde_json::from_str(&raw)
         .map_err(|e| format!("invalid import session JSON {}: {e}", import_path.display()))?;
 
@@ -1157,7 +1156,11 @@ mod tests {
             ),
         )
         .unwrap();
-        fs::write(dir.join("beta.jsonl"), "{\"kind\":\"header\",\"id\":\"beta\"}\n").unwrap();
+        fs::write(
+            dir.join("beta.jsonl"),
+            "{\"kind\":\"header\",\"id\":\"beta\"}\n",
+        )
+        .unwrap();
 
         let error = load_session_messages(&ws, "alpha").unwrap_err();
         assert!(error.contains("does not match"));
@@ -1173,7 +1176,11 @@ mod tests {
     fn session_identity_delete_rejects_mismatched_selected_file() {
         let ws = tmp_ws("identity-delete");
         let dir = sessions_dir(&ws);
-        fs::write(dir.join("alpha.jsonl"), "{\"kind\":\"header\",\"id\":\"beta\"}\n").unwrap();
+        fs::write(
+            dir.join("alpha.jsonl"),
+            "{\"kind\":\"header\",\"id\":\"beta\"}\n",
+        )
+        .unwrap();
 
         let error = delete_session(&ws, "alpha").unwrap_err();
         assert!(error.contains("does not match"));
@@ -1186,8 +1193,16 @@ mod tests {
     fn session_identity_selected_row_delete_uses_its_validated_path() {
         let ws = tmp_ws("identity-selected-delete");
         let dir = sessions_dir(&ws);
-        fs::write(dir.join("alpha.jsonl"), "{\"kind\":\"header\",\"id\":\"beta\"}\n").unwrap();
-        fs::write(dir.join("beta.jsonl"), "{\"kind\":\"header\",\"id\":\"beta\"}\n").unwrap();
+        fs::write(
+            dir.join("alpha.jsonl"),
+            "{\"kind\":\"header\",\"id\":\"beta\"}\n",
+        )
+        .unwrap();
+        fs::write(
+            dir.join("beta.jsonl"),
+            "{\"kind\":\"header\",\"id\":\"beta\"}\n",
+        )
+        .unwrap();
         let row = list_sessions(&ws).unwrap().remove(0);
 
         delete_session_from_path(&ws, &row.id, &row.path).unwrap();
@@ -1237,14 +1252,8 @@ mod tests {
         let msgs = load_session_messages(&ws, "sess-r").unwrap();
         assert_eq!(msgs.len(), 3);
         assert_eq!(msgs[0].get("role").and_then(|r| r.as_str()), Some("user"));
-        assert_eq!(
-            msgs[0].get("content").and_then(|c| c.as_str()),
-            Some("a")
-        );
-        assert_eq!(
-            msgs[2].get("content").and_then(|c| c.as_str()),
-            Some("c")
-        );
+        assert_eq!(msgs[0].get("content").and_then(|c| c.as_str()), Some("a"));
+        assert_eq!(msgs[2].get("content").and_then(|c| c.as_str()), Some("c"));
         let _ = fs::remove_dir_all(&ws);
     }
 
@@ -1280,10 +1289,7 @@ mod tests {
         fs::write(dir.join("sess-cp.jsonl"), log).unwrap();
         let msgs = load_session_messages(&ws, "sess-cp").unwrap();
         assert_eq!(msgs.len(), 1);
-        assert_eq!(
-            msgs[0].get("content").and_then(|c| c.as_str()),
-            Some("new")
-        );
+        assert_eq!(msgs[0].get("content").and_then(|c| c.as_str()), Some("new"));
         let _ = fs::remove_dir_all(&ws);
     }
 
@@ -1301,8 +1307,17 @@ mod tests {
         fs::write(dir.join("sess-t.jsonl"), log).unwrap();
         let msgs = load_session_messages(&ws, "sess-t").unwrap();
         assert_eq!(msgs.len(), 2);
-        let tc = msgs[0].get("tool_calls").and_then(|t| t.as_array()).unwrap();
-        assert_eq!(tc[0].get("function").and_then(|f| f.get("name")).and_then(|n| n.as_str()), Some("read_file"));
+        let tc = msgs[0]
+            .get("tool_calls")
+            .and_then(|t| t.as_array())
+            .unwrap();
+        assert_eq!(
+            tc[0]
+                .get("function")
+                .and_then(|f| f.get("name"))
+                .and_then(|n| n.as_str()),
+            Some("read_file")
+        );
         assert_eq!(
             msgs[1].get("tool_call_id").and_then(|id| id.as_str()),
             Some("c1")

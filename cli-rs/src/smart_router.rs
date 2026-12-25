@@ -66,7 +66,11 @@ pub struct RoutingPlan {
 /// Deterministic, fast intent classifier based on prompt semantics.
 pub fn classify_intent(prompt: &str) -> TaskIntent {
     let lower = prompt.to_ascii_lowercase();
-    if lower.contains("architect") || lower.contains("design") || lower.contains("rfc") || lower.contains("plan") {
+    if lower.contains("architect")
+        || lower.contains("design")
+        || lower.contains("rfc")
+        || lower.contains("plan")
+    {
         TaskIntent::Architecture
     } else if lower.contains("review") || lower.contains("audit") || lower.contains("security") {
         TaskIntent::Review
@@ -74,7 +78,9 @@ pub fn classify_intent(prompt: &str) -> TaskIntent {
         TaskIntent::Summarization
     } else if lower.contains("find ") || lower.contains("where is") || lower.contains("search ") {
         TaskIntent::Search
-    } else if lower.len() < 80 && (lower.contains("rename") || lower.contains("typo") || lower.contains("format")) {
+    } else if lower.len() < 80
+        && (lower.contains("rename") || lower.contains("typo") || lower.contains("format"))
+    {
         TaskIntent::QuickEdit
     } else {
         TaskIntent::Coding
@@ -99,10 +105,15 @@ pub fn build_routing_plan(
         .collect();
 
     if scored.is_empty() {
-        return Err("no eligible model candidates match current routing policy/capabilities".into());
+        return Err(
+            "no eligible model candidates match current routing policy/capabilities".into(),
+        );
     }
 
-    scored.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.endpoint_id.cmp(&b.1.endpoint_id)));
+    scored.sort_by(|a, b| {
+        b.0.cmp(&a.0)
+            .then_with(|| a.1.endpoint_id.cmp(&b.1.endpoint_id))
+    });
 
     let top = scored[0].1;
     let reason = format!(

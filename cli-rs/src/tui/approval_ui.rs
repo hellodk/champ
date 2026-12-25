@@ -3,9 +3,9 @@
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 
-use crate::agent::tool_preview::{ApprovalRequest, ToolPreview};
 use super::state::TuiTheme;
 use super::theme::ThemeTokens;
+use crate::agent::tool_preview::{ApprovalRequest, ToolPreview};
 
 #[derive(Debug, Clone, Copy)]
 pub struct ApprovalPalette {
@@ -34,7 +34,12 @@ pub fn approval_lines_for_theme(
     width: usize,
     theme: TuiTheme,
 ) -> Vec<Line<'static>> {
-    approval_lines_themed(req, permission_profile, width, ApprovalPalette::from_theme(theme))
+    approval_lines_themed(
+        req,
+        permission_profile,
+        width,
+        ApprovalPalette::from_theme(theme),
+    )
 }
 
 /// Ink `approvalPolicySummary` parity (`src/tui/chrome.ts`).
@@ -343,10 +348,7 @@ fn push_preview_lines(
         } else {
             Style::default().fg(p.text)
         };
-        out.push(Line::from(vec![Span::styled(
-            truncate(line, width),
-            style,
-        )]));
+        out.push(Line::from(vec![Span::styled(truncate(line, width), style)]));
     }
 }
 
@@ -381,13 +383,15 @@ mod tests {
 
     #[test]
     fn approval_fixture_preview_renders_diff_and_warning() {
-        let mut preview = ToolPreview::diff(
-            "-old\n+new\n ctx",
-            "README.md",
-            vec!["README.md".into()],
-        );
+        let mut preview =
+            ToolPreview::diff("-old\n+new\n ctx", "README.md", vec!["README.md".into()]);
         preview.warning = Some("overwrites existing file".into());
-        let req = ApprovalRequest::new("write_file", &json!({}), "supervised policy requires confirmation", Some(preview));
+        let req = ApprovalRequest::new(
+            "write_file",
+            &json!({}),
+            "supervised policy requires confirmation",
+            Some(preview),
+        );
         let lines = approval_lines(&req, "supervised", 100);
         let text: String = lines
             .iter()

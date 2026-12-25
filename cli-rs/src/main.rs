@@ -168,9 +168,8 @@ fn main() {
                         std::process::exit(EXIT_USAGE);
                     }
                 };
-                let interactive_auth = stdin_is_tty
-                    && !f.non_interactive
-                    && !matches!(f.mode, Some(Mode::Rpc));
+                let interactive_auth =
+                    stdin_is_tty && !f.non_interactive && !matches!(f.mode, Some(Mode::Rpc));
                 match champ_cli_rs::remote_ssh::connect_ssh_workspace(
                     &target,
                     f.ssh_mount,
@@ -263,11 +262,7 @@ fn main() {
     }
 }
 
-fn handle_config(
-    _argv: &[String],
-    cwd: &str,
-    command: champ_cli_rs::args::ConfigCommand,
-) {
+fn handle_config(_argv: &[String], cwd: &str, command: champ_cli_rs::args::ConfigCommand) {
     use champ_cli_rs::args::ConfigCommand as A;
     use champ_cli_rs::config_cmd::ConfigCommand as C;
     let mapped = match command {
@@ -557,10 +552,7 @@ fn handle_browser(argv: &[String]) -> (i32, String, String) {
     }
 }
 
-fn resolve_task(
-    flags: &champ_cli_rs::args::Flags,
-    stdin_is_tty: bool,
-) -> Result<String, String> {
+fn resolve_task(flags: &champ_cli_rs::args::Flags, stdin_is_tty: bool) -> Result<String, String> {
     if let Some(skill) = &flags.skill {
         return Ok(format!("Use skill: {skill}"));
     }
@@ -582,8 +574,7 @@ fn resolve_task(
             Ok(t)
         }
         Some(Mode::Tui) | Some(Mode::Repl) | Some(Mode::Rpc) => Err(
-            "native binary: TUI/REPL/RPC not built yet — pass a quoted task or pipe stdin"
-                .into(),
+            "native binary: TUI/REPL/RPC not built yet — pass a quoted task or pipe stdin".into(),
         ),
         _ => Err("missing task — pass a prompt or use `champ -` with piped stdin".into()),
     }

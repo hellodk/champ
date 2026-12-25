@@ -16,7 +16,8 @@ use ratatui::backend::TestBackend;
 use ratatui::Terminal;
 
 fn temp_ws(name: &str) -> PathBuf {
-    let ws = std::env::temp_dir().join(format!("champ-scroll-anchor-{name}-{}", std::process::id()));
+    let ws =
+        std::env::temp_dir().join(format!("champ-scroll-anchor-{name}-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&ws);
     std::fs::create_dir_all(&ws).unwrap();
     ws
@@ -161,7 +162,9 @@ async fn streaming_and_tool_updates_do_not_jump_viewport_while_scrolled_up() {
     term.draw(|f| draw_ui(f, &mut st)).unwrap();
 
     let anchored_top_rows = top_rows_text(&term, 4);
-    let pinned_anchor = st.scroll_anchor.expect("anchor must be pinned after PageUp");
+    let pinned_anchor = st
+        .scroll_anchor
+        .expect("anchor must be pinned after PageUp");
     assert!(
         anchored_top_rows.contains("ROW_"),
         "expected an earlier ROW at top of viewport, got:\n{anchored_top_rows}"
@@ -274,7 +277,9 @@ async fn render_new_message_indicator_jump_to_latest_and_resize_reflow() {
     assert!(!buffer_text(&term).contains("new message"));
     assert!(st.click_regions.jump_to_latest_btn.is_none());
 
-    let anchor_before_resize = st.scroll_anchor.expect("anchor must exist when scrolled up");
+    let anchor_before_resize = st
+        .scroll_anchor
+        .expect("anchor must exist when scrolled up");
     let expected_tag = format!("ITEM_{:02}", anchor_before_resize.item_index);
     assert!(
         top_rows_text(&term, 4).contains(&expected_tag)

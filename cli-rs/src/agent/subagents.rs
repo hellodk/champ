@@ -193,10 +193,11 @@ pub fn run_subagent_with_lifecycle<'a>(
             "You are a focused Champ subagent acting as '{}'. Complete the delegated task thoroughly using your tools and return a concise, factual summary of findings and changes.",
             req.role
         );
-        let mut ctx = AgentRuntimeContext::new(workspace, ep.clone(), child_read_only, auto_approve)
-            .await
-            .with_subagent_depth(req.depth + 1)
-            .with_system_prompt(system_prompt);
+        let mut ctx =
+            AgentRuntimeContext::new(workspace, ep.clone(), child_read_only, auto_approve)
+                .await
+                .with_subagent_depth(req.depth + 1)
+                .with_system_prompt(system_prompt);
         // Subagents intentionally isolate session_id from the parent.
         ctx.session_id = None;
         ctx.session_policy_rules = req.session_policy_rules;

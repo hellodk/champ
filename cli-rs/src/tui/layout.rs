@@ -50,7 +50,10 @@ pub fn compute_cockpit_layout(
     let breakpoint = TerminalBreakpoint::classify(viewport.width);
     let header_h = if viewport.height >= 12 { 1 } else { 0 };
     let status_h = if viewport.height >= 6 { 1 } else { 0 };
-    let max_composer = viewport.height.saturating_sub(header_h + status_h + 4).max(3);
+    let max_composer = viewport
+        .height
+        .saturating_sub(header_h + status_h + 4)
+        .max(3);
     let composer_h = composer_lines.clamp(3, max_composer);
 
     let min_transcript = if viewport.height < 8 { 2 } else { 3 };

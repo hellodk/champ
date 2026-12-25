@@ -232,7 +232,8 @@ fn write_trusted_read_only_plugins(path: &Path, tools: &HashSet<String>) -> Resu
     sorted.sort();
     let body = json!({ "version": 1, "tools": sorted });
     if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent).map_err(|e| format!("failed to create {}: {e}", parent.display()))?;
+        fs::create_dir_all(parent)
+            .map_err(|e| format!("failed to create {}: {e}", parent.display()))?;
     }
     let serialized = serde_json::to_string_pretty(&body).map_err(|e| e.to_string())?;
     fs::write(path, serialized).map_err(|e| format!("failed to write {}: {e}", path.display()))
@@ -661,7 +662,10 @@ mod tests {
         assert!(load_custom_tools(&ws, true).is_empty());
 
         // Exact plugin:tool match with readOnly=true is permitted.
-        std::env::set_var("CHAMP_TRUSTED_READONLY_PLUGINS", "echoer:custom_echo,echoer:custom_write");
+        std::env::set_var(
+            "CHAMP_TRUSTED_READONLY_PLUGINS",
+            "echoer:custom_echo,echoer:custom_write",
+        );
         let ro_tools = load_custom_tools(&ws, true);
         assert_eq!(ro_tools.len(), 1);
         assert_eq!(ro_tools[0].name, "custom_echo");
@@ -707,7 +711,11 @@ mod tests {
         // Allow, list, revoke round-trip
         let (code, out, _) = run_plugin_cli(
             &home,
-            &["plugin".into(), "allow-readonly".into(), "echoer:custom_echo".into()],
+            &[
+                "plugin".into(),
+                "allow-readonly".into(),
+                "echoer:custom_echo".into(),
+            ],
         );
         assert_eq!(code, 0);
         assert!(out.contains("echoer:custom_echo"));
@@ -718,7 +726,11 @@ mod tests {
 
         let (code, rev_out, _) = run_plugin_cli(
             &home,
-            &["plugin".into(), "revoke-readonly".into(), "echoer:custom_echo".into()],
+            &[
+                "plugin".into(),
+                "revoke-readonly".into(),
+                "echoer:custom_echo".into(),
+            ],
         );
         assert_eq!(code, 0);
         assert!(rev_out.contains("Revoked"));

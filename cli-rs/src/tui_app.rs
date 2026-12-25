@@ -91,7 +91,10 @@ mod tests {
 
         st.submit_text("/model", &tx, &abort);
         assert!(matches!(st.modal, OverlayModal::ModelPicker { .. }));
-        assert!(matches!(rx.try_recv().unwrap(), WorkerCmd::ProbeAllEndpoints));
+        assert!(matches!(
+            rx.try_recv().unwrap(),
+            WorkerCmd::ProbeAllEndpoints
+        ));
         st.handle_key(KeyEvent::from(KeyCode::Esc), &tx, &abort);
         assert_eq!(st.modal, OverlayModal::None);
 
@@ -165,7 +168,10 @@ mod tests {
         let (tx, rx) = mpsc::channel();
         let abort = Arc::new(AtomicBool::new(false));
 
-        assert!(st.list_slash_commands("/depl").iter().any(|(c, _)| c == "/deploy"));
+        assert!(st
+            .list_slash_commands("/depl")
+            .iter()
+            .any(|(c, _)| c == "/deploy"));
         st.input = "/depl".into();
         st.cursor_pos = st.input.len();
         assert!(st.apply_selected_autocomplete());
@@ -184,24 +190,33 @@ mod tests {
             ),
             reply: rtx,
         });
-        assert!(is_always_allow_approval_input(KeyEvent::from(KeyCode::Char('a'))));
+        assert!(is_always_allow_approval_input(KeyEvent::from(
+            KeyCode::Char('a')
+        )));
         st.handle_key(KeyEvent::from(KeyCode::Char('a')), &tx, &abort);
         assert!(rrx.recv().unwrap());
         assert!(st.session_allowed_tools.contains("write_file"));
-        assert!(matches!(rx.try_recv().unwrap(), WorkerCmd::Slash(s) if s == "/allow-session write_file"));
+        assert!(
+            matches!(rx.try_recv().unwrap(), WorkerCmd::Slash(s) if s == "/allow-session write_file")
+        );
 
-        st.apply_worker_event(WorkerEvent::PlanUpdate(vec![crate::agent::tools::TodoItem {
-            id: "1".into(),
-            content: "Migrate workspace rail".into(),
-            status: "completed".into(),
-        }]));
+        st.apply_worker_event(WorkerEvent::PlanUpdate(vec![
+            crate::agent::tools::TodoItem {
+                id: "1".into(),
+                content: "Migrate workspace rail".into(),
+                status: "completed".into(),
+            },
+        ]));
         st.apply_worker_event(WorkerEvent::ToolStart {
             id: "t1".into(),
             name: "edit_file".into(),
             summary: r#"{"path":"src/auth_token.rs"}"#.into(),
             path: Some("src/auth_token.rs".into()),
         });
-        assert!(st.changed_files.is_empty(), "changed_files updates only after ok ToolResult");
+        assert!(
+            st.changed_files.is_empty(),
+            "changed_files updates only after ok ToolResult"
+        );
         st.apply_worker_event(WorkerEvent::ToolResult {
             id: "t1".into(),
             name: "edit_file".into(),
@@ -226,7 +241,14 @@ mod tests {
 
         st.changed_files.clear();
         st.plan_items.clear();
-        for (w, h) in [(60u16, 20u16), (80, 24), (80, 16), (100, 30), (120, 35), (140, 35)] {
+        for (w, h) in [
+            (60u16, 20u16),
+            (80, 24),
+            (80, 16),
+            (100, 30),
+            (120, 35),
+            (140, 35),
+        ] {
             let mut term = Terminal::new(TestBackend::new(w, h)).unwrap();
             term.draw(|f| draw_ui(f, &mut st)).unwrap();
             let text = buffer_text(&term);
@@ -253,8 +275,14 @@ mod tests {
         term_mp.draw(|f| draw_ui(f, &mut st)).unwrap();
         let shown = buffer_text(&term_mp);
         assert!(shown.contains("Local Ollama"), "shown={shown}");
-        assert!(shown.contains("* very-long-qwen2.5-coder-32b"), "shown={shown}");
-        assert!(!shown.contains("internal-ep-999"), "raw endpoint ID should be hidden by default");
+        assert!(
+            shown.contains("* very-long-qwen2.5-coder-32b"),
+            "shown={shown}"
+        );
+        assert!(
+            !shown.contains("internal-ep-999"),
+            "raw endpoint ID should be hidden by default"
+        );
         // Typing into ModelPicker filters by endpoint/model/provider
         st.handle_key(KeyEvent::from(KeyCode::Char('z')), &tx, &abort);
         st.handle_key(KeyEvent::from(KeyCode::Char('z')), &tx, &abort);
@@ -266,7 +294,10 @@ mod tests {
         st.handle_key(KeyEvent::from(KeyCode::Tab), &tx, &abort);
         term_mp.draw(|f| draw_ui(f, &mut st)).unwrap();
         let restored = buffer_text(&term_mp);
-        assert!(restored.contains("[id:internal-ep-999]"), "restored={restored}");
+        assert!(
+            restored.contains("[id:internal-ep-999]"),
+            "restored={restored}"
+        );
 
         let _ = std::fs::remove_dir_all(&ws);
     }
@@ -311,7 +342,9 @@ mod tests {
             });
             assert!(!st.busy);
             assert!(
-                st.transcript.iter().any(|t| t.kind == TranscriptKind::System && t.text == "Turn cancelled."),
+                st.transcript
+                    .iter()
+                    .any(|t| t.kind == TranscriptKind::System && t.text == "Turn cancelled."),
                 "cancelled message must be preserved even after streamed deltas"
             );
         }
@@ -383,8 +416,16 @@ mod tests {
         st.show_keybindings = true;
         term.draw(|f| draw_ui(f, &mut st)).unwrap();
         for cell in &term.backend().buffer().content {
-            assert_eq!(cell.fg, Color::Reset, "modal fg color leaked under NO_COLOR");
-            assert_eq!(cell.bg, Color::Reset, "modal bg color leaked under NO_COLOR");
+            assert_eq!(
+                cell.fg,
+                Color::Reset,
+                "modal fg color leaked under NO_COLOR"
+            );
+            assert_eq!(
+                cell.bg,
+                Color::Reset,
+                "modal bg color leaked under NO_COLOR"
+            );
         }
 
         assert_eq!(
@@ -490,7 +531,11 @@ mod tests {
         // Onboarding: EnterUrl -> Esc closes
         st.modal = OverlayModal::Onboarding(TuiState::fresh_onboarding_state());
         st.handle_key(esc, &tx, &abort);
-        assert_eq!(st.modal, OverlayModal::None, "Esc must close Onboarding EnterUrl");
+        assert_eq!(
+            st.modal,
+            OverlayModal::None,
+            "Esc must close Onboarding EnterUrl"
+        );
 
         // Onboarding: Probing -> Esc closes
         let mut ob = TuiState::fresh_onboarding_state();
@@ -499,7 +544,11 @@ mod tests {
         };
         st.modal = OverlayModal::Onboarding(ob);
         st.handle_key(esc, &tx, &abort);
-        assert_eq!(st.modal, OverlayModal::None, "Esc must close Onboarding Probing");
+        assert_eq!(
+            st.modal,
+            OverlayModal::None,
+            "Esc must close Onboarding Probing"
+        );
 
         // Onboarding: SelectModel -> Esc closes
         let mut ob = TuiState::fresh_onboarding_state();
@@ -513,14 +562,22 @@ mod tests {
         };
         st.modal = OverlayModal::Onboarding(ob);
         st.handle_key(esc, &tx, &abort);
-        assert_eq!(st.modal, OverlayModal::None, "Esc must close Onboarding SelectModel");
+        assert_eq!(
+            st.modal,
+            OverlayModal::None,
+            "Esc must close Onboarding SelectModel"
+        );
 
         // Onboarding: Saving -> Esc closes
         let mut ob = TuiState::fresh_onboarding_state();
         ob.step = OnboardingStep::Saving;
         st.modal = OverlayModal::Onboarding(ob);
         st.handle_key(esc, &tx, &abort);
-        assert_eq!(st.modal, OverlayModal::None, "Esc must close Onboarding Saving");
+        assert_eq!(
+            st.modal,
+            OverlayModal::None,
+            "Esc must close Onboarding Saving"
+        );
 
         // Onboarding: EnterAuth -> first Esc goes back to EnterUrl, second Esc closes
         let mut ob = TuiState::fresh_onboarding_state();
@@ -539,7 +596,11 @@ mod tests {
             "Esc in EnterAuth should return to EnterUrl"
         );
         st.handle_key(esc, &tx, &abort);
-        assert_eq!(st.modal, OverlayModal::None, "Second Esc should close Onboarding");
+        assert_eq!(
+            st.modal,
+            OverlayModal::None,
+            "Second Esc should close Onboarding"
+        );
 
         // All single-step OverlayModal variants
         let single_step_modals = vec![

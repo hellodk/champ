@@ -157,7 +157,11 @@ pub fn run_doctor_for_endpoint(
     } else {
         out.push_str("ok\tintegrations\tJira not configured (optional)\n");
     }
-    ((if ok { 0 } else { 1 }, out, String::new()), llm_ok, llm_latency_ms)
+    (
+        (if ok { 0 } else { 1 }, out, String::new()),
+        llm_ok,
+        llm_latency_ms,
+    )
 }
 
 pub fn probe_llm_health(ep: &LlmEndpoint) -> Result<(u64, String), String> {
@@ -215,9 +219,7 @@ pub fn probe_llm_health(ep: &LlmEndpoint) -> Result<(u64, String), String> {
         .and_then(|v| v.as_array())
         .or_else(|| body.get("data").and_then(|v| v.as_array()))
         .map(|a| a.len());
-    let detail = count
-        .map(|n| format!("{n} model(s)"))
-        .unwrap_or_default();
+    let detail = count.map(|n| format!("{n} model(s)")).unwrap_or_default();
     Ok((ms, detail))
 }
 

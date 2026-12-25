@@ -1,5 +1,5 @@
-use std::fs;
 use serde_yaml::Value as YamlValue;
+use std::fs;
 
 use crate::config_cmd::{champ_home, config_path};
 
@@ -44,10 +44,7 @@ pub fn ensure_local_defaults() -> Result<(), String> {
         (
             YamlValue::String("indexing".into()),
             YamlValue::Mapping(serde_yaml::Mapping::from_iter([
-                (
-                    YamlValue::String("enabled".into()),
-                    YamlValue::Bool(true),
-                ),
+                (YamlValue::String("enabled".into()), YamlValue::Bool(true)),
                 (
                     YamlValue::String("embeddingModel".into()),
                     YamlValue::String("nomic-embed-text".into()),
