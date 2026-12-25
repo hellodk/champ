@@ -342,12 +342,7 @@ pub enum DelegatedAgentStatus {
     Cancelled,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum DelegatedAgentEvent {
-    Started,
-    Activity(String),
-    Finished(crate::agent::runtime_lifecycle::TerminalStatus),
-}
+pub use crate::agent::runtime_lifecycle::DelegatedAgentEvent;
 
 #[derive(Debug, Clone)]
 pub struct DelegatedAgentCard {

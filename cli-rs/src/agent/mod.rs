@@ -188,7 +188,10 @@ pub struct TurnHooks {
     pub on_tool_start: Option<Box<dyn FnMut(&str, &str, &Value) + Send>>,
     pub on_tool_result: Option<Box<dyn FnMut(&str, &str, bool, &str) + Send>>,
     pub on_delegated_agent: Option<
-        Box<dyn FnMut(&str, &str, &str, crate::tui::state::DelegatedAgentEvent) + Send>,
+        Box<
+            dyn FnMut(&str, &str, &str, crate::agent::runtime_lifecycle::DelegatedAgentEvent)
+                + Send,
+        >,
     >,
     pub on_plan: Option<Box<dyn FnMut(&[tools::TodoItem]) + Send>>,
     pub on_ask_user: Option<Box<dyn FnMut(&str, &[String]) -> Option<String> + Send>>,
@@ -2382,7 +2385,7 @@ async fn execute_one_tool_lifecycle(
                             call_id,
                             &role,
                             &task,
-                            crate::tui::state::DelegatedAgentEvent::Started,
+                            crate::agent::runtime_lifecycle::DelegatedAgentEvent::Started,
                         );
                     }
                 }
@@ -2397,7 +2400,9 @@ async fn execute_one_tool_lifecycle(
                                 &parent_tool_id,
                                 &role,
                                 &task,
-                                crate::tui::state::DelegatedAgentEvent::Activity(activity),
+                                crate::agent::runtime_lifecycle::DelegatedAgentEvent::Activity(
+                                    activity,
+                                ),
                             );
                         }
                     }) as Box<dyn FnMut(String) + Send>
@@ -2440,7 +2445,7 @@ async fn execute_one_tool_lifecycle(
                             call_id,
                             &role,
                             &task,
-                            crate::tui::state::DelegatedAgentEvent::Finished(status),
+                            crate::agent::runtime_lifecycle::DelegatedAgentEvent::Finished(status),
                         );
                     }
                 }

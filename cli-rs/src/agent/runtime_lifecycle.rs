@@ -85,6 +85,14 @@ impl TerminalStatus {
     }
 }
 
+/// Lifecycle event emitted for a delegated subagent turn.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DelegatedAgentEvent {
+    Started,
+    Activity(String),
+    Finished(TerminalStatus),
+}
+
 /// Coarse-grained lifecycle phase observable across interfaces.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
