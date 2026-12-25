@@ -534,6 +534,8 @@ pub enum OsIsolationMode {
     Disabled,
 }
 
+static OS_ISOLATION_OVERRIDE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+
 pub fn resolve_os_isolation_mode_from_value(raw: Option<&str>) -> OsIsolationMode {
     match raw.map(|s| s.trim().to_ascii_lowercase()).as_deref() {
         Some("1") | Some("true") | Some("on") | Some("yes") => OsIsolationMode::Required,
@@ -542,7 +544,30 @@ pub fn resolve_os_isolation_mode_from_value(raw: Option<&str>) -> OsIsolationMod
     }
 }
 
+/// Sets a runtime override for OS sandbox isolation (e.g. from `/sandbox`), or clears it with `None`.
+pub fn set_os_isolation_override(mode: Option<OsIsolationMode>) {
+    let encoded = match mode {
+        None => 0,
+        Some(OsIsolationMode::Auto) => 1,
+        Some(OsIsolationMode::Required) => 2,
+        Some(OsIsolationMode::Disabled) => 3,
+    };
+    OS_ISOLATION_OVERRIDE.store(encoded, std::sync::atomic::Ordering::SeqCst);
+}
+
+pub fn os_isolation_override() -> Option<OsIsolationMode> {
+    match OS_ISOLATION_OVERRIDE.load(std::sync::atomic::Ordering::SeqCst) {
+        1 => Some(OsIsolationMode::Auto),
+        2 => Some(OsIsolationMode::Required),
+        3 => Some(OsIsolationMode::Disabled),
+        _ => None,
+    }
+}
+
 pub fn os_isolation_mode() -> OsIsolationMode {
+    if let Some(mode) = os_isolation_override() {
+        return mode;
+    }
     let raw = std::env::var("CHAMP_REQUIRE_OS_ISOLATION").ok();
     resolve_os_isolation_mode_from_value(raw.as_deref())
 }
@@ -554,7 +579,13 @@ pub fn os_isolation_required() -> bool {
 /// Returns whether OS isolation is currently active and a short human-readable status label.
 pub fn sandbox_status() -> (bool, String) {
     match os_isolation_mode() {
-        OsIsolationMode::Disabled => (false, "disabled (CHAMP_REQUIRE_OS_ISOLATION=0)".into()),
+        OsIsolationMode::Disabled => {
+            if os_isolation_override().is_some() {
+                (false, "disabled (host shell)".into())
+            } else {
+                (false, "disabled (CHAMP_REQUIRE_OS_ISOLATION=0)".into())
+            }
+        }
         OsIsolationMode::Required => match probe_bwrap_runtime_sandbox() {
             Ok(ver) => (true, format!("active ({ver}, required)")),
             Err(reason) => (false, format!("unavailable (required): {reason}")),
@@ -566,6 +597,16 @@ pub fn sandbox_status() -> (bool, String) {
                 (false, "host shell (bubblewrap unavailable)".into())
             }
         }
+    }
+}
+
+/// Compact badge for the TUI status bar: `(is_sandboxed, short_label)`.
+pub fn sandbox_badge() -> (bool, &'static str) {
+    let (active, _) = sandbox_status();
+    if active {
+        (true, "sandbox")
+    } else {
+        (false, "host")
     }
 }
 

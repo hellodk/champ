@@ -138,15 +138,35 @@ pub fn build_tool_preview(workspace: &Path, name: &str, args: &Value) -> Option<
 }
 
 fn shell_isolation_preview() -> (Option<String>, Option<bool>, Option<String>) {
-    if !super::jobs::os_isolation_required() {
-        return (None, None, None);
-    }
     let allow_net = std::env::var("CHAMP_ISOLATION_ALLOW_NETWORK")
         .ok()
         .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
-    match super::jobs::probe_bwrap_isolation() {
-        Ok(ver) => (Some(format!("os ({ver})")), Some(!allow_net), None),
-        Err(reason) => (Some("unavailable (fail-closed)".into()), None, Some(reason)),
+    match super::jobs::os_isolation_mode() {
+        super::jobs::OsIsolationMode::Required => match super::jobs::probe_bwrap_isolation() {
+            Ok(ver) => (
+                Some(format!("sandbox ({ver}, required)")),
+                Some(!allow_net),
+                None,
+            ),
+            Err(reason) => (
+                Some("unavailable (fail-closed)".into()),
+                None,
+                Some(reason),
+            ),
+        },
+        super::jobs::OsIsolationMode::Disabled => (
+            Some("host shell (sandbox off)".into()),
+            Some(false),
+            None,
+        ),
+        super::jobs::OsIsolationMode::Auto => {
+            let (active, label) = super::jobs::sandbox_status();
+            if active {
+                (Some(format!("sandbox — {label}")), Some(!allow_net), None)
+            } else {
+                (Some(format!("host shell — {label}")), Some(false), None)
+            }
+        }
     }
 }
 

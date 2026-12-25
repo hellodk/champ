@@ -1157,6 +1157,71 @@ async fn grouped_model_picker_health_badges_blinking_cursor_hover_and_drag_selec
         st.copy_toast.is_some(),
         "expected copy toast after drag-select"
     );
+    let sel = st
+        .text_selection
+        .expect("selection should remain highlighted after mouse release");
+    assert!(!sel.dragging, "dragging should be false after mouse release");
+    assert_eq!(sel.start, (row1_rect.x + 2, row1_rect.y));
+    assert_eq!(sel.end, (row1_rect.x + 18, row1_rect.y));
+
+    // Plain left-click clears the retained selection
+    st.handle_mouse(
+        MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: row1_rect.x + 2,
+            row: row1_rect.y,
+            modifiers: KeyModifiers::NONE,
+        },
+        &tx,
+        &abort,
+    );
+    st.handle_mouse(
+        MouseEvent {
+            kind: MouseEventKind::Up(MouseButton::Left),
+            column: row1_rect.x + 2,
+            row: row1_rect.y,
+            modifiers: KeyModifiers::NONE,
+        },
+        &tx,
+        &abort,
+    );
+    assert!(
+        st.text_selection.is_none(),
+        "plain click should clear retained selection"
+    );
+
+    // Fast drag (Down + Up without intermediate Drag event) still selects and keeps highlight
+    st.copy_toast = None;
+    st.handle_mouse(
+        MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: row1_rect.x + 2,
+            row: row1_rect.y,
+            modifiers: KeyModifiers::NONE,
+        },
+        &tx,
+        &abort,
+    );
+    st.handle_mouse(
+        MouseEvent {
+            kind: MouseEventKind::Up(MouseButton::Left),
+            column: row1_rect.x + 18,
+            row: row1_rect.y,
+            modifiers: KeyModifiers::NONE,
+        },
+        &tx,
+        &abort,
+    );
+    let fast_sel = st
+        .text_selection
+        .expect("fast drag should retain selection after release");
+    assert!(!fast_sel.dragging);
+    assert_eq!(fast_sel.start, (row1_rect.x + 2, row1_rect.y));
+    assert_eq!(fast_sel.end, (row1_rect.x + 18, row1_rect.y));
+    assert!(
+        st.copy_toast.is_some(),
+        "expected copy toast after fast drag"
+    );
 
     // 3 & 4. Option A grouped ModelPicker + live endpoint health badges + hide raw endpoint_id
     st.model_infos = vec![

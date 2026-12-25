@@ -413,12 +413,27 @@ fn draw_ui_inner(f: &mut Frame, state: &mut TuiState) {
                 Constraint::Length(1),
             ])
             .split(inner);
-        let opts_line = if pq.options.is_empty() {
-            String::new()
-        } else {
-            format!("\nOptions: {}", pq.options.join(", "))
-        };
-        let q_body = Paragraph::new(format!("{}{opts_line}", pq.question))
+        let mut q_lines = vec![Line::from(Span::styled(
+            pq.question.clone(),
+            Style::default().fg(t.fg()).add_modifier(Modifier::BOLD),
+        ))];
+        if !pq.options.is_empty() {
+            let mut spans = vec![Span::styled("Options: ", Style::default().fg(t.muted()))];
+            for (idx, opt) in pq.options.iter().enumerate() {
+                if idx > 0 {
+                    spans.push(Span::styled("  ", Style::default().fg(t.muted())));
+                }
+                spans.push(Span::styled(
+                    format!(" {} ", opt),
+                    Style::default()
+                        .fg(t.accent())
+                        .bg(t.elevated_bg())
+                        .add_modifier(Modifier::BOLD),
+                ));
+            }
+            q_lines.push(Line::from(spans));
+        }
+        let q_body = Paragraph::new(q_lines)
             .style(modal_surface_style(t))
             .wrap(Wrap { trim: false });
         f.render_widget(q_body, q_chunks[0]);
@@ -431,7 +446,13 @@ fn draw_ui_inner(f: &mut Frame, state: &mut TuiState) {
         } else {
             ans_disp_w.saturating_sub(qw.saturating_sub(1))
         };
-        let ans_para = Paragraph::new(format!("Answer: {}", pq.answer))
+        let ans_para = Paragraph::new(Line::from(vec![
+            Span::styled(
+                "Answer: ",
+                Style::default().fg(t.accent()).add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(pq.answer.clone(), Style::default().fg(t.fg())),
+        ]))
             .style(modal_surface_style(t))
             .scroll((0, ans_h_scroll as u16));
         f.render_widget(ans_para, q_chunks[1]);
