@@ -34,38 +34,6 @@ fn resolve_session_delete_confirmation(
     }
 }
 
-fn extract_selected_text(lines: &[String], start: (u16, u16), end: (u16, u16)) -> String {
-    let (s, e) = if (start.1, start.0) <= (end.1, end.0) {
-        (start, end)
-    } else {
-        (end, start)
-    };
-    let mut out = Vec::new();
-    for y in s.1..=e.1 {
-        let Some(line) = lines.get(y as usize) else {
-            continue;
-        };
-        let chars: Vec<char> = line.chars().collect();
-        if chars.is_empty() {
-            out.push(String::new());
-            continue;
-        }
-        let x0 = if y == s.1 { (s.0 as usize).min(chars.len()) } else { 0 };
-        let x1 = if y == e.1 {
-            (e.0 as usize).saturating_add(1).min(chars.len())
-        } else {
-            chars.len()
-        };
-        if x0 < x1 {
-            let slice: String = chars[x0..x1].iter().collect();
-            out.push(slice.trim_end().to_string());
-        } else {
-            out.push(String::new());
-        }
-    }
-    out.join("\n").trim().to_string()
-}
-
 pub const ACTION_PALETTE_ITEMS: &[(&str, &str)] = &[
     ("model", "Switch Model (/model)"),
     ("onboard", "Onboard New Endpoint (/onboard)"),
@@ -627,7 +595,11 @@ impl TuiState {
                 let sel = self.text_selection.take();
                 if let Some(s) = sel {
                     if s.start != (c, r) && s.start != s.end {
-                        let text = extract_selected_text(&self.last_frame_lines, s.start, (c, r));
+                        let text = super::cell_text::extract_selected_text(
+                            &self.last_frame_cells,
+                            s.start,
+                            (c, r),
+                        );
                         if !text.is_empty() {
                             let _ = super::clipboard::copy_osc52(&text);
                             self.copy_toast = Some((

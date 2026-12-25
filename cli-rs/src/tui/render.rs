@@ -51,21 +51,6 @@ fn health_style(t: super::state::TuiTheme, status: &EndpointHealthStatus) -> Sty
     }
 }
 
-fn snapshot_buffer_lines(buf: &ratatui::buffer::Buffer) -> Vec<String> {
-    let area = buf.area;
-    let mut lines = Vec::with_capacity(area.height as usize);
-    for y in area.y..area.bottom() {
-        let mut row = String::with_capacity(area.width as usize);
-        for x in area.x..area.right() {
-            if let Some(cell) = buf.cell((x, y)) {
-                row.push_str(cell.symbol());
-            }
-        }
-        lines.push(row);
-    }
-    lines
-}
-
 fn apply_selection_highlight(buf: &mut ratatui::buffer::Buffer, start: (u16, u16), end: (u16, u16)) {
     let (s, e) = if (start.1, start.0) <= (end.1, end.0) {
         (start, end)
@@ -494,7 +479,7 @@ fn draw_ui_inner(f: &mut Frame, state: &mut TuiState) {
     draw_overlay_modal(f, state, compact, area);
 
     // Snapshot rendered cells for drag-to-copy text selection
-    state.last_frame_lines = snapshot_buffer_lines(f.buffer_mut());
+    state.last_frame_cells = super::cell_text::FrameCellSnapshot::snapshot_buffer(f.buffer_mut());
 
     // Highlight active mouse text selection
     if let Some(sel) = state.text_selection {
