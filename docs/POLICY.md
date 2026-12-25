@@ -67,9 +67,9 @@ inherit the caller's profile.
 ```
 
 `scope` is assigned from the layer that loaded the file. `kind` is one of
-`tool`, `shell`, `path`, `mcp`, or `subagent`. `target` is an exact name or a
-glob using `*` and `?`. Invalid entries are rejected; strict layers fail the
-run.
+`tool`, `shell`, `path`, `mcp`, `subagent`, `network`, or `plugin`. `target`
+is an exact name or a glob using `*` and `?`. Invalid entries are rejected;
+strict layers fail the run.
 
 ## Diagnostics
 

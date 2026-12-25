@@ -12,11 +12,11 @@ Run this checklist against a real terminal before releasing native CLI/TUI chang
   - [ ] Plan (`/plan`)
   - [ ] Details (`/details`)
   - [ ] Jobs (`/jobs` / `Ctrl+J`)
-  - [ ] Doctor (`/doctor` / `F12`)
-  - [ ] Audit (`F9`)
+  - [ ] Doctor (`/doctor` / `?` then Doctor; `F12` optional alias smoke test)
+  - [ ] Audit (`/audit`; `F9` optional alias smoke test)
   - [ ] Logs (`/logs`)
-  - [ ] Policy (`F10`)
-  - [ ] Routing Explain (`F8`)
+  - [ ] Policy (`/policy`; `F10` optional alias smoke test)
+  - [ ] Routing Explain (`/routing`; `F8` optional alias smoke test)
   - [ ] Onboarding (`/onboard`)
   - [ ] Endpoints (`/endpoints`) — List, Edit, Confirm Delete
   - [ ] Action Palette (`Ctrl+P`)
@@ -24,6 +24,9 @@ Run this checklist against a real terminal before releasing native CLI/TUI chang
   - [ ] Autocomplete popup (type `/`)
   - [ ] Approval Required modal & Pending Question modal
   - [ ] Expanded Tool details modal (`Ctrl+E`)
+- [ ] Verify primary keyboard controls: `Ctrl+P` action palette, `Ctrl+B` rail,
+  `Ctrl+T` theme, `Ctrl+J` jobs, `Ctrl+E` tool details, `?` help, and
+  `Shift+Tab` permission mode. F-key bindings are optional alias smoke tests only.
 - [ ] Toggle to **Dark** theme (`Ctrl+T` or `/theme dark`) and spot-check the same modals.
 
 ## 2. FIFO Prompt Queueing (#483)

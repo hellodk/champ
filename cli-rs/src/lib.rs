@@ -37,7 +37,6 @@ pub mod session;
 pub mod session_log;
 pub mod setup_cmd;
 pub mod skills;
-pub mod smart_router;
 pub mod storage;
 pub mod team_cmd;
 pub mod team_runner;
@@ -141,6 +140,19 @@ Note: native Rust binary (no Node at runtime). `champ update` installs signed re
 binaries from GitHub. Legacy TypeScript / Ink CLI: run `champ-ts` directly (`CHAMP_USE_TS_CLI`
 no longer re-execs from `champ`).
 "#;
+
+#[cfg(test)]
+mod docs_contract_tests {
+    #[test]
+    fn architecture_does_not_describe_dist_cli_as_the_headless_runtime() {
+        let architecture = include_str!("../../docs/ARCHITECTURE.md");
+        assert!(
+            !architecture.contains("Headless CLI (src/cli.ts")
+                && !architecture.contains("standalone CLI (`dist/cli.js`)"),
+            "Rust is the headless CLI runtime; dist/cli.js is a legacy extension-development artifact"
+        );
+    }
+}
 
 pub fn version_string() -> String {
     // Prefer build-time version env, else fallback.

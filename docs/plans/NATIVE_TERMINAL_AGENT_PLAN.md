@@ -329,7 +329,7 @@ gantt
     section P0
     WS-1 Permissions     :w1, 2026-12-22, 14d
     WS-2 Tool cards      :w2, 2026-12-22, 18d
-    WS-4 Setup           :w4, 2026-01-05, 14d
+    WS-4 Setup           :w4, 2026-12-25, 14d
     WS-3 Sessions/P0     :w3, 2026-01-12, 28d
     WS-7 Windows release :w7, 2026-01-15, 21d
     section P1

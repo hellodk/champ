@@ -96,9 +96,10 @@ jobs:
             CI_SCOPE_USE_GITHUB_OUTPUT=true node scripts/ci-resolve-ts-ci-scope.mjs
           fi
 
-          # Routine validation is Linux + Windows only. macOS runs in macos-validation
-          # only when explicitly requested via the ci:full-platform label or manual dispatch.
-          echo 'matrix_os=["ubuntu-latest","windows-latest"]' >> "$GITHUB_OUTPUT"
+          # Supported platforms: Linux (x86_64/ubuntu-latest) + macOS ARM64 (macos-latest).
+          # Routine validation runs on Linux; macOS runs in macos-validation when
+          # explicitly requested via the ci:full-platform label or manual dispatch.
+          echo 'matrix_os=["ubuntu-latest"]' >> "$GITHUB_OUTPUT"
 
           full_platform=false
           if [[ "${{ github.event_name }}" == "pull_request" ]]; then
@@ -149,18 +150,6 @@ jobs:
       - run: pnpm run build:webview
       - run: pnpm run test:unit
 
-  unit-tests-windows:
-    name: Unit Tests (windows-latest)
-    needs: changes
-    if: needs.changes.outputs.ts_matrix == 'true' || needs.changes.outputs.rust == 'true'
-    runs-on: windows-latest
-    timeout-minutes: 15
-    steps:
-      - uses: actions/checkout@v7
-      - uses: ./.github/actions/setup-node-pnpm
-      - run: pnpm run build:webview
-      - run: pnpm run test:unit
-
   integration-tests:
     name: Integration Tests (ubuntu-latest)
     needs: changes
@@ -178,36 +167,19 @@ jobs:
         run: cargo build --release --manifest-path cli-rs/Cargo.toml --features tui
       - run: pnpm run test:integration
 
-  integration-tests-windows:
-    name: Integration Tests (windows-latest)
-    needs: changes
-    if: needs.changes.outputs.ts_matrix == 'true'
-    runs-on: windows-latest
-    timeout-minutes: 15
-    steps:
-      - uses: actions/checkout@v7
-      - uses: ./.github/actions/setup-node-pnpm
-      - run: pnpm run test:integration
-
   integration-status:
     name: Integration Tests
     needs: [changes, integration-tests]
     if: always() && !cancelled()
     runs-on: ubuntu-latest
-    timeout-minutes: 25
+    timeout-minutes: 10
     steps:
-      - uses: actions/checkout@v7
-      - name: Check Integration results (skip Windows if queued > 3m)
-        env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      - name: Check Integration results
         run: |
           result="${{ needs['integration-tests'].result }}"
           if [[ "$result" != "success" && "$result" != "skipped" ]]; then
             echo "Integration Tests (ubuntu-latest) failed (result=${result})"
             exit 1
-          fi
-          if [[ "${{ needs.changes.outputs.ts_matrix }}" == "true" ]]; then
-            node scripts/ci-wait-or-skip-job.mjs --job "Integration Tests (windows-latest)" --max-queue-secs 180
           fi
 
   e2e-tests:
@@ -221,19 +193,8 @@ jobs:
       - uses: ./.github/actions/setup-node-pnpm
       - run: pnpm run test:e2e
 
-  e2e-tests-windows:
-    name: E2E Tests (windows-latest)
-    needs: changes
-    if: needs.changes.outputs.ts_matrix == 'true'
-    runs-on: windows-latest
-    timeout-minutes: 20
-    steps:
-      - uses: actions/checkout@v7
-      - uses: ./.github/actions/setup-node-pnpm
-      - run: pnpm run test:e2e
-
   # Branch protection requires the "E2E Tests" context. Fails if Ubuntu fails;
-  # waits for Windows/macOS unless a runner/device is queued > 3 minutes (skipped).
+  # waits for macOS ARM64 when full_platform is enabled (skips if queued > 3m).
   e2e-status:
     name: E2E Tests
     needs: [changes, e2e-tests]
@@ -250,9 +211,6 @@ jobs:
           if [[ "$result" != "success" && "$result" != "skipped" ]]; then
             echo "E2E Tests (ubuntu-latest) failed (result=${result})"
             exit 1
-          fi
-          if [[ "${{ needs.changes.outputs.ts_matrix }}" == "true" ]]; then
-            node scripts/ci-wait-or-skip-job.mjs --job "E2E Tests (windows-latest)" --max-queue-secs 180
           fi
           if [[ "${{ needs.changes.outputs.ts_matrix }}" == "true" && "${{ needs.changes.outputs.full_platform }}" == "true" ]]; then
             node scripts/ci-wait-or-skip-job.mjs --job "macOS validation" --max-queue-secs 180
@@ -310,23 +268,6 @@ jobs:
           unzip -l /tmp/champ-ci-verify.vsix | grep -q extension/bin/champ-x86_64-unknown-linux-gnu
           rm -f /tmp/champ-ci-verify.vsix
 
-  rust-cli-tests-windows:
-    name: Rust CLI (windows-latest)
-    needs: changes
-    if: needs.changes.outputs.rust == 'true'
-    runs-on: windows-latest
-    timeout-minutes: 20
-    steps:
-      - uses: actions/checkout@v7
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
-        with:
-          workspaces: cli-rs
-      - name: Run cli-rs unit tests
-        env:
-          RUSTFLAGS: "-D warnings"
-        run: cargo test --manifest-path cli-rs/Cargo.toml -- --test-threads=1
-
   rust-cli-status:
     name: Rust CLI
     needs: [changes, rust-cli-tests]
@@ -343,9 +284,6 @@ jobs:
           if [[ "$result" != "success" && "$result" != "skipped" ]]; then
             echo "Rust CLI (ubuntu-latest) failed (result=${result})"
             exit 1
-          fi
-          if [[ "${{ needs.changes.outputs.rust }}" == "true" ]]; then
-            node scripts/ci-wait-or-skip-job.mjs --job "Rust CLI (windows-latest)" --max-queue-secs 180
           fi
           if [[ "${{ needs.changes.outputs.rust }}" == "true" && "${{ needs.changes.outputs.full_platform }}" == "true" ]]; then
             node scripts/ci-wait-or-skip-job.mjs --job "macOS validation" --max-queue-secs 180
@@ -404,9 +342,6 @@ jobs:
           run_unit=false
           if [[ "${{ needs.changes.outputs.ts_matrix }}" == "true" || "${{ needs.changes.outputs.rust }}" == "true" ]]; then
             run_unit=true
-          fi
-          if [[ "$run_unit" == "true" ]]; then
-            node scripts/ci-wait-or-skip-job.mjs --job "Unit Tests (windows-latest)" --max-queue-secs 180
           fi
           if [[ "$run_unit" == "true" && "${{ needs.changes.outputs.full_platform }}" == "true" ]]; then
             node scripts/ci-wait-or-skip-job.mjs --job "macOS validation" --max-queue-secs 180

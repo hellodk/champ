@@ -238,6 +238,16 @@ impl TuiState {
     }
 
     pub fn cycle_permission_mode(&mut self, cmd_tx: &mpsc::Sender<WorkerCmd>) {
+        if let Some(reason) = self.mode_locked_reason.as_deref() {
+            self.push_item(
+                TranscriptKind::System,
+                format!(
+                    "Mode locked by {reason}: {}.",
+                    self.effective_permission_profile
+                ),
+            );
+            return;
+        }
         if self.busy {
             self.push_item(
                 TranscriptKind::System,
@@ -247,6 +257,7 @@ impl TuiState {
         }
         let next = self.cycle_mode_labels();
         self.mode_label = next.clone();
+        self.effective_permission_profile = next.clone();
         self.session_always_approve = false;
         self.session_allowed_tools.clear();
         let (read_only, auto_approve) = match next.as_str() {
@@ -562,11 +573,13 @@ impl TuiState {
         match mouse.kind {
             MouseEventKind::ScrollUp => {
                 if !self.scroll_active_modal(-1) {
+                    self.text_selection = None;
                     self.scroll_up(3);
                 }
             }
             MouseEventKind::ScrollDown => {
                 if !self.scroll_active_modal(1) {
+                    self.text_selection = None;
                     self.scroll_down(3);
                 }
             }
@@ -599,16 +612,30 @@ impl TuiState {
                 let (c, r) = (mouse.column, mouse.row);
                 let sel = self.text_selection.take();
                 if let Some(s) = sel {
-                    if s.start != (c, r) && s.start != s.end {
+                    if s.start != (c, r) || s.start != s.end {
+                        let end = if s.start != (c, r) { (c, r) } else { s.end };
                         let text = super::cell_text::extract_selected_text(
                             &self.last_frame_cells,
                             s.start,
-                            (c, r),
+                            end,
                         );
+                        self.text_selection = Some(TextSelection {
+                            start: s.start,
+                            end,
+                            dragging: false,
+                        });
                         if !text.is_empty() {
-                            let _ = super::clipboard::copy_osc52(&text);
-                            self.copy_toast =
-                                Some((format!("Copied {} chars", text.chars().count()), self.tick));
+                            match super::clipboard::copy_to_clipboard(&text) {
+                                Ok(_) => {
+                                    self.copy_toast = Some((
+                                        format!("Copied {} chars", text.chars().count()),
+                                        self.tick,
+                                    ));
+                                }
+                                Err(_) => {
+                                    self.copy_toast = Some(("Copy failed".into(), self.tick));
+                                }
+                            }
                         }
                         return;
                     }
@@ -646,6 +673,16 @@ impl TuiState {
             && self.modal == OverlayModal::None
         {
             self.show_keybindings = !self.show_keybindings;
+            return;
+        }
+        if key.code == KeyCode::Esc
+            && self.modal == OverlayModal::None
+            && self.pending_approval.is_none()
+            && self.pending_question.is_none()
+            && self.expanded_tool.is_none()
+            && self.text_selection.is_some()
+        {
+            self.text_selection = None;
             return;
         }
         if key.code == KeyCode::Esc
@@ -867,7 +904,25 @@ impl TuiState {
         if let Some(idx) = self.expanded_tool {
             match key.code {
                 KeyCode::Esc => {
-                    self.expanded_tool = None;
+                    if self.expanded_delegated_agent.is_some() {
+                        self.expanded_delegated_agent = None;
+                    } else {
+                        self.expanded_tool = None;
+                    }
+                    return;
+                }
+                KeyCode::Char('d') | KeyCode::Char('D') if is_plain_char(key) => {
+                    let parent_id = self
+                        .tool_id_map
+                        .iter()
+                        .find_map(|(id, tool_idx)| (*tool_idx == idx).then(|| id.clone()));
+                    if let Some(parent_id) =
+                        parent_id.filter(|id| self.delegated_agents.contains_key(id))
+                    {
+                        self.expanded_delegated_agent =
+                            (self.expanded_delegated_agent.as_deref() != Some(&parent_id))
+                                .then_some(parent_id);
+                    }
                     return;
                 }
                 KeyCode::Left | KeyCode::Up => {
@@ -886,11 +941,10 @@ impl TuiState {
                 | KeyCode::Char('C')
                     if is_plain_char(key) =>
                 {
-                    let text = if let Some(rec) = self.tool_records.get_mut(idx) {
-                        Some(rec.expanded_output())
-                    } else {
-                        None
-                    };
+                    let text = self
+                        .tool_records
+                        .get_mut(idx)
+                        .map(|rec| rec.expanded_output());
                     if let Some(text) = text {
                         let _ = super::clipboard::copy_osc52(&text);
                         self.push_item(
@@ -960,6 +1014,10 @@ impl TuiState {
                     self.scroll_down(1);
                     return;
                 }
+                KeyCode::Home => {
+                    self.jump_to_top();
+                    return;
+                }
                 KeyCode::End => {
                     self.jump_to_bottom();
                     return;
@@ -997,13 +1055,13 @@ impl TuiState {
                 self.apply_selected_autocomplete();
             }
             KeyCode::PageUp => {
-                self.scroll_up(6);
+                self.scroll_up(self.page_scroll_step());
             }
             KeyCode::PageDown => {
-                self.scroll_down(6);
+                self.scroll_down(self.page_scroll_step());
             }
             KeyCode::Up => {
-                if ac_len > 0 {
+                if ac_len > 0 && self.history_index.is_none() {
                     self.autocomplete_cursor = self.autocomplete_cursor.saturating_sub(1);
                 } else if let Some(new_pos) =
                     move_cursor_vertical(&self.input, self.cursor_pos, true)
@@ -1026,7 +1084,7 @@ impl TuiState {
                 }
             }
             KeyCode::Down => {
-                if ac_len > 0 {
+                if ac_len > 0 && self.history_index.is_none() {
                     if self.autocomplete_cursor + 1 < ac_len {
                         self.autocomplete_cursor += 1;
                     }
@@ -1100,9 +1158,13 @@ impl TuiState {
                 self.clamp_autocomplete_cursor();
             }
             KeyCode::Home => {
-                let (line_start, _) = current_line_bounds(&self.input, self.cursor_pos);
-                self.cursor_pos = line_start;
-                self.clamp_autocomplete_cursor();
+                if self.input.is_empty() {
+                    self.jump_to_top();
+                } else {
+                    let (line_start, _) = current_line_bounds(&self.input, self.cursor_pos);
+                    self.cursor_pos = line_start;
+                    self.clamp_autocomplete_cursor();
+                }
             }
             KeyCode::End => {
                 if self.input.is_empty() && self.scroll_from_bottom > 0 {
@@ -2024,6 +2086,50 @@ impl TuiState {
             self.set_mouse_capture(false);
             return;
         }
+        if trimmed == "/sandbox" || trimmed == "/sandbox status" {
+            let (active, label) = crate::agent::jobs::sandbox_status();
+            let badge = if active { "sandbox" } else { "host" };
+            self.push_item(
+                TranscriptKind::System,
+                format!("Shell mode: {badge} — {label}. Usage: /sandbox on|off|auto|reset"),
+            );
+            return;
+        }
+        if let Some(arg) = trimmed.strip_prefix("/sandbox ").map(str::trim) {
+            let mode = match arg.to_ascii_lowercase().as_str() {
+                "on" | "require" | "required" => {
+                    Some(crate::agent::jobs::OsIsolationMode::Required)
+                }
+                "off" | "host" | "disable" | "disabled" => {
+                    Some(crate::agent::jobs::OsIsolationMode::Disabled)
+                }
+                "auto" => Some(crate::agent::jobs::OsIsolationMode::Auto),
+                "reset" => {
+                    crate::agent::jobs::set_os_isolation_override(None);
+                    let (_, label) = crate::agent::jobs::sandbox_status();
+                    self.push_item(
+                        TranscriptKind::System,
+                        format!("Sandbox override cleared (using env): {label}"),
+                    );
+                    return;
+                }
+                _ => {
+                    self.push_item(
+                        TranscriptKind::System,
+                        "Usage: /sandbox [status|on|off|auto|reset]",
+                    );
+                    return;
+                }
+            };
+            crate::agent::jobs::set_os_isolation_override(mode);
+            let (active, label) = crate::agent::jobs::sandbox_status();
+            let badge = if active { "sandbox" } else { "host" };
+            self.push_item(
+                TranscriptKind::System,
+                format!("Shell mode set to {badge} — {label}"),
+            );
+            return;
+        }
         if trimmed == "/copy" {
             if let Some(text) =
                 super::clipboard::last_assistant_text(&self.transcript).map(str::to_string)
@@ -2169,6 +2275,7 @@ impl TuiState {
                     }
                     self.push_user_prompt(trimmed.to_string(), None);
                     self.busy = true;
+                    self.invalidate_transcript_layout();
                     self.streaming_buf.clear();
                     abort_flag.store(false, Ordering::SeqCst);
                     let _ = cmd_tx.send(WorkerCmd::Shell(shell_cmd.to_string()));
@@ -2252,6 +2359,7 @@ impl TuiState {
         }
         self.push_user_prompt(trimmed.to_string(), None);
         self.busy = true;
+        self.invalidate_transcript_layout();
         self.streaming_buf.clear();
         abort_flag.store(false, Ordering::SeqCst);
         let _ = cmd_tx.send(WorkerCmd::Prompt(trimmed.to_string()));
@@ -2303,5 +2411,44 @@ mod session_identity_tests {
         ));
         assert!(!row.path.exists());
         let _ = fs::remove_dir_all(workspace);
+    }
+}
+
+#[cfg(test)]
+mod permission_mode_lock_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn startup_locked_profile_cannot_be_changed_by_shift_tab() {
+        let workspace =
+            std::env::temp_dir().join(format!("champ-tui-mode-lock-{}", std::process::id()));
+        let endpoint = crate::agent::llm::LlmEndpoint {
+            id: "mode-lock-test".into(),
+            name: "mode-lock-test".into(),
+            kind: crate::agent::providers::ProviderKind::Ollama,
+            base_url: "http://127.0.0.1:9".into(),
+            model: "test".into(),
+            api_key: None,
+            capabilities: crate::agent::providers::detect_capabilities(
+                crate::agent::providers::ProviderKind::Ollama,
+                "test",
+                None,
+            ),
+        };
+        let ctx = crate::agent::AgentRuntimeContext::new(&workspace, endpoint, false, true).await;
+        let mut state = TuiState::new(&workspace, &ctx, TuiTheme::Dark);
+        state.effective_permission_profile = "autonomous".into();
+        state.mode_label = "autonomous".into();
+        state.mode_locked_reason = Some("--yes".into());
+
+        let (tx, rx) = mpsc::channel();
+        state.cycle_permission_mode(&tx);
+
+        assert_eq!(state.mode_label, "autonomous");
+        assert!(rx.try_recv().is_err());
+        assert!(state
+            .transcript
+            .last()
+            .is_some_and(|item| item.text.contains("Mode locked by --yes: autonomous.")));
     }
 }

@@ -25,7 +25,7 @@ use std::time::Instant;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use super::tool_preview::{build_tool_preview, request_tool_approval, ApprovalRequest};
+use super::tool_preview::{build_tool_preview_with_owns, request_tool_approval, ApprovalRequest};
 use super::tools;
 use super::turn_state::ToolCallStatus;
 use crate::audit_log;
@@ -389,6 +389,7 @@ pub struct ToolInvocation<'a> {
     pub output_budget: Option<usize>,
     pub cancel: Option<CancelHandle>,
     pub pending_approvals: &'a PendingApprovalTracker,
+    pub allowed_write_paths: Option<&'a [String]>,
 }
 
 /// Terminal outcome produced by [`run_tool_lifecycle`].
@@ -664,7 +665,12 @@ where
             };
         }
 
-        let preview = build_tool_preview(inv.workspace, inv.tool_name, &effective_args);
+        let preview = build_tool_preview_with_owns(
+            inv.workspace,
+            inv.tool_name,
+            &effective_args,
+            inv.allowed_write_paths,
+        );
         let cacheable = is_session_cacheable_ask(
             &layers,
             Some(inv.workspace),
@@ -1010,6 +1016,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
     async fn table_driven_lifecycle_enforces_auth_hooks_output_and_audit_across_all_classes() {
         let _env_guard = crate::security::TEST_ENV_LOCK
             .lock()
@@ -1088,6 +1095,7 @@ mod tests {
                     output_budget: Some(300),
                     cancel: None,
                     pending_approvals: &tracker,
+                    allowed_write_paths: None,
                 },
                 Ok(()),
                 None,
@@ -1183,6 +1191,7 @@ mod tests {
                 output_budget: Some(4000),
                 cancel: None,
                 pending_approvals: &tracker,
+                    allowed_write_paths: None,
             },
             Ok(()),
             None,
@@ -1204,6 +1213,7 @@ mod tests {
                 output_budget: Some(4000),
                 cancel: None,
                 pending_approvals: &tracker,
+                    allowed_write_paths: None,
             },
             Ok(()),
             None,
@@ -1232,6 +1242,7 @@ mod tests {
                 output_budget: Some(4000),
                 cancel: None,
                 pending_approvals: &tracker,
+                    allowed_write_paths: None,
             },
             Ok(()),
             None,
@@ -1253,6 +1264,7 @@ mod tests {
                 output_budget: Some(4000),
                 cancel: None,
                 pending_approvals: &tracker,
+                    allowed_write_paths: None,
             },
             Ok(()),
             None,
@@ -1311,6 +1323,7 @@ mod tests {
                 output_budget: Some(4000),
                 cancel: None,
                 pending_approvals: &tracker,
+                    allowed_write_paths: None,
             },
             Ok(()),
             Some(&mut deny_cb),
@@ -1345,6 +1358,7 @@ mod tests {
                 output_budget: Some(4000),
                 cancel: Some(cancel_prompt),
                 pending_approvals: &tracker,
+                    allowed_write_paths: None,
             },
             Ok(()),
             Some(&mut cancel_cb),
@@ -1371,6 +1385,7 @@ mod tests {
                 output_budget: Some(4000),
                 cancel: None,
                 pending_approvals: &tracker,
+                    allowed_write_paths: None,
             },
             Ok(()),
             None,
@@ -1399,6 +1414,7 @@ mod tests {
                 output_budget: Some(4000),
                 cancel: Some(pre_cancel),
                 pending_approvals: &tracker,
+                    allowed_write_paths: None,
             },
             Ok(()),
             None,

@@ -1,4 +1,5 @@
 //! Security regression and adversarial test suite for the Rust runtime.
+#![allow(clippy::await_holding_lock)]
 
 use std::fs;
 use std::path::PathBuf;

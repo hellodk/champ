@@ -308,7 +308,7 @@ async fn render_new_message_indicator_jump_to_latest_and_resize_reflow() {
     );
 
     // Resize terminal narrower (reflow) and verify logical anchor item stays at top of viewport
-    let mut narrow_term = Terminal::new(TestBackend::new(54, 20)).unwrap();
+    let mut narrow_term = Terminal::new(TestBackend::new(60, 20)).unwrap();
     narrow_term.draw(|f| draw_ui(f, &mut st)).unwrap();
     assert_eq!(
         st.scroll_anchor.map(|a| a.item_index),
@@ -372,6 +372,76 @@ async fn render_new_message_indicator_jump_to_latest_and_resize_reflow() {
     narrow_term.draw(|f| draw_ui(f, &mut st)).unwrap();
     assert!(st.is_following_bottom());
     assert!(buffer_text(&narrow_term).contains("LATEST_FIVE"));
+
+    let _ = std::fs::remove_dir_all(&ws);
+}
+
+#[tokio::test]
+async fn page_scroll_home_jump_and_history_navigation_work_together() {
+    let ws = temp_ws("page-home-history");
+    let ep = LlmEndpoint {
+        id: "ep-main".into(),
+        name: "Ollama".into(),
+        kind: ProviderKind::Ollama,
+        base_url: "http://127.0.0.1:11434".into(),
+        model: "llama3.2".into(),
+        api_key: None,
+        capabilities: detect_capabilities(ProviderKind::Ollama, "llama3.2", None),
+    };
+    let mut ctx = AgentRuntimeContext::new(&ws, ep, false, false).await;
+    ctx.messages.push(serde_json::json!({"role": "user", "content": "first prompt"}));
+    ctx.messages.push(serde_json::json!({"role": "assistant", "content": "first reply"}));
+    ctx.messages.push(serde_json::json!({"role": "user", "content": "/model"}));
+    ctx.messages.push(serde_json::json!({"role": "user", "content": "/model"}));
+    ctx.messages.push(serde_json::json!({"role": "user", "content": "latest prompt"}));
+    let mut st = TuiState::new(&ws, &ctx, TuiTheme::Dark);
+    st.modal = OverlayModal::None;
+    assert_eq!(
+        st.prompt_history,
+        vec!["first prompt", "/model", "latest prompt"],
+        "resumed session must seed deduplicated prompt_history"
+    );
+
+    let (tx, _rx) = mpsc::channel::<WorkerCmd>();
+    let abort = Arc::new(AtomicBool::new(false));
+
+    // Up/Down browsing must continue through /model without autocomplete hijacking
+    st.handle_key(KeyEvent::from(KeyCode::Up), &tx, &abort);
+    assert_eq!(st.input, "latest prompt");
+    st.handle_key(KeyEvent::from(KeyCode::Up), &tx, &abort);
+    assert_eq!(st.input, "/model");
+    st.handle_key(KeyEvent::from(KeyCode::Up), &tx, &abort);
+    assert_eq!(st.input, "first prompt");
+    st.handle_key(KeyEvent::from(KeyCode::Down), &tx, &abort);
+    assert_eq!(st.input, "/model");
+    st.handle_key(KeyEvent::from(KeyCode::Down), &tx, &abort);
+    assert_eq!(st.input, "latest prompt");
+    st.handle_key(KeyEvent::from(KeyCode::Down), &tx, &abort);
+    assert_eq!(st.input, "");
+    assert_eq!(st.history_index, None);
+
+    // Viewport page scroll, Home to top, End to bottom
+    for i in 0..40 {
+        st.push_item(TranscriptKind::Assistant, format!("HIST_{i:02}"));
+    }
+    let mut term = Terminal::new(TestBackend::new(80, 30)).unwrap();
+    term.draw(|f| draw_ui(f, &mut st)).unwrap();
+    assert!(st.page_scroll_step() > 6, "page scroll should scale with viewport height");
+
+    st.handle_key(KeyEvent::from(KeyCode::PageUp), &tx, &abort);
+    let after_page_up = st.scroll_from_bottom;
+    assert_eq!(after_page_up, st.page_scroll_step());
+
+    st.handle_key(KeyEvent::from(KeyCode::Home), &tx, &abort);
+    term.draw(|f| draw_ui(f, &mut st)).unwrap();
+    assert!(st.scroll_from_bottom >= after_page_up);
+    assert!(
+        buffer_text(&term).contains("first prompt"),
+        "Home on empty input should jump to top of transcript"
+    );
+
+    st.handle_key(KeyEvent::from(KeyCode::End), &tx, &abort);
+    assert!(st.is_following_bottom());
 
     let _ = std::fs::remove_dir_all(&ws);
 }

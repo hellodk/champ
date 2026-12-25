@@ -36,7 +36,7 @@ not match.
 | `get_session` | — | session object |
 | `set_model` | `{ model, provider? }` | applied model |
 | `set_mode` | `{ mode }` | `{ mode }` |
-| `approve_tool` | `{ token, approved }` | `{ approved }` |
+| `approve_tool` | `{ token (required, exact string from `tool_approval_required`), approved }` | `{ approved }` |
 | `list_tools` | — | `{ tools: [{ name, description? }] }` |
 
 ## Notifications
@@ -45,7 +45,7 @@ not match.
 |--------|--------|------|
 | `message.delta` | `{ text }` | Streaming assistant text |
 | `tool.started` / `tool.completed` / `tool.failed` | tool id, name, … | Tool lifecycle |
-| `approval.required` | `{ token, … }` | Supervised approval gate |
+| `approval.required` / `tool_approval_required` | `{ token, tool, args, preview?, … }` | Supervised approval gate; `token` is mandatory when calling `approve_tool` |
 | `error` | `{ message }` | Non-fatal turn error surfaced to UI |
 | `turn.done` | `{ id?, status, error? }` | Terminal failure notification (Rust + TS on internal errors); success is indicated by the `prompt` response |
 

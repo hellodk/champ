@@ -1,5 +1,6 @@
 //! TUI state, theme tokens, worker message types, and transcript/autocomplete helpers.
 
+use std::cell::RefCell;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc;
@@ -50,6 +51,80 @@ mod session_discovery_tests {
         assert_eq!(state.sessions().len(), 1);
         assert!(!state.is_pending());
         let _ = fs::remove_dir_all(workspace);
+    }
+}
+
+#[cfg(test)]
+mod delegated_agent_progress_tests {
+    use super::{DelegatedAgentCard, DelegatedAgentEvent, DelegatedAgentStatus};
+    use crate::agent::runtime_lifecycle::TerminalStatus;
+
+    #[test]
+    fn delegated_agent_progress_keeps_bounded_activity_and_terminal_state() {
+        let mut card = DelegatedAgentCard::new("tool-1", "reviewer", "Review the patch");
+        card.apply(DelegatedAgentEvent::Started);
+        assert_eq!(card.status, DelegatedAgentStatus::Running);
+
+        for n in 0..20 {
+            card.apply(DelegatedAgentEvent::Activity(format!("step {n}")));
+        }
+        assert_eq!(card.activity.len(), 8);
+        assert_eq!(card.activity.front().map(String::as_str), Some("step 12"));
+        assert_eq!(card.activity.back().map(String::as_str), Some("step 19"));
+        card.apply(DelegatedAgentEvent::Activity(
+            "Running tool with key=sk-ant-abcdefghijk123456".into(),
+        ));
+        assert!(card.activity.back().unwrap().contains("[REDACTED]"));
+        assert!(!card.activity.back().unwrap().contains("sk-ant-abcdefghijk123456"));
+
+        card.apply(DelegatedAgentEvent::Finished(TerminalStatus::Completed));
+        assert_eq!(card.status, DelegatedAgentStatus::Succeeded);
+        card.apply(DelegatedAgentEvent::Finished(TerminalStatus::Cancelled));
+        assert_eq!(card.status, DelegatedAgentStatus::Cancelled);
+        card.apply(DelegatedAgentEvent::Finished(TerminalStatus::Failed));
+        assert_eq!(card.status, DelegatedAgentStatus::Failed);
+    }
+
+    #[tokio::test]
+    async fn worker_delegated_agent_event_invalidates_layout_and_clear_resets_state() {
+        use super::{TuiState, TuiTheme, WorkerEvent};
+        use crate::agent::providers::{detect_capabilities, ProviderKind};
+
+        let workspace =
+            std::env::temp_dir().join(format!("champ-delegate-state-{}", std::process::id()));
+        let endpoint = crate::agent::llm::LlmEndpoint {
+            id: "delegate-test".into(),
+            name: "delegate-test".into(),
+            kind: ProviderKind::Ollama,
+            base_url: "http://127.0.0.1:9".into(),
+            model: "test".into(),
+            api_key: None,
+            capabilities: detect_capabilities(ProviderKind::Ollama, "test", None),
+        };
+        let ctx = crate::agent::AgentRuntimeContext::new(&workspace, endpoint, false, false).await;
+        let mut state = TuiState::new(&workspace, &ctx, TuiTheme::Dark);
+        state.apply_worker_event(WorkerEvent::ToolStart {
+            id: "tool-del-1".into(),
+            name: "delegate_task".into(),
+            summary: "reviewer: check diff".into(),
+            path: None,
+        });
+        let rev_before = state.transcript_layout_revision;
+        state.apply_worker_event(WorkerEvent::DelegatedAgent {
+            parent_tool_id: "tool-del-1".into(),
+            role: "reviewer".into(),
+            task: "check diff".into(),
+            event: DelegatedAgentEvent::Activity("Reading foo.rs".into()),
+        });
+        assert!(
+            state.transcript_layout_revision > rev_before,
+            "delegated-agent transcript update must invalidate layout cache"
+        );
+        state.expanded_delegated_agent = Some("tool-del-1".into());
+        state.clear_conversation();
+        assert!(state.delegated_agents.is_empty());
+        assert!(state.delegated_agent_order.is_empty());
+        assert!(state.expanded_delegated_agent.is_none());
     }
 }
 
@@ -256,6 +331,69 @@ pub struct OnboardingModalState {
 pub struct TranscriptScrollAnchor {
     pub item_index: usize,
     pub line_offset: usize,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DelegatedAgentStatus {
+    Starting,
+    Running,
+    Succeeded,
+    Failed,
+    Cancelled,
+}
+
+pub use crate::agent::runtime_lifecycle::DelegatedAgentEvent;
+
+#[derive(Debug, Clone)]
+pub struct DelegatedAgentCard {
+    pub parent_tool_id: String,
+    pub role: String,
+    pub task: String,
+    pub status: DelegatedAgentStatus,
+    pub activity: VecDeque<String>,
+}
+
+impl DelegatedAgentCard {
+    const MAX_ACTIVITY: usize = 8;
+
+    pub fn new(parent_tool_id: &str, role: &str, task: &str) -> Self {
+        Self {
+            parent_tool_id: parent_tool_id.to_string(),
+            role: role.to_string(),
+            task: crate::security::scrub_secrets_in_text(task),
+            status: DelegatedAgentStatus::Starting,
+            activity: VecDeque::new(),
+        }
+    }
+
+    pub fn apply(&mut self, event: DelegatedAgentEvent) {
+        match event {
+            DelegatedAgentEvent::Started => self.status = DelegatedAgentStatus::Running,
+            DelegatedAgentEvent::Activity(activity) => {
+                let activity = crate::security::scrub_secrets_in_text(&activity);
+                if !activity.is_empty() {
+                    if self.activity.len() == Self::MAX_ACTIVITY {
+                        self.activity.pop_front();
+                    }
+                    self.activity.push_back(activity);
+                }
+            }
+            DelegatedAgentEvent::Finished(status) => {
+                self.status = match status {
+                    crate::agent::runtime_lifecycle::TerminalStatus::Completed => {
+                        DelegatedAgentStatus::Succeeded
+                    }
+                    crate::agent::runtime_lifecycle::TerminalStatus::Cancelled => {
+                        DelegatedAgentStatus::Cancelled
+                    }
+                    crate::agent::runtime_lifecycle::TerminalStatus::Failed
+                    | crate::agent::runtime_lifecycle::TerminalStatus::Closed => {
+                        DelegatedAgentStatus::Failed
+                    }
+                };
+            }
+        }
+    }
 }
 
 #[derive(Debug, Clone, Default)]
@@ -626,6 +764,12 @@ pub enum WorkerEvent {
         name: String,
         ok: bool,
         summary: String,
+    },
+    DelegatedAgent {
+        parent_tool_id: String,
+        role: String,
+        task: String,
+        event: DelegatedAgentEvent,
     },
     PlanUpdate(Vec<crate::agent::tools::TodoItem>),
     ApprovalRequest {
@@ -1074,6 +1218,8 @@ pub struct TuiState {
     pub model_label: String,
     pub provider_label: String,
     pub mode_label: String,
+    pub effective_permission_profile: String,
+    pub mode_locked_reason: Option<String>,
     pub route_label: String,
     pub index_label: String,
     pub doctor_dot: String,
@@ -1099,6 +1245,9 @@ pub struct TuiState {
     pub(crate) last_synced_scroll_from_bottom: u16,
     pub(crate) streaming_unseen_counted: bool,
     pub transcript: Vec<TranscriptItem>,
+    pub(crate) transcript_layout_revision: u64,
+    pub(crate) transcript_layout_cache:
+        RefCell<Option<(u16, u64, TuiTheme, super::cockpit_render::TranscriptPrefixLayout)>>,
     pub streaming_buf: String,
     pub reasoning_buf: String,
     pub busy: bool,
@@ -1111,6 +1260,9 @@ pub struct TuiState {
     pub tool_records: Vec<ToolRecord>,
     pub tool_id_map: HashMap<String, usize>,
     pub tool_transcript_idx: HashMap<String, usize>,
+    pub delegated_agents: HashMap<String, DelegatedAgentCard>,
+    pub delegated_agent_order: Vec<String>,
+    pub expanded_delegated_agent: Option<String>,
     pub pending_tool_paths: HashMap<String, String>,
     pub expanded_tool: Option<usize>,
     pub next_tool_card_id: u64,
@@ -1243,7 +1395,9 @@ impl TuiState {
                 .to_string(),
             model_label: ctx.endpoint.model.clone(),
             provider_label: ctx.endpoint.kind.as_str().to_string(),
+            effective_permission_profile: mode_label.clone(),
             mode_label,
+            mode_locked_reason: None,
             route_label,
             index_label: index_status_label(workspace),
             doctor_dot,
@@ -1272,6 +1426,8 @@ impl TuiState {
                 TranscriptKind::System,
                 "Champ native Rust TUI ready. Type a task, or /help, /model, /settings, /mcp, /lsp, /plan, /details, /rewind, /quit.",
             )],
+            transcript_layout_revision: 0,
+            transcript_layout_cache: RefCell::new(None),
             streaming_buf: String::new(),
             reasoning_buf: String::new(),
             busy: false,
@@ -1288,6 +1444,9 @@ impl TuiState {
             tool_records: Vec::new(),
             tool_id_map: HashMap::new(),
             tool_transcript_idx: HashMap::new(),
+            delegated_agents: HashMap::new(),
+            delegated_agent_order: Vec::new(),
+            expanded_delegated_agent: None,
             pending_tool_paths: HashMap::new(),
             expanded_tool: None,
             next_tool_card_id: 1,
@@ -1336,6 +1495,16 @@ impl TuiState {
         }
         if ctx.messages.len() > 1 {
             s.transcript = transcript_items_from_messages(&ctx.messages);
+            for item in &s.transcript {
+                if item.kind == TranscriptKind::User {
+                    let trimmed = item.text.trim();
+                    if !trimmed.is_empty()
+                        && s.prompt_history.last().map(|p| p.as_str()) != Some(trimmed)
+                    {
+                        s.prompt_history.push(trimmed.to_string());
+                    }
+                }
+            }
             if let Some(sid) = ctx.session_id.as_deref() {
                 s.push_item(TranscriptKind::System, format!("Loaded session '{sid}'."));
             }
@@ -1485,6 +1654,10 @@ impl TuiState {
             (
                 "/mouse".into(),
                 "Toggle mouse capture (/mouse on|off)".into(),
+            ),
+            (
+                "/sandbox".into(),
+                "Show or set shell sandbox (/sandbox on|off|auto)".into(),
             ),
             (
                 "/queue".into(),
@@ -1784,11 +1957,15 @@ impl TuiState {
 
     pub fn clear_conversation(&mut self) {
         self.transcript.clear();
+        self.invalidate_transcript_layout();
         self.streaming_buf.clear();
         self.reasoning_buf.clear();
         self.tool_records.clear();
         self.tool_id_map.clear();
         self.tool_transcript_idx.clear();
+        self.delegated_agents.clear();
+        self.delegated_agent_order.clear();
+        self.expanded_delegated_agent = None;
         self.pending_tool_paths.clear();
         self.expanded_tool = None;
         self.plan_items.clear();
@@ -1849,6 +2026,16 @@ impl TuiState {
         self.unseen_new_items = 0;
         self.streaming_unseen_counted = false;
         self.last_synced_scroll_from_bottom = 0;
+    }
+
+    pub fn page_scroll_step(&self) -> u16 {
+        self.last_chat_area
+            .map(|a| a.height.saturating_sub(2).max(6))
+            .unwrap_or(6)
+    }
+
+    pub fn jump_to_top(&mut self) {
+        self.scroll_up(u16::MAX);
     }
 
     pub fn scroll_up(&mut self, rows: u16) {
@@ -2014,6 +2201,7 @@ impl TuiState {
         let was_following = self.prepare_for_transcript_append();
         self.transcript
             .push(TranscriptItem::simple(kind, text.into()));
+        self.invalidate_transcript_layout();
         if was_following {
             self.jump_to_bottom();
         } else {
@@ -2045,7 +2233,13 @@ impl TuiState {
             text,
             inline_error,
         });
+        self.invalidate_transcript_layout();
         self.jump_to_bottom();
+    }
+
+    pub(crate) fn invalidate_transcript_layout(&mut self) {
+        self.transcript_layout_revision = self.transcript_layout_revision.wrapping_add(1);
+        *self.transcript_layout_cache.borrow_mut() = None;
     }
 
     pub fn dispatch_queued_if_ready(
@@ -2069,6 +2263,7 @@ impl TuiState {
         self.push_item(TranscriptKind::System, note);
         self.push_user_prompt(next.clone(), None);
         self.busy = true;
+        self.invalidate_transcript_layout();
         self.streaming_buf.clear();
         abort_flag.store(false, std::sync::atomic::Ordering::SeqCst);
         let _ = cmd_tx.send(WorkerCmd::Prompt(next));
@@ -2152,6 +2347,7 @@ impl TuiState {
                             if let Some(item) = self.transcript.get_mut(t_idx) {
                                 item.kind = kind;
                                 item.text = line;
+                                self.invalidate_transcript_layout();
                                 if was_following {
                                     self.jump_to_bottom();
                                 } else {
@@ -2205,6 +2401,41 @@ impl TuiState {
                         TranscriptKind::System,
                         "Post-edit: autoDiagnostics is on — consider wait_for_diagnostics on changed files.",
                     );
+                }
+            }
+            WorkerEvent::DelegatedAgent {
+                parent_tool_id,
+                role,
+                task,
+                event,
+            } => {
+                let is_new = !self.delegated_agents.contains_key(&parent_tool_id);
+                let card = self
+                    .delegated_agents
+                    .entry(parent_tool_id.clone())
+                    .or_insert_with(|| DelegatedAgentCard::new(&parent_tool_id, &role, &task));
+                if is_new {
+                    self.delegated_agent_order.push(parent_tool_id.clone());
+                }
+                card.apply(event);
+                let status = match card.status {
+                    DelegatedAgentStatus::Starting => "starting",
+                    DelegatedAgentStatus::Running => "running",
+                    DelegatedAgentStatus::Succeeded => "succeeded",
+                    DelegatedAgentStatus::Failed => "failed",
+                    DelegatedAgentStatus::Cancelled => "cancelled",
+                };
+                let activity = card.activity.back().map(String::as_str);
+                let mut text = format!("DELEGATE · {} · {}", card.role, status);
+                if let Some(activity) = activity {
+                    text.push_str(" · ");
+                    text.push_str(activity);
+                }
+                if let Some(&idx) = self.tool_transcript_idx.get(&parent_tool_id) {
+                    if let Some(item) = self.transcript.get_mut(idx) {
+                        item.text = crate::security::scrub_secrets_in_text(&text);
+                        self.invalidate_transcript_layout();
+                    }
                 }
             }
             WorkerEvent::PlanUpdate(items) => {

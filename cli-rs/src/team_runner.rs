@@ -1393,7 +1393,7 @@ mod tests {
             model: None,
             max_iterations: None,
         };
-        assert!(compute_execution_groups(&[base.clone()]).is_err());
+        assert!(compute_execution_groups(std::slice::from_ref(&base)).is_err());
 
         let mut a = base.clone();
         a.depends_on = vec!["b".into()];
@@ -1480,6 +1480,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
     async fn run_team_handles_partial_failure_and_cancellation() {
         use bytes::Bytes;
         use http_body_util::{BodyExt, Full};
@@ -1597,6 +1598,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
     async fn team_agent_executes_tools_in_worktree_and_resumes() {
         use bytes::Bytes;
         use http_body_util::{BodyExt, Full};

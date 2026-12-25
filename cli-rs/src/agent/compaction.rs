@@ -9,7 +9,7 @@ use super::llm::{self, LlmEndpoint};
 pub const SUMMARISER_MARKER: &str = "Summarize this conversation";
 pub const EMPTY_SUMMARY: &str = "Earlier conversation context not available.";
 const TURN_SLICE_CHARS: usize = 300;
-const MAX_PROMPT_CHARS: usize = 8_000;
+const MAX_PROMPT_CHARS: usize = 32_000;
 const MIN_KEEP_TAIL: usize = 6;
 
 #[derive(Debug, Clone, Copy)]
@@ -133,18 +133,43 @@ fn flatten_message(msg: &Value) -> String {
         .unwrap_or("")
         .to_string();
     if let Some(tcs) = msg.get("tool_calls").and_then(|v| v.as_array()) {
-        let names: Vec<&str> = tcs
-            .iter()
-            .filter_map(|tc| tc.get("function")?.get("name")?.as_str())
-            .collect();
-        if !names.is_empty() {
+        let digests: Vec<String> = tcs.iter().filter_map(tool_call_digest).collect();
+        if !digests.is_empty() {
             if !text.is_empty() {
                 text.push(' ');
             }
-            text.push_str(&format!("[tools: {}]", names.join(", ")));
+            text.push_str(&format!("[tool calls: {}]", digests.join("; ")));
         }
     }
+    if role == "tool" {
+        text = format!("[tool result] {text}");
+    }
     format!("{role}: {}", slice_preserving_tail(&text, TURN_SLICE_CHARS))
+}
+
+fn tool_call_digest(call: &Value) -> Option<String> {
+    let function = call.get("function")?;
+    let name = function.get("name")?.as_str()?;
+    let raw_args = function.get("arguments");
+    let args = match raw_args {
+        Some(Value::String(s)) => serde_json::from_str::<Value>(s).unwrap_or(Value::Null),
+        Some(value) => value.clone(),
+        None => Value::Null,
+    };
+    let mut fields = Vec::new();
+    for key in ["path", "command", "action", "target", "old_string", "new_string"] {
+        if let Some(value) = args.get(key).and_then(Value::as_str) {
+            let safe = crate::security::scrub_secrets_unbounded(value);
+            let limit = if key == "path" { 512 } else { 120 };
+            let clipped: String = safe.chars().take(limit).collect();
+            fields.push(format!("{key}={clipped}"));
+        }
+    }
+    Some(if fields.is_empty() {
+        name.to_string()
+    } else {
+        format!("{name} {}", fields.join(" "))
+    })
 }
 
 pub fn build_summariser_prompt(dropped: &[Value], max_prompt_chars: usize) -> String {
@@ -365,8 +390,8 @@ pub async fn compact_messages_calibrated(
     let mut dropped = prior_summaries;
     dropped.extend(messages[first_non_system..split].iter().cloned());
     let dropped_count = dropped.len();
-    let prompt_budget =
-        ((ep.capabilities.context_window as f64 * 0.2) as usize * 4).clamp(256, MAX_PROMPT_CHARS);
+    let prompt_budget = ((ep.capabilities.context_window as f64 * 0.2) as usize * 4)
+        .clamp(256, MAX_PROMPT_CHARS);
     let prompt = build_summariser_prompt(&dropped, prompt_budget);
 
     let summary = match llm::chat_stream(
@@ -459,6 +484,39 @@ pub async fn compact_messages_calibrated(
 mod tests {
     use super::*;
     use crate::agent::providers::{detect_capabilities, ProviderKind};
+
+    #[test]
+    fn summariser_prompt_preserves_bounded_tool_arguments_and_redacts_secrets() {
+        let mut messages = Vec::new();
+        for i in 0..30 {
+            messages.push(json!({
+                "role": "assistant",
+                "content": null,
+                "tool_calls": [{
+                    "id": format!("edit-{i}"),
+                    "type": "function",
+                    "function": {
+                        "name": "edit_file",
+                        "arguments": json!({
+                            "path": format!("src/module_{i}.rs"),
+                            "command": "curl -H 'Authorization: Bearer abcdefghijklmnopqrstuvwxyz123456'",
+                            "old_string": format!("fn before_{i}()"),
+                            "new_string": format!("fn after_{i}()"),
+                            "api_key": "sk-ant-abcdefghijk123456"
+                        }).to_string()
+                    }
+                }]
+            }));
+        }
+        let prompt = build_summariser_prompt(&messages, 8_000);
+        for i in 0..30 {
+            assert!(prompt.contains(&format!("src/module_{i}.rs")));
+            assert!(prompt.contains(&format!("fn after_{i}()")));
+        }
+        assert!(prompt.contains("[REDACTED]"));
+        assert!(!prompt.contains("sk-ant-abcdefghijk123456"));
+        assert_eq!(messages[0]["role"], "assistant");
+    }
 
     #[tokio::test]
     async fn compacts_long_history_preserving_system_and_tool_pairs() {

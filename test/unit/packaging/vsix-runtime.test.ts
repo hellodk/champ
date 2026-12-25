@@ -39,8 +39,8 @@ describe("vendor-neutral browser packaging", () => {
     const ci = fs.readFileSync(".github/workflows/ci.yml", "utf8");
     const e2e = ci.slice(ci.indexOf("e2e-tests:"), ci.indexOf("e2e-status:"));
     expect(e2e).toContain("runs-on: ubuntu-latest");
-    expect(e2e).toContain("runs-on: windows-latest");
-    expect(ci).toContain('matrix_os=["ubuntu-latest","windows-latest"]');
+    expect(e2e).not.toContain("runs-on: windows-latest");
+    expect(ci).toContain('matrix_os=["ubuntu-latest"]');
     expect(e2e).not.toContain("playwright install");
     expect(ci).toContain("name: E2E tests (macOS)");
     const nightly = fs.readFileSync(

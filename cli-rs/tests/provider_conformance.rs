@@ -118,9 +118,7 @@ async fn conformance_anthropic_streams_text_and_tool_use() {
 
 #[tokio::test]
 async fn conformance_gemini_streams_text_and_function_call() {
-    let sse = concat!(
-        "data: {\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"Hello Gemini\"},{\"functionCall\":{\"name\":\"read_file\",\"args\":{\"path\":\"c.rs\"}}}]},\"finishReason\":\"STOP\"}]}\n\n"
-    );
+    let sse = "data: {\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"Hello Gemini\"},{\"functionCall\":{\"name\":\"read_file\",\"args\":{\"path\":\"c.rs\"}}}]},\"finishReason\":\"STOP\"}]}\n\n";
     let (addr, srv) = spawn_mock_provider(StatusCode::OK, "text/event-stream", sse).await;
     let ep = make_endpoint(ProviderKind::Gemini, addr, "gemini-2.5-pro");
     let msgs = vec![json!({"role": "user", "content": "hi"})];

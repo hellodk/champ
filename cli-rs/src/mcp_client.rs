@@ -502,10 +502,13 @@ pub fn load_mcp_configs(workspace: &Path) -> Vec<McpServerConfig> {
     list
 }
 
+pub const MAX_SSE_EVENT_BYTES: usize = 16 * 1024 * 1024;
+
 #[derive(Default)]
 pub struct SseEventParser {
     event_type: String,
     data_lines: Vec<String>,
+    event_bytes: usize,
 }
 
 impl SseEventParser {
@@ -513,7 +516,13 @@ impl SseEventParser {
         Self::default()
     }
 
-    pub fn feed_line(&mut self, raw_line: &str) -> Option<(String, String)> {
+    fn clear_event(&mut self) {
+        self.event_type.clear();
+        self.data_lines.clear();
+        self.event_bytes = 0;
+    }
+
+    pub fn feed_line(&mut self, raw_line: &str) -> Option<Result<(String, String), String>> {
         let line = raw_line.trim_end_matches(['\r', '\n']);
         if line.is_empty() {
             return self.flush();
@@ -530,6 +539,15 @@ impl SseEventParser {
                 self.event_type = val.trim().to_string();
             }
             "data" => {
+                let next_bytes = self.event_bytes + val.len() + 1;
+                if next_bytes > MAX_SSE_EVENT_BYTES {
+                    self.clear_event();
+                    return Some(Err(format!(
+                        "MCP SSE event exceeded {} bytes",
+                        MAX_SSE_EVENT_BYTES
+                    )));
+                }
+                self.event_bytes = next_bytes;
                 self.data_lines.push(val.to_string());
             }
             _ => {}
@@ -537,15 +555,17 @@ impl SseEventParser {
         None
     }
 
-    pub fn flush(&mut self) -> Option<(String, String)> {
+    pub fn flush(&mut self) -> Option<Result<(String, String), String>> {
         if self.data_lines.is_empty() {
             self.event_type.clear();
+            self.event_bytes = 0;
             return None;
         }
         let ev = std::mem::take(&mut self.event_type);
         let data = self.data_lines.join("\n");
         self.data_lines.clear();
-        Some((ev, data))
+        self.event_bytes = 0;
+        Some(Ok((ev, data)))
     }
 }
 
@@ -766,7 +786,24 @@ impl ConnectedServer {
                     let body = String::from_utf8_lossy(&bytes);
                     let mut parser = SseEventParser::new();
                     for line in body.lines() {
-                        if let Some((ev, data)) = parser.feed_line(line) {
+                        match parser.feed_line(line) {
+                            Some(Ok((ev, data))) => {
+                                if ev.is_empty() || ev == "message" {
+                                    if let Ok(msg) = serde_json::from_str::<Value>(&data) {
+                                        if msg.get("id").and_then(|v| v.as_u64()) == Some(id)
+                                            && msg.get("method").is_none()
+                                        {
+                                            return extract_rpc_result(msg);
+                                        }
+                                    }
+                                }
+                            }
+                            Some(Err(e)) => return Err(e),
+                            None => {}
+                        }
+                    }
+                    match parser.flush() {
+                        Some(Ok((ev, data))) => {
                             if ev.is_empty() || ev == "message" {
                                 if let Ok(msg) = serde_json::from_str::<Value>(&data) {
                                     if msg.get("id").and_then(|v| v.as_u64()) == Some(id)
@@ -777,17 +814,8 @@ impl ConnectedServer {
                                 }
                             }
                         }
-                    }
-                    if let Some((ev, data)) = parser.flush() {
-                        if ev.is_empty() || ev == "message" {
-                            if let Ok(msg) = serde_json::from_str::<Value>(&data) {
-                                if msg.get("id").and_then(|v| v.as_u64()) == Some(id)
-                                    && msg.get("method").is_none()
-                                {
-                                    return extract_rpc_result(msg);
-                                }
-                            }
-                        }
+                        Some(Err(e)) => return Err(e),
+                        None => {}
                     }
                     Err("MCP HTTP SSE response contained no matching id".into())
                 } else {
@@ -1393,24 +1421,114 @@ async fn connect_one(cfg: &McpServerConfig) -> Result<ConnectedServer, String> {
                     while let Some(pos) = raw_buf.iter().position(|&b| b == b'\n') {
                         let slice: Vec<u8> = raw_buf.drain(..=pos).collect();
                         let line = String::from_utf8_lossy(&slice);
-                        if let Some((ev_type, data)) = parser.feed_line(&line) {
-                            let d = data.trim();
-                            if ev_type == "endpoint" {
-                                let resolved =
-                                    if d.starts_with("http://") || d.starts_with("https://") {
+                        match parser.feed_line(&line) {
+                            Some(Ok((ev_type, data))) => {
+                                let d = data.trim();
+                                if ev_type == "endpoint" {
+                                    let resolved = if d.starts_with("http://")
+                                        || d.starts_with("https://")
+                                    {
                                         d.to_string()
                                     } else {
                                         resolve_relative_url(&base_sse, d)
                                     };
-                                if same_origin(&base_sse, &resolved)
-                                    && validate_sse_gateway_url_async(&resolved).await.is_ok()
-                                {
-                                    *post_bg.lock().await = Some(resolved);
+                                    if same_origin(&base_sse, &resolved)
+                                        && validate_sse_gateway_url_async(&resolved).await.is_ok()
+                                    {
+                                        *post_bg.lock().await = Some(resolved);
+                                    }
+                                    if let Some(tx) = ep_tx_opt.take() {
+                                        let _ = tx.send(());
+                                    }
+                                } else if let Ok(msg) = serde_json::from_str::<Value>(d) {
+                                    if let Some(reply) = build_server_request_reply(&msg) {
+                                        let target_url = post_bg
+                                            .lock()
+                                            .await
+                                            .clone()
+                                            .unwrap_or_else(|| base_sse.clone());
+                                        let rc = reply_client.clone();
+                                        let rb = reply_bearer.clone();
+                                        let rh = reply_headers.clone();
+                                        tokio::spawn(async move {
+                                            let mut b = rc.post(&target_url).json(&reply);
+                                            if let Some(tok) = &rb {
+                                                b = b.bearer_auth(tok);
+                                            }
+                                            for (k, v) in &rh {
+                                                b = b.header(k, v);
+                                            }
+                                            let _ = b.send().await;
+                                        });
+                                    } else if let Some(id) = msg.get("id").and_then(|v| v.as_u64())
+                                    {
+                                        if let Some(tx) = pending_bg.lock().await.remove(&id) {
+                                            let _ = tx.send(msg);
+                                        }
+                                    }
                                 }
-                                if let Some(tx) = ep_tx_opt.take() {
-                                    let _ = tx.send(());
+                            }
+                            Some(Err(_e)) => {
+                                eprintln!("champ: MCP SSE event exceeded 16 MiB; closing stream");
+                                alive_bg.store(false, Ordering::SeqCst);
+                                pending_bg.lock().await.clear();
+                                return;
+                            }
+                            None => {}
+                        }
+                    }
+                }
+                // EOF flush: process any buffered event data that arrived without a trailing blank line.
+                if !raw_buf.is_empty() {
+                    let tail = String::from_utf8_lossy(&raw_buf).to_string();
+                    raw_buf.clear();
+                    match parser.feed_line(&tail) {
+                        Some(Ok((ev_type, data))) => {
+                            let d = data.trim();
+                            if ev_type != "endpoint" {
+                                if let Ok(msg) = serde_json::from_str::<Value>(d) {
+                                    if let Some(reply) = build_server_request_reply(&msg) {
+                                        let target_url = post_bg
+                                            .lock()
+                                            .await
+                                            .clone()
+                                            .unwrap_or_else(|| base_sse.clone());
+                                        let rc = reply_client.clone();
+                                        let rb = reply_bearer.clone();
+                                        let rh = reply_headers.clone();
+                                        tokio::spawn(async move {
+                                            let mut b = rc.post(&target_url).json(&reply);
+                                            if let Some(tok) = &rb {
+                                                b = b.bearer_auth(tok);
+                                            }
+                                            for (k, v) in &rh {
+                                                b = b.header(k, v);
+                                            }
+                                            let _ = b.send().await;
+                                        });
+                                    } else if let Some(id) = msg.get("id").and_then(|v| v.as_u64())
+                                    {
+                                        if let Some(tx) = pending_bg.lock().await.remove(&id) {
+                                            let _ = tx.send(msg);
+                                        }
+                                    }
                                 }
-                            } else if let Ok(msg) = serde_json::from_str::<Value>(d) {
+                            }
+                        }
+                        Some(Err(_e)) => {
+                            eprintln!("champ: MCP SSE event exceeded 16 MiB; closing stream");
+                            alive_bg.store(false, Ordering::SeqCst);
+                            pending_bg.lock().await.clear();
+                            return;
+                        }
+                        None => {}
+                    }
+                }
+                match parser.flush() {
+                    Some(Ok((ev_type, data))) => {
+                        let d = data.trim();
+                        if ev_type != "endpoint" {
+                            if let Ok(msg) = serde_json::from_str::<Value>(d) {
                                 if let Some(reply) = build_server_request_reply(&msg) {
                                     let target_url = post_bg
                                         .lock()
@@ -1430,7 +1548,8 @@ async fn connect_one(cfg: &McpServerConfig) -> Result<ConnectedServer, String> {
                                         }
                                         let _ = b.send().await;
                                     });
-                                } else if let Some(id) = msg.get("id").and_then(|v| v.as_u64()) {
+                                } else if let Some(id) = msg.get("id").and_then(|v| v.as_u64())
+                                {
                                     if let Some(tx) = pending_bg.lock().await.remove(&id) {
                                         let _ = tx.send(msg);
                                     }
@@ -1438,6 +1557,10 @@ async fn connect_one(cfg: &McpServerConfig) -> Result<ConnectedServer, String> {
                             }
                         }
                     }
+                    Some(Err(_e)) => {
+                        eprintln!("champ: MCP SSE event exceeded 16 MiB; closing stream");
+                    }
+                    None => {}
                 }
                 alive_bg.store(false, Ordering::SeqCst);
                 pending_bg.lock().await.clear();
@@ -1770,5 +1893,111 @@ mod tests {
         std::env::remove_var("CHAMP_ALLOW_PRIVATE_MCP");
         assert!(!mgr.statuses().first().is_some_and(|s| s.connected));
         srv.abort();
+    }
+    #[test]
+    fn sse_parser_overflow_many_small_data_lines_clears_state() {
+        let mut parser = SseEventParser::new();
+        let small = "a".repeat(1024);
+        let line = format!("data: {small}");
+        let mut overflowed = false;
+        // Feed enough lines without a blank separator to exceed MAX_SSE_EVENT_BYTES.
+        for _ in 0..(MAX_SSE_EVENT_BYTES / (small.len() + 1) + 8) {
+            match parser.feed_line(&line) {
+                None => {}
+                Some(Err(e)) => {
+                    assert!(e.contains("exceeded"));
+                    overflowed = true;
+                    break;
+                }
+                Some(Ok(_)) => panic!("should not emit an event without blank separator"),
+            }
+        }
+        assert!(overflowed, "parser must signal overflow");
+        // State must be cleared/bounded so memory does not remain retained.
+        assert!(parser.data_lines.is_empty());
+        assert_eq!(parser.event_bytes, 0);
+        assert!(parser.event_type.is_empty());
+
+        // Parser remains usable for a normal event after overflow.
+        assert!(parser.feed_line("event: message").is_none());
+        assert!(parser.feed_line("data: {\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{}}").is_none());
+        let ev = parser.feed_line("").expect("flush").expect("ok");
+        assert_eq!(ev.0, "message");
+        assert!(ev.1.contains("\"id\":1"));
+    }
+
+    #[test]
+    fn sse_parser_boundary_accepts_exact_and_rejects_plus_one() {
+        // Exactly MAX_SSE_EVENT_BYTES bytes in the data field (+1 newline separator counted) is accepted.
+        let mut parser = SseEventParser::new();
+        let exact = "x".repeat(MAX_SSE_EVENT_BYTES - 1);
+        assert!(parser.feed_line(&format!("data: {exact}")).is_none());
+        let (ev, data) = parser.feed_line("").expect("flush").expect("ok");
+        assert_eq!(ev, "");
+        assert_eq!(data.len(), exact.len());
+
+        // One byte over the cap is rejected before retention.
+        let mut parser2 = SseEventParser::new();
+        let over = "x".repeat(MAX_SSE_EVENT_BYTES); // +1 separator makes it MAX+1
+        let res = parser2.feed_line(&format!("data: {over}"));
+        match res {
+            Some(Err(e)) => assert!(e.contains("exceeded")),
+            other => panic!("expected overflow error, got {:?}", other.map(|r| r.map(|(e,d)| (e,d.len())))),
+        }
+        assert!(parser2.data_lines.is_empty());
+        assert_eq!(parser2.event_bytes, 0);
+        // No oversized joined string was produced; parser can still parse a small event.
+        assert!(parser2.feed_line("data: ok").is_none());
+        let (_, data2) = parser2.feed_line("").expect("flush").expect("ok");
+        assert_eq!(data2, "ok");
+    }
+
+    #[test]
+    fn sse_parser_chunked_large_event_rejected_before_join() {
+        // Simulate a stream where each chunk/line is under MAX_SSE_LINE_BUF but cumulative event is huge.
+        let mut parser = SseEventParser::new();
+        let chunk_payload = "b".repeat(1024 * 1024); // 1 MiB per data line, under line cap
+        let line = format!("data: {chunk_payload}");
+        let mut saw_overflow = false;
+        for _ in 0..32 { // 32 MiB cumulative > 16 MiB cap
+            match parser.feed_line(&line) {
+                None => {}
+                Some(Err(_)) => { saw_overflow = true; break; }
+                Some(Ok(_)) => panic!("unexpected event"),
+            }
+        }
+        assert!(saw_overflow, "chunked large event must be rejected");
+        assert!(parser.data_lines.is_empty());
+        assert_eq!(parser.event_bytes, 0);
+    }
+
+    #[test]
+    fn sse_parser_multiline_jsonrpc_comments_blank_and_eof_flush_regression() {
+        let mut parser = SseEventParser::new();
+        // Comment should be ignored.
+        assert!(parser.feed_line(": keepalive").is_none());
+        // Multi-line JSON-RPC message.
+        assert!(parser.feed_line("event: message").is_none());
+        assert!(parser.feed_line("data: {\"jsonrpc\":\"2.0\",").is_none());
+        assert!(parser.feed_line("data: \"id\":7,\"result\":{\"ok\":true}}").is_none());
+        // Blank line flushes.
+        let (ev, data) = parser.feed_line("").expect("flush").expect("ok");
+        assert_eq!(ev, "message");
+        assert_eq!(
+            data,
+            "{\"jsonrpc\":\"2.0\",\n\"id\":7,\"result\":{\"ok\":true}}"
+        );
+        let msg: serde_json::Value = serde_json::from_str(&data).expect("valid json");
+        assert_eq!(msg.get("id").and_then(|v| v.as_u64()), Some(7));
+
+        // EOF flush path (no trailing blank line).
+        assert!(parser.feed_line("data: {\"jsonrpc\":\"2.0\",\"id\":9,\"result\":{}}").is_none());
+        let (ev2, data2) = parser.flush().expect("eof flush").expect("ok");
+        assert_eq!(ev2, "");
+        let msg2: serde_json::Value = serde_json::from_str(&data2).expect("valid json");
+        assert_eq!(msg2.get("id").and_then(|v| v.as_u64()), Some(9));
+
+        // Empty flush is None.
+        assert!(parser.flush().is_none());
     }
 }

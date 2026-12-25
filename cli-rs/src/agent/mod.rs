@@ -1,4 +1,5 @@
 pub mod compaction;
+pub mod contained_fs;
 mod integrations;
 pub mod jobs;
 pub mod jsonl;
@@ -30,7 +31,7 @@ use crate::hooks::{run_lifecycle_hooks, run_session_hooks, HookEvent};
 use crate::lsp_manager::LspManager;
 use crate::mcp_client::McpManager;
 
-pub const DEFAULT_SYSTEM_PROMPT: &str = "You are Champ, a security-conscious coding agent. For repository exploration, start with repo_inventory and read_files (batch reads) rather than reading files one by one. Use codebase_search, grep_search, LSP, and MCP tools when relevant, and make clean verified changes. Do not exfiltrate secrets.";
+pub const DEFAULT_SYSTEM_PROMPT: &str = "You are Champ, a security-conscious coding agent. For repository exploration, prefer repo_inventory and read_files (batch reads) rather than reading files one by one. Use codebase_search, grep_search, LSP, and MCP tools for code queries; use run_terminal_cmd for builds, tests, git/runtime checks, and installed CLI tools. To inspect external URLs, use run_terminal_cmd with curl (if OS isolation blocks network access, explain that and suggest `/sandbox off` or `CHAMP_ISOLATION_ALLOW_NETWORK=1`). Make clean verified changes and do not exfiltrate secrets.";
 const MAX_PARALLEL_READ_TOOLS: usize = 4;
 const MAX_AUTO_VERIFY_ATTEMPTS: u32 = 3;
 
@@ -45,6 +46,18 @@ fn read_workspace_rule_file(workspace: &Path, path: &Path) -> Option<String> {
         None
     } else {
         Some(trimmed.to_string())
+    }
+}
+
+fn format_sandbox_note(status: &str, network_allowed: bool) -> String {
+    if network_allowed {
+        format!(
+            "Environment: sandbox={status}, docker_socket=unmounted, network=enabled. Socketless CLI tools with outbound access work normally; host daemons (e.g. /var/run/docker.sock) remain inaccessible. Do not repeatedly probe unavailable sockets."
+        )
+    } else {
+        format!(
+            "Environment: sandbox={status}, docker_socket=unmounted, network=disabled (set CHAMP_ISOLATION_ALLOW_NETWORK=1 for registry or internet access). External/network CLI commands will fail until networking is enabled; do not repeatedly probe unavailable sockets or blocked endpoints."
+        )
     }
 }
 
@@ -87,6 +100,10 @@ pub fn build_system_prompt(workspace: &Path, base: Option<&str>) -> String {
                 }
             }
         }
+    }
+    let iso = jobs::current_shell_isolation_info();
+    if iso.sandboxed {
+        parts.push(format_sandbox_note(&iso.status, iso.network_allowed));
     }
     parts.join("\n\n")
 }
@@ -170,6 +187,12 @@ pub struct TurnHooks {
     pub on_reasoning: Option<Box<dyn FnMut(&str) + Send>>,
     pub on_tool_start: Option<Box<dyn FnMut(&str, &str, &Value) + Send>>,
     pub on_tool_result: Option<Box<dyn FnMut(&str, &str, bool, &str) + Send>>,
+    pub on_delegated_agent: Option<
+        Box<
+            dyn FnMut(&str, &str, &str, crate::agent::runtime_lifecycle::DelegatedAgentEvent)
+                + Send,
+        >,
+    >,
     pub on_plan: Option<Box<dyn FnMut(&[tools::TodoItem]) + Send>>,
     pub on_ask_user: Option<Box<dyn FnMut(&str, &[String]) -> Option<String> + Send>>,
     pub approve: Option<Box<dyn FnMut(&tool_preview::ApprovalRequest) -> bool + Send>>,
@@ -224,6 +247,7 @@ pub struct AgentRuntimeContext {
     pub lsp: LspManager,
     pub read_only: bool,
     pub auto_approve: bool,
+    pub permission_profile: crate::policy_cmd::PermissionProfile,
     pub subagent_depth: u8,
     pub system_prompt: String,
     pub allowed_tools: Option<Vec<String>>,
@@ -278,6 +302,13 @@ impl AgentRuntimeContext {
             lsp,
             read_only,
             auto_approve,
+            permission_profile: if read_only {
+                crate::policy_cmd::PermissionProfile::ReadOnly
+            } else if auto_approve {
+                crate::policy_cmd::PermissionProfile::Autonomous
+            } else {
+                crate::policy_cmd::PermissionProfile::Supervised
+            },
             subagent_depth: 0,
             system_prompt: sys_prompt,
             allowed_tools: None,
@@ -491,29 +522,23 @@ impl AgentRuntimeContext {
     }
 
     pub fn set_permission_profile(&mut self, profile: &str) -> Result<(), String> {
-        self.session_policy_rules
-            .retain(|r| r.reason.as_deref() != Some("edit-only profile blocks shell execution"));
         match profile {
             "read-only" => {
                 self.read_only = true;
                 self.auto_approve = false;
-                Ok(())
-            }
-            "edit-only" | "workspace-write" => {
-                self.read_only = false;
-                self.auto_approve = false;
-                self.session_policy_rules
-                    .extend(crate::policy_cmd::edit_only_profile_rules());
+                self.permission_profile = crate::policy_cmd::PermissionProfile::ReadOnly;
                 Ok(())
             }
             "supervised" => {
                 self.read_only = false;
                 self.auto_approve = false;
+                self.permission_profile = crate::policy_cmd::PermissionProfile::Supervised;
                 Ok(())
             }
             "autonomous" => {
                 self.read_only = false;
                 self.auto_approve = true;
+                self.permission_profile = crate::policy_cmd::PermissionProfile::Autonomous;
                 Ok(())
             }
             other => Err(format!("unknown permission profile: {other}")),
@@ -739,11 +764,12 @@ pub async fn run_turn(
     endpoint: Option<&llm::LlmEndpoint>,
     _mcp: Option<&crate::mcp_client::McpHub>,
 ) -> Result<(String, &'static str), String> {
-    let read_only = permission_read_only(flags);
+    let profile = crate::policy_cmd::resolve_permission_profile_for_flags(flags)?;
+    let read_only = profile.read_only();
     if flags.commit && read_only {
         return Err("--commit cannot be combined with read-only permission profile".into());
     }
-    let auto_approve = flags.yes || flags.permission_profile.as_deref() == Some("autonomous");
+    let auto_approve = profile.auto_approve();
     let max_iter = flags.max_iterations.unwrap_or(40);
     let ep = if let Some(e) = endpoint {
         e.clone()
@@ -882,10 +908,9 @@ pub async fn run_turn(
 }
 
 pub fn permission_read_only(flags: &Flags) -> bool {
-    if flags.permission_profile.as_deref() == Some("read-only") {
-        return true;
-    }
-    std::env::var("CHAMP_PERMISSION_PROFILE").ok().as_deref() == Some("read-only")
+    crate::policy_cmd::resolve_permission_profile_for_flags(flags)
+        .map(crate::policy_cmd::PermissionProfile::read_only)
+        .unwrap_or(true)
 }
 
 fn stdin_is_tty() -> bool {
@@ -1367,10 +1392,11 @@ pub async fn run_loop_with_ctx(
             if arg_res.is_ok() && !(was_aborted && content == "error: cancelled") {
                 dedup.mark_if_new(id);
             }
+            let screened = crate::security::screen_untrusted_tool_output(&content);
             let budgeted = tools::budget_tool_output_with_spill(
                 Some(&ctx.workspace),
                 id,
-                &content,
+                &screened,
                 out_budget,
             );
             if let Some(sink) = jsonl.as_ref() {
@@ -1386,16 +1412,19 @@ pub async fn run_loop_with_ctx(
                 eprintln!("[tool] {name}");
             }
             let args_str = arg_res.as_ref().map(|v| v.to_string()).unwrap_or_default();
-            let mutated = match name.as_str() {
-                "write_file" | "create_file" | "edit_file" | "apply_hunks" | "apply_patch"
-                | "delete_file" => true,
-                "run_command" | "run_terminal_cmd" => arg_res
-                    .as_ref()
-                    .ok()
-                    .is_some_and(is_potentially_mutating_shell_args),
-                _ => false,
-            };
-            if let Some(trigger) = loop_guard.record_call(name, &args_str, ok, mutated) {
+            let mutated = ok
+                && match name.as_str() {
+                    "write_file" | "create_file" | "edit_file" | "apply_hunks" | "apply_patch"
+                    | "delete_file" => true,
+                    "run_command" | "run_terminal_cmd" => arg_res
+                        .as_ref()
+                        .ok()
+                        .is_some_and(is_workspace_mutating_shell_args),
+                    _ => false,
+                };
+            if let Some(trigger) =
+                loop_guard.record_call_with_output(name, &args_str, ok, mutated, &budgeted)
+            {
                 loop_trigger = Some(trigger);
             }
             ctx.messages.push(json!({
@@ -1459,7 +1488,10 @@ pub async fn run_loop_with_ctx(
     .await
 }
 
-fn is_potentially_mutating_shell_args(args: &Value) -> bool {
+/// Conservative check for shell commands that explicitly write to workspace files.
+/// Unknown commands (e.g. `docker info`, `curl`, `trivy image`) MUST NOT count as
+/// workspace mutation progress in `LoopGuard`.
+fn is_workspace_mutating_shell_args(args: &Value) -> bool {
     let raw = args
         .get("command")
         .or_else(|| args.get("cmd"))
@@ -1469,8 +1501,13 @@ fn is_potentially_mutating_shell_args(args: &Value) -> bool {
     if raw.is_empty() {
         return false;
     }
-    // Redirections or command chaining may mutate state.
-    if raw.contains('>') || raw.contains("&&") || raw.contains(';') || raw.contains('|') {
+    // Check explicit output redirection (ignore `2>&1` / `>/dev/null`).
+    let stripped = raw
+        .replace("2>&1", "")
+        .replace("1>&2", "")
+        .replace(">/dev/null", "")
+        .replace("> /dev/null", "");
+    if stripped.contains('>') {
         return true;
     }
     let mut parts = raw.split_whitespace();
@@ -1478,29 +1515,40 @@ fn is_potentially_mutating_shell_args(args: &Value) -> bool {
         return false;
     };
     let second = parts.next().unwrap_or("");
-    let is_read_only_cmd = matches!(
+    matches!(
         first,
-        "ls" | "cat"
-            | "head"
-            | "tail"
-            | "find"
-            | "rg"
-            | "grep"
-            | "pwd"
-            | "wc"
-            | "tree"
-            | "stat"
-            | "file"
-            | "which"
-            | "echo"
-    ) || (first == "git"
-        && matches!(
-            second,
-            "status" | "diff" | "log" | "show" | "branch" | "rev-parse" | "ls-files"
-        ))
-        || (first == "terraform"
-            && matches!(second, "validate" | "show" | "output" | "state" | "version"));
-    !is_read_only_cmd
+        "rm" | "mv"
+            | "cp"
+            | "mkdir"
+            | "rmdir"
+            | "touch"
+            | "tee"
+            | "chmod"
+            | "chown"
+            | "ln"
+            | "truncate"
+            | "patch"
+    ) || (first == "sed"
+        && raw
+            .split_whitespace()
+            .any(|t| t == "-i" || t.starts_with("-i")))
+        || (first == "git"
+            && matches!(
+                second,
+                "add"
+                    | "apply"
+                    | "checkout"
+                    | "switch"
+                    | "commit"
+                    | "mv"
+                    | "rm"
+                    | "restore"
+                    | "reset"
+                    | "revert"
+                    | "cherry-pick"
+                    | "merge"
+                    | "rebase"
+            ))
 }
 
 fn check_completion_finish_reason(finish_reason: &str) -> Result<(), String> {
@@ -2088,6 +2136,7 @@ async fn execute_tool_batch(
                             output_budget: Some(out_budget),
                             cancel: cancel_c,
                             pending_approvals: &pending_c,
+                            allowed_write_paths: None,
                         };
                         let ws_exec = ws_c.clone();
                         let name_exec = name_c.clone();
@@ -2266,6 +2315,7 @@ async fn execute_one_tool_lifecycle(
         output_budget,
         cancel: cancel_handle.clone(),
         pending_approvals: &ctx.pending_approvals,
+        allowed_write_paths: ctx.allowed_write_paths.as_deref(),
     };
 
     if LspManager::is_lsp_tool(name) {
@@ -2289,12 +2339,17 @@ async fn execute_one_tool_lifecycle(
         let endpoint = ctx.endpoint.clone();
         let read_only = ctx.read_only;
         let auto_approve = ctx.auto_approve;
+        let permission_profile = ctx.permission_profile;
         let subagent_depth = ctx.subagent_depth;
         let session_policy_rules = ctx.session_policy_rules.clone();
         let allowed_tools = ctx.allowed_tools.clone();
         let allowed_write_paths = ctx.allowed_write_paths.clone();
         let ssh_target = ctx.ssh_target.clone();
         let abort = hooks.abort.clone();
+        let on_delegated_agent = hooks
+            .on_delegated_agent
+            .take()
+            .map(|callback| Arc::new(std::sync::Mutex::new(callback)));
         return tool_lifecycle::run_tool_lifecycle(
             inv,
             runtime_auth,
@@ -2324,13 +2379,45 @@ async fn execute_one_tool_lifecycle(
                     .get("maxIterations")
                     .and_then(|v| v.as_u64())
                     .unwrap_or(15) as u32;
-                subagents::run_subagent(
+                if let Some(callback) = &on_delegated_agent {
+                    if let Ok(mut callback) = callback.lock() {
+                        callback(
+                            call_id,
+                            &role,
+                            &task,
+                            crate::agent::runtime_lifecycle::DelegatedAgentEvent::Started,
+                        );
+                    }
+                }
+                let activity_callback = on_delegated_agent.as_ref().map(|callback| {
+                    let parent_tool_id = call_id.to_string();
+                    let role = role.clone();
+                    let task = task.clone();
+                    let callback = Arc::clone(callback);
+                    Box::new(move |activity: String| {
+                        if let Ok(mut callback) = callback.lock() {
+                            callback(
+                                &parent_tool_id,
+                                &role,
+                                &task,
+                                crate::agent::runtime_lifecycle::DelegatedAgentEvent::Activity(
+                                    activity,
+                                ),
+                            );
+                        }
+                    }) as Box<dyn FnMut(String) + Send>
+                });
+                let lifecycle = crate::agent::runtime_lifecycle::RuntimeLifecycle::for_subagent(
+                    abort.map(|flag| crate::cancel::CancelHandle::from_legacy(Some(flag))),
+                );
+                let result = subagents::run_subagent_with_activity(
                     &workspace,
                     &endpoint,
                     subagents::SubagentRequest {
-                        role,
-                        task,
+                        role: role.clone(),
+                        task: task.clone(),
                         read_only: ro,
+                        permission_profile,
                         max_iterations,
                         model,
                         depth: subagent_depth,
@@ -2341,10 +2428,28 @@ async fn execute_one_tool_lifecycle(
                     },
                     read_only,
                     auto_approve,
-                    abort,
+                    lifecycle,
+                    activity_callback,
                 )
-                .await
-                .map(|outcome| {
+                .await;
+                if let Some(callback) = &on_delegated_agent {
+                    let status = match &result {
+                        Ok(outcome) if outcome.status == "completed" => {
+                            crate::agent::runtime_lifecycle::TerminalStatus::Completed
+                        }
+                        Ok(_) => crate::agent::runtime_lifecycle::TerminalStatus::Cancelled,
+                        Err(_) => crate::agent::runtime_lifecycle::TerminalStatus::Failed,
+                    };
+                    if let Ok(mut callback) = callback.lock() {
+                        callback(
+                            call_id,
+                            &role,
+                            &task,
+                            crate::agent::runtime_lifecycle::DelegatedAgentEvent::Finished(status),
+                        );
+                    }
+                }
+                result.map(|outcome| {
                     format!(
                         "[Subagent {} | model={}]\n{}",
                         outcome.role, outcome.model, outcome.output
@@ -2692,7 +2797,21 @@ mod tests {
         assert!(p.contains("Agent rule A"));
         assert!(p.contains("Claude rule B"));
         assert!(p.contains("Cursor rule C"));
+        assert!(p.contains("run_terminal_cmd"));
         let _ = std::fs::remove_dir_all(&ws);
+    }
+
+    #[test]
+    fn format_sandbox_note_distinguishes_network_enabled_and_disabled() {
+        let off = format_sandbox_note("bwrap", false);
+        assert!(off.contains("sandbox=bwrap"));
+        assert!(off.contains("network=disabled"));
+        assert!(off.contains("CHAMP_ISOLATION_ALLOW_NETWORK=1"));
+
+        let on = format_sandbox_note("bwrap", true);
+        assert!(on.contains("sandbox=bwrap"));
+        assert!(on.contains("network=enabled"));
+        assert!(on.contains("Socketless CLI tools"));
     }
 
     async fn spawn_mock_openai_sse_server(
@@ -3310,7 +3429,7 @@ while True:
         assert_eq!(status, "budget_exhausted");
         assert!(reply.contains("budget exhausted"));
         ctx.shutdown().await;
-        let _ = srv.abort();
+        srv.abort();
         if let Some(v) = prev {
             std::env::set_var("CHAMP_TURN_WALL_CLOCK_BUDGET_SECS", v);
         } else {
@@ -3977,5 +4096,39 @@ while True:
 
         ctx.shutdown().await;
         let _ = std::fs::remove_dir_all(&ws);
+    }
+
+    #[test]
+    fn workspace_mutation_heuristic_does_not_treat_probes_as_mutations() {
+        assert!(!is_workspace_mutating_shell_args(
+            &json!({"command": "docker info"})
+        ));
+        assert!(!is_workspace_mutating_shell_args(
+            &json!({"command": "docker info 2>&1 | head -n 20"})
+        ));
+        assert!(!is_workspace_mutating_shell_args(
+            &json!({"command": "trivy image quay.io/hellodk/base-image:tag"})
+        ));
+        assert!(!is_workspace_mutating_shell_args(
+            &json!({"command": "curl -sI https://quay.io/v2/"})
+        ));
+        assert!(!is_workspace_mutating_shell_args(
+            &json!({"command": "ls /var/run/docker.sock >/dev/null 2>&1"})
+        ));
+        assert!(!is_workspace_mutating_shell_args(
+            &json!({"command": "unknown-probe --check"})
+        ));
+        assert!(is_workspace_mutating_shell_args(
+            &json!({"command": "mkdir -p dist"})
+        ));
+        assert!(is_workspace_mutating_shell_args(
+            &json!({"command": "echo hi > out.txt"})
+        ));
+        assert!(is_workspace_mutating_shell_args(
+            &json!({"command": "git apply fix.patch"})
+        ));
+        assert!(is_workspace_mutating_shell_args(
+            &json!({"command": "sed -i 's/a/b/' Dockerfile"})
+        ));
     }
 }

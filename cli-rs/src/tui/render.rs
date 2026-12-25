@@ -13,7 +13,7 @@ use super::state::{
     format_model_display_name, job_rows, short_host_from_url, truncate_chars, EndpointHealthStatus,
     EndpointModalMode, ModelPickerRow, OverlayModal, TuiState,
 };
-use super::tool_cards::card_one_line;
+use super::tool_cards::card_one_line_with_max_width;
 
 /// Replace raw `\t` characters with space-padded columns so terminal tab-stop
 /// expansion can never push Ratatui modal borders out of alignment or leave
@@ -413,12 +413,27 @@ fn draw_ui_inner(f: &mut Frame, state: &mut TuiState) {
                 Constraint::Length(1),
             ])
             .split(inner);
-        let opts_line = if pq.options.is_empty() {
-            String::new()
-        } else {
-            format!("\nOptions: {}", pq.options.join(", "))
-        };
-        let q_body = Paragraph::new(format!("{}{opts_line}", pq.question))
+        let mut q_lines = vec![Line::from(Span::styled(
+            pq.question.clone(),
+            Style::default().fg(t.fg()).add_modifier(Modifier::BOLD),
+        ))];
+        if !pq.options.is_empty() {
+            let mut spans = vec![Span::styled("Options: ", Style::default().fg(t.muted()))];
+            for (idx, opt) in pq.options.iter().enumerate() {
+                if idx > 0 {
+                    spans.push(Span::styled("  ", Style::default().fg(t.muted())));
+                }
+                spans.push(Span::styled(
+                    format!(" {} ", opt),
+                    Style::default()
+                        .fg(t.accent())
+                        .bg(t.elevated_bg())
+                        .add_modifier(Modifier::BOLD),
+                ));
+            }
+            q_lines.push(Line::from(spans));
+        }
+        let q_body = Paragraph::new(q_lines)
             .style(modal_surface_style(t))
             .wrap(Wrap { trim: false });
         f.render_widget(q_body, q_chunks[0]);
@@ -431,7 +446,13 @@ fn draw_ui_inner(f: &mut Frame, state: &mut TuiState) {
         } else {
             ans_disp_w.saturating_sub(qw.saturating_sub(1))
         };
-        let ans_para = Paragraph::new(format!("Answer: {}", pq.answer))
+        let ans_para = Paragraph::new(Line::from(vec![
+            Span::styled(
+                "Answer: ",
+                Style::default().fg(t.accent()).add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(pq.answer.clone(), Style::default().fg(t.fg())),
+        ]))
             .style(modal_surface_style(t))
             .scroll((0, ans_h_scroll as u16));
         f.render_widget(ans_para, q_chunks[1]);
@@ -455,9 +476,10 @@ fn draw_ui_inner(f: &mut Frame, state: &mut TuiState) {
             let popup = centered_rect(if compact { 92 } else { 75 }, 50, area);
             f.render_widget(Clear, popup);
             let card = rec.to_card();
+            let card_max_width = (popup.width.saturating_sub(4) as usize).max(20);
             let body = format!(
                 "{}\n\nSummary: {}\n\nOutput:\n{}",
-                card_one_line(&card),
+                card_one_line_with_max_width(&card, card_max_width),
                 rec.args_summary,
                 rec.expanded_output()
             );
@@ -1068,7 +1090,8 @@ fn draw_overlay_modal(f: &mut Frame, state: &mut TuiState, compact: bool, area: 
                 )
             } else {
                 let start = state.logs_scroll.min(lines.len().saturating_sub(1));
-                format!("{}\n\n{}", path.display(), lines[start..].join("\n"))
+                let scrubbed = crate::security::scrub_secrets_unbounded(&lines[start..].join("\n"));
+                format!("{}\n\n{scrubbed}", path.display())
             };
             let p = Paragraph::new(expand_tabs_for_tui(&body))
                 .style(modal_surface_style(t))

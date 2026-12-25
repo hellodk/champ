@@ -307,22 +307,6 @@ pub fn tool_specs(read_only: bool, mcp: Option<&crate::mcp_client::McpHub>) -> V
             "type": "object",
             "properties": {},
         })),
-        tool("jira_search", "Search Jira with JQL (requires JIRA_* env vars)", json!({
-            "type": "object",
-            "properties": {
-                "jql": { "type": "string" },
-                "max_results": { "type": "integer" }
-            },
-            "required": ["jql"]
-        })),
-        tool("confluence_search", "Search Confluence with CQL (requires CONFLUENCE_* env)", json!({
-            "type": "object",
-            "properties": {
-                "cql": { "type": "string" },
-                "limit": { "type": "integer" }
-            },
-            "required": ["cql"]
-        })),
         tool(
             "list_terminal_jobs",
             "List background shell jobs started in this workspace.",
@@ -342,6 +326,34 @@ pub fn tool_specs(read_only: bool, mcp: Option<&crate::mcp_client::McpHub>) -> V
             }),
         ),
     ];
+    if super::integrations::is_jira_configured() {
+        tools.push(tool(
+            "jira_search",
+            "Search Jira with JQL (requires JIRA_* env vars)",
+            json!({
+                "type": "object",
+                "properties": {
+                    "jql": { "type": "string" },
+                    "max_results": { "type": "integer" }
+                },
+                "required": ["jql"]
+            }),
+        ));
+    }
+    if super::integrations::is_confluence_configured() {
+        tools.push(tool(
+            "confluence_search",
+            "Search Confluence with CQL (requires CONFLUENCE_* env)",
+            json!({
+                "type": "object",
+                "properties": {
+                    "cql": { "type": "string" },
+                    "limit": { "type": "integer" }
+                },
+                "required": ["cql"]
+            }),
+        ));
+    }
     if !read_only {
         tools.push(tool(
             "write_file",
@@ -402,7 +414,7 @@ pub fn tool_specs(read_only: bool, mcp: Option<&crate::mcp_client::McpHub>) -> V
         ));
         tools.push(tool(
             "run_terminal_cmd",
-            "Run a shell command in the workspace (supports background: true; dangerous patterns blocked)",
+            "Execute a shell command in the workspace (builds, tests, installed CLI tools, runtime checks). Supports background: true; destructive patterns and privilege escalation are blocked.",
             json!({
                 "type": "object",
                 "properties": {
@@ -577,7 +589,7 @@ pub fn path_matches_owns(rel_path: &str, owns: &[String]) -> bool {
     })
 }
 
-fn check_allowed_write_path(
+pub(crate) fn check_allowed_write_path(
     workspace: &Path,
     path: &Path,
     allowed_write_paths: Option<&[String]>,
@@ -595,7 +607,7 @@ fn check_allowed_write_path(
     Ok(())
 }
 
-fn check_protected_write_path(workspace: &Path, path: &Path) -> Result<(), String> {
+pub(crate) fn check_protected_write_path(workspace: &Path, path: &Path) -> Result<(), String> {
     let rel = strip_prefix(workspace, path).replace('\\', "/");
     let lower = rel.trim_start_matches("./").to_ascii_lowercase();
     if matches!(
@@ -624,6 +636,11 @@ fn check_protected_write_path(workspace: &Path, path: &Path) -> Result<(), Strin
         return Err(format!("refusing to modify protected security file: {rel}"));
     }
     Ok(())
+}
+
+pub(crate) fn read_contained_text(workspace: &Path, rel: &str) -> Result<String, String> {
+    let contained = super::contained_fs::ContainedPath::open_read(workspace, rel)?;
+    contained.read_to_string()
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -662,6 +679,7 @@ pub async fn preflight_hooks_and_policy(
     auto_approve: bool,
     requires_approval: bool,
     approve: Option<&mut (dyn FnMut(&super::tool_preview::ApprovalRequest) -> bool + Send)>,
+    allowed_write_paths: Option<&[String]>,
 ) -> Result<(String, Value, Option<String>), String> {
     let pre = run_tool_hooks(HookEvent::PreToolUse, name, args, workspace).await;
     if let Some(reason) = pre.blocked {
@@ -685,7 +703,12 @@ pub async fn preflight_hooks_and_policy(
         return Err(eval.reason);
     }
     if eval.decision == "ASK" {
-        let preview = super::tool_preview::build_tool_preview(workspace, name, &effective_args);
+        let preview = super::tool_preview::build_tool_preview_with_owns(
+            workspace,
+            name,
+            &effective_args,
+            allowed_write_paths,
+        );
         let cacheable = crate::policy_cmd::is_session_cacheable_ask(
             &layers,
             Some(workspace),
@@ -818,6 +841,7 @@ pub async fn execute_with_session_rules_and_writes(
         auto_approve,
         requires,
         approve,
+        allowed_write_paths,
     )
     .await?;
     let started = std::time::Instant::now();
@@ -938,7 +962,7 @@ pub(super) async fn execute_inner_with_context(
             use std::io::Read;
 
             let rel = arg_str(args, "path")?;
-            let path = resolve_in_workspace(workspace, &rel)?;
+            let contained = super::contained_fs::ContainedPath::open_read(workspace, &rel)?;
             let start_line = args
                 .get("start_line")
                 .or_else(|| args.get("startLine"))
@@ -955,7 +979,7 @@ pub(super) async fn execute_inner_with_context(
                 if e < s {
                     return Err("end_line must be >= start_line".into());
                 }
-                let file = fs::File::open(&path).map_err(|err| err.to_string())?;
+                let file = contained.open_read_file()?;
                 let mut reader = std::io::BufReader::with_capacity(8192, file);
                 let mut out = Vec::new();
                 let mut out_bytes = 0usize;
@@ -1007,7 +1031,7 @@ pub(super) async fn execute_inner_with_context(
                 });
             }
 
-            let file = fs::File::open(&path).map_err(|e| e.to_string())?;
+            let file = contained.open_read_file()?;
             let mut buf = Vec::with_capacity(8192);
             file.take((MAX_READ + 1) as u64)
                 .read_to_end(&mut buf)
@@ -1085,7 +1109,12 @@ pub(super) async fn execute_inner_with_context(
                 }
                 let remaining = MAX_READ.saturating_sub(total_bytes);
                 let read_cap = remaining.min(per_file_cap);
-                let Ok(file) = fs::File::open(&resolved) else {
+                let Ok(contained) = super::contained_fs::ContainedPath::open_read(workspace, rel)
+                else {
+                    sections.push(format!("=== {rel} ===\n[error: unable to open file]"));
+                    continue;
+                };
+                let Ok(file) = contained.open_read_file() else {
                     sections.push(format!("=== {rel} ===\n[error: unable to open file]"));
                     continue;
                 };
@@ -1470,11 +1499,10 @@ pub(super) async fn execute_inner_with_context(
             })
         }
         "architecture_overview" => {
-            let path = match resolve_in_workspace(workspace, "docs/ARCHITECTURE.md") {
-                Ok(p) if p.is_file() => p,
-                _ => return Ok("docs/ARCHITECTURE.md not found in workspace\n".into()),
+            let text = match read_contained_text(workspace, "docs/ARCHITECTURE.md") {
+                Ok(t) => t,
+                Err(_) => return Ok("docs/ARCHITECTURE.md not found in workspace\n".into()),
             };
-            let text = fs::read_to_string(&path).map_err(|e| e.to_string())?;
             let mut preview: String = text.chars().take(12_000).collect();
             if let Some(blurb) = crate::index_cmd::index_metadata_blurb(workspace) {
                 preview.push_str("\n\n");
@@ -1501,11 +1529,13 @@ pub(super) async fn execute_inner_with_context(
             let path = resolve_in_workspace_for_write(workspace, &rel)?;
             check_protected_write_path(workspace, &path)?;
             check_allowed_write_path(workspace, &path, allowed_write_paths)?;
-            let old_content = fs::read_to_string(&path).unwrap_or_default();
-            if let Some(parent) = path.parent() {
-                fs::create_dir_all(parent).map_err(|e| e.to_string())?;
-            }
-            fs::write(&path, content.as_bytes()).map_err(|e| e.to_string())?;
+            let contained = super::contained_fs::ContainedPath::open_write(workspace, &rel)?;
+            let old_content = match contained.read_existing_to_string() {
+                Ok(text) => text,
+                Err(error) if error.contains("No such file or directory") => String::new(),
+                Err(error) => return Err(error),
+            };
+            contained.write_bytes(content.as_bytes())?;
             let rel_stored = strip_prefix(workspace, &path);
             pending_edits.push(crate::review_cmd::PendingEdit {
                 path: rel_stored.clone(),
@@ -1528,7 +1558,8 @@ pub(super) async fn execute_inner_with_context(
             let path = resolve_in_workspace_for_write(workspace, &rel)?;
             check_protected_write_path(workspace, &path)?;
             check_allowed_write_path(workspace, &path, allowed_write_paths)?;
-            let text = fs::read_to_string(&path).map_err(|e| e.to_string())?;
+            let contained = super::contained_fs::ContainedPath::open_write(workspace, &rel)?;
+            let text = contained.read_existing_to_string()?;
             if !text.contains(&old) {
                 return Err("old_string not found".into());
             }
@@ -1537,7 +1568,7 @@ pub(super) async fn execute_inner_with_context(
             } else {
                 text.replacen(&old, &new, 1)
             };
-            fs::write(&path, &updated).map_err(|e| e.to_string())?;
+            contained.write_bytes(updated.as_bytes())?;
             let rel_stored = strip_prefix(workspace, &path);
             pending_edits.push(crate::review_cmd::PendingEdit {
                 path: rel_stored.clone(),
@@ -1558,26 +1589,10 @@ pub(super) async fn execute_inner_with_context(
             let path = resolve_in_workspace_for_write(workspace, &rel)?;
             check_protected_write_path(workspace, &path)?;
             check_allowed_write_path(workspace, &path, allowed_write_paths)?;
-            let orig = fs::read_to_string(&path).map_err(|e| e.to_string())?;
-            let mut updated = orig.clone();
-            for (idx, h) in hunks.iter().enumerate() {
-                let old = h
-                    .get("old_string")
-                    .and_then(|v| v.as_str())
-                    .ok_or_else(|| format!("hunk {idx} missing old_string"))?;
-                if old.is_empty() {
-                    return Err(format!("hunk {idx}: old_string cannot be empty"));
-                }
-                let new = h
-                    .get("new_string")
-                    .and_then(|v| v.as_str())
-                    .ok_or_else(|| format!("hunk {idx} missing new_string"))?;
-                if !updated.contains(old) {
-                    return Err(format!("hunk {idx}: old_string not found"));
-                }
-                updated = updated.replacen(old, new, 1);
-            }
-            fs::write(&path, &updated).map_err(|e| e.to_string())?;
+            let contained = super::contained_fs::ContainedPath::open_write(workspace, &rel)?;
+            let orig = contained.read_existing_to_string()?;
+            let updated = super::tool_preview::plan_hunks(&orig, hunks)?;
+            contained.write_bytes(updated.as_bytes())?;
             let rel_stored = strip_prefix(workspace, &path);
             let old_lines = orig.lines().count();
             let new_lines = updated.lines().count();
@@ -1701,11 +1716,9 @@ pub(super) async fn execute_inner_with_context(
             let path = resolve_in_workspace_for_write(workspace, &rel)?;
             check_protected_write_path(workspace, &path)?;
             check_allowed_write_path(workspace, &path, allowed_write_paths)?;
-            if path.is_dir() {
-                return Err("delete_file only removes files, not directories".into());
-            }
-            let old_content = fs::read_to_string(&path).unwrap_or_default();
-            fs::remove_file(&path).map_err(|e| e.to_string())?;
+            let contained = super::contained_fs::ContainedPath::open_unlink(workspace, &rel)?;
+            let old_content = contained.read_existing_to_string().unwrap_or_default();
+            contained.unlink_file()?;
             let rel_stored = strip_prefix(workspace, &path);
             pending_edits.push(crate::review_cmd::PendingEdit {
                 path: rel_stored.clone(),
@@ -1992,124 +2005,253 @@ fn shell_timeout_duration() -> std::time::Duration {
 /// Maximum bytes retained per stream (stdout/stderr) for foreground commands (matches background job cap).
 const MAX_FOREGROUND_OUTPUT_BYTES: usize = 512 * 1024;
 
-async fn read_async_bounded<R: tokio::io::AsyncRead + Unpin>(
+#[derive(Default)]
+struct BoundedCapture {
+    bytes: Vec<u8>,
+    total: usize,
+    truncated: bool,
+}
+
+async fn read_async_bounded_into<R: tokio::io::AsyncRead + Unpin>(
     mut reader: R,
     limit: usize,
-) -> (Vec<u8>, usize, bool) {
+    capture: std::sync::Arc<std::sync::Mutex<BoundedCapture>>,
+) {
     use tokio::io::AsyncReadExt;
-    let mut captured = Vec::new();
-    let mut total = 0usize;
-    let mut truncated = false;
     let mut buf = [0u8; 8192];
     loop {
         match reader.read(&mut buf).await {
             Ok(0) => break,
             Ok(n) => {
-                total = total.saturating_add(n);
-                if captured.len() < limit {
-                    let take = (limit - captured.len()).min(n);
-                    captured.extend_from_slice(&buf[..take]);
+                let mut guard = capture.lock().unwrap_or_else(|e| e.into_inner());
+                guard.total = guard.total.saturating_add(n);
+                if guard.bytes.len() < limit {
+                    let take = (limit - guard.bytes.len()).min(n);
+                    guard.bytes.extend_from_slice(&buf[..take]);
                     if take < n {
-                        truncated = true;
+                        guard.truncated = true;
                     }
                 } else {
-                    truncated = true;
+                    guard.truncated = true;
                 }
             }
             Err(_) => break,
         }
     }
-    (captured, total, truncated)
 }
 
-async fn format_process_output(
+fn take_capture(
+    capture: &std::sync::Arc<std::sync::Mutex<BoundedCapture>>,
+) -> (String, usize, bool) {
+    let guard = capture.lock().unwrap_or_else(|e| e.into_inner());
+    (
+        String::from_utf8_lossy(&guard.bytes).into_owned(),
+        guard.total,
+        guard.truncated,
+    )
+}
+
+/// Structured result for foreground shell and git command execution.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct ShellExecutionResult {
+    pub stdout: String,
+    pub stdout_total_bytes: usize,
+    pub stdout_truncated: bool,
+    pub stderr: String,
+    pub stderr_total_bytes: usize,
+    pub stderr_truncated: bool,
+    pub exit_code: Option<i32>,
+    pub timed_out: bool,
+    pub timeout_secs: u64,
+    pub isolation: super::jobs::ShellIsolationInfo,
+}
+
+impl ShellExecutionResult {
+    pub fn succeeded(&self) -> bool {
+        self.exit_code == Some(0) && !self.timed_out
+    }
+
+    pub fn format_output(&self) -> String {
+        let mut text = String::new();
+        text.push_str(&self.stdout);
+        if self.stdout_truncated {
+            text.push_str(&format!(
+                "\n... [stdout truncated at {} KiB; total {} bytes]",
+                MAX_FOREGROUND_OUTPUT_BYTES / 1024,
+                self.stdout_total_bytes
+            ));
+        }
+        if !self.stderr.is_empty() {
+            if !text.is_empty() && !text.ends_with('\n') {
+                text.push('\n');
+            }
+            text.push_str("stderr:\n");
+            text.push_str(&self.stderr);
+            if self.stderr_truncated {
+                text.push_str(&format!(
+                    "\n... [stderr truncated at {} KiB; total {} bytes]",
+                    MAX_FOREGROUND_OUTPUT_BYTES / 1024,
+                    self.stderr_total_bytes
+                ));
+            }
+        }
+        if self.timed_out {
+            if !text.is_empty() && !text.ends_with('\n') {
+                text.push('\n');
+            }
+            text.push_str(&format!(
+                "command timed out after {}s and its process group was terminated\n",
+                self.timeout_secs
+            ));
+        }
+        if !self.succeeded()
+            && self.isolation.sandboxed
+            && !self.isolation.network_allowed
+            && super::loop_guard::classify_infrastructure_failure(&text)
+                == Some("dns_resolution_failed")
+        {
+            if !text.is_empty() && !text.ends_with('\n') {
+                text.push('\n');
+            }
+            text.push_str(
+                "Hint: shell sandbox has network disabled (set CHAMP_ISOLATION_ALLOW_NETWORK=1 to allow outbound access).\n",
+            );
+        }
+        let exit_label = match self.exit_code {
+            Some(code) => code.to_string(),
+            None if self.timed_out => "timeout".to_string(),
+            None => "-1".to_string(),
+        };
+        text.push_str(&format!("\nexit={exit_label}\n"));
+        text
+    }
+}
+
+async fn run_command_structured(
     mut cmd: tokio::process::Command,
     timeout: std::time::Duration,
-) -> Result<String, String> {
+    isolation: super::jobs::ShellIsolationInfo,
+) -> Result<ShellExecutionResult, String> {
     cmd.kill_on_drop(true)
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped());
     let mut child = cmd.spawn().map_err(|e| e.to_string())?;
+    let child_pid = child.id();
     let stdout_pipe = child.stdout.take();
     let stderr_pipe = child.stderr.take();
 
-    let run = async {
-        let out_fut = async {
-            match stdout_pipe {
-                Some(r) => read_async_bounded(r, MAX_FOREGROUND_OUTPUT_BYTES).await,
-                None => (Vec::new(), 0, false),
-            }
-        };
-        let err_fut = async {
-            match stderr_pipe {
-                Some(r) => read_async_bounded(r, MAX_FOREGROUND_OUTPUT_BYTES).await,
-                None => (Vec::new(), 0, false),
-            }
-        };
-        let (
-            status,
-            (stdout_bytes, stdout_total, stdout_trunc),
-            (stderr_bytes, stderr_total, stderr_trunc),
-        ) = tokio::join!(child.wait(), out_fut, err_fut);
-        let status = status.map_err(|e| e.to_string())?;
-        Ok::<_, String>((
-            status,
-            stdout_bytes,
-            stdout_total,
-            stdout_trunc,
-            stderr_bytes,
-            stderr_total,
-            stderr_trunc,
-        ))
-    };
+    let out_capture = std::sync::Arc::new(std::sync::Mutex::new(BoundedCapture::default()));
+    let err_capture = std::sync::Arc::new(std::sync::Mutex::new(BoundedCapture::default()));
+    let mut out_task = stdout_pipe.map(|r| {
+        let cap = std::sync::Arc::clone(&out_capture);
+        tokio::spawn(read_async_bounded_into(r, MAX_FOREGROUND_OUTPUT_BYTES, cap))
+    });
+    let mut err_task = stderr_pipe.map(|r| {
+        let cap = std::sync::Arc::clone(&err_capture);
+        tokio::spawn(read_async_bounded_into(r, MAX_FOREGROUND_OUTPUT_BYTES, cap))
+    });
 
-    let (
-        status,
-        stdout_bytes,
-        stdout_total,
-        stdout_trunc,
-        stderr_bytes,
-        stderr_total,
-        stderr_trunc,
-    ) = tokio::time::timeout(timeout, run)
-        .await
-        .map_err(|_| format!("command timed out after {}s", timeout.as_secs()))??;
-
-    let mut text = String::new();
-    text.push_str(&String::from_utf8_lossy(&stdout_bytes));
-    if stdout_trunc {
-        text.push_str(&format!(
-            "\n... [stdout truncated at {} KiB; total {} bytes]",
-            MAX_FOREGROUND_OUTPUT_BYTES / 1024,
-            stdout_total
-        ));
-    }
-    if !stderr_bytes.is_empty() {
-        text.push_str("\nstderr:\n");
-        text.push_str(&String::from_utf8_lossy(&stderr_bytes));
-        if stderr_trunc {
-            text.push_str(&format!(
-                "\n... [stderr truncated at {} KiB; total {} bytes]",
-                MAX_FOREGROUND_OUTPUT_BYTES / 1024,
-                stderr_total
-            ));
+    match tokio::time::timeout(timeout, child.wait()).await {
+        Ok(status_res) => {
+            let status = status_res.map_err(|e| e.to_string())?;
+            if let Some(task) = out_task.take() {
+                let _ = task.await;
+            }
+            if let Some(task) = err_task.take() {
+                let _ = task.await;
+            }
+            let (stdout, stdout_total_bytes, stdout_truncated) = take_capture(&out_capture);
+            let (stderr, stderr_total_bytes, stderr_truncated) = take_capture(&err_capture);
+            Ok(ShellExecutionResult {
+                stdout,
+                stdout_total_bytes,
+                stdout_truncated,
+                stderr,
+                stderr_total_bytes,
+                stderr_truncated,
+                exit_code: status.code(),
+                timed_out: false,
+                timeout_secs: timeout.as_secs(),
+                isolation,
+            })
+        }
+        Err(_) => {
+            super::jobs::terminate_process_group(child_pid);
+            let _ = child.kill().await;
+            let _ = child.wait().await;
+            let drain = std::time::Duration::from_millis(250);
+            if let Some(task) = out_task.take() {
+                let abort = task.abort_handle();
+                if tokio::time::timeout(drain, task).await.is_err() {
+                    abort.abort();
+                }
+            }
+            if let Some(task) = err_task.take() {
+                let abort = task.abort_handle();
+                if tokio::time::timeout(drain, task).await.is_err() {
+                    abort.abort();
+                }
+            }
+            let (stdout, stdout_total_bytes, stdout_truncated) = take_capture(&out_capture);
+            let (stderr, stderr_total_bytes, stderr_truncated) = take_capture(&err_capture);
+            Ok(ShellExecutionResult {
+                stdout,
+                stdout_total_bytes,
+                stdout_truncated,
+                stderr,
+                stderr_total_bytes,
+                stderr_truncated,
+                exit_code: None,
+                timed_out: true,
+                timeout_secs: timeout.as_secs(),
+                isolation,
+            })
         }
     }
-    text.push_str(&format!("\nexit={}\n", status.code().unwrap_or(-1)));
-    Ok(text)
+}
+
+fn shell_result_to_tool_output(result: ShellExecutionResult) -> Result<String, String> {
+    let text = result.format_output();
+    if result.succeeded() {
+        Ok(text)
+    } else {
+        Err(text)
+    }
 }
 
 async fn run_git_args(workspace: &Path, args: &[&str]) -> Result<String, String> {
     let mut cmd = tokio::process::Command::new("git");
     cmd.args(args).current_dir(workspace);
+    #[cfg(unix)]
+    unsafe {
+        cmd.pre_exec(|| {
+            libc::setpgid(0, 0);
+            Ok(())
+        });
+    }
     crate::security::strip_sensitive_env_tokio(&mut cmd);
-    format_process_output(cmd, shell_timeout_duration()).await
+    let isolation = super::jobs::ShellIsolationInfo {
+        sandboxed: false,
+        status: "git subprocess".into(),
+        network_allowed: true,
+    };
+    let result = run_command_structured(cmd, shell_timeout_duration(), isolation).await?;
+    shell_result_to_tool_output(result)
 }
 
 async fn run_shell(workspace: &Path, command: &str) -> Result<String, String> {
+    let result = run_shell_structured(workspace, command).await?;
+    shell_result_to_tool_output(result)
+}
+
+pub async fn run_shell_structured(
+    workspace: &Path,
+    command: &str,
+) -> Result<ShellExecutionResult, String> {
     let cmd = build_shell_command(workspace, command)?;
-    format_process_output(cmd, shell_timeout_duration()).await
+    let isolation = super::jobs::current_shell_isolation_info();
+    run_command_structured(cmd, shell_timeout_duration(), isolation).await
 }
 
 fn read_line_bounded<R: std::io::BufRead>(
@@ -2214,6 +2356,24 @@ mod tests {
     }
 
     #[test]
+    fn run_terminal_cmd_spec_describes_cli_tools_and_runtime_checks() {
+        let specs = tool_specs(false, None);
+        let desc = specs
+            .iter()
+            .find_map(|t| {
+                let f = t.get("function")?;
+                if f.get("name")?.as_str()? == "run_terminal_cmd" {
+                    f.get("description")?.as_str()
+                } else {
+                    None
+                }
+            })
+            .expect("run_terminal_cmd tool must be present when read_only is false");
+        assert!(desc.contains("installed CLI tools"));
+        assert!(desc.contains("runtime checks"));
+    }
+
+    #[test]
     fn read_file_lines_write_new_file_apply_hunks_and_delete() {
         let _guard = crate::security::TEST_ENV_LOCK
             .lock()
@@ -2293,6 +2453,68 @@ mod tests {
             assert!(!ws.join("nested/demo.rs").exists());
         });
 
+        let _ = fs::remove_dir_all(&ws);
+    }
+
+    #[tokio::test]
+    async fn apply_hunks_rejects_ambiguous_and_overlapping_matches_without_writing() {
+        let ws = std::env::temp_dir().join(format!("champ-tools-hunks-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&ws);
+        fs::create_dir_all(&ws).unwrap();
+        let orig = "timeout = 30\nkeep\ntimeout = 30\n";
+        fs::write(ws.join("cfg.txt"), orig).unwrap();
+        let mut pending = Vec::new();
+
+        let ambiguous = execute_inner(
+            &ws,
+            "apply_hunks",
+            &json!({"path": "cfg.txt", "hunks": [
+                {"old_string": "timeout = 30", "new_string": "timeout = 60"}
+            ]}),
+            true,
+            &mut pending,
+            None,
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            ambiguous.contains("Ambiguous match"),
+            "got: {ambiguous}"
+        );
+        assert_eq!(fs::read_to_string(ws.join("cfg.txt")).unwrap(), orig);
+
+        // Overlapping hunks: second hunk is made ambiguous/unmatched by the first.
+        let overlapping = execute_inner(
+            &ws,
+            "apply_hunks",
+            &json!({"path": "cfg.txt", "hunks": [
+                {"old_string": "timeout = 30\nkeep", "new_string": "changed"},
+                {"old_string": "timeout = 30", "new_string": "timeout = 60"}
+            ]}),
+            true,
+            &mut pending,
+            None,
+        )
+        .await;
+        assert!(overlapping.is_ok(), "one remaining unique match should succeed: {overlapping:?}");
+        assert_eq!(fs::read_to_string(ws.join("cfg.txt")).unwrap(), "changed\ntimeout = 60\n");
+
+        // Zero matches rejects deterministically and leaves bytes unchanged.
+        let before = fs::read_to_string(ws.join("cfg.txt")).unwrap();
+        let missing = execute_inner(
+            &ws,
+            "apply_hunks",
+            &json!({"path": "cfg.txt", "hunks": [
+                {"old_string": "NOPE", "new_string": "X"}
+            ]}),
+            true,
+            &mut pending,
+            None,
+        )
+        .await
+        .unwrap_err();
+        assert!(missing.contains("old_string not found"), "got: {missing}");
+        assert_eq!(fs::read_to_string(ws.join("cfg.txt")).unwrap(), before);
         let _ = fs::remove_dir_all(&ws);
     }
 
@@ -2420,5 +2642,99 @@ mod tests {
         assert!(batch.contains("path escapes workspace"));
 
         let _ = fs::remove_dir_all(&ws);
+    }
+
+    #[tokio::test]
+    async fn run_shell_returns_err_on_nonzero_exit_and_ok_on_zero() {
+        let ws = std::env::temp_dir().join(format!("champ-shell-exit-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&ws);
+        fs::create_dir_all(&ws).unwrap();
+
+        let ok = run_shell(&ws, "echo hello").await;
+        assert!(ok.is_ok(), "expected Ok on exit=0, got {ok:?}");
+        let ok_text = ok.unwrap();
+        assert!(ok_text.contains("hello"));
+        assert!(ok_text.contains("exit=0"));
+
+        #[cfg(windows)]
+        let fail_cmd = "echo oops 1>&2 & exit /b 2";
+        #[cfg(not(windows))]
+        let fail_cmd = "echo oops >&2; exit 2";
+        let err = run_shell(&ws, fail_cmd).await;
+        assert!(err.is_err(), "expected Err on exit=2, got {err:?}");
+        let err_text = err.unwrap_err();
+        assert!(err_text.contains("stderr:"));
+        assert!(err_text.contains("oops"));
+        assert!(err_text.contains("exit=2"));
+
+        let _ = fs::remove_dir_all(&ws);
+    }
+
+    #[tokio::test]
+    async fn run_command_structured_preserves_stdout_stderr_and_timeout() {
+        let mut cmd = tokio::process::Command::new("sh");
+        cmd.args(["-c", "echo out; echo err >&2; exit 7"]);
+        let iso = super::super::jobs::ShellIsolationInfo {
+            sandboxed: false,
+            status: "test".into(),
+            network_allowed: true,
+        };
+        let res = run_command_structured(cmd, std::time::Duration::from_secs(5), iso.clone())
+            .await
+            .unwrap();
+        assert!(!res.succeeded());
+        assert_eq!(res.exit_code, Some(7));
+        assert!(!res.timed_out);
+        assert!(res.stdout.contains("out"));
+        assert!(res.stderr.contains("err"));
+
+        let mut slow_cmd = tokio::process::Command::new("sh");
+        slow_cmd.args(["-c", "echo partial-out; echo partial-err >&2; sleep 30"]);
+        #[cfg(unix)]
+        unsafe {
+            slow_cmd.pre_exec(|| {
+                libc::setpgid(0, 0);
+                Ok(())
+            });
+        }
+        let timeout_res =
+            run_command_structured(slow_cmd, std::time::Duration::from_millis(200), iso)
+                .await
+                .unwrap();
+        assert!(!timeout_res.succeeded());
+        assert!(timeout_res.timed_out);
+        assert_eq!(timeout_res.exit_code, None);
+        assert!(timeout_res.stdout.contains("partial-out"));
+        assert!(timeout_res.stderr.contains("partial-err"));
+        assert!(timeout_res.format_output().contains("exit=timeout"));
+    }
+
+    #[test]
+    fn format_output_adds_network_hint_only_when_sandboxed_offline_dns_fails() {
+        let offline = ShellExecutionResult {
+            stdout: String::new(),
+            stdout_total_bytes: 0,
+            stdout_truncated: false,
+            stderr: "curl: (6) Could not resolve host: quay.io\n".into(),
+            stderr_total_bytes: 42,
+            stderr_truncated: false,
+            exit_code: Some(6),
+            timed_out: false,
+            timeout_secs: 60,
+            isolation: super::super::jobs::ShellIsolationInfo {
+                sandboxed: true,
+                status: "bwrap".into(),
+                network_allowed: false,
+            },
+        };
+        assert!(offline
+            .format_output()
+            .contains("CHAMP_ISOLATION_ALLOW_NETWORK=1"));
+
+        let mut online = offline.clone();
+        online.isolation.network_allowed = true;
+        assert!(!online
+            .format_output()
+            .contains("CHAMP_ISOLATION_ALLOW_NETWORK=1"));
     }
 }

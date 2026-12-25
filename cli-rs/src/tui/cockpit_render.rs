@@ -5,6 +5,7 @@ use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, Clear, Paragraph, Wrap};
 use ratatui::Frame;
+use std::sync::Arc;
 
 use super::render::wrapped_line_count;
 use super::state::{
@@ -14,8 +15,135 @@ use super::state::{
     MAX_LSP_DIAGNOSTIC_MSG_CHARS, MAX_LSP_INSPECTOR_BYTES,
 };
 
+fn visible_item_range(
+    starts: &[usize],
+    heights: &[usize],
+    scroll_top: usize,
+    viewport_height: usize,
+    overscan: usize,
+) -> std::ops::Range<usize> {
+    if starts.is_empty() || viewport_height == 0 {
+        return 0..0;
+    }
+    let first_visible = starts
+        .partition_point(|&start| start <= scroll_top)
+        .saturating_sub(1);
+    let viewport_end = scroll_top.saturating_add(viewport_height);
+    let last_visible_exclusive = starts.partition_point(|&start| start < viewport_end);
+    let start = first_visible.saturating_sub(overscan);
+    let end = last_visible_exclusive
+        .saturating_add(overscan)
+        .min(heights.len());
+    start..end.max(start).min(heights.len())
+}
+
 pub fn format_terminal_title() -> String {
     format!("Champ v{}", crate::version_string())
+}
+
+#[cfg(test)]
+mod transcript_virtualization_tests {
+    use super::visible_item_range;
+
+    #[test]
+    fn visible_item_window_is_bounded_and_includes_overscan() {
+        let starts = (0..20_000).map(|idx| idx * 3).collect::<Vec<_>>();
+        let heights = vec![3; starts.len()];
+        let range = visible_item_range(&starts, &heights, 30_000, 20, 2);
+        assert_eq!(range, 9_998..10_009);
+        assert!(range.len() <= 20 + 2 * 2 + 1);
+    }
+
+    #[tokio::test]
+    async fn streaming_deltas_reuse_prefix_cache_and_theme_toggle_rebuilds() {
+        use super::compute_transcript_layout;
+        use crate::agent::providers::{detect_capabilities, ProviderKind};
+        use crate::tui::state::{TranscriptKind, TuiState, TuiTheme, WorkerEvent};
+        use std::sync::Arc;
+
+        let workspace =
+            std::env::temp_dir().join(format!("champ-cache-test-{}", std::process::id()));
+        let endpoint = crate::agent::llm::LlmEndpoint {
+            id: "cache-test".into(),
+            name: "cache-test".into(),
+            kind: ProviderKind::Ollama,
+            base_url: "http://127.0.0.1:9".into(),
+            model: "test".into(),
+            api_key: None,
+            capabilities: detect_capabilities(ProviderKind::Ollama, "test", None),
+        };
+        let ctx = crate::agent::AgentRuntimeContext::new(&workspace, endpoint, false, false).await;
+        let mut state = TuiState::new(&workspace, &ctx, TuiTheme::Dark);
+        for i in 0..500 {
+            state.push_item(TranscriptKind::Assistant, format!("history line {i}"));
+        }
+        state.busy = true;
+        let first = compute_transcript_layout(&state, 80);
+        let prefix_ptr = Arc::as_ptr(&first.lines);
+
+        state.apply_worker_event(WorkerEvent::Delta("streaming token 1".into()));
+        state.tick = state.tick.wrapping_add(1);
+        let second = compute_transcript_layout(&state, 80);
+        assert_eq!(
+            Arc::as_ptr(&second.lines),
+            prefix_ptr,
+            "streaming delta and tick must reuse cached historical transcript prefix"
+        );
+        assert!(second.total_visual_lines >= first.total_visual_lines);
+
+        state.theme = TuiTheme::Light;
+        let third = compute_transcript_layout(&state, 80);
+        assert_ne!(
+            Arc::as_ptr(&third.lines),
+            prefix_ptr,
+            "theme toggle must invalidate cached styled transcript prefix"
+        );
+    }
+
+    #[tokio::test]
+    async fn delegated_agent_overlay_wraps_without_panicking_on_narrow_terminal() {
+        use super::draw_v8_layout;
+        use crate::agent::providers::{detect_capabilities, ProviderKind};
+        use crate::tui::state::{
+            DelegatedAgentCard, DelegatedAgentEvent, TuiState, TuiTheme,
+        };
+        use ratatui::{backend::TestBackend, Terminal};
+
+        let workspace =
+            std::env::temp_dir().join(format!("champ-delegate-ui-{}", std::process::id()));
+        let endpoint = crate::agent::llm::LlmEndpoint {
+            id: "delegate-ui-test".into(),
+            name: "delegate-ui-test".into(),
+            kind: ProviderKind::Ollama,
+            base_url: "http://127.0.0.1:9".into(),
+            model: "test".into(),
+            api_key: None,
+            capabilities: detect_capabilities(ProviderKind::Ollama, "test", None),
+        };
+        let ctx = crate::agent::AgentRuntimeContext::new(&workspace, endpoint, false, false).await;
+        let mut state = TuiState::new(&workspace, &ctx, TuiTheme::Light);
+        let mut card = DelegatedAgentCard::new(
+            "del-1",
+            "reviewer",
+            "Inspect a very long task description that wraps across multiple narrow rows in the terminal panel",
+        );
+        card.apply(DelegatedAgentEvent::Started);
+        card.apply(DelegatedAgentEvent::Activity("Running cargo test on workspace crate".into()));
+        state.delegated_agents.insert("del-1".into(), card);
+        state.expanded_delegated_agent = Some("del-1".into());
+
+        let mut terminal = Terminal::new(TestBackend::new(60, 18)).unwrap();
+        terminal
+            .draw(|f| draw_v8_layout(f, &mut state))
+            .unwrap();
+        let buf = terminal.backend().buffer();
+        let rendered = (0..18)
+            .map(|y| (0..60).map(|x| buf[(x, y)].symbol()).collect::<String>())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(rendered.contains("Delegated Agent"));
+        assert!(rendered.contains("reviewer"));
+    }
 }
 
 /// Build the Adaptive Cockpit Context Rail lines together with interactive row mappings.
@@ -175,17 +303,40 @@ struct TranscriptRenderResult {
     item_line_ranges: Vec<(usize, usize)>,
 }
 
-pub(crate) struct TranscriptLayout {
-    pub lines: Vec<Line<'static>>,
+#[derive(Clone)]
+pub(crate) struct TranscriptPrefixLayout {
+    pub lines: Arc<[Line<'static>]>,
     pub last_error_action_line_idx: Option<usize>,
-    pub item_visual_starts: Vec<usize>,
-    pub item_visual_heights: Vec<usize>,
+    pub item_line_ranges: Arc<[(usize, usize)]>,
+    pub item_visual_starts: Arc<[usize]>,
+    pub item_visual_heights: Arc<[usize]>,
+    pub transcript_visual_total: usize,
+}
+
+#[derive(Clone)]
+pub(crate) struct TranscriptLayout {
+    pub lines: Arc<[Line<'static>]>,
+    pub tail_lines: Vec<Line<'static>>,
+    pub last_error_action_line_idx: Option<usize>,
+    pub item_line_ranges: Arc<[(usize, usize)]>,
+    pub item_visual_starts: Arc<[usize]>,
+    pub item_visual_heights: Arc<[usize]>,
     pub transcript_visual_total: usize,
     pub total_visual_lines: usize,
 }
 
-pub(crate) fn compute_transcript_layout(state: &TuiState, width: u16) -> TranscriptLayout {
-    let rendered = transcript_lines(state);
+fn compute_transcript_prefix_layout(state: &TuiState, width: u16) -> TranscriptPrefixLayout {
+    if let Some((cached_width, revision, theme, prefix)) =
+        state.transcript_layout_cache.borrow().as_ref()
+    {
+        if *cached_width == width
+            && *revision == state.transcript_layout_revision
+            && *theme == state.theme
+        {
+            return prefix.clone();
+        }
+    }
+    let rendered = transcript_prefix_lines(state, width);
     let mut item_visual_starts = Vec::with_capacity(rendered.item_line_ranges.len());
     let mut item_visual_heights = Vec::with_capacity(rendered.item_line_ranges.len());
     let mut running_row = 0usize;
@@ -197,21 +348,37 @@ pub(crate) fn compute_transcript_layout(state: &TuiState, width: u16) -> Transcr
         running_row += h;
     }
 
-    let transcript_visual_total = running_row;
-    let tail_start = rendered
-        .item_line_ranges
-        .last()
-        .map(|&(_, end)| end)
-        .unwrap_or(0);
-    let tail_h = wrapped_line_count(&rendered.lines[tail_start..], width);
-    let total_visual_lines = transcript_visual_total + tail_h;
+    let prefix = TranscriptPrefixLayout {
+        lines: Arc::from(rendered.lines),
+        last_error_action_line_idx: rendered.last_error_action_line_idx,
+        item_line_ranges: Arc::from(rendered.item_line_ranges),
+        item_visual_starts: Arc::from(item_visual_starts),
+        item_visual_heights: Arc::from(item_visual_heights),
+        transcript_visual_total: running_row,
+    };
+    *state.transcript_layout_cache.borrow_mut() = Some((
+        width,
+        state.transcript_layout_revision,
+        state.theme,
+        prefix.clone(),
+    ));
+    prefix
+}
+
+pub(crate) fn compute_transcript_layout(state: &TuiState, width: u16) -> TranscriptLayout {
+    let prefix = compute_transcript_prefix_layout(state, width);
+    let tail_lines = live_tail_lines(state, width);
+    let tail_h = wrapped_line_count(&tail_lines, width);
+    let total_visual_lines = prefix.transcript_visual_total + tail_h;
 
     TranscriptLayout {
-        lines: rendered.lines,
-        last_error_action_line_idx: rendered.last_error_action_line_idx,
-        item_visual_starts,
-        item_visual_heights,
-        transcript_visual_total,
+        lines: prefix.lines,
+        tail_lines,
+        last_error_action_line_idx: prefix.last_error_action_line_idx,
+        item_line_ranges: prefix.item_line_ranges,
+        item_visual_starts: prefix.item_visual_starts,
+        item_visual_heights: prefix.item_visual_heights,
+        transcript_visual_total: prefix.transcript_visual_total,
         total_visual_lines,
     }
 }
@@ -261,8 +428,103 @@ pub(crate) fn scroll_top_from_anchor(
     }
 }
 
-fn transcript_lines(state: &TuiState) -> TranscriptRenderResult {
+fn parse_inline_markdown_spans(
+    text: &str,
+    base: Style,
+    code_style: Style,
+) -> Vec<Span<'static>> {
+    let mut spans = Vec::new();
+    let mut buf = String::new();
+    let bytes = text.as_bytes();
+    let mut i = 0;
+
+    let flush = |buf: &mut String, style: Style, out: &mut Vec<Span<'static>>| {
+        if !buf.is_empty() {
+            out.push(Span::styled(std::mem::take(buf), style));
+        }
+    };
+
+    while i < text.len() {
+        if bytes[i] == b'`' {
+            if let Some(rel_end) = text[i + 1..].find('`') {
+                flush(&mut buf, base, &mut spans);
+                let code = &text[i + 1..i + 1 + rel_end];
+                spans.push(Span::styled(code.to_string(), code_style));
+                i += rel_end + 2;
+                continue;
+            }
+        }
+        if text[i..].starts_with("**") {
+            if let Some(rel_end) = text[i + 2..].find("**") {
+                if rel_end > 0 {
+                    flush(&mut buf, base, &mut spans);
+                    let bold = &text[i + 2..i + 2 + rel_end];
+                    spans.push(Span::styled(
+                        bold.to_string(),
+                        base.add_modifier(Modifier::BOLD),
+                    ));
+                    i += rel_end + 4;
+                    continue;
+                }
+            }
+        }
+        let ch = text[i..].chars().next().unwrap();
+        buf.push(ch);
+        i += ch.len_utf8();
+    }
+    flush(&mut buf, base, &mut spans);
+    if spans.is_empty() {
+        spans.push(Span::styled(String::new(), base));
+    }
+    spans
+}
+
+fn wrap_line_for_gutter(line: &str, max_content_width: usize) -> Vec<String> {
+    if max_content_width == 0 || line.is_empty() {
+        return vec![line.to_string()];
+    }
+    let mut out = Vec::new();
+    let mut current = String::new();
+    let mut current_w = 0usize;
+
+    for token in line.split_inclusive(' ') {
+        let tok_w = Span::raw(token).width();
+        if current_w > 0 && current_w + tok_w > max_content_width {
+            out.push(current.trim_end().to_string());
+            current.clear();
+            current_w = 0;
+        }
+        if tok_w > max_content_width && current_w == 0 {
+            let mut chunk = String::new();
+            let mut chunk_w = 0usize;
+            for ch in token.chars() {
+                let cw = Span::raw(ch.to_string()).width().max(1);
+                if chunk_w > 0 && chunk_w + cw > max_content_width {
+                    out.push(std::mem::take(&mut chunk));
+                    chunk_w = 0;
+                }
+                chunk.push(ch);
+                chunk_w += cw;
+            }
+            if !chunk.is_empty() {
+                current = chunk;
+                current_w = chunk_w;
+            }
+        } else {
+            current.push_str(token);
+            current_w += tok_w;
+        }
+    }
+    if !current.is_empty() || out.is_empty() {
+        out.push(current.trim_end().to_string());
+    }
+    out
+}
+
+fn transcript_prefix_lines(state: &TuiState, width: u16) -> TranscriptRenderResult {
     let t = state.theme;
+    // Reserve 2 cols for left "▎ " gutter and 1 col right margin.
+    let content_w = (width as usize).saturating_sub(3);
     let mut lines: Vec<Line<'static>> = Vec::new();
     let mut last_error_action_line_idx = None;
     let mut item_line_ranges: Vec<(usize, usize)> = Vec::with_capacity(state.transcript.len());
@@ -307,15 +569,32 @@ fn transcript_lines(state: &TuiState) -> TranscriptRenderResult {
             lines.push(Line::from(spans).style(row_style));
         }
 
+        let base_text_style = Style::default().fg(text_fg).bg(card_bg);
+        let code_style = Style::default()
+            .fg(t.accent())
+            .bg(t.user_card_bg());
         for raw_l in item.text.split('\n') {
             let l = raw_l.strip_suffix('\r').unwrap_or(raw_l);
-            lines.push(
-                Line::from(vec![
-                    Span::styled("▎", Style::default().fg(bar_color).bg(card_bg)),
-                    Span::styled(format!(" {l}"), Style::default().fg(text_fg).bg(card_bg)),
-                ])
-                .style(row_style),
-            );
+            let wrapped_rows = if width > 0 {
+                wrap_line_for_gutter(l, content_w)
+            } else {
+                vec![l.to_string()]
+            };
+            for row_text in wrapped_rows {
+                let mut spans = vec![
+                    Span::styled("▎ ", Style::default().fg(bar_color).bg(card_bg)),
+                ];
+                if item.kind == TranscriptKind::Assistant {
+                    spans.extend(parse_inline_markdown_spans(
+                        &row_text,
+                        base_text_style,
+                        code_style,
+                    ));
+                } else {
+                    spans.push(Span::styled(row_text, base_text_style));
+                }
+                lines.push(Line::from(spans).style(row_style));
+            }
         }
 
         if let Some(err) = &item.inline_error {
@@ -342,7 +621,10 @@ fn transcript_lines(state: &TuiState) -> TranscriptRenderResult {
             lines.push(
                 Line::from(vec![
                     Span::styled("▎ ", Style::default().fg(t.err()).bg(card_bg)),
-                    Span::styled(err.detail.clone(), Style::default().fg(t.err()).bg(card_bg)),
+                    Span::styled(
+                        crate::security::scrub_secrets_unbounded(&err.detail),
+                        Style::default().fg(t.err()).bg(card_bg),
+                    ),
                 ])
                 .style(row_style),
             );
@@ -376,6 +658,16 @@ fn transcript_lines(state: &TuiState) -> TranscriptRenderResult {
         item_line_ranges.push((item_start, lines.len()));
     }
 
+    TranscriptRenderResult {
+        lines,
+        last_error_action_line_idx,
+        item_line_ranges,
+    }
+}
+
+fn live_tail_lines(state: &TuiState, width: u16) -> Vec<Line<'static>> {
+    let t = state.theme;
+    let mut lines: Vec<Line<'static>> = Vec::new();
     if state.busy {
         let pulse = super::animations::pulsing_running_dot(state.tick, t.ok(), t.muted());
         let active_tool = state
@@ -432,26 +724,32 @@ fn transcript_lines(state: &TuiState) -> TranscriptRenderResult {
 
     if !state.streaming_buf.is_empty() {
         let llm_style = Style::default().bg(t.llm_card_bg());
+        let base_text_style = Style::default().fg(t.fg()).bg(t.llm_card_bg());
+        let code_style = Style::default().fg(t.accent()).bg(t.user_card_bg());
+        let content_w = (width as usize).saturating_sub(3);
         for raw_l in state.streaming_buf.split('\n') {
             let l = raw_l.strip_suffix('\r').unwrap_or(raw_l);
-            lines.push(
-                Line::from(vec![
-                    Span::styled("▎", Style::default().fg(t.hairline()).bg(t.llm_card_bg())),
-                    Span::styled(
-                        format!(" {l}"),
-                        Style::default().fg(t.fg()).bg(t.llm_card_bg()),
-                    ),
-                ])
-                .style(llm_style),
-            );
+            let wrapped_rows = if width > 0 {
+                wrap_line_for_gutter(l, content_w)
+            } else {
+                vec![l.to_string()]
+            };
+            for row_text in wrapped_rows {
+                let mut spans = vec![Span::styled(
+                    "▎ ",
+                    Style::default().fg(t.hairline()).bg(t.llm_card_bg()),
+                )];
+                spans.extend(parse_inline_markdown_spans(
+                    &row_text,
+                    base_text_style,
+                    code_style,
+                ));
+                lines.push(Line::from(spans).style(llm_style));
+            }
         }
     }
 
-    TranscriptRenderResult {
-        lines,
-        last_error_action_line_idx,
-        item_line_ranges,
-    }
+    lines
 }
 
 fn whisper_footer(state: &TuiState, compact: bool, wide: bool) -> String {
@@ -519,7 +817,7 @@ fn composer_top_render(state: &TuiState, compact: bool) -> ComposerTopRender {
         let max_ws = if diag_badge.is_some() { 14 } else { 22 };
         truncate_chars(&format!("{left_ws} | "), max_ws)
     } else if !state.queued_prompts.is_empty() {
-        format!("{} | ", truncate_chars(&left_ws, 24))
+        format!("{} | ", truncate_chars(&left_ws, 16))
     } else {
         format!("{left_ws} | ")
     };
@@ -527,14 +825,18 @@ fn composer_top_render(state: &TuiState, compact: bool) -> ComposerTopRender {
         let max_model = if diag_badge.is_some() { 14 } else { 18 };
         truncate_chars(&model_text, max_model)
     } else if !state.queued_prompts.is_empty() {
-        truncate_chars(&model_text, 20)
+        truncate_chars(&model_text, 16)
     } else {
         truncate_chars(&model_text, 38)
     };
     let health_label = match state.doctor_dot.as_str() {
         "ok" => {
             if let Some(ms) = state.health_latency_ms {
-                format!("● Healthy ({ms}ms)")
+                if ms == 0 {
+                    "● Healthy (<1ms)".to_string()
+                } else {
+                    format!("● Healthy ({ms}ms)")
+                }
             } else {
                 "● Healthy".to_string()
             }
@@ -549,7 +851,16 @@ fn composer_top_render(state: &TuiState, compact: bool) -> ComposerTopRender {
         "down" | "fail" => t.err(),
         _ => t.warn(),
     };
-    let mode_text = state.mode_label.clone();
+    let mode_name = match state.effective_permission_profile.as_str() {
+        "read-only" => "Read-only",
+        "autonomous" => "Autonomous",
+        _ => "Supervised",
+    };
+    let mode_text = match state.mode_locked_reason.as_deref() {
+        Some("--yes") => format!("{mode_name} (locked --yes)"),
+        Some(_) => format!("{mode_name} (locked startup policy)"),
+        None => state.mode_label.clone(),
+    };
     let mode_color = match state.mode_label.as_str() {
         "autonomous" => t.warn(),
         "read-only" => t.accent(),
@@ -596,6 +907,8 @@ fn composer_top_render(state: &TuiState, compact: bool) -> ComposerTopRender {
         ));
         spans.push(Span::styled(" | ", Style::default().fg(t.muted())));
     }
+    let (sandbox_active, sandbox_label) = crate::agent::jobs::sandbox_badge();
+    let sandbox_color = if sandbox_active { t.ok() } else { t.warn() };
     spans.extend([
         Span::styled(left_prefix, Style::default().fg(t.muted())),
         Span::styled(
@@ -606,6 +919,13 @@ fn composer_top_render(state: &TuiState, compact: bool) -> ComposerTopRender {
         Span::styled(health_label, Style::default().fg(health_color)),
         Span::styled(sep_pipe, Style::default().fg(t.muted())),
         Span::styled(mode_text, Style::default().fg(mode_color)),
+        Span::styled(sep_pipe, Style::default().fg(t.muted())),
+        Span::styled(
+            sandbox_label,
+            Style::default()
+                .fg(sandbox_color)
+                .add_modifier(Modifier::BOLD),
+        ),
         Span::styled(ctx_text, Style::default().fg(t.muted())),
     ]);
     if !state.queued_prompts.is_empty() {
@@ -657,6 +977,20 @@ pub fn draw_v8_layout(f: &mut Frame, state: &mut TuiState) {
     state.click_regions = Default::default();
     state.input_inner_rect = None;
     state.refresh_background_job_attention();
+
+    if area.width < 60 || area.height < 16 {
+        let message = format!(
+            "Terminal too small (need 60x16). Current: {}x{}. Resize the terminal to continue.",
+            area.width, area.height
+        );
+        f.render_widget(
+            Paragraph::new(message)
+                .style(Style::default().bg(t.bg()).fg(t.fg()))
+                .wrap(Wrap { trim: true }),
+            area,
+        );
+        return;
+    }
 
     let compact = area.width < 80;
     let wide = area.width >= 100;
@@ -855,27 +1189,116 @@ pub fn draw_v8_layout(f: &mut Frame, state: &mut TuiState) {
             resolved
         };
 
+        let visible_items = visible_item_range(
+            &layout.item_visual_starts,
+            &layout.item_visual_heights,
+            scroll_top as usize,
+            inner_h,
+            2,
+        );
+        let (line_start, mut line_end, window_visual_start) =
+            if visible_items.start < visible_items.end {
+                (
+                    layout.item_line_ranges[visible_items.start].0,
+                    layout.item_line_ranges[visible_items.end - 1].1,
+                    layout.item_visual_starts[visible_items.start],
+                )
+            } else {
+                let tail_start = layout
+                    .item_line_ranges
+                    .last()
+                    .map(|&(_, end)| end)
+                    .unwrap_or(0);
+                (tail_start, layout.lines.len(), layout.transcript_visual_total)
+            };
+        if scroll_top as usize + inner_h + 2 >= layout.transcript_visual_total {
+            line_end = layout.lines.len();
+        }
+        let window_scroll = (scroll_top as usize).saturating_sub(window_visual_start) as u16;
+
         if let Some(action_idx) = layout.last_error_action_line_idx {
-            let rows_before = wrapped_line_count(&layout.lines[..action_idx], inner_w) as u16;
-            if rows_before >= scroll_top {
-                let rel_y = rows_before - scroll_top;
-                if rel_y < chat_area.height {
-                    let y = chat_area.y + rel_y;
-                    let x0 = chat_area.x.saturating_add(2);
-                    state.click_regions.retry_last_btn = Some(Rect::new(x0, y, 9, 1));
-                    state.click_regions.switch_endpoint_btn =
-                        Some(Rect::new(x0.saturating_add(12), y, 24, 1));
-                    state.click_regions.diagnose_btn =
-                        Some(Rect::new(x0.saturating_add(39), y, 18, 1));
+            if (line_start..line_end).contains(&action_idx) {
+                let rows_before = window_visual_start
+                    .saturating_add(wrapped_line_count(
+                        &layout.lines[line_start..action_idx],
+                        inner_w,
+                    )) as u16;
+                if rows_before >= scroll_top {
+                    let rel_y = rows_before - scroll_top;
+                    if rel_y < chat_area.height {
+                        let y = chat_area.y + rel_y;
+                        let x0 = chat_area.x.saturating_add(2);
+                        state.click_regions.retry_last_btn = Some(Rect::new(x0, y, 9, 1));
+                        state.click_regions.switch_endpoint_btn =
+                            Some(Rect::new(x0.saturating_add(12), y, 24, 1));
+                        state.click_regions.diagnose_btn =
+                            Some(Rect::new(x0.saturating_add(39), y, 18, 1));
+                    }
                 }
             }
         }
 
-        let transcript = Paragraph::new(layout.lines)
+        let mut visible_slice = layout.lines[line_start..line_end].to_vec();
+        if scroll_top as usize + inner_h + 2 >= layout.transcript_visual_total {
+            visible_slice.extend(layout.tail_lines.iter().cloned());
+        }
+        let transcript = Paragraph::new(visible_slice)
             .wrap(Wrap { trim: false })
-            .scroll((scroll_top, 0))
+            .scroll((window_scroll, 0))
             .style(Style::default().bg(t.bg()).fg(t.fg()));
         f.render_widget(transcript, chat_area);
+
+        if let Some(child) = state
+            .expanded_delegated_agent
+            .as_ref()
+            .and_then(|id| state.delegated_agents.get(id))
+        {
+            let status = match child.status {
+                super::state::DelegatedAgentStatus::Starting => "starting",
+                super::state::DelegatedAgentStatus::Running => "running",
+                super::state::DelegatedAgentStatus::Succeeded => "succeeded",
+                super::state::DelegatedAgentStatus::Failed => "failed",
+                super::state::DelegatedAgentStatus::Cancelled => "cancelled",
+            };
+            let mut details = vec![
+                Line::from(format!("{} · {}", child.role, status)),
+                Line::from(child.task.clone()),
+            ];
+            details.extend(
+                child
+                    .activity
+                    .iter()
+                    .map(|activity| Line::from(format!("• {activity}"))),
+            );
+            let inner_panel_w = chat_area.width.saturating_sub(2).max(1);
+            let wrapped_h = wrapped_line_count(&details, inner_panel_w);
+            let panel_h = (wrapped_h.saturating_add(2) as u16)
+                .min(chat_area.height)
+                .max(1);
+            let inner_panel_h = panel_h.saturating_sub(2) as usize;
+            let panel_scroll = wrapped_h.saturating_sub(inner_panel_h) as u16;
+            let panel = Rect::new(
+                chat_area.x,
+                chat_area.y + chat_area.height.saturating_sub(panel_h),
+                chat_area.width,
+                panel_h,
+            );
+            f.render_widget(Clear, panel);
+            f.render_widget(
+                Paragraph::new(details)
+                    .block(
+                        Block::default()
+                            .borders(Borders::ALL)
+                            .title(" Delegated Agent · Esc close ")
+                            .border_style(Style::default().fg(t.accent()))
+                            .style(Style::default().bg(t.llm_card_bg()).fg(t.fg())),
+                    )
+                    .wrap(Wrap { trim: true })
+                    .scroll((panel_scroll, 0))
+                    .style(Style::default().bg(t.llm_card_bg()).fg(t.fg())),
+                panel,
+            );
+        }
 
         if state.scroll_from_bottom > 0
             && state.unseen_new_items > 0
@@ -1130,9 +1553,17 @@ pub fn draw_v8_layout(f: &mut Frame, state: &mut TuiState) {
     }
 
     if !state.toasts.is_empty() {
-        let layout_rects = super::layout::compute_cockpit_layout(area, 4, false);
+        let toast_width = area.width.min(48);
+        let toast_area = Rect {
+            x: area
+                .x
+                .saturating_add(area.width.saturating_sub(toast_width.saturating_add(1))),
+            y: area.y,
+            width: toast_width,
+            height: area.height.min(4),
+        };
         let tokens = super::theme::ThemeTokens::for_theme(state.theme);
-        state.toasts.render(f, layout_rects.toast_area, &tokens);
+        state.toasts.render(f, toast_area, &tokens);
     }
 }
 

@@ -1,3 +1,4 @@
+#![allow(clippy::await_holding_lock)]
 use std::collections::HashMap;
 use std::fs;
 use std::path::PathBuf;
@@ -482,10 +483,12 @@ async fn enterprise_http_server_routes_chat_tools_models_and_audit() {
         }
     });
 
-    let mut flags = Flags::default();
-    flags.base_url = Some(format!("http://{llm_addr}"));
-    flags.model = Some("llama3.2".into());
-    flags.yes = true;
+    let flags = Flags {
+        base_url: Some(format!("http://{llm_addr}")),
+        model: Some("llama3.2".into()),
+        yes: true,
+        ..Flags::default()
+    };
 
     let srv_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let srv_addr = srv_listener.local_addr().unwrap();
