@@ -2022,15 +2022,80 @@ async fn read_async_bounded<R: tokio::io::AsyncRead + Unpin>(
     (captured, total, truncated)
 }
 
-async fn format_process_output(
+/// Structured result for foreground shell and git command execution.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct ShellExecutionResult {
+    pub stdout: String,
+    pub stdout_total_bytes: usize,
+    pub stdout_truncated: bool,
+    pub stderr: String,
+    pub stderr_total_bytes: usize,
+    pub stderr_truncated: bool,
+    pub exit_code: Option<i32>,
+    pub timed_out: bool,
+    pub timeout_secs: u64,
+    pub isolation: super::jobs::ShellIsolationInfo,
+}
+
+impl ShellExecutionResult {
+    pub fn succeeded(&self) -> bool {
+        self.exit_code == Some(0) && !self.timed_out
+    }
+
+    pub fn format_output(&self) -> String {
+        let mut text = String::new();
+        text.push_str(&self.stdout);
+        if self.stdout_truncated {
+            text.push_str(&format!(
+                "\n... [stdout truncated at {} KiB; total {} bytes]",
+                MAX_FOREGROUND_OUTPUT_BYTES / 1024,
+                self.stdout_total_bytes
+            ));
+        }
+        if !self.stderr.is_empty() {
+            if !text.is_empty() && !text.ends_with('\n') {
+                text.push('\n');
+            }
+            text.push_str("stderr:\n");
+            text.push_str(&self.stderr);
+            if self.stderr_truncated {
+                text.push_str(&format!(
+                    "\n... [stderr truncated at {} KiB; total {} bytes]",
+                    MAX_FOREGROUND_OUTPUT_BYTES / 1024,
+                    self.stderr_total_bytes
+                ));
+            }
+        }
+        if self.timed_out {
+            if !text.is_empty() && !text.ends_with('\n') {
+                text.push('\n');
+            }
+            text.push_str(&format!(
+                "command timed out after {}s and its process group was terminated\n",
+                self.timeout_secs
+            ));
+        }
+        let exit_label = match self.exit_code {
+            Some(code) => code.to_string(),
+            None if self.timed_out => "timeout".to_string(),
+            None => "-1".to_string(),
+        };
+        text.push_str(&format!("\nexit={exit_label}\n"));
+        text
+    }
+}
+
+async fn run_command_structured(
     mut cmd: tokio::process::Command,
     timeout: std::time::Duration,
-) -> Result<String, String> {
+    isolation: super::jobs::ShellIsolationInfo,
+) -> Result<ShellExecutionResult, String> {
     cmd.kill_on_drop(true)
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped());
     let mut child = cmd.spawn().map_err(|e| e.to_string())?;
+    let child_pid = child.id();
     let stdout_pipe = child.stdout.take();
     let stderr_pipe = child.stderr.take();
 
@@ -2064,52 +2129,91 @@ async fn format_process_output(
         ))
     };
 
-    let (
-        status,
-        stdout_bytes,
-        stdout_total,
-        stdout_trunc,
-        stderr_bytes,
-        stderr_total,
-        stderr_trunc,
-    ) = tokio::time::timeout(timeout, run)
-        .await
-        .map_err(|_| format!("command timed out after {}s", timeout.as_secs()))??;
-
-    let mut text = String::new();
-    text.push_str(&String::from_utf8_lossy(&stdout_bytes));
-    if stdout_trunc {
-        text.push_str(&format!(
-            "\n... [stdout truncated at {} KiB; total {} bytes]",
-            MAX_FOREGROUND_OUTPUT_BYTES / 1024,
-            stdout_total
-        ));
-    }
-    if !stderr_bytes.is_empty() {
-        text.push_str("\nstderr:\n");
-        text.push_str(&String::from_utf8_lossy(&stderr_bytes));
-        if stderr_trunc {
-            text.push_str(&format!(
-                "\n... [stderr truncated at {} KiB; total {} bytes]",
-                MAX_FOREGROUND_OUTPUT_BYTES / 1024,
-                stderr_total
-            ));
+    match tokio::time::timeout(timeout, run).await {
+        Ok(res) => {
+            let (
+                status,
+                stdout_bytes,
+                stdout_total,
+                stdout_trunc,
+                stderr_bytes,
+                stderr_total,
+                stderr_trunc,
+            ) = res?;
+            Ok(ShellExecutionResult {
+                stdout: String::from_utf8_lossy(&stdout_bytes).into_owned(),
+                stdout_total_bytes: stdout_total,
+                stdout_truncated: stdout_trunc,
+                stderr: String::from_utf8_lossy(&stderr_bytes).into_owned(),
+                stderr_total_bytes: stderr_total,
+                stderr_truncated: stderr_trunc,
+                exit_code: status.code(),
+                timed_out: false,
+                timeout_secs: timeout.as_secs(),
+                isolation,
+            })
+        }
+        Err(_) => {
+            super::jobs::terminate_process_group(child_pid);
+            let _ = child.kill().await;
+            let _ = child.wait().await;
+            Ok(ShellExecutionResult {
+                stdout: String::new(),
+                stdout_total_bytes: 0,
+                stdout_truncated: false,
+                stderr: String::new(),
+                stderr_total_bytes: 0,
+                stderr_truncated: false,
+                exit_code: None,
+                timed_out: true,
+                timeout_secs: timeout.as_secs(),
+                isolation,
+            })
         }
     }
-    text.push_str(&format!("\nexit={}\n", status.code().unwrap_or(-1)));
-    Ok(text)
+}
+
+fn shell_result_to_tool_output(result: ShellExecutionResult) -> Result<String, String> {
+    let text = result.format_output();
+    if result.succeeded() {
+        Ok(text)
+    } else {
+        Err(text)
+    }
 }
 
 async fn run_git_args(workspace: &Path, args: &[&str]) -> Result<String, String> {
     let mut cmd = tokio::process::Command::new("git");
     cmd.args(args).current_dir(workspace);
+    #[cfg(unix)]
+    unsafe {
+        cmd.pre_exec(|| {
+            libc::setpgid(0, 0);
+            Ok(())
+        });
+    }
     crate::security::strip_sensitive_env_tokio(&mut cmd);
-    format_process_output(cmd, shell_timeout_duration()).await
+    let isolation = super::jobs::ShellIsolationInfo {
+        sandboxed: false,
+        status: "git subprocess".into(),
+        network_allowed: true,
+    };
+    let result = run_command_structured(cmd, shell_timeout_duration(), isolation).await?;
+    shell_result_to_tool_output(result)
 }
 
 async fn run_shell(workspace: &Path, command: &str) -> Result<String, String> {
+    let result = run_shell_structured(workspace, command).await?;
+    shell_result_to_tool_output(result)
+}
+
+pub async fn run_shell_structured(
+    workspace: &Path,
+    command: &str,
+) -> Result<ShellExecutionResult, String> {
     let cmd = build_shell_command(workspace, command)?;
-    format_process_output(cmd, shell_timeout_duration()).await
+    let isolation = super::jobs::current_shell_isolation_info();
+    run_command_structured(cmd, shell_timeout_duration(), isolation).await
 }
 
 fn read_line_bounded<R: std::io::BufRead>(
@@ -2420,5 +2524,64 @@ mod tests {
         assert!(batch.contains("path escapes workspace"));
 
         let _ = fs::remove_dir_all(&ws);
+    }
+
+    #[tokio::test]
+    async fn run_shell_returns_err_on_nonzero_exit_and_ok_on_zero() {
+        let ws = std::env::temp_dir().join(format!("champ-shell-exit-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&ws);
+        fs::create_dir_all(&ws).unwrap();
+
+        let ok = run_shell(&ws, "echo hello").await;
+        assert!(ok.is_ok(), "expected Ok on exit=0, got {ok:?}");
+        let ok_text = ok.unwrap();
+        assert!(ok_text.contains("hello"));
+        assert!(ok_text.contains("exit=0"));
+
+        let err = run_shell(&ws, "echo oops >&2; exit 2").await;
+        assert!(err.is_err(), "expected Err on exit=2, got {err:?}");
+        let err_text = err.unwrap_err();
+        assert!(err_text.contains("stderr:"));
+        assert!(err_text.contains("oops"));
+        assert!(err_text.contains("exit=2"));
+
+        let _ = fs::remove_dir_all(&ws);
+    }
+
+    #[tokio::test]
+    async fn run_command_structured_preserves_stdout_stderr_and_timeout() {
+        let mut cmd = tokio::process::Command::new("sh");
+        cmd.args(["-c", "echo out; echo err >&2; exit 7"]);
+        let iso = super::super::jobs::ShellIsolationInfo {
+            sandboxed: false,
+            status: "test".into(),
+            network_allowed: true,
+        };
+        let res = run_command_structured(cmd, std::time::Duration::from_secs(5), iso.clone())
+            .await
+            .unwrap();
+        assert!(!res.succeeded());
+        assert_eq!(res.exit_code, Some(7));
+        assert!(!res.timed_out);
+        assert!(res.stdout.contains("out"));
+        assert!(res.stderr.contains("err"));
+
+        let mut slow_cmd = tokio::process::Command::new("sh");
+        slow_cmd.args(["-c", "sleep 30"]);
+        #[cfg(unix)]
+        unsafe {
+            slow_cmd.pre_exec(|| {
+                libc::setpgid(0, 0);
+                Ok(())
+            });
+        }
+        let timeout_res =
+            run_command_structured(slow_cmd, std::time::Duration::from_millis(100), iso)
+                .await
+                .unwrap();
+        assert!(!timeout_res.succeeded());
+        assert!(timeout_res.timed_out);
+        assert_eq!(timeout_res.exit_code, None);
+        assert!(timeout_res.format_output().contains("exit=timeout"));
     }
 }

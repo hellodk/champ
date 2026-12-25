@@ -6,6 +6,8 @@ use std::path::{Component, Path, PathBuf};
 use std::time::{Duration, Instant};
 
 pub const MAX_TOOL_DETAIL_BYTES: usize = 64 * 1024;
+pub const COMPACT_PREVIEW_MAX_CHARS: usize = 120;
+pub const DEFAULT_CARD_ONE_LINE_MAX_CHARS: usize = 160;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ToolFamily {
@@ -272,11 +274,21 @@ fn bound_text(input: &str, max_bytes: usize) -> BoundedText {
 
 fn compact_preview(output: &str) -> String {
     let safe_output = redact_bounded(output);
-    let preview = safe_output.lines().take(6).collect::<Vec<_>>().join(" | ");
-    if preview.chars().count() > 280 {
-        preview.chars().take(279).collect::<String>() + "…"
+    let preview = safe_output.lines().take(3).collect::<Vec<_>>().join(" | ");
+    truncate_chars_with_ellipsis(&preview, COMPACT_PREVIEW_MAX_CHARS)
+}
+
+fn truncate_chars_with_ellipsis(text: &str, max_chars: usize) -> String {
+    if max_chars == 0 {
+        return String::new();
+    }
+    if text.chars().count() > max_chars {
+        text.chars()
+            .take(max_chars.saturating_sub(1))
+            .collect::<String>()
+            + "…"
     } else {
-        preview
+        text.to_string()
     }
 }
 
@@ -371,6 +383,10 @@ fn valid_spill_path(path: &Path) -> bool {
 }
 
 pub fn card_one_line(card: &ToolCardModel) -> String {
+    card_one_line_with_max_width(card, DEFAULT_CARD_ONE_LINE_MAX_CHARS)
+}
+
+pub fn card_one_line_with_max_width(card: &ToolCardModel, max_chars: usize) -> String {
     let mark = match card.status {
         ToolCardStatus::Running => "…",
         ToolCardStatus::Succeeded => "✓",
@@ -382,14 +398,15 @@ pub fn card_one_line(card: &ToolCardModel) -> String {
         .as_deref()
         .map(|d| format!(" · {d}"))
         .unwrap_or_default();
-    format!(
+    let line = format!(
         "▸ {} · {} · {}{} · {}",
         family_label(card.family),
         card.title,
         mark,
         dur,
         card.summary
-    )
+    );
+    truncate_chars_with_ellipsis(&line, max_chars)
 }
 
 #[cfg(test)]
@@ -439,7 +456,7 @@ mod tests {
             rec.output_tail.contains("stderr: final unique failure"),
             "expanded result lost the final stderr/error line"
         );
-        assert!(rec.to_card().summary.chars().count() <= 280);
+        assert!(rec.to_card().summary.chars().count() <= COMPACT_PREVIEW_MAX_CHARS);
     }
 
     #[test]
@@ -452,7 +469,16 @@ mod tests {
             rec.output_tail.contains("FINAL-MARKER"),
             "detailed result was truncated using the compact card prefix limit"
         );
-        assert!(rec.to_card().summary.chars().count() <= 280);
+        assert!(rec.to_card().summary.chars().count() <= COMPACT_PREVIEW_MAX_CHARS);
+    }
+
+    #[test]
+    fn card_one_line_truncates_to_terminal_width() {
+        let mut rec = ToolRecord::start(12, "run_terminal_cmd", r#"{"command":"trivy"}"#);
+        rec.finish(false, &"x".repeat(400));
+        let line = card_one_line_with_max_width(&rec.to_card(), 60);
+        assert_eq!(line.chars().count(), 60);
+        assert!(line.ends_with('…'));
     }
 
     #[test]

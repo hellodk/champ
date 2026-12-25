@@ -77,13 +77,29 @@ impl JobEntry {
 
 pub struct JobManager {
     jobs: Mutex<HashMap<String, JobEntry>>,
+    active_spawning: std::sync::Arc<std::sync::atomic::AtomicUsize>,
     seq: Mutex<u64>,
+}
+
+struct SpawnSlotGuard {
+    active_spawning: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    armed: bool,
+}
+
+impl Drop for SpawnSlotGuard {
+    fn drop(&mut self) {
+        if self.armed {
+            self.active_spawning
+                .fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+        }
+    }
 }
 
 impl JobManager {
     pub fn new() -> Self {
         Self {
             jobs: Mutex::new(HashMap::new()),
+            active_spawning: std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             seq: Mutex::new(0),
         }
     }
@@ -107,16 +123,25 @@ impl JobManager {
         owner_id: Option<&str>,
         command: &str,
     ) -> Result<JobSnapshot, String> {
-        {
+        let mut spawn_guard = {
             let map = self.jobs.lock().expect("jobs lock");
-            if count_active_locked(&map) >= max_active_jobs() {
+            let active = count_active_locked(&map)
+                + self
+                    .active_spawning
+                    .load(std::sync::atomic::Ordering::SeqCst);
+            let cap = max_active_jobs();
+            if active >= cap {
                 return Err(format!(
-                    "too many active background jobs ({}/{}); wait for jobs to finish or kill one",
-                    count_active_locked(&map),
-                    max_active_jobs()
+                    "too many active background jobs ({active}/{cap}); wait for jobs to finish or kill one"
                 ));
             }
-        }
+            self.active_spawning
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            SpawnSlotGuard {
+                active_spawning: Arc::clone(&self.active_spawning),
+                armed: true,
+            }
+        };
         let canon_ws = canonical_workspace(workspace);
         let mut cmd = build_shell_command(&canon_ws, command)?;
         cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
@@ -155,6 +180,10 @@ impl JobManager {
         {
             let mut map = self.jobs.lock().expect("jobs lock");
             map.insert(id.clone(), entry);
+            // Slot is now tracked inside `map` as an active job.
+            self.active_spawning
+                .fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+            spawn_guard.armed = false;
             prune_completed_locked(&mut map);
         }
 
@@ -468,7 +497,7 @@ pub fn background_job_attention_message(workspace: &Path) -> Option<String> {
 }
 
 fn count_active_locked(map: &HashMap<String, JobEntry>) -> usize {
-    map.values().filter(|e| e.kill_tx.is_some()).count()
+    map.values().filter(|e| is_job_active(&e.status)).count()
 }
 
 fn mark_job_done(mgr: &JobManager, id: &str, code: Option<i32>, status: &str) {
@@ -597,6 +626,30 @@ pub fn sandbox_status() -> (bool, String) {
                 (false, "host shell (bubblewrap unavailable)".into())
             }
         }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct ShellIsolationInfo {
+    pub sandboxed: bool,
+    pub status: String,
+    pub network_allowed: bool,
+}
+
+/// Snapshot current shell isolation capabilities for structured tool results and prompts.
+pub fn current_shell_isolation_info() -> ShellIsolationInfo {
+    let (sandboxed, status) = sandbox_status();
+    let network_allowed = if sandboxed {
+        std::env::var("CHAMP_ISOLATION_ALLOW_NETWORK")
+            .ok()
+            .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+    } else {
+        true
+    };
+    ShellIsolationInfo {
+        sandboxed,
+        status,
+        network_allowed,
     }
 }
 
@@ -982,5 +1035,49 @@ mod tests {
             resolve_os_isolation_mode_from_value(Some("false")),
             OsIsolationMode::Disabled
         );
+    }
+
+    #[test]
+    fn killing_job_continues_consuming_active_capacity() {
+        let mut map = HashMap::new();
+        map.insert(
+            "job-killing".to_string(),
+            JobEntry {
+                id: "job-killing".into(),
+                seq: 1,
+                workspace: PathBuf::from("."),
+                owner_id: None,
+                command: "sleep 10".into(),
+                status: "killing".into(),
+                pid: Some(1234),
+                exit_code: None,
+                started_at: 0,
+                deadline_at: None,
+                log: Vec::new(),
+                truncated: false,
+                kill_requested: true,
+                kill_tx: None,
+            },
+        );
+        map.insert(
+            "job-done".to_string(),
+            JobEntry {
+                id: "job-done".into(),
+                seq: 2,
+                workspace: PathBuf::from("."),
+                owner_id: None,
+                command: "echo ok".into(),
+                status: "completed".into(),
+                pid: Some(1235),
+                exit_code: Some(0),
+                started_at: 0,
+                deadline_at: None,
+                log: Vec::new(),
+                truncated: false,
+                kill_requested: false,
+                kill_tx: None,
+            },
+        );
+        assert_eq!(count_active_locked(&map), 1);
     }
 }

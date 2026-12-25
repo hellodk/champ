@@ -88,6 +88,18 @@ pub fn build_system_prompt(workspace: &Path, base: Option<&str>) -> String {
             }
         }
     }
+    let iso = jobs::current_shell_isolation_info();
+    if iso.sandboxed {
+        let net_note = if iso.network_allowed {
+            "host networking is enabled"
+        } else {
+            "host networking is disabled (set CHAMP_ISOLATION_ALLOW_NETWORK=1 if needed)"
+        };
+        parts.push(format!(
+            "Shell execution sandbox: {} — /run and /var/run are not bind-mounted (host daemons such as Docker sockets are inaccessible), and {net_note}. Do not repeatedly probe unavailable sockets or blocked endpoints.",
+            iso.status
+        ));
+    }
     parts.join("\n\n")
 }
 
@@ -1386,16 +1398,19 @@ pub async fn run_loop_with_ctx(
                 eprintln!("[tool] {name}");
             }
             let args_str = arg_res.as_ref().map(|v| v.to_string()).unwrap_or_default();
-            let mutated = match name.as_str() {
-                "write_file" | "create_file" | "edit_file" | "apply_hunks" | "apply_patch"
-                | "delete_file" => true,
-                "run_command" | "run_terminal_cmd" => arg_res
-                    .as_ref()
-                    .ok()
-                    .is_some_and(is_potentially_mutating_shell_args),
-                _ => false,
-            };
-            if let Some(trigger) = loop_guard.record_call(name, &args_str, ok, mutated) {
+            let mutated = ok
+                && match name.as_str() {
+                    "write_file" | "create_file" | "edit_file" | "apply_hunks" | "apply_patch"
+                    | "delete_file" => true,
+                    "run_command" | "run_terminal_cmd" => arg_res
+                        .as_ref()
+                        .ok()
+                        .is_some_and(is_workspace_mutating_shell_args),
+                    _ => false,
+                };
+            if let Some(trigger) =
+                loop_guard.record_call_with_output(name, &args_str, ok, mutated, &budgeted)
+            {
                 loop_trigger = Some(trigger);
             }
             ctx.messages.push(json!({
@@ -1459,7 +1474,10 @@ pub async fn run_loop_with_ctx(
     .await
 }
 
-fn is_potentially_mutating_shell_args(args: &Value) -> bool {
+/// Conservative check for shell commands that explicitly write to workspace files.
+/// Unknown commands (e.g. `docker info`, `curl`, `trivy image`) MUST NOT count as
+/// workspace mutation progress in `LoopGuard`.
+fn is_workspace_mutating_shell_args(args: &Value) -> bool {
     let raw = args
         .get("command")
         .or_else(|| args.get("cmd"))
@@ -1469,8 +1487,13 @@ fn is_potentially_mutating_shell_args(args: &Value) -> bool {
     if raw.is_empty() {
         return false;
     }
-    // Redirections or command chaining may mutate state.
-    if raw.contains('>') || raw.contains("&&") || raw.contains(';') || raw.contains('|') {
+    // Check explicit output redirection (ignore `2>&1` / `>/dev/null`).
+    let stripped = raw
+        .replace("2>&1", "")
+        .replace("1>&2", "")
+        .replace(">/dev/null", "")
+        .replace("> /dev/null", "");
+    if stripped.contains('>') {
         return true;
     }
     let mut parts = raw.split_whitespace();
@@ -1478,29 +1501,40 @@ fn is_potentially_mutating_shell_args(args: &Value) -> bool {
         return false;
     };
     let second = parts.next().unwrap_or("");
-    let is_read_only_cmd = matches!(
+    matches!(
         first,
-        "ls" | "cat"
-            | "head"
-            | "tail"
-            | "find"
-            | "rg"
-            | "grep"
-            | "pwd"
-            | "wc"
-            | "tree"
-            | "stat"
-            | "file"
-            | "which"
-            | "echo"
-    ) || (first == "git"
-        && matches!(
-            second,
-            "status" | "diff" | "log" | "show" | "branch" | "rev-parse" | "ls-files"
-        ))
-        || (first == "terraform"
-            && matches!(second, "validate" | "show" | "output" | "state" | "version"));
-    !is_read_only_cmd
+        "rm" | "mv"
+            | "cp"
+            | "mkdir"
+            | "rmdir"
+            | "touch"
+            | "tee"
+            | "chmod"
+            | "chown"
+            | "ln"
+            | "truncate"
+            | "patch"
+    ) || (first == "sed"
+        && raw
+            .split_whitespace()
+            .any(|t| t == "-i" || t.starts_with("-i")))
+        || (first == "git"
+            && matches!(
+                second,
+                "add"
+                    | "apply"
+                    | "checkout"
+                    | "switch"
+                    | "commit"
+                    | "mv"
+                    | "rm"
+                    | "restore"
+                    | "reset"
+                    | "revert"
+                    | "cherry-pick"
+                    | "merge"
+                    | "rebase"
+            ))
 }
 
 fn check_completion_finish_reason(finish_reason: &str) -> Result<(), String> {
@@ -3977,5 +4011,39 @@ while True:
 
         ctx.shutdown().await;
         let _ = std::fs::remove_dir_all(&ws);
+    }
+
+    #[test]
+    fn workspace_mutation_heuristic_does_not_treat_probes_as_mutations() {
+        assert!(!is_workspace_mutating_shell_args(
+            &json!({"command": "docker info"})
+        ));
+        assert!(!is_workspace_mutating_shell_args(
+            &json!({"command": "docker info 2>&1 | head -n 20"})
+        ));
+        assert!(!is_workspace_mutating_shell_args(
+            &json!({"command": "trivy image quay.io/hellodk/base-image:tag"})
+        ));
+        assert!(!is_workspace_mutating_shell_args(
+            &json!({"command": "curl -sI https://quay.io/v2/"})
+        ));
+        assert!(!is_workspace_mutating_shell_args(
+            &json!({"command": "ls /var/run/docker.sock >/dev/null 2>&1"})
+        ));
+        assert!(!is_workspace_mutating_shell_args(
+            &json!({"command": "unknown-probe --check"})
+        ));
+        assert!(is_workspace_mutating_shell_args(
+            &json!({"command": "mkdir -p dist"})
+        ));
+        assert!(is_workspace_mutating_shell_args(
+            &json!({"command": "echo hi > out.txt"})
+        ));
+        assert!(is_workspace_mutating_shell_args(
+            &json!({"command": "git apply fix.patch"})
+        ));
+        assert!(is_workspace_mutating_shell_args(
+            &json!({"command": "sed -i 's/a/b/' Dockerfile"})
+        ));
     }
 }
