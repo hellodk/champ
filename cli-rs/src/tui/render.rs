@@ -1090,7 +1090,8 @@ fn draw_overlay_modal(f: &mut Frame, state: &mut TuiState, compact: bool, area: 
                 )
             } else {
                 let start = state.logs_scroll.min(lines.len().saturating_sub(1));
-                format!("{}\n\n{}", path.display(), lines[start..].join("\n"))
+                let scrubbed = crate::security::scrub_secrets_unbounded(&lines[start..].join("\n"));
+                format!("{}\n\n{scrubbed}", path.display())
             };
             let p = Paragraph::new(expand_tabs_for_tui(&body))
                 .style(modal_surface_style(t))

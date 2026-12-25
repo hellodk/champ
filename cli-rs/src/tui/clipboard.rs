@@ -57,8 +57,10 @@ pub fn encode_base64(input: &[u8]) -> String {
 }
 
 /// Formats an OSC 52 clipboard write escape sequence (works locally and over SSH).
+/// Redacts secret-like substrings before placing text on the clipboard.
 pub fn format_osc52(text: &str) -> String {
-    let b64 = encode_base64(text.as_bytes());
+    let scrubbed = crate::security::scrub_secrets_unbounded(text);
+    let b64 = encode_base64(scrubbed.as_bytes());
     format!("\x1b]52;c;{b64}\x07")
 }
 
@@ -235,6 +237,9 @@ mod tests {
         assert_eq!(encode_base64(b"fo"), "Zm8=");
         assert_eq!(encode_base64(b"foo"), "Zm9v");
         assert_eq!(format_osc52("hello"), "\x1b]52;c;aGVsbG8=\x07");
+        let secret_seq = format_osc52("key=sk-ant-abcdefghijk123456");
+        let expected_scrubbed = format_osc52("key=[REDACTED]");
+        assert_eq!(secret_seq, expected_scrubbed);
     }
 
     #[test]

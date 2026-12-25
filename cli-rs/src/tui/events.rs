@@ -238,6 +238,16 @@ impl TuiState {
     }
 
     pub fn cycle_permission_mode(&mut self, cmd_tx: &mpsc::Sender<WorkerCmd>) {
+        if let Some(reason) = self.mode_locked_reason.as_deref() {
+            self.push_item(
+                TranscriptKind::System,
+                format!(
+                    "Mode locked by {reason}: {}.",
+                    self.effective_permission_profile
+                ),
+            );
+            return;
+        }
         if self.busy {
             self.push_item(
                 TranscriptKind::System,
@@ -247,6 +257,7 @@ impl TuiState {
         }
         let next = self.cycle_mode_labels();
         self.mode_label = next.clone();
+        self.effective_permission_profile = next.clone();
         self.session_always_approve = false;
         self.session_allowed_tools.clear();
         let (read_only, auto_approve) = match next.as_str() {
@@ -893,7 +904,25 @@ impl TuiState {
         if let Some(idx) = self.expanded_tool {
             match key.code {
                 KeyCode::Esc => {
-                    self.expanded_tool = None;
+                    if self.expanded_delegated_agent.is_some() {
+                        self.expanded_delegated_agent = None;
+                    } else {
+                        self.expanded_tool = None;
+                    }
+                    return;
+                }
+                KeyCode::Char('d') | KeyCode::Char('D') if is_plain_char(key) => {
+                    let parent_id = self
+                        .tool_id_map
+                        .iter()
+                        .find_map(|(id, tool_idx)| (*tool_idx == idx).then(|| id.clone()));
+                    if let Some(parent_id) =
+                        parent_id.filter(|id| self.delegated_agents.contains_key(id))
+                    {
+                        self.expanded_delegated_agent =
+                            (self.expanded_delegated_agent.as_deref() != Some(&parent_id))
+                                .then_some(parent_id);
+                    }
                     return;
                 }
                 KeyCode::Left | KeyCode::Up => {
@@ -912,11 +941,10 @@ impl TuiState {
                 | KeyCode::Char('C')
                     if is_plain_char(key) =>
                 {
-                    let text = if let Some(rec) = self.tool_records.get_mut(idx) {
-                        Some(rec.expanded_output())
-                    } else {
-                        None
-                    };
+                    let text = self
+                        .tool_records
+                        .get_mut(idx)
+                        .map(|rec| rec.expanded_output());
                     if let Some(text) = text {
                         let _ = super::clipboard::copy_osc52(&text);
                         self.push_item(
@@ -2247,6 +2275,7 @@ impl TuiState {
                     }
                     self.push_user_prompt(trimmed.to_string(), None);
                     self.busy = true;
+                    self.invalidate_transcript_layout();
                     self.streaming_buf.clear();
                     abort_flag.store(false, Ordering::SeqCst);
                     let _ = cmd_tx.send(WorkerCmd::Shell(shell_cmd.to_string()));
@@ -2330,6 +2359,7 @@ impl TuiState {
         }
         self.push_user_prompt(trimmed.to_string(), None);
         self.busy = true;
+        self.invalidate_transcript_layout();
         self.streaming_buf.clear();
         abort_flag.store(false, Ordering::SeqCst);
         let _ = cmd_tx.send(WorkerCmd::Prompt(trimmed.to_string()));
@@ -2381,5 +2411,44 @@ mod session_identity_tests {
         ));
         assert!(!row.path.exists());
         let _ = fs::remove_dir_all(workspace);
+    }
+}
+
+#[cfg(test)]
+mod permission_mode_lock_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn startup_locked_profile_cannot_be_changed_by_shift_tab() {
+        let workspace =
+            std::env::temp_dir().join(format!("champ-tui-mode-lock-{}", std::process::id()));
+        let endpoint = crate::agent::llm::LlmEndpoint {
+            id: "mode-lock-test".into(),
+            name: "mode-lock-test".into(),
+            kind: crate::agent::providers::ProviderKind::Ollama,
+            base_url: "http://127.0.0.1:9".into(),
+            model: "test".into(),
+            api_key: None,
+            capabilities: crate::agent::providers::detect_capabilities(
+                crate::agent::providers::ProviderKind::Ollama,
+                "test",
+                None,
+            ),
+        };
+        let ctx = crate::agent::AgentRuntimeContext::new(&workspace, endpoint, false, true).await;
+        let mut state = TuiState::new(&workspace, &ctx, TuiTheme::Dark);
+        state.effective_permission_profile = "autonomous".into();
+        state.mode_label = "autonomous".into();
+        state.mode_locked_reason = Some("--yes".into());
+
+        let (tx, rx) = mpsc::channel();
+        state.cycle_permission_mode(&tx);
+
+        assert_eq!(state.mode_label, "autonomous");
+        assert!(rx.try_recv().is_err());
+        assert!(state
+            .transcript
+            .last()
+            .is_some_and(|item| item.text.contains("Mode locked by --yes: autonomous.")));
     }
 }

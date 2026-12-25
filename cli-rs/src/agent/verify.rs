@@ -14,6 +14,9 @@ use std::time::{Duration, Instant};
 use tokio::io::AsyncReadExt;
 
 const MAX_OUTPUT_CHARS: usize = 2000;
+/// Maximum bytes retained per stream while continuously draining the rest.
+const MAX_CAPTURE_BYTES: usize = 64 * 1024;
+const CAPTURE_CHUNK_BYTES: usize = 8192;
 const DEFAULT_VERIFY_TIMEOUT_SECS: u64 = 120;
 const MIN_VERIFY_TIMEOUT_SECS: u64 = 1;
 const MAX_VERIFY_TIMEOUT_SECS: u64 = 1800;
@@ -119,20 +122,14 @@ pub fn run_verify_command_with_timeout(
         }
     };
     let pid = Some(child.id());
-    let stdout_handle = child.stdout.take().map(|mut s| {
-        std::thread::spawn(move || {
-            let mut buf = Vec::new();
-            let _ = s.read_to_end(&mut buf);
-            buf
-        })
-    });
-    let stderr_handle = child.stderr.take().map(|mut s| {
-        std::thread::spawn(move || {
-            let mut buf = Vec::new();
-            let _ = s.read_to_end(&mut buf);
-            buf
-        })
-    });
+    let stdout_handle = child
+        .stdout
+        .take()
+        .map(|s| std::thread::spawn(move || drain_bounded_sync(s)));
+    let stderr_handle = child
+        .stderr
+        .take()
+        .map(|s| std::thread::spawn(move || drain_bounded_sync(s)));
 
     let mut timed_out = false;
     let status = loop {
@@ -157,10 +154,10 @@ pub fn run_verify_command_with_timeout(
         }
     };
 
-    let stdout_bytes = stdout_handle
+    let (stdout_bytes, stdout_truncated) = stdout_handle
         .and_then(|h| h.join().ok())
         .unwrap_or_default();
-    let stderr_bytes = stderr_handle
+    let (stderr_bytes, stderr_truncated) = stderr_handle
         .and_then(|h| h.join().ok())
         .unwrap_or_default();
     build_verify_result(
@@ -171,6 +168,7 @@ pub fn run_verify_command_with_timeout(
         timeout,
         &stdout_bytes,
         &stderr_bytes,
+        stdout_truncated || stderr_truncated,
         start.elapsed().as_millis() as u64,
     )
 }
@@ -220,20 +218,14 @@ pub async fn run_verify_command_async(
         }
     };
     let pid = child.id();
-    let stdout_task = child.stdout.take().map(|mut s| {
-        tokio::spawn(async move {
-            let mut buf = Vec::new();
-            let _ = s.read_to_end(&mut buf).await;
-            buf
-        })
-    });
-    let stderr_task = child.stderr.take().map(|mut s| {
-        tokio::spawn(async move {
-            let mut buf = Vec::new();
-            let _ = s.read_to_end(&mut buf).await;
-            buf
-        })
-    });
+    let stdout_task = child
+        .stdout
+        .take()
+        .map(|s| tokio::spawn(async move { drain_bounded_async(s).await }));
+    let stderr_task = child
+        .stderr
+        .take()
+        .map(|s| tokio::spawn(async move { drain_bounded_async(s).await }));
 
     let mut timed_out = false;
     let mut cancelled = false;
@@ -260,21 +252,21 @@ pub async fn run_verify_command_async(
         }
     };
 
-    let stdout_bytes = match stdout_task {
+    let (stdout_bytes, stdout_truncated) = match stdout_task {
         Some(t) => tokio::time::timeout(Duration::from_millis(250), t)
             .await
             .ok()
             .and_then(|r| r.ok())
             .unwrap_or_default(),
-        None => Vec::new(),
+        None => (Vec::new(), false),
     };
-    let stderr_bytes = match stderr_task {
+    let (stderr_bytes, stderr_truncated) = match stderr_task {
         Some(t) => tokio::time::timeout(Duration::from_millis(250), t)
             .await
             .ok()
             .and_then(|r| r.ok())
             .unwrap_or_default(),
-        None => Vec::new(),
+        None => (Vec::new(), false),
     };
 
     build_verify_result(
@@ -285,6 +277,7 @@ pub async fn run_verify_command_async(
         timeout,
         &stdout_bytes,
         &stderr_bytes,
+        stdout_truncated || stderr_truncated,
         start.elapsed().as_millis() as u64,
     )
 }
@@ -298,6 +291,7 @@ fn build_verify_result(
     timeout: Duration,
     stdout_bytes: &[u8],
     stderr_bytes: &[u8],
+    output_truncated: bool,
     duration_ms: u64,
 ) -> VerifyResult {
     let mut combined = String::from_utf8_lossy(stdout_bytes).to_string();
@@ -322,6 +316,12 @@ fn build_verify_result(
         }
         combined.push_str("verification cancelled");
     }
+    if output_truncated {
+        if !combined.is_empty() && !combined.ends_with('\n') {
+            combined.push('\n');
+        }
+        combined.push_str("[output truncated]");
+    }
     let output_tail = tail_chars(&combined, MAX_OUTPUT_CHARS);
     VerifyResult {
         command: command.to_string(),
@@ -339,6 +339,58 @@ fn tail_chars(s: &str, max_chars: usize) -> String {
         return s.to_string();
     }
     s.chars().skip(count - max_chars).collect()
+}
+
+/// Append `chunk` while retaining only the trailing `MAX_CAPTURE_BYTES`.
+fn append_bounded(kept: &mut Vec<u8>, chunk: &[u8]) {
+    if chunk.len() >= MAX_CAPTURE_BYTES {
+        kept.clear();
+        kept.extend_from_slice(&chunk[chunk.len() - MAX_CAPTURE_BYTES..]);
+        return;
+    }
+    let overflow = kept.len().saturating_add(chunk.len()).saturating_sub(MAX_CAPTURE_BYTES);
+    if overflow > 0 {
+        kept.drain(..overflow.min(kept.len()));
+    }
+    kept.extend_from_slice(chunk);
+}
+
+/// Drain a child stream to EOF without buffering unbounded output.
+fn drain_bounded_sync<R: Read>(mut reader: R) -> (Vec<u8>, bool) {
+    let mut kept = Vec::new();
+    let mut truncated = false;
+    let mut chunk = [0u8; CAPTURE_CHUNK_BYTES];
+    loop {
+        match reader.read(&mut chunk) {
+            Ok(0) => return (kept, truncated),
+            Ok(n) => {
+                if n == MAX_CAPTURE_BYTES || kept.len().saturating_add(n) > MAX_CAPTURE_BYTES {
+                    truncated = true;
+                }
+                append_bounded(&mut kept, &chunk[..n]);
+            }
+            Err(_) => return (kept, truncated),
+        }
+    }
+}
+
+/// Drain an async child stream to EOF without buffering unbounded output.
+async fn drain_bounded_async<R: tokio::io::AsyncRead + Unpin>(mut reader: R) -> (Vec<u8>, bool) {
+    let mut kept = Vec::new();
+    let mut truncated = false;
+    let mut chunk = [0u8; CAPTURE_CHUNK_BYTES];
+    loop {
+        match reader.read(&mut chunk).await {
+            Ok(0) => return (kept, truncated),
+            Ok(n) => {
+                if kept.len().saturating_add(n) > MAX_CAPTURE_BYTES {
+                    truncated = true;
+                }
+                append_bounded(&mut kept, &chunk[..n]);
+            }
+            Err(_) => return (kept, truncated),
+        }
+    }
 }
 
 #[cfg(test)]
@@ -413,11 +465,19 @@ mod tests {
         assert!(!res.output_tail.contains("sk-secret-test-value"));
         std::env::remove_var("OPENAI_API_KEY");
 
+        let prev_iso = std::env::var_os("CHAMP_REQUIRE_OS_ISOLATION");
+        let prev_bwrap = std::env::var_os("CHAMP_BWRAP_BIN");
         std::env::set_var("CHAMP_REQUIRE_OS_ISOLATION", "1");
         std::env::set_var("CHAMP_BWRAP_BIN", "/nonexistent/bwrap-missing");
         let blocked = run_verify_command(&ws, "echo should-not-run");
-        std::env::remove_var("CHAMP_REQUIRE_OS_ISOLATION");
-        std::env::remove_var("CHAMP_BWRAP_BIN");
+        match prev_iso {
+            Some(v) => std::env::set_var("CHAMP_REQUIRE_OS_ISOLATION", v),
+            None => std::env::remove_var("CHAMP_REQUIRE_OS_ISOLATION"),
+        }
+        match prev_bwrap {
+            Some(v) => std::env::set_var("CHAMP_BWRAP_BIN", v),
+            None => std::env::remove_var("CHAMP_BWRAP_BIN"),
+        }
         assert!(!blocked.passed);
         assert!(blocked.output_tail.contains("failing closed"));
         let _ = fs::remove_dir_all(&ws);
@@ -471,6 +531,37 @@ mod tests {
             "cancellation took too long: {:?}",
             started.elapsed()
         );
+        let _ = fs::remove_dir_all(&ws);
+    }
+
+    #[test]
+    fn sync_verify_bounds_retained_stdout_and_stderr_while_draining() {
+        let ws = temp_ws("sync_bounded");
+        let res = run_verify_command(
+            &ws,
+            "python3 -c 'import sys; sys.stdout.write(\"o\"*300000); sys.stderr.write(\"e\"*300000)'",
+        );
+        assert!(res.passed, "got: {}", res.output_tail);
+        assert_eq!(res.exit_code, Some(0));
+        assert!(res.output_tail.contains("[output truncated]"));
+        assert!(res.output_tail.len() <= MAX_OUTPUT_CHARS + 128);
+        let _ = fs::remove_dir_all(&ws);
+    }
+
+    #[tokio::test]
+    async fn async_verify_bounds_retained_stdout_and_stderr_while_draining() {
+        let ws = temp_ws("async_bounded");
+        let res = run_verify_command_async(
+            &ws,
+            "python3 -c 'import sys; sys.stdout.write(\"o\"*300000); sys.stderr.write(\"e\"*300000)'",
+            Duration::from_secs(10),
+            None,
+        )
+        .await;
+        assert!(res.passed, "got: {}", res.output_tail);
+        assert_eq!(res.exit_code, Some(0));
+        assert!(res.output_tail.contains("[output truncated]"));
+        assert!(res.output_tail.len() <= MAX_OUTPUT_CHARS + 128);
         let _ = fs::remove_dir_all(&ws);
     }
 }

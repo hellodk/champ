@@ -799,7 +799,7 @@ async fn lsp_header_content_length_and_document_size_bounds() {
     let bad_cl = b"Content-Length: not-a-number\r\n\r\n{}";
     let mut r = BufReader::new(&bad_cl[..]);
     let err = read_lsp_message(&mut r).await.unwrap_err();
-    assert!(err.contains("missing Content-Length"), "got: {err}");
+    assert!(err.contains("invalid Content-Length"), "got: {err}");
 
     // 3. Oversized Content-Length > MAX_LSP_FRAME_BYTES.
     let oversized = format!("Content-Length: {}\r\n\r\n", MAX_LSP_FRAME_BYTES + 1);

@@ -1,60 +1,8 @@
 use std::collections::HashSet;
-use std::fs::{self, File};
-use std::io::Read;
+use std::fs;
 use std::path::{Path, PathBuf};
 
 use serde_json::{json, Value};
-
-fn validated_sessions_dir(workspace: &Path) -> Result<PathBuf, String> {
-    let workspace_canon = fs::canonicalize(workspace)
-        .map_err(|e| format!("failed to resolve workspace {}: {e}", workspace.display()))?;
-    let ws_meta = fs::symlink_metadata(&workspace_canon)
-        .map_err(|e| format!("failed to inspect workspace {}: {e}", workspace_canon.display()))?;
-    if !ws_meta.file_type().is_dir() {
-        return Err(format!(
-            "workspace is not a directory: {}",
-            workspace_canon.display()
-        ));
-    }
-
-    let champ = workspace_canon.join(".champ");
-    match fs::symlink_metadata(&champ) {
-        Ok(meta) => {
-            if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
-                return Err(format!(
-                    "session path component is a symlink or not a directory: {}",
-                    champ.display()
-                ));
-            }
-        }
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(champ.join("sessions")),
-        Err(e) => return Err(format!("failed to inspect {}: {e}", champ.display())),
-    }
-
-    let sessions = champ.join("sessions");
-    match fs::symlink_metadata(&sessions) {
-        Ok(meta) => {
-            if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
-                return Err(format!(
-                    "session directory is a symlink or not a directory: {}",
-                    sessions.display()
-                ));
-            }
-        }
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(sessions),
-        Err(e) => return Err(format!("failed to inspect {}: {e}", sessions.display())),
-    }
-
-    let sessions_canon = fs::canonicalize(&sessions)
-        .map_err(|e| format!("failed to resolve sessions directory {}: {e}", sessions.display()))?;
-    if !sessions_canon.starts_with(&workspace_canon) {
-        return Err(format!(
-            "sessions directory escapes workspace: {}",
-            sessions.display()
-        ));
-    }
-    Ok(sessions)
-}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SessionSummary {
@@ -94,8 +42,39 @@ pub fn sessions_dir(workspace: &Path) -> PathBuf {
         .join("sessions")
 }
 
-fn sessions_dir_validated(workspace: &Path) -> Result<PathBuf, String> {
-    validated_sessions_dir(&crate::remote_ssh::effective_local_state_dir(workspace))
+/// Return the validated session directory, or `None` when the store has not been created.
+/// The `.champ` and `sessions` components must be real directories, never symlinks.
+fn validated_sessions_dir(workspace: &Path) -> Result<Option<PathBuf>, String> {
+    let base = crate::remote_ssh::effective_local_state_dir(workspace)
+        .canonicalize()
+        .map_err(|e| format!("failed to resolve session state directory: {e}"))?;
+    let champ = base.join(".champ");
+    let sessions = champ.join("sessions");
+    for (label, path) in [(".champ", &champ), ("sessions", &sessions)] {
+        match fs::symlink_metadata(path) {
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(error) => {
+                return Err(format!(
+                    "failed to inspect session {label} directory {}: {error}",
+                    path.display()
+                ))
+            }
+            Ok(metadata) if metadata.file_type().is_symlink() || !metadata.file_type().is_dir() => {
+                return Err(format!(
+                    "session {label} path is not a real directory: {}",
+                    path.display()
+                ))
+            }
+            Ok(_) => {}
+        }
+    }
+    let canonical = sessions
+        .canonicalize()
+        .map_err(|e| format!("failed to resolve session directory: {e}"))?;
+    if !canonical.starts_with(&base) {
+        return Err("session directory escapes its state directory".into());
+    }
+    Ok(Some(canonical))
 }
 
 pub fn is_valid_session_id(id: &str) -> bool {
@@ -191,7 +170,9 @@ fn parse_log(raw: &str) -> ParsedLog {
 }
 
 pub fn list_sessions(workspace: &Path) -> Result<Vec<SessionSummary>, String> {
-    let dir = sessions_dir_validated(workspace)?;
+    let Some(dir) = validated_sessions_dir(workspace)? else {
+        return Ok(Vec::new());
+    };
     let entries = match fs::read_dir(&dir) {
         Ok(e) => e,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
@@ -222,7 +203,7 @@ pub fn list_sessions(workspace: &Path) -> Result<Vec<SessionSummary>, String> {
         if metadata.file_type().is_symlink() || !metadata.file_type().is_file() {
             continue;
         }
-        if let Err(_) = ensure_session_path_contained(workspace, id, &path) {
+        if ensure_session_path_contained(workspace, id, &path).is_err() {
             continue;
         }
         let raw = match read_validated_session_file(workspace, id, &path) {
@@ -255,7 +236,9 @@ pub fn discover_sessions_bounded(
     workspace: &Path,
     budget: SessionDiscoveryBudget,
 ) -> Result<BoundedSessionDiscovery, String> {
-    let dir = sessions_dir_validated(workspace)?;
+    let Some(dir) = validated_sessions_dir(workspace)? else {
+        return Ok(BoundedSessionDiscovery::default());
+    };
     let entries = match fs::read_dir(&dir) {
         Ok(entries) => entries,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
@@ -318,18 +301,26 @@ pub fn discover_sessions_bounded(
             continue;
         }
 
-        let file = match File::open(&path) {
+        let file_name = path.file_name().unwrap_or_default().to_string_lossy();
+        let safe_file = match crate::agent::contained_fs::ContainedPath::open_read(
+            &crate::remote_ssh::effective_local_state_dir(workspace),
+            &format!(".champ/sessions/{file_name}"),
+        ) {
             Ok(file) => file,
             Err(_) => {
                 discovery.invalid_entries += 1;
                 continue;
             }
         };
-        let mut raw = Vec::new();
-        let mut bounded_file = file.take(file_bytes);
-        let read_result = bounded_file.read_to_end(&mut raw);
+        let raw = match safe_file.read_bytes_capped(file_bytes as usize) {
+            Ok(raw) => raw,
+            Err(_) => {
+                discovery.invalid_entries += 1;
+                continue;
+            }
+        };
         discovery.bytes_read = discovery.bytes_read.saturating_add(raw.len() as u64);
-        if read_result.is_err() || raw.len() as u64 != file_bytes {
+        if raw.len() as u64 != file_bytes {
             discovery.invalid_entries += 1;
             continue;
         }
@@ -596,7 +587,9 @@ fn resolve_session_path(workspace: &Path, session_id: &str) -> Result<Option<Pat
     if !is_valid_session_id(session_id) {
         return Err(format!("invalid session id: {session_id}"));
     }
-    let dir = sessions_dir_validated(workspace)?;
+    let Some(dir) = validated_sessions_dir(workspace)? else {
+        return Ok(None);
+    };
     let path = dir.join(format!("{session_id}.jsonl"));
     match fs::symlink_metadata(&path) {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
@@ -616,7 +609,8 @@ fn ensure_session_path_contained(
     if !is_valid_session_id(session_id) {
         return Err(format!("invalid session id: {session_id}"));
     }
-    let dir = sessions_dir_validated(workspace)?;
+    let dir = validated_sessions_dir(workspace)?
+        .ok_or_else(|| "session directory does not exist".to_string())?;
     let filename_id = path.file_stem().and_then(|s| s.to_str());
     if path.extension().and_then(|s| s.to_str()) != Some("jsonl") || filename_id != Some(session_id)
     {
@@ -682,6 +676,14 @@ fn read_validated_session_file(
     path: &Path,
 ) -> Result<String, String> {
     let _ = ensure_session_path_contained(workspace, session_id, path)?;
+    #[cfg(unix)]
+    let raw = crate::agent::contained_fs::ContainedPath::open_read(
+        &crate::remote_ssh::effective_local_state_dir(workspace),
+        &format!(".champ/sessions/{session_id}.jsonl"),
+    )
+    .and_then(|safe| safe.read_to_string())
+    .map_err(|e| format!("failed to read {}: {e}", path.display()))?;
+    #[cfg(not(unix))]
     let raw =
         fs::read_to_string(path).map_err(|e| format!("failed to read {}: {e}", path.display()))?;
     let header_id = parse_log(&raw).id;
@@ -850,7 +852,9 @@ fn message_to_openai(msg: &Value) -> Option<Value> {
 }
 
 pub fn sessions_report(workspace: &Path) -> Result<String, String> {
-    let dir = sessions_dir(workspace);
+    let Some(dir) = validated_sessions_dir(workspace)? else {
+        return Ok(format!("no sessions in {}\n", sessions_dir(workspace).display()));
+    };
     let sessions = list_sessions(workspace)?;
     let sessions: Vec<SessionSummary> = sessions
         .into_iter()
@@ -972,7 +976,15 @@ pub fn import_session_file(
         "messages": messages_val,
     });
     let body = format!("{header}\n{record}\n");
-    let dir = sessions_dir_validated(workspace)?;
+    let dir = match validated_sessions_dir(workspace)? {
+        Some(d) => d,
+        None => {
+            let d = sessions_dir(workspace);
+            fs::create_dir_all(&d).map_err(|e| format!("failed to create {}: {e}", d.display()))?;
+            validated_sessions_dir(workspace)?
+                .ok_or_else(|| format!("failed to resolve {}", d.display()))?
+        }
+    };
     let dest = dir.join(format!("{candidate_id}.jsonl"));
     if let Ok(meta) = fs::symlink_metadata(&dest) {
         if meta.file_type().is_symlink() || !meta.file_type().is_file() {
@@ -1004,14 +1016,21 @@ pub fn delete_session_from_path(
     path: &Path,
 ) -> Result<(), String> {
     let _ = read_validated_session_file(workspace, session_id, path)?;
-    fs::remove_file(path).map_err(|e| format!("delete session: {e}"))
+    crate::agent::contained_fs::ContainedPath::open_unlink(
+        &crate::remote_ssh::effective_local_state_dir(workspace),
+        &format!(".champ/sessions/{session_id}.jsonl"),
+    )
+    .and_then(|safe| safe.unlink_file())
+    .map_err(|e| format!("delete session: {e}"))
 }
 
 pub fn prune_empty_sessions(workspace: &Path) -> Result<String, String> {
     let mut removed = 0usize;
     for s in list_sessions(workspace)? {
-        if s.messages == 0 && s.checkpoints == 0 {
-            let _ = fs::remove_file(&s.path);
+        if s.messages == 0
+            && s.checkpoints == 0
+            && delete_session_from_path(workspace, &s.id, &s.path).is_ok()
+        {
             removed += 1;
         }
     }
@@ -1076,6 +1095,52 @@ mod tests {
         let report = sessions_report(&ws).unwrap();
         assert!(report.starts_with("no sessions in "));
         let _ = fs::remove_dir_all(&ws);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn rejects_symlinked_sessions_directory_before_list_load_export_or_delete() {
+        use std::os::unix::fs::symlink;
+
+        let ws = tmp_ws("symlink-store");
+        let external = tmp_ws("symlink-store-external");
+        let external_log = concat!(
+            "{\"v\":1,\"kind\":\"header\",\"id\":\"outside-1\",\"createdAt\":1000,\"workspace\":\"/outside\",\"model\":\"m1\"}\n",
+            "{\"v\":1,\"kind\":\"messages\",\"seq\":1,\"at\":2000,\"messages\":[{\"role\":\"user\",\"content\":\"EXTERNAL_SESSION_SENTINEL\"}]}\n"
+        );
+        fs::write(sessions_dir(&external).join("outside-1.jsonl"), external_log).unwrap();
+        fs::remove_dir_all(sessions_dir(&ws)).unwrap();
+        symlink(sessions_dir(&external), sessions_dir(&ws)).unwrap();
+
+        assert!(list_sessions(&ws).is_err());
+        assert!(load_session_messages(&ws, "outside-1").is_err());
+        assert!(export_session(&ws, "outside-1", false).is_err());
+        assert!(delete_session(&ws, "outside-1").is_err());
+        assert!(fs::read_to_string(sessions_dir(&external).join("outside-1.jsonl"))
+            .unwrap()
+            .contains("EXTERNAL_SESSION_SENTINEL"));
+
+        let _ = fs::remove_dir_all(&ws);
+        let _ = fs::remove_dir_all(&external);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn rejects_symlinked_champ_directory() {
+        use std::os::unix::fs::symlink;
+
+        let ws = tmp_ws("symlink-champ");
+        let external = tmp_ws("symlink-champ-external");
+        fs::remove_dir_all(ws.join(".champ")).unwrap();
+        symlink(external.join(".champ"), ws.join(".champ")).unwrap();
+
+        assert!(list_sessions(&ws).is_err());
+        assert!(load_session_messages(&ws, "missing").is_err());
+        assert!(sessions_report(&ws).is_err());
+
+        let _ = fs::remove_file(ws.join(".champ"));
+        let _ = fs::remove_dir_all(&ws);
+        let _ = fs::remove_dir_all(&external);
     }
 
     #[test]

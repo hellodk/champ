@@ -15,7 +15,7 @@
 | Headless agent loop | Native tools, MCP, RPC, policy, audit, team run | **Done** |
 | Retrieval & integrations | `codebase_search`, Jira/Confluence when env configured | **Done** (`cli-rs/src/index_search.rs`, `agent/integrations.rs`) |
 | Index **mutate** | Rebuild/watch without Node | **Gap** — delegate to `champ-ts` |
-| LSP-shaped tools headless | definition/references/diagnostics pool | **Gap** — TS only (`src/lsp/`) |
+| LSP-shaped tools headless | definition/references/diagnostics pool | **Implemented in Rust** (`cli-rs/src/lsp_manager.rs`); platform coverage remains tracked separately |
 | Interactive UX | Production TUI | **Preview** — ratatui; Ink on `champ-ts` |
 | Release artifacts | Static binary per supported OS/arch | **Partial** — linux gnu + macOS arm64 |
 | CI green on merge | Full matrix including Windows | **Gap** — failures on PR #397 at last check |

@@ -15,7 +15,10 @@ use tokio_util::sync::CancellationToken;
 #[derive(Debug, Clone)]
 pub struct CancelHandle {
     token: CancellationToken,
+    /// Legacy flag mirrored by `cancel()` on this exact scope (parent boundary only).
     legacy_flag: Option<Arc<AtomicBool>>,
+    /// Legacy flag observed read-only by this scope and its descendants.
+    observed_legacy: Option<Arc<AtomicBool>>,
 }
 
 impl Default for CancelHandle {
@@ -30,6 +33,7 @@ impl CancelHandle {
         Self {
             token: CancellationToken::new(),
             legacy_flag: None,
+            observed_legacy: None,
         }
     }
 
@@ -38,6 +42,7 @@ impl CancelHandle {
         Self {
             token,
             legacy_flag: None,
+            observed_legacy: None,
         }
     }
 
@@ -50,17 +55,22 @@ impl CancelHandle {
         }
         Self {
             token,
-            legacy_flag: flag,
+            legacy_flag: flag.clone(),
+            observed_legacy: flag,
         }
     }
 
     /// Derive a child cancellation scope.
     /// Cancelling the parent automatically cancels all children; cancelling a child
-    /// does not affect the parent or sibling scopes.
+    /// does not affect the parent or sibling scopes or the parent's legacy flag.
     pub fn child(&self) -> Self {
         Self {
             token: self.token.child_token(),
-            legacy_flag: self.legacy_flag.clone(),
+            legacy_flag: None,
+            observed_legacy: self
+                .legacy_flag
+                .clone()
+                .or_else(|| self.observed_legacy.clone()),
         }
     }
 
@@ -78,7 +88,7 @@ impl CancelHandle {
             return true;
         }
         if self
-            .legacy_flag
+            .observed_legacy
             .as_ref()
             .is_some_and(|f| f.load(Ordering::SeqCst))
         {
@@ -100,7 +110,11 @@ impl CancelHandle {
         if self.is_cancelled() {
             return;
         }
-        let Some(flag) = &self.legacy_flag else {
+        let Some(flag) = self
+            .legacy_flag
+            .as_ref()
+            .or(self.observed_legacy.as_ref())
+        else {
             self.token.cancelled().await;
             return;
         };
@@ -171,5 +185,66 @@ mod tests {
             .await
             .expect("legacy flag should wake handle");
         assert!(handle.is_cancelled());
+    }
+
+    #[test]
+    fn cancelling_legacy_backed_child_does_not_cancel_parent_or_sibling() {
+        let flag = Arc::new(AtomicBool::new(false));
+        let parent = CancelHandle::from_legacy(Some(Arc::clone(&flag)));
+        let child_a = parent.child();
+        let child_b = parent.child();
+
+        child_a.cancel();
+
+        assert!(child_a.is_cancelled());
+        assert!(!flag.load(Ordering::SeqCst));
+        assert!(!parent.is_cancelled());
+        assert!(!child_b.is_cancelled());
+    }
+
+    #[test]
+    fn cancelling_legacy_backed_parent_propagates_to_children_and_sets_flag() {
+        let flag = Arc::new(AtomicBool::new(false));
+        let parent = CancelHandle::from_legacy(Some(Arc::clone(&flag)));
+        let child = parent.child();
+
+        parent.cancel();
+
+        assert!(flag.load(Ordering::SeqCst));
+        assert!(parent.is_cancelled());
+        assert!(child.is_cancelled());
+    }
+
+    #[tokio::test]
+    async fn external_legacy_flag_wakes_parent_and_child_waiters() {
+        let flag = Arc::new(AtomicBool::new(false));
+        let parent = CancelHandle::from_legacy(Some(Arc::clone(&flag)));
+        let child = parent.child();
+
+        let p = tokio::spawn({
+            let h = parent.clone();
+            async move {
+                h.cancelled().await;
+                h.is_cancelled()
+            }
+        });
+        let c = tokio::spawn({
+            let h = child.clone();
+            async move {
+                h.cancelled().await;
+                h.is_cancelled()
+            }
+        });
+        tokio::task::yield_now().await;
+        flag.store(true, Ordering::SeqCst);
+
+        assert!(tokio::time::timeout(Duration::from_millis(200), p)
+            .await
+            .expect("parent should wake on legacy flag")
+            .expect("join"));
+        assert!(tokio::time::timeout(Duration::from_millis(200), c)
+            .await
+            .expect("child should wake on legacy flag")
+            .expect("join"));
     }
 }

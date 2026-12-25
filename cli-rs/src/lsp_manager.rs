@@ -18,6 +18,8 @@ use walkdir::WalkDir;
 const LSP_TIMEOUT_SECS: u64 = 15;
 pub const MAX_LSP_DOC_BYTES: u64 = 4 * 1024 * 1024;
 pub const MAX_LSP_FRAME_BYTES: usize = 16 * 1024 * 1024;
+/// Maximum bytes retained for a single LSP header line, independent of the payload cap.
+pub const MAX_LSP_HEADER_BYTES: usize = 8 * 1024;
 const DIAGNOSTICS_QUICK_WAIT_MS: u64 = 250;
 const DOCTOR_PROBE_TIMEOUT_SECS: u64 = 5;
 
@@ -1282,22 +1284,50 @@ impl Drop for LspSession {
     }
 }
 
+/// Read one LSP header line with a strict byte cap before allocation.
+async fn read_lsp_header_line<R: AsyncRead + Unpin>(
+    reader: &mut BufReader<R>,
+) -> Result<Option<String>, String> {
+    let mut kept: Vec<u8> = Vec::new();
+    loop {
+        let available = reader
+            .fill_buf()
+            .await
+            .map_err(|e| e.to_string())?;
+        if available.is_empty() {
+            if kept.is_empty() {
+                return Ok(None);
+            }
+            return Err(format!(
+                "LSP header line exceeds {MAX_LSP_HEADER_BYTES} bytes or lacks newline"
+            ));
+        }
+        if let Some(pos) = available.iter().position(|&b| b == b'\n') {
+            if kept.len().saturating_add(pos) > MAX_LSP_HEADER_BYTES {
+                return Err(format!("LSP header line exceeds {MAX_LSP_HEADER_BYTES} bytes"));
+            }
+            kept.extend_from_slice(&available[..pos]);
+            reader.consume(pos + 1);
+            return Ok(Some(String::from_utf8_lossy(&kept).trim().to_string()));
+        }
+        let len = available.len();
+        if kept.len().saturating_add(len) > MAX_LSP_HEADER_BYTES {
+            return Err(format!("LSP header line exceeds {MAX_LSP_HEADER_BYTES} bytes"));
+        }
+        kept.extend_from_slice(available);
+        reader.consume(len);
+    }
+}
+
 pub async fn read_lsp_message<R: AsyncRead + Unpin>(
     reader: &mut BufReader<R>,
 ) -> Result<Option<Value>, String> {
     let mut content_len: Option<usize> = None;
     let mut saw_header = false;
-    let mut line = String::new();
     loop {
-        line.clear();
-        let n = reader
-            .read_line(&mut line)
-            .await
-            .map_err(|e| e.to_string())?;
-        if n == 0 {
+        let Some(trimmed) = read_lsp_header_line(reader).await? else {
             return Ok(None);
-        }
-        let trimmed = line.trim();
+        };
         if trimmed.is_empty() {
             if !saw_header {
                 continue;
@@ -1307,7 +1337,12 @@ pub async fn read_lsp_message<R: AsyncRead + Unpin>(
         saw_header = true;
         if let Some((k, v)) = trimmed.split_once(':') {
             if k.trim().eq_ignore_ascii_case("content-length") {
-                content_len = v.trim().parse::<usize>().ok();
+                if content_len.is_some() {
+                    return Err("LSP duplicate Content-Length header".into());
+                }
+                content_len = Some(v.trim().parse::<usize>().map_err(|_| {
+                    "LSP invalid Content-Length header".to_string()
+                })?);
             }
         }
     }
@@ -4257,5 +4292,40 @@ while True:
 
         mgr.shutdown().await;
         let _ = fs::remove_dir_all(&ws);
+    }
+
+    #[tokio::test]
+    async fn read_lsp_message_parses_valid_header_and_payload() {
+        let payload = br#"{"jsonrpc":"2.0","id":1,"result":{}}"#;
+        let mut wire = Vec::new();
+        wire.extend_from_slice(format!("Content-Length: {}\r\n\r\n", payload.len()).as_bytes());
+        wire.extend_from_slice(payload);
+        let mut reader = BufReader::new(&wire[..]);
+        let msg = read_lsp_message(&mut reader).await.unwrap().unwrap();
+        assert_eq!(msg["id"], 1);
+    }
+
+    #[tokio::test]
+    async fn read_lsp_message_rejects_overlong_header_line() {
+        let wire = format!("Content-Length: {}\r\n\r\n", "9".repeat(MAX_LSP_HEADER_BYTES + 1));
+        let mut reader = BufReader::new(wire.as_bytes());
+        let err = read_lsp_message(&mut reader).await.unwrap_err();
+        assert!(err.contains("header"), "got: {err}");
+    }
+
+    #[tokio::test]
+    async fn read_lsp_message_rejects_no_newline_header_stream() {
+        let wire = vec![b'X'; MAX_LSP_HEADER_BYTES + 64];
+        let mut reader = BufReader::new(&wire[..]);
+        let err = read_lsp_message(&mut reader).await.unwrap_err();
+        assert!(err.contains("header"), "got: {err}");
+    }
+
+    #[tokio::test]
+    async fn read_lsp_message_rejects_duplicate_content_length() {
+        let wire = "Content-Length: 2\r\nContent-Length: 2\r\n\r\n{}";
+        let mut reader = BufReader::new(wire.as_bytes());
+        let err = read_lsp_message(&mut reader).await.unwrap_err();
+        assert!(err.contains("duplicate"), "got: {err}");
     }
 }

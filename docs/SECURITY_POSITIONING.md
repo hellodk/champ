@@ -1,6 +1,6 @@
 # Security positioning
 
-How Champ’s controls compare to common open-source and IDE coding agents, aligned with a **security-first, local LLM** strategy.
+How Champ's current Rust CLI and legacy TypeScript extension differ. This is a capability inventory, not a certification or penetration-test report.
 
 **Note:** Named products in the tables below are **benchmark labels for security buyers**, not marketing comparisons. User-facing [README](../README.md) copy uses generic categories only.
 
@@ -22,7 +22,20 @@ This is not a certification or penetration-test report. For operational hardenin
 | **Local inference** | First-class; default `champ setup` | OpenAI-compatible local | Ollama/LM Studio | Many backends | Anthropic cloud |
 | **Routing transparency** | `Champ: Explain Last Routing Decision`, SmartRouter task types | Model picker / switch | Model catalog | Single model flag | Fixed vendor models |
 
-**Champ’s bet:** combine **governed tool execution** (policy + audit + scanning) with **local models** and **task-aware routing** (including a separate **embedding** route for RAG), instead of maximizing provider count.
+**Champ’s bet:** combine governed tool execution and local models. The Rust CLI and TypeScript extension do not have identical security or routing capabilities; use the matrix below rather than transferring a claim from one runtime to another.
+
+## Runtime capability matrix
+
+| Capability | Rust CLI/TUI | TypeScript extension / legacy CLI | VS Code |
+|---|---|---|---|
+| Secret redaction | Partial: preview, audit, diagnostics and selected error paths; generic tool output is not yet uniformly screened | SecretScanner is present in the TypeScript agent path | TypeScript extension path |
+| Prompt-injection classifier | Not implemented as a Rust classifier | PromptGuard is present in the TypeScript agent path | TypeScript extension path |
+| OS isolation | Linux bubblewrap; Auto fails closed when unavailable; explicit `CHAMP_REQUIRE_OS_ISOLATION=0` opts out | No equivalent Rust bubblewrap boundary | Command classifier/policy are not kernel isolation |
+| Policy profiles | `read-only`, `supervised`, `autonomous`; entrypoint consistency is tracked by issue #553 | TypeScript policy/profile path | TypeScript extension policy path |
+| Approval previews | Native TUI and RPC preview path; validated workspace operations | TypeScript approval flow | Extension approval flow |
+| LSP | Rust JSON-RPC manager in `cli-rs/src/lsp_manager.rs` | Legacy CLI support exists in TypeScript | VS Code language services and extension integration |
+| Audit log | Hash-chained Rust audit log with verification | TypeScript audit implementation is separate | Extension audit integration |
+| SmartRouter status | Not active; the unused Rust module has been removed | TypeScript `src/providers/smart-router.ts` remains in the legacy tree | TypeScript provider routing |
 
 ---
 
@@ -30,11 +43,11 @@ This is not a certification or penetration-test report. For operational hardenin
 
 ```
 User / CI prompt
-    → PromptGuard + PII scan (ingress)
+    → Rust permission profile + policy evaluation
     → Permission profile + policy.json (allow/deny tools, paths, shell)
     → Per-tool approval (VS Code / terminal when interactive)
-    → CommandSandbox (+ optional OS isolation on Linux)
-    → SecretScanner on tool output
+    → UX command classifier + Linux OS isolation when active
+    → Rust secret redaction on selected surfaces (not every generic tool result)
     → Hash-chained audit log
 ```
 

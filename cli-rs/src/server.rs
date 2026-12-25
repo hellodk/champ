@@ -91,12 +91,8 @@ pub fn is_valid_http_session_id(id: &str) -> bool {
 }
 
 fn server_auto_approve(flags: &Flags) -> bool {
-    if agent::permission_read_only(flags) {
-        return false;
-    }
-    flags.yes
-        || flags.permission_profile.as_deref() == Some("autonomous")
-        || std::env::var("CHAMP_PERMISSION_PROFILE").ok().as_deref() == Some("autonomous")
+    crate::policy_cmd::resolve_permission_profile_for_flags(flags)
+        .is_ok_and(crate::policy_cmd::PermissionProfile::auto_approve)
 }
 
 impl ServerState {
@@ -1669,6 +1665,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
     async fn http_server_audit_reads_sshfs_redirected_state_with_record_and_byte_bounds() {
         let _env_lock = crate::security::TEST_ENV_LOCK
             .lock()

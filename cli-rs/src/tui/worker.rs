@@ -72,6 +72,7 @@ pub async fn execute_local_bang_command(
                 ctx.auto_approve,
                 true,
                 approve_cb,
+                ctx.allowed_write_paths.as_deref(),
             )
             .await?;
         let cmd_str = effective_args
@@ -740,13 +741,18 @@ pub fn run_tui_sync(workspace: &Path, flags: &Flags) -> i32 {
             return 1;
         }
     };
-    let read_only = agent::permission_read_only(flags);
-    let auto_approve = flags.yes || flags.permission_profile.as_deref() == Some("autonomous");
+    let profile = match crate::policy_cmd::resolve_permission_profile_for_flags(flags) {
+        Ok(profile) => profile,
+        Err(error) => {
+            eprintln!("champ: {error}");
+            return 2;
+        }
+    };
     let mut ctx = rt.block_on(AgentRuntimeContext::new(
         workspace,
         ep,
-        read_only,
-        auto_approve,
+        profile.read_only(),
+        profile.auto_approve(),
     ));
     if let Some(ref ssh_spec) = flags.ssh_workspace {
         if let Ok(mut target) = crate::remote_ssh::parse_ssh_workspace_spec(ssh_spec) {
@@ -791,6 +797,9 @@ pub fn run_tui_sync(workspace: &Path, flags: &Flags) -> i32 {
     }
 
     let mut state = TuiState::new(workspace, &ctx, TuiTheme::from_flag(flags.theme.as_deref()));
+    state.effective_permission_profile = profile.as_str().to_string();
+    state.mode_locked_reason =
+        crate::policy_cmd::permission_profile_lock_reason(flags, profile);
     let ssh_spec_raw = flags.ssh_workspace.clone().or_else(|| {
         let s = workspace.to_string_lossy().to_string();
         if crate::remote_ssh::is_ssh_workspace_spec(&s) {
@@ -1014,6 +1023,17 @@ pub fn run_tui_sync(workspace: &Path, flags: &Flags) -> i32 {
                                 });
                             }
                         })),
+                        on_delegated_agent: Some(Box::new({
+                            let tx = ev_tx.clone();
+                            move |parent_tool_id, role, task, event| {
+                                let _ = tx.send(WorkerEvent::DelegatedAgent {
+                                    parent_tool_id: parent_tool_id.to_string(),
+                                    role: role.to_string(),
+                                    task: task.to_string(),
+                                    event,
+                                });
+                            }
+                        })),
                         on_plan: Some(Box::new({
                             let tx = ev_tx.clone();
                             move |items| {
@@ -1152,6 +1172,13 @@ pub fn run_tui_sync(workspace: &Path, flags: &Flags) -> i32 {
                 } => {
                     ctx.read_only = read_only;
                     ctx.auto_approve = auto_approve;
+                    ctx.permission_profile = if read_only {
+                        crate::policy_cmd::PermissionProfile::ReadOnly
+                    } else if auto_approve {
+                        crate::policy_cmd::PermissionProfile::Autonomous
+                    } else {
+                        crate::policy_cmd::PermissionProfile::Supervised
+                    };
                 }
                 WorkerCmd::OnboardProbe {
                     url,
@@ -1442,13 +1469,18 @@ pub fn run_repl_sync(workspace: &Path, flags: &Flags) -> i32 {
             return 1;
         }
     };
-    let read_only = agent::permission_read_only(flags);
-    let auto_approve = flags.yes || flags.permission_profile.as_deref() == Some("autonomous");
+    let profile = match crate::policy_cmd::resolve_permission_profile_for_flags(flags) {
+        Ok(profile) => profile,
+        Err(error) => {
+            eprintln!("champ: {error}");
+            return 2;
+        }
+    };
     let mut ctx = rt.block_on(AgentRuntimeContext::new(
         workspace,
         ep,
-        read_only,
-        auto_approve,
+        profile.read_only(),
+        profile.auto_approve(),
     ));
     if let Some(ref ssh_spec) = flags.ssh_workspace {
         if let Ok(mut target) = crate::remote_ssh::parse_ssh_workspace_spec(ssh_spec) {

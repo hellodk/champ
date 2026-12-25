@@ -69,6 +69,23 @@ fn compiled_rules() -> &'static CompiledRules {
                 r"(?i)\btruncate\s+.*(-s|--size)\s*=?\s*0\b",
                 "destructive truncate blocked",
             ),
+            // Python/script destructive payloads that may appear inside -c/-e eval strings.
+            (
+                r#"(?is)\bshutil\.rmtree\s*\(\s*["'](?:/|~)["']\s*[\),]"#,
+                "destructive python rmtree blocked",
+            ),
+            (
+                r#"(?is)\bshutil\.rmtree\s*\(\s*os\.path\.expanduser\s*\(\s*["']~["']\s*\)\s*[\),]"#,
+                "destructive python rmtree blocked",
+            ),
+            (
+                r#"(?is)\bshutil\.rmtree\s*\(\s*os\.environ\s*(?:\[\s*["']HOME["']\s*\]|\.get\s*\(\s*["']HOME["']\s*\))\s*[\),]"#,
+                "destructive python rmtree blocked",
+            ),
+            (
+                r#"(?is)\b(?:os\.(?:remove|unlink)|pathlib\.Path\([^)]*\)\.unlink)\s*\(\s*["']/(?:[^"']*)?["']\s*[\),]"#,
+                "destructive python file deletion blocked",
+            ),
         ];
         CompiledRules {
             full_command: full_patterns
@@ -81,6 +98,197 @@ fn compiled_rules() -> &'static CompiledRules {
                 .collect(),
         }
     })
+}
+
+fn is_shell_wrapper(token: &str) -> bool {
+    matches!(
+        token.rsplit('/').next().unwrap_or(token),
+        "sh" | "bash" | "zsh" | "dash"
+    )
+}
+
+fn is_python_wrapper(token: &str) -> bool {
+    let base = token.rsplit('/').next().unwrap_or(token);
+    base == "python" || base == "python3" || base.starts_with("python3.")
+}
+
+fn is_eval_interpreter(token: &str) -> bool {
+    matches!(token.rsplit('/').next().unwrap_or(token), "perl" | "ruby" | "node")
+}
+
+fn unquote_arg(arg: &str) -> String {
+    if arg.len() >= 2 {
+        let bytes = arg.as_bytes();
+        let first = bytes[0];
+        let last = bytes[bytes.len() - 1];
+        if (first == b'\'' && last == b'\'') || (first == b'"' && last == b'"') {
+            let inner = &arg[1..arg.len() - 1];
+            if first == b'\'' {
+                return inner.to_string();
+            }
+            let mut out = String::with_capacity(inner.len());
+            let mut chars = inner.chars();
+            while let Some(c) = chars.next() {
+                if c == '\\' {
+                    if let Some(n) = chars.next() {
+                        match n {
+                            '"' | '\\' | '$' | '`' => out.push(n),
+                            'n' => out.push('\n'),
+                            't' => out.push('\t'),
+                            other => {
+                                out.push('\\');
+                                out.push(other);
+                            }
+                        }
+                        continue;
+                    }
+                }
+                out.push(c);
+            }
+            return out;
+        }
+    }
+    arg.to_string()
+}
+
+fn shell_like_tokens(cmd: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut cur = String::new();
+    let mut quote: Option<char> = None;
+    let mut chars = cmd.chars().peekable();
+    while let Some(c) = chars.next() {
+        match quote {
+            Some(q) => {
+                if c == '\\' && q == '"' {
+                    cur.push(c);
+                    if let Some(n) = chars.next() {
+                        cur.push(n);
+                    }
+                    continue;
+                }
+                cur.push(c);
+                if c == q {
+                    quote = None;
+                }
+            }
+            None => {
+                if c.is_whitespace() {
+                    if !cur.is_empty() {
+                        out.push(std::mem::take(&mut cur));
+                    }
+                    continue;
+                }
+                if c == '\'' || c == '"' {
+                    quote = Some(c);
+                    cur.push(c);
+                    continue;
+                }
+                if c == '\\' {
+                    cur.push(c);
+                    if let Some(n) = chars.next() {
+                        cur.push(n);
+                    }
+                    continue;
+                }
+                cur.push(c);
+            }
+        }
+    }
+    if !cur.is_empty() {
+        out.push(cur);
+    }
+    out
+}
+
+/// Extract a shell/interpreter inline-eval payload (e.g. `bash -c 'rm -rf /'`,
+/// `python -c "..."`, `node --eval "..."`) so the inner payload can be classified.
+fn extract_inline_eval_payload(cmd: &str) -> Option<String> {
+    let tokens = shell_like_tokens(cmd);
+    if tokens.is_empty() {
+        return None;
+    }
+    let prog = tokens[0].as_str();
+    let flag = if is_shell_wrapper(prog) || is_python_wrapper(prog) {
+        "-c"
+    } else if is_eval_interpreter(prog) {
+        "-e"
+    } else {
+        // Also support `node --eval ...` when prog is node (handled below), but
+        // other interpreters are not recognized.
+        if tokens[0].rsplit('/').next().unwrap_or(&tokens[0]) != "node" {
+            return None;
+        }
+        "-e"
+    };
+
+    let mut i = 1usize;
+    while i < tokens.len() {
+        let t = &tokens[i];
+        if t == "--" {
+            return None;
+        }
+        if t == flag || (prog.rsplit('/').next().unwrap_or(prog) == "node" && t == "--eval") {
+            if i + 1 < tokens.len() {
+                return Some(unquote_arg(&tokens[i + 1]));
+            }
+            return None;
+        }
+        // Combined shell flags like -lc / -cl / -xec
+        if is_shell_wrapper(prog)
+            && t.starts_with('-')
+            && !t.starts_with("--")
+            && t.contains('c')
+            && t.ends_with('c')
+            && i + 1 < tokens.len()
+        {
+            return Some(unquote_arg(&tokens[i + 1]));
+        }
+        // Attached -e'value' / -c'value'
+        if t.starts_with(flag) && t.len() > flag.len() && flag != "--eval" {
+            return Some(unquote_arg(&t[flag.len()..]));
+        }
+        if let Some(rest) = t.strip_prefix("--eval=") {
+            return Some(unquote_arg(rest));
+        }
+        // Skip obvious option+value pairs for common cases.
+        if matches!(t.as_str(), "-O" | "-W" | "-m" | "-I") {
+            i += 2;
+            continue;
+        }
+        if t.starts_with('-') {
+            i += 1;
+            continue;
+        }
+        // Positional before flag means not an inline eval we can safely unwrap.
+        i += 1;
+    }
+    None
+}
+
+fn check_segments_and_rules(text: &str, rules: &CompiledRules) -> Option<String> {
+    for (re, reason) in &rules.full_command {
+        if re.is_match(text) {
+            return Some((*reason).into());
+        }
+    }
+    for segment in split_command_segments(text) {
+        let seg_lower = segment.to_ascii_lowercase();
+        if seg_lower.contains("git push") && seg_lower.contains("--force-with-lease") {
+            continue;
+        }
+        for (re, reason) in &rules.per_segment {
+            if re.is_match(segment) {
+                return Some((*reason).into());
+            }
+        }
+        // Recurse into inline eval payloads (shell -c / python -c / node -e etc.)
+        if let Some(payload) = extract_inline_eval_payload(segment) {
+            if let Some(reason) = check_segments_and_rules(&payload, rules) {
+                return Some(reason);
+            }
+        }
+    }
+    None
 }
 
 /// Splits a shell command string into chained segments on `;`, `&&`, `||`, and `|`
@@ -164,27 +372,11 @@ pub fn check_command(cmd: &str) -> SandboxCheck {
         };
     }
     let rules = compiled_rules();
-    for (re, reason) in &rules.full_command {
-        if re.is_match(trimmed) {
-            return SandboxCheck {
-                allowed: false,
-                reason: Some((*reason).into()),
-            };
-        }
-    }
-    for segment in split_command_segments(trimmed) {
-        let seg_lower = segment.to_ascii_lowercase();
-        if seg_lower.contains("git push") && seg_lower.contains("--force-with-lease") {
-            continue;
-        }
-        for (re, reason) in &rules.per_segment {
-            if re.is_match(segment) {
-                return SandboxCheck {
-                    allowed: false,
-                    reason: Some((*reason).into()),
-                };
-            }
-        }
+    if let Some(reason) = check_segments_and_rules(trimmed, rules) {
+        return SandboxCheck {
+            allowed: false,
+            reason: Some(reason),
+        };
     }
     SandboxCheck {
         allowed: true,
@@ -241,6 +433,32 @@ mod tests {
                 res.allowed,
                 "expected allowed: {cmd:?} (reason={:?})",
                 res.reason
+            );
+        }
+    }
+
+    #[test]
+    fn blocks_destructive_commands_inside_interpreter_eval_payloads() {
+        for cmd in [
+            "bash -c 'rm -rf /'",
+            "sh -c \"rm -rf /\"",
+            "python -c 'import shutil; shutil.rmtree(\"/\")'",
+            "echo ok; bash -c 'rm -rf /'",
+        ] {
+            let result = check_command(cmd);
+            assert!(!result.allowed, "expected blocked: {cmd:?}");
+        }
+
+        for cmd in [
+            "bash -c 'echo ok'",
+            "python -c 'print(\"hello\")'",
+            "git status",
+        ] {
+            let result = check_command(cmd);
+            assert!(
+                result.allowed,
+                "expected allowed: {cmd:?} ({:?})",
+                result.reason
             );
         }
     }

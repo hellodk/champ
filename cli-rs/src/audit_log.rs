@@ -140,13 +140,16 @@ pub fn record_tool_with_duration(
     let path = canonical_audit_path(workspace);
     let at = chrono_lite_iso();
     let scrubbed = detail.map(crate::security::scrub_secrets_in_text);
+    // Verify the existing chain before anchoring on its tail; never chain onto corrupt data.
+    if let Err(reason) = verify_hash_chain_path(&path) {
+        eprintln!("champ: audit chain repair required ({reason}); refusing append");
+        return;
+    }
     let prev_hash = match last_audit_hash(&path) {
         Ok(h) => h,
         Err(reason) => {
-            eprintln!("champ: audit chain warning ({reason}); anchoring on file tail digest");
-            read_last_non_empty_line(&path)
-                .map(|s| sha256_hex(s.as_bytes()))
-                .unwrap_or_else(|| GENESIS_HASH.to_string())
+            eprintln!("champ: audit chain repair required ({reason}); refusing append");
+            return;
         }
     };
     let hash = entry_hash(
@@ -320,7 +323,7 @@ pub fn verify_hash_chain_from_str(text: &str) -> Result<usize, &'static str> {
         }
         n += 1;
         let Ok(v) = serde_json::from_str::<serde_json::Value>(trimmed) else {
-            return Err("parse error in audit log");
+            return Err("repair required: parse error in audit log");
         };
         let Some(hash) = v.get("hash").and_then(|x| x.as_str()) else {
             saw_unchained = true;
@@ -353,6 +356,15 @@ pub fn verify_hash_chain_from_str(text: &str) -> Result<usize, &'static str> {
     Ok(n)
 }
 
+/// Verify SHA-256 hash chain directly from a path (caller holds the exclusive file lock).
+fn verify_hash_chain_path(path: &Path) -> Result<usize, &'static str> {
+    if !path.exists() {
+        return Ok(0);
+    }
+    let text = std::fs::read_to_string(path).map_err(|_| "repair required: cannot read audit log")?;
+    verify_hash_chain_from_str(&text)
+}
+
 /// Verify SHA-256 hash chain across `.champ/audit.jsonl`.
 pub fn verify_hash_chain(workspace: &Path) -> Result<usize, &'static str> {
     let text = read_audit_snapshot(workspace)?;
@@ -366,13 +378,30 @@ pub fn hash_chain_status(workspace: &Path) -> &'static str {
     }
 }
 
+/// Format the current UTC instant as RFC 3339 (`YYYY-MM-DDTHH:MM:SSZ`).
 fn chrono_lite_iso() -> String {
     use std::time::{SystemTime, UNIX_EPOCH};
     let secs = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs())
-        .unwrap_or(0);
-    format!("{secs}")
+        .unwrap_or(0) as i64;
+    let days = secs.div_euclid(86_400);
+    let sod = secs.rem_euclid(86_400);
+    let hour = sod / 3600;
+    let minute = (sod % 3600) / 60;
+    let second = sod % 60;
+    // Civil date from days since 1970-01-01 (Gregorian calendar, UTC only).
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z.rem_euclid(146_097);
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
+    let y = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let y = if m <= 2 { y + 1 } else { y };
+    format!("{y:04}-{m:02}-{d:02}T{hour:02}:{minute:02}:{second:02}Z")
 }
 
 #[cfg(test)]
@@ -408,6 +437,44 @@ mod tests {
             verify_hash_chain(&ws),
             Err("tampered audit log (hash mismatch)")
         );
+        let _ = fs::remove_dir_all(&ws);
+    }
+
+    #[test]
+    fn audit_timestamps_are_rfc3339_utc() {
+        let ws = std::env::temp_dir().join(format!("champ-audit-ts-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&ws);
+        fs::create_dir_all(&ws).unwrap();
+        record_tool(&ws, "read_file", "ALLOW", "ok", None);
+        let text = fs::read_to_string(ws.join(".champ/audit.jsonl")).unwrap();
+        let v: serde_json::Value = serde_json::from_str(text.lines().next().unwrap()).unwrap();
+        let at = v["at"].as_str().unwrap();
+        assert!(
+            at.ends_with('Z') && at.len() == 20 && at[10..].starts_with('T'),
+            "expected RFC3339 UTC timestamp, got {at}"
+        );
+        assert!(at[..10].bytes().all(|b| b.is_ascii_digit() || b == b'-'));
+        assert!(at[11..19].bytes().all(|b| b.is_ascii_digit() || b == b':'));
+        let _ = fs::remove_dir_all(&ws);
+    }
+
+    #[test]
+    fn corrupt_audit_tail_fails_verification_and_blocks_further_appends() {
+        let ws = std::env::temp_dir().join(format!("champ-audit-corrupt-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&ws);
+        fs::create_dir_all(&ws).unwrap();
+        fs::create_dir_all(ws.join(".champ")).unwrap();
+        record_tool(&ws, "read_file", "ALLOW", "ok", None);
+        let path = ws.join(".champ/audit.jsonl");
+        let mut text = fs::read_to_string(&path).unwrap();
+        text.push_str("{corrupt tail\n");
+        fs::write(&path, &text).unwrap();
+
+        let err = verify_hash_chain(&ws).unwrap_err();
+        assert!(err.contains("repair required"), "got {err}");
+        let before = fs::read_to_string(&path).unwrap();
+        record_tool(&ws, "write_file", "ALLOW", "ok", None);
+        assert_eq!(fs::read_to_string(&path).unwrap(), before);
         let _ = fs::remove_dir_all(&ws);
     }
 }

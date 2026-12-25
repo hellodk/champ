@@ -5,6 +5,7 @@ use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, Clear, Paragraph, Wrap};
 use ratatui::Frame;
+use std::sync::Arc;
 
 use super::render::wrapped_line_count;
 use super::state::{
@@ -14,8 +15,135 @@ use super::state::{
     MAX_LSP_DIAGNOSTIC_MSG_CHARS, MAX_LSP_INSPECTOR_BYTES,
 };
 
+fn visible_item_range(
+    starts: &[usize],
+    heights: &[usize],
+    scroll_top: usize,
+    viewport_height: usize,
+    overscan: usize,
+) -> std::ops::Range<usize> {
+    if starts.is_empty() || viewport_height == 0 {
+        return 0..0;
+    }
+    let first_visible = starts
+        .partition_point(|&start| start <= scroll_top)
+        .saturating_sub(1);
+    let viewport_end = scroll_top.saturating_add(viewport_height);
+    let last_visible_exclusive = starts.partition_point(|&start| start < viewport_end);
+    let start = first_visible.saturating_sub(overscan);
+    let end = last_visible_exclusive
+        .saturating_add(overscan)
+        .min(heights.len());
+    start..end.max(start).min(heights.len())
+}
+
 pub fn format_terminal_title() -> String {
     format!("Champ v{}", crate::version_string())
+}
+
+#[cfg(test)]
+mod transcript_virtualization_tests {
+    use super::visible_item_range;
+
+    #[test]
+    fn visible_item_window_is_bounded_and_includes_overscan() {
+        let starts = (0..20_000).map(|idx| idx * 3).collect::<Vec<_>>();
+        let heights = vec![3; starts.len()];
+        let range = visible_item_range(&starts, &heights, 30_000, 20, 2);
+        assert_eq!(range, 9_998..10_009);
+        assert!(range.len() <= 20 + 2 * 2 + 1);
+    }
+
+    #[tokio::test]
+    async fn streaming_deltas_reuse_prefix_cache_and_theme_toggle_rebuilds() {
+        use super::compute_transcript_layout;
+        use crate::agent::providers::{detect_capabilities, ProviderKind};
+        use crate::tui::state::{TranscriptKind, TuiState, TuiTheme, WorkerEvent};
+        use std::sync::Arc;
+
+        let workspace =
+            std::env::temp_dir().join(format!("champ-cache-test-{}", std::process::id()));
+        let endpoint = crate::agent::llm::LlmEndpoint {
+            id: "cache-test".into(),
+            name: "cache-test".into(),
+            kind: ProviderKind::Ollama,
+            base_url: "http://127.0.0.1:9".into(),
+            model: "test".into(),
+            api_key: None,
+            capabilities: detect_capabilities(ProviderKind::Ollama, "test", None),
+        };
+        let ctx = crate::agent::AgentRuntimeContext::new(&workspace, endpoint, false, false).await;
+        let mut state = TuiState::new(&workspace, &ctx, TuiTheme::Dark);
+        for i in 0..500 {
+            state.push_item(TranscriptKind::Assistant, format!("history line {i}"));
+        }
+        state.busy = true;
+        let first = compute_transcript_layout(&state, 80);
+        let prefix_ptr = Arc::as_ptr(&first.lines);
+
+        state.apply_worker_event(WorkerEvent::Delta("streaming token 1".into()));
+        state.tick = state.tick.wrapping_add(1);
+        let second = compute_transcript_layout(&state, 80);
+        assert_eq!(
+            Arc::as_ptr(&second.lines),
+            prefix_ptr,
+            "streaming delta and tick must reuse cached historical transcript prefix"
+        );
+        assert!(second.total_visual_lines >= first.total_visual_lines);
+
+        state.theme = TuiTheme::Light;
+        let third = compute_transcript_layout(&state, 80);
+        assert_ne!(
+            Arc::as_ptr(&third.lines),
+            prefix_ptr,
+            "theme toggle must invalidate cached styled transcript prefix"
+        );
+    }
+
+    #[tokio::test]
+    async fn delegated_agent_overlay_wraps_without_panicking_on_narrow_terminal() {
+        use super::draw_v8_layout;
+        use crate::agent::providers::{detect_capabilities, ProviderKind};
+        use crate::tui::state::{
+            DelegatedAgentCard, DelegatedAgentEvent, TuiState, TuiTheme,
+        };
+        use ratatui::{backend::TestBackend, Terminal};
+
+        let workspace =
+            std::env::temp_dir().join(format!("champ-delegate-ui-{}", std::process::id()));
+        let endpoint = crate::agent::llm::LlmEndpoint {
+            id: "delegate-ui-test".into(),
+            name: "delegate-ui-test".into(),
+            kind: ProviderKind::Ollama,
+            base_url: "http://127.0.0.1:9".into(),
+            model: "test".into(),
+            api_key: None,
+            capabilities: detect_capabilities(ProviderKind::Ollama, "test", None),
+        };
+        let ctx = crate::agent::AgentRuntimeContext::new(&workspace, endpoint, false, false).await;
+        let mut state = TuiState::new(&workspace, &ctx, TuiTheme::Light);
+        let mut card = DelegatedAgentCard::new(
+            "del-1",
+            "reviewer",
+            "Inspect a very long task description that wraps across multiple narrow rows in the terminal panel",
+        );
+        card.apply(DelegatedAgentEvent::Started);
+        card.apply(DelegatedAgentEvent::Activity("Running cargo test on workspace crate".into()));
+        state.delegated_agents.insert("del-1".into(), card);
+        state.expanded_delegated_agent = Some("del-1".into());
+
+        let mut terminal = Terminal::new(TestBackend::new(60, 18)).unwrap();
+        terminal
+            .draw(|f| draw_v8_layout(f, &mut state))
+            .unwrap();
+        let buf = terminal.backend().buffer();
+        let rendered = (0..18)
+            .map(|y| (0..60).map(|x| buf[(x, y)].symbol()).collect::<String>())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(rendered.contains("Delegated Agent"));
+        assert!(rendered.contains("reviewer"));
+    }
 }
 
 /// Build the Adaptive Cockpit Context Rail lines together with interactive row mappings.
@@ -175,17 +303,40 @@ struct TranscriptRenderResult {
     item_line_ranges: Vec<(usize, usize)>,
 }
 
-pub(crate) struct TranscriptLayout {
-    pub lines: Vec<Line<'static>>,
+#[derive(Clone)]
+pub(crate) struct TranscriptPrefixLayout {
+    pub lines: Arc<[Line<'static>]>,
     pub last_error_action_line_idx: Option<usize>,
-    pub item_visual_starts: Vec<usize>,
-    pub item_visual_heights: Vec<usize>,
+    pub item_line_ranges: Arc<[(usize, usize)]>,
+    pub item_visual_starts: Arc<[usize]>,
+    pub item_visual_heights: Arc<[usize]>,
+    pub transcript_visual_total: usize,
+}
+
+#[derive(Clone)]
+pub(crate) struct TranscriptLayout {
+    pub lines: Arc<[Line<'static>]>,
+    pub tail_lines: Vec<Line<'static>>,
+    pub last_error_action_line_idx: Option<usize>,
+    pub item_line_ranges: Arc<[(usize, usize)]>,
+    pub item_visual_starts: Arc<[usize]>,
+    pub item_visual_heights: Arc<[usize]>,
     pub transcript_visual_total: usize,
     pub total_visual_lines: usize,
 }
 
-pub(crate) fn compute_transcript_layout(state: &TuiState, width: u16) -> TranscriptLayout {
-    let rendered = transcript_lines(state);
+fn compute_transcript_prefix_layout(state: &TuiState, width: u16) -> TranscriptPrefixLayout {
+    if let Some((cached_width, revision, theme, prefix)) =
+        state.transcript_layout_cache.borrow().as_ref()
+    {
+        if *cached_width == width
+            && *revision == state.transcript_layout_revision
+            && *theme == state.theme
+        {
+            return prefix.clone();
+        }
+    }
+    let rendered = transcript_prefix_lines(state);
     let mut item_visual_starts = Vec::with_capacity(rendered.item_line_ranges.len());
     let mut item_visual_heights = Vec::with_capacity(rendered.item_line_ranges.len());
     let mut running_row = 0usize;
@@ -197,21 +348,37 @@ pub(crate) fn compute_transcript_layout(state: &TuiState, width: u16) -> Transcr
         running_row += h;
     }
 
-    let transcript_visual_total = running_row;
-    let tail_start = rendered
-        .item_line_ranges
-        .last()
-        .map(|&(_, end)| end)
-        .unwrap_or(0);
-    let tail_h = wrapped_line_count(&rendered.lines[tail_start..], width);
-    let total_visual_lines = transcript_visual_total + tail_h;
+    let prefix = TranscriptPrefixLayout {
+        lines: Arc::from(rendered.lines),
+        last_error_action_line_idx: rendered.last_error_action_line_idx,
+        item_line_ranges: Arc::from(rendered.item_line_ranges),
+        item_visual_starts: Arc::from(item_visual_starts),
+        item_visual_heights: Arc::from(item_visual_heights),
+        transcript_visual_total: running_row,
+    };
+    *state.transcript_layout_cache.borrow_mut() = Some((
+        width,
+        state.transcript_layout_revision,
+        state.theme,
+        prefix.clone(),
+    ));
+    prefix
+}
+
+pub(crate) fn compute_transcript_layout(state: &TuiState, width: u16) -> TranscriptLayout {
+    let prefix = compute_transcript_prefix_layout(state, width);
+    let tail_lines = live_tail_lines(state);
+    let tail_h = wrapped_line_count(&tail_lines, width);
+    let total_visual_lines = prefix.transcript_visual_total + tail_h;
 
     TranscriptLayout {
-        lines: rendered.lines,
-        last_error_action_line_idx: rendered.last_error_action_line_idx,
-        item_visual_starts,
-        item_visual_heights,
-        transcript_visual_total,
+        lines: prefix.lines,
+        tail_lines,
+        last_error_action_line_idx: prefix.last_error_action_line_idx,
+        item_line_ranges: prefix.item_line_ranges,
+        item_visual_starts: prefix.item_visual_starts,
+        item_visual_heights: prefix.item_visual_heights,
+        transcript_visual_total: prefix.transcript_visual_total,
         total_visual_lines,
     }
 }
@@ -261,7 +428,7 @@ pub(crate) fn scroll_top_from_anchor(
     }
 }
 
-fn transcript_lines(state: &TuiState) -> TranscriptRenderResult {
+fn transcript_prefix_lines(state: &TuiState) -> TranscriptRenderResult {
     let t = state.theme;
     let mut lines: Vec<Line<'static>> = Vec::new();
     let mut last_error_action_line_idx = None;
@@ -342,7 +509,10 @@ fn transcript_lines(state: &TuiState) -> TranscriptRenderResult {
             lines.push(
                 Line::from(vec![
                     Span::styled("▎ ", Style::default().fg(t.err()).bg(card_bg)),
-                    Span::styled(err.detail.clone(), Style::default().fg(t.err()).bg(card_bg)),
+                    Span::styled(
+                        crate::security::scrub_secrets_unbounded(&err.detail),
+                        Style::default().fg(t.err()).bg(card_bg),
+                    ),
                 ])
                 .style(row_style),
             );
@@ -376,6 +546,16 @@ fn transcript_lines(state: &TuiState) -> TranscriptRenderResult {
         item_line_ranges.push((item_start, lines.len()));
     }
 
+    TranscriptRenderResult {
+        lines,
+        last_error_action_line_idx,
+        item_line_ranges,
+    }
+}
+
+fn live_tail_lines(state: &TuiState) -> Vec<Line<'static>> {
+    let t = state.theme;
+    let mut lines: Vec<Line<'static>> = Vec::new();
     if state.busy {
         let pulse = super::animations::pulsing_running_dot(state.tick, t.ok(), t.muted());
         let active_tool = state
@@ -447,11 +627,7 @@ fn transcript_lines(state: &TuiState) -> TranscriptRenderResult {
         }
     }
 
-    TranscriptRenderResult {
-        lines,
-        last_error_action_line_idx,
-        item_line_ranges,
-    }
+    lines
 }
 
 fn whisper_footer(state: &TuiState, compact: bool, wide: bool) -> String {
@@ -549,7 +725,16 @@ fn composer_top_render(state: &TuiState, compact: bool) -> ComposerTopRender {
         "down" | "fail" => t.err(),
         _ => t.warn(),
     };
-    let mode_text = state.mode_label.clone();
+    let mode_name = match state.effective_permission_profile.as_str() {
+        "read-only" => "Read-only",
+        "autonomous" => "Autonomous",
+        _ => "Supervised",
+    };
+    let mode_text = match state.mode_locked_reason.as_deref() {
+        Some("--yes") => format!("{mode_name} (locked --yes)"),
+        Some(_) => format!("{mode_name} (locked startup policy)"),
+        None => state.mode_label.clone(),
+    };
     let mode_color = match state.mode_label.as_str() {
         "autonomous" => t.warn(),
         "read-only" => t.accent(),
@@ -666,6 +851,20 @@ pub fn draw_v8_layout(f: &mut Frame, state: &mut TuiState) {
     state.click_regions = Default::default();
     state.input_inner_rect = None;
     state.refresh_background_job_attention();
+
+    if area.width < 60 || area.height < 16 {
+        let message = format!(
+            "Terminal too small (need 60x16). Current: {}x{}. Resize the terminal to continue.",
+            area.width, area.height
+        );
+        f.render_widget(
+            Paragraph::new(message)
+                .style(Style::default().bg(t.bg()).fg(t.fg()))
+                .wrap(Wrap { trim: true }),
+            area,
+        );
+        return;
+    }
 
     let compact = area.width < 80;
     let wide = area.width >= 100;
@@ -864,27 +1063,116 @@ pub fn draw_v8_layout(f: &mut Frame, state: &mut TuiState) {
             resolved
         };
 
+        let visible_items = visible_item_range(
+            &layout.item_visual_starts,
+            &layout.item_visual_heights,
+            scroll_top as usize,
+            inner_h,
+            2,
+        );
+        let (line_start, mut line_end, window_visual_start) =
+            if visible_items.start < visible_items.end {
+                (
+                    layout.item_line_ranges[visible_items.start].0,
+                    layout.item_line_ranges[visible_items.end - 1].1,
+                    layout.item_visual_starts[visible_items.start],
+                )
+            } else {
+                let tail_start = layout
+                    .item_line_ranges
+                    .last()
+                    .map(|&(_, end)| end)
+                    .unwrap_or(0);
+                (tail_start, layout.lines.len(), layout.transcript_visual_total)
+            };
+        if scroll_top as usize + inner_h + 2 >= layout.transcript_visual_total {
+            line_end = layout.lines.len();
+        }
+        let window_scroll = (scroll_top as usize).saturating_sub(window_visual_start) as u16;
+
         if let Some(action_idx) = layout.last_error_action_line_idx {
-            let rows_before = wrapped_line_count(&layout.lines[..action_idx], inner_w) as u16;
-            if rows_before >= scroll_top {
-                let rel_y = rows_before - scroll_top;
-                if rel_y < chat_area.height {
-                    let y = chat_area.y + rel_y;
-                    let x0 = chat_area.x.saturating_add(2);
-                    state.click_regions.retry_last_btn = Some(Rect::new(x0, y, 9, 1));
-                    state.click_regions.switch_endpoint_btn =
-                        Some(Rect::new(x0.saturating_add(12), y, 24, 1));
-                    state.click_regions.diagnose_btn =
-                        Some(Rect::new(x0.saturating_add(39), y, 18, 1));
+            if (line_start..line_end).contains(&action_idx) {
+                let rows_before = window_visual_start
+                    .saturating_add(wrapped_line_count(
+                        &layout.lines[line_start..action_idx],
+                        inner_w,
+                    )) as u16;
+                if rows_before >= scroll_top {
+                    let rel_y = rows_before - scroll_top;
+                    if rel_y < chat_area.height {
+                        let y = chat_area.y + rel_y;
+                        let x0 = chat_area.x.saturating_add(2);
+                        state.click_regions.retry_last_btn = Some(Rect::new(x0, y, 9, 1));
+                        state.click_regions.switch_endpoint_btn =
+                            Some(Rect::new(x0.saturating_add(12), y, 24, 1));
+                        state.click_regions.diagnose_btn =
+                            Some(Rect::new(x0.saturating_add(39), y, 18, 1));
+                    }
                 }
             }
         }
 
-        let transcript = Paragraph::new(layout.lines)
+        let mut visible_slice = layout.lines[line_start..line_end].to_vec();
+        if scroll_top as usize + inner_h + 2 >= layout.transcript_visual_total {
+            visible_slice.extend(layout.tail_lines.iter().cloned());
+        }
+        let transcript = Paragraph::new(visible_slice)
             .wrap(Wrap { trim: false })
-            .scroll((scroll_top, 0))
+            .scroll((window_scroll, 0))
             .style(Style::default().bg(t.bg()).fg(t.fg()));
         f.render_widget(transcript, chat_area);
+
+        if let Some(child) = state
+            .expanded_delegated_agent
+            .as_ref()
+            .and_then(|id| state.delegated_agents.get(id))
+        {
+            let status = match child.status {
+                super::state::DelegatedAgentStatus::Starting => "starting",
+                super::state::DelegatedAgentStatus::Running => "running",
+                super::state::DelegatedAgentStatus::Succeeded => "succeeded",
+                super::state::DelegatedAgentStatus::Failed => "failed",
+                super::state::DelegatedAgentStatus::Cancelled => "cancelled",
+            };
+            let mut details = vec![
+                Line::from(format!("{} · {}", child.role, status)),
+                Line::from(child.task.clone()),
+            ];
+            details.extend(
+                child
+                    .activity
+                    .iter()
+                    .map(|activity| Line::from(format!("• {activity}"))),
+            );
+            let inner_panel_w = chat_area.width.saturating_sub(2).max(1);
+            let wrapped_h = wrapped_line_count(&details, inner_panel_w);
+            let panel_h = (wrapped_h.saturating_add(2) as u16)
+                .min(chat_area.height)
+                .max(1);
+            let inner_panel_h = panel_h.saturating_sub(2) as usize;
+            let panel_scroll = wrapped_h.saturating_sub(inner_panel_h) as u16;
+            let panel = Rect::new(
+                chat_area.x,
+                chat_area.y + chat_area.height.saturating_sub(panel_h),
+                chat_area.width,
+                panel_h,
+            );
+            f.render_widget(Clear, panel);
+            f.render_widget(
+                Paragraph::new(details)
+                    .block(
+                        Block::default()
+                            .borders(Borders::ALL)
+                            .title(" Delegated Agent · Esc close ")
+                            .border_style(Style::default().fg(t.accent()))
+                            .style(Style::default().bg(t.llm_card_bg()).fg(t.fg())),
+                    )
+                    .wrap(Wrap { trim: true })
+                    .scroll((panel_scroll, 0))
+                    .style(Style::default().bg(t.llm_card_bg()).fg(t.fg())),
+                panel,
+            );
+        }
 
         if state.scroll_from_bottom > 0
             && state.unseen_new_items > 0
@@ -1139,9 +1427,17 @@ pub fn draw_v8_layout(f: &mut Frame, state: &mut TuiState) {
     }
 
     if !state.toasts.is_empty() {
-        let layout_rects = super::layout::compute_cockpit_layout(area, 4, false);
+        let toast_width = area.width.min(48);
+        let toast_area = Rect {
+            x: area
+                .x
+                .saturating_add(area.width.saturating_sub(toast_width.saturating_add(1))),
+            y: area.y,
+            width: toast_width,
+            height: area.height.min(4),
+        };
         let tokens = super::theme::ThemeTokens::for_theme(state.theme);
-        state.toasts.render(f, layout_rects.toast_area, &tokens);
+        state.toasts.render(f, toast_area, &tokens);
     }
 }
 

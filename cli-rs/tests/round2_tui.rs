@@ -87,7 +87,7 @@ async fn wrapped_transcript_scroll_and_empty_line_prefixes() {
         lines.len()
     );
 
-    let mut term = Terminal::new(TestBackend::new(44, 14)).unwrap();
+    let mut term = Terminal::new(TestBackend::new(60, 16)).unwrap();
     term.draw(|f| draw_ui(f, &mut st)).unwrap();
     let bottom_view = buffer_text(&term);
     assert!(bottom_view.contains("word word"));
