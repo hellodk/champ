@@ -648,6 +648,7 @@ pub fn draw_v8_layout(f: &mut Frame, state: &mut TuiState) {
     state.last_term_width = area.width;
     state.click_regions = Default::default();
     state.input_inner_rect = None;
+    state.refresh_background_job_attention();
 
     let compact = area.width < 80;
     let wide = area.width >= 100;
@@ -981,21 +982,22 @@ pub fn draw_v8_layout(f: &mut Frame, state: &mut TuiState) {
         let jobs = crate::agent::jobs::JobManager::global()
             .list(Some(&state.workspace))
             .into_iter()
-            .filter(|j| {
-                !matches!(
-                    j.status.as_str(),
-                    "completed" | "failed" | "killed" | "exited"
-                )
-            })
+            .filter(|j| crate::agent::jobs::is_job_active(&j.status))
             .collect::<Vec<_>>();
         let mut tray_lines = Vec::new();
+        tray_lines.push(Line::from(vec![Span::styled(
+            format!(
+                "Background jobs ({} active / {} max)",
+                jobs.len(),
+                crate::agent::wall_clock::max_active_jobs()
+            ),
+            Style::default().fg(t.muted()),
+        )]));
         for j in jobs.iter().take(2) {
+            let line = crate::agent::jobs::format_job_line(j);
             tray_lines.push(Line::from(vec![
                 Span::styled("● ", Style::default().fg(t.accent())),
-                Span::styled(
-                    format!("Agent({}) · {}", j.id, truncate_chars(&j.command, 48)),
-                    Style::default().fg(t.fg()),
-                ),
+                Span::styled(truncate_chars(&line, 96), Style::default().fg(t.fg())),
             ]));
         }
         if jobs.len() > 2 {

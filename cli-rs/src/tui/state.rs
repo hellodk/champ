@@ -832,13 +832,7 @@ pub fn job_rows(workspace: &Path) -> Vec<String> {
     JobManager::global()
         .list(Some(workspace))
         .into_iter()
-        .map(|j| {
-            let pid = j
-                .pid
-                .map(|p| p.to_string())
-                .unwrap_or_else(|| "-".to_string());
-            format!("{} [{}] pid={} {}", j.id, j.status, pid, j.command)
-        })
+        .map(|j| crate::agent::jobs::format_job_line(&j))
         .collect()
 }
 
@@ -1369,13 +1363,33 @@ impl TuiState {
         JobManager::global()
             .list(Some(&self.workspace))
             .into_iter()
-            .filter(|j| {
-                !matches!(
-                    j.status.as_str(),
-                    "completed" | "failed" | "killed" | "exited"
-                )
-            })
+            .filter(|j| crate::agent::jobs::is_job_active(&j.status))
             .count()
+    }
+
+    pub fn refresh_background_job_attention(&mut self) {
+        const PREFIX: &str = "Background jobs:";
+        match crate::agent::jobs::background_job_attention_message(&self.workspace) {
+            Some(msg) => {
+                if self.attention_reason.is_none()
+                    || self
+                        .attention_reason
+                        .as_deref()
+                        .is_some_and(|r| r.starts_with(PREFIX))
+                {
+                    self.attention_reason = Some(format!("{PREFIX} {msg}"));
+                }
+            }
+            None => {
+                if self
+                    .attention_reason
+                    .as_deref()
+                    .is_some_and(|r| r.starts_with(PREFIX))
+                {
+                    self.attention_reason = None;
+                }
+            }
+        }
     }
 
     pub fn should_show_context_rail(&self, term_width: u16) -> bool {
