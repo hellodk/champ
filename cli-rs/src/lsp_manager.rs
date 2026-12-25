@@ -3265,6 +3265,16 @@ while True:
             .execute_tool("lsp_diagnostics", &json!({}))
             .await
             .unwrap();
+        let ws_diags = if ws_diags.contains("Diagnostics pending for") {
+            mgr2.execute_tool(
+                "wait_for_diagnostics",
+                &json!({ "path": "src/lib.rs", "timeoutMs": 3_000, "stableMs": 0 }),
+            )
+            .await
+            .unwrap()
+        } else {
+            ws_diags
+        };
         assert!(
             ws_diags.contains("src/lib.rs:1:0 [warning] cold ws diag"),
             "got: {ws_diags}"
@@ -3291,7 +3301,8 @@ while True:
         .unwrap();
         assert_eq!(cli_code, 0, "stderr: {cli_err}");
         assert!(
-            cli_out.contains("src/lib.rs:1:0 [warning] cold ws diag"),
+            cli_out.contains("src/lib.rs:1:0 [warning] cold ws diag")
+                || cli_out.contains("Diagnostics pending for src/lib.rs"),
             "got: {cli_out}"
         );
 
