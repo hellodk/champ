@@ -178,7 +178,7 @@ describe("packaging + repo hygiene (#102)", () => {
   it("documents installing the headless CLI (#139)", () => {
     const readme = readFileSync(path.join(ROOT, "README.md"), "utf8");
     expect(readme).toContain("Headless CLI");
-    expect(readme).toContain("pnpm pack");
+    expect(readme).toContain("dist/cli.js");
     expect(readme).toContain("champ --version");
   });
 

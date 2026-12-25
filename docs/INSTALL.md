@@ -12,8 +12,10 @@ For strategy and remaining gaps (narrow provider SKU in UI, Rust TUI polish), se
 |------|----------------|----------------|
 | Terminal / CI / air-gapped agent | **Rust release** (recommended) | **No** |
 | Build from git, Rust only | `CHAMP_RUST_ONLY=1 ./scripts/install-from-git.sh` | **No** (cargo only) |
-| ~~Legacy Ink TUI~~ (`champ-ts`, **deprecated pre-v3**) | `CHAMP_INSTALL_TS=1` — [DEPRECATE_TS_CLI.md](DEPRECATE_TS_CLI.md) only | Yes (20+) |
+| Extension / plugin development from git | `./scripts/install-from-git.sh` (Rust on PATH + local `dist/cli.js` in checkout) | Yes (20+) for build only |
 | VS Code sidebar + inline completion | `.vsix` or `scripts/champ install` | No for runtime (extension bundles Node) |
+
+**v3.0.0:** There is **no** published `champ-ts` global npm CLI. Legacy `CHAMP_INSTALL_TS=1` and signed npm tarball installs are **rejected** by `install.sh`. See [DEPRECATE_TS_CLI.md](DEPRECATE_TS_CLI.md) and [Migration from champ-ts](../README.md#migration-from-champ-ts).
 
 ---
 
@@ -46,7 +48,7 @@ champ --version
 
 **Terminal UI:** `champ` / `champ --tui` always use the **native Ratatui** UI in the Rust binary. Node is **not** spawned for TUI. Indexing is native: `champ index --rebuild` and `champ index --watch`.
 
-**Deprecated (pre-v3):** optional `champ-ts` install (`CHAMP_INSTALL_TS=1`) — not part of the supported user path; see [DEPRECATE_TS_CLI.md](DEPRECATE_TS_CLI.md) and README [Migration from champ-ts](../README.md#migration-from-champ-ts-pre-v3).
+**Post-install smoke (ops):** `CHAMP_BIN=champ ./scripts/release-install-smoke.sh` — version, `doctor`, `index --status` in a temp repo ([G.5](plans/TS_SUNSET_UX_README_PLAN.md)).
 
 ---
 
@@ -64,7 +66,9 @@ CHAMP_RUST_ONLY=1 ./scripts/install-from-git.sh
 
 Requirements: `git`, `cargo`, `bash`. Installs `~/.local/bin/champ`.
 
-### Full checkout (Rust + `champ-ts`)
+### Full checkout (extension development)
+
+Builds the Rust CLI **and** local `dist/cli.js` in the repo (for extension tests and dev). **Does not** install a global `champ-ts` binary (removed in v3):
 
 ```bash
 git clone https://github.com/hellodk/champ.git
@@ -72,7 +76,7 @@ cd champ
 ./scripts/install-from-git.sh
 ```
 
-Requirements: Node **20+**, `pnpm` or `corepack`, `git`, `cargo` (when `cli-rs/` is present). Produces `champ` (Rust) and `champ-ts` (Node).
+Requirements: Node **20+**, `pnpm` or `corepack`, `git`, `cargo` (when `cli-rs/` is present). Produces `champ` on PATH and `dist/cli.js` in the checkout only.
 
 **Update an existing clone:**
 
@@ -81,7 +85,7 @@ cd /path/to/champ
 git pull --ff-only
 CHAMP_RUST_ONLY=1 ./scripts/install-from-git.sh    # Rust-only refresh
 # or
-./scripts/install-from-git.sh                        # Rust + champ-ts
+./scripts/install-from-git.sh                        # Rust + local dist/cli.js rebuild
 ```
 
 Environment variables:
@@ -182,7 +186,7 @@ The extension shares `~/.champ/providers.json` with the CLI. Run **`Champ: Confi
 | Windows | Supported (PowerShell/cmd) | Supported |
 | WSL2 | Use Linux install inside WSL | Windows VS Code + WSL recommended |
 
-Node **20+** is required only when building or running **`champ-ts`** / extension development — not for the release Rust CLI.
+Node **20+** is required only when **building** the extension or running `node dist/cli.js` from a git checkout — not for the release Rust CLI.
 
 ---
 
@@ -193,6 +197,6 @@ Node **20+** is required only when building or running **`champ-ts`** / extensio
 | `champ` runs via Node | Wrong binary on PATH; reinstall Rust CLI per §1 or §2 |
 | `champ doctor` cannot reach LLM | Start Ollama/vLLM; check `providers.json` base URL |
 | `codebase_search` empty | Run `champ index --rebuild`; confirm embedding model with `champ doctor` |
-| Need legacy TS CLI / Ink TUI | Install with `CHAMP_INSTALL_TS=1` and run **`champ-ts`** (native `champ` does not delegate to Node) |
+| `CHAMP_INSTALL_TS=1` or tarball install fails | Expected in v3 — use Rust `champ` only ([DEPRECATE_TS_CLI.md](DEPRECATE_TS_CLI.md)) |
 
 More: [USER_GUIDE.md — Troubleshooting](USER_GUIDE.md#troubleshooting).

@@ -5,6 +5,18 @@ All notable changes to Champ will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [3.0.0] — 2026-12-25
+
+### Changed
+
+- **v3.0.0 TS CLI sunset ([#525](https://github.com/hellodk/champ/issues/525))** — npm pack is metadata-only; no `champ-ts` global bin; `install.sh` rejects `CHAMP_INSTALL_TS=1` and signed npm tarball installs.
+- **Webview bootstrap ([#600](https://github.com/hellodk/champ/issues/600))** — `static/main.js` removed; `chat-shell-bootstrap.ts` ships in `components.js`.
+- **`install-from-git.sh`** — installs Rust `champ` on PATH; builds local `dist/cli.js` for dev only (no global `champ-ts`).
+
+### Added
+
+- **`pnpm run w-verify:v1-live`** — W-VERIFY V.1 automated matrix plus live session script.
+
 ## [2.14.0] — 2026-12-18
 
 ### Added

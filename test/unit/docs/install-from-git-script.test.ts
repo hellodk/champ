@@ -14,7 +14,7 @@ describe("scripts/install-from-git.sh", () => {
     }
     const contents = readFileSync(script, "utf8");
     expect(contents).toMatch(/git clone/);
-    expect(contents).toMatch(/CHAMP_INSTALL_TARBALL/);
+    expect(contents).toMatch(/dist\/cli\.js/);
     expect(contents).toMatch(/scripts\/install\.sh/);
     expect(contents).toMatch(/esbuild\.mjs --production/);
     expect(contents).toMatch(/cli-rs/);
@@ -23,12 +23,11 @@ describe("scripts/install-from-git.sh", () => {
     expect(contents).toMatch(/read_package_version/);
   });
 
-  it("install.sh accepts a local tarball for git-based installs", () => {
+  it("install.sh rejects legacy tarball and champ-ts global install in v3", () => {
     const contents = readFileSync(installer, "utf8");
-    expect(contents).toMatch(/CHAMP_INSTALL_TARBALL/);
-    expect(contents).toMatch(/ARTIFACT_PATH/);
+    expect(contents).toMatch(/signed npm tarball install removed in v3/);
     expect(contents).toMatch(/CHAMP_INSTALL_RUST_BIN/);
-    expect(contents).toMatch(/champ-ts/);
+    expect(contents).toMatch(/champ-ts npm global removed in v3/);
   });
 
   it("README documents install-from-git for restricted networks", () => {

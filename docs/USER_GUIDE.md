@@ -2,7 +2,7 @@
 
 > **Canonical Guide:** The single consolidated User Guide & Reference now lives in **[../README.md](../README.md)**. This file is retained as a quick cross-reference.
 
-Complete guide for the **Champ VS Code extension** and the **headless `champ` CLI**. The **native Rust `champ` binary does not require Node.js** at runtime (including `champ index --rebuild` / `--watch`). Node.js 20+ is needed only for **`champ-ts`**, extension development, or building the VS Code extension from source. The VS Code extension needs VS Code 1.95+ (embedded Node). No root access is needed.
+Complete guide for the **Champ VS Code extension** and the **headless `champ` CLI**. The **native Rust `champ` binary does not require Node.js** at runtime (including `champ index --rebuild` / `--watch`). Node.js 20+ is needed only for **extension/webview development** or running `node dist/cli.js` from a git checkout. The VS Code extension needs VS Code 1.95+ (embedded Node). No root access is needed.
 
 **Installation (all paths):** [INSTALL.md](INSTALL.md).
 
@@ -56,19 +56,13 @@ git clone https://github.com/hellodk/champ.git && cd champ
 CHAMP_RUST_ONLY=1 ./scripts/install-from-git.sh
 ```
 
-### Deprecated TypeScript (`champ-ts`, pre-v3)
+### v3 — no global `champ-ts`
 
-Not required for daily use. Rust `champ --tui` is the only documented terminal UI. Legacy `champ-ts` (optional `CHAMP_USE_TS_CLI=1` for Playwright / old CLI):
+**v3.0.0** removed the published `champ-ts` npm global CLI. Use Rust `champ` only ([INSTALL.md](INSTALL.md), [DEPRECATE_TS_CLI.md](DEPRECATE_TS_CLI.md)). `CHAMP_INSTALL_TS=1` and signed npm tarball installs fail by design.
 
-```bash
-curl -fsSL https://raw.githubusercontent.com/hellodk/champ/master/scripts/install.sh | CHAMP_INSTALL_TS=1 bash
-```
+**`champ update`:** native Rust installs update via signed GitHub release binaries — `champ update`, `champ update --check`, `champ update --force`, `champ update --ref <tag>`.
 
-Add `~/.local/bin` to your shell profile if needed: `export PATH="$HOME/.local/bin:$PATH"`.
-
-**`champ update`:** native Rust installs update via signed GitHub release binaries — `champ update`, `champ update --check`, `champ update --force`, `champ update --ref <tag>`. Legacy `champ-ts` / `CHAMP_USE_TS_CLI=1` still uses the npm global tarball updater.
-
-From a developer checkout: `pnpm link --global` after `node esbuild.mjs`, or `./scripts/install-from-git.sh` for both `champ` and `champ-ts`.
+From a developer checkout: `./scripts/install-from-git.sh` installs Rust `champ` and builds local `dist/cli.js` (not a global `champ-ts`). Extension work: `pnpm install && pnpm run compile`.
 
 ### VS Code Extension
 
