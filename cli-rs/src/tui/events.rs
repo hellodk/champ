@@ -557,11 +557,13 @@ impl TuiState {
         match mouse.kind {
             MouseEventKind::ScrollUp => {
                 if !self.scroll_active_modal(-1) {
+                    self.text_selection = None;
                     self.scroll_up(3);
                 }
             }
             MouseEventKind::ScrollDown => {
                 if !self.scroll_active_modal(1) {
+                    self.text_selection = None;
                     self.scroll_down(3);
                 }
             }
@@ -594,18 +596,30 @@ impl TuiState {
                 let (c, r) = (mouse.column, mouse.row);
                 let sel = self.text_selection.take();
                 if let Some(s) = sel {
-                    if s.start != (c, r) && s.start != s.end {
+                    if s.start != (c, r) || s.start != s.end {
+                        let end = if s.start != (c, r) { (c, r) } else { s.end };
                         let text = super::cell_text::extract_selected_text(
                             &self.last_frame_cells,
                             s.start,
-                            (c, r),
+                            end,
                         );
+                        self.text_selection = Some(TextSelection {
+                            start: s.start,
+                            end,
+                            dragging: false,
+                        });
                         if !text.is_empty() {
-                            let _ = super::clipboard::copy_osc52(&text);
-                            self.copy_toast = Some((
-                                format!("Copied {} chars", text.chars().count()),
-                                self.tick,
-                            ));
+                            match super::clipboard::copy_to_clipboard(&text) {
+                                Ok(_) => {
+                                    self.copy_toast = Some((
+                                        format!("Copied {} chars", text.chars().count()),
+                                        self.tick,
+                                    ));
+                                }
+                                Err(_) => {
+                                    self.copy_toast = Some(("Copy failed".into(), self.tick));
+                                }
+                            }
                         }
                         return;
                     }
@@ -641,6 +655,16 @@ impl TuiState {
         if key.code == KeyCode::Char('?') && self.input.is_empty() && self.modal == OverlayModal::None
         {
             self.show_keybindings = !self.show_keybindings;
+            return;
+        }
+        if key.code == KeyCode::Esc
+            && self.modal == OverlayModal::None
+            && self.pending_approval.is_none()
+            && self.pending_question.is_none()
+            && self.expanded_tool.is_none()
+            && self.text_selection.is_some()
+        {
+            self.text_selection = None;
             return;
         }
         if key.code == KeyCode::Esc
