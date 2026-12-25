@@ -655,8 +655,10 @@ pub fn current_shell_isolation_info() -> ShellIsolationInfo {
 
 /// Compact badge for the TUI status bar: `(is_sandboxed, short_label)`.
 pub fn sandbox_badge() -> (bool, &'static str) {
-    let (active, _) = sandbox_status();
-    if active {
+    let info = current_shell_isolation_info();
+    if info.sandboxed && !info.network_allowed {
+        (true, "sandbox: offline")
+    } else if info.sandboxed {
         (true, "sandbox")
     } else {
         (false, "host")

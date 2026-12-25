@@ -307,22 +307,6 @@ pub fn tool_specs(read_only: bool, mcp: Option<&crate::mcp_client::McpHub>) -> V
             "type": "object",
             "properties": {},
         })),
-        tool("jira_search", "Search Jira with JQL (requires JIRA_* env vars)", json!({
-            "type": "object",
-            "properties": {
-                "jql": { "type": "string" },
-                "max_results": { "type": "integer" }
-            },
-            "required": ["jql"]
-        })),
-        tool("confluence_search", "Search Confluence with CQL (requires CONFLUENCE_* env)", json!({
-            "type": "object",
-            "properties": {
-                "cql": { "type": "string" },
-                "limit": { "type": "integer" }
-            },
-            "required": ["cql"]
-        })),
         tool(
             "list_terminal_jobs",
             "List background shell jobs started in this workspace.",
@@ -342,6 +326,34 @@ pub fn tool_specs(read_only: bool, mcp: Option<&crate::mcp_client::McpHub>) -> V
             }),
         ),
     ];
+    if super::integrations::is_jira_configured() {
+        tools.push(tool(
+            "jira_search",
+            "Search Jira with JQL (requires JIRA_* env vars)",
+            json!({
+                "type": "object",
+                "properties": {
+                    "jql": { "type": "string" },
+                    "max_results": { "type": "integer" }
+                },
+                "required": ["jql"]
+            }),
+        ));
+    }
+    if super::integrations::is_confluence_configured() {
+        tools.push(tool(
+            "confluence_search",
+            "Search Confluence with CQL (requires CONFLUENCE_* env)",
+            json!({
+                "type": "object",
+                "properties": {
+                    "cql": { "type": "string" },
+                    "limit": { "type": "integer" }
+                },
+                "required": ["cql"]
+            }),
+        ));
+    }
     if !read_only {
         tools.push(tool(
             "write_file",
@@ -402,7 +414,7 @@ pub fn tool_specs(read_only: bool, mcp: Option<&crate::mcp_client::McpHub>) -> V
         ));
         tools.push(tool(
             "run_terminal_cmd",
-            "Run a shell command in the workspace (supports background: true; dangerous patterns blocked)",
+            "Execute a shell command in the workspace (builds, tests, installed CLI tools, runtime checks). Supports background: true; destructive patterns and privilege escalation are blocked.",
             json!({
                 "type": "object",
                 "properties": {
@@ -1992,34 +2004,50 @@ fn shell_timeout_duration() -> std::time::Duration {
 /// Maximum bytes retained per stream (stdout/stderr) for foreground commands (matches background job cap).
 const MAX_FOREGROUND_OUTPUT_BYTES: usize = 512 * 1024;
 
-async fn read_async_bounded<R: tokio::io::AsyncRead + Unpin>(
+#[derive(Default)]
+struct BoundedCapture {
+    bytes: Vec<u8>,
+    total: usize,
+    truncated: bool,
+}
+
+async fn read_async_bounded_into<R: tokio::io::AsyncRead + Unpin>(
     mut reader: R,
     limit: usize,
-) -> (Vec<u8>, usize, bool) {
+    capture: std::sync::Arc<std::sync::Mutex<BoundedCapture>>,
+) {
     use tokio::io::AsyncReadExt;
-    let mut captured = Vec::new();
-    let mut total = 0usize;
-    let mut truncated = false;
     let mut buf = [0u8; 8192];
     loop {
         match reader.read(&mut buf).await {
             Ok(0) => break,
             Ok(n) => {
-                total = total.saturating_add(n);
-                if captured.len() < limit {
-                    let take = (limit - captured.len()).min(n);
-                    captured.extend_from_slice(&buf[..take]);
+                let mut guard = capture.lock().unwrap_or_else(|e| e.into_inner());
+                guard.total = guard.total.saturating_add(n);
+                if guard.bytes.len() < limit {
+                    let take = (limit - guard.bytes.len()).min(n);
+                    guard.bytes.extend_from_slice(&buf[..take]);
                     if take < n {
-                        truncated = true;
+                        guard.truncated = true;
                     }
                 } else {
-                    truncated = true;
+                    guard.truncated = true;
                 }
             }
             Err(_) => break,
         }
     }
-    (captured, total, truncated)
+}
+
+fn take_capture(
+    capture: &std::sync::Arc<std::sync::Mutex<BoundedCapture>>,
+) -> (String, usize, bool) {
+    let guard = capture.lock().unwrap_or_else(|e| e.into_inner());
+    (
+        String::from_utf8_lossy(&guard.bytes).into_owned(),
+        guard.total,
+        guard.truncated,
+    )
 }
 
 /// Structured result for foreground shell and git command execution.
@@ -2075,6 +2103,19 @@ impl ShellExecutionResult {
                 self.timeout_secs
             ));
         }
+        if !self.succeeded()
+            && self.isolation.sandboxed
+            && !self.isolation.network_allowed
+            && super::loop_guard::classify_infrastructure_failure(&text)
+                == Some("dns_resolution_failed")
+        {
+            if !text.is_empty() && !text.ends_with('\n') {
+                text.push('\n');
+            }
+            text.push_str(
+                "Hint: shell sandbox has network disabled (set CHAMP_ISOLATION_ALLOW_NETWORK=1 to allow outbound access).\n",
+            );
+        }
         let exit_label = match self.exit_code {
             Some(code) => code.to_string(),
             None if self.timed_out => "timeout".to_string(),
@@ -2099,54 +2140,35 @@ async fn run_command_structured(
     let stdout_pipe = child.stdout.take();
     let stderr_pipe = child.stderr.take();
 
-    let run = async {
-        let out_fut = async {
-            match stdout_pipe {
-                Some(r) => read_async_bounded(r, MAX_FOREGROUND_OUTPUT_BYTES).await,
-                None => (Vec::new(), 0, false),
-            }
-        };
-        let err_fut = async {
-            match stderr_pipe {
-                Some(r) => read_async_bounded(r, MAX_FOREGROUND_OUTPUT_BYTES).await,
-                None => (Vec::new(), 0, false),
-            }
-        };
-        let (
-            status,
-            (stdout_bytes, stdout_total, stdout_trunc),
-            (stderr_bytes, stderr_total, stderr_trunc),
-        ) = tokio::join!(child.wait(), out_fut, err_fut);
-        let status = status.map_err(|e| e.to_string())?;
-        Ok::<_, String>((
-            status,
-            stdout_bytes,
-            stdout_total,
-            stdout_trunc,
-            stderr_bytes,
-            stderr_total,
-            stderr_trunc,
-        ))
-    };
+    let out_capture = std::sync::Arc::new(std::sync::Mutex::new(BoundedCapture::default()));
+    let err_capture = std::sync::Arc::new(std::sync::Mutex::new(BoundedCapture::default()));
+    let mut out_task = stdout_pipe.map(|r| {
+        let cap = std::sync::Arc::clone(&out_capture);
+        tokio::spawn(read_async_bounded_into(r, MAX_FOREGROUND_OUTPUT_BYTES, cap))
+    });
+    let mut err_task = stderr_pipe.map(|r| {
+        let cap = std::sync::Arc::clone(&err_capture);
+        tokio::spawn(read_async_bounded_into(r, MAX_FOREGROUND_OUTPUT_BYTES, cap))
+    });
 
-    match tokio::time::timeout(timeout, run).await {
-        Ok(res) => {
-            let (
-                status,
-                stdout_bytes,
-                stdout_total,
-                stdout_trunc,
-                stderr_bytes,
-                stderr_total,
-                stderr_trunc,
-            ) = res?;
+    match tokio::time::timeout(timeout, child.wait()).await {
+        Ok(status_res) => {
+            let status = status_res.map_err(|e| e.to_string())?;
+            if let Some(task) = out_task.take() {
+                let _ = task.await;
+            }
+            if let Some(task) = err_task.take() {
+                let _ = task.await;
+            }
+            let (stdout, stdout_total_bytes, stdout_truncated) = take_capture(&out_capture);
+            let (stderr, stderr_total_bytes, stderr_truncated) = take_capture(&err_capture);
             Ok(ShellExecutionResult {
-                stdout: String::from_utf8_lossy(&stdout_bytes).into_owned(),
-                stdout_total_bytes: stdout_total,
-                stdout_truncated: stdout_trunc,
-                stderr: String::from_utf8_lossy(&stderr_bytes).into_owned(),
-                stderr_total_bytes: stderr_total,
-                stderr_truncated: stderr_trunc,
+                stdout,
+                stdout_total_bytes,
+                stdout_truncated,
+                stderr,
+                stderr_total_bytes,
+                stderr_truncated,
                 exit_code: status.code(),
                 timed_out: false,
                 timeout_secs: timeout.as_secs(),
@@ -2157,13 +2179,28 @@ async fn run_command_structured(
             super::jobs::terminate_process_group(child_pid);
             let _ = child.kill().await;
             let _ = child.wait().await;
+            let drain = std::time::Duration::from_millis(250);
+            if let Some(task) = out_task.take() {
+                let abort = task.abort_handle();
+                if tokio::time::timeout(drain, task).await.is_err() {
+                    abort.abort();
+                }
+            }
+            if let Some(task) = err_task.take() {
+                let abort = task.abort_handle();
+                if tokio::time::timeout(drain, task).await.is_err() {
+                    abort.abort();
+                }
+            }
+            let (stdout, stdout_total_bytes, stdout_truncated) = take_capture(&out_capture);
+            let (stderr, stderr_total_bytes, stderr_truncated) = take_capture(&err_capture);
             Ok(ShellExecutionResult {
-                stdout: String::new(),
-                stdout_total_bytes: 0,
-                stdout_truncated: false,
-                stderr: String::new(),
-                stderr_total_bytes: 0,
-                stderr_truncated: false,
+                stdout,
+                stdout_total_bytes,
+                stdout_truncated,
+                stderr,
+                stderr_total_bytes,
+                stderr_truncated,
                 exit_code: None,
                 timed_out: true,
                 timeout_secs: timeout.as_secs(),
@@ -2315,6 +2352,24 @@ mod tests {
         assert!(names.contains(&"git_log".into()));
         assert!(names.contains(&"file_search".into()));
         assert!(!names.contains(&"delete_file".into()));
+    }
+
+    #[test]
+    fn run_terminal_cmd_spec_describes_cli_tools_and_runtime_checks() {
+        let specs = tool_specs(false, None);
+        let desc = specs
+            .iter()
+            .find_map(|t| {
+                let f = t.get("function")?;
+                if f.get("name")?.as_str()? == "run_terminal_cmd" {
+                    f.get("description")?.as_str()
+                } else {
+                    None
+                }
+            })
+            .expect("run_terminal_cmd tool must be present when read_only is false");
+        assert!(desc.contains("installed CLI tools"));
+        assert!(desc.contains("runtime checks"));
     }
 
     #[test]
@@ -2567,7 +2622,7 @@ mod tests {
         assert!(res.stderr.contains("err"));
 
         let mut slow_cmd = tokio::process::Command::new("sh");
-        slow_cmd.args(["-c", "sleep 30"]);
+        slow_cmd.args(["-c", "echo partial-out; echo partial-err >&2; sleep 30"]);
         #[cfg(unix)]
         unsafe {
             slow_cmd.pre_exec(|| {
@@ -2576,12 +2631,43 @@ mod tests {
             });
         }
         let timeout_res =
-            run_command_structured(slow_cmd, std::time::Duration::from_millis(100), iso)
+            run_command_structured(slow_cmd, std::time::Duration::from_millis(200), iso)
                 .await
                 .unwrap();
         assert!(!timeout_res.succeeded());
         assert!(timeout_res.timed_out);
         assert_eq!(timeout_res.exit_code, None);
+        assert!(timeout_res.stdout.contains("partial-out"));
+        assert!(timeout_res.stderr.contains("partial-err"));
         assert!(timeout_res.format_output().contains("exit=timeout"));
+    }
+
+    #[test]
+    fn format_output_adds_network_hint_only_when_sandboxed_offline_dns_fails() {
+        let offline = ShellExecutionResult {
+            stdout: String::new(),
+            stdout_total_bytes: 0,
+            stdout_truncated: false,
+            stderr: "curl: (6) Could not resolve host: quay.io\n".into(),
+            stderr_total_bytes: 42,
+            stderr_truncated: false,
+            exit_code: Some(6),
+            timed_out: false,
+            timeout_secs: 60,
+            isolation: super::super::jobs::ShellIsolationInfo {
+                sandboxed: true,
+                status: "bwrap".into(),
+                network_allowed: false,
+            },
+        };
+        assert!(offline
+            .format_output()
+            .contains("CHAMP_ISOLATION_ALLOW_NETWORK=1"));
+
+        let mut online = offline.clone();
+        online.isolation.network_allowed = true;
+        assert!(!online
+            .format_output()
+            .contains("CHAMP_ISOLATION_ALLOW_NETWORK=1"));
     }
 }

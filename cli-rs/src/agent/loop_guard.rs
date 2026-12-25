@@ -60,7 +60,6 @@ pub fn classify_infrastructure_failure(output: &str) -> Option<&'static str> {
     }
     if lower.contains("temporary failure in name resolution")
         || lower.contains("could not resolve host")
-        || lower.contains("exit=6")
     {
         return Some("dns_resolution_failed");
     }
@@ -431,6 +430,10 @@ mod tests {
                 "Error: <urlopen error [Errno -3] Temporary failure in name resolution>\nexit=1\n"
             ),
             Some("dns_resolution_failed")
+        );
+        assert_eq!(
+            classify_infrastructure_failure("unexpected exit code\nexit=6\n"),
+            None
         );
         assert_eq!(
             classify_infrastructure_failure("error: pipe-to-shell blocked"),

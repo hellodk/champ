@@ -30,7 +30,7 @@ use crate::hooks::{run_lifecycle_hooks, run_session_hooks, HookEvent};
 use crate::lsp_manager::LspManager;
 use crate::mcp_client::McpManager;
 
-pub const DEFAULT_SYSTEM_PROMPT: &str = "You are Champ, a security-conscious coding agent. For repository exploration, start with repo_inventory and read_files (batch reads) rather than reading files one by one. Use codebase_search, grep_search, LSP, and MCP tools when relevant, and make clean verified changes. Do not exfiltrate secrets.";
+pub const DEFAULT_SYSTEM_PROMPT: &str = "You are Champ, a security-conscious coding agent. For repository exploration, prefer repo_inventory and read_files (batch reads) rather than reading files one by one. Use codebase_search, grep_search, LSP, and MCP tools for code queries; use run_terminal_cmd for builds, tests, git/runtime checks, and installed CLI tools. Make clean verified changes and do not exfiltrate secrets.";
 const MAX_PARALLEL_READ_TOOLS: usize = 4;
 const MAX_AUTO_VERIFY_ATTEMPTS: u32 = 3;
 
@@ -45,6 +45,18 @@ fn read_workspace_rule_file(workspace: &Path, path: &Path) -> Option<String> {
         None
     } else {
         Some(trimmed.to_string())
+    }
+}
+
+fn format_sandbox_note(status: &str, network_allowed: bool) -> String {
+    if network_allowed {
+        format!(
+            "Environment: sandbox={status}, docker_socket=unmounted, network=enabled. Socketless CLI tools with outbound access work normally; host daemons (e.g. /var/run/docker.sock) remain inaccessible. Do not repeatedly probe unavailable sockets."
+        )
+    } else {
+        format!(
+            "Environment: sandbox={status}, docker_socket=unmounted, network=disabled (set CHAMP_ISOLATION_ALLOW_NETWORK=1 for registry or internet access). External/network CLI commands will fail until networking is enabled; do not repeatedly probe unavailable sockets or blocked endpoints."
+        )
     }
 }
 
@@ -90,15 +102,7 @@ pub fn build_system_prompt(workspace: &Path, base: Option<&str>) -> String {
     }
     let iso = jobs::current_shell_isolation_info();
     if iso.sandboxed {
-        let net_note = if iso.network_allowed {
-            "host networking is enabled"
-        } else {
-            "host networking is disabled (set CHAMP_ISOLATION_ALLOW_NETWORK=1 if needed)"
-        };
-        parts.push(format!(
-            "Shell execution sandbox: {} — /run and /var/run are not bind-mounted (host daemons such as Docker sockets are inaccessible), and {net_note}. Do not repeatedly probe unavailable sockets or blocked endpoints.",
-            iso.status
-        ));
+        parts.push(format_sandbox_note(&iso.status, iso.network_allowed));
     }
     parts.join("\n\n")
 }
@@ -2726,7 +2730,21 @@ mod tests {
         assert!(p.contains("Agent rule A"));
         assert!(p.contains("Claude rule B"));
         assert!(p.contains("Cursor rule C"));
+        assert!(p.contains("run_terminal_cmd"));
         let _ = std::fs::remove_dir_all(&ws);
+    }
+
+    #[test]
+    fn format_sandbox_note_distinguishes_network_enabled_and_disabled() {
+        let off = format_sandbox_note("bwrap", false);
+        assert!(off.contains("sandbox=bwrap"));
+        assert!(off.contains("network=disabled"));
+        assert!(off.contains("CHAMP_ISOLATION_ALLOW_NETWORK=1"));
+
+        let on = format_sandbox_note("bwrap", true);
+        assert!(on.contains("sandbox=bwrap"));
+        assert!(on.contains("network=enabled"));
+        assert!(on.contains("Socketless CLI tools"));
     }
 
     async fn spawn_mock_openai_sse_server(
