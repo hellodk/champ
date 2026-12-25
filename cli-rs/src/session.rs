@@ -618,10 +618,32 @@ fn ensure_session_path_contained(
     }
     let dir = sessions_dir_validated(workspace)?;
     let filename_id = path.file_stem().and_then(|s| s.to_str());
-    if path.parent() != Some(dir.as_path())
-        || path.extension().and_then(|s| s.to_str()) != Some("jsonl")
-        || filename_id != Some(session_id)
+    if path.extension().and_then(|s| s.to_str()) != Some("jsonl") || filename_id != Some(session_id)
     {
+        return Err(format!(
+            "session path does not match session id: {}",
+            path.display()
+        ));
+    }
+    let Some(parent) = path.parent() else {
+        return Err(format!(
+            "session path does not match session id: {}",
+            path.display()
+        ));
+    };
+    let parent_meta = fs::symlink_metadata(parent)
+        .map_err(|e| format!("failed to inspect session parent {}: {e}", parent.display()))?;
+    if parent_meta.file_type().is_symlink() || !parent_meta.file_type().is_dir() {
+        return Err(format!(
+            "session path does not match session id: {}",
+            path.display()
+        ));
+    }
+    let parent_canon = fs::canonicalize(parent)
+        .map_err(|e| format!("failed to resolve session parent {}: {e}", parent.display()))?;
+    let sessions_canon = fs::canonicalize(&dir)
+        .map_err(|e| format!("failed to resolve sessions directory {}: {e}", dir.display()))?;
+    if parent_canon != sessions_canon {
         return Err(format!(
             "session path does not match session id: {}",
             path.display()
@@ -645,8 +667,6 @@ fn ensure_session_path_contained(
             path.display()
         ));
     }
-    let sessions_canon = fs::canonicalize(&dir)
-        .map_err(|e| format!("failed to resolve sessions directory {}: {e}", dir.display()))?;
     if !path_canon.starts_with(&sessions_canon) {
         return Err(format!(
             "session path escapes sessions directory: {}",
@@ -1093,7 +1113,10 @@ mod tests {
         let sessions = list_sessions(&ws).unwrap();
         assert_eq!(sessions.len(), 1);
         assert_eq!(sessions[0].id, "beta");
-        assert_eq!(sessions[0].path, dir.join("beta.jsonl"));
+        assert_eq!(
+            fs::canonicalize(&sessions[0].path).unwrap(),
+            fs::canonicalize(dir.join("beta.jsonl")).unwrap()
+        );
         assert_eq!(
             load_session_messages(&ws, &sessions[0].id).unwrap()[0]["content"],
             "right file"
