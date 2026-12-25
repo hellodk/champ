@@ -167,12 +167,42 @@ fn should_skip_keyword_file(path: &Path, workspace: &Path) -> bool {
     false
 }
 
+fn keyword_term_weight(term: &str) -> f32 {
+    if term.contains(':')
+        || term.contains('/')
+        || term.contains('-')
+        || term.contains('_')
+        || term.chars().any(|c| c.is_ascii_digit())
+    {
+        1.5
+    } else {
+        1.0
+    }
+}
+
+fn is_keyword_stop_word(term: &str) -> bool {
+    matches!(
+        term,
+        "the" | "and" | "for" | "with" | "from" | "this" | "that" | "into"
+            | "are" | "was" | "can" | "you" | "tell" | "what" | "how" | "being"
+    )
+}
+
 fn keyword_hits(workspace: &Path, query: &str, top_k: usize) -> Vec<(String, u32, String, f32)> {
     let q = query.to_lowercase();
-    let terms: Vec<&str> = q.split_whitespace().filter(|t| t.len() > 2).collect();
+    let mut terms: Vec<(&str, f32)> = Vec::new();
+    for raw in q.split_whitespace() {
+        if raw.len() <= 2 || is_keyword_stop_word(raw) {
+            continue;
+        }
+        if !terms.iter().any(|(t, _)| *t == raw) {
+            terms.push((raw, keyword_term_weight(raw)));
+        }
+    }
     if terms.is_empty() {
         return Vec::new();
     }
+    let total_weight: f32 = terms.iter().map(|(_, w)| *w).sum();
     let mut hits: Vec<(String, u32, String, f32)> = Vec::new();
     let manifest = read_index_manifest(&index_cache_path(workspace));
     let files: Vec<String> = manifest
@@ -192,6 +222,7 @@ fn keyword_hits(workspace: &Path, query: &str, top_k: usize) -> Vec<(String, u32
     } else {
         files.iter().map(|rel| workspace.join(rel)).collect()
     };
+    let retain_cap = top_k.saturating_mul(4).max(top_k);
     for path in scan_paths {
         if !path.is_file() {
             continue;
@@ -205,23 +236,59 @@ fn keyword_hits(workspace: &Path, query: &str, top_k: usize) -> Vec<(String, u32
             .unwrap_or_else(|_| path.display().to_string());
         for (i, line) in text.lines().enumerate() {
             let lower = line.to_lowercase();
-            let matched = terms.iter().filter(|t| lower.contains(**t)).count();
-            if matched == 0 {
+            let matched_weight: f32 = terms
+                .iter()
+                .filter(|(t, _)| lower.contains(*t))
+                .map(|(_, w)| *w)
+                .sum();
+            if matched_weight == 0.0 {
                 continue;
             }
-            let score = matched as f32 / terms.len() as f32;
+            let score = matched_weight / total_weight;
             hits.push((rel.clone(), (i + 1) as u32, line.to_string(), score));
-            if hits.len() >= top_k * 4 {
-                break;
+            if hits.len() > retain_cap.saturating_mul(2) {
+                sort_keyword_hits(&mut hits);
+                hits.truncate(retain_cap);
             }
         }
-        if hits.len() >= top_k * 4 {
-            break;
-        }
     }
-    hits.sort_by(|a, b| b.3.partial_cmp(&a.3).unwrap_or(std::cmp::Ordering::Equal));
+    sort_keyword_hits(&mut hits);
     hits.truncate(top_k);
     hits
+}
+
+fn sort_keyword_hits(hits: &mut [(String, u32, String, f32)]) {
+    hits.sort_by(|a, b| {
+        b.3.partial_cmp(&a.3)
+            .unwrap_or(std::cmp::Ordering::Equal)
+            .then_with(|| a.0.cmp(&b.0))
+            .then_with(|| a.1.cmp(&b.1))
+    });
+}
+
+const LOW_CONFIDENCE_KEYWORD_THRESHOLD: f32 = 0.45;
+
+fn format_search_header(
+    query: &str,
+    semantic_used: bool,
+    keyword_used: bool,
+    best_keyword_score: Option<f32>,
+) -> String {
+    if semantic_used && keyword_used {
+        return format!("Semantic search results for: \"{query}\" (hybrid: vector + keyword)\n");
+    }
+    if semantic_used {
+        return format!("Semantic search results for: \"{query}\" (vector)\n");
+    }
+    let mut header = format!("Keyword fallback search for: \"{query}\" (no vector index used)\n");
+    if let Some(best) = best_keyword_score {
+        if best < LOW_CONFIDENCE_KEYWORD_THRESHOLD {
+            header.push_str(&format!(
+                "Note: Low-confidence lexical matches only (best score {best:.2}); verify relevance before relying on these files.\n"
+            ));
+        }
+    }
+    header
 }
 
 pub async fn codebase_search(
@@ -324,17 +391,13 @@ pub async fn codebase_search_with_explain(
 
     let kw = keyword_hits(workspace, query, top_k);
     let keyword_used = !kw.is_empty();
+    let best_kw = kw.first().map(|h| h.3);
 
-    let mut lines = vec![format!(
-        "Semantic search results for: \"{query}\" (hybrid: {}{})\n",
-        if semantic_used { "vector + " } else { "" },
-        if keyword_used {
-            "keyword"
-        } else if semantic_used {
-            ""
-        } else {
-            "keyword only"
-        }
+    let mut lines = vec![format_search_header(
+        query,
+        semantic_used,
+        keyword_used,
+        best_kw,
     )];
 
     if !semantic_used && !keyword_used {
@@ -578,5 +641,60 @@ mod tests {
         assert_eq!(hits.len(), 1);
         assert_eq!(hits[0].0, "alpha.rs");
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn keyword_hits_does_not_truncate_exact_match_behind_partial_hits() {
+        let dir = std::env::temp_dir().join(format!("champ-kw-rank-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let noise = "quay.io/hellodk/base-image:golang-1.26\n".repeat(40);
+        fs::write(dir.join("00_noise.txt"), noise).unwrap();
+        fs::write(
+            dir.join("zz_exact.txt"),
+            "FROM quay.io/hellodk/base-image:node-22.23.4-20261104-plain # cve\n",
+        )
+        .unwrap();
+
+        let hits = keyword_hits(
+            &dir,
+            "quay.io/hellodk/base-image node-22.23.4-20261104-plain cve",
+            3,
+        );
+        assert!(!hits.is_empty());
+        assert_eq!(hits[0].0, "zz_exact.txt");
+        assert!(hits[0].3 > 0.9);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn keyword_hits_weights_identifier_terms_higher_than_plain_words() {
+        let dir = std::env::temp_dir().join(format!("champ-kw-weight-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("a_plain.txt"), "vulnerability report\n").unwrap();
+        fs::write(dir.join("b_ident.txt"), "node-22.23.4-20261104-plain\n").unwrap();
+
+        let hits = keyword_hits(&dir, "vulnerability node-22.23.4-20261104-plain", 5);
+        assert_eq!(hits.len(), 2);
+        assert_eq!(hits[0].0, "b_ident.txt");
+        assert!(hits[0].3 > hits[1].3);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn format_search_header_labels_keyword_fallback_honestly_and_warns_low_confidence() {
+        let low = format_search_header("node image cve", false, true, Some(0.25));
+        assert!(low.starts_with("Keyword fallback search for:"));
+        assert!(low.contains("no vector index used"));
+        assert!(low.contains("Low-confidence lexical matches only (best score 0.25)"));
+
+        let high = format_search_header("verify_session_token", false, true, Some(1.0));
+        assert!(high.starts_with("Keyword fallback search for:"));
+        assert!(!high.contains("Low-confidence"));
+
+        let hybrid = format_search_header("auth", true, true, Some(0.2));
+        assert!(hybrid.starts_with("Semantic search results for:"));
+        assert!(hybrid.contains("hybrid: vector + keyword"));
     }
 }
