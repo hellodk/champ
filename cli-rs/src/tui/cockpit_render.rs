@@ -1006,7 +1006,9 @@ pub fn draw_v8_layout(f: &mut Frame, state: &mut TuiState) {
         (job_count.min(2) as u16) + if job_count > 2 { 1 } else { 0 } + 1
     };
 
-    let input_rows = state.input.split('\n').count().clamp(1, 5) as u16;
+    let visual_rows = super::state::wrap_input_rows(&state.input, area.width as usize);
+    let max_input_rows = 6usize.min(area.height.saturating_sub(8).max(1) as usize);
+    let input_rows = visual_rows.len().clamp(1, max_input_rows) as u16;
     // Composer = 1 top hairline + 1 composer-top + input_rows + 1 bottom hairline = input_rows + 3
     let composer_height = input_rows + 3;
 
@@ -1482,30 +1484,48 @@ pub fn draw_v8_layout(f: &mut Frame, state: &mut TuiState) {
         comp_chunks[0],
     );
 
-    let input_block = Block::default()
+    let visible = input_rows as usize;
+    let (cur_row, _) =
+        super::state::cursor_visual_pos(&visual_rows, &state.input, state.cursor_pos);
+    let max_scroll = visual_rows.len().saturating_sub(visible);
+    let mut scroll = state.input_scroll.min(max_scroll);
+    if cur_row < scroll {
+        scroll = cur_row;
+    } else if cur_row >= scroll + visible {
+        scroll = cur_row + 1 - visible;
+    }
+    state.input_scroll = scroll;
+
+    let mut input_block = Block::default()
         .borders(Borders::BOTTOM)
         .border_style(Style::default().fg(t.hairline()))
         .style(Style::default().bg(t.composer_bg()).fg(t.fg()));
+    if visual_rows.len() > visible {
+        input_block = input_block.title_bottom(
+            Line::from(format!(" {}/{} ", cur_row + 1, visual_rows.len()))
+                .style(Style::default().fg(t.muted()))
+                .right_aligned(),
+        );
+    }
     state.input_inner_rect = Some(input_block.inner(comp_chunks[1]));
 
-    let input_lines: Vec<Line<'static>> = state
-        .input
-        .split('\n')
-        .enumerate()
-        .map(|(i, line_str)| {
-            let prefix = if i == 0 { "> " } else { "  " };
+    let end_row = (scroll + visible).min(visual_rows.len());
+    let input_lines: Vec<Line<'static>> = visual_rows[scroll..end_row]
+        .iter()
+        .map(|row| {
             Line::from(vec![
                 Span::styled(
-                    prefix,
+                    row.prefix,
                     Style::default().fg(t.accent()).add_modifier(Modifier::BOLD),
                 ),
-                Span::styled(line_str.to_string(), Style::default().fg(t.fg())),
+                Span::styled(
+                    state.input[row.start..row.end].to_string(),
+                    Style::default().fg(t.fg()),
+                ),
             ])
         })
         .collect();
-    let input = Paragraph::new(input_lines)
-        .wrap(Wrap { trim: false })
-        .block(input_block);
+    let input = Paragraph::new(input_lines).block(input_block);
     f.render_widget(input, comp_chunks[1]);
 
     f.render_widget(

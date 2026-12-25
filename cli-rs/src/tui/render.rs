@@ -315,24 +315,18 @@ fn draw_ui_inner(f: &mut Frame, state: &mut TuiState) {
     if !has_blocking_overlay {
         if let Some(input_rect) = state.input_inner_rect {
             if input_rect.width > 0 && input_rect.height > 0 {
-                let cursor_pos = state.cursor_pos.min(state.input.len());
-                let before_cursor = &state.input[..cursor_pos];
-                let line_idx = before_cursor.bytes().filter(|&b| b == b'\n').count() as u16;
-                let current_line_slice = before_cursor
-                    .rsplit_once('\n')
-                    .map(|(_, tail)| tail)
-                    .unwrap_or(before_cursor);
-                let disp_w = 2 + Line::raw(current_line_slice).width();
-                let w = input_rect.width.max(1) as usize;
-                let wrapped_rows = (disp_w / w) as u16;
-                let col_offset = (disp_w % w) as u16;
+                let visual_rows =
+                    super::state::wrap_input_rows(&state.input, input_rect.width as usize);
+                let (cur_row, cur_col) =
+                    super::state::cursor_visual_pos(&visual_rows, &state.input, state.cursor_pos);
+                let vis_row = cur_row.saturating_sub(state.input_scroll) as u16;
                 let cursor_col = input_rect
                     .x
-                    .saturating_add(col_offset)
+                    .saturating_add(cur_col as u16)
                     .min(input_rect.right().saturating_sub(1));
                 let cursor_row = input_rect
                     .y
-                    .saturating_add(line_idx.saturating_add(wrapped_rows))
+                    .saturating_add(vis_row)
                     .min(input_rect.bottom().saturating_sub(1));
                 f.set_cursor_position((cursor_col, cursor_row));
             }

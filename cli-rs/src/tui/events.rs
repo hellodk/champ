@@ -78,6 +78,32 @@ fn current_line_bounds(text: &str, cursor_pos: usize) -> (usize, usize) {
     (start, end)
 }
 
+fn move_cursor_visual_vertical(
+    text: &str,
+    cursor_pos: usize,
+    width: usize,
+    up: bool,
+) -> Option<usize> {
+    let rows = super::state::wrap_input_rows(text, width);
+    let (cur_row, cur_col) = super::state::cursor_visual_pos(&rows, text, cursor_pos);
+    let target_row = if up {
+        if cur_row == 0 {
+            return None;
+        }
+        cur_row - 1
+    } else {
+        if cur_row + 1 >= rows.len() {
+            return None;
+        }
+        cur_row + 1
+    };
+    Some(super::state::byte_index_at_visual_col(
+        &rows[target_row],
+        text,
+        cur_col,
+    ))
+}
+
 fn move_cursor_vertical(text: &str, cursor_pos: usize, up: bool) -> Option<usize> {
     let pos = cursor_pos.min(text.len());
     let mut ranges = Vec::new();
@@ -524,6 +550,21 @@ impl TuiState {
             self.apply_selected_autocomplete();
             return;
         }
+        if let Some(input_rect) = self.input_inner_rect {
+            if rect_contains(Some(input_rect), c, r) {
+                let rows =
+                    super::state::wrap_input_rows(&self.input, input_rect.width as usize);
+                let target_row = self.input_scroll + (r - input_rect.y) as usize;
+                if let Some(row) = rows.get(target_row) {
+                    let target_col = (c - input_rect.x) as usize;
+                    self.cursor_pos =
+                        super::state::byte_index_at_visual_col(row, &self.input, target_col);
+                } else if !rows.is_empty() {
+                    self.cursor_pos = self.input.len();
+                }
+                return;
+            }
+        }
         if let Some((_, tool_idx)) = self
             .click_regions
             .tool_card_rows
@@ -619,6 +660,17 @@ impl TuiState {
                     ) && !self.active_autocomplete().is_empty()
                     {
                         self.autocomplete_cursor = self.autocomplete_cursor.saturating_sub(1);
+                    } else if let Some(input_rect) = self.input_inner_rect {
+                        if rect_contains(Some(input_rect), mouse.column, mouse.row)
+                            && super::state::wrap_input_rows(&self.input, input_rect.width as usize)
+                                .len()
+                                > input_rect.height as usize
+                        {
+                            self.input_scroll = self.input_scroll.saturating_sub(1);
+                        } else {
+                            self.text_selection = None;
+                            self.scroll_up(3);
+                        }
                     } else {
                         self.text_selection = None;
                         self.scroll_up(3);
@@ -636,6 +688,20 @@ impl TuiState {
                     {
                         if self.autocomplete_cursor + 1 < ac_len {
                             self.autocomplete_cursor += 1;
+                        }
+                    } else if let Some(input_rect) = self.input_inner_rect {
+                        let total_rows =
+                            super::state::wrap_input_rows(&self.input, input_rect.width as usize)
+                                .len();
+                        let vis = input_rect.height as usize;
+                        if rect_contains(Some(input_rect), mouse.column, mouse.row)
+                            && total_rows > vis
+                        {
+                            let max_scroll = total_rows.saturating_sub(vis);
+                            self.input_scroll = (self.input_scroll + 1).min(max_scroll);
+                        } else {
+                            self.text_selection = None;
+                            self.scroll_down(3);
                         }
                     } else {
                         self.text_selection = None;
@@ -811,6 +877,7 @@ impl TuiState {
             } else {
                 self.input.clear();
                 self.cursor_pos = 0;
+                self.input_scroll = 0;
                 self.history_index = None;
                 self.history_draft.clear();
                 self.autocomplete_cursor = 0;
@@ -1142,11 +1209,23 @@ impl TuiState {
                 self.scroll_down(self.page_scroll_step());
             }
             KeyCode::Up => {
+                let moved = if let Some(input_rect) = self.input_inner_rect {
+                    if input_rect.width > 0 {
+                        move_cursor_visual_vertical(
+                            &self.input,
+                            self.cursor_pos,
+                            input_rect.width as usize,
+                            true,
+                        )
+                    } else {
+                        move_cursor_vertical(&self.input, self.cursor_pos, true)
+                    }
+                } else {
+                    move_cursor_vertical(&self.input, self.cursor_pos, true)
+                };
                 if ac_len > 0 && self.history_index.is_none() {
                     self.autocomplete_cursor = self.autocomplete_cursor.saturating_sub(1);
-                } else if let Some(new_pos) =
-                    move_cursor_vertical(&self.input, self.cursor_pos, true)
-                {
+                } else if let Some(new_pos) = moved {
                     self.cursor_pos = new_pos;
                     self.clamp_autocomplete_cursor();
                 } else if !self.prompt_history.is_empty() {
@@ -1161,17 +1240,30 @@ impl TuiState {
                     self.history_index = Some(next_idx);
                     self.input = self.prompt_history[next_idx].clone();
                     self.cursor_pos = self.input.len();
+                    self.input_scroll = 0;
                     self.autocomplete_cursor = 0;
                 }
             }
             KeyCode::Down => {
+                let moved = if let Some(input_rect) = self.input_inner_rect {
+                    if input_rect.width > 0 {
+                        move_cursor_visual_vertical(
+                            &self.input,
+                            self.cursor_pos,
+                            input_rect.width as usize,
+                            false,
+                        )
+                    } else {
+                        move_cursor_vertical(&self.input, self.cursor_pos, false)
+                    }
+                } else {
+                    move_cursor_vertical(&self.input, self.cursor_pos, false)
+                };
                 if ac_len > 0 && self.history_index.is_none() {
                     if self.autocomplete_cursor + 1 < ac_len {
                         self.autocomplete_cursor += 1;
                     }
-                } else if let Some(new_pos) =
-                    move_cursor_vertical(&self.input, self.cursor_pos, false)
-                {
+                } else if let Some(new_pos) = moved {
                     self.cursor_pos = new_pos;
                     self.clamp_autocomplete_cursor();
                 } else if let Some(idx) = self.history_index {
@@ -1184,6 +1276,7 @@ impl TuiState {
                         self.input = std::mem::take(&mut self.history_draft);
                     }
                     self.cursor_pos = self.input.len();
+                    self.input_scroll = 0;
                     self.autocomplete_cursor = 0;
                 }
             }
@@ -1206,6 +1299,7 @@ impl TuiState {
                 }
                 self.input.clear();
                 self.cursor_pos = 0;
+                self.input_scroll = 0;
                 self.history_index = None;
                 self.history_draft.clear();
                 self.autocomplete_cursor = 0;

@@ -396,6 +396,116 @@ impl DelegatedAgentCard {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InputVisualRow {
+    pub start: usize,
+    pub end: usize,
+    pub prefix: &'static str,
+    pub ends_with_wrap: bool,
+}
+
+fn input_char_width(ch: char) -> usize {
+    if ch.is_ascii() {
+        if ch.is_ascii_control() {
+            0
+        } else {
+            1
+        }
+    } else {
+        let mut buf = [0u8; 4];
+        let s: &str = ch.encode_utf8(&mut buf);
+        ratatui::text::Span::raw(s).width()
+    }
+}
+
+pub fn input_text_width(text: &str) -> usize {
+    text.chars().map(input_char_width).sum()
+}
+
+pub fn wrap_input_rows(text: &str, width: usize) -> Vec<InputVisualRow> {
+    let content_w = width.saturating_sub(2).max(1);
+    let mut rows = Vec::new();
+    let mut line_start = 0usize;
+    for (line_idx, logical) in text.split('\n').enumerate() {
+        let line_end = line_start + logical.len();
+        let mut row_start = line_start;
+        let mut row_width = 0usize;
+        let mut first_row_of_line = true;
+        for (rel_idx, ch) in logical.char_indices() {
+            let abs_idx = line_start + rel_idx;
+            let cw = input_char_width(ch);
+            if row_width > 0 && row_width + cw > content_w {
+                rows.push(InputVisualRow {
+                    start: row_start,
+                    end: abs_idx,
+                    prefix: if line_idx == 0 && first_row_of_line {
+                        "> "
+                    } else {
+                        "  "
+                    },
+                    ends_with_wrap: true,
+                });
+                first_row_of_line = false;
+                row_start = abs_idx;
+                row_width = cw;
+            } else {
+                row_width += cw;
+            }
+        }
+        rows.push(InputVisualRow {
+            start: row_start,
+            end: line_end,
+            prefix: if line_idx == 0 && first_row_of_line {
+                "> "
+            } else {
+                "  "
+            },
+            ends_with_wrap: false,
+        });
+        line_start = line_end + 1;
+    }
+    if rows.is_empty() {
+        rows.push(InputVisualRow {
+            start: 0,
+            end: 0,
+            prefix: "> ",
+            ends_with_wrap: false,
+        });
+    }
+    rows
+}
+
+pub fn cursor_visual_pos(rows: &[InputVisualRow], text: &str, cursor_pos: usize) -> (usize, usize) {
+    let pos = cursor_pos.min(text.len());
+    for (idx, row) in rows.iter().enumerate() {
+        let matches = if row.ends_with_wrap {
+            pos >= row.start && pos < row.end
+        } else {
+            pos >= row.start && pos <= row.end
+        };
+        if matches {
+            let col = 2 + input_text_width(&text[row.start..pos]);
+            return (idx, col);
+        }
+    }
+    let last_idx = rows.len().saturating_sub(1);
+    let last = &rows[last_idx];
+    (last_idx, 2 + input_text_width(&text[last.start..last.end]))
+}
+
+pub fn byte_index_at_visual_col(row: &InputVisualRow, text: &str, target_col: usize) -> usize {
+    let content_col = target_col.saturating_sub(2);
+    let mut col = 0usize;
+    for (rel_idx, ch) in text[row.start..row.end].char_indices() {
+        let cw = input_char_width(ch);
+        if col + cw > content_col {
+            return row.start + rel_idx;
+        }
+        col += cw;
+    }
+    row.end
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct TuiClickRegions {
     pub composer_model: Option<Rect>,
@@ -1289,6 +1399,7 @@ pub struct TuiState {
     pub rail_overlay_open: bool,
     pub last_term_width: u16,
     pub input_inner_rect: Option<Rect>,
+    pub input_scroll: usize,
     pub click_regions: TuiClickRegions,
     pub last_failed_prompt: Option<String>,
     pub health_latency_ms: Option<u64>,
@@ -1474,6 +1585,7 @@ impl TuiState {
             rail_overlay_open: false,
             last_term_width: 120,
             input_inner_rect: None,
+            input_scroll: 0,
             click_regions: TuiClickRegions::default(),
             last_failed_prompt: None,
             health_latency_ms: None,

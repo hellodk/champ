@@ -1667,3 +1667,100 @@ async fn autocomplete_endpoints_jobs_and_readonly_modal_mouse_integration() {
 
     let _ = std::fs::remove_dir_all(&ws);
 }
+
+#[tokio::test]
+async fn long_wrapped_prompt_is_visible_scrollable_and_navigable() {
+    use crossterm::event::{MouseButton, MouseEvent, MouseEventKind};
+
+    let ws = temp_ws("long-wrapped-prompt");
+    let mut st = make_state(&ws).await;
+    let (tx, _rx) = mpsc::channel();
+    let abort = Arc::new(AtomicBool::new(false));
+    let mut term = Terminal::new(TestBackend::new(60, 24)).unwrap();
+
+    // 1. Single long line (no '\n') wraps across multiple visible rows
+    st.input = "START_MARKER ".to_string() + &"a".repeat(130) + " END_MARKER";
+    st.cursor_pos = st.input.len();
+    term.draw(|f| draw_ui(f, &mut st)).unwrap();
+    let rect = st.input_inner_rect.expect("input rect must be set");
+    assert!(
+        rect.height > 1,
+        "wrapped single-line prompt must expand composer height, got {}",
+        rect.height
+    );
+    let buf = buffer_text(&term);
+    assert!(buf.contains("START_MARKER"), "start of prompt should be visible");
+    assert!(buf.contains("END_MARKER"), "end of prompt should be visible");
+
+    // 2. Very long prompt (> 6 visual rows) scrolls to keep cursor visible and shows indicator
+    let very_long = (0..18)
+        .map(|i| format!("LINE_{i:02}_CONTENT_FILLER_TEXT"))
+        .collect::<Vec<_>>()
+        .join(" ");
+    st.input = very_long;
+    st.cursor_pos = st.input.len();
+    term.draw(|f| draw_ui(f, &mut st)).unwrap();
+    assert!(st.input_scroll > 0, "input should auto-scroll down to cursor");
+    let buf_end = buffer_text(&term);
+    assert!(
+        buf_end.contains("LINE_17_CONTENT"),
+        "end of scrolled prompt should be visible"
+    );
+
+    // 3. Up arrow navigates through wrapped visual rows (not jumping to history)
+    let before_pos = st.cursor_pos;
+    st.handle_key(KeyEvent::from(KeyCode::Up), &tx, &abort);
+    assert!(
+        st.cursor_pos < before_pos,
+        "Up arrow should move cursor to previous wrapped visual row"
+    );
+
+    // 4. Mouse wheel scroll inside composer scrolls input_scroll instead of transcript
+    let before_scroll = st.input_scroll;
+    let before_transcript = st.scroll_from_bottom;
+    let input_rect = st.input_inner_rect.unwrap();
+    st.handle_mouse(
+        MouseEvent {
+            kind: MouseEventKind::ScrollUp,
+            column: input_rect.x + 3,
+            row: input_rect.y,
+            modifiers: KeyModifiers::NONE,
+        },
+        &tx,
+        &abort,
+    );
+    assert_eq!(st.scroll_from_bottom, before_transcript);
+    assert!(st.input_scroll < before_scroll);
+
+    // 5. Left-click inside composer moves cursor to the clicked visual row/column
+    let click_row = 0usize;
+    let click_col = 5usize;
+    let expected_pos = {
+        let rows = champ_cli_rs::tui::state::wrap_input_rows(&st.input, input_rect.width as usize);
+        let row = &rows[st.input_scroll + click_row];
+        champ_cli_rs::tui::state::byte_index_at_visual_col(row, &st.input, click_col)
+    };
+    st.handle_mouse(
+        MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: input_rect.x + click_col as u16,
+            row: input_rect.y + click_row as u16,
+            modifiers: KeyModifiers::NONE,
+        },
+        &tx,
+        &abort,
+    );
+    st.handle_mouse(
+        MouseEvent {
+            kind: MouseEventKind::Up(MouseButton::Left),
+            column: input_rect.x + click_col as u16,
+            row: input_rect.y + click_row as u16,
+            modifiers: KeyModifiers::NONE,
+        },
+        &tx,
+        &abort,
+    );
+    assert_eq!(st.cursor_pos, expected_pos);
+
+    let _ = std::fs::remove_dir_all(&ws);
+}
