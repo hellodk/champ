@@ -47,4 +47,4 @@ The TypeScript sources under `src/` and `webview-ui/` support the VS Code extens
 
 ## Browser adapters
 
-The extension's browser tooling is in the TypeScript extension tree. Its adapter details and packaging constraints are documented alongside the extension sources; they are not part of the Rust CLI architecture described here.
+The extension's browser tooling lives in the TypeScript extension tree and defaults to vendor-neutral W3C WebDriver with optional adapters (`playwright`, `cdp`, `remote`) selected via `CHAMP_BROWSER_PROTOCOL`. Its adapter details and packaging constraints are documented in [`TOOLS_REFERENCE.md`](TOOLS_REFERENCE.md); they are not part of the Rust CLI architecture described here.
