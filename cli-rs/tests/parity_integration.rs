@@ -70,17 +70,15 @@ async fn streaming_retries_on_503_and_parallel_tools_plus_subagent_and_compactio
                         }
 
                         // Detect subagent request by its system prompt.
-                        let is_subagent = req_json["messages"]
-                            .as_array()
-                            .is_some_and(|arr| {
-                                arr.iter().any(|m| {
-                                    m["role"] == "system"
-                                        && m["content"]
-                                            .as_str()
-                                            .unwrap_or("")
-                                            .contains("focused Champ subagent")
-                                })
-                            });
+                        let is_subagent = req_json["messages"].as_array().is_some_and(|arr| {
+                            arr.iter().any(|m| {
+                                m["role"] == "system"
+                                    && m["content"]
+                                        .as_str()
+                                        .unwrap_or("")
+                                        .contains("focused Champ subagent")
+                            })
+                        });
                         if is_subagent {
                             let sse = concat!(
                                 "data: {\"choices\":[{\"delta\":{\"content\":\"Subagent \"}}]}\n\n",
@@ -95,29 +93,37 @@ async fn streaming_retries_on_503_and_parallel_tools_plus_subagent_and_compactio
                         }
 
                         // Step 1 (after retry): ask for two parallel read_file tool calls.
-                        let has_alpha_and_beta = req_json["messages"].as_array().is_some_and(|arr| {
-                            let has_a = arr.iter().any(|m| {
-                                m["role"] == "tool"
-                                    && m["content"].as_str().unwrap_or("").contains("ALPHA_CONTENT")
+                        let has_alpha_and_beta =
+                            req_json["messages"].as_array().is_some_and(|arr| {
+                                let has_a = arr.iter().any(|m| {
+                                    m["role"] == "tool"
+                                        && m["content"]
+                                            .as_str()
+                                            .unwrap_or("")
+                                            .contains("ALPHA_CONTENT")
+                                });
+                                let has_b = arr.iter().any(|m| {
+                                    m["role"] == "tool"
+                                        && m["content"]
+                                            .as_str()
+                                            .unwrap_or("")
+                                            .contains("BETA_CONTENT")
+                                });
+                                has_a && has_b
                             });
-                            let has_b = arr.iter().any(|m| {
-                                m["role"] == "tool"
-                                    && m["content"].as_str().unwrap_or("").contains("BETA_CONTENT")
-                            });
-                            has_a && has_b
-                        });
                         let has_any_tool_result = req_json["messages"]
                             .as_array()
                             .is_some_and(|arr| arr.iter().any(|m| m["role"] == "tool"));
-                        let has_subagent_result = req_json["messages"].as_array().is_some_and(|arr| {
-                            arr.iter().any(|m| {
-                                m["role"] == "tool"
-                                    && m["content"]
-                                        .as_str()
-                                        .unwrap_or("")
-                                        .contains("Subagent done.")
-                            })
-                        });
+                        let has_subagent_result =
+                            req_json["messages"].as_array().is_some_and(|arr| {
+                                arr.iter().any(|m| {
+                                    m["role"] == "tool"
+                                        && m["content"]
+                                            .as_str()
+                                            .unwrap_or("")
+                                            .contains("Subagent done.")
+                                })
+                            });
 
                         if !has_any_tool_result {
                             let payload = json!({
@@ -242,8 +248,10 @@ async fn streaming_retries_on_503_and_parallel_tools_plus_subagent_and_compactio
 
     // Verify manual compaction persists checkpoint and session replay picks it up.
     for i in 0..8 {
-        ctx.messages.push(json!({"role": "user", "content": format!("msg {i}")}));
-        ctx.messages.push(json!({"role": "assistant", "content": format!("ans {i}")}));
+        ctx.messages
+            .push(json!({"role": "user", "content": format!("msg {i}")}));
+        ctx.messages
+            .push(json!({"role": "assistant", "content": format!("ans {i}")}));
     }
     let report = compact_messages(&ep, &mut ctx.messages, Some(&ws), Some("sess-it"), true).await;
     assert!(report.compacted);
@@ -338,7 +346,10 @@ async fn mcp_client_connects_to_native_champ_mcp_serve_and_http_mock() {
         mgr
     };
     assert!(mgr.has_tool("mcp_mockhttp__ping"));
-    let out = mgr.call_tool("mcp_mockhttp__ping", &json!({})).await.unwrap();
+    let out = mgr
+        .call_tool("mcp_mockhttp__ping", &json!({}))
+        .await
+        .unwrap();
     assert_eq!(out, "pong-from-http-mcp");
 
     mgr.shutdown().await;
@@ -417,13 +428,19 @@ while True:
     drop(_env_guard);
     let _ = fs::remove_dir_all(&home);
     let diags = lsp
-        .execute_tool("wait_for_diagnostics", &json!({ "path": "main.rs", "timeoutMs": 1500, "stableMs": 150 }))
+        .execute_tool(
+            "wait_for_diagnostics",
+            &json!({ "path": "main.rs", "timeoutMs": 1500, "stableMs": 150 }),
+        )
         .await
         .unwrap();
     assert!(diags.contains("[warning] unused warning"));
 
     let def = lsp
-        .execute_tool("lsp_definition", &json!({ "path": "main.rs", "line": 1, "character": 3 }))
+        .execute_tool(
+            "lsp_definition",
+            &json!({ "path": "main.rs", "line": 1, "character": 3 }),
+        )
         .await
         .unwrap();
     assert!(def.contains("main.rs:1:0"));
@@ -624,7 +641,10 @@ async fn native_indexing_rebuild_and_semantic_search_with_explain_plus_agents_md
     let rebuild_out = champ_cli_rs::index_cmd::run_index_rebuild(&ws)
         .await
         .unwrap();
-    assert!(rebuild_out.contains("Indexed 3 file(s)"), "got: {rebuild_out}");
+    assert!(
+        rebuild_out.contains("Indexed 3 file(s)"),
+        "got: {rebuild_out}"
+    );
 
     let status_out = champ_cli_rs::index_cmd::run_index_status(&ws).unwrap();
     assert!(status_out.contains("Status: fresh"));

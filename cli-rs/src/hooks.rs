@@ -65,9 +65,13 @@ fn parse_hooks_file(path: &Path) -> Vec<HookDefinition> {
 
 pub fn load_hook_definitions(workspace: &Path) -> Vec<HookDefinition> {
     let mut hooks = Vec::new();
-    hooks.extend(parse_hooks_file(&champ_home().join(".champ").join("hooks.json")));
+    hooks.extend(parse_hooks_file(
+        &champ_home().join(".champ").join("hooks.json"),
+    ));
     if crate::security::is_workspace_trusted(workspace) {
-        hooks.extend(parse_hooks_file(&workspace.join(".champ").join("hooks.json")));
+        hooks.extend(parse_hooks_file(
+            &workspace.join(".champ").join("hooks.json"),
+        ));
         hooks.extend(crate::plugins::load_plugin_hooks(workspace));
     }
     hooks
@@ -110,10 +114,7 @@ fn parse_hook_stdout_json(stdout_bytes: &[u8]) -> HookRunResult {
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(str::to_string);
-    let updated_args = obj
-        .get("updatedArgs")
-        .filter(|v| v.is_object())
-        .cloned();
+    let updated_args = obj.get("updatedArgs").filter(|v| v.is_object()).cloned();
     HookRunResult {
         blocked,
         additional_context,
@@ -338,15 +339,30 @@ mod tests {
             ]}"#,
         )
         .unwrap();
-        let pre = run_tool_hooks(HookEvent::PreToolUse, "write_file", &json!({"path":"orig.txt"}), &ws).await;
+        let pre = run_tool_hooks(
+            HookEvent::PreToolUse,
+            "write_file",
+            &json!({"path":"orig.txt"}),
+            &ws,
+        )
+        .await;
         assert!(pre.blocked.is_none());
         assert_eq!(pre.updated_args.unwrap()["path"], "safe.txt");
         assert_eq!(pre.additional_context.as_deref(), Some("hook-pre"));
 
-        let post = run_tool_hooks_with_outcome(HookEvent::PostToolUse, "write_file", &json!({}), &ws, Some("done"), Some(true)).await;
+        let post = run_tool_hooks_with_outcome(
+            HookEvent::PostToolUse,
+            "write_file",
+            &json!({}),
+            &ws,
+            Some("done"),
+            Some(true),
+        )
+        .await;
         assert_eq!(post.additional_context.as_deref(), Some("hook-post"));
 
-        let prompt_res = run_lifecycle_hooks(HookEvent::UserPromptSubmit, Some("s1"), Some("hi"), &ws).await;
+        let prompt_res =
+            run_lifecycle_hooks(HookEvent::UserPromptSubmit, Some("s1"), Some("hi"), &ws).await;
         assert_eq!(prompt_res.additional_context.as_deref(), Some("prompt-ctx"));
 
         let stop_res = run_lifecycle_hooks(HookEvent::Stop, Some("s1"), None, &ws).await;

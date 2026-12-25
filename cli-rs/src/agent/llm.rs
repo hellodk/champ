@@ -10,9 +10,8 @@ use reqwest::{Client, StatusCode};
 use serde_json::{json, Value};
 
 pub use super::providers::{
-    detect_capabilities, list_configured_models, resolve_endpoint,
-    resolve_endpoint_with_overrides, switch_endpoint_model, LlmEndpoint, ModelCapabilities,
-    ProviderKind,
+    detect_capabilities, list_configured_models, resolve_endpoint, resolve_endpoint_with_overrides,
+    switch_endpoint_model, LlmEndpoint, ModelCapabilities, ProviderKind,
 };
 
 #[derive(Debug, Clone, Default)]
@@ -177,7 +176,10 @@ fn format_sse_error(ev: &Value, prefix: &str) -> Option<String> {
         .and_then(|v| v.as_str())
         .map(str::to_string)
         .unwrap_or_else(|| err.to_string());
-    Some(format!("{prefix}: {}", crate::security::scrub_secrets_in_text(&raw)))
+    Some(format!(
+        "{prefix}: {}",
+        crate::security::scrub_secrets_in_text(&raw)
+    ))
 }
 
 fn max_retries() -> u32 {
@@ -188,10 +190,7 @@ fn max_retries() -> u32 {
 }
 
 fn is_retryable_status(status: StatusCode) -> bool {
-    matches!(
-        status.as_u16(),
-        408 | 429 | 500 | 502 | 503 | 504 | 529
-    )
+    matches!(status.as_u16(), 408 | 429 | 500 | 502 | 503 | 504 | 529)
 }
 
 fn backoff_delay(attempt: u32, retry_after_header: Option<&str>) -> Duration {
@@ -208,11 +207,7 @@ fn backoff_delay(attempt: u32, retry_after_header: Option<&str>) -> Duration {
 }
 
 /// Legacy JSON-value chat helper (non-streaming OpenAI shape).
-pub async fn chat(
-    ep: &LlmEndpoint,
-    messages: &[Value],
-    tools: &[Value],
-) -> Result<Value, String> {
+pub async fn chat(ep: &LlmEndpoint, messages: &[Value], tools: &[Value]) -> Result<Value, String> {
     let resp = chat_stream(ep, messages, tools, None, None).await?;
     Ok(json!({
         "choices": [{
@@ -247,7 +242,9 @@ pub async fn chat_stream(
             .as_mut()
             .map(|f| &mut **f as &mut (dyn FnMut(&str) + Send));
         let outcome = match ep.kind {
-            ProviderKind::Anthropic => send_anthropic(&client, ep, messages, tools, cb, abort).await,
+            ProviderKind::Anthropic => {
+                send_anthropic(&client, ep, messages, tools, cb, abort).await
+            }
             ProviderKind::Gemini => send_gemini(&client, ep, messages, tools, cb, abort).await,
             _ => send_openai(&client, ep, messages, tools, cb, abort).await,
         };
@@ -1169,10 +1166,7 @@ pub fn build_gemini_request(ep: &LlmEndpoint, messages: &[Value], tools: &[Value
                 }
             }
             "tool" => {
-                let id = m
-                    .get("tool_call_id")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("");
+                let id = m.get("tool_call_id").and_then(|v| v.as_str()).unwrap_or("");
                 let name = call_names
                     .get(id)
                     .cloned()
@@ -1454,7 +1448,6 @@ pub fn parse_gemini_chunk(
     })
 }
 
-
 pub fn update_default_model(model: &str) -> Result<LlmEndpoint, String> {
     let mut reg = crate::config_cmd::read_providers_document()?;
     let assignments = reg
@@ -1510,7 +1503,11 @@ mod tests {
             base_url: "https://api.anthropic.com".into(),
             model: "claude-3-7-sonnet-latest".into(),
             api_key: Some("sk".into()),
-            capabilities: detect_capabilities(ProviderKind::Anthropic, "claude-3-7-sonnet-latest", None),
+            capabilities: detect_capabilities(
+                ProviderKind::Anthropic,
+                "claude-3-7-sonnet-latest",
+                None,
+            ),
         };
         let msgs = vec![
             json!({"role": "system", "content": "sys"}),
@@ -1647,7 +1644,9 @@ mod tests {
 
         // 3. Gemini: single systemInstruction without demoted notice, adjacent user turns coalesced.
         let gem = build_gemini_request(&ep, &malformed, &[]);
-        let gem_sys = gem["systemInstruction"]["parts"][0]["text"].as_str().unwrap();
+        let gem_sys = gem["systemInstruction"]["parts"][0]["text"]
+            .as_str()
+            .unwrap();
         assert!(!gem_sys.contains("Loop guard"));
         let gem_contents = gem["contents"].as_array().unwrap();
         assert_eq!(gem_contents.len(), 3);
@@ -1719,7 +1718,9 @@ mod tests {
         let msgs = vec![json!({"role": "user", "content": "scan"})];
 
         std::env::remove_var("CHAMP_NO_THINK");
-        assert!(build_openai_request(&ollama_ep, &msgs, &[], true).get("think").is_none());
+        assert!(build_openai_request(&ollama_ep, &msgs, &[], true)
+            .get("think")
+            .is_none());
         assert!(build_openai_request(&oai_ep, &msgs, &[], true)
             .get("chat_template_kwargs")
             .is_none());
@@ -1730,7 +1731,8 @@ mod tests {
             json!(false)
         );
         assert_eq!(
-            build_openai_request(&oai_ep, &msgs, &[], true)["chat_template_kwargs"]["enable_thinking"],
+            build_openai_request(&oai_ep, &msgs, &[], true)["chat_template_kwargs"]
+                ["enable_thinking"],
             json!(false)
         );
 

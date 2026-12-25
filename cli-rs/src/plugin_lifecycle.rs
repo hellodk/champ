@@ -104,7 +104,9 @@ pub fn verify_plugin_dir(plugin_dir: &Path, champ_version: &str) -> ChampResult<
         if !actual.eq_ignore_ascii_case(expected_hex.trim()) {
             return Err(ChampError::validation(
                 "checksums",
-                format!("checksum mismatch for '{rel_path}': expected {expected_hex}, got {actual}"),
+                format!(
+                    "checksum mismatch for '{rel_path}': expected {expected_hex}, got {actual}"
+                ),
             ));
         }
     }
@@ -153,7 +155,10 @@ pub fn install_or_upgrade_plugin(
 /// Remove an installed plugin safely after validating its name.
 pub fn remove_plugin(plugins_root: &Path, name: &str) -> ChampResult<bool> {
     if !is_valid_plugin_name(name) {
-        return Err(ChampError::validation("name", format!("invalid plugin name '{name}'")));
+        return Err(ChampError::validation(
+            "name",
+            format!("invalid plugin name '{name}'"),
+        ));
     }
     let dir: PathBuf = plugins_root.join(name);
     if !dir.exists() {
@@ -165,9 +170,13 @@ pub fn remove_plugin(plugins_root: &Path, name: &str) -> ChampResult<bool> {
 
 fn copy_dir_recursive(src: &Path, dst: &Path) -> ChampResult<()> {
     fs::create_dir_all(dst).map_err(|e| ChampError::io(format!("mkdir {}", dst.display()), e))?;
-    for entry in fs::read_dir(src).map_err(|e| ChampError::io(format!("readdir {}", src.display()), e))? {
+    for entry in
+        fs::read_dir(src).map_err(|e| ChampError::io(format!("readdir {}", src.display()), e))?
+    {
         let entry = entry.map_err(|e| ChampError::io("read dir entry", e))?;
-        let ty = entry.file_type().map_err(|e| ChampError::io("file_type", e))?;
+        let ty = entry
+            .file_type()
+            .map_err(|e| ChampError::io("file_type", e))?;
         if ty.is_symlink() {
             continue;
         }

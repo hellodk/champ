@@ -43,11 +43,7 @@ impl ToolPreview {
         }
     }
 
-    pub fn command(
-        command: impl Into<String>,
-        cwd: Option<String>,
-        category: &str,
-    ) -> Self {
+    pub fn command(command: impl Into<String>, cwd: Option<String>, category: &str) -> Self {
         let (isolation, network_restricted, warning) = if category == "shell" {
             shell_isolation_preview()
         } else {
@@ -149,16 +145,8 @@ fn shell_isolation_preview() -> (Option<String>, Option<bool>, Option<String>) {
         .ok()
         .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
     match super::jobs::probe_bwrap_isolation() {
-        Ok(ver) => (
-            Some(format!("os ({ver})")),
-            Some(!allow_net),
-            None,
-        ),
-        Err(reason) => (
-            Some("unavailable (fail-closed)".into()),
-            None,
-            Some(reason),
-        ),
+        Ok(ver) => (Some(format!("os ({ver})")), Some(!allow_net), None),
+        Err(reason) => (Some("unavailable (fail-closed)".into()), None, Some(reason)),
     }
 }
 
@@ -324,8 +312,12 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
         fs::write(dir.join("a.txt"), "old line\n").unwrap();
-        let pv = build_tool_preview(&dir, "write_file", &json!({"path": "a.txt", "content": "new line\n"}))
-            .unwrap();
+        let pv = build_tool_preview(
+            &dir,
+            "write_file",
+            &json!({"path": "a.txt", "content": "new line\n"}),
+        )
+        .unwrap();
         assert_eq!(pv.preview_type, "diff");
         assert!(pv.content.contains("-old line"));
         assert!(pv.content.contains("+new line"));

@@ -15,16 +15,9 @@ const DEFAULT_STAGNANT_READ_LIMIT: usize = 6;
 /// Why the loop guard fired, used to produce targeted recovery guidance.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum LoopGuardTrigger {
-    RepeatedFailure {
-        tool: String,
-        count: usize,
-    },
-    OscillationCycle {
-        tools: (String, String),
-    },
-    ReadOnlySpin {
-        consecutive_reads: usize,
-    },
+    RepeatedFailure { tool: String, count: usize },
+    OscillationCycle { tools: (String, String) },
+    ReadOnlySpin { consecutive_reads: usize },
 }
 
 impl LoopGuardTrigger {
@@ -241,7 +234,12 @@ mod tests {
         let mut guard = LoopGuard::new(3, 4);
         for i in 0..3 {
             assert!(guard
-                .record_call("read_file", &format!(r#"{{"path":"f{i}.rs"}}"#), true, false)
+                .record_call(
+                    "read_file",
+                    &format!(r#"{{"path":"f{i}.rs"}}"#),
+                    true,
+                    false
+                )
                 .is_none());
         }
         // A successful workspace mutation resets the spin counter.
@@ -250,7 +248,12 @@ mod tests {
             .is_none());
         for i in 10..13 {
             assert!(guard
-                .record_call("read_file", &format!(r#"{{"path":"f{i}.rs"}}"#), true, false)
+                .record_call(
+                    "read_file",
+                    &format!(r#"{{"path":"f{i}.rs"}}"#),
+                    true,
+                    false
+                )
                 .is_none());
         }
         let trigger = guard.record_call("read_file", r#"{"path":"f13.rs"}"#, true, false);

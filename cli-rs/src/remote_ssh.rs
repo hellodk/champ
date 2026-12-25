@@ -363,7 +363,9 @@ pub fn validate_remote_read_path(path: &str) -> Result<String, String> {
         return Err("remote path cannot start with '-'".into());
     }
     if trimmed.starts_with('~') {
-        return Err("remote path cannot use '~'; use an absolute path or workspace-relative path".into());
+        return Err(
+            "remote path cannot use '~'; use an absolute path or workspace-relative path".into(),
+        );
     }
     for segment in trimmed.split(['/', '\\']) {
         if segment == ".." {
@@ -409,7 +411,9 @@ pub fn is_safe_read_only_diagnostic_cmd(command: &str) -> bool {
             | "netstat" | "lsof" | "lsblk" | "lscpu" | "lsmod" | "env" | "printenv" | "ulimit" => {
                 true
             }
-            "tail" => !args.iter().any(|a| *a == "-f" || *a == "-F" || a.starts_with("--follow")),
+            "tail" => !args
+                .iter()
+                .any(|a| *a == "-f" || *a == "-F" || a.starts_with("--follow")),
             "mount" => args.is_empty(),
             "journalctl" => !args.iter().any(|a| {
                 *a == "-f"
@@ -435,12 +439,19 @@ pub fn is_safe_read_only_diagnostic_cmd(command: &str) -> bool {
                         | "cat"
                 )
             ),
-            "ip" => args.iter().any(|a| {
-                matches!(
-                    *a,
-                    "a" | "addr" | "address" | "r" | "route" | "l" | "link" | "n" | "neigh"
-                )
-            }) && !args.iter().any(|a| matches!(*a, "add" | "del" | "delete" | "set" | "flush" | "replace" | "change")),
+            "ip" => {
+                args.iter().any(|a| {
+                    matches!(
+                        *a,
+                        "a" | "addr" | "address" | "r" | "route" | "l" | "link" | "n" | "neigh"
+                    )
+                }) && !args.iter().any(|a| {
+                    matches!(
+                        *a,
+                        "add" | "del" | "delete" | "set" | "flush" | "replace" | "change"
+                    )
+                })
+            }
             "docker" => match args.first().copied() {
                 Some("ps" | "inspect" | "images" | "info" | "version") => true,
                 Some("logs") => !args.iter().any(|a| *a == "-f" || *a == "--follow"),
@@ -454,10 +465,14 @@ pub fn is_safe_read_only_diagnostic_cmd(command: &str) -> bool {
                 Some("logs") => !args.iter().any(|a| *a == "-f" || *a == "--follow"),
                 _ => false,
             },
-            "git" => matches!(
-                args.first().copied(),
-                Some("status" | "log" | "diff" | "show" | "branch" | "rev-parse" | "describe")
-            ) && !args.iter().any(|a| matches!(*a, "-D" | "-d" | "-m" | "-M" | "--delete")),
+            "git" => {
+                matches!(
+                    args.first().copied(),
+                    Some("status" | "log" | "diff" | "show" | "branch" | "rev-parse" | "describe")
+                ) && !args
+                    .iter()
+                    .any(|a| matches!(*a, "-D" | "-d" | "-m" | "-M" | "--delete"))
+            }
             "nginx" => args == ["-t"] || args == ["-T"] || args == ["-v"] || args == ["-V"],
             "apachectl" | "httpd" => args == ["-t"] || args == ["-S"] || args == ["-M"],
             "haproxy" => args.contains(&"-c"),
@@ -776,14 +791,17 @@ fn unmount_sshfs(mount_dir: &Path) {
 
 fn try_mount_sshfs(target: &SshTarget, sock: &Path) -> Result<PathBuf, String> {
     let mount_dir = build_mount_point_path(target);
-    std::fs::create_dir_all(&mount_dir)
-        .map_err(|e| format!("failed to create mount directory {}: {e}", mount_dir.display()))?;
+    std::fs::create_dir_all(&mount_dir).map_err(|e| {
+        format!(
+            "failed to create mount directory {}: {e}",
+            mount_dir.display()
+        )
+    })?;
 
     let remote_spec = format_sshfs_remote_spec(target);
     let sock_quoted = shell_quote_remote_path(&sock.to_string_lossy());
-    let ssh_cmd_opt = format!(
-        "ssh_command=ssh -S {sock_quoted} -o ControlMaster=no -o BatchMode=yes"
-    );
+    let ssh_cmd_opt =
+        format!("ssh_command=ssh -S {sock_quoted} -o ControlMaster=no -o BatchMode=yes");
 
     let mut cmd = Command::new("sshfs");
     cmd.arg(&remote_spec)
@@ -882,9 +900,7 @@ pub fn connect_ssh_workspace(
             .stdout(Stdio::piped());
     }
 
-    let output = cmd
-        .output()
-        .map_err(|e| format_spawn_error("ssh", &e))?;
+    let output = cmd.output().map_err(|e| format_spawn_error("ssh", &e))?;
     let latency_ms = start.elapsed().as_millis() as u64;
 
     if !output.status.success() {
@@ -1233,15 +1249,26 @@ pub fn write_remote_file(
         .wait_with_output()
         .map_err(|e| format!("ssh remote write failed: {e}"))?;
     if out.status.success() {
-        Ok(format!("Wrote {} ({} bytes) on {}", safe_rel, content.len(), target.display_uri))
+        Ok(format!(
+            "Wrote {} ({} bytes) on {}",
+            safe_rel,
+            content.len(),
+            target.display_uri
+        ))
     } else {
-        Err(format_ssh_failure(target, &String::from_utf8_lossy(&out.stderr)))
+        Err(format_ssh_failure(
+            target,
+            &String::from_utf8_lossy(&out.stderr),
+        ))
     }
 }
 
 pub fn list_remote_dir(target: &SshTarget, rel_path: &str) -> Result<String, String> {
     let safe_rel = validate_remote_read_path(rel_path)?;
-    exec_remote_command(target, &format!("ls -la -- {}", shell_quote_remote_path(&safe_rel)))
+    exec_remote_command(
+        target,
+        &format!("ls -la -- {}", shell_quote_remote_path(&safe_rel)),
+    )
 }
 
 pub fn remote_git_status(target: &SshTarget) -> Result<String, String> {
@@ -1304,7 +1331,10 @@ pub fn remote_edit_file(
 
 pub fn remote_delete_file(target: &SshTarget, rel_path: &str) -> Result<String, String> {
     let safe_rel = validate_remote_rel_path(rel_path)?;
-    exec_remote_command(target, &format!("rm -- {}", shell_quote_remote_path(&safe_rel)))?;
+    exec_remote_command(
+        target,
+        &format!("rm -- {}", shell_quote_remote_path(&safe_rel)),
+    )?;
     Ok(format!("Deleted {safe_rel} on {}", target.display_uri))
 }
 
@@ -1551,7 +1581,10 @@ mod tests {
         assert!(parse_ssh_workspace_spec("ssh://user@host:99999").is_err());
         assert!(validate_remote_rel_path("../etc/passwd").is_err());
         assert!(validate_remote_rel_path("/etc/passwd").is_err());
-        assert_eq!(validate_remote_rel_path("src/main.rs").unwrap(), "src/main.rs");
+        assert_eq!(
+            validate_remote_rel_path("src/main.rs").unwrap(),
+            "src/main.rs"
+        );
     }
 
     #[test]
@@ -1572,7 +1605,10 @@ mod tests {
             validate_remote_read_path("/var/log/nginx/error.log").unwrap(),
             "/var/log/nginx/error.log"
         );
-        assert_eq!(validate_remote_read_path("src/main.rs").unwrap(), "src/main.rs");
+        assert_eq!(
+            validate_remote_read_path("src/main.rs").unwrap(),
+            "src/main.rs"
+        );
         assert!(validate_remote_read_path("/var/log/../etc/shadow").is_err());
         assert!(validate_remote_read_path("-rf").is_err());
         assert!(validate_remote_read_path("~/secret").is_err());
@@ -1582,9 +1618,15 @@ mod tests {
     fn safe_read_only_diagnostic_cmd_allowlist() {
         assert!(is_safe_read_only_diagnostic_cmd("df -h"));
         assert!(is_safe_read_only_diagnostic_cmd("systemctl status nginx"));
-        assert!(is_safe_read_only_diagnostic_cmd("journalctl -u nginx -n 50 | grep -i error"));
-        assert!(is_safe_read_only_diagnostic_cmd("ps aux | grep nginx | head -n 20"));
-        assert!(is_safe_read_only_diagnostic_cmd("docker logs --tail 100 web"));
+        assert!(is_safe_read_only_diagnostic_cmd(
+            "journalctl -u nginx -n 50 | grep -i error"
+        ));
+        assert!(is_safe_read_only_diagnostic_cmd(
+            "ps aux | grep nginx | head -n 20"
+        ));
+        assert!(is_safe_read_only_diagnostic_cmd(
+            "docker logs --tail 100 web"
+        ));
         assert!(!is_safe_read_only_diagnostic_cmd("tail -f /var/log/syslog"));
         assert!(!is_safe_read_only_diagnostic_cmd("journalctl -f"));
         assert!(!is_safe_read_only_diagnostic_cmd("systemctl restart nginx"));

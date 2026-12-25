@@ -117,7 +117,12 @@ pub fn parse_oauth_callback_query(query: &str, expected_state: &str) -> ChampRes
     }
 
     if let Some(err) = error {
-        return Err(ChampError::provider("oauth", format!("authorization denied: {err}"), false, None));
+        return Err(ChampError::provider(
+            "oauth",
+            format!("authorization denied: {err}"),
+            false,
+            None,
+        ));
     }
     if state.as_deref() != Some(expected_state) {
         return Err(ChampError::validation("state", "OAuth CSRF state mismatch"));

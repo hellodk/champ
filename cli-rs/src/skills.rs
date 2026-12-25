@@ -162,7 +162,9 @@ fn parse_frontmatter(
     }
     let yaml_text = yaml_lines.join("\n");
     let mut map = std::collections::BTreeMap::new();
-    if let Ok(serde_yaml::Value::Mapping(ym)) = serde_yaml::from_str::<serde_yaml::Value>(&yaml_text) {
+    if let Ok(serde_yaml::Value::Mapping(ym)) =
+        serde_yaml::from_str::<serde_yaml::Value>(&yaml_text)
+    {
         for (k, v) in ym {
             let Some(ks) = k.as_str() else {
                 continue;
@@ -535,7 +537,9 @@ mod tests {
 
     #[test]
     fn loads_workspace_skill_and_overrides_builtin() {
-        let _guard = crate::security::TEST_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _guard = crate::security::TEST_ENV_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         let ws = tmp("ws");
         let dir = ws.join(".champ/skills");
         write_skill(
@@ -545,7 +549,11 @@ mod tests {
         );
         std::env::remove_var("CHAMP_TRUST_WORKSPACE");
         let untrusted = load_cli_skills(&ws, false, Some(ws.join("home").as_path()));
-        let untrusted_explain = untrusted.skills.iter().find(|s| s.name == "explain").unwrap();
+        let untrusted_explain = untrusted
+            .skills
+            .iter()
+            .find(|s| s.name == "explain")
+            .unwrap();
         assert_eq!(untrusted_explain.source, "built-in");
 
         std::env::set_var("CHAMP_TRUST_WORKSPACE", "1");
@@ -576,7 +584,9 @@ mod tests {
 
     #[test]
     fn invalid_skill_reports_problem_but_keeps_others() {
-        let _guard = crate::security::TEST_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _guard = crate::security::TEST_ENV_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         let ws = tmp("invalid");
         let dir = ws.join(".champ/skills");
         write_skill(&dir, "bad.md", "---\nname: bad\n---\n\nBody\n"); // missing description
@@ -598,7 +608,9 @@ mod tests {
 
     #[test]
     fn reserved_name_shadowing_warning() {
-        let _guard = crate::security::TEST_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _guard = crate::security::TEST_ENV_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         let ws = tmp("reserved");
         let dir = ws.join(".champ/skills");
         write_skill(
@@ -645,7 +657,9 @@ mod tests {
 
     #[test]
     fn multiline_allowed_tools_frontmatter_is_accepted() {
-        let _guard = crate::security::TEST_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _guard = crate::security::TEST_ENV_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         let ws = tmp("multiline");
         let dir = ws.join(".champ/skills");
         write_skill(

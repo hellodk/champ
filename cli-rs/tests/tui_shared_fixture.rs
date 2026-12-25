@@ -130,7 +130,10 @@ fn worker_event_from_value(v: &Value) -> WorkerEvent {
             summary: v["summary"].as_str().unwrap_or("").to_string(),
         },
         "approval_request" => {
-            let args = v.get("args").cloned().unwrap_or_else(|| Value::Object(Default::default()));
+            let args = v
+                .get("args")
+                .cloned()
+                .unwrap_or_else(|| Value::Object(Default::default()));
             let preview: Option<ToolPreview> = v
                 .get("preview")
                 .and_then(|p| serde_json::from_value(p.clone()).ok());
@@ -265,11 +268,7 @@ fn tool_family_labels_match_shared_fixture() {
         let expected = row["ratatuiFamily"].as_str().expect("ratatuiFamily");
         use champ_cli_rs::tui::tool_cards::{family_label, tool_family};
         let family = tool_family(name);
-        assert_eq!(
-            family_label(family),
-            expected,
-            "tool {name}"
-        );
+        assert_eq!(family_label(family), expected, "tool {name}");
     }
 }
 
@@ -280,7 +279,9 @@ async fn replays_all_worker_fixtures_on_ratatui() {
         .expect("fixtures dir")
         .filter_map(|e| e.ok())
         .map(|e| e.file_name())
-        .filter(|n| n.to_string_lossy().starts_with("worker-") && n.to_string_lossy().ends_with(".json"))
+        .filter(|n| {
+            n.to_string_lossy().starts_with("worker-") && n.to_string_lossy().ends_with(".json")
+        })
         .collect();
     names.sort();
     assert!(names.len() >= 4, "expected worker-*.json fixtures");
@@ -296,7 +297,9 @@ async fn all_worker_fixtures_survive_wverify_terminal_matrix() {
         .expect("fixtures dir")
         .filter_map(|e| e.ok())
         .map(|e| e.file_name())
-        .filter(|n| n.to_string_lossy().starts_with("worker-") && n.to_string_lossy().ends_with(".json"))
+        .filter(|n| {
+            n.to_string_lossy().starts_with("worker-") && n.to_string_lossy().ends_with(".json")
+        })
         .collect();
     names.sort();
     assert!(names.len() >= 5, "expected worker-*.json fixtures");

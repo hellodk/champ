@@ -49,9 +49,7 @@ pub fn loop_guard_hard_stop_after() -> u32 {
 }
 
 pub fn synthesize_budget_exhausted_answer(detail: &str) -> String {
-    format!(
-        "Turn stopped before the model could finish.\n\n{detail}\n\nStatus: budget exhausted"
-    )
+    format!("Turn stopped before the model could finish.\n\n{detail}\n\nStatus: budget exhausted")
 }
 
 #[cfg(test)]

@@ -24,7 +24,12 @@ pub struct AuditBundle {
     pub bundle_sha256: String,
 }
 
-fn compute_bundle_digest(schema_version: u32, chain_status: &str, verified_entries: usize, raw_jsonl: &str) -> String {
+fn compute_bundle_digest(
+    schema_version: u32,
+    chain_status: &str,
+    verified_entries: usize,
+    raw_jsonl: &str,
+) -> String {
     let mut hasher = Sha256::new();
     hasher.update(schema_version.to_le_bytes());
     hasher.update(b"|");
@@ -167,7 +172,11 @@ pub fn run_audit_cli(workspace: &Path, argv: &[String]) -> (i32, String, String)
                 format!("Audit hash chain: {VERIFIED_CHAIN_STATUS} ({count} verified entries)\n"),
                 String::new(),
             ),
-            Err(reason) => (3, String::new(), format!("Audit hash chain invalid: {reason}\n")),
+            Err(reason) => (
+                3,
+                String::new(),
+                format!("Audit hash chain invalid: {reason}\n"),
+            ),
         },
         "export" => match export_audit_bundle(workspace) {
             Ok(bundle) => {
@@ -182,7 +191,11 @@ pub fn run_audit_cli(workspace: &Path, argv: &[String]) -> (i32, String, String)
                             ),
                             String::new(),
                         ),
-                        Err(e) => (1, String::new(), format!("failed to write {out_file}: {e}\n")),
+                        Err(e) => (
+                            1,
+                            String::new(),
+                            format!("failed to write {out_file}: {e}\n"),
+                        ),
                     }
                 } else {
                     (0, json, String::new())
@@ -192,7 +205,11 @@ pub fn run_audit_cli(workspace: &Path, argv: &[String]) -> (i32, String, String)
         },
         "verify" => {
             let Some(path) = argv.get(2) else {
-                return (2, String::new(), "usage: champ audit verify <bundle.json>\n".into());
+                return (
+                    2,
+                    String::new(),
+                    "usage: champ audit verify <bundle.json>\n".into(),
+                );
             };
             let raw = match fs::read_to_string(path) {
                 Ok(s) => s,
@@ -244,7 +261,10 @@ mod tests {
             fs::create_dir_all(&path).unwrap();
             let original_home = std::env::var_os("HOME");
             std::env::set_var("HOME", &path);
-            Self { path, original_home }
+            Self {
+                path,
+                original_home,
+            }
         }
     }
 
@@ -297,7 +317,11 @@ mod tests {
         let ws = home.path.join(".champ").join("mounts").join(&mount_id);
         fs::create_dir_all(&ws).unwrap();
 
-        let expected_state = home.path.join(".champ").join("remote-state").join(&mount_id);
+        let expected_state = home
+            .path
+            .join(".champ")
+            .join("remote-state")
+            .join(&mount_id);
         let effective_state = crate::remote_ssh::effective_local_state_dir(&ws);
         assert_eq!(effective_state, expected_state);
 

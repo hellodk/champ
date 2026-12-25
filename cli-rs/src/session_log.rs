@@ -138,9 +138,12 @@ fn checkpoints_file(workspace: &Path, session_id: &str) -> Result<std::path::Pat
 }
 
 pub(crate) fn ensure_checkpoint_path_under_root(root: &Path, path: &Path) -> Result<(), String> {
-    let rel = path
-        .strip_prefix(root)
-        .map_err(|_| format!("checkpoint path escapes state directory: {}", path.display()))?;
+    let rel = path.strip_prefix(root).map_err(|_| {
+        format!(
+            "checkpoint path escapes state directory: {}",
+            path.display()
+        )
+    })?;
     let mut current = root.to_path_buf();
     for component in rel.components() {
         current.push(component);
@@ -199,8 +202,8 @@ pub fn create_file_checkpoint(
         };
         let existed = abs.exists();
         let (before_content, before_content_b64) = if existed {
-            let bytes = std::fs::read(&abs)
-                .map_err(|e| format!("failed to snapshot {}: {e}", rel))?;
+            let bytes =
+                std::fs::read(&abs).map_err(|e| format!("failed to snapshot {}: {e}", rel))?;
             match String::from_utf8(bytes) {
                 Ok(text) => (Some(text), None),
                 Err(err) => (None, Some(encode_base64(&err.into_bytes()))),
@@ -276,9 +279,7 @@ pub fn restore_file_checkpoint(
             if let Some(b64) = &entry.before_content_b64 {
                 let bytes = decode_base64(b64)
                     .map_err(|e| format!("corrupt binary snapshot for {}: {e}", entry.path))?;
-                crate::security::write_atomic_secure_bytes_under(
-                    &ws_canon, &abs, &bytes, false,
-                )?;
+                crate::security::write_atomic_secure_bytes_under(&ws_canon, &abs, &bytes, false)?;
                 restored.push(entry.path.clone());
             } else if let Some(content) = &entry.before_content {
                 crate::security::write_atomic_secure_bytes_under(
@@ -428,10 +429,7 @@ fn decode_base64(input: &str) -> Result<Vec<u8>, String> {
             _ => Err(format!("invalid base64 byte: {}", b as char)),
         }
     }
-    let bytes: Vec<u8> = input
-        .bytes()
-        .filter(|b| !b.is_ascii_whitespace())
-        .collect();
+    let bytes: Vec<u8> = input.bytes().filter(|b| !b.is_ascii_whitespace()).collect();
     if !bytes.len().is_multiple_of(4) {
         return Err("invalid base64 length".into());
     }
@@ -527,12 +525,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&ws);
         std::fs::create_dir_all(&ws).unwrap();
         std::fs::write(ws.join("a.txt"), "before").unwrap();
-        let cp = create_file_checkpoint(
-            &ws,
-            "s-cp",
-            &["a.txt".into(), "new.txt".into()],
-        )
-        .unwrap();
+        let cp = create_file_checkpoint(&ws, "s-cp", &["a.txt".into(), "new.txt".into()]).unwrap();
         std::fs::write(ws.join("a.txt"), "after").unwrap();
         std::fs::write(ws.join("new.txt"), "created").unwrap();
         record_post_checkpoint_hashes(&ws, "s-cp", &cp).unwrap();
@@ -554,7 +547,9 @@ mod tests {
         let ws = std::env::temp_dir().join(format!("champ-cp-bin-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&ws);
         std::fs::create_dir_all(&ws).unwrap();
-        let orig_bytes: Vec<u8> = vec![0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0xff, 0x00, 0xfe];
+        let orig_bytes: Vec<u8> = vec![
+            0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0xff, 0x00, 0xfe,
+        ];
         std::fs::write(ws.join("img.bin"), &orig_bytes).unwrap();
         let cp = create_file_checkpoint(&ws, "s-bin", &["img.bin".into()]).unwrap();
         std::fs::write(ws.join("img.bin"), b"corrupted").unwrap();
@@ -583,7 +578,10 @@ mod tests {
         let cp_id = create_file_checkpoint(&mount, "s-sshfs", &["a.txt".into()]).unwrap();
         let state_store =
             home.join(".champ/remote-state/remote-session/.champ/checkpoints/s-sshfs.json");
-        assert!(state_store.is_file(), "checkpoint manifest must be in local state");
+        assert!(
+            state_store.is_file(),
+            "checkpoint manifest must be in local state"
+        );
         assert!(
             !mount.join(".champ/checkpoints/s-sshfs.json").exists(),
             "checkpoint manifest must not be written into the mounted workspace"
@@ -592,7 +590,10 @@ mod tests {
         std::fs::write(mount.join("a.txt"), "after").unwrap();
         record_post_checkpoint_hashes(&mount, "s-sshfs", &cp_id).unwrap();
         restore_file_checkpoint(&mount, "s-sshfs", Some(&cp_id)).unwrap();
-        assert_eq!(std::fs::read_to_string(mount.join("a.txt")).unwrap(), "before");
+        assert_eq!(
+            std::fs::read_to_string(mount.join("a.txt")).unwrap(),
+            "before"
+        );
         drop(_home_guard);
         let _ = std::fs::remove_dir_all(&home);
     }

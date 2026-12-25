@@ -94,7 +94,12 @@ impl EmbeddingBackend for HttpEmbeddingBackend {
                     .get("embedding")
                     .and_then(|e| e.as_array())
                     .ok_or_else(|| {
-                        ChampError::provider("embeddings", "item missing embedding vector", false, None)
+                        ChampError::provider(
+                            "embeddings",
+                            "item missing embedding vector",
+                            false,
+                            None,
+                        )
                     })?
                     .iter()
                     .filter_map(|n| n.as_f64().map(|f| f as f32))
@@ -351,7 +356,10 @@ mod tests {
         )
         .unwrap();
 
-        let chunks = chunk_source_file("src/auth.rs", &fs::read_to_string(ws.join("src/auth.rs")).unwrap());
+        let chunks = chunk_source_file(
+            "src/auth.rs",
+            &fs::read_to_string(ws.join("src/auth.rs")).unwrap(),
+        );
         assert_eq!(chunks.len(), 1);
         assert_eq!(chunks[0].symbol_name.as_deref(), Some("verify_token"));
 

@@ -31,20 +31,20 @@ struct VectorHeader {
 
 #[derive(Debug, Deserialize)]
 struct VectorChunkMeta {
-  #[serde(rename = "k")]
-  _key: String,
-  #[serde(rename = "filePath")]
-  file_path: String,
-  #[serde(rename = "chunkText")]
-  chunk_text: String,
-  #[serde(rename = "startLine")]
-  start_line: u32,
-  #[serde(rename = "endLine")]
-  end_line: u32,
-  #[serde(rename = "symbolName")]
-  symbol_name: Option<String>,
-  #[serde(rename = "chunkType")]
-  chunk_type: String,
+    #[serde(rename = "k")]
+    _key: String,
+    #[serde(rename = "filePath")]
+    file_path: String,
+    #[serde(rename = "chunkText")]
+    chunk_text: String,
+    #[serde(rename = "startLine")]
+    start_line: u32,
+    #[serde(rename = "endLine")]
+    end_line: u32,
+    #[serde(rename = "symbolName")]
+    symbol_name: Option<String>,
+    #[serde(rename = "chunkType")]
+    chunk_type: String,
 }
 
 #[derive(Debug, Clone)]
@@ -59,7 +59,10 @@ pub(crate) fn load_vector_index(path: &Path) -> Result<Vec<VectorChunk>, String>
 
 pub(crate) fn load_vector_index_with_meta(path: &Path) -> Result<LoadedVectorIndex, String> {
     let raw = fs::read(path).map_err(|e| format!("read index: {e}"))?;
-    let nl = raw.iter().position(|&b| b == b'\n').ok_or("invalid index: no header")?;
+    let nl = raw
+        .iter()
+        .position(|&b| b == b'\n')
+        .ok_or("invalid index: no header")?;
     let meta: VectorHeader =
         serde_json::from_slice(&raw[..nl]).map_err(|e| format!("index header: {e}"))?;
     if meta.version != 1 || meta.count as usize != meta.chunks.len() || meta.dim == 0 {
@@ -179,7 +182,9 @@ fn keyword_hits(workspace: &Path, query: &str, top_k: usize) -> Vec<(String, u32
         walkdir::WalkDir::new(workspace)
             .max_depth(8)
             .into_iter()
-            .filter_entry(|e| !e.file_type().is_dir() || !should_skip_keyword_dir(e.path(), workspace))
+            .filter_entry(|e| {
+                !e.file_type().is_dir() || !should_skip_keyword_dir(e.path(), workspace)
+            })
             .filter_map(|e| e.ok())
             .filter(|e| e.file_type().is_file() && !should_skip_keyword_file(e.path(), workspace))
             .map(|e| e.path().to_path_buf())
@@ -219,7 +224,11 @@ fn keyword_hits(workspace: &Path, query: &str, top_k: usize) -> Vec<(String, u32
     hits
 }
 
-pub async fn codebase_search(workspace: &Path, query: &str, top_k: usize) -> Result<String, String> {
+pub async fn codebase_search(
+    workspace: &Path,
+    query: &str,
+    top_k: usize,
+) -> Result<String, String> {
     codebase_search_with_explain(workspace, query, top_k, false).await
 }
 
@@ -273,11 +282,8 @@ pub async fn codebase_search_with_explain(
                             semantic_used = true;
                             for c in loaded.chunks {
                                 let sim = cosine_similarity(&query_emb, &c.embedding);
-                                let sym_lower = c
-                                    .symbol_name
-                                    .as_deref()
-                                    .unwrap_or("")
-                                    .to_ascii_lowercase();
+                                let sym_lower =
+                                    c.symbol_name.as_deref().unwrap_or("").to_ascii_lowercase();
                                 let path_lower = c.file_path.to_ascii_lowercase();
                                 let sym_boost = if !sym_lower.is_empty()
                                     && q_terms.iter().any(|t| sym_lower.contains(t))
@@ -385,7 +391,10 @@ pub async fn codebase_search_with_explain(
     Ok(lines.join("\n"))
 }
 
-pub async fn embed_texts(ep: &EmbeddingEndpoint, inputs: &[String]) -> Result<Vec<Vec<f32>>, String> {
+pub async fn embed_texts(
+    ep: &EmbeddingEndpoint,
+    inputs: &[String],
+) -> Result<Vec<Vec<f32>>, String> {
     if inputs.is_empty() {
         return Ok(Vec::new());
     }
@@ -558,7 +567,11 @@ mod tests {
         fs::write(dir.join("alpha.rs"), "fn authenticate_user() {}\n").unwrap();
         fs::write(dir.join(".git/config"), "authenticate_user\n").unwrap();
         fs::write(dir.join("node_modules/pkg/index.js"), "authenticate_user\n").unwrap();
-        fs::write(dir.join(".worktrees/wt1/dup.rs"), "fn authenticate_user() {}\n").unwrap();
+        fs::write(
+            dir.join(".worktrees/wt1/dup.rs"),
+            "fn authenticate_user() {}\n",
+        )
+        .unwrap();
         fs::write(dir.join(".champ/state.json"), "authenticate_user\n").unwrap();
         fs::write(dir.join(".champ/sessions/s1.jsonl"), "authenticate_user\n").unwrap();
         let hits = keyword_hits(&dir, "authenticate", 10);

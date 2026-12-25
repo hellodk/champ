@@ -173,7 +173,12 @@ impl ModelCatalogue {
             .models
             .iter()
             .enumerate()
-            .map(|(i, m)| ((m.provider.to_ascii_lowercase(), m.id.to_ascii_lowercase()), i))
+            .map(|(i, m)| {
+                (
+                    (m.provider.to_ascii_lowercase(), m.id.to_ascii_lowercase()),
+                    i,
+                )
+            })
             .collect();
 
         let mut merged = 0usize;

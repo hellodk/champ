@@ -189,7 +189,9 @@ impl TranscriptNormalizationReport {
 /// 2. Any `role: "system"` message appearing after the first non-system message is
 ///    demoted in-place to a labeled `role: "user"` runtime notice rather than being
 ///    elevated to system-prompt authority.
-pub fn normalize_transcript_messages(messages: &[Value]) -> (Vec<Value>, TranscriptNormalizationReport) {
+pub fn normalize_transcript_messages(
+    messages: &[Value],
+) -> (Vec<Value>, TranscriptNormalizationReport) {
     let mut report = TranscriptNormalizationReport::default();
     let mut leading_system_parts: Vec<String> = Vec::new();
     let mut leading_system_count = 0usize;

@@ -104,9 +104,7 @@ pub fn pulsing_running_dot(tick: usize, active_color: Color, muted_color: Color)
             let style = if no_color {
                 Style::default().add_modifier(Modifier::DIM)
             } else {
-                Style::default()
-                    .fg(muted_color)
-                    .add_modifier(Modifier::DIM)
+                Style::default().fg(muted_color).add_modifier(Modifier::DIM)
             };
             Span::styled("○", style)
         }
@@ -217,11 +215,15 @@ mod tests {
         assert_eq!(thinking_status_label(0, "Thinking"), "… Thinking");
         assert_eq!(tool_execution_indicator(0), tool_execution_indicator(4));
         assert_eq!(
-            pulsing_running_dot(0, Color::Green, Color::Gray).content.as_ref(),
+            pulsing_running_dot(0, Color::Green, Color::Gray)
+                .content
+                .as_ref(),
             "●"
         );
         assert_eq!(
-            pulsing_running_dot(6, Color::Green, Color::Gray).content.as_ref(),
+            pulsing_running_dot(6, Color::Green, Color::Gray)
+                .content
+                .as_ref(),
             "●"
         );
         let target = Rect::new(4, 2, 80, 24);

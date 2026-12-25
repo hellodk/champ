@@ -81,7 +81,11 @@ async fn wrapped_transcript_scroll_and_empty_line_prefixes() {
         Line::raw(""),
     ];
     let wrapped = wrapped_line_count(&lines, 40);
-    assert!(wrapped > lines.len(), "expected wrapped rows ({wrapped}) > logical lines ({})", lines.len());
+    assert!(
+        wrapped > lines.len(),
+        "expected wrapped rows ({wrapped}) > logical lines ({})",
+        lines.len()
+    );
 
     let mut term = Terminal::new(TestBackend::new(44, 14)).unwrap();
     term.draw(|f| draw_ui(f, &mut st)).unwrap();
@@ -120,7 +124,10 @@ async fn slash_finished_does_not_clear_busy_and_mutating_slash_blocked_when_busy
         mode_label: "supervised".into(),
         route_label: String::new(),
     });
-    assert!(st.busy, "SlashFinished must never clear active turn busy flag");
+    assert!(
+        st.busy,
+        "SlashFinished must never clear active turn busy flag"
+    );
     assert_eq!(st.streaming_buf, "partial ");
 
     for cmd in [
@@ -237,7 +244,12 @@ fn repl_prompt_helpers_handle_approval_and_ask_user() {
 
     let opts = vec!["optA".into(), "optB".into()];
     assert_eq!(
-        repl_prompt_ask_user("Pick?", &opts, &mut Cursor::new(b"custom\n".as_slice()), &mut out),
+        repl_prompt_ask_user(
+            "Pick?",
+            &opts,
+            &mut Cursor::new(b"custom\n".as_slice()),
+            &mut out
+        ),
         Some("custom".into())
     );
     assert_eq!(
@@ -264,7 +276,11 @@ async fn scrollable_modals_and_searchable_model_picker() {
     st.model_infos = (0..30)
         .map(|i| ModelChoiceInfo {
             display: format!("ollama · model-{i:02}"),
-            provider: if i == 25 { "anthropic".into() } else { "ollama".into() },
+            provider: if i == 25 {
+                "anthropic".into()
+            } else {
+                "ollama".into()
+            },
             model: if i == 0 {
                 "llama3.2".into()
             } else {
@@ -316,15 +332,16 @@ async fn scrollable_modals_and_searchable_model_picker() {
     }
     term.draw(|f| draw_ui(f, &mut st)).unwrap();
     let filtered_buf = buffer_text(&term);
-    assert!(filtered_buf.contains("Anthropic Cloud"), "buf={filtered_buf}");
+    assert!(
+        filtered_buf.contains("Anthropic Cloud"),
+        "buf={filtered_buf}"
+    );
     assert!(filtered_buf.contains("model-25"), "buf={filtered_buf}");
     assert!(!filtered_buf.contains("model-01"), "buf={filtered_buf}");
 
     st.handle_key(KeyEvent::from(KeyCode::Enter), &tx, &abort);
     assert_eq!(st.modal, OverlayModal::None);
-    assert!(
-        matches!(rx.try_recv().unwrap(), WorkerCmd::Slash(s) if s == "/model ep-25/model-25")
-    );
+    assert!(matches!(rx.try_recv().unwrap(), WorkerCmd::Slash(s) if s == "/model ep-25/model-25"));
 
     // Fallback when detail_id is empty -> provider/model
     st.model_infos.push(ModelChoiceInfo {
@@ -341,9 +358,7 @@ async fn scrollable_modals_and_searchable_model_picker() {
         filter: "gpt-4o".into(),
     };
     st.handle_key(KeyEvent::from(KeyCode::Enter), &tx, &abort);
-    assert!(
-        matches!(rx.try_recv().unwrap(), WorkerCmd::Slash(s) if s == "/model openai/gpt-4o")
-    );
+    assert!(matches!(rx.try_recv().unwrap(), WorkerCmd::Slash(s) if s == "/model openai/gpt-4o"));
 
     // Sessions modal scrolls to item 25 in small viewport
     st.modal = OverlayModal::Sessions { cursor: 0 };
@@ -425,7 +440,10 @@ async fn live_lsp_mcp_sync_and_unshadowed_slash_commands() {
     // F4 opens Integrations modal with per-server rows and triggers SyncIntegrations
     st.handle_key(KeyEvent::from(KeyCode::F(4)), &tx, &abort);
     assert_eq!(st.modal, OverlayModal::Integrations);
-    assert!(matches!(rx.try_recv().unwrap(), WorkerCmd::SyncIntegrations));
+    assert!(matches!(
+        rx.try_recv().unwrap(),
+        WorkerCmd::SyncIntegrations
+    ));
 
     let mut term = Terminal::new(TestBackend::new(100, 30)).unwrap();
     term.draw(|f| draw_ui(f, &mut st)).unwrap();
@@ -576,7 +594,10 @@ async fn multiline_history_paste_question_autocomplete_and_allowlist_separation(
     let mut term = Terminal::new(TestBackend::new(100, 30)).unwrap();
     term.draw(|f| draw_ui(f, &mut st)).unwrap();
     let q_buf = buffer_text(&term);
-    assert!(q_buf.contains("Question from Agent"), "Question modal must render above expanded_tool");
+    assert!(
+        q_buf.contains("Question from Agent"),
+        "Question modal must render above expanded_tool"
+    );
 
     st.handle_key(KeyEvent::from(KeyCode::Char('p')), &tx, &abort);
     st.handle_key(KeyEvent::from(KeyCode::Char('r')), &tx, &abort);
@@ -585,7 +606,11 @@ async fn multiline_history_paste_question_autocomplete_and_allowlist_separation(
     term.draw(|f| draw_ui(f, &mut st)).unwrap();
     let q_cur = term.get_cursor_position().unwrap();
     // Cursor must be positioned inside the centered Question popup (well above the bottom prompt bar at y=27..29)
-    assert!(q_cur.y < 25, "cursor must be inside Question modal, got y={}", q_cur.y);
+    assert!(
+        q_cur.y < 25,
+        "cursor must be inside Question modal, got y={}",
+        q_cur.y
+    );
     assert_eq!(st.input, "keep my draft");
     st.handle_key(KeyEvent::from(KeyCode::Enter), &tx, &abort);
     assert_eq!(qrx.recv().unwrap().as_deref(), Some("prod"));
@@ -600,7 +625,10 @@ async fn multiline_history_paste_question_autocomplete_and_allowlist_separation(
     });
     term.draw(|f| draw_ui(f, &mut st)).unwrap();
     let app_buf = buffer_text(&term);
-    assert!(app_buf.contains("Approval Required"), "Approval modal must render above expanded_tool");
+    assert!(
+        app_buf.contains("Approval Required"),
+        "Approval modal must render above expanded_tool"
+    );
 
     st.handle_key(KeyEvent::from(KeyCode::Char('a')), &tx, &abort);
     let _ = rx.try_recv().unwrap(); // /allow-session write_file
@@ -661,10 +689,24 @@ async fn windows_key_release_ignored_utf8_cursor_and_jobs_scroll() {
 
     // Jobs modal viewport scrolling keeps selected cursor inside visible rows.
     for i in 0..24 {
-        let _ = champ_cli_rs::agent::jobs::JobManager::global()
+        let job = champ_cli_rs::agent::jobs::JobManager::global()
             .start(&ws, &format!("echo jobtag-{i:02}"))
             .await
             .unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            loop {
+                let completed = champ_cli_rs::agent::jobs::JobManager::global()
+                    .list(Some(&ws))
+                    .iter()
+                    .any(|row| row.id == job.id && row.status != "running");
+                if completed {
+                    break;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("background job should finish before starting the next one");
     }
     let rows = champ_cli_rs::agent::jobs::JobManager::global().list(Some(&ws));
     assert!(rows.len() >= 24);
@@ -675,15 +717,10 @@ async fn windows_key_release_ignored_utf8_cursor_and_jobs_scroll() {
     let mut term = Terminal::new(TestBackend::new(90, 20)).unwrap();
     term.draw(|f| draw_ui(f, &mut st)).unwrap();
     let buf = buffer_text(&term);
-    let expected_tag = rows[20]
-        .command
-        .split_whitespace()
-        .last()
-        .unwrap_or("jobtag-");
+    let expected_job_id = &rows[20].id;
     assert!(
-        buf.contains(expected_tag),
-        "expected scrolled row ({}) in viewport, got:\n{buf}",
-        rows[20].command
+        buf.contains(expected_job_id),
+        "expected scrolled row ({expected_job_id}) in viewport, got:\n{buf}"
     );
     let _ = champ_cli_rs::agent::jobs::JobManager::global().kill_workspace(&ws);
 
@@ -833,7 +870,10 @@ async fn prompt_queue_dispatches_fifo_and_respects_cancel_and_clear() {
     st.cursor_pos = st.input.len();
     st.handle_key(KeyEvent::from(KeyCode::Enter), &tx, &abort);
     assert_eq!(st.queued_prompts.len(), 2);
-    assert!(rx.try_recv().is_err(), "queued prompts must not dispatch while busy");
+    assert!(
+        rx.try_recv().is_err(),
+        "queued prompts must not dispatch while busy"
+    );
 
     // Cockpit renders queued badge
     let mut term = Terminal::new(TestBackend::new(110, 30)).unwrap();
@@ -953,17 +993,18 @@ async fn modal_mouse_scroll_and_row_click_and_copy_mouse_commands() {
     ));
 
     // Clicking a recorded tool card toggles expanded_tool
-    st.tool_records.push(champ_cli_rs::tui::tool_cards::ToolRecord {
-        id: 1,
-        name: "read_file".into(),
-        args_summary: "src/main.rs".into(),
-        target: Some("src/main.rs".into()),
-        family: champ_cli_rs::tui::tool_cards::ToolFamily::File,
-        status: champ_cli_rs::tui::tool_cards::ToolCardStatus::Succeeded,
-        started: std::time::Instant::now(),
-        duration: Some(std::time::Duration::from_millis(5)),
-        output_tail: "fn main() {}".into(),
-    });
+    st.tool_records
+        .push(champ_cli_rs::tui::tool_cards::ToolRecord {
+            id: 1,
+            name: "read_file".into(),
+            args_summary: "src/main.rs".into(),
+            target: Some("src/main.rs".into()),
+            family: champ_cli_rs::tui::tool_cards::ToolFamily::File,
+            status: champ_cli_rs::tui::tool_cards::ToolCardStatus::Succeeded,
+            started: std::time::Instant::now(),
+            duration: Some(std::time::Duration::from_millis(5)),
+            output_tail: "fn main() {}".into(),
+        });
     st.click_regions
         .tool_card_rows
         .push((ratatui::layout::Rect::new(2, 5, 40, 1), 0));
@@ -1024,7 +1065,10 @@ async fn grouped_model_picker_health_badges_blinking_cursor_hover_and_drag_selec
     st.tick = 0; // caret visible
     term.draw(|f| draw_ui(f, &mut st)).unwrap();
     let ob_buf = buffer_text(&term);
-    assert!(ob_buf.contains("▏"), "expected blinking caret in Onboarding URL input: {ob_buf}");
+    assert!(
+        ob_buf.contains("▏"),
+        "expected blinking caret in Onboarding URL input: {ob_buf}"
+    );
 
     // 2. Mouse hover & drag-to-copy in Onboarding::SelectModel ("Add Models")
     let mut ob_state = TuiState::fresh_onboarding_state();
@@ -1109,7 +1153,10 @@ async fn grouped_model_picker_health_badges_blinking_cursor_hover_and_drag_selec
         matches!(st.modal, OverlayModal::Onboarding(_)),
         "drag-select must not close modal"
     );
-    assert!(st.copy_toast.is_some(), "expected copy toast after drag-select");
+    assert!(
+        st.copy_toast.is_some(),
+        "expected copy toast after drag-select"
+    );
 
     // 3 & 4. Option A grouped ModelPicker + live endpoint health badges + hide raw endpoint_id
     st.model_infos = vec![
@@ -1154,7 +1201,10 @@ async fn grouped_model_picker_health_badges_blinking_cursor_hover_and_drag_selec
         !grouped_buf.contains("ep_deadbeef"),
         "raw endpoint_id should be hidden by default: {grouped_buf}"
     );
-    assert!(grouped_buf.contains("Manage Endpoints"), "buf={grouped_buf}");
+    assert!(
+        grouped_buf.contains("Manage Endpoints"),
+        "buf={grouped_buf}"
+    );
 
     // Tab reveals raw endpoint IDs
     st.handle_key(KeyEvent::from(KeyCode::Tab), &tx, &abort);
@@ -1168,9 +1218,7 @@ async fn grouped_model_picker_health_badges_blinking_cursor_hover_and_drag_selec
 #[tokio::test]
 async fn doctor_expands_tabs_active_health_never_fakes_healthy_and_hf_paths_clean() {
     use champ_cli_rs::tui::render::expand_tabs_for_tui;
-    use champ_cli_rs::tui::state::{
-        format_model_display_name, EndpointHealthStatus, WorkerEvent,
-    };
+    use champ_cli_rs::tui::state::{format_model_display_name, EndpointHealthStatus, WorkerEvent};
 
     // 1. HuggingFace snapshot path cleanup & leading slash stripping
     assert_eq!(
@@ -1182,7 +1230,8 @@ async fn doctor_expands_tabs_active_health_never_fakes_healthy_and_hf_paths_clea
     assert_eq!(format_model_display_name("/custom/model"), "custom/model");
 
     // 2. Tab expansion removes all \t characters for TUI rendering
-    let expanded = expand_tabs_for_tui("ok\tyaml\tconfig.yaml parses cleanly\nFAIL\tllm_http\tdown");
+    let expanded =
+        expand_tabs_for_tui("ok\tyaml\tconfig.yaml parses cleanly\nFAIL\tllm_http\tdown");
     assert!(!expanded.contains('\t'), "expanded={expanded}");
     assert!(expanded.contains("ok    yaml           config.yaml parses cleanly"));
 
@@ -1212,7 +1261,10 @@ async fn doctor_expands_tabs_active_health_never_fakes_healthy_and_hf_paths_clea
     term.draw(|f| draw_ui(f, &mut st)).unwrap();
     let buf = buffer_text(&term);
     assert!(buf.contains("◌ Checking…"), "buf={buf}");
-    assert!(!buf.contains("● Healthy"), "must not show Healthy before probe: {buf}");
+    assert!(
+        !buf.contains("● Healthy"),
+        "must not show Healthy before probe: {buf}"
+    );
     assert!(
         buf.contains("mlx-community/Qwen3.5-4B-MLX-4bit"),
         "composer should show clean HF model name without openai-compatible/ prefix: {buf}"
@@ -1245,7 +1297,10 @@ async fn doctor_expands_tabs_active_health_never_fakes_healthy_and_hf_paths_clea
     assert_eq!(st.doctor_dot, "down");
     term.draw(|f| draw_ui(f, &mut st)).unwrap();
     let doc_buf = buffer_text(&term);
-    assert!(!doc_buf.contains('\t'), "doctor modal must never emit raw tabs");
+    assert!(
+        !doc_buf.contains('\t'),
+        "doctor modal must never emit raw tabs"
+    );
     assert!(doc_buf.contains("192.168.1.64:8030"), "buf={doc_buf}");
 
     let _ = std::fs::remove_dir_all(&ws);

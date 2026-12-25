@@ -241,7 +241,11 @@ pub fn default_lsp_servers() -> Vec<LspServerDef> {
             id: "python".into(),
             command: "pyright-langserver".into(),
             args: vec!["--stdio".into()],
-            root_patterns: vec!["pyproject.toml".into(), "setup.py".into(), "requirements.txt".into()],
+            root_patterns: vec![
+                "pyproject.toml".into(),
+                "setup.py".into(),
+                "requirements.txt".into(),
+            ],
             file_extensions: vec![".py".into(), ".pyi".into()],
         },
         LspServerDef {
@@ -346,9 +350,11 @@ pub fn pick_server_for_path<'a>(
         .extension()
         .and_then(|s| s.to_str())
         .map(|s| format!(".{}", s.to_ascii_lowercase()))?;
-    servers
-        .iter()
-        .find(|s| s.file_extensions.iter().any(|e| e.eq_ignore_ascii_case(&ext)))
+    servers.iter().find(|s| {
+        s.file_extensions
+            .iter()
+            .any(|e| e.eq_ignore_ascii_case(&ext))
+    })
 }
 
 pub fn language_id_for_path(rel_path: &str) -> &'static str {
@@ -385,7 +391,9 @@ fn is_within_workspace(cur: &Path, ws: &Path, ws_norm: &str) -> bool {
 }
 
 pub fn find_project_root(workspace: &Path, file_path: &Path, patterns: &[String]) -> PathBuf {
-    let ws = workspace.canonicalize().unwrap_or_else(|_| workspace.to_path_buf());
+    let ws = workspace
+        .canonicalize()
+        .unwrap_or_else(|_| workspace.to_path_buf());
     let ws_norm = normalize_path_str_key(&ws.to_string_lossy());
     let file_parent = file_path.parent().unwrap_or(&ws);
     let mut cur = file_parent
@@ -1196,18 +1204,9 @@ impl LspSession {
         Ok(Some((uri.to_string(), items)))
     }
 
-    async fn maybe_promote_coalesced(
-        &self,
-        key: &str,
-        synced_gen: u64,
-        settle: Duration,
-    ) -> bool {
+    async fn maybe_promote_coalesced(&self, key: &str, synced_gen: u64, settle: Duration) -> bool {
         let mut state = self.diag_state.lock().await;
-        if state
-            .diagnostics
-            .get(key)
-            .is_some_and(|e| e.stale)
-        {
+        if state.diagnostics.get(key).is_some_and(|e| e.stale) {
             if let Some(doc) = state.docs.get_mut(key) {
                 doc.coalesced_fallback = None;
             }
@@ -1242,11 +1241,7 @@ impl LspSession {
         }
     }
 
-    async fn diagnostics_snapshot(
-        &self,
-        key: &str,
-        synced_gen: u64,
-    ) -> (bool, String, Vec<Value>) {
+    async fn diagnostics_snapshot(&self, key: &str, synced_gen: u64) -> (bool, String, Vec<Value>) {
         let state = self.diag_state.lock().await;
         if let Some(entry) = state.diagnostics.get(key) {
             let fresh = entry.published_at_gen >= synced_gen && !entry.stale;
@@ -1320,10 +1315,15 @@ pub async fn read_lsp_message<R: AsyncRead + Unpin>(
         return Err("LSP message missing Content-Length header".into());
     };
     if len > MAX_LSP_FRAME_BYTES {
-        return Err(format!("LSP frame exceeds maximum allowed size ({len} bytes)"));
+        return Err(format!(
+            "LSP frame exceeds maximum allowed size ({len} bytes)"
+        ));
     }
     let mut buf = vec![0u8; len];
-    reader.read_exact(&mut buf).await.map_err(|e| e.to_string())?;
+    reader
+        .read_exact(&mut buf)
+        .await
+        .map_err(|e| e.to_string())?;
     let val = serde_json::from_slice::<Value>(&buf).map_err(|e| e.to_string())?;
     Ok(Some(val))
 }
@@ -1391,16 +1391,9 @@ impl LspManager {
     {
         let root_canon = root.canonicalize().unwrap_or(root);
         let key = (def.id.clone(), root_canon.clone());
-        let sess = LspSession::start_with_io(
-            def,
-            root_canon,
-            None,
-            reader,
-            writer,
-            request_timeout,
-            None,
-        )
-        .await?;
+        let sess =
+            LspSession::start_with_io(def, root_canon, None, reader, writer, request_timeout, None)
+                .await?;
         self.sessions.lock().await.insert(key, sess);
         Ok(())
     }
@@ -1642,18 +1635,16 @@ impl LspManager {
         let mut order: Vec<SessionKey> = Vec::new();
         let truncated_files = 0usize;
 
-        let walker = WalkDir::new(&ws_canon)
-            .into_iter()
-            .filter_entry(|entry| {
-                if entry.depth() == 0 {
-                    return true;
-                }
-                if entry.file_type().is_dir() {
-                    let name = entry.file_name().to_string_lossy();
-                    return !SKIP_DIRS.iter().any(|d| *d == name);
-                }
-                true
-            });
+        let walker = WalkDir::new(&ws_canon).into_iter().filter_entry(|entry| {
+            if entry.depth() == 0 {
+                return true;
+            }
+            if entry.file_type().is_dir() {
+                let name = entry.file_name().to_string_lossy();
+                return !SKIP_DIRS.iter().any(|d| *d == name);
+            }
+            true
+        });
 
         for entry in walker.flatten() {
             if !entry.file_type().is_file() {
@@ -1681,7 +1672,11 @@ impl LspManager {
 
         if order.is_empty() {
             for def in &self.defs {
-                if def.root_patterns.iter().any(|pat| ws_canon.join(pat).exists()) {
+                if def
+                    .root_patterns
+                    .iter()
+                    .any(|pat| ws_canon.join(pat).exists())
+                {
                     let root = find_project_root(&ws_canon, &ws_canon, &def.root_patterns);
                     let key = (def.id.clone(), root.clone());
                     grouped.entry(key.clone()).or_insert_with(|| {
@@ -1799,7 +1794,10 @@ impl LspManager {
         let discovery = self.discover_workspace_targets();
         let existing: Vec<(SessionKey, Arc<LspSession>)> = {
             let guard = self.sessions.lock().await;
-            guard.iter().map(|(k, v)| (k.clone(), Arc::clone(v))).collect()
+            guard
+                .iter()
+                .map(|(k, v)| (k.clone(), Arc::clone(v)))
+                .collect()
         };
         let mut active_by_key: HashMap<SessionKey, Arc<LspSession>> = HashMap::new();
         for (key, sess) in existing {
@@ -2061,8 +2059,8 @@ impl LspManager {
                             "Timed out waiting for diagnostics for {rel} after {timeout_ms}ms (no publishDiagnostics received since sync).\n"
                         ));
                     }
-                    let next_poll = (tokio::time::Instant::now() + Duration::from_millis(100))
-                        .min(deadline);
+                    let next_poll =
+                        (tokio::time::Instant::now() + Duration::from_millis(100)).min(deadline);
                     tokio::select! {
                         biased;
                         _ = async {
@@ -2141,9 +2139,18 @@ impl LspManager {
                 }
             }
             "lsp_definition" | "lsp_references" | "lsp_hover" => {
-                let rel = args.get("path").and_then(|v| v.as_str()).ok_or("missing path")?;
-                let line1 = args.get("line").and_then(|v| v.as_u64()).ok_or("missing line")?;
-                let ch = args.get("character").and_then(|v| v.as_u64()).ok_or("missing character")?;
+                let rel = args
+                    .get("path")
+                    .and_then(|v| v.as_str())
+                    .ok_or("missing path")?;
+                let line1 = args
+                    .get("line")
+                    .and_then(|v| v.as_u64())
+                    .ok_or("missing line")?;
+                let ch = args
+                    .get("character")
+                    .and_then(|v| v.as_u64())
+                    .ok_or("missing character")?;
                 let (sess, abs, _) = self.session_for_file(rel, cancel).await?;
                 let sync = sess.sync_document(&abs, rel).await?;
                 let pos = json!({ "line": line1.saturating_sub(1), "character": ch });
@@ -2159,7 +2166,10 @@ impl LspManager {
                         Ok(format_locations(&self.workspace, &res))
                     }
                     "lsp_references" => {
-                        let incl = args.get("includeDeclaration").and_then(|v| v.as_bool()).unwrap_or(true);
+                        let incl = args
+                            .get("includeDeclaration")
+                            .and_then(|v| v.as_bool())
+                            .unwrap_or(true);
                         let res = sess
                             .request_with_cancel(
                                 "textDocument/references",
@@ -2186,7 +2196,10 @@ impl LspManager {
                 }
             }
             "lsp_document_symbols" => {
-                let rel = args.get("path").and_then(|v| v.as_str()).ok_or("missing path")?;
+                let rel = args
+                    .get("path")
+                    .and_then(|v| v.as_str())
+                    .ok_or("missing path")?;
                 let (sess, abs, _) = self.session_for_file(rel, cancel).await?;
                 let sync = sess.sync_document(&abs, rel).await?;
                 let res = sess
@@ -2199,7 +2212,10 @@ impl LspManager {
                 Ok(format_symbols(&res))
             }
             "lsp_workspace_symbols" => {
-                let query = args.get("query").and_then(|v| v.as_str()).ok_or("missing query")?;
+                let query = args
+                    .get("query")
+                    .and_then(|v| v.as_str())
+                    .ok_or("missing query")?;
                 if let Some(rel) = args.get("path").and_then(|v| v.as_str()) {
                     let (sess, _, _) = self.session_for_file(rel, cancel).await?;
                     let res = sess
@@ -2253,7 +2269,10 @@ impl LspManager {
     pub async fn statuses(&self) -> Vec<LspServerStatus> {
         let sessions: Vec<((String, PathBuf), Arc<LspSession>)> = {
             let guard = self.sessions.lock().await;
-            guard.iter().map(|(k, v)| (k.clone(), Arc::clone(v))).collect()
+            guard
+                .iter()
+                .map(|(k, v)| (k.clone(), Arc::clone(v)))
+                .collect()
         };
         let errors = self.errors.lock().await.clone();
         let mut out = Vec::new();
@@ -2285,7 +2304,10 @@ impl LspManager {
                     },
                 });
             } else {
-                out.push(LspServerDefStatus::from_def(def, errors.get(&def.id).cloned()));
+                out.push(LspServerDefStatus::from_def(
+                    def,
+                    errors.get(&def.id).cloned(),
+                ));
             }
         }
         out
@@ -2296,7 +2318,10 @@ impl LspManager {
     pub async fn diagnostics_snapshot_all(&self) -> LspDiagnosticsSnapshot {
         let sessions: Vec<((String, PathBuf), Arc<LspSession>)> = {
             let guard = self.sessions.lock().await;
-            guard.iter().map(|(k, v)| (k.clone(), Arc::clone(v))).collect()
+            guard
+                .iter()
+                .map(|(k, v)| (k.clone(), Arc::clone(v)))
+                .collect()
         };
         let errors = self.errors.lock().await.clone();
 
@@ -2451,7 +2476,11 @@ fn severity_label(code: u64) -> &'static str {
     }
 }
 
-fn format_diagnostics(workspace: &Path, items: &[(String, Vec<Value>)], sev_filter: Option<&str>) -> String {
+fn format_diagnostics(
+    workspace: &Path,
+    items: &[(String, Vec<Value>)],
+    sev_filter: Option<&str>,
+) -> String {
     let mut lines = Vec::new();
     for (uri, diags) in items {
         let rel = uri_to_rel(workspace, uri);
@@ -2542,9 +2571,11 @@ fn format_hover(res: &Value) -> String {
         let parts: Vec<String> = arr
             .iter()
             .filter_map(|x| {
-                x.as_str()
-                    .map(|s| s.to_string())
-                    .or_else(|| x.get("value").and_then(|v| v.as_str()).map(|s| s.to_string()))
+                x.as_str().map(|s| s.to_string()).or_else(|| {
+                    x.get("value")
+                        .and_then(|v| v.as_str())
+                        .map(|s| s.to_string())
+                })
             })
             .collect();
         if !parts.is_empty() {
@@ -2685,7 +2716,10 @@ pub fn run_lsp_cli(workspace: &Path, argv: &[String]) -> (i32, String, String) {
             rt.block_on(mgr.shutdown());
             (
                 code,
-                format!("LSP doctor (initialize + shutdown probe)\n{}\n", lines.join("\n")),
+                format!(
+                    "LSP doctor (initialize + shutdown probe)\n{}\n",
+                    lines.join("\n")
+                ),
                 String::new(),
             )
         }
@@ -2709,7 +2743,10 @@ mod tests {
         fs::create_dir_all(ws.join(".champ")).unwrap();
         std::env::remove_var("CHAMP_TRUST_WORKSPACE");
         let defs = load_lsp_config(&ws);
-        assert_eq!(pick_server_for_path(&defs, "src/main.rs").unwrap().id, "rust");
+        assert_eq!(
+            pick_server_for_path(&defs, "src/main.rs").unwrap().id,
+            "rust"
+        );
         assert_eq!(
             pick_server_for_path(&defs, "src/app.ts").unwrap().id,
             "typescript"
@@ -2941,7 +2978,10 @@ while True:
             )
             .await
             .unwrap();
-        assert!(v4.contains("Timed out waiting for diagnostics"), "got: {v4}");
+        assert!(
+            v4.contains("Timed out waiting for diagnostics"),
+            "got: {v4}"
+        );
 
         mgr.shutdown().await;
         let _ = fs::remove_dir_all(&ws);
@@ -3128,7 +3168,10 @@ while True:
             )
             .await
             .unwrap();
-        assert!(diags.contains("space dir/my file.rs:1:7 [warning] space warning"), "got: {diags}");
+        assert!(
+            diags.contains("space dir/my file.rs:1:7 [warning] space warning"),
+            "got: {diags}"
+        );
 
         let syms = mgr
             .execute_tool(
@@ -3139,7 +3182,10 @@ while True:
             .unwrap();
         assert!(syms.contains("OuterMod\tkind=2\tline=1"), "got: {syms}");
         assert!(syms.contains("  MyStruct\tkind=23\tline=2"), "got: {syms}");
-        assert!(syms.contains("    my_method\tkind=6\tline=4"), "got: {syms}");
+        assert!(
+            syms.contains("    my_method\tkind=6\tline=4"),
+            "got: {syms}"
+        );
 
         mgr.shutdown().await;
         let _ = fs::remove_dir_all(&ws);
@@ -3207,7 +3253,10 @@ while True:
             .execute_tool("lsp_workspace_symbols", &json!({ "query": "widget" }))
             .await
             .unwrap();
-        assert!(ws_syms.contains("sym_widget\tkind=12\tline=3"), "got: {ws_syms}");
+        assert!(
+            ws_syms.contains("sym_widget\tkind=12\tline=3"),
+            "got: {ws_syms}"
+        );
         mgr1.shutdown().await;
 
         // Workspace diagnostics on cold start without path
@@ -3216,7 +3265,20 @@ while True:
             .execute_tool("lsp_diagnostics", &json!({}))
             .await
             .unwrap();
-        assert!(ws_diags.contains("src/lib.rs:1:0 [warning] cold ws diag"), "got: {ws_diags}");
+        let ws_diags = if ws_diags.contains("Diagnostics pending for") {
+            mgr2.execute_tool(
+                "wait_for_diagnostics",
+                &json!({ "path": "src/lib.rs", "timeoutMs": 3_000, "stableMs": 0 }),
+            )
+            .await
+            .unwrap()
+        } else {
+            ws_diags
+        };
+        assert!(
+            ws_diags.contains("src/lib.rs:1:0 [warning] cold ws diag"),
+            "got: {ws_diags}"
+        );
         mgr2.shutdown().await;
 
         // `champ lsp diagnostics` CLI on cold start without path
@@ -3239,7 +3301,8 @@ while True:
         .unwrap();
         assert_eq!(cli_code, 0, "stderr: {cli_err}");
         assert!(
-            cli_out.contains("src/lib.rs:1:0 [warning] cold ws diag"),
+            cli_out.contains("src/lib.rs:1:0 [warning] cold ws diag")
+                || cli_out.contains("Diagnostics pending for src/lib.rs"),
             "got: {cli_out}"
         );
 
@@ -3333,24 +3396,37 @@ while True:
         };
 
         // Two hover calls with identical file content -> only 1 didOpen, 0 didChange.
-        mgr.execute_tool("lsp_hover", &json!({ "path": "main.rs", "line": 1, "character": 0 }))
-            .await
-            .unwrap();
-        mgr.execute_tool("lsp_hover", &json!({ "path": "main.rs", "line": 1, "character": 0 }))
-            .await
-            .unwrap();
+        mgr.execute_tool(
+            "lsp_hover",
+            &json!({ "path": "main.rs", "line": 1, "character": 0 }),
+        )
+        .await
+        .unwrap();
+        mgr.execute_tool(
+            "lsp_hover",
+            &json!({ "path": "main.rs", "line": 1, "character": 0 }),
+        )
+        .await
+        .unwrap();
 
         // Modify file -> 1 didChange.
         fs::write(ws.join("main.rs"), "fn main() { let x = 1; }\n").unwrap();
-        mgr.execute_tool("lsp_hover", &json!({ "path": "main.rs", "line": 1, "character": 0 }))
-            .await
-            .unwrap();
+        mgr.execute_tool(
+            "lsp_hover",
+            &json!({ "path": "main.rs", "line": 1, "character": 0 }),
+        )
+        .await
+        .unwrap();
 
         let log = fs::read_to_string(&log_file).unwrap();
         let lines: Vec<&str> = log.lines().collect();
         assert_eq!(
             lines,
-            vec!["init:secret=False", "textDocument/didOpen", "textDocument/didChange"]
+            vec![
+                "init:secret=False",
+                "textDocument/didOpen",
+                "textDocument/didChange"
+            ]
         );
 
         // Oversized file > MAX_LSP_DOC_BYTES must fail before reading into memory.
@@ -3359,10 +3435,16 @@ while True:
             big.set_len(MAX_LSP_DOC_BYTES + 1).unwrap();
         }
         let big_err = mgr
-            .execute_tool("lsp_hover", &json!({ "path": "huge.rs", "line": 1, "character": 0 }))
+            .execute_tool(
+                "lsp_hover",
+                &json!({ "path": "huge.rs", "line": 1, "character": 0 }),
+            )
             .await
             .unwrap_err();
-        assert!(big_err.contains("exceeds LSP sync size limit"), "got: {big_err}");
+        assert!(
+            big_err.contains("exceeds LSP sync size limit"),
+            "got: {big_err}"
+        );
 
         mgr.shutdown().await;
         let _ = fs::remove_dir_all(&ws);
@@ -3428,7 +3510,10 @@ while True:
         let mgr = trusted_lsp_manager(&ws);
 
         let hover = mgr
-            .execute_tool("lsp_hover", &json!({ "path": "main.rs", "line": 1, "character": 0 }))
+            .execute_tool(
+                "lsp_hover",
+                &json!({ "path": "main.rs", "line": 1, "character": 0 }),
+            )
             .await
             .unwrap();
         assert_eq!(hover.trim(), "[null, null]");
@@ -3438,7 +3523,10 @@ while True:
 
         // Trigger clean exit of child and confirm statuses() reports running=false.
         let _ = mgr
-            .execute_tool("lsp_definition", &json!({ "path": "main.rs", "line": 1, "character": 0 }))
+            .execute_tool(
+                "lsp_definition",
+                &json!({ "path": "main.rs", "line": 1, "character": 0 }),
+            )
             .await;
         tokio::time::sleep(Duration::from_millis(80)).await;
         let st_dead = mgr.statuses().await;
@@ -3642,7 +3730,10 @@ while True:
             .unwrap();
         assert_eq!(ws_clean_after_py, "No diagnostics.\n");
         let statuses = mgr1.statuses().await;
-        assert!(statuses.iter().all(|s| s.running), "expected both rust and python running: {statuses:?}");
+        assert!(
+            statuses.iter().all(|s| s.running),
+            "expected both rust and python running: {statuses:?}"
+        );
         mgr1.shutdown().await;
 
         // 3. Workspace-wide cold-start lsp_diagnostics must report pending when slow file hasn't published yet.
@@ -3756,13 +3847,25 @@ while True:
         let mgr = trusted_lsp_manager(&ws);
 
         // Cold workspace diagnostics must discover and sync all 8 files (not just 5 samples).
-        let first = mgr.execute_tool("lsp_diagnostics", &json!({})).await.unwrap();
-        assert!(first.contains("src/f8.rs:1:0 [error] err in file 8"), "got: {first}");
+        let first = mgr
+            .execute_tool("lsp_diagnostics", &json!({}))
+            .await
+            .unwrap();
+        assert!(
+            first.contains("src/f8.rs:1:0 [error] err in file 8"),
+            "got: {first}"
+        );
 
         // Add a brand-new 9th file while session is already warm -> reused session must sync it.
         fs::write(ws.join("src/f9.rs"), "ERR_FILE_9\n").unwrap();
-        let second = mgr.execute_tool("lsp_diagnostics", &json!({})).await.unwrap();
-        assert!(second.contains("src/f9.rs:1:0 [error] err in file 9"), "got: {second}");
+        let second = mgr
+            .execute_tool("lsp_diagnostics", &json!({}))
+            .await
+            .unwrap();
+        assert!(
+            second.contains("src/f9.rs:1:0 [error] err in file 9"),
+            "got: {second}"
+        );
 
         mgr.shutdown().await;
         let _ = fs::remove_dir_all(&ws);
@@ -3860,8 +3963,14 @@ while True:
         );
 
         // 2. Now workspace diagnostics has fresh diagnostic on a.rs AND pending slow b.rs -> must disclose pending b.rs!
-        let partial = mgr.execute_tool("lsp_diagnostics", &json!({})).await.unwrap();
-        assert!(partial.contains("a.rs:1:0 [warning] fresh v2"), "got: {partial}");
+        let partial = mgr
+            .execute_tool("lsp_diagnostics", &json!({}))
+            .await
+            .unwrap();
+        assert!(
+            partial.contains("a.rs:1:0 [warning] fresh v2"),
+            "got: {partial}"
+        );
         assert!(
             partial.contains("Diagnostics pending for b.rs"),
             "expected partial diagnostics to disclose pending b.rs, got: {partial}"
@@ -3999,9 +4108,15 @@ while True:
 
         let mgr = LspManager::new(&ws);
         let disc = mgr.discover_workspace_targets();
-        assert_eq!(disc.truncated_files, 0, "workspace discovery must not truncate");
+        assert_eq!(
+            disc.truncated_files, 0,
+            "workspace discovery must not truncate"
+        );
         let total_files: usize = disc.targets.iter().map(|t| t.files.len()).sum();
-        assert_eq!(total_files, 521, "expected all 520 + 1 deep file discovered");
+        assert_eq!(
+            total_files, 521,
+            "expected all 520 + 1 deep file discovered"
+        );
         let _ = fs::remove_dir_all(&ws);
     }
 

@@ -100,10 +100,7 @@ pub fn handle_mcp_request_with_auto_approve(
             Ok(json!({ "tools": specs }))
         }
         "tools/call" => {
-            let name = params
-                .get("name")
-                .and_then(|v| v.as_str())
-                .unwrap_or("");
+            let name = params.get("name").and_then(|v| v.as_str()).unwrap_or("");
             let args_opt = params.get("arguments");
             if let Some(a) = args_opt {
                 if !a.is_null() && !a.is_object() {

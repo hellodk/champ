@@ -93,7 +93,8 @@ fn run_git_sync(cwd: &Path, args: &[&str]) -> Result<std::process::Output, Strin
     let mut cmd = std::process::Command::new("git");
     cmd.args(args).current_dir(cwd);
     crate::security::strip_sensitive_env_std(&mut cmd);
-    cmd.output().map_err(|e| format!("git {}: {e}", args.join(" ")))
+    cmd.output()
+        .map_err(|e| format!("git {}: {e}", args.join(" ")))
 }
 
 pub fn create_agent_worktree(
@@ -253,8 +254,10 @@ fn teardown_agent_worktree_with_owns(
                 String::from_utf8_lossy(&add_out.stderr).trim()
             ));
         }
-        let names_out =
-            run_git_sync(worktree_dir, &["diff", "--cached", "--name-only", "-z", "HEAD"])?;
+        let names_out = run_git_sync(
+            worktree_dir,
+            &["diff", "--cached", "--name-only", "-z", "HEAD"],
+        )?;
         if !names_out.status.success() {
             cleanup_worktree_if_not_preserved(
                 parent_ws,
@@ -453,7 +456,11 @@ fn normalize_team(mut team: TeamYaml, expected_name: Option<&str>) -> Result<Tea
                     }
                 })
                 .collect();
-            if !slug.chars().next().is_some_and(|c| c.is_ascii_alphanumeric()) {
+            if !slug
+                .chars()
+                .next()
+                .is_some_and(|c| c.is_ascii_alphanumeric())
+            {
                 slug = format!("a{slug}");
             }
             agent.id = format!("{slug}-{}", idx + 1);
@@ -567,14 +574,20 @@ pub fn run_team_history(workspace: &Path) -> Result<String, String> {
     for state in rows {
         let run_id = state.get("runId").and_then(|v| v.as_str()).unwrap_or("?");
         let status = state.get("status").and_then(|v| v.as_str()).unwrap_or("?");
-        let team = state.get("teamName").and_then(|v| v.as_str()).unwrap_or("?");
+        let team = state
+            .get("teamName")
+            .and_then(|v| v.as_str())
+            .unwrap_or("?");
         let start = state.get("startTime").and_then(|v| v.as_i64()).unwrap_or(0);
         let agents = state
             .get("agents")
             .and_then(|v| v.as_array())
             .map(|a| a.len())
             .unwrap_or(0);
-        let tokens = state.get("totalTokens").and_then(|v| v.as_u64()).unwrap_or(0);
+        let tokens = state
+            .get("totalTokens")
+            .and_then(|v| v.as_u64())
+            .unwrap_or(0);
         out.push_str(&format!(
             "{run_id}  {status:<9}  {team}  {}  {agents} agents  {tokens} tokens\n",
             ist(start)
@@ -589,7 +602,15 @@ pub async fn run_team(
     task: &str,
     yes: bool,
 ) -> Result<(i32, String, String), String> {
-    run_team_with_options(workspace, team_name, task, yes, TeamRunOptions::default(), None).await
+    run_team_with_options(
+        workspace,
+        team_name,
+        task,
+        yes,
+        TeamRunOptions::default(),
+        None,
+    )
+    .await
 }
 
 pub async fn run_team_with_options(
@@ -645,9 +666,17 @@ pub async fn resume_team_run(
                     id.to_string(),
                     TeamAgentState {
                         id: id.to_string(),
-                        name: item.get("name").and_then(|v| v.as_str()).unwrap_or(id).into(),
+                        name: item
+                            .get("name")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or(id)
+                            .into(),
                         status: "done".into(),
-                        output: item.get("output").and_then(|v| v.as_str()).unwrap_or("").into(),
+                        output: item
+                            .get("output")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("")
+                            .into(),
                         token_count: item.get("tokenCount").and_then(|v| v.as_u64()).unwrap_or(0),
                     },
                 );
@@ -834,7 +863,8 @@ async fn run_team_internal(
                     failed = true;
                     if let Some(st) = agent_states.get_mut(&agent_def.id) {
                         st.status = "failed".into();
-                        st.output = format!("skipped: upstream dependency '{dep}' did not complete");
+                        st.output =
+                            format!("skipped: upstream dependency '{dep}' did not complete");
                     }
                     stdout.push_str(&format!("[{}] failed (upstream {dep})\n", agent_def.id));
                     false
@@ -855,25 +885,18 @@ async fn run_team_internal(
         let isolate_worktrees = has_git
             && !options.no_worktree
             && !mutators_in_group.is_empty()
-            && (options.apply_worktree_diff
-                || options.preserve_worktree
-                || runnable.len() > 1);
+            && (options.apply_worktree_diff || options.preserve_worktree || runnable.len() > 1);
         let effective_apply_diff = if isolate_worktrees {
             options.apply_worktree_diff || !options.preserve_worktree
         } else {
             false
         };
-        let serialize_non_git_mutators = !has_git
-            && !options.no_worktree
-            && !mutators_in_group.is_empty()
-            && runnable.len() > 1;
+        let serialize_non_git_mutators =
+            !has_git && !options.no_worktree && !mutators_in_group.is_empty() && runnable.len() > 1;
 
         if isolate_worktrees {
-            match check_dirty_parent_before_worktree(
-                workspace,
-                &mutators_in_group,
-                &file_ownership,
-            ) {
+            match check_dirty_parent_before_worktree(workspace, &mutators_in_group, &file_ownership)
+            {
                 Ok(Some(warn)) => stdout.push_str(&format!("{warn}\n")),
                 Ok(None) => {}
                 Err(err_msg) => {
@@ -1072,11 +1095,7 @@ async fn run_team_internal(
             agent_st.status, agent_st.name, agent_st.id, agent_st.token_count
         ));
     }
-    stdout.push_str(&format!(
-        "Started {} · Ended {}\n",
-        ist(start),
-        ist(end)
-    ));
+    stdout.push_str(&format!("Started {} · Ended {}\n", ist(start), ist(end)));
     stdout.push_str(&format!(
         "Total {} tokens · {} files changed\n",
         state.total_tokens,
@@ -1114,7 +1133,11 @@ fn can_mutate(agent: &TeamAgentYaml) -> bool {
 }
 
 fn normalize_pattern(pattern: &str) -> String {
-    let mut value = pattern.trim().replace('\\', "/").trim_start_matches("./").to_string();
+    let mut value = pattern
+        .trim()
+        .replace('\\', "/")
+        .trim_start_matches("./")
+        .to_string();
     while value.ends_with('/') {
         value.pop();
     }
@@ -1144,7 +1167,8 @@ fn overlaps(left: &str, right: &str) -> bool {
     if pa.is_empty() || pb.is_empty() {
         return true;
     }
-    format!("{pa}/").starts_with(&format!("{pb}/")) || format!("{pb}/").starts_with(&format!("{pa}/"))
+    format!("{pa}/").starts_with(&format!("{pb}/"))
+        || format!("{pb}/").starts_with(&format!("{pa}/"))
 }
 
 pub fn find_ownership_conflicts(
@@ -1167,7 +1191,10 @@ pub fn find_ownership_conflicts(
         }
         for pattern in &patterns {
             if normalize_pattern(pattern).is_empty() {
-                issues.push(format!("agent \"{}\" has an empty ownership pattern", agent.id));
+                issues.push(format!(
+                    "agent \"{}\" has an empty ownership pattern",
+                    agent.id
+                ));
             }
             if pattern.contains("..") {
                 issues.push(format!(
@@ -1206,9 +1233,7 @@ pub fn find_ownership_conflicts(
     issues
 }
 
-fn compute_execution_groups(
-    agents: &[TeamAgentYaml],
-) -> Result<Vec<Vec<&TeamAgentYaml>>, String> {
+fn compute_execution_groups(agents: &[TeamAgentYaml]) -> Result<Vec<Vec<&TeamAgentYaml>>, String> {
     let known: HashSet<&str> = agents.iter().map(|a| a.id.as_str()).collect();
     for agent in agents {
         for dep in &agent.depends_on {
@@ -1249,7 +1274,11 @@ fn compute_execution_groups(
     Ok(groups)
 }
 
-fn build_agent_prompt(agent: &TeamAgentYaml, task: &str, memory: &HashMap<String, String>) -> String {
+fn build_agent_prompt(
+    agent: &TeamAgentYaml,
+    task: &str,
+    memory: &HashMap<String, String>,
+) -> String {
     let mut lines = vec![format!("Team task: {task}")];
     for (key, value) in memory {
         if key == "task" || key == &agent.id {
@@ -1388,7 +1417,10 @@ mod tests {
         let _ = run_git_sync(&repo, &["config", "user.name", "Test"]);
         fs::write(repo.join("f.txt"), "base\n").unwrap();
         assert!(run_git_sync(&repo, &["add", "."]).unwrap().status.success());
-        assert!(run_git_sync(&repo, &["commit", "-m", "init"]).unwrap().status.success());
+        assert!(run_git_sync(&repo, &["commit", "-m", "init"])
+            .unwrap()
+            .status
+            .success());
 
         // 1. preserveWorktree keeps directory intact
         let (wt1, br1) = create_agent_worktree(&repo, "agent-a").unwrap();
@@ -1460,7 +1492,9 @@ mod tests {
         let addr = listener.local_addr().unwrap();
         let srv = tokio::spawn(async move {
             loop {
-                let Ok((stream, _)) = listener.accept().await else { break };
+                let Ok((stream, _)) = listener.accept().await else {
+                    break;
+                };
                 let io = TokioIo::new(stream);
                 tokio::spawn(async move {
                     let svc = service_fn(|req: Request<hyper::body::Incoming>| async move {
@@ -1575,7 +1609,9 @@ mod tests {
         let addr = listener.local_addr().unwrap();
         let srv = tokio::spawn(async move {
             loop {
-                let Ok((stream, _)) = listener.accept().await else { break };
+                let Ok((stream, _)) = listener.accept().await else {
+                    break;
+                };
                 let io = TokioIo::new(stream);
                 tokio::spawn(async move {
                     let svc = service_fn(|req: Request<hyper::body::Incoming>| async move {
@@ -1639,7 +1675,10 @@ mod tests {
         let _ = run_git_sync(&ws, &["config", "user.name", "Test"]);
         fs::write(ws.join("base.txt"), "base\n").unwrap();
         assert!(run_git_sync(&ws, &["add", "."]).unwrap().status.success());
-        assert!(run_git_sync(&ws, &["commit", "-m", "init"]).unwrap().status.success());
+        assert!(run_git_sync(&ws, &["commit", "-m", "init"])
+            .unwrap()
+            .status
+            .success());
 
         fs::write(
             ws.join(".champ/teams/build.yaml"),
@@ -1689,16 +1728,16 @@ mod tests {
             .filter_map(|e| e.ok())
             .find(|e| e.path().extension().and_then(|s| s.to_str()) == Some("json"))
             .unwrap();
-        let run_id = run_file.path().file_stem().unwrap().to_string_lossy().into_owned();
-        let (rcode, rout, rerr) = resume_team_run(
-            &ws,
-            &run_id,
-            true,
-            TeamRunOptions::default(),
-            None,
-        )
-        .await
-        .unwrap();
+        let run_id = run_file
+            .path()
+            .file_stem()
+            .unwrap()
+            .to_string_lossy()
+            .into_owned();
+        let (rcode, rout, rerr) =
+            resume_team_run(&ws, &run_id, true, TeamRunOptions::default(), None)
+                .await
+                .unwrap();
         assert_eq!(rcode, EXIT_OK, "rerr={rerr} rout={rout}");
         assert!(rout.contains("completed"));
 
@@ -1736,7 +1775,10 @@ mod tests {
         let _ = run_git_sync(&ws, &["config", "user.name", "Test"]);
         fs::write(ws.join("base.txt"), "base\n").unwrap();
         assert!(run_git_sync(&ws, &["add", "."]).unwrap().status.success());
-        assert!(run_git_sync(&ws, &["commit", "-m", "init"]).unwrap().status.success());
+        assert!(run_git_sync(&ws, &["commit", "-m", "init"])
+            .unwrap()
+            .status
+            .success());
 
         // Create an untracked file nested inside an untracked directory.
         fs::create_dir_all(ws.join("newdir/sub")).unwrap();

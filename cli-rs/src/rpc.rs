@@ -147,11 +147,7 @@ impl RpcRuntime {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .clone();
-        let mode = self
-            .mode
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .clone();
+        let mode = self.mode.lock().unwrap_or_else(|e| e.into_inner()).clone();
         let lc = self.lifecycle.snapshot();
         json!({
             "aborting": lc.aborting,
@@ -315,12 +311,8 @@ pub fn run_rpc_with_io<R: BufRead, W: Write + Send + 'static>(
                     .clone();
                 runtime.reply_ok(id, json!({ "servers": servers }));
             }
-            "load_session" => {
-                handle_load_session(workspace, Arc::clone(&runtime), id, &params)
-            }
-            "hydrate_transcript" => {
-                handle_hydrate_transcript(Arc::clone(&runtime), id, &params)
-            }
+            "load_session" => handle_load_session(workspace, Arc::clone(&runtime), id, &params),
+            "hydrate_transcript" => handle_hydrate_transcript(Arc::clone(&runtime), id, &params),
             "list_tools" => {
                 let tools = runtime
                     .snapshot
@@ -955,11 +947,7 @@ fn handle_approve_tool(runtime: Arc<RpcRuntime>, id: Option<Value>, params: &Val
             runtime.reply_error(id, "no_pending_approval", "no approval is pending");
         }
         Err(ApprovalError::TokenMismatch { .. }) => {
-            runtime.reply_error(
-                id,
-                "no_pending_approval",
-                "approval token does not match",
-            );
+            runtime.reply_error(id, "no_pending_approval", "approval token does not match");
         }
         Err(ApprovalError::Closed) => {
             runtime.reply_error(id, "closed", "RPC runtime is closed");
@@ -967,12 +955,7 @@ fn handle_approve_tool(runtime: Arc<RpcRuntime>, id: Option<Value>, params: &Val
     }
 }
 
-fn handle_prompt(
-    flags: &Flags,
-    runtime: Arc<RpcRuntime>,
-    id: Option<Value>,
-    params: &Value,
-) {
+fn handle_prompt(flags: &Flags, runtime: Arc<RpcRuntime>, id: Option<Value>, params: &Value) {
     if runtime.lifecycle.is_busy() {
         runtime.reply_error(id, "busy", "a prompt is already running");
         return;
@@ -1231,7 +1214,11 @@ mod tests {
         assert_eq!(state["model"], "llama3.2");
 
         handle_abort(Arc::clone(&runtime), Some(json!(1)));
-        handle_set_mode(Arc::clone(&runtime), Some(json!(2)), &json!({"mode": "autonomous"}));
+        handle_set_mode(
+            Arc::clone(&runtime),
+            Some(json!(2)),
+            &json!({"mode": "autonomous"}),
+        );
         handle_approve_tool(
             Arc::clone(&runtime),
             Some(json!(3)),
@@ -1292,7 +1279,10 @@ mod tests {
 
         // Approve flow with token validation
         let turn = runtime.lifecycle.begin_turn().unwrap();
-        let ticket = runtime.lifecycle.register_approval(Some("edit_file")).unwrap();
+        let ticket = runtime
+            .lifecycle
+            .register_approval(Some("edit_file"))
+            .unwrap();
         let tok = ticket.token.clone();
         handle_approve_tool(
             Arc::clone(&runtime),
@@ -1306,42 +1296,66 @@ mod tests {
             &json!({ "approved": true, "token": tok }),
         );
         assert!(ticket.wait_blocking(&runtime.lifecycle, Duration::from_millis(5)));
-        assert_eq!(turn.finish(TerminalStatus::Completed), TerminalStatus::Completed);
+        assert_eq!(
+            turn.finish(TerminalStatus::Completed),
+            TerminalStatus::Completed
+        );
         assert!(!runtime.lifecycle.is_busy());
         assert!(!runtime.lifecycle.has_pending_approval());
 
         // Deny flow
         let turn = runtime.lifecycle.begin_turn().unwrap();
-        let ticket = runtime.lifecycle.register_approval(Some("run_terminal_cmd")).unwrap();
+        let ticket = runtime
+            .lifecycle
+            .register_approval(Some("run_terminal_cmd"))
+            .unwrap();
         handle_approve_tool(
             Arc::clone(&runtime),
             Some(json!(3)),
             &json!({ "approved": false, "token": ticket.token }),
         );
         assert!(!ticket.wait_blocking(&runtime.lifecycle, Duration::from_millis(5)));
-        assert_eq!(turn.finish(TerminalStatus::Completed), TerminalStatus::Completed);
+        assert_eq!(
+            turn.finish(TerminalStatus::Completed),
+            TerminalStatus::Completed
+        );
 
         // Cancel flow via handle_abort cleans up pending approval and resets busy on turn finish
         let turn = runtime.lifecycle.begin_turn().unwrap();
-        let ticket = runtime.lifecycle.register_approval(Some("write_file")).unwrap();
+        let ticket = runtime
+            .lifecycle
+            .register_approval(Some("write_file"))
+            .unwrap();
         handle_abort(Arc::clone(&runtime), Some(json!(4)));
         assert!(turn.is_cancelled());
         assert!(!runtime.lifecycle.has_pending_approval());
         assert!(!ticket.wait_blocking(&runtime.lifecycle, Duration::from_millis(5)));
-        assert_eq!(turn.finish(TerminalStatus::Completed), TerminalStatus::Cancelled);
+        assert_eq!(
+            turn.finish(TerminalStatus::Completed),
+            TerminalStatus::Cancelled
+        );
         assert_eq!(runtime.get_state(&ws)["busy"], false);
         assert_eq!(runtime.get_state(&ws)["aborting"], false);
 
         // Close flow transitions to Closed and denies any pending approval
         let turn = runtime.lifecycle.begin_turn().unwrap();
-        let ticket = runtime.lifecycle.register_approval(Some("write_file")).unwrap();
+        let ticket = runtime
+            .lifecycle
+            .register_approval(Some("write_file"))
+            .unwrap();
         runtime.lifecycle.close();
         assert!(runtime.lifecycle.is_closed());
         assert!(!runtime.lifecycle.is_busy());
         assert!(!runtime.lifecycle.has_pending_approval());
         assert!(!ticket.wait_blocking(&runtime.lifecycle, Duration::from_millis(5)));
-        assert_eq!(turn.finish(TerminalStatus::Completed), TerminalStatus::Closed);
-        assert_eq!(runtime.lifecycle.last_terminal_status(), Some(TerminalStatus::Closed));
+        assert_eq!(
+            turn.finish(TerminalStatus::Completed),
+            TerminalStatus::Closed
+        );
+        assert_eq!(
+            runtime.lifecycle.last_terminal_status(),
+            Some(TerminalStatus::Closed)
+        );
 
         let _ = std::fs::remove_dir_all(&ws);
     }
