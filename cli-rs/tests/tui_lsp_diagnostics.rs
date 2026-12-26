@@ -118,13 +118,16 @@ fn lsp_diagnostics_states_loading_empty_ready_stale_and_error_recovery() {
     let mut st = build_state(&ws);
     let mut term = Terminal::new(TestBackend::new(120, 36)).unwrap();
 
-    // 1. Initial state is Loading, and cockpit stays compact at rest (no split rail, no badge).
+    // 1. Initial state is Loading; split rail stays visible on wide terminals, no composer LSP badge.
     assert_eq!(st.lsp_diagnostics.status, LspDiagnosticsStatus::Loading);
-    assert!(!st.should_show_context_rail(120));
+    assert!(st.should_show_context_rail(120));
     term.draw(|f| draw_ui(f, &mut st)).unwrap();
     let rest_loading = buffer_text(&term);
-    assert!(!rest_loading.contains("CONTEXT"));
-    assert!(!rest_loading.contains("LSP "));
+    assert!(rest_loading.contains("CONTEXT"));
+    assert!(rest_loading
+        .lines()
+        .filter(|line| line.contains("supervised"))
+        .all(|line| !line.contains("LSP ")));
 
     // Inspector explicitly renders LOADING state.
     st.active_inspector = ActiveInspector::Lsp;

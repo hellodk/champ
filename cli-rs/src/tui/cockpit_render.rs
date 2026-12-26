@@ -775,6 +775,7 @@ struct ComposerTopRender {
     model_span: (u16, u16),
     health_span: (u16, u16),
     mode_span: (u16, u16),
+    sandbox_span: (u16, u16),
 }
 
 fn composer_top_render(state: &TuiState, compact: bool) -> ComposerTopRender {
@@ -875,6 +876,9 @@ fn composer_top_render(state: &TuiState, compact: bool) -> ComposerTopRender {
     let sep_mid = "  ";
     let sep_pipe = " | ";
 
+    let (sandbox_active, sandbox_label) = crate::agent::jobs::sandbox_badge();
+    let sandbox_color = if sandbox_active { t.ok() } else { t.warn() };
+
     let diag_prefix_w = diag_badge
         .as_ref()
         .map(|badge| Span::raw(badge.as_str()).width().saturating_add(3) as u16)
@@ -885,10 +889,12 @@ fn composer_top_render(state: &TuiState, compact: bool) -> ComposerTopRender {
     let health_w = Span::raw(&health_label).width() as u16;
     let sep_pipe_w = sep_pipe.len() as u16;
     let mode_w = Span::raw(&mode_text).width() as u16;
+    let sandbox_w = Span::raw(sandbox_label).width() as u16;
 
     let model_start = diag_prefix_w + ws_w;
     let health_start = model_start + model_w + sep_mid_w;
     let mode_start = health_start + health_w + sep_pipe_w;
+    let sandbox_start = mode_start + mode_w + sep_pipe_w;
 
     let mut spans = Vec::new();
     if let Some(diag_badge) = &diag_badge {
@@ -907,8 +913,6 @@ fn composer_top_render(state: &TuiState, compact: bool) -> ComposerTopRender {
         ));
         spans.push(Span::styled(" | ", Style::default().fg(t.muted())));
     }
-    let (sandbox_active, sandbox_label) = crate::agent::jobs::sandbox_badge();
-    let sandbox_color = if sandbox_active { t.ok() } else { t.warn() };
     spans.extend([
         Span::styled(left_prefix, Style::default().fg(t.muted())),
         Span::styled(
@@ -941,6 +945,7 @@ fn composer_top_render(state: &TuiState, compact: bool) -> ComposerTopRender {
         model_span: (model_start, model_w),
         health_span: (health_start, health_w),
         mode_span: (mode_start, mode_w),
+        sandbox_span: (sandbox_start, sandbox_w),
     }
 }
 
@@ -1471,6 +1476,12 @@ pub fn draw_v8_layout(f: &mut Frame, state: &mut TuiState) {
         comp_chunks[0].x.saturating_add(top.mode_span.0),
         top_text_y,
         top.mode_span.1,
+        1,
+    ));
+    state.click_regions.composer_sandbox = Some(Rect::new(
+        comp_chunks[0].x.saturating_add(top.sandbox_span.0),
+        top_text_y,
+        top.sandbox_span.1,
         1,
     ));
 

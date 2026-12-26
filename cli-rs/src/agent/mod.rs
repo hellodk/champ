@@ -566,6 +566,62 @@ impl AgentRuntimeContext {
         .await
     }
 
+    /// Proactive compaction that also accounts for serialized tool-schema tokens
+    /// and shrinks oversized tool outputs if a short transcript still exceeds budget.
+    pub async fn compact_with_tools(
+        &mut self,
+        tools: &[Value],
+        force: bool,
+    ) -> compaction::CompactionReport {
+        let cpt = self.token_calibration.chars_per_token;
+        let tools_tokens = compaction::estimate_tools_tokens(tools, cpt);
+        let cw = self.endpoint.capabilities.context_window;
+        if !force
+            && !compaction::needs_compaction_with_overhead(
+                &self.messages,
+                tools_tokens,
+                cw,
+                self.proactive_compact_ratio,
+                cpt,
+            )
+        {
+            let before = compaction::estimate_messages_tokens_calibrated(&self.messages, cpt);
+            return compaction::CompactionReport {
+                compacted: false,
+                dropped_count: 0,
+                tokens_before: before,
+                tokens_after: before,
+                summary: String::new(),
+            };
+        }
+
+        let mut report = compaction::compact_messages_calibrated(
+            &self.endpoint,
+            &mut self.messages,
+            Some(&self.workspace),
+            self.session_id.as_deref(),
+            true,
+            self.proactive_compact_ratio,
+            cpt,
+            None,
+        )
+        .await;
+
+        let budget = ((cw as f64) * self.proactive_compact_ratio.clamp(0.25, 0.98)) as usize;
+        let msg_budget = budget.saturating_sub(tools_tokens);
+        let after_compact = compaction::estimate_messages_tokens_calibrated(&self.messages, cpt);
+        if after_compact > msg_budget {
+            let saved =
+                compaction::shrink_oversized_tool_outputs(&mut self.messages, msg_budget, cpt);
+            if saved > 0 {
+                report.compacted = true;
+                report.tokens_after =
+                    compaction::estimate_messages_tokens_calibrated(&self.messages, cpt);
+            }
+        }
+        report
+    }
+
     pub fn reset_conversation(&mut self) {
         self.messages = vec![json!({
             "role": "system",
@@ -1041,82 +1097,123 @@ pub async fn run_loop_with_ctx(
         budget_tracker.record_turn();
 
         advance_turn_phase(&mut turn_sm, turn_state::TurnPhase::CompactingContext)?;
-        let _compact_report = ctx.compact(false).await;
-        advance_turn_phase(
-            &mut turn_sm,
-            turn_state::TurnPhase::StreamingModel { attempt: 1 },
-        )?;
-        let ep = ctx.endpoint.clone();
-        crate::routing_state::record_coding_turn(&ep.id, ep.kind.as_str(), &ep.model, &ep.name);
-        let abort_ref = hooks.abort.as_deref();
-        let mut router = ThinkingTagRouter::default();
+        let _compact_report = ctx.compact_with_tools(&tools, false).await;
+        const MAX_CONTEXT_OVERFLOW_RETRIES: u8 = 2;
+        let mut overflow_attempt: u8 = 0;
+        let mut resp = loop {
+            advance_turn_phase(
+                &mut turn_sm,
+                turn_state::TurnPhase::StreamingModel {
+                    attempt: overflow_attempt.saturating_add(1),
+                },
+            )?;
+            let ep = ctx.endpoint.clone();
+            crate::routing_state::record_coding_turn(&ep.id, ep.kind.as_str(), &ep.model, &ep.name);
+            let abort_ref = hooks.abort.as_deref();
+            let mut router = ThinkingTagRouter::default();
 
-        let mut delta_cb = |chunk: &str| {
-            let (vis, reason) = router.push(chunk);
-            if !reason.is_empty() {
-                if let Some(cb) = hooks.on_reasoning.as_mut() {
-                    cb(&reason);
+            let mut delta_cb = |chunk: &str| {
+                let (vis, reason) = router.push(chunk);
+                if !reason.is_empty() {
+                    if let Some(cb) = hooks.on_reasoning.as_mut() {
+                        cb(&reason);
+                    }
                 }
-            }
-            if vis.is_empty() {
-                return;
-            }
-            if let Some(sink) = jsonl.as_mut() {
-                let _ = sink.message_delta(&vis);
-            } else if let Some(cb) = hooks.on_text.as_mut() {
-                cb(&vis);
-            } else if stream_to_stdout {
-                use std::io::Write;
-                print!("{vis}");
-                let _ = std::io::stdout().flush();
-            }
-        };
-
-        let mut resp = match llm::chat_stream(
-            &ep,
-            &ctx.messages,
-            &tools,
-            Some(&mut delta_cb),
-            abort_ref,
-        )
-        .await
-        {
-            Ok(r) => r,
-            Err(e) if e == "aborted" => {
-                advance_turn_phase(&mut turn_sm, turn_state::TurnPhase::Cancelled)?;
-                return Ok(("".into(), "cancelled"));
-            }
-            Err(e) => {
-                advance_turn_phase(
-                    &mut turn_sm,
-                    turn_state::TurnPhase::Failed { reason: e.clone() },
-                )?;
+                if vis.is_empty() {
+                    return;
+                }
                 if let Some(sink) = jsonl.as_mut() {
-                    let _ = sink.error(&e);
+                    let _ = sink.message_delta(&vis);
+                } else if let Some(cb) = hooks.on_text.as_mut() {
+                    cb(&vis);
+                } else if stream_to_stdout {
+                    use std::io::Write;
+                    print!("{vis}");
+                    let _ = std::io::stdout().flush();
                 }
-                if let Some(cb) = hooks.on_text.as_mut() {
-                    cb("");
+            };
+
+            match llm::chat_stream(&ep, &ctx.messages, &tools, Some(&mut delta_cb), abort_ref)
+                .await
+            {
+                Ok(r) => {
+                    let (tail_vis, tail_reason) = router.finish();
+                    if !tail_reason.is_empty() {
+                        if let Some(cb) = hooks.on_reasoning.as_mut() {
+                            cb(&tail_reason);
+                        }
+                    }
+                    if !tail_vis.is_empty() {
+                        if let Some(sink) = jsonl.as_mut() {
+                            let _ = sink.message_delta(&tail_vis);
+                        } else if let Some(cb) = hooks.on_text.as_mut() {
+                            cb(&tail_vis);
+                        } else if stream_to_stdout {
+                            use std::io::Write;
+                            print!("{tail_vis}");
+                            let _ = std::io::stdout().flush();
+                        }
+                    }
+                    break r;
                 }
-                return Err(e);
+                Err(e) if e == "aborted" => {
+                    advance_turn_phase(&mut turn_sm, turn_state::TurnPhase::Cancelled)?;
+                    return Ok(("".into(), "cancelled"));
+                }
+                Err(e) if overflow_attempt < MAX_CONTEXT_OVERFLOW_RETRIES => {
+                    if let Some(overflow) = compaction::parse_context_overflow(&e) {
+                        if let Some(limit) = overflow.context_limit {
+                            if limit > 0 && limit < ctx.endpoint.capabilities.context_window {
+                                ctx.endpoint.capabilities.context_window = limit;
+                            }
+                        }
+                        if let Some(prompt_toks) = overflow.prompt_tokens {
+                            ctx.token_calibration
+                                .observe(&ctx.messages, prompt_toks as u64);
+                        }
+                        advance_turn_phase(&mut turn_sm, turn_state::TurnPhase::CompactingContext)?;
+                        let report = ctx.compact_with_tools(&tools, true).await;
+                        let reduced = report.tokens_after < report.tokens_before;
+                        if reduced {
+                            overflow_attempt += 1;
+                            if jsonl.is_none() && hooks.on_text.is_none() {
+                                eprintln!(
+                                    "champ: context overflow ({} -> {} est. tokens, limit {}); compacted and retrying…",
+                                    report.tokens_before,
+                                    report.tokens_after,
+                                    ctx.endpoint.capabilities.context_window
+                                );
+                            }
+                            continue;
+                        }
+                    }
+                    advance_turn_phase(
+                        &mut turn_sm,
+                        turn_state::TurnPhase::Failed { reason: e.clone() },
+                    )?;
+                    if let Some(sink) = jsonl.as_mut() {
+                        let _ = sink.error(&e);
+                    }
+                    if let Some(cb) = hooks.on_text.as_mut() {
+                        cb("");
+                    }
+                    return Err(e);
+                }
+                Err(e) => {
+                    advance_turn_phase(
+                        &mut turn_sm,
+                        turn_state::TurnPhase::Failed { reason: e.clone() },
+                    )?;
+                    if let Some(sink) = jsonl.as_mut() {
+                        let _ = sink.error(&e);
+                    }
+                    if let Some(cb) = hooks.on_text.as_mut() {
+                        cb("");
+                    }
+                    return Err(e);
+                }
             }
         };
-        let (tail_vis, tail_reason) = router.finish();
-        if !tail_reason.is_empty() {
-            if let Some(cb) = hooks.on_reasoning.as_mut() {
-                cb(&tail_reason);
-            }
-        }
-        if !tail_vis.is_empty() {
-            if let Some(sink) = jsonl.as_mut() {
-                let _ = sink.message_delta(&tail_vis);
-            } else if let Some(cb) = hooks.on_text.as_mut() {
-                cb(&tail_vis);
-            } else if stream_to_stdout {
-                use std::io::Write;
-                print!("{tail_vis}");
-                let _ = std::io::stdout().flush();
-            }
-        }
         resp.content = strip_thinking_tags(&resp.content);
 
         if let Some(ref u) = resp.usage {
