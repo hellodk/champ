@@ -1560,8 +1560,14 @@ pub(super) async fn execute_inner_with_context(
             check_allowed_write_path(workspace, &path, allowed_write_paths)?;
             let contained = super::contained_fs::ContainedPath::open_write(workspace, &rel)?;
             let text = contained.read_existing_to_string()?;
-            if !text.contains(&old) {
+            let match_count = text.matches(&old).count();
+            if match_count == 0 {
                 return Err("old_string not found".into());
+            }
+            if !replace_all && match_count > 1 {
+                return Err(format!(
+                    "old_string is ambiguous ({match_count} matches); provide more context or set replace_all: true"
+                ));
             }
             let updated = if replace_all {
                 text.replace(&old, &new)
@@ -2477,10 +2483,7 @@ mod tests {
         )
         .await
         .unwrap_err();
-        assert!(
-            ambiguous.contains("Ambiguous match"),
-            "got: {ambiguous}"
-        );
+        assert!(ambiguous.contains("Ambiguous match"), "got: {ambiguous}");
         assert_eq!(fs::read_to_string(ws.join("cfg.txt")).unwrap(), orig);
 
         // Overlapping hunks: second hunk is made ambiguous/unmatched by the first.
@@ -2496,8 +2499,14 @@ mod tests {
             None,
         )
         .await;
-        assert!(overlapping.is_ok(), "one remaining unique match should succeed: {overlapping:?}");
-        assert_eq!(fs::read_to_string(ws.join("cfg.txt")).unwrap(), "changed\ntimeout = 60\n");
+        assert!(
+            overlapping.is_ok(),
+            "one remaining unique match should succeed: {overlapping:?}"
+        );
+        assert_eq!(
+            fs::read_to_string(ws.join("cfg.txt")).unwrap(),
+            "changed\ntimeout = 60\n"
+        );
 
         // Zero matches rejects deterministically and leaves bytes unchanged.
         let before = fs::read_to_string(ws.join("cfg.txt")).unwrap();

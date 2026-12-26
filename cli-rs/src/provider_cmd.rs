@@ -2711,14 +2711,374 @@ pub fn run_model(workspace: &Path, argv: &[String]) -> (i32, String, String) {
                 Err(e) => (1, String::new(), format!("champ: {e}\n")),
             }
         }
+        "add" => {
+            if let Some(err) = reject_extra_positionals(&positionals, 3, "model add") {
+                return err;
+            }
+            let Some(spec) = positionals.get(2) else {
+                return (
+                    2,
+                    String::new(),
+                    "champ: missing <endpoint-id>/<model> for \"model add\"\n".into(),
+                );
+            };
+            let (ep_ref, model) = match split_endpoint_and_model(spec) {
+                Ok(v) => v,
+                Err(e) => return (2, String::new(), format!("champ: {e}\n")),
+            };
+            match add_model_to_endpoint(ep_ref, model) {
+                Ok(entry) => {
+                    let id = entry.get("id").and_then(|v| v.as_str()).unwrap_or(model);
+                    (
+                        0,
+                        format!("Added model {ep_ref}/{id}.\n"),
+                        String::new(),
+                    )
+                }
+                Err(e) => (1, String::new(), format!("champ: {e}\n")),
+            }
+        }
+        "edit" | "rename" => {
+            if let Some(err) = reject_extra_positionals(&positionals, 4, "model edit") {
+                return err;
+            }
+            let Some(spec) = positionals.get(2) else {
+                return (
+                    2,
+                    String::new(),
+                    "champ: missing <endpoint-id>/<old-model> for \"model edit\"\n".into(),
+                );
+            };
+            let Some(new_model) = positionals.get(3) else {
+                return (
+                    2,
+                    String::new(),
+                    "champ: missing <new-model> for \"model edit\"\n".into(),
+                );
+            };
+            let (ep_ref, old_model) = match split_endpoint_and_model(spec) {
+                Ok(v) => v,
+                Err(e) => return (2, String::new(), format!("champ: {e}\n")),
+            };
+            match edit_model_in_endpoint(ep_ref, old_model, new_model) {
+                Ok(entry) => {
+                    let id = entry
+                        .get("id")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or(new_model);
+                    (
+                        0,
+                        format!("Updated model {ep_ref}/{old_model} -> {id}.\n"),
+                        String::new(),
+                    )
+                }
+                Err(e) => (1, String::new(), format!("champ: {e}\n")),
+            }
+        }
+        "remove" | "rm" => {
+            if let Some(err) = reject_extra_positionals(&positionals, 3, "model remove") {
+                return err;
+            }
+            let Some(spec) = positionals.get(2) else {
+                return (
+                    2,
+                    String::new(),
+                    "champ: missing <endpoint-id>/<model> for \"model remove\"\n".into(),
+                );
+            };
+            let (ep_ref, model) = match split_endpoint_and_model(spec) {
+                Ok(v) => v,
+                Err(e) => return (2, String::new(), format!("champ: {e}\n")),
+            };
+            match remove_model_from_endpoint(ep_ref, model) {
+                Ok(()) => (
+                    0,
+                    format!("Removed model {ep_ref}/{model}.\n"),
+                    String::new(),
+                ),
+                Err(e) => (1, String::new(), format!("champ: {e}\n")),
+            }
+        }
         other => (
             2,
             String::new(),
             format!(
-                "champ: unknown model subcommand \"{other}\" (expected: use, assign, smart, scope, pool, failover)\n"
+                "champ: unknown model subcommand \"{other}\" (expected: use, assign, smart, scope, pool, failover, add, edit, remove)\n"
             ),
         ),
     }
+}
+
+/// Summary row for a model inside an endpoint's catalogue.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EndpointModelEntry {
+    pub id: String,
+    pub caps: Vec<String>,
+    pub is_active: bool,
+}
+
+const MAX_MODEL_ID_LEN: usize = 256;
+
+/// Validate a model identifier before adding or renaming it in config.
+pub fn validate_model_id(raw: &str) -> Result<String, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("Model identifier cannot be empty.".into());
+    }
+    if trimmed.len() > MAX_MODEL_ID_LEN {
+        return Err(format!(
+            "Model identifier exceeds maximum length of {MAX_MODEL_ID_LEN} characters."
+        ));
+    }
+    if trimmed.chars().any(|c| c.is_whitespace() || c.is_control()) {
+        return Err("Model identifier cannot contain whitespace or control characters.".into());
+    }
+    if trimmed.starts_with('/') || trimmed.ends_with('/') {
+        return Err("Model identifier cannot start or end with '/'.".into());
+    }
+    Ok(trimmed.to_string())
+}
+
+fn entry_model_id(entry: &Value) -> Option<&str> {
+    entry
+        .get("id")
+        .and_then(|v| v.as_str())
+        .or_else(|| entry.as_str())
+}
+
+fn active_assignment_roles_for(doc: &Value, endpoint_id: &str, model_id: &str) -> Vec<String> {
+    let mut roles = Vec::new();
+    if let Some(assignments) = doc.get("assignments").and_then(|v| v.as_object()) {
+        for (role, target) in assignments {
+            let ep = target.get("endpointId").and_then(|v| v.as_str());
+            let m = target.get("model").and_then(|v| v.as_str());
+            if ep == Some(endpoint_id) && m == Some(model_id) {
+                roles.push(role.clone());
+            }
+        }
+    }
+    roles.sort();
+    roles
+}
+
+/// List models configured on a given endpoint along with capabilities and active status.
+pub fn list_endpoint_models(endpoint_id: &str) -> Result<Vec<EndpointModelEntry>, String> {
+    let doc = read_providers_document()?;
+    let endpoints = doc
+        .get("endpoints")
+        .and_then(|v| v.as_array())
+        .ok_or_else(|| "invalid providers.json: missing endpoints array".to_string())?;
+    let idx = find_endpoint_index(endpoints, endpoint_id)
+        .ok_or_else(|| format!("endpoint \"{endpoint_id}\" not found"))?;
+    let ep = &endpoints[idx];
+    let resolved_id = ep.get("id").and_then(|v| v.as_str()).unwrap_or(endpoint_id);
+    let models = ep
+        .get("models")
+        .and_then(|v| v.as_array())
+        .cloned()
+        .unwrap_or_default();
+
+    let mut out = Vec::with_capacity(models.len());
+    for entry in models {
+        let Some(id) = entry_model_id(&entry).map(|s| s.to_string()) else {
+            continue;
+        };
+        let caps = entry
+            .get("capabilities")
+            .and_then(|v| v.as_array())
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|c| c.as_str().map(|s| s.to_string()))
+                    .collect()
+            })
+            .unwrap_or_default();
+        let is_active = !active_assignment_roles_for(&doc, resolved_id, &id).is_empty();
+        out.push(EndpointModelEntry {
+            id,
+            caps,
+            is_active,
+        });
+    }
+    Ok(out)
+}
+
+/// Add a validated model identifier to an endpoint without altering unrelated settings.
+pub fn add_model_to_endpoint(endpoint_id: &str, raw_model_id: &str) -> Result<Value, String> {
+    let model_id = validate_model_id(raw_model_id)?;
+    let mut doc = read_providers_document()?;
+    let endpoints = doc
+        .as_object_mut()
+        .and_then(|o| o.get_mut("endpoints"))
+        .and_then(|v| v.as_array_mut())
+        .ok_or_else(|| "invalid providers.json: missing endpoints array".to_string())?;
+    let idx = find_endpoint_index(endpoints, endpoint_id)
+        .ok_or_else(|| format!("endpoint \"{endpoint_id}\" not found"))?;
+    let ep_obj = endpoints[idx]
+        .as_object_mut()
+        .ok_or_else(|| "invalid endpoint entry".to_string())?;
+    let provider = ep_obj
+        .get("provider")
+        .and_then(|v| v.as_str())
+        .unwrap_or("openai-compatible")
+        .to_string();
+    let mut models = ep_obj
+        .get("models")
+        .and_then(|v| v.as_array())
+        .cloned()
+        .unwrap_or_default();
+    if models
+        .iter()
+        .any(|m| entry_model_id(m).is_some_and(|id| id == model_id))
+    {
+        return Err(format!(
+            "Model \"{model_id}\" already exists on endpoint \"{endpoint_id}\"."
+        ));
+    }
+    let classified = classify_discovered_model(&provider, &model_id);
+    models.push(classified.clone());
+    ep_obj.insert("models".into(), Value::Array(models));
+    write_providers_document(&doc)?;
+    Ok(classified)
+}
+
+/// Rename/replace a model identifier inside an endpoint, updating any active
+/// assignments that point to it and preserving unrelated endpoint settings.
+pub fn edit_model_in_endpoint(
+    endpoint_id: &str,
+    old_model_id: &str,
+    raw_new_model_id: &str,
+) -> Result<Value, String> {
+    let new_model_id = validate_model_id(raw_new_model_id)?;
+    let old_trimmed = old_model_id.trim();
+    if old_trimmed.is_empty() {
+        return Err("Current model identifier cannot be empty.".into());
+    }
+    let mut doc = read_providers_document()?;
+    let (resolved_ep_id, updated_entry) = {
+        let endpoints = doc
+            .as_object_mut()
+            .and_then(|o| o.get_mut("endpoints"))
+            .and_then(|v| v.as_array_mut())
+            .ok_or_else(|| "invalid providers.json: missing endpoints array".to_string())?;
+        let idx = find_endpoint_index(endpoints, endpoint_id)
+            .ok_or_else(|| format!("endpoint \"{endpoint_id}\" not found"))?;
+        let ep_obj = endpoints[idx]
+            .as_object_mut()
+            .ok_or_else(|| "invalid endpoint entry".to_string())?;
+        let resolved_id = ep_obj
+            .get("id")
+            .and_then(|v| v.as_str())
+            .unwrap_or(endpoint_id)
+            .to_string();
+        let provider = ep_obj
+            .get("provider")
+            .and_then(|v| v.as_str())
+            .unwrap_or("openai-compatible")
+            .to_string();
+        let mut models = ep_obj
+            .get("models")
+            .and_then(|v| v.as_array())
+            .cloned()
+            .unwrap_or_default();
+        let Some(pos) = models
+            .iter()
+            .position(|m| entry_model_id(m) == Some(old_trimmed))
+        else {
+            return Err(format!(
+                "Model \"{old_trimmed}\" not found on endpoint \"{resolved_id}\"."
+            ));
+        };
+        if new_model_id != old_trimmed
+            && models
+                .iter()
+                .enumerate()
+                .any(|(i, m)| i != pos && entry_model_id(m) == Some(new_model_id.as_str()))
+        {
+            return Err(format!(
+                "Model \"{new_model_id}\" already exists on endpoint \"{resolved_id}\"."
+            ));
+        }
+        let replacement = if let Some(obj) = models[pos].as_object() {
+            let mut next = obj.clone();
+            next.insert("id".into(), json!(new_model_id));
+            Value::Object(next)
+        } else {
+            classify_discovered_model(&provider, &new_model_id)
+        };
+        models[pos] = replacement.clone();
+        ep_obj.insert("models".into(), Value::Array(models));
+        (resolved_id, replacement)
+    };
+
+    // Keep any task assignments pointing at the renamed model consistent.
+    if new_model_id != old_trimmed {
+        if let Some(assignments) = doc.get_mut("assignments").and_then(|v| v.as_object_mut()) {
+            for target in assignments.values_mut() {
+                let ep_match = target.get("endpointId").and_then(|v| v.as_str())
+                    == Some(resolved_ep_id.as_str());
+                let model_match = target.get("model").and_then(|v| v.as_str()) == Some(old_trimmed);
+                if ep_match && model_match {
+                    if let Some(obj) = target.as_object_mut() {
+                        obj.insert("model".into(), json!(new_model_id));
+                    }
+                }
+            }
+        }
+    }
+
+    write_providers_document(&doc)?;
+    Ok(updated_entry)
+}
+
+/// Remove a model from an endpoint. Refuses to remove a model that is currently
+/// assigned as active so the user can select a replacement first.
+pub fn remove_model_from_endpoint(endpoint_id: &str, model_id: &str) -> Result<(), String> {
+    let target = model_id.trim();
+    if target.is_empty() {
+        return Err("Model identifier cannot be empty.".into());
+    }
+    let mut doc = read_providers_document()?;
+    let endpoints = doc
+        .get("endpoints")
+        .and_then(|v| v.as_array())
+        .ok_or_else(|| "invalid providers.json: missing endpoints array".to_string())?;
+    let idx = find_endpoint_index(endpoints, endpoint_id)
+        .ok_or_else(|| format!("endpoint \"{endpoint_id}\" not found"))?;
+    let resolved_id = endpoints[idx]
+        .get("id")
+        .and_then(|v| v.as_str())
+        .unwrap_or(endpoint_id)
+        .to_string();
+
+    let active_roles = active_assignment_roles_for(&doc, &resolved_id, target);
+    if !active_roles.is_empty() {
+        return Err(format!(
+            "Cannot remove active model \"{target}\" (used by: {}). Select a replacement model first with `champ model use` or the TUI model picker.",
+            active_roles.join(", ")
+        ));
+    }
+
+    let ep_obj = doc
+        .as_object_mut()
+        .and_then(|o| o.get_mut("endpoints"))
+        .and_then(|v| v.as_array_mut())
+        .and_then(|arr| arr.get_mut(idx))
+        .and_then(|v| v.as_object_mut())
+        .ok_or_else(|| "invalid endpoint entry".to_string())?;
+    let mut models = ep_obj
+        .get("models")
+        .and_then(|v| v.as_array())
+        .cloned()
+        .unwrap_or_default();
+    let before = models.len();
+    models.retain(|m| entry_model_id(m) != Some(target));
+    if models.len() == before {
+        return Err(format!(
+            "Model \"{target}\" not found on endpoint \"{resolved_id}\"."
+        ));
+    }
+    ep_obj.insert("models".into(), Value::Array(models));
+    write_providers_document(&doc)
 }
 
 #[cfg(test)]
@@ -3069,6 +3429,97 @@ mod tests {
             }
             other => panic!("unexpected credential kind: {other:?}"),
         }
+
+        let _ = fs::remove_dir_all(home);
+    }
+
+    #[test]
+    fn validate_model_id_rejects_empty_whitespace_control_and_long_ids() {
+        assert!(validate_model_id("").is_err());
+        assert!(validate_model_id("   ").is_err());
+        assert!(validate_model_id("bad model").is_err());
+        assert!(validate_model_id("bad\nmodel").is_err());
+        assert!(validate_model_id("/leading").is_err());
+        assert!(validate_model_id("trailing/").is_err());
+        assert!(validate_model_id(&"a".repeat(MAX_MODEL_ID_LEN + 1)).is_err());
+        assert_eq!(
+            validate_model_id("  qwen2.5-coder:7b  ").unwrap(),
+            "qwen2.5-coder:7b"
+        );
+    }
+
+    #[test]
+    fn model_catalogue_add_edit_remove_and_active_guard() {
+        let _guard = crate::security::TEST_ENV_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let home = std::env::temp_dir().join(format!("champ-rs-model-crud-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&home);
+        fs::create_dir_all(home.join(".champ")).unwrap();
+        let _restore = EnvVarsRestore {
+            champ_home: std::env::var("CHAMP_HOME").ok(),
+            champ_config: std::env::var("CHAMP_CONFIG").ok(),
+        };
+        std::env::set_var("CHAMP_HOME", &home);
+        std::env::remove_var("CHAMP_CONFIG");
+
+        let reg = json!({
+            "version": 1,
+            "endpoints": [
+                {
+                    "id": "ep_local",
+                    "name": "Local Ollama",
+                    "provider": "ollama",
+                    "baseUrl": "http://127.0.0.1:11434",
+                    "enabled": true,
+                    "customField": "keep-me",
+                    "models": [
+                        { "id": "llama3.2", "capabilities": ["chat"] }
+                    ]
+                }
+            ],
+            "assignments": {
+                "default": { "endpointId": "ep_local", "model": "llama3.2" }
+            },
+            "pools": []
+        });
+        fs::write(
+            home.join(".champ/providers.json"),
+            serde_json::to_string_pretty(&reg).unwrap(),
+        )
+        .unwrap();
+
+        // Add model and reject duplicate.
+        add_model_to_endpoint("ep_local", "qwen2.5-coder:7b").unwrap();
+        assert!(add_model_to_endpoint("ep_local", "qwen2.5-coder:7b").is_err());
+
+        // Active-model removal is guarded with a clear recovery hint.
+        let remove_active_err = remove_model_from_endpoint("ep_local", "llama3.2").unwrap_err();
+        assert!(remove_active_err.contains("active model"));
+        assert!(remove_active_err.contains("replacement"));
+
+        // Renaming active model updates assignment atomically.
+        edit_model_in_endpoint("ep_local", "llama3.2", "llama3.2:latest").unwrap();
+        let doc = read_providers_document().unwrap();
+        assert_eq!(doc["endpoints"][0]["customField"], "keep-me");
+        assert_eq!(doc["assignments"]["default"]["model"], "llama3.2:latest");
+
+        // Switch active model, then remove old one succeeds and persists.
+        let (code, _, err) = run_model(
+            &home,
+            &[
+                "model".into(),
+                "use".into(),
+                "ep_local/qwen2.5-coder:7b".into(),
+            ],
+        );
+        assert_eq!(code, 0, "{err}");
+        remove_model_from_endpoint("ep_local", "llama3.2:latest").unwrap();
+
+        let listed = list_endpoint_models("ep_local").unwrap();
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].id, "qwen2.5-coder:7b");
+        assert!(listed[0].is_active);
 
         let _ = fs::remove_dir_all(home);
     }
