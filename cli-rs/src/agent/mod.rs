@@ -1,3 +1,4 @@
+pub mod budget;
 pub mod compaction;
 pub mod contained_fs;
 mod integrations;
@@ -266,6 +267,9 @@ pub struct AgentRuntimeContext {
     pub token_calibration: compaction::TokenCalibration,
     pub job_owner_id: String,
     pub pending_approvals: tool_lifecycle::PendingApprovalTracker,
+    pub run_budget: Option<budget::RunBudget>,
+    pub last_stop_reason: Option<budget::StopReason>,
+    pub last_budget_usage: Option<budget::BudgetUsage>,
 }
 
 static AGENT_JOB_OWNER_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -327,6 +331,9 @@ impl AgentRuntimeContext {
             token_calibration: compaction::TokenCalibration::default(),
             job_owner_id: next_job_owner_id(),
             pending_approvals: tool_lifecycle::PendingApprovalTracker::new(),
+            run_budget: None,
+            last_stop_reason: None,
+            last_budget_usage: None,
         }
     }
 
@@ -972,6 +979,19 @@ pub async fn run_loop_with_ctx(
     let mut loop_guard_triggers: u32 = 0;
     let turn_started = std::time::Instant::now();
     let turn_budget = wall_clock::turn_wall_clock_budget();
+    let effective_budget = ctx
+        .run_budget
+        .clone()
+        .unwrap_or_else(|| budget::RunBudget {
+            max_turns: Some(max_iter),
+            max_tool_calls: None,
+            max_elapsed_secs: Some(turn_budget.as_secs()),
+            max_tokens: None,
+        })
+        .clamped_to_turns(max_iter);
+    let mut budget_tracker = budget::BudgetTracker::new(effective_budget);
+    ctx.last_stop_reason = None;
+    ctx.last_budget_usage = None;
     let mut turn_sm = turn_state::TurnStateMachine::new(
         ctx.session_id
             .clone()
@@ -982,10 +1002,19 @@ pub async fn run_loop_with_ctx(
 
     for iter in 0..max_iter {
         if hooks.is_cancelled() {
+            ctx.last_stop_reason = Some(budget::StopReason::UserCancelled);
+            ctx.last_budget_usage = Some(budget_tracker.usage());
             advance_turn_phase(&mut turn_sm, turn_state::TurnPhase::Cancelled)?;
             return Ok(("".into(), "cancelled"));
         }
         if turn_started.elapsed() >= turn_budget {
+            let reason = budget::StopReason::Timeout {
+                elapsed_secs: turn_started.elapsed().as_secs(),
+                limit_secs: turn_budget.as_secs(),
+            };
+            ctx.last_stop_reason = Some(reason.clone());
+            ctx.last_budget_usage = Some(budget_tracker.usage());
+            crate::diag_log::log_warn("budget", &reason.display_label());
             return finish_budget_limited_turn(
                 &mut turn_sm,
                 ctx,
@@ -997,6 +1026,19 @@ pub async fn run_loop_with_ctx(
             )
             .await;
         }
+        if let Some(stop_reason) = budget_tracker.check() {
+            ctx.last_stop_reason = Some(stop_reason.clone());
+            ctx.last_budget_usage = Some(budget_tracker.usage());
+            crate::diag_log::log_warn("budget", &stop_reason.display_label());
+            return finish_budget_limited_turn(
+                &mut turn_sm,
+                ctx,
+                session_id,
+                &format!("Run stopped: {}", stop_reason.display_label()),
+            )
+            .await;
+        }
+        budget_tracker.record_turn();
 
         advance_turn_phase(&mut turn_sm, turn_state::TurnPhase::CompactingContext)?;
         let _compact_report = ctx.compact(false).await;
@@ -1084,6 +1126,7 @@ pub async fn run_loop_with_ctx(
             ctx.cumulative_usage.prompt_tokens += u.prompt_tokens;
             ctx.cumulative_usage.completion_tokens += u.completion_tokens;
             ctx.cumulative_usage.total_tokens += u.total_tokens;
+            budget_tracker.record_tokens(u.total_tokens as u64);
         }
         ctx.messages.push(resp.to_assistant_message());
 
@@ -1269,6 +1312,8 @@ pub async fn run_loop_with_ctx(
                 &ctx.workspace,
             )
             .await;
+            ctx.last_stop_reason = Some(budget::StopReason::Completed);
+            ctx.last_budget_usage = Some(budget_tracker.usage());
             advance_turn_phase(&mut turn_sm, turn_state::TurnPhase::Completed)?;
             return Ok((resp.content, "success"));
         }
@@ -2345,6 +2390,17 @@ async fn execute_one_tool_lifecycle(
         let allowed_tools = ctx.allowed_tools.clone();
         let allowed_write_paths = ctx.allowed_write_paths.clone();
         let ssh_target = ctx.ssh_target.clone();
+        let remaining_budget = ctx.run_budget.as_ref().map(|parent| {
+            let used = ctx.last_budget_usage.clone().unwrap_or_default();
+            let requested = budget::RunBudget {
+                max_turns: None,
+                max_tool_calls: None,
+                max_elapsed_secs: None,
+                max_tokens: None,
+            };
+            parent.child_budget(&used, &requested)
+        });
+        let parent_run_id = ctx.session_id.clone();
         let abort = hooks.abort.clone();
         let on_delegated_agent = hooks
             .on_delegated_agent
@@ -2425,6 +2481,14 @@ async fn execute_one_tool_lifecycle(
                         allowed_tools,
                         allowed_write_paths,
                         ssh_target,
+                        budget: remaining_budget,
+                        correlation: Some(subagents::SubagentCorrelation {
+                            run_id: format!("sub-{call_id}"),
+                            parent_run_id,
+                            parent_tool_call_id: Some(call_id.to_string()),
+                            root_task_id: None,
+                            depth: subagent_depth + 1,
+                        }),
                     },
                     read_only,
                     auto_approve,
@@ -2434,11 +2498,13 @@ async fn execute_one_tool_lifecycle(
                 .await;
                 if let Some(callback) = &on_delegated_agent {
                     let status = match &result {
-                        Ok(outcome) if outcome.status == "completed" => {
+                        Ok(outcome) if outcome.state == subagents::SubagentRunState::Completed => {
                             crate::agent::runtime_lifecycle::TerminalStatus::Completed
                         }
-                        Ok(_) => crate::agent::runtime_lifecycle::TerminalStatus::Cancelled,
-                        Err(_) => crate::agent::runtime_lifecycle::TerminalStatus::Failed,
+                        Ok(outcome) if outcome.state == subagents::SubagentRunState::Cancelled => {
+                            crate::agent::runtime_lifecycle::TerminalStatus::Cancelled
+                        }
+                        Ok(_) | Err(_) => crate::agent::runtime_lifecycle::TerminalStatus::Failed,
                     };
                     if let Ok(mut callback) = callback.lock() {
                         callback(
@@ -2449,12 +2515,7 @@ async fn execute_one_tool_lifecycle(
                         );
                     }
                 }
-                result.map(|outcome| {
-                    format!(
-                        "[Subagent {} | model={}]\n{}",
-                        outcome.role, outcome.model, outcome.output
-                    )
-                })
+                result.map(|outcome| outcome.format_for_parent())
             },
         )
         .await;

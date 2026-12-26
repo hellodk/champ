@@ -8,17 +8,220 @@ use std::pin::Pin;
 use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
 
-#[cfg(test)]
-use serde::Deserialize;
-use serde::Serialize;
+use std::time::{Duration, Instant};
+
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
+use super::budget::{BudgetUsage, RunBudget, StopReason};
 use super::llm::{self, LlmEndpoint};
 use super::runtime_lifecycle::{RuntimeLifecycle, TerminalStatus};
 use super::{AgentRuntimeContext, TurnHooks};
 use crate::cancel::CancelHandle;
 
 pub const MAX_SUBAGENT_DEPTH: u8 = 3;
+
+static SUBAGENT_RUN_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+fn next_subagent_run_id() -> String {
+    let seq = SUBAGENT_RUN_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+    format!("sub-{}-{seq}", std::process::id())
+}
+
+/// Lifecycle state of a delegated child run.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SubagentRunState {
+    Pending,
+    Running,
+    Completed,
+    Partial,
+    Cancelled,
+    TimedOut,
+    BudgetExhausted,
+    PolicyDenied,
+    Failed,
+}
+
+impl SubagentRunState {
+    pub fn is_terminal(self) -> bool {
+        !matches!(self, Self::Pending | Self::Running)
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Pending => "pending",
+            Self::Running => "running",
+            Self::Completed => "completed",
+            Self::Partial => "partial",
+            Self::Cancelled => "cancelled",
+            Self::TimedOut => "timeout",
+            Self::BudgetExhausted => "budget_exhausted",
+            Self::PolicyDenied => "policy_denied",
+            Self::Failed => "failed",
+        }
+    }
+
+    pub fn from_stop_reason(reason: &StopReason, has_partial_output: bool) -> Self {
+        match reason {
+            StopReason::Completed => Self::Completed,
+            StopReason::UserCancelled => {
+                if has_partial_output {
+                    Self::Partial
+                } else {
+                    Self::Cancelled
+                }
+            }
+            StopReason::Timeout { .. } => {
+                if has_partial_output {
+                    Self::Partial
+                } else {
+                    Self::TimedOut
+                }
+            }
+            StopReason::BudgetExhausted { .. } => {
+                if has_partial_output {
+                    Self::Partial
+                } else {
+                    Self::BudgetExhausted
+                }
+            }
+            StopReason::PolicyDenied { .. } => Self::PolicyDenied,
+            StopReason::ProviderFailure { .. } | StopReason::Failed { .. } => Self::Failed,
+        }
+    }
+}
+
+/// Enforces legal transitions for [`SubagentRunState`]; terminal states are immutable.
+pub fn is_legal_subagent_transition(from: SubagentRunState, to: SubagentRunState) -> bool {
+    if from.is_terminal() {
+        return false;
+    }
+    matches!(
+        (from, to),
+        (
+            SubagentRunState::Pending,
+            SubagentRunState::Running
+                | SubagentRunState::Cancelled
+                | SubagentRunState::PolicyDenied
+                | SubagentRunState::TimedOut
+                | SubagentRunState::BudgetExhausted
+                | SubagentRunState::Failed
+        ) | (
+            SubagentRunState::Running,
+            SubagentRunState::Completed
+                | SubagentRunState::Partial
+                | SubagentRunState::Cancelled
+                | SubagentRunState::TimedOut
+                | SubagentRunState::BudgetExhausted
+                | SubagentRunState::PolicyDenied
+                | SubagentRunState::Failed
+        )
+    )
+}
+
+/// Correlation metadata preserved across nested parent → child delegation.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SubagentCorrelation {
+    pub run_id: String,
+    pub parent_run_id: Option<String>,
+    pub parent_tool_call_id: Option<String>,
+    pub root_task_id: Option<String>,
+    pub depth: u8,
+}
+
+impl SubagentCorrelation {
+    pub fn child_of(
+        parent: Option<&SubagentCorrelation>,
+        parent_tool_call_id: Option<String>,
+        depth: u8,
+    ) -> Self {
+        Self {
+            run_id: next_subagent_run_id(),
+            parent_run_id: parent.map(|p| p.run_id.clone()),
+            parent_tool_call_id,
+            root_task_id: parent.and_then(|p| p.root_task_id.clone()),
+            depth,
+        }
+    }
+}
+
+/// Categorized error kinds for delegated child runs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SubagentErrorKind {
+    DepthExceeded,
+    PolicyDenied,
+    InvalidModel,
+    Timeout,
+    BudgetExhausted,
+    ProviderFailure,
+    ToolFailure,
+    LifecycleError,
+    Cancelled,
+    Unknown,
+}
+
+/// Structured error envelope attached whenever a child run does not succeed.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SubagentErrorEnvelope {
+    pub kind: SubagentErrorKind,
+    pub message: String,
+    pub retryable: bool,
+}
+
+/// Retry policy for idempotent read-only operations inside delegated runs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SubagentRetryPolicy {
+    pub max_retries: u8,
+    pub backoff_ms: u64,
+}
+
+impl Default for SubagentRetryPolicy {
+    fn default() -> Self {
+        Self {
+            max_retries: 1,
+            backoff_ms: 250,
+        }
+    }
+}
+
+/// Returns true only for idempotent read-only tools that are safe to retry.
+/// Mutating, shell, delegation, and unknown/external tools return false.
+pub fn is_retryable_operation(tool_name: &str) -> bool {
+    matches!(
+        tool_name,
+        "read_file"
+            | "list_files"
+            | "grep_search"
+            | "search_files"
+            | "code_search"
+            | "git_status"
+            | "git_diff"
+            | "git_log"
+            | "lsp_hover"
+            | "lsp_diagnostics"
+            | "lsp_definition"
+            | "lsp_references"
+    )
+}
+
+/// Compute the earlier of a parent deadline and an optional child max duration.
+pub fn effective_deadline(
+    parent_deadline: Option<Instant>,
+    child_max_duration: Option<Duration>,
+) -> Option<Instant> {
+    let child_deadline = child_max_duration.map(|d| Instant::now() + d);
+    match (parent_deadline, child_deadline) {
+        (Some(p), Some(c)) => Some(p.min(c)),
+        (Some(p), None) => Some(p),
+        (None, Some(c)) => Some(c),
+        (None, None) => None,
+    }
+}
 
 #[derive(Debug, Clone)]
 pub struct SubagentRequest {
@@ -33,6 +236,8 @@ pub struct SubagentRequest {
     pub allowed_tools: Option<Vec<String>>,
     pub allowed_write_paths: Option<Vec<String>>,
     pub ssh_target: Option<crate::remote_ssh::SshTarget>,
+    pub budget: Option<RunBudget>,
+    pub correlation: Option<SubagentCorrelation>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -41,6 +246,53 @@ pub struct SubagentOutcome {
     pub model: String,
     pub status: String,
     pub output: String,
+    pub state: SubagentRunState,
+    pub stop_reason: StopReason,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub correlation: Option<SubagentCorrelation>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub partial_output: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error: Option<SubagentErrorEnvelope>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub usage: Option<BudgetUsage>,
+}
+
+impl SubagentOutcome {
+    pub fn is_failure(&self) -> bool {
+        self.error.is_some()
+            || matches!(
+                self.state,
+                SubagentRunState::Failed
+                    | SubagentRunState::PolicyDenied
+                    | SubagentRunState::TimedOut
+                    | SubagentRunState::BudgetExhausted
+                    | SubagentRunState::Cancelled
+            )
+    }
+
+    /// Format a clear, unambiguous summary for the parent agent that never
+    /// confuses a failure or partial result with an empty successful result.
+    pub fn format_for_parent(&self) -> String {
+        let header = format!(
+            "[Subagent {} | model={} | state={} | stop_reason={}]",
+            self.role,
+            self.model,
+            self.state.as_str(),
+            self.stop_reason.as_status_str()
+        );
+        if let Some(ref err) = self.error {
+            let mut body = format!("{header}\nError ({:?}): {}", err.kind, err.message);
+            if let Some(ref partial) = self.partial_output {
+                body.push_str(&format!("\n\nPartial output:\n{partial}"));
+            }
+            return body;
+        }
+        if let Some(ref partial) = self.partial_output {
+            return format!("{header}\nPartial output (incomplete):\n{partial}");
+        }
+        format!("{header}\n{}", self.output)
+    }
 }
 
 #[cfg(test)]
@@ -183,6 +435,10 @@ pub fn run_subagent_with_activity<'a>(
             None => parent_ep.clone(),
         };
 
+        let correlation = req
+            .correlation
+            .unwrap_or_else(|| SubagentCorrelation::child_of(None, None, req.depth + 1));
+
         if lifecycle.is_cancelled() || lifecycle.is_closed() {
             lifecycle.close();
             return Ok(SubagentOutcome {
@@ -190,6 +446,16 @@ pub fn run_subagent_with_activity<'a>(
                 model: ep.model,
                 status: TerminalStatus::Cancelled.as_str().to_string(),
                 output: String::new(),
+                state: SubagentRunState::Cancelled,
+                stop_reason: StopReason::UserCancelled,
+                correlation: Some(correlation),
+                partial_output: None,
+                error: Some(SubagentErrorEnvelope {
+                    kind: SubagentErrorKind::Cancelled,
+                    message: "subagent cancelled before execution started".into(),
+                    retryable: false,
+                }),
+                usage: None,
             });
         }
 
@@ -226,6 +492,7 @@ pub fn run_subagent_with_activity<'a>(
         ctx.allowed_tools = req.allowed_tools;
         ctx.allowed_write_paths = req.allowed_write_paths;
         ctx.ssh_target = req.ssh_target;
+        ctx.run_budget = req.budget;
         let mut hooks = TurnHooks {
             abort: Some(turn.abort_flag()),
             cancel: Some(turn.cancel_handle()),
@@ -248,24 +515,75 @@ pub fn run_subagent_with_activity<'a>(
             None,
         )
         .await;
+        let usage = ctx.last_budget_usage.clone();
+        let stop_from_ctx = ctx.last_stop_reason.clone();
         ctx.shutdown().await;
 
         let out = match res {
             Ok((output, status)) => {
-                let terminal = TerminalStatus::from_loop_status(status, turn.is_cancelled());
+                let cancelled = turn.is_cancelled();
+                let stop_reason = stop_from_ctx
+                    .unwrap_or_else(|| StopReason::from_loop_status(status, cancelled, None));
+                let has_partial = !output.trim().is_empty() && !stop_reason.is_success();
+                let state = SubagentRunState::from_stop_reason(&stop_reason, has_partial);
+                let terminal = match state {
+                    SubagentRunState::Completed => TerminalStatus::Completed,
+                    SubagentRunState::Cancelled => TerminalStatus::Cancelled,
+                    SubagentRunState::Partial => TerminalStatus::from_loop_status(status, cancelled),
+                    SubagentRunState::TimedOut
+                    | SubagentRunState::BudgetExhausted
+                    | SubagentRunState::PolicyDenied
+                    | SubagentRunState::Failed => TerminalStatus::Failed,
+                    SubagentRunState::Pending | SubagentRunState::Running => {
+                        TerminalStatus::from_loop_status(status, cancelled)
+                    }
+                };
                 let effective = turn.finish(terminal);
+                let error = if stop_reason.is_success() {
+                    None
+                } else {
+                    let kind = match &stop_reason {
+                        StopReason::UserCancelled => SubagentErrorKind::Cancelled,
+                        StopReason::PolicyDenied { .. } => SubagentErrorKind::PolicyDenied,
+                        StopReason::Timeout { .. } => SubagentErrorKind::Timeout,
+                        StopReason::BudgetExhausted { .. } => SubagentErrorKind::BudgetExhausted,
+                        StopReason::ProviderFailure { .. } => SubagentErrorKind::ProviderFailure,
+                        StopReason::Failed { .. } => SubagentErrorKind::Unknown,
+                        StopReason::Completed => SubagentErrorKind::Unknown,
+                    };
+                    Some(SubagentErrorEnvelope {
+                        kind,
+                        message: stop_reason.display_label(),
+                        retryable: false,
+                    })
+                };
+                let partial_output = if has_partial {
+                    Some(output.clone())
+                } else {
+                    None
+                };
                 crate::audit_log::record_tool(
                     workspace,
                     "subagent",
                     &policy.decision,
-                    "ok",
+                    if stop_reason.is_success() { "ok" } else { "stopped" },
                     Some(&req.role),
                 );
                 Ok(SubagentOutcome {
                     role: req.role,
                     model: ep.model,
-                    status: effective.as_str().to_string(),
+                    status: if stop_reason.is_success() {
+                        effective.as_str().to_string()
+                    } else {
+                        stop_reason.as_status_str().to_string()
+                    },
                     output,
+                    state,
+                    stop_reason,
+                    correlation: Some(correlation),
+                    partial_output,
+                    error,
+                    usage,
                 })
             }
             Err(e) => {
@@ -401,6 +719,8 @@ mod tests {
                 allowed_tools: None,
                 allowed_write_paths: None,
                 ssh_target: None,
+                budget: None,
+                correlation: None,
             },
             false,
             true,
@@ -475,6 +795,8 @@ mod tests {
                 allowed_tools: None,
                 allowed_write_paths: None,
                 ssh_target: None,
+                budget: None,
+                correlation: None,
             },
             false,
             true,
@@ -483,6 +805,9 @@ mod tests {
         .await
         .expect("pre-cancelled subagent returns cancelled outcome");
         assert_eq!(outcome.status, "cancelled");
+        assert_eq!(outcome.state, SubagentRunState::Cancelled);
+        assert!(outcome.is_failure());
+        assert!(outcome.error.is_some());
         assert!(child.is_closed(), "child lifecycle must close on shutdown");
         assert!(!child.is_busy(), "child must not leave stale busy state");
         assert_eq!(child.last_terminal_status(), Some(TerminalStatus::Closed));
@@ -511,5 +836,115 @@ mod tests {
             std::env::remove_var("CHAMP_HOME");
         }
         let _ = fs::remove_dir_all(&ws);
+    }
+
+    #[test]
+    fn legal_subagent_state_transitions_enforce_terminal_immutability() {
+        assert!(is_legal_subagent_transition(
+            SubagentRunState::Pending,
+            SubagentRunState::Running
+        ));
+        assert!(is_legal_subagent_transition(
+            SubagentRunState::Pending,
+            SubagentRunState::Cancelled
+        ));
+        assert!(is_legal_subagent_transition(
+            SubagentRunState::Running,
+            SubagentRunState::Completed
+        ));
+        assert!(is_legal_subagent_transition(
+            SubagentRunState::Running,
+            SubagentRunState::Partial
+        ));
+        assert!(!is_legal_subagent_transition(
+            SubagentRunState::Completed,
+            SubagentRunState::Running
+        ));
+        assert!(!is_legal_subagent_transition(
+            SubagentRunState::Failed,
+            SubagentRunState::Completed
+        ));
+        assert!(!is_legal_subagent_transition(
+            SubagentRunState::BudgetExhausted,
+            SubagentRunState::Running
+        ));
+    }
+
+    #[test]
+    fn retry_rules_allow_only_idempotent_read_only_tools() {
+        assert!(is_retryable_operation("read_file"));
+        assert!(is_retryable_operation("grep_search"));
+        assert!(is_retryable_operation("lsp_diagnostics"));
+
+        assert!(!is_retryable_operation("write_file"));
+        assert!(!is_retryable_operation("edit_file"));
+        assert!(!is_retryable_operation("run_command"));
+        assert!(!is_retryable_operation("delegate_task"));
+        assert!(!is_retryable_operation("unknown_mcp_tool"));
+    }
+
+    #[test]
+    fn correlation_and_deadline_propagate_across_nesting() {
+        let root = SubagentCorrelation {
+            run_id: "root-1".into(),
+            parent_run_id: None,
+            parent_tool_call_id: None,
+            root_task_id: Some("task-42".into()),
+            depth: 0,
+        };
+        let child = SubagentCorrelation::child_of(Some(&root), Some("call-1".into()), 1);
+        assert_eq!(child.parent_run_id.as_deref(), Some("root-1"));
+        assert_eq!(child.parent_tool_call_id.as_deref(), Some("call-1"));
+        assert_eq!(child.root_task_id.as_deref(), Some("task-42"));
+        assert_eq!(child.depth, 1);
+
+        let now = Instant::now();
+        let parent_deadline = now + Duration::from_secs(10);
+        let eff = effective_deadline(Some(parent_deadline), Some(Duration::from_secs(60)))
+            .expect("deadline");
+        assert_eq!(eff, parent_deadline, "child must not extend parent deadline");
+    }
+
+    #[test]
+    fn outcome_distinguishes_failure_from_empty_success_and_surfaces_partial() {
+        let empty_ok = SubagentOutcome {
+            role: "Reviewer".into(),
+            model: "mock".into(),
+            status: "completed".into(),
+            output: String::new(),
+            state: SubagentRunState::Completed,
+            stop_reason: StopReason::Completed,
+            correlation: None,
+            partial_output: None,
+            error: None,
+            usage: None,
+        };
+        assert!(!empty_ok.is_failure());
+        assert!(empty_ok.format_for_parent().contains("state=completed"));
+
+        let partial_fail = SubagentOutcome {
+            role: "Reviewer".into(),
+            model: "mock".into(),
+            status: "budget_exhausted".into(),
+            output: "partial findings".into(),
+            state: SubagentRunState::Partial,
+            stop_reason: StopReason::BudgetExhausted {
+                limit_kind: super::super::budget::BudgetLimitKind::Turns,
+                used: 3,
+                limit: 3,
+            },
+            correlation: None,
+            partial_output: Some("partial findings".into()),
+            error: Some(SubagentErrorEnvelope {
+                kind: SubagentErrorKind::BudgetExhausted,
+                message: "budget exhausted".into(),
+                retryable: false,
+            }),
+            usage: None,
+        };
+        assert!(partial_fail.is_failure());
+        let formatted = partial_fail.format_for_parent();
+        assert!(formatted.contains("Error (BudgetExhausted)"));
+        assert!(formatted.contains("partial findings"));
     }
 }
