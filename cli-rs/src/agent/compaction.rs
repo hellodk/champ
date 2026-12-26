@@ -79,6 +79,152 @@ pub fn estimate_messages_tokens(messages: &[Value]) -> usize {
     messages.iter().map(estimate_message_tokens).sum()
 }
 
+/// Estimate prompt tokens consumed by serialized tool schemas on every request.
+pub fn estimate_tools_tokens(tools: &[Value], chars_per_token: f64) -> usize {
+    if tools.is_empty() {
+        return 0;
+    }
+    let cpt = chars_per_token.clamp(2.0, 6.0);
+    let chars: usize = tools.iter().map(|t| t.to_string().len()).sum();
+    ((chars as f64 / cpt).ceil() as usize).max(1)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ContextOverflowInfo {
+    pub prompt_tokens: Option<usize>,
+    pub context_limit: Option<usize>,
+}
+
+fn parse_json_usize_field(haystack: &str, key: &str) -> Option<usize> {
+    let needle = format!("\"{key}\"");
+    let pos = haystack.find(&needle)?;
+    let rest = haystack[pos + needle.len()..].trim_start();
+    let rest = rest.strip_prefix(':')?.trim_start();
+    let digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
+    if digits.is_empty() {
+        return None;
+    }
+    digits.parse::<usize>().ok().filter(|&n| n > 0)
+}
+
+fn parse_number_after<'a>(haystack: &'a str, marker: &str) -> Option<usize> {
+    let pos = haystack.find(marker)?;
+    let rest = haystack[pos + marker.len()..].trim_start();
+    let digits: String = rest
+        .chars()
+        .skip_while(|c| !c.is_ascii_digit())
+        .take_while(|c| c.is_ascii_digit())
+        .collect();
+    if digits.is_empty() {
+        return None;
+    }
+    digits.parse::<usize>().ok().filter(|&n| n > 0)
+}
+
+fn parse_paren_tokens_after(haystack: &str, marker: &str) -> Option<usize> {
+    let pos = haystack.find(marker)?;
+    let rest = &haystack[pos + marker.len()..];
+    let open = rest.find('(')?;
+    let inside = rest[open + 1..].trim_start();
+    let digits: String = inside.chars().take_while(|c| c.is_ascii_digit()).collect();
+    if digits.is_empty() {
+        return None;
+    }
+    digits.parse::<usize>().ok().filter(|&n| n > 0)
+}
+
+/// Detect provider-agnostic context-window overflow errors (llama.cpp, vLLM,
+/// Ollama, LM Studio, OpenAI, Anthropic) and extract token counts when present.
+pub fn parse_context_overflow(err: &str) -> Option<ContextOverflowInfo> {
+    let lower = err.to_ascii_lowercase();
+    let is_overflow = lower.contains("exceed_context_size_error")
+        || lower.contains("exceeds the available context size")
+        || lower.contains("context_length_exceeded")
+        || lower.contains("context length exceeded")
+        || lower.contains("maximum context length")
+        || lower.contains("prompt is too long")
+        || lower.contains("input is too long")
+        || lower.contains("too many tokens")
+        || (lower.contains("request too large") && lower.contains("token"));
+    if !is_overflow {
+        return None;
+    }
+
+    let prompt_tokens = parse_json_usize_field(err, "n_prompt_tokens")
+        .or_else(|| parse_paren_tokens_after(&lower, "request"))
+        .or_else(|| parse_number_after(&lower, "resulted in "))
+        .or_else(|| parse_number_after(&lower, "prompt is too long:"));
+
+    let context_limit = parse_json_usize_field(err, "n_ctx")
+        .or_else(|| parse_json_usize_field(err, "max_context_length"))
+        .or_else(|| parse_paren_tokens_after(&lower, "available context size"))
+        .or_else(|| parse_number_after(&lower, "maximum context length is "))
+        .or_else(|| parse_number_after(&lower, "tokens > "));
+
+    Some(ContextOverflowInfo {
+        prompt_tokens,
+        context_limit,
+    })
+}
+
+/// Truncate the largest `tool` messages in-place so the transcript fits within
+/// `target_tokens`. Returns the estimated number of tokens reclaimed.
+pub fn shrink_oversized_tool_outputs(
+    messages: &mut [Value],
+    target_tokens: usize,
+    chars_per_token: f64,
+) -> usize {
+    const MIN_TOOL_CHARS: usize = 320;
+    let before = estimate_messages_tokens_calibrated(messages, chars_per_token);
+    if before <= target_tokens {
+        return 0;
+    }
+
+    let mut current = before;
+    for cap in [2_400usize, 1_200, 640, MIN_TOOL_CHARS] {
+        if current <= target_tokens {
+            break;
+        }
+        // Shrink largest tool outputs first so we preserve as much context as possible.
+        let mut tool_indices: Vec<(usize, usize)> = messages
+            .iter()
+            .enumerate()
+            .filter_map(|(i, m)| {
+                if m.get("role").and_then(|v| v.as_str()) != Some("tool") {
+                    return None;
+                }
+                let len = m
+                    .get("content")
+                    .and_then(|v| v.as_str())
+                    .map(|s| s.chars().count())?;
+                (len > cap).then_some((i, len))
+            })
+            .collect();
+        tool_indices.sort_by(|a, b| b.1.cmp(&a.1));
+
+        for (idx, _) in tool_indices {
+            if current <= target_tokens {
+                break;
+            }
+            if let Some(content) = messages[idx]
+                .get("content")
+                .and_then(|v| v.as_str())
+                .map(str::to_string)
+            {
+                let shrunk = slice_preserving_tail(&content, cap);
+                if shrunk.len() < content.len() {
+                    if let Some(obj) = messages[idx].as_object_mut() {
+                        obj.insert("content".to_string(), Value::String(shrunk));
+                    }
+                    current = estimate_messages_tokens_calibrated(messages, chars_per_token);
+                }
+            }
+        }
+    }
+
+    before.saturating_sub(current)
+}
+
 pub fn compaction_ratio() -> f64 {
     std::env::var("CHAMP_COMPACT_RATIO")
         .ok()
@@ -97,12 +243,24 @@ pub fn needs_compaction_calibrated(
     ratio: f64,
     chars_per_token: f64,
 ) -> bool {
-    if messages.len() <= MIN_KEEP_TAIL + 2 {
-        return false;
-    }
+    needs_compaction_with_overhead(messages, 0, context_window, ratio, chars_per_token)
+}
+
+pub fn needs_compaction_with_overhead(
+    messages: &[Value],
+    tools_tokens: usize,
+    context_window: usize,
+    ratio: f64,
+    chars_per_token: f64,
+) -> bool {
     let effective_ratio = ratio.clamp(0.25, 0.98);
     let budget = ((context_window as f64) * effective_ratio) as usize;
-    estimate_messages_tokens_calibrated(messages, chars_per_token) > budget
+    let total = estimate_messages_tokens_calibrated(messages, chars_per_token)
+        .saturating_add(tools_tokens);
+    if messages.len() <= MIN_KEEP_TAIL + 2 {
+        return total > budget && messages.len() > 2;
+    }
+    total > budget
 }
 
 pub fn needs_compaction(messages: &[Value], context_window: usize) -> bool {
@@ -363,11 +521,13 @@ pub async fn compact_messages_calibrated(
         };
     }
 
+    // Also use forced splitting when a short transcript already blew past the budget.
+    let force_split = force || messages.len() <= MIN_KEEP_TAIL + 2;
     let first_non_system = messages
         .iter()
         .position(|m| m.get("role").and_then(|v| v.as_str()) != Some("system"))
         .unwrap_or(messages.len());
-    let split = safe_split_index(messages, force);
+    let split = safe_split_index(messages, force_split);
     if split <= first_non_system {
         return CompactionReport {
             compacted: false,
@@ -718,5 +878,81 @@ mod tests {
         assert!(rep_one.compacted);
         assert_eq!(rep_one.dropped_count, 2);
         assert_eq!(single_pair.len(), 2);
+    }
+
+    #[test]
+    fn parses_context_overflow_errors_across_providers() {
+        let llama = r#"LLM HTTP 400 Bad Request: {"error":{"code":400,"message":"request (18375 tokens) exceeds the available context size (16384 tokens), try increasing it","type":"exceed_context_size_error","n_prompt_tokens":18375,"n_ctx":16384}}"#;
+        let info = parse_context_overflow(llama).expect("should parse llama.cpp overflow");
+        assert_eq!(info.prompt_tokens, Some(18_375));
+        assert_eq!(info.context_limit, Some(16_384));
+
+        let openai = "LLM HTTP 400: This model's maximum context length is 32768 tokens. However, your messages resulted in 35120 tokens.";
+        let info = parse_context_overflow(openai).expect("should parse openai overflow");
+        assert_eq!(info.prompt_tokens, Some(35_120));
+        assert_eq!(info.context_limit, Some(32_768));
+
+        let anthropic = "LLM HTTP 400: prompt is too long: 210000 tokens > 200000 maximum";
+        let info = parse_context_overflow(anthropic).expect("should parse anthropic overflow");
+        assert_eq!(info.prompt_tokens, Some(210_000));
+        assert_eq!(info.context_limit, Some(200_000));
+
+        assert_eq!(
+            parse_context_overflow("LLM HTTP 400: invalid parameter temperature"),
+            None
+        );
+    }
+
+    #[test]
+    fn needs_compaction_accounts_for_tools_and_short_overflowing_transcripts() {
+        let short_msgs = vec![
+            json!({"role": "system", "content": "sys"}),
+            json!({"role": "user", "content": "a".repeat(20_000)}),
+            json!({"role": "assistant", "content": "ok"}),
+        ];
+        // Short transcript (3 msgs) still triggers compaction when over budget.
+        assert!(needs_compaction_with_overhead(
+            &short_msgs,
+            0,
+            4_096,
+            0.85,
+            4.0
+        ));
+
+        let medium_msgs = vec![
+            json!({"role": "system", "content": "sys"}),
+            json!({"role": "user", "content": "b".repeat(8_000)}),
+            json!({"role": "assistant", "content": "ok"}),
+        ];
+        // Fits on its own (~2k tokens < 3.4k), overflows once 2k tool schema tokens are added.
+        assert!(!needs_compaction_with_overhead(
+            &medium_msgs,
+            0,
+            4_096,
+            0.85,
+            4.0
+        ));
+        assert!(needs_compaction_with_overhead(
+            &medium_msgs,
+            2_000,
+            4_096,
+            0.85,
+            4.0
+        ));
+    }
+
+    #[test]
+    fn shrink_oversized_tool_outputs_trims_largest_first() {
+        let mut msgs = vec![
+            json!({"role": "system", "content": "sys"}),
+            json!({"role": "user", "content": "inspect"}),
+            json!({"role": "tool", "tool_call_id": "1", "content": "small output"}),
+            json!({"role": "tool", "tool_call_id": "2", "content": "x".repeat(20_000)}),
+        ];
+        let saved = shrink_oversized_tool_outputs(&mut msgs, 1_000, 4.0);
+        assert!(saved > 0);
+        assert_eq!(msgs[2]["content"], "small output");
+        assert!(msgs[3]["content"].as_str().unwrap().len() < 3_000);
+        assert!(msgs[3]["content"].as_str().unwrap().contains("truncated"));
     }
 }

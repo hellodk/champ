@@ -252,10 +252,17 @@ mod tests {
             let mut term = Terminal::new(TestBackend::new(w, h)).unwrap();
             term.draw(|f| draw_ui(f, &mut st)).unwrap();
             let text = buffer_text(&term);
-            assert!(
-                !text.contains("CONTEXT"),
-                "idle healthy state should hide adaptive rail at {w}x{h}"
-            );
+            if w >= 100 {
+                assert!(
+                    text.contains("CONTEXT"),
+                    "wide terminal should show context rail by default at {w}x{h}"
+                );
+            } else {
+                assert!(
+                    !text.contains("CONTEXT"),
+                    "narrow terminal should hide context rail at {w}x{h}"
+                );
+            }
             assert!(!text.contains(" CHAMP "));
             assert!(!text.contains("internal-ep-999"));
         }

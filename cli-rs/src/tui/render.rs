@@ -42,12 +42,15 @@ fn blink_caret(tick: usize) -> &'static str {
 fn health_style(t: super::state::TuiTheme, status: &EndpointHealthStatus) -> Style {
     match status {
         EndpointHealthStatus::Online { .. } => Style::default().fg(t.ok()),
-        EndpointHealthStatus::AuthError(_) => Style::default().fg(t.warn()),
+        EndpointHealthStatus::AuthError(_) | EndpointHealthStatus::InvalidConfig(_) => {
+            Style::default().fg(t.warn())
+        }
         EndpointHealthStatus::Offline(_) => Style::default().fg(t.err()),
         EndpointHealthStatus::Checking => Style::default().fg(t.accent()),
-        EndpointHealthStatus::Disabled | EndpointHealthStatus::Unknown => {
-            Style::default().fg(t.muted())
-        }
+        EndpointHealthStatus::Disabled
+        | EndpointHealthStatus::Unknown
+        | EndpointHealthStatus::Empty
+        | EndpointHealthStatus::NoModel => Style::default().fg(t.muted()),
     }
 }
 
@@ -315,30 +318,26 @@ fn draw_ui_inner(f: &mut Frame, state: &mut TuiState) {
     if !has_blocking_overlay {
         if let Some(input_rect) = state.input_inner_rect {
             if input_rect.width > 0 && input_rect.height > 0 {
-                let cursor_pos = state.cursor_pos.min(state.input.len());
-                let before_cursor = &state.input[..cursor_pos];
-                let line_idx = before_cursor.bytes().filter(|&b| b == b'\n').count() as u16;
-                let current_line_slice = before_cursor
-                    .rsplit_once('\n')
-                    .map(|(_, tail)| tail)
-                    .unwrap_or(before_cursor);
-                let disp_w = 2 + Line::raw(current_line_slice).width();
-                let w = input_rect.width.max(1) as usize;
-                let wrapped_rows = (disp_w / w) as u16;
-                let col_offset = (disp_w % w) as u16;
+                let visual_rows =
+                    super::state::wrap_input_rows(&state.input, input_rect.width as usize);
+                let (cur_row, cur_col) =
+                    super::state::cursor_visual_pos(&visual_rows, &state.input, state.cursor_pos);
+                let vis_row = cur_row.saturating_sub(state.input_scroll) as u16;
                 let cursor_col = input_rect
                     .x
-                    .saturating_add(col_offset)
+                    .saturating_add(cur_col as u16)
                     .min(input_rect.right().saturating_sub(1));
                 let cursor_row = input_rect
                     .y
-                    .saturating_add(line_idx.saturating_add(wrapped_rows))
+                    .saturating_add(vis_row)
                     .min(input_rect.bottom().saturating_sub(1));
                 f.set_cursor_position((cursor_col, cursor_row));
             }
         }
     }
 
+    state.click_regions.autocomplete_popup_rect = None;
+    state.click_regions.autocomplete_rows.clear();
     let ac_items = state.active_autocomplete();
     if !ac_items.is_empty() && area.height >= 12 {
         let h = (ac_items.len() as u16 + 2).min(8);
@@ -350,20 +349,40 @@ fn draw_ui_inner(f: &mut Frame, state: &mut TuiState) {
             .min(ac_items.len().saturating_sub(1));
         let list_items: Vec<ListItem> = ac_items
             .iter()
-            .enumerate()
-            .map(|(i, s)| {
-                let prefix = if i == selected_ac { "▶ " } else { "  " };
-                ListItem::new(format!("{prefix}{s}"))
-            })
+            .map(|s| ListItem::new(format!("  {s}")))
             .collect();
-        let ac_list = List::new(list_items).style(modal_surface_style(t)).block(
-            Block::default()
-                .title(" Suggestions (Tab=Complete) ")
-                .borders(Borders::ALL)
-                .border_style(Style::default().fg(t.accent()))
-                .style(modal_surface_style(t)),
+        let ac_list = List::new(list_items)
+            .style(modal_surface_style(t))
+            .highlight_symbol("▶ ")
+            .highlight_style(Style::default().fg(t.accent()).add_modifier(Modifier::BOLD))
+            .block(
+                Block::default()
+                    .title(" Suggestions (Tab=Complete, Click/Scroll) ")
+                    .borders(Borders::ALL)
+                    .border_style(Style::default().fg(t.accent()))
+                    .style(modal_surface_style(t)),
+            );
+        let mut list_state = ListState::default().with_selected(Some(selected_ac));
+        let inner = Rect::new(
+            popup.x.saturating_add(1),
+            popup.y.saturating_add(1),
+            popup.width.saturating_sub(2),
+            popup.height.saturating_sub(2),
         );
-        f.render_widget(ac_list, popup);
+        f.render_stateful_widget(ac_list, popup, &mut list_state);
+        state.click_regions.autocomplete_popup_rect = Some(popup);
+        let ac_offset = list_state.offset();
+        let max_vis = inner.height as usize;
+        for vis in 0..max_vis {
+            let idx = ac_offset + vis;
+            if idx >= ac_items.len() {
+                break;
+            }
+            state.click_regions.autocomplete_rows.push((
+                Rect::new(inner.x, inner.y + vis as u16, inner.width, 1),
+                idx,
+            ));
+        }
     }
 
     if let Some(pending) = &state.pending_approval {
@@ -453,8 +472,8 @@ fn draw_ui_inner(f: &mut Frame, state: &mut TuiState) {
             ),
             Span::styled(pq.answer.clone(), Style::default().fg(t.fg())),
         ]))
-            .style(modal_surface_style(t))
-            .scroll((0, ans_h_scroll as u16));
+        .style(modal_surface_style(t))
+        .scroll((0, ans_h_scroll as u16));
         f.render_widget(ans_para, q_chunks[1]);
         f.render_widget(
             Paragraph::new("[Enter] Submit   [Esc] Dismiss")
@@ -559,11 +578,12 @@ fn record_list_rows(state: &mut TuiState, inner: Rect, total_rows: usize, offset
 
 fn modal_popup_rect(modal: &OverlayModal, compact: bool, area: Rect) -> Option<Rect> {
     let (px, py) = match modal {
-        OverlayModal::None | OverlayModal::KeybindingsHelp => return None,
+        OverlayModal::None => return None,
+        OverlayModal::KeybindingsHelp => (if compact { 92 } else { 72 }, 55),
         OverlayModal::ModelPicker { .. } => (if compact { 94 } else { 76 }, 68),
         OverlayModal::Settings { .. } => (if compact { 90 } else { 60 }, 45),
         OverlayModal::Sessions { .. } => (if compact { 90 } else { 65 }, 55),
-        OverlayModal::ConfirmSessionDelete { .. } => (if compact { 72 } else { 55 }, 40),
+        OverlayModal::ConfirmSessionDelete { .. } => (if compact { 88 } else { 55 }, 24),
         OverlayModal::Integrations => (if compact { 90 } else { 72 }, 55),
         OverlayModal::Plan => (if compact { 92 } else { 70 }, 55),
         OverlayModal::Details => (if compact { 92 } else { 70 }, 65),
@@ -584,7 +604,11 @@ fn draw_overlay_modal(f: &mut Frame, state: &mut TuiState, compact: bool, area: 
     let t = state.theme;
     state.click_regions.modal_list_rows.clear();
     let area = state.modal_transition.interpolate_rect(area);
-    state.click_regions.modal_rect = modal_popup_rect(&state.modal, compact, area);
+    if state.modal != OverlayModal::None {
+        state.click_regions.modal_rect = modal_popup_rect(&state.modal, compact, area);
+    } else if !state.show_keybindings {
+        state.click_regions.modal_rect = None;
+    }
     match &state.modal {
         OverlayModal::None => {}
         OverlayModal::ModelPicker { cursor, filter } => {
@@ -931,6 +955,7 @@ fn draw_overlay_modal(f: &mut Frame, state: &mut TuiState, compact: bool, area: 
             }
             let p = Paragraph::new(lines.join("\n"))
                 .style(modal_surface_style(t))
+                .scroll((state.modal_scroll.min(u16::MAX as usize) as u16, 0))
                 .wrap(Wrap { trim: false })
                 .block(
                     Block::default()
@@ -949,8 +974,10 @@ fn draw_overlay_modal(f: &mut Frame, state: &mut TuiState, compact: bool, area: 
                     "  No plan items recorded yet (todo_write updates appear here).",
                 )]
             } else {
-                state
-                    .plan_items
+                let start = state
+                    .modal_scroll
+                    .min(state.plan_items.len().saturating_sub(1));
+                state.plan_items[start..]
                     .iter()
                     .map(|item| {
                         let mark = match item.status.as_str() {
@@ -976,6 +1003,7 @@ fn draw_overlay_modal(f: &mut Frame, state: &mut TuiState, compact: bool, area: 
             f.render_widget(Clear, popup);
             let p = Paragraph::new(context_rail_lines(state))
                 .style(modal_surface_style(t))
+                .scroll((state.modal_scroll.min(u16::MAX as usize) as u16, 0))
                 .wrap(Wrap { trim: false })
                 .block(
                     Block::default()
@@ -1035,6 +1063,7 @@ fn draw_overlay_modal(f: &mut Frame, state: &mut TuiState, compact: bool, area: 
             };
             let p = Paragraph::new(body)
                 .style(modal_surface_style(t))
+                .scroll((state.modal_scroll.min(u16::MAX as usize) as u16, 0))
                 .wrap(Wrap { trim: false })
                 .block(
                     Block::default()
@@ -1068,6 +1097,7 @@ fn draw_overlay_modal(f: &mut Frame, state: &mut TuiState, compact: bool, area: 
             };
             let p = Paragraph::new(expand_tabs_for_tui(&body))
                 .style(modal_surface_style(t))
+                .scroll((state.modal_scroll.min(u16::MAX as usize) as u16, 0))
                 .wrap(Wrap { trim: false })
                 .block(
                     Block::default()
@@ -1127,6 +1157,7 @@ fn draw_overlay_modal(f: &mut Frame, state: &mut TuiState, compact: bool, area: 
             );
             let p = Paragraph::new(expand_tabs_for_tui(&body))
                 .style(modal_surface_style(t))
+                .scroll((state.modal_scroll.min(u16::MAX as usize) as u16, 0))
                 .wrap(Wrap { trim: false })
                 .block(
                     Block::default()
@@ -1143,6 +1174,7 @@ fn draw_overlay_modal(f: &mut Frame, state: &mut TuiState, compact: bool, area: 
             let body = crate::routing_state::explain_text();
             let p = Paragraph::new(expand_tabs_for_tui(&body))
                 .style(modal_surface_style(t))
+                .scroll((state.modal_scroll.min(u16::MAX as usize) as u16, 0))
                 .wrap(Wrap { trim: false })
                 .block(
                     Block::default()
@@ -1447,7 +1479,7 @@ fn draw_overlay_modal(f: &mut Frame, state: &mut TuiState, compact: bool, area: 
                 EndpointModalMode::List { cursor } => {
                     let outer = Block::default()
                         .title(
-                            " Endpoints (Enter/e=Edit, p=Test, t=Toggle, d=Delete, n=New, Esc=Close) ",
+                            " Endpoints (Enter/e=Edit, m=Models, p=Test, t=Toggle, d=Delete, n=New, Esc=Close) ",
                         )
                         .borders(Borders::ALL)
                         .border_style(Style::default().fg(t.accent()))
@@ -1529,6 +1561,8 @@ fn draw_overlay_modal(f: &mut Frame, state: &mut TuiState, compact: bool, area: 
                     let footer_line = if let Some(ep) = state.available_endpoints.get(cur) {
                         let health = if !ep.enabled {
                             EndpointHealthStatus::Disabled
+                        } else if ep.model_count == 0 {
+                            EndpointHealthStatus::NoModel
                         } else {
                             state
                                 .endpoint_health
@@ -1536,24 +1570,26 @@ fn draw_overlay_modal(f: &mut Frame, state: &mut TuiState, compact: bool, area: 
                                 .cloned()
                                 .unwrap_or(EndpointHealthStatus::Unknown)
                         };
-                        if let Some(detail) = health.detail() {
+                        if health.detail().is_some() {
                             Line::from(Span::styled(
                                 format!(
-                                    "⚠ {}: {} — press p to re-test",
+                                    "⚠ {}: {} — {}",
                                     ep.name,
-                                    truncate_chars(detail, 70)
+                                    truncate_chars(&health.explanation(), 64),
+                                    health.next_action(),
                                 ),
                                 Style::default().fg(t.err()),
                             ))
                         } else {
                             Line::from(Span::styled(
-                                "Press p to test all endpoints · y/c to copy URL · Enter/e to edit",
+                                format!("{} {}", health.explanation(), health.next_action()),
                                 Style::default().fg(t.muted()),
                             ))
                         }
                     } else {
+                        let empty = EndpointHealthStatus::Empty;
                         Line::from(Span::styled(
-                            "Press n to onboard a new LLM endpoint",
+                            format!("{} {}", empty.explanation(), empty.next_action()),
                             Style::default().fg(t.muted()),
                         ))
                     };
@@ -1570,7 +1606,7 @@ fn draw_overlay_modal(f: &mut Frame, state: &mut TuiState, compact: bool, area: 
                     name,
                     base_url,
                     enabled,
-                    credential_input,
+                    credential,
                     clear_credential,
                     error,
                 } => {
@@ -1582,54 +1618,64 @@ fn draw_overlay_modal(f: &mut Frame, state: &mut TuiState, compact: bool, area: 
                         }
                     };
                     let marker = |idx: usize| if *field == idx { "▶ " } else { "  " };
-                    let cred_display = if credential_input.is_empty() {
-                        "(unchanged — type key or env:VAR)".to_string()
-                    } else if credential_input.starts_with("env:") {
-                        credential_input.clone()
-                    } else {
-                        "•".repeat(credential_input.chars().count().min(32))
-                    };
-                    let name_caret = if *field == 0 { caret } else { "" };
-                    let url_caret = if *field == 1 { caret } else { "" };
-                    let cred_caret = if *field == 3 { caret } else { "" };
-                    let cred_line = if *field == 3 && credential_input.is_empty() {
-                        Line::from(vec![
-                            Span::styled(
-                                format!("{}Credential:       ", marker(3)),
-                                field_style(3),
-                            ),
-                            Span::styled(cred_caret, Style::default().fg(t.accent())),
-                            Span::styled(cred_display.clone(), Style::default().fg(t.muted())),
-                        ])
-                    } else {
-                        Line::from(vec![
-                            Span::styled(
-                                format!("{}Credential:       {cred_display}", marker(3)),
-                                field_style(3),
-                            ),
-                            Span::styled(cred_caret, Style::default().fg(t.accent())),
-                        ])
-                    };
+                    let render_editor_spans =
+                        |label: String,
+                         ed: &super::text_editor::SingleLineEditor,
+                         idx: usize,
+                         placeholder: Option<&str>| {
+                            let mut spans = vec![Span::styled(label, field_style(idx))];
+                            if ed.is_empty() {
+                                if *field == idx {
+                                    spans
+                                        .push(Span::styled(caret, Style::default().fg(t.accent())));
+                                }
+                                if let Some(ph) = placeholder {
+                                    spans.push(Span::styled(
+                                        ph.to_string(),
+                                        Style::default().fg(t.muted()),
+                                    ));
+                                }
+                                return (Line::from(spans), 0u16);
+                            }
+                            let parts = ed.display_parts();
+                            spans.push(Span::styled(parts.before, field_style(idx)));
+                            if !parts.selected.is_empty() {
+                                spans.push(Span::styled(
+                                    parts.selected,
+                                    Style::default().bg(t.accent()).fg(t.bg()),
+                                ));
+                            } else if *field == idx {
+                                spans.push(Span::styled(caret, Style::default().fg(t.accent())));
+                            }
+                            spans.push(Span::styled(parts.after, field_style(idx)));
+                            (Line::from(spans), parts.cursor_col)
+                        };
+                    let (name_line, name_col) = render_editor_spans(
+                        format!("{}Name:             ", marker(0)),
+                        name,
+                        0,
+                        None,
+                    );
+                    let (url_line, url_col) = render_editor_spans(
+                        format!("{}Base URL:         ", marker(1)),
+                        base_url,
+                        1,
+                        None,
+                    );
+                    let (cred_line, cred_col) = render_editor_spans(
+                        format!("{}Credential:       ", marker(3)),
+                        credential,
+                        3,
+                        Some("(unchanged — type key or env:VAR)"),
+                    );
                     let mut lines = vec![
                         Line::from(Span::styled(
                             format!("Editing endpoint: {id}"),
                             Style::default().fg(t.muted()),
                         )),
                         Line::from(""),
-                        Line::from(vec![
-                            Span::styled(
-                                format!("{}Name:             {name}", marker(0)),
-                                field_style(0),
-                            ),
-                            Span::styled(name_caret, Style::default().fg(t.accent())),
-                        ]),
-                        Line::from(vec![
-                            Span::styled(
-                                format!("{}Base URL:         {base_url}", marker(1)),
-                                field_style(1),
-                            ),
-                            Span::styled(url_caret, Style::default().fg(t.accent())),
-                        ]),
+                        name_line,
+                        url_line,
                         Line::from(Span::styled(
                             format!(
                                 "{}Enabled:          [{}]",
@@ -1649,7 +1695,7 @@ fn draw_overlay_modal(f: &mut Frame, state: &mut TuiState, compact: bool, area: 
                         )),
                         Line::from(""),
                         Line::from(Span::styled(
-                            "Tab/↑/↓=Field · Space=Toggle · Enter=Save · Esc=Back",
+                            "Tab/↑/↓=Field · Left/Right/Home/End/Ctrl+A · Space=Toggle · Enter=Save · Esc=Back",
                             Style::default().fg(t.muted()),
                         )),
                     ];
@@ -1673,19 +1719,11 @@ fn draw_overlay_modal(f: &mut Frame, state: &mut TuiState, compact: bool, area: 
                             .style(modal_surface_style(t)),
                         inner,
                     );
-                    // Position real blinking terminal cursor on active text field
                     if inner.width > 20 && inner.height > 6 {
                         let cursor_pos_opt = match *field {
-                            0 => Some((20 + Line::raw(name.as_str()).width() as u16, 2u16)),
-                            1 => Some((20 + Line::raw(base_url.as_str()).width() as u16, 3u16)),
-                            3 => {
-                                let w = if credential_input.is_empty() {
-                                    0
-                                } else {
-                                    Line::raw(cred_display.as_str()).width() as u16
-                                };
-                                Some((20 + w, 5u16))
-                            }
+                            0 => Some((20 + name_col, 2u16)),
+                            1 => Some((20 + url_col, 3u16)),
+                            3 => Some((20 + cred_col, 5u16)),
                             _ => None,
                         };
                         if let Some((col_off, row_off)) = cursor_pos_opt {
@@ -1700,6 +1738,131 @@ fn draw_overlay_modal(f: &mut Frame, state: &mut TuiState, compact: bool, area: 
                             f.set_cursor_position((cx, cy));
                         }
                     }
+                }
+                EndpointModalMode::Models {
+                    endpoint_id,
+                    endpoint_name,
+                    cursor,
+                    models,
+                    edit_mode,
+                    error,
+                } => {
+                    use super::state::EndpointModelEditMode;
+                    let outer = Block::default()
+                        .title(format!(" Models — {endpoint_name} ({endpoint_id}) "))
+                        .borders(Borders::ALL)
+                        .border_style(Style::default().fg(t.accent()))
+                        .style(modal_surface_style(t));
+                    let inner = outer.inner(popup);
+                    f.render_widget(outer, popup);
+
+                    let chunks = Layout::default()
+                        .direction(Direction::Vertical)
+                        .constraints([Constraint::Min(1), Constraint::Length(4)])
+                        .split(inner);
+
+                    let items: Vec<ListItem> = if models.is_empty() {
+                        vec![ListItem::new(
+                            "  No models in catalogue yet. Press a to add a model.",
+                        )]
+                    } else {
+                        models
+                            .iter()
+                            .enumerate()
+                            .map(|(i, m)| {
+                                let prefix = if i == *cursor { "▶ " } else { "  " };
+                                let active_tag = if m.is_active { " [active]" } else { "" };
+                                let caps = if m.caps.is_empty() {
+                                    String::new()
+                                } else {
+                                    format!(
+                                        " {}",
+                                        m.caps
+                                            .iter()
+                                            .map(|c| format!("[{c}]"))
+                                            .collect::<Vec<_>>()
+                                            .join(" ")
+                                    )
+                                };
+                                let style = if i == *cursor {
+                                    Style::default().fg(t.accent()).add_modifier(Modifier::BOLD)
+                                } else if m.is_active {
+                                    Style::default().fg(t.ok())
+                                } else {
+                                    Style::default().fg(t.fg())
+                                };
+                                ListItem::new(Span::styled(
+                                    format!("{prefix}{}{active_tag}{caps}", m.id),
+                                    style,
+                                ))
+                            })
+                            .collect()
+                    };
+                    let sel = if models.is_empty() {
+                        None
+                    } else {
+                        Some((*cursor).min(models.len().saturating_sub(1)))
+                    };
+                    let list = List::new(items).style(modal_surface_style(t));
+                    let mut list_state = ListState::default().with_selected(sel);
+                    f.render_stateful_widget(list, chunks[0], &mut list_state);
+
+                    let mut footer_lines = Vec::new();
+                    match edit_mode {
+                        EndpointModelEditMode::None => {
+                            footer_lines.push(Line::from(Span::styled(
+                                "a=Add · Enter/e=Rename · s=Set Active · d=Remove · Esc=Back",
+                                Style::default().fg(t.muted()),
+                            )));
+                        }
+                        EndpointModelEditMode::Add { input } => {
+                            let parts = input.display_parts();
+                            footer_lines.push(Line::from(vec![
+                                Span::styled("Add model ID: ", Style::default().fg(t.accent())),
+                                Span::styled(parts.before, Style::default().fg(t.fg())),
+                                Span::styled(caret, Style::default().fg(t.accent())),
+                                Span::styled(parts.after, Style::default().fg(t.fg())),
+                            ]));
+                            footer_lines.push(Line::from(Span::styled(
+                                "Enter=Save · Esc=Cancel",
+                                Style::default().fg(t.muted()),
+                            )));
+                        }
+                        EndpointModelEditMode::Rename { old_id, input } => {
+                            let parts = input.display_parts();
+                            footer_lines.push(Line::from(vec![
+                                Span::styled(
+                                    format!("Rename '{old_id}' → "),
+                                    Style::default().fg(t.accent()),
+                                ),
+                                Span::styled(parts.before, Style::default().fg(t.fg())),
+                                Span::styled(caret, Style::default().fg(t.accent())),
+                                Span::styled(parts.after, Style::default().fg(t.fg())),
+                            ]));
+                            footer_lines.push(Line::from(Span::styled(
+                                "Enter=Save · Esc=Cancel",
+                                Style::default().fg(t.muted()),
+                            )));
+                        }
+                        EndpointModelEditMode::ConfirmRemove { model_id } => {
+                            footer_lines.push(Line::from(Span::styled(
+                                format!("Remove model '{model_id}' from {endpoint_name}? y/Enter=Yes · n/Esc=Cancel"),
+                                Style::default().fg(t.warn()).add_modifier(Modifier::BOLD),
+                            )));
+                        }
+                    }
+                    if let Some(err) = error {
+                        footer_lines.push(Line::from(Span::styled(
+                            format!("⚠ {err}"),
+                            Style::default().fg(t.err()),
+                        )));
+                    }
+                    f.render_widget(
+                        Paragraph::new(footer_lines)
+                            .wrap(Wrap { trim: false })
+                            .style(modal_surface_style(t)),
+                        chunks[1],
+                    );
                 }
                 EndpointModalMode::ConfirmDelete { id, name } => {
                     let lines = vec![

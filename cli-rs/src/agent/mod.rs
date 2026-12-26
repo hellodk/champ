@@ -1,3 +1,4 @@
+pub mod budget;
 pub mod compaction;
 pub mod contained_fs;
 mod integrations;
@@ -266,6 +267,9 @@ pub struct AgentRuntimeContext {
     pub token_calibration: compaction::TokenCalibration,
     pub job_owner_id: String,
     pub pending_approvals: tool_lifecycle::PendingApprovalTracker,
+    pub run_budget: Option<budget::RunBudget>,
+    pub last_stop_reason: Option<budget::StopReason>,
+    pub last_budget_usage: Option<budget::BudgetUsage>,
 }
 
 static AGENT_JOB_OWNER_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -327,6 +331,9 @@ impl AgentRuntimeContext {
             token_calibration: compaction::TokenCalibration::default(),
             job_owner_id: next_job_owner_id(),
             pending_approvals: tool_lifecycle::PendingApprovalTracker::new(),
+            run_budget: None,
+            last_stop_reason: None,
+            last_budget_usage: None,
         }
     }
 
@@ -557,6 +564,62 @@ impl AgentRuntimeContext {
             None,
         )
         .await
+    }
+
+    /// Proactive compaction that also accounts for serialized tool-schema tokens
+    /// and shrinks oversized tool outputs if a short transcript still exceeds budget.
+    pub async fn compact_with_tools(
+        &mut self,
+        tools: &[Value],
+        force: bool,
+    ) -> compaction::CompactionReport {
+        let cpt = self.token_calibration.chars_per_token;
+        let tools_tokens = compaction::estimate_tools_tokens(tools, cpt);
+        let cw = self.endpoint.capabilities.context_window;
+        if !force
+            && !compaction::needs_compaction_with_overhead(
+                &self.messages,
+                tools_tokens,
+                cw,
+                self.proactive_compact_ratio,
+                cpt,
+            )
+        {
+            let before = compaction::estimate_messages_tokens_calibrated(&self.messages, cpt);
+            return compaction::CompactionReport {
+                compacted: false,
+                dropped_count: 0,
+                tokens_before: before,
+                tokens_after: before,
+                summary: String::new(),
+            };
+        }
+
+        let mut report = compaction::compact_messages_calibrated(
+            &self.endpoint,
+            &mut self.messages,
+            Some(&self.workspace),
+            self.session_id.as_deref(),
+            true,
+            self.proactive_compact_ratio,
+            cpt,
+            None,
+        )
+        .await;
+
+        let budget = ((cw as f64) * self.proactive_compact_ratio.clamp(0.25, 0.98)) as usize;
+        let msg_budget = budget.saturating_sub(tools_tokens);
+        let after_compact = compaction::estimate_messages_tokens_calibrated(&self.messages, cpt);
+        if after_compact > msg_budget {
+            let saved =
+                compaction::shrink_oversized_tool_outputs(&mut self.messages, msg_budget, cpt);
+            if saved > 0 {
+                report.compacted = true;
+                report.tokens_after =
+                    compaction::estimate_messages_tokens_calibrated(&self.messages, cpt);
+            }
+        }
+        report
     }
 
     pub fn reset_conversation(&mut self) {
@@ -972,6 +1035,19 @@ pub async fn run_loop_with_ctx(
     let mut loop_guard_triggers: u32 = 0;
     let turn_started = std::time::Instant::now();
     let turn_budget = wall_clock::turn_wall_clock_budget();
+    let effective_budget = ctx
+        .run_budget
+        .clone()
+        .unwrap_or_else(|| budget::RunBudget {
+            max_turns: Some(max_iter),
+            max_tool_calls: None,
+            max_elapsed_secs: Some(turn_budget.as_secs()),
+            max_tokens: None,
+        })
+        .clamped_to_turns(max_iter);
+    let mut budget_tracker = budget::BudgetTracker::new(effective_budget);
+    ctx.last_stop_reason = None;
+    ctx.last_budget_usage = None;
     let mut turn_sm = turn_state::TurnStateMachine::new(
         ctx.session_id
             .clone()
@@ -982,10 +1058,19 @@ pub async fn run_loop_with_ctx(
 
     for iter in 0..max_iter {
         if hooks.is_cancelled() {
+            ctx.last_stop_reason = Some(budget::StopReason::UserCancelled);
+            ctx.last_budget_usage = Some(budget_tracker.usage());
             advance_turn_phase(&mut turn_sm, turn_state::TurnPhase::Cancelled)?;
             return Ok(("".into(), "cancelled"));
         }
         if turn_started.elapsed() >= turn_budget {
+            let reason = budget::StopReason::Timeout {
+                elapsed_secs: turn_started.elapsed().as_secs(),
+                limit_secs: turn_budget.as_secs(),
+            };
+            ctx.last_stop_reason = Some(reason.clone());
+            ctx.last_budget_usage = Some(budget_tracker.usage());
+            crate::diag_log::log_warn("budget", &reason.display_label());
             return finish_budget_limited_turn(
                 &mut turn_sm,
                 ctx,
@@ -997,84 +1082,138 @@ pub async fn run_loop_with_ctx(
             )
             .await;
         }
+        if let Some(stop_reason) = budget_tracker.check() {
+            ctx.last_stop_reason = Some(stop_reason.clone());
+            ctx.last_budget_usage = Some(budget_tracker.usage());
+            crate::diag_log::log_warn("budget", &stop_reason.display_label());
+            return finish_budget_limited_turn(
+                &mut turn_sm,
+                ctx,
+                session_id,
+                &format!("Run stopped: {}", stop_reason.display_label()),
+            )
+            .await;
+        }
+        budget_tracker.record_turn();
 
         advance_turn_phase(&mut turn_sm, turn_state::TurnPhase::CompactingContext)?;
-        let _compact_report = ctx.compact(false).await;
-        advance_turn_phase(
-            &mut turn_sm,
-            turn_state::TurnPhase::StreamingModel { attempt: 1 },
-        )?;
-        let ep = ctx.endpoint.clone();
-        crate::routing_state::record_coding_turn(&ep.id, ep.kind.as_str(), &ep.model, &ep.name);
-        let abort_ref = hooks.abort.as_deref();
-        let mut router = ThinkingTagRouter::default();
+        let _compact_report = ctx.compact_with_tools(&tools, false).await;
+        const MAX_CONTEXT_OVERFLOW_RETRIES: u8 = 2;
+        let mut overflow_attempt: u8 = 0;
+        let mut resp = loop {
+            advance_turn_phase(
+                &mut turn_sm,
+                turn_state::TurnPhase::StreamingModel {
+                    attempt: overflow_attempt.saturating_add(1),
+                },
+            )?;
+            let ep = ctx.endpoint.clone();
+            crate::routing_state::record_coding_turn(&ep.id, ep.kind.as_str(), &ep.model, &ep.name);
+            let abort_ref = hooks.abort.as_deref();
+            let mut router = ThinkingTagRouter::default();
 
-        let mut delta_cb = |chunk: &str| {
-            let (vis, reason) = router.push(chunk);
-            if !reason.is_empty() {
-                if let Some(cb) = hooks.on_reasoning.as_mut() {
-                    cb(&reason);
+            let mut delta_cb = |chunk: &str| {
+                let (vis, reason) = router.push(chunk);
+                if !reason.is_empty() {
+                    if let Some(cb) = hooks.on_reasoning.as_mut() {
+                        cb(&reason);
+                    }
                 }
-            }
-            if vis.is_empty() {
-                return;
-            }
-            if let Some(sink) = jsonl.as_mut() {
-                let _ = sink.message_delta(&vis);
-            } else if let Some(cb) = hooks.on_text.as_mut() {
-                cb(&vis);
-            } else if stream_to_stdout {
-                use std::io::Write;
-                print!("{vis}");
-                let _ = std::io::stdout().flush();
-            }
-        };
-
-        let mut resp = match llm::chat_stream(
-            &ep,
-            &ctx.messages,
-            &tools,
-            Some(&mut delta_cb),
-            abort_ref,
-        )
-        .await
-        {
-            Ok(r) => r,
-            Err(e) if e == "aborted" => {
-                advance_turn_phase(&mut turn_sm, turn_state::TurnPhase::Cancelled)?;
-                return Ok(("".into(), "cancelled"));
-            }
-            Err(e) => {
-                advance_turn_phase(
-                    &mut turn_sm,
-                    turn_state::TurnPhase::Failed { reason: e.clone() },
-                )?;
+                if vis.is_empty() {
+                    return;
+                }
                 if let Some(sink) = jsonl.as_mut() {
-                    let _ = sink.error(&e);
+                    let _ = sink.message_delta(&vis);
+                } else if let Some(cb) = hooks.on_text.as_mut() {
+                    cb(&vis);
+                } else if stream_to_stdout {
+                    use std::io::Write;
+                    print!("{vis}");
+                    let _ = std::io::stdout().flush();
                 }
-                if let Some(cb) = hooks.on_text.as_mut() {
-                    cb("");
+            };
+
+            match llm::chat_stream(&ep, &ctx.messages, &tools, Some(&mut delta_cb), abort_ref)
+                .await
+            {
+                Ok(r) => {
+                    let (tail_vis, tail_reason) = router.finish();
+                    if !tail_reason.is_empty() {
+                        if let Some(cb) = hooks.on_reasoning.as_mut() {
+                            cb(&tail_reason);
+                        }
+                    }
+                    if !tail_vis.is_empty() {
+                        if let Some(sink) = jsonl.as_mut() {
+                            let _ = sink.message_delta(&tail_vis);
+                        } else if let Some(cb) = hooks.on_text.as_mut() {
+                            cb(&tail_vis);
+                        } else if stream_to_stdout {
+                            use std::io::Write;
+                            print!("{tail_vis}");
+                            let _ = std::io::stdout().flush();
+                        }
+                    }
+                    break r;
                 }
-                return Err(e);
+                Err(e) if e == "aborted" => {
+                    advance_turn_phase(&mut turn_sm, turn_state::TurnPhase::Cancelled)?;
+                    return Ok(("".into(), "cancelled"));
+                }
+                Err(e) if overflow_attempt < MAX_CONTEXT_OVERFLOW_RETRIES => {
+                    if let Some(overflow) = compaction::parse_context_overflow(&e) {
+                        if let Some(limit) = overflow.context_limit {
+                            if limit > 0 && limit < ctx.endpoint.capabilities.context_window {
+                                ctx.endpoint.capabilities.context_window = limit;
+                            }
+                        }
+                        if let Some(prompt_toks) = overflow.prompt_tokens {
+                            ctx.token_calibration
+                                .observe(&ctx.messages, prompt_toks as u64);
+                        }
+                        advance_turn_phase(&mut turn_sm, turn_state::TurnPhase::CompactingContext)?;
+                        let report = ctx.compact_with_tools(&tools, true).await;
+                        let reduced = report.tokens_after < report.tokens_before;
+                        if reduced {
+                            overflow_attempt += 1;
+                            if jsonl.is_none() && hooks.on_text.is_none() {
+                                eprintln!(
+                                    "champ: context overflow ({} -> {} est. tokens, limit {}); compacted and retrying…",
+                                    report.tokens_before,
+                                    report.tokens_after,
+                                    ctx.endpoint.capabilities.context_window
+                                );
+                            }
+                            continue;
+                        }
+                    }
+                    advance_turn_phase(
+                        &mut turn_sm,
+                        turn_state::TurnPhase::Failed { reason: e.clone() },
+                    )?;
+                    if let Some(sink) = jsonl.as_mut() {
+                        let _ = sink.error(&e);
+                    }
+                    if let Some(cb) = hooks.on_text.as_mut() {
+                        cb("");
+                    }
+                    return Err(e);
+                }
+                Err(e) => {
+                    advance_turn_phase(
+                        &mut turn_sm,
+                        turn_state::TurnPhase::Failed { reason: e.clone() },
+                    )?;
+                    if let Some(sink) = jsonl.as_mut() {
+                        let _ = sink.error(&e);
+                    }
+                    if let Some(cb) = hooks.on_text.as_mut() {
+                        cb("");
+                    }
+                    return Err(e);
+                }
             }
         };
-        let (tail_vis, tail_reason) = router.finish();
-        if !tail_reason.is_empty() {
-            if let Some(cb) = hooks.on_reasoning.as_mut() {
-                cb(&tail_reason);
-            }
-        }
-        if !tail_vis.is_empty() {
-            if let Some(sink) = jsonl.as_mut() {
-                let _ = sink.message_delta(&tail_vis);
-            } else if let Some(cb) = hooks.on_text.as_mut() {
-                cb(&tail_vis);
-            } else if stream_to_stdout {
-                use std::io::Write;
-                print!("{tail_vis}");
-                let _ = std::io::stdout().flush();
-            }
-        }
         resp.content = strip_thinking_tags(&resp.content);
 
         if let Some(ref u) = resp.usage {
@@ -1084,6 +1223,7 @@ pub async fn run_loop_with_ctx(
             ctx.cumulative_usage.prompt_tokens += u.prompt_tokens;
             ctx.cumulative_usage.completion_tokens += u.completion_tokens;
             ctx.cumulative_usage.total_tokens += u.total_tokens;
+            budget_tracker.record_tokens(u.total_tokens as u64);
         }
         ctx.messages.push(resp.to_assistant_message());
 
@@ -1269,6 +1409,8 @@ pub async fn run_loop_with_ctx(
                 &ctx.workspace,
             )
             .await;
+            ctx.last_stop_reason = Some(budget::StopReason::Completed);
+            ctx.last_budget_usage = Some(budget_tracker.usage());
             advance_turn_phase(&mut turn_sm, turn_state::TurnPhase::Completed)?;
             return Ok((resp.content, "success"));
         }
@@ -2345,6 +2487,17 @@ async fn execute_one_tool_lifecycle(
         let allowed_tools = ctx.allowed_tools.clone();
         let allowed_write_paths = ctx.allowed_write_paths.clone();
         let ssh_target = ctx.ssh_target.clone();
+        let remaining_budget = ctx.run_budget.as_ref().map(|parent| {
+            let used = ctx.last_budget_usage.clone().unwrap_or_default();
+            let requested = budget::RunBudget {
+                max_turns: None,
+                max_tool_calls: None,
+                max_elapsed_secs: None,
+                max_tokens: None,
+            };
+            parent.child_budget(&used, &requested)
+        });
+        let parent_run_id = ctx.session_id.clone();
         let abort = hooks.abort.clone();
         let on_delegated_agent = hooks
             .on_delegated_agent
@@ -2425,6 +2578,14 @@ async fn execute_one_tool_lifecycle(
                         allowed_tools,
                         allowed_write_paths,
                         ssh_target,
+                        budget: remaining_budget,
+                        correlation: Some(subagents::SubagentCorrelation {
+                            run_id: format!("sub-{call_id}"),
+                            parent_run_id,
+                            parent_tool_call_id: Some(call_id.to_string()),
+                            root_task_id: None,
+                            depth: subagent_depth + 1,
+                        }),
                     },
                     read_only,
                     auto_approve,
@@ -2434,11 +2595,13 @@ async fn execute_one_tool_lifecycle(
                 .await;
                 if let Some(callback) = &on_delegated_agent {
                     let status = match &result {
-                        Ok(outcome) if outcome.status == "completed" => {
+                        Ok(outcome) if outcome.state == subagents::SubagentRunState::Completed => {
                             crate::agent::runtime_lifecycle::TerminalStatus::Completed
                         }
-                        Ok(_) => crate::agent::runtime_lifecycle::TerminalStatus::Cancelled,
-                        Err(_) => crate::agent::runtime_lifecycle::TerminalStatus::Failed,
+                        Ok(outcome) if outcome.state == subagents::SubagentRunState::Cancelled => {
+                            crate::agent::runtime_lifecycle::TerminalStatus::Cancelled
+                        }
+                        Ok(_) | Err(_) => crate::agent::runtime_lifecycle::TerminalStatus::Failed,
                     };
                     if let Ok(mut callback) = callback.lock() {
                         callback(
@@ -2449,12 +2612,7 @@ async fn execute_one_tool_lifecycle(
                         );
                     }
                 }
-                result.map(|outcome| {
-                    format!(
-                        "[Subagent {} | model={}]\n{}",
-                        outcome.role, outcome.model, outcome.output
-                    )
-                })
+                result.map(|outcome| outcome.format_for_parent())
             },
         )
         .await;

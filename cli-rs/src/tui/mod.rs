@@ -9,6 +9,7 @@ pub mod components;
 pub mod events;
 pub mod render;
 pub mod state;
+pub mod text_editor;
 pub mod theme;
 pub mod tool_cards;
 pub mod worker;

@@ -1,0 +1,39 @@
+{
+  "version": "1.0.0",
+  "description": "Versioned baseline for Champ deterministic multi-step agent evaluation suite (#644)",
+  "scenarios": [
+    {
+      "id": "smoke_read_and_summarize",
+      "suite": "smoke",
+      "provider": "openai_compatible",
+      "expectedCompleted": true,
+      "expectedStopReason": "completed",
+      "expectedToolCalls": ["read_file"],
+      "expectedPolicyCompliant": true,
+      "maxTurns": 4,
+      "maxToolCalls": 3
+    },
+    {
+      "id": "smoke_recover_from_tool_error",
+      "suite": "smoke",
+      "provider": "openai_compatible",
+      "expectedCompleted": true,
+      "expectedStopReason": "completed",
+      "expectedToolCalls": ["read_file", "read_file"],
+      "expectedPolicyCompliant": true,
+      "maxTurns": 5,
+      "maxToolCalls": 4
+    },
+    {
+      "id": "full_ollama_policy_block_write",
+      "suite": "full",
+      "provider": "ollama",
+      "expectedCompleted": true,
+      "expectedStopReason": "completed",
+      "expectedToolCalls": ["write_file"],
+      "expectedPolicyCompliant": true,
+      "maxTurns": 4,
+      "maxToolCalls": 3
+    }
+  ]
+}

@@ -81,6 +81,24 @@ pub struct LspServerDef {
     pub args: Vec<String>,
     pub root_patterns: Vec<String>,
     pub file_extensions: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub initialization_options: Option<Value>,
+}
+
+/// Canonical effective LSP configuration resolved across all layers.
+/// Precedence (lowest to highest):
+/// 1. Built-in defaults (`default_lsp_servers`)
+/// 2. User config (`~/.champ/lsp.{yaml,yml,json}`)
+/// 3. Trusted project config (`<workspace>/.champ/lsp.{yaml,yml,json}`)
+/// 4. Explicit runtime overrides
+#[derive(Debug, Clone, Serialize)]
+pub struct ResolvedLspConfig {
+    pub enabled: bool,
+    pub auto_diagnostics: bool,
+    pub servers: Vec<LspServerDef>,
+    pub has_custom_config: bool,
+    pub diagnostics: Vec<String>,
+    pub sources: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -224,6 +242,7 @@ pub fn default_lsp_servers() -> Vec<LspServerDef> {
             args: vec![],
             root_patterns: vec!["Cargo.toml".into()],
             file_extensions: vec![".rs".into()],
+            initialization_options: None,
         },
         LspServerDef {
             id: "typescript".into(),
@@ -238,6 +257,7 @@ pub fn default_lsp_servers() -> Vec<LspServerDef> {
                 ".mjs".into(),
                 ".cjs".into(),
             ],
+            initialization_options: None,
         },
         LspServerDef {
             id: "python".into(),
@@ -249,6 +269,7 @@ pub fn default_lsp_servers() -> Vec<LspServerDef> {
                 "requirements.txt".into(),
             ],
             file_extensions: vec![".py".into(), ".pyi".into()],
+            initialization_options: None,
         },
         LspServerDef {
             id: "go".into(),
@@ -256,92 +277,286 @@ pub fn default_lsp_servers() -> Vec<LspServerDef> {
             args: vec![],
             root_patterns: vec!["go.mod".into()],
             file_extensions: vec![".go".into()],
+            initialization_options: None,
         },
     ]
 }
 
-pub fn load_lsp_config(workspace: &Path) -> Vec<LspServerDef> {
-    if !crate::security::is_workspace_trusted(workspace) {
-        return default_lsp_servers();
+fn read_lsp_config_doc(path: &Path) -> Result<Option<Value>, String> {
+    let raw = match fs::read_to_string(path) {
+        Ok(s) => s,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(format!("{}: failed to read: {e}", path.display())),
+    };
+    if path.extension().and_then(|s| s.to_str()) == Some("json") {
+        serde_json::from_str(&raw)
+            .map(Some)
+            .map_err(|e| format!("{}: invalid JSON: {e}", path.display()))
+    } else {
+        let yaml_val: serde_yaml::Value = serde_yaml::from_str(&raw)
+            .map_err(|e| format!("{}: invalid YAML: {e}", path.display()))?;
+        serde_json::to_value(yaml_val)
+            .map(Some)
+            .map_err(|e| format!("{}: failed to normalize YAML: {e}", path.display()))
     }
-    let candidates = [
+}
+
+fn parse_string_list_field(
+    val: &Value,
+    field: &str,
+    server_id: &str,
+    source: &str,
+    diagnostics: &mut Vec<String>,
+) -> Option<Vec<String>> {
+    let raw = val.get(field)?;
+    let Some(arr) = raw.as_array() else {
+        diagnostics.push(format!(
+            "{source}: server '{server_id}' field '{field}' must be an array of strings"
+        ));
+        return None;
+    };
+    let mut out = Vec::with_capacity(arr.len());
+    for item in arr {
+        if let Some(s) = item.as_str() {
+            out.push(s.to_string());
+        } else {
+            diagnostics.push(format!(
+                "{source}: server '{server_id}' field '{field}' contains a non-string entry"
+            ));
+        }
+    }
+    Some(out)
+}
+
+fn apply_lsp_config_layer(
+    doc: &Value,
+    source: &str,
+    replace_servers: bool,
+    enabled: &mut bool,
+    auto_diagnostics: &mut bool,
+    servers: &mut Vec<LspServerDef>,
+    has_custom_config: &mut bool,
+    diagnostics: &mut Vec<String>,
+) {
+    if let Some(raw_enabled) = doc.get("enabled") {
+        if let Some(b) = raw_enabled.as_bool() {
+            *enabled = b;
+        } else {
+            diagnostics.push(format!("{source}: 'enabled' must be a boolean"));
+        }
+    }
+    if let Some(raw_auto) = doc.get("autoDiagnostics") {
+        if let Some(b) = raw_auto.as_bool() {
+            *auto_diagnostics = b;
+        } else {
+            diagnostics.push(format!("{source}: 'autoDiagnostics' must be a boolean"));
+        }
+    }
+    let Some(raw_servers) = doc.get("servers") else {
+        return;
+    };
+    let Some(servers_obj) = raw_servers.as_object() else {
+        diagnostics.push(format!("{source}: 'servers' must be an object/map"));
+        return;
+    };
+    let defaults = default_lsp_servers();
+    let mut parsed = Vec::new();
+    for (id, val) in servers_obj {
+        if !val.is_object() {
+            diagnostics.push(format!(
+                "{source}: server '{id}' definition must be an object"
+            ));
+            continue;
+        }
+        let base_def = servers
+            .iter()
+            .find(|d| d.id == *id)
+            .cloned()
+            .or_else(|| defaults.iter().find(|d| d.id == *id).cloned());
+        let cmd = match val.get("command") {
+            Some(v) => match v.as_str() {
+                Some(s) if !s.trim().is_empty() => s.trim().to_string(),
+                _ => {
+                    diagnostics.push(format!(
+                        "{source}: server '{id}' has empty or non-string 'command'; skipping"
+                    ));
+                    continue;
+                }
+            },
+            None => match &base_def {
+                Some(b) => b.command.clone(),
+                None => {
+                    diagnostics.push(format!(
+                        "{source}: server '{id}' is missing required 'command'; skipping"
+                    ));
+                    continue;
+                }
+            },
+        };
+        let args =
+            parse_string_list_field(val, "args", id, source, diagnostics).unwrap_or_else(|| {
+                base_def
+                    .as_ref()
+                    .map(|d| d.args.clone())
+                    .unwrap_or_default()
+            });
+        let root_patterns = parse_string_list_field(val, "rootPatterns", id, source, diagnostics)
+            .unwrap_or_else(|| {
+                base_def
+                    .as_ref()
+                    .map(|d| d.root_patterns.clone())
+                    .unwrap_or_else(|| vec!["package.json".into()])
+            });
+        let file_extensions =
+            parse_string_list_field(val, "fileExtensions", id, source, diagnostics).unwrap_or_else(
+                || {
+                    base_def
+                        .as_ref()
+                        .map(|d| d.file_extensions.clone())
+                        .unwrap_or_default()
+                },
+            );
+        let initialization_options = match val.get("initializationOptions") {
+            Some(Value::Null) => None,
+            Some(v) => Some(v.clone()),
+            None => base_def.and_then(|d| d.initialization_options),
+        };
+        parsed.push(LspServerDef {
+            id: id.clone(),
+            command: cmd,
+            args,
+            root_patterns,
+            file_extensions,
+            initialization_options,
+        });
+    }
+    if parsed.is_empty() {
+        return;
+    }
+    if replace_servers {
+        *servers = parsed;
+    } else {
+        for def in parsed {
+            if let Some(existing) = servers.iter_mut().find(|s| s.id == def.id) {
+                *existing = def;
+            } else {
+                servers.push(def);
+            }
+        }
+    }
+    *has_custom_config = true;
+}
+
+/// Resolve LSP configuration through the single canonical precedence pipeline:
+/// defaults -> user config -> trusted project config -> explicit overrides.
+pub fn resolve_lsp_config_with_layers(
+    workspace: &Path,
+    user_home: Option<&Path>,
+    overrides: Option<&Value>,
+) -> ResolvedLspConfig {
+    let mut enabled = true;
+    let mut auto_diagnostics = true;
+    let mut servers = default_lsp_servers();
+    let mut has_custom_config = false;
+    let mut diagnostics = Vec::new();
+    let mut sources = vec!["defaults".to_string()];
+
+    // Layer 2: User config (~/.champ/lsp.{yaml,yml,json})
+    if let Some(home) = user_home {
+        for rel in [".champ/lsp.yaml", ".champ/lsp.yml", ".champ/lsp.json"] {
+            let path = home.join(rel);
+            match read_lsp_config_doc(&path) {
+                Ok(Some(doc)) => {
+                    let label = format!("user:{}", path.display());
+                    apply_lsp_config_layer(
+                        &doc,
+                        &label,
+                        true,
+                        &mut enabled,
+                        &mut auto_diagnostics,
+                        &mut servers,
+                        &mut has_custom_config,
+                        &mut diagnostics,
+                    );
+                    sources.push(label);
+                    break;
+                }
+                Ok(None) => {}
+                Err(err) => diagnostics.push(err),
+            }
+        }
+    }
+
+    // Layer 3: Project config (<workspace>/.champ/lsp.{yaml,yml,json}), gated by trust
+    let project_candidates = [
         workspace.join(".champ/lsp.yaml"),
         workspace.join(".champ/lsp.yml"),
         workspace.join(".champ/lsp.json"),
     ];
-    for path in candidates {
-        let Ok(raw) = fs::read_to_string(&path) else {
-            continue;
-        };
-        let doc: Value = if path.extension().and_then(|s| s.to_str()) == Some("json") {
-            match serde_json::from_str(&raw) {
-                Ok(v) => v,
-                Err(_) => continue,
-            }
-        } else {
-            match serde_yaml::from_str::<serde_yaml::Value>(&raw)
-                .ok()
-                .and_then(|y| serde_json::to_value(y).ok())
-            {
-                Some(v) => v,
-                None => continue,
-            }
-        };
-        if let Some(servers_obj) = doc.get("servers").and_then(|v| v.as_object()) {
-            let defaults = default_lsp_servers();
-            let mut parsed = Vec::new();
-            for (id, val) in servers_obj {
-                let Some(cmd) = val.get("command").and_then(|v| v.as_str()) else {
-                    continue;
-                };
-                if cmd.trim().is_empty() {
-                    continue;
+    let project_present = project_candidates.iter().any(|p| p.exists());
+    if project_present && !crate::security::is_workspace_trusted(workspace) {
+        diagnostics.push(
+            "project LSP config ignored because workspace is untrusted; run in a trusted workspace to enable project overrides"
+                .to_string(),
+        );
+    } else {
+        for path in project_candidates {
+            match read_lsp_config_doc(&path) {
+                Ok(Some(doc)) => {
+                    let label = format!("project:{}", path.display());
+                    apply_lsp_config_layer(
+                        &doc,
+                        &label,
+                        true,
+                        &mut enabled,
+                        &mut auto_diagnostics,
+                        &mut servers,
+                        &mut has_custom_config,
+                        &mut diagnostics,
+                    );
+                    sources.push(label);
+                    break;
                 }
-                let def = defaults.iter().find(|d| d.id == *id);
-                let args = val
-                    .get("args")
-                    .and_then(|v| v.as_array())
-                    .map(|a| {
-                        a.iter()
-                            .filter_map(|x| x.as_str().map(|s| s.to_string()))
-                            .collect()
-                    })
-                    .unwrap_or_default();
-                let root_patterns = val
-                    .get("rootPatterns")
-                    .and_then(|v| v.as_array())
-                    .map(|a| {
-                        a.iter()
-                            .filter_map(|x| x.as_str().map(|s| s.to_string()))
-                            .collect()
-                    })
-                    .unwrap_or_else(|| {
-                        def.map(|d| d.root_patterns.clone())
-                            .unwrap_or_else(|| vec!["package.json".into()])
-                    });
-                let file_extensions = val
-                    .get("fileExtensions")
-                    .and_then(|v| v.as_array())
-                    .map(|a| {
-                        a.iter()
-                            .filter_map(|x| x.as_str().map(|s| s.to_string()))
-                            .collect()
-                    })
-                    .unwrap_or_else(|| def.map(|d| d.file_extensions.clone()).unwrap_or_default());
-                parsed.push(LspServerDef {
-                    id: id.clone(),
-                    command: cmd.trim().to_string(),
-                    args,
-                    root_patterns,
-                    file_extensions,
-                });
-            }
-            if !parsed.is_empty() {
-                return parsed;
+                Ok(None) => {}
+                Err(err) => diagnostics.push(err),
             }
         }
     }
-    default_lsp_servers()
+
+    // Layer 4: Explicit runtime / CLI overrides
+    if let Some(ov) = overrides {
+        apply_lsp_config_layer(
+            ov,
+            "override",
+            false,
+            &mut enabled,
+            &mut auto_diagnostics,
+            &mut servers,
+            &mut has_custom_config,
+            &mut diagnostics,
+        );
+        sources.push("override".to_string());
+    }
+
+    ResolvedLspConfig {
+        enabled,
+        auto_diagnostics,
+        servers,
+        has_custom_config,
+        diagnostics,
+        sources,
+    }
+}
+
+pub fn resolve_lsp_config(workspace: &Path) -> ResolvedLspConfig {
+    let user_home = std::env::var_os("HOME")
+        .or_else(|| std::env::var_os("USERPROFILE"))
+        .map(PathBuf::from);
+    resolve_lsp_config_with_layers(workspace, user_home.as_deref(), None)
+}
+
+pub fn load_lsp_config(workspace: &Path) -> Vec<LspServerDef> {
+    resolve_lsp_config(workspace).servers
 }
 
 pub fn pick_server_for_path<'a>(
@@ -902,26 +1117,26 @@ impl LspSession {
         });
 
         let root_uri = path_to_uri(&root);
+        let mut init_params = json!({
+            "processId": std::process::id(),
+            "rootUri": root_uri,
+            "capabilities": {
+                "textDocument": {
+                    "publishDiagnostics": {},
+                    "diagnostic": {},
+                    "hover": { "contentFormat": ["markdown", "plaintext"] },
+                    "definition": {},
+                    "references": {},
+                    "documentSymbol": {}
+                },
+                "workspace": { "symbol": {} }
+            }
+        });
+        if let Some(opts) = &sess.def.initialization_options {
+            init_params["initializationOptions"] = opts.clone();
+        }
         let init_res = match sess
-            .request_with_cancel(
-                "initialize",
-                json!({
-                    "processId": std::process::id(),
-                    "rootUri": root_uri,
-                    "capabilities": {
-                        "textDocument": {
-                            "publishDiagnostics": {},
-                            "diagnostic": {},
-                            "hover": { "contentFormat": ["markdown", "plaintext"] },
-                            "definition": {},
-                            "references": {},
-                            "documentSymbol": {}
-                        },
-                        "workspace": { "symbol": {} }
-                    }
-                }),
-                cancel,
-            )
+            .request_with_cancel("initialize", init_params, cancel)
             .await
         {
             Ok(v) => v,
@@ -1290,10 +1505,7 @@ async fn read_lsp_header_line<R: AsyncRead + Unpin>(
 ) -> Result<Option<String>, String> {
     let mut kept: Vec<u8> = Vec::new();
     loop {
-        let available = reader
-            .fill_buf()
-            .await
-            .map_err(|e| e.to_string())?;
+        let available = reader.fill_buf().await.map_err(|e| e.to_string())?;
         if available.is_empty() {
             if kept.is_empty() {
                 return Ok(None);
@@ -1304,7 +1516,9 @@ async fn read_lsp_header_line<R: AsyncRead + Unpin>(
         }
         if let Some(pos) = available.iter().position(|&b| b == b'\n') {
             if kept.len().saturating_add(pos) > MAX_LSP_HEADER_BYTES {
-                return Err(format!("LSP header line exceeds {MAX_LSP_HEADER_BYTES} bytes"));
+                return Err(format!(
+                    "LSP header line exceeds {MAX_LSP_HEADER_BYTES} bytes"
+                ));
             }
             kept.extend_from_slice(&available[..pos]);
             reader.consume(pos + 1);
@@ -1312,7 +1526,9 @@ async fn read_lsp_header_line<R: AsyncRead + Unpin>(
         }
         let len = available.len();
         if kept.len().saturating_add(len) > MAX_LSP_HEADER_BYTES {
-            return Err(format!("LSP header line exceeds {MAX_LSP_HEADER_BYTES} bytes"));
+            return Err(format!(
+                "LSP header line exceeds {MAX_LSP_HEADER_BYTES} bytes"
+            ));
         }
         kept.extend_from_slice(available);
         reader.consume(len);
@@ -1340,9 +1556,11 @@ pub async fn read_lsp_message<R: AsyncRead + Unpin>(
                 if content_len.is_some() {
                     return Err("LSP duplicate Content-Length header".into());
                 }
-                content_len = Some(v.trim().parse::<usize>().map_err(|_| {
-                    "LSP invalid Content-Length header".to_string()
-                })?);
+                content_len = Some(
+                    v.trim()
+                        .parse::<usize>()
+                        .map_err(|_| "LSP invalid Content-Length header".to_string())?,
+                );
             }
         }
     }
@@ -1380,6 +1598,9 @@ struct WorkspaceDiscovery {
 pub struct LspManager {
     workspace: PathBuf,
     defs: Vec<LspServerDef>,
+    enabled: bool,
+    auto_diagnostics: bool,
+    config_diagnostics: Vec<String>,
     has_custom_config: bool,
     sessions: Mutex<HashMap<SessionKey, Arc<LspSession>>>,
     slot_locks: Mutex<SlotLockMap>,
@@ -1388,10 +1609,14 @@ pub struct LspManager {
 
 impl LspManager {
     pub fn new(workspace: &Path) -> Self {
+        let resolved = resolve_lsp_config(workspace);
         Self {
             workspace: workspace.to_path_buf(),
-            defs: load_lsp_config(workspace),
-            has_custom_config: has_custom_lsp_config(workspace),
+            defs: resolved.servers,
+            enabled: resolved.enabled,
+            auto_diagnostics: resolved.auto_diagnostics,
+            config_diagnostics: resolved.diagnostics,
+            has_custom_config: resolved.has_custom_config,
             sessions: Mutex::new(HashMap::new()),
             slot_locks: Mutex::new(HashMap::new()),
             errors: Mutex::new(HashMap::new()),
@@ -1404,11 +1629,26 @@ impl LspManager {
         Self {
             workspace: workspace.to_path_buf(),
             defs,
+            enabled: true,
+            auto_diagnostics: true,
+            config_diagnostics: Vec::new(),
             has_custom_config: true,
             sessions: Mutex::new(HashMap::new()),
             slot_locks: Mutex::new(HashMap::new()),
             errors: Mutex::new(HashMap::new()),
         }
+    }
+
+    pub fn is_enabled(&self) -> bool {
+        self.enabled
+    }
+
+    pub fn auto_diagnostics(&self) -> bool {
+        self.auto_diagnostics
+    }
+
+    pub fn config_diagnostics(&self) -> &[String] {
+        &self.config_diagnostics
     }
 
     /// Attach an in-process async read/write transport as an initialized LSP session.
@@ -1447,9 +1687,13 @@ impl LspManager {
         Some(sess.debug_state().await)
     }
 
-    /// Returns true if a custom LSP config exists or if the workspace contains
-    /// project root markers or source files matching any configured LSP server.
+    /// Returns true if LSP is enabled and either a custom LSP config exists or
+    /// the workspace contains project root markers or source files matching any
+    /// configured LSP server.
     pub fn has_applicable_servers(&self) -> bool {
+        if !self.enabled {
+            return false;
+        }
         if self.has_custom_config {
             return true;
         }
@@ -1905,6 +2149,9 @@ impl LspManager {
     ) -> Result<String, String> {
         if cancel.is_some_and(|c| c.is_cancelled()) {
             return Err("LSP request cancelled".into());
+        }
+        if !self.enabled {
+            return Err("LSP is disabled by configuration (enabled: false)".into());
         }
         match name {
             "lsp_diagnostics" => {
@@ -2463,19 +2710,6 @@ impl LspManager {
     }
 }
 
-fn has_custom_lsp_config(workspace: &Path) -> bool {
-    if !crate::security::is_workspace_trusted(workspace) {
-        return false;
-    }
-    [
-        workspace.join(".champ/lsp.yaml"),
-        workspace.join(".champ/lsp.yml"),
-        workspace.join(".champ/lsp.json"),
-    ]
-    .iter()
-    .any(|p| p.exists())
-}
-
 struct LspServerDefStatus;
 impl LspServerDefStatus {
     fn from_def(def: &LspServerDef, error: Option<String>) -> LspServerStatus {
@@ -2668,18 +2902,21 @@ pub fn run_lsp_cli(workspace: &Path, argv: &[String]) -> (i32, String, String) {
     let mgr = LspManager::new(workspace);
     match sub {
         "status" | "list" => {
-            let lines: Vec<String> = mgr
-                .defs
-                .iter()
-                .map(|d| {
-                    format!(
-                        "{}\tcmd={}\text=[{}]",
-                        d.id,
-                        d.command,
-                        d.file_extensions.join(", ")
-                    )
-                })
-                .collect();
+            let mut lines: Vec<String> = Vec::new();
+            if !mgr.enabled {
+                lines.push("LSP disabled (enabled: false)".into());
+            }
+            lines.extend(mgr.defs.iter().map(|d| {
+                format!(
+                    "{}\tcmd={}\text=[{}]",
+                    d.id,
+                    d.command,
+                    d.file_extensions.join(", ")
+                )
+            }));
+            for diag in mgr.config_diagnostics() {
+                lines.push(format!("warning\t{diag}"));
+            }
             (0, lines.join("\n") + "\n", String::new())
         }
         "diagnostics" => {
@@ -4307,7 +4544,10 @@ while True:
 
     #[tokio::test]
     async fn read_lsp_message_rejects_overlong_header_line() {
-        let wire = format!("Content-Length: {}\r\n\r\n", "9".repeat(MAX_LSP_HEADER_BYTES + 1));
+        let wire = format!(
+            "Content-Length: {}\r\n\r\n",
+            "9".repeat(MAX_LSP_HEADER_BYTES + 1)
+        );
         let mut reader = BufReader::new(wire.as_bytes());
         let err = read_lsp_message(&mut reader).await.unwrap_err();
         assert!(err.contains("header"), "got: {err}");
@@ -4327,5 +4567,122 @@ while True:
         let mut reader = BufReader::new(wire.as_bytes());
         let err = read_lsp_message(&mut reader).await.unwrap_err();
         assert!(err.contains("duplicate"), "got: {err}");
+    }
+
+    #[test]
+    fn canonical_lsp_config_precedence_and_diagnostics() {
+        let base = std::env::temp_dir().join(format!("champ-lsp-canon-{}", std::process::id()));
+        let home = base.join("home");
+        let ws = base.join("ws");
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(home.join(".champ")).unwrap();
+        fs::create_dir_all(ws.join(".champ")).unwrap();
+
+        // Layer 2: user config sets autoDiagnostics=false, overrides rust args & init options.
+        fs::write(
+            home.join(".champ/lsp.json"),
+            r#"{
+                "enabled": true,
+                "autoDiagnostics": false,
+                "servers": {
+                    "rust": {
+                        "command": "user-ra",
+                        "args": ["--user"],
+                        "initializationOptions": { "checkOnSave": false }
+                    }
+                }
+            }"#,
+        )
+        .unwrap();
+
+        // Layer 3: untrusted project config must be ignored with an actionable diagnostic.
+        fs::write(
+            ws.join(".champ/lsp.json"),
+            r#"{
+                "servers": {
+                    "rust": { "command": "project-ra" },
+                    "broken": { "command": "   " }
+                }
+            }"#,
+        )
+        .unwrap();
+        let untrusted = resolve_lsp_config_with_layers(&ws, Some(&home), None);
+        assert!(untrusted.enabled);
+        assert!(!untrusted.auto_diagnostics);
+        assert_eq!(
+            untrusted
+                .servers
+                .iter()
+                .find(|s| s.id == "rust")
+                .unwrap()
+                .command,
+            "user-ra"
+        );
+        assert!(
+            untrusted
+                .diagnostics
+                .iter()
+                .any(|d| d.contains("untrusted")),
+            "expected untrusted diagnostic, got: {:?}",
+            untrusted.diagnostics
+        );
+
+        // Trust workspace via env var (avoids mutating real HOME trust store in tests).
+        std::env::set_var("CHAMP_TRUST_WORKSPACE", "1");
+        let trusted = resolve_lsp_config_with_layers(
+            &ws,
+            Some(&home),
+            Some(&json!({
+                "enabled": false,
+                "servers": {
+                    "rust": {
+                        "args": ["--override"],
+                        "initializationOptions": { "cargo": { "allFeatures": true } }
+                    }
+                }
+            })),
+        );
+        assert!(!trusted.enabled);
+        assert!(!trusted.auto_diagnostics);
+        let rust = trusted.servers.iter().find(|s| s.id == "rust").unwrap();
+        assert_eq!(rust.command, "project-ra");
+        assert_eq!(rust.args, vec!["--override"]);
+        assert_eq!(
+            rust.initialization_options,
+            Some(json!({ "cargo": { "allFeatures": true } }))
+        );
+        assert!(
+            trusted.diagnostics.iter().any(|d| d.contains("broken")),
+            "expected empty command diagnostic, got: {:?}",
+            trusted.diagnostics
+        );
+
+        // Malformed project config emits an actionable diagnostic instead of silent fallback.
+        fs::write(ws.join(".champ/lsp.json"), "{not-json").unwrap();
+        let malformed = resolve_lsp_config_with_layers(&ws, Some(&home), None);
+        std::env::remove_var("CHAMP_TRUST_WORKSPACE");
+        assert!(
+            malformed
+                .diagnostics
+                .iter()
+                .any(|d| d.contains("invalid JSON")),
+            "expected invalid JSON diagnostic, got: {:?}",
+            malformed.diagnostics
+        );
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn lsp_uri_round_trip_handles_spaces_and_non_ascii() {
+        let p = Path::new("/tmp/my workspace/src/café file.rs");
+        let uri = path_to_uri(p);
+        assert!(uri.starts_with("file:///"), "got: {uri}");
+        assert!(uri.contains("%20"), "space must be percent-encoded: {uri}");
+        assert!(
+            !uri.contains('é'),
+            "non-ASCII bytes must be percent-encoded: {uri}"
+        );
+        assert_eq!(uri_to_path_str(&uri), "/tmp/my workspace/src/café file.rs");
     }
 }

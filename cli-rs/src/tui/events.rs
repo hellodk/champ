@@ -78,6 +78,32 @@ fn current_line_bounds(text: &str, cursor_pos: usize) -> (usize, usize) {
     (start, end)
 }
 
+fn move_cursor_visual_vertical(
+    text: &str,
+    cursor_pos: usize,
+    width: usize,
+    up: bool,
+) -> Option<usize> {
+    let rows = super::state::wrap_input_rows(text, width);
+    let (cur_row, cur_col) = super::state::cursor_visual_pos(&rows, text, cursor_pos);
+    let target_row = if up {
+        if cur_row == 0 {
+            return None;
+        }
+        cur_row - 1
+    } else {
+        if cur_row + 1 >= rows.len() {
+            return None;
+        }
+        cur_row + 1
+    };
+    Some(super::state::byte_index_at_visual_col(
+        &rows[target_row],
+        text,
+        cur_col,
+    ))
+}
+
 fn move_cursor_vertical(text: &str, cursor_pos: usize, up: bool) -> Option<usize> {
     let pos = cursor_pos.min(text.len());
     let mut ranges = Vec::new();
@@ -167,26 +193,44 @@ impl TuiState {
             return;
         }
         if let OverlayModal::Onboarding(ref mut ob) = self.modal {
-            let single_line: String = normalized
-                .chars()
-                .filter(|c| *c != '\n' && *c != '\t')
-                .collect();
-            if !single_line.is_empty() {
-                match ob.step {
-                    OnboardingStep::EnterUrl => {
-                        let pos = ob.url_cursor.min(ob.url_input.len());
-                        ob.url_input.insert_str(pos, &single_line);
-                        ob.url_cursor = pos + single_line.len();
-                        ob.error_banner = None;
+            match ob.step {
+                OnboardingStep::EnterUrl => ob.paste_url(&normalized),
+                OnboardingStep::EnterAuth { .. } => ob.paste_auth(&normalized),
+                _ => {}
+            }
+            return;
+        }
+        if let OverlayModal::Endpoints(ref mut mode) = self.modal {
+            match mode.as_mut() {
+                EndpointModalMode::Edit {
+                    field,
+                    name,
+                    base_url,
+                    credential,
+                    error,
+                    ..
+                } => {
+                    *error = None;
+                    match *field {
+                        0 => name.insert_paste(&normalized),
+                        1 => base_url.insert_paste(&normalized),
+                        3 => credential.insert_paste(&normalized),
+                        _ => {}
                     }
-                    OnboardingStep::EnterAuth { .. } => {
-                        let pos = ob.auth_cursor.min(ob.auth_input.len());
-                        ob.auth_input.insert_str(pos, &single_line);
-                        ob.auth_cursor = pos + single_line.len();
-                        ob.error_banner = None;
-                    }
-                    _ => {}
                 }
+                EndpointModalMode::Models {
+                    edit_mode, error, ..
+                } => {
+                    *error = None;
+                    match edit_mode {
+                        super::state::EndpointModelEditMode::Add { input }
+                        | super::state::EndpointModelEditMode::Rename { input, .. } => {
+                            input.insert_paste(&normalized);
+                        }
+                        _ => {}
+                    }
+                }
+                _ => {}
             }
             return;
         }
@@ -202,6 +246,7 @@ impl TuiState {
     }
 
     pub fn open_doctor_modal(&mut self) {
+        self.modal_scroll = 0;
         if let Some(tx) = self.worker_tx.clone() {
             self.doctor_report = "Running Champ Doctor against active endpoint…".into();
             self.modal = OverlayModal::Doctor;
@@ -271,6 +316,32 @@ impl TuiState {
         });
     }
 
+    pub fn toggle_sandbox_mode(&mut self) {
+        let next = match crate::agent::jobs::os_isolation_mode() {
+            crate::agent::jobs::OsIsolationMode::Disabled => {
+                crate::agent::jobs::OsIsolationMode::Required
+            }
+            crate::agent::jobs::OsIsolationMode::Required => {
+                crate::agent::jobs::OsIsolationMode::Disabled
+            }
+            crate::agent::jobs::OsIsolationMode::Auto => {
+                let (active, _) = crate::agent::jobs::sandbox_status();
+                if active {
+                    crate::agent::jobs::OsIsolationMode::Disabled
+                } else {
+                    crate::agent::jobs::OsIsolationMode::Required
+                }
+            }
+        };
+        crate::agent::jobs::set_os_isolation_override(Some(next));
+        let (active, label) = crate::agent::jobs::sandbox_status();
+        let badge = if active { "sandbox" } else { "host" };
+        self.push_item(
+            TranscriptKind::System,
+            format!("Shell mode set to {badge} — {label}"),
+        );
+    }
+
     pub fn toggle_mouse_capture(&mut self) {
         self.set_mouse_capture(!self.mouse_capture_enabled);
     }
@@ -312,7 +383,18 @@ impl TuiState {
             _ => 0,
         };
         match &mut self.modal {
-            OverlayModal::None => false,
+            OverlayModal::None => {
+                if self.show_keybindings {
+                    if delta < 0 {
+                        self.modal_scroll = self.modal_scroll.saturating_sub(3);
+                    } else {
+                        self.modal_scroll = self.modal_scroll.saturating_add(3);
+                    }
+                    true
+                } else {
+                    false
+                }
+            }
             OverlayModal::ModelPicker { cursor, .. } => {
                 step_cursor(cursor, model_len);
                 true
@@ -320,10 +402,8 @@ impl TuiState {
             OverlayModal::Onboarding(ob) => {
                 if let OnboardingStep::SelectModel { models, cursor, .. } = &mut ob.step {
                     step_cursor(cursor, models.len());
-                    true
-                } else {
-                    false
                 }
+                true
             }
             OverlayModal::Sessions { cursor } => {
                 step_cursor(cursor, sessions_len);
@@ -344,10 +424,8 @@ impl TuiState {
             OverlayModal::Endpoints(mode) => {
                 if let EndpointModalMode::List { cursor } = mode.as_mut() {
                     step_cursor(cursor, endpoints_len);
-                    true
-                } else {
-                    false
                 }
+                true
             }
             OverlayModal::Logs => {
                 if delta < 0 {
@@ -357,7 +435,22 @@ impl TuiState {
                 }
                 true
             }
-            _ => false,
+            OverlayModal::Doctor
+            | OverlayModal::Details
+            | OverlayModal::Plan
+            | OverlayModal::Integrations
+            | OverlayModal::Audit
+            | OverlayModal::Policy
+            | OverlayModal::RoutingExplain
+            | OverlayModal::KeybindingsHelp => {
+                if delta < 0 {
+                    self.modal_scroll = self.modal_scroll.saturating_sub(3);
+                } else {
+                    self.modal_scroll = self.modal_scroll.saturating_add(3);
+                }
+                true
+            }
+            OverlayModal::ConfirmSessionDelete { .. } => true,
         }
     }
 
@@ -433,9 +526,13 @@ impl TuiState {
                     cmd_tx,
                 );
             }
+            OverlayModal::Jobs { cursor } => {
+                *cursor = idx;
+            }
             OverlayModal::Endpoints(mode) => {
                 if let EndpointModalMode::List { cursor } = mode.as_mut() {
                     *cursor = idx;
+                    self.handle_endpoints_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
                 }
             }
             _ => {}
@@ -472,18 +569,44 @@ impl TuiState {
         if self.pending_approval.is_some() || self.pending_question.is_some() {
             return;
         }
-        if self.modal != OverlayModal::None {
+        if self.modal != OverlayModal::None || self.show_keybindings {
             if let Some(modal_rect) = self.click_regions.modal_rect {
                 if !rect_contains(Some(modal_rect), c, r) {
-                    if self.modal_dismissible_on_outside_click() {
+                    if self.modal_dismissible_on_outside_click() || self.show_keybindings {
                         self.modal = OverlayModal::None;
                         self.show_keybindings = false;
+                        self.modal_scroll = 0;
                     }
                     return;
                 }
             }
             self.handle_modal_list_click(c, r, cmd_tx);
             return;
+        }
+        if let Some((_, ac_idx)) = self
+            .click_regions
+            .autocomplete_rows
+            .iter()
+            .find(|(rect, _)| rect_contains(Some(*rect), c, r))
+            .copied()
+        {
+            self.autocomplete_cursor = ac_idx;
+            self.apply_selected_autocomplete();
+            return;
+        }
+        if let Some(input_rect) = self.input_inner_rect {
+            if rect_contains(Some(input_rect), c, r) {
+                let rows = super::state::wrap_input_rows(&self.input, input_rect.width as usize);
+                let target_row = self.input_scroll + (r - input_rect.y) as usize;
+                if let Some(row) = rows.get(target_row) {
+                    let target_col = (c - input_rect.x) as usize;
+                    self.cursor_pos =
+                        super::state::byte_index_at_visual_col(row, &self.input, target_col);
+                } else if !rows.is_empty() {
+                    self.cursor_pos = self.input.len();
+                }
+                return;
+            }
         }
         if let Some((_, tool_idx)) = self
             .click_regions
@@ -506,6 +629,10 @@ impl TuiState {
         }
         if rect_contains(self.click_regions.composer_mode, c, r) {
             self.cycle_permission_mode(cmd_tx);
+            return;
+        }
+        if rect_contains(self.click_regions.composer_sandbox, c, r) {
+            self.toggle_sandbox_mode();
             return;
         }
         if rect_contains(self.click_regions.composer_health, c, r)
@@ -573,19 +700,73 @@ impl TuiState {
         match mouse.kind {
             MouseEventKind::ScrollUp => {
                 if !self.scroll_active_modal(-1) {
-                    self.text_selection = None;
-                    self.scroll_up(3);
+                    if rect_contains(
+                        self.click_regions.autocomplete_popup_rect,
+                        mouse.column,
+                        mouse.row,
+                    ) && !self.active_autocomplete().is_empty()
+                    {
+                        self.autocomplete_cursor = self.autocomplete_cursor.saturating_sub(1);
+                    } else if let Some(input_rect) = self.input_inner_rect {
+                        if rect_contains(Some(input_rect), mouse.column, mouse.row)
+                            && super::state::wrap_input_rows(&self.input, input_rect.width as usize)
+                                .len()
+                                > input_rect.height as usize
+                        {
+                            self.input_scroll = self.input_scroll.saturating_sub(1);
+                        } else {
+                            self.text_selection = None;
+                            self.scroll_up(3);
+                        }
+                    } else {
+                        self.text_selection = None;
+                        self.scroll_up(3);
+                    }
                 }
             }
             MouseEventKind::ScrollDown => {
                 if !self.scroll_active_modal(1) {
-                    self.text_selection = None;
-                    self.scroll_down(3);
+                    let ac_len = self.active_autocomplete().len();
+                    if rect_contains(
+                        self.click_regions.autocomplete_popup_rect,
+                        mouse.column,
+                        mouse.row,
+                    ) && ac_len > 0
+                    {
+                        if self.autocomplete_cursor + 1 < ac_len {
+                            self.autocomplete_cursor += 1;
+                        }
+                    } else if let Some(input_rect) = self.input_inner_rect {
+                        let total_rows =
+                            super::state::wrap_input_rows(&self.input, input_rect.width as usize)
+                                .len();
+                        let vis = input_rect.height as usize;
+                        if rect_contains(Some(input_rect), mouse.column, mouse.row)
+                            && total_rows > vis
+                        {
+                            let max_scroll = total_rows.saturating_sub(vis);
+                            self.input_scroll = (self.input_scroll + 1).min(max_scroll);
+                        } else {
+                            self.text_selection = None;
+                            self.scroll_down(3);
+                        }
+                    } else {
+                        self.text_selection = None;
+                        self.scroll_down(3);
+                    }
                 }
             }
             MouseEventKind::Moved => {
                 if self.modal != OverlayModal::None {
                     self.handle_modal_list_hover(mouse.column, mouse.row);
+                } else if let Some((_, ac_idx)) = self
+                    .click_regions
+                    .autocomplete_rows
+                    .iter()
+                    .find(|(rect, _)| rect_contains(Some(*rect), mouse.column, mouse.row))
+                    .copied()
+                {
+                    self.autocomplete_cursor = ac_idx;
                 }
             }
             MouseEventKind::Down(MouseButton::Left) => {
@@ -743,6 +924,7 @@ impl TuiState {
             } else {
                 self.input.clear();
                 self.cursor_pos = 0;
+                self.input_scroll = 0;
                 self.history_index = None;
                 self.history_draft.clear();
                 self.autocomplete_cursor = 0;
@@ -919,9 +1101,9 @@ impl TuiState {
                     if let Some(parent_id) =
                         parent_id.filter(|id| self.delegated_agents.contains_key(id))
                     {
-                        self.expanded_delegated_agent =
-                            (self.expanded_delegated_agent.as_deref() != Some(&parent_id))
-                                .then_some(parent_id);
+                        self.expanded_delegated_agent = (self.expanded_delegated_agent.as_deref()
+                            != Some(&parent_id))
+                        .then_some(parent_id);
                     }
                     return;
                 }
@@ -1036,18 +1218,31 @@ impl TuiState {
             }
             KeyCode::F(3) => self.modal = OverlayModal::Settings { cursor: 0 },
             KeyCode::F(4) => {
+                self.modal_scroll = 0;
                 self.modal = OverlayModal::Integrations;
                 let _ = cmd_tx.send(WorkerCmd::SyncIntegrations);
             }
-            KeyCode::F(5) => self.modal = OverlayModal::Plan,
+            KeyCode::F(5) => {
+                self.modal_scroll = 0;
+                self.modal = OverlayModal::Plan;
+            }
             KeyCode::F(6) => {
                 self.refresh_sessions();
                 self.modal = OverlayModal::Sessions { cursor: 0 };
             }
             KeyCode::F(7) => self.modal = OverlayModal::Jobs { cursor: 0 },
-            KeyCode::F(8) => self.modal = OverlayModal::RoutingExplain,
-            KeyCode::F(9) => self.modal = OverlayModal::Audit,
-            KeyCode::F(10) => self.modal = OverlayModal::Policy,
+            KeyCode::F(8) => {
+                self.modal_scroll = 0;
+                self.modal = OverlayModal::RoutingExplain;
+            }
+            KeyCode::F(9) => {
+                self.modal_scroll = 0;
+                self.modal = OverlayModal::Audit;
+            }
+            KeyCode::F(10) => {
+                self.modal_scroll = 0;
+                self.modal = OverlayModal::Policy;
+            }
             KeyCode::F(12) => {
                 self.open_doctor_modal();
             }
@@ -1061,11 +1256,23 @@ impl TuiState {
                 self.scroll_down(self.page_scroll_step());
             }
             KeyCode::Up => {
+                let moved = if let Some(input_rect) = self.input_inner_rect {
+                    if input_rect.width > 0 {
+                        move_cursor_visual_vertical(
+                            &self.input,
+                            self.cursor_pos,
+                            input_rect.width as usize,
+                            true,
+                        )
+                    } else {
+                        move_cursor_vertical(&self.input, self.cursor_pos, true)
+                    }
+                } else {
+                    move_cursor_vertical(&self.input, self.cursor_pos, true)
+                };
                 if ac_len > 0 && self.history_index.is_none() {
                     self.autocomplete_cursor = self.autocomplete_cursor.saturating_sub(1);
-                } else if let Some(new_pos) =
-                    move_cursor_vertical(&self.input, self.cursor_pos, true)
-                {
+                } else if let Some(new_pos) = moved {
                     self.cursor_pos = new_pos;
                     self.clamp_autocomplete_cursor();
                 } else if !self.prompt_history.is_empty() {
@@ -1080,17 +1287,30 @@ impl TuiState {
                     self.history_index = Some(next_idx);
                     self.input = self.prompt_history[next_idx].clone();
                     self.cursor_pos = self.input.len();
+                    self.input_scroll = 0;
                     self.autocomplete_cursor = 0;
                 }
             }
             KeyCode::Down => {
+                let moved = if let Some(input_rect) = self.input_inner_rect {
+                    if input_rect.width > 0 {
+                        move_cursor_visual_vertical(
+                            &self.input,
+                            self.cursor_pos,
+                            input_rect.width as usize,
+                            false,
+                        )
+                    } else {
+                        move_cursor_vertical(&self.input, self.cursor_pos, false)
+                    }
+                } else {
+                    move_cursor_vertical(&self.input, self.cursor_pos, false)
+                };
                 if ac_len > 0 && self.history_index.is_none() {
                     if self.autocomplete_cursor + 1 < ac_len {
                         self.autocomplete_cursor += 1;
                     }
-                } else if let Some(new_pos) =
-                    move_cursor_vertical(&self.input, self.cursor_pos, false)
-                {
+                } else if let Some(new_pos) = moved {
                     self.cursor_pos = new_pos;
                     self.clamp_autocomplete_cursor();
                 } else if let Some(idx) = self.history_index {
@@ -1103,6 +1323,7 @@ impl TuiState {
                         self.input = std::mem::take(&mut self.history_draft);
                     }
                     self.cursor_pos = self.input.len();
+                    self.input_scroll = 0;
                     self.autocomplete_cursor = 0;
                 }
             }
@@ -1125,6 +1346,7 @@ impl TuiState {
                 }
                 self.input.clear();
                 self.cursor_pos = 0;
+                self.input_scroll = 0;
                 self.history_index = None;
                 self.history_draft.clear();
                 self.autocomplete_cursor = 0;
@@ -1239,6 +1461,7 @@ impl TuiState {
         match key.code {
             KeyCode::Esc => {
                 self.modal = OverlayModal::None;
+                self.modal_scroll = 0;
             }
             KeyCode::Char('d') | KeyCode::Char('D') if is_plain_char(key) => {
                 self.show_technical_details = !self.show_technical_details;
@@ -1263,6 +1486,16 @@ impl TuiState {
                 OverlayModal::Logs => {
                     self.logs_scroll = self.logs_scroll.saturating_sub(1);
                 }
+                OverlayModal::Doctor
+                | OverlayModal::Details
+                | OverlayModal::Plan
+                | OverlayModal::Integrations
+                | OverlayModal::Audit
+                | OverlayModal::Policy
+                | OverlayModal::RoutingExplain
+                | OverlayModal::KeybindingsHelp => {
+                    self.modal_scroll = self.modal_scroll.saturating_sub(1);
+                }
                 _ => {}
             },
             KeyCode::Down => match &mut self.modal {
@@ -1284,6 +1517,16 @@ impl TuiState {
                 }
                 OverlayModal::Logs => {
                     self.logs_scroll = self.logs_scroll.saturating_add(1);
+                }
+                OverlayModal::Doctor
+                | OverlayModal::Details
+                | OverlayModal::Plan
+                | OverlayModal::Integrations
+                | OverlayModal::Audit
+                | OverlayModal::Policy
+                | OverlayModal::RoutingExplain
+                | OverlayModal::KeybindingsHelp => {
+                    self.modal_scroll = self.modal_scroll.saturating_add(1);
                 }
                 _ => {}
             },
@@ -1375,6 +1618,7 @@ impl TuiState {
         match key.code {
             KeyCode::Esc => {
                 self.modal = OverlayModal::None;
+                self.modal_scroll = 0;
             }
             KeyCode::Up => {
                 cur = cur.saturating_sub(1);
@@ -1498,11 +1742,25 @@ impl TuiState {
                         self.modal = OverlayModal::Endpoints(Box::new(EndpointModalMode::Edit {
                             id: ep.id,
                             field: 0,
-                            name: ep.name,
-                            base_url: ep.base_url,
+                            name: super::text_editor::SingleLineEditor::new(ep.name),
+                            base_url: super::text_editor::SingleLineEditor::new(ep.base_url),
                             enabled: ep.enabled,
-                            credential_input: String::new(),
+                            credential: super::text_editor::SingleLineEditor::new_secret(""),
                             clear_credential: false,
+                            error: None,
+                        }));
+                    }
+                }
+                KeyCode::Char('m') | KeyCode::Char('M') if is_plain_char(key) => {
+                    if let Some(ep) = self.available_endpoints.get(cursor).cloned() {
+                        let models =
+                            crate::provider_cmd::list_endpoint_models(&ep.id).unwrap_or_default();
+                        self.modal = OverlayModal::Endpoints(Box::new(EndpointModalMode::Models {
+                            endpoint_id: ep.id,
+                            endpoint_name: ep.name,
+                            cursor: 0,
+                            models,
+                            edit_mode: super::state::EndpointModelEditMode::None,
                             error: None,
                         }));
                     }
@@ -1558,7 +1816,7 @@ impl TuiState {
                 mut name,
                 mut base_url,
                 mut enabled,
-                mut credential_input,
+                mut credential,
                 mut clear_credential,
                 mut error,
             } => {
@@ -1583,50 +1841,30 @@ impl TuiState {
                             field += 1;
                         }
                     }
-                    KeyCode::Char(' ') if field == 2 => {
+                    KeyCode::Char(' ') | KeyCode::Left | KeyCode::Right if field == 2 => {
                         enabled = !enabled;
                     }
-                    KeyCode::Left | KeyCode::Right if field == 2 => {
-                        enabled = !enabled;
-                    }
-                    KeyCode::Char(' ') if field == 4 => {
+                    KeyCode::Char(' ') | KeyCode::Left | KeyCode::Right if field == 4 => {
                         clear_credential = !clear_credential;
-                    }
-                    KeyCode::Left | KeyCode::Right if field == 4 => {
-                        clear_credential = !clear_credential;
-                    }
-                    KeyCode::Backspace => {
-                        error = None;
-                        match field {
-                            0 => {
-                                name.pop();
-                            }
-                            1 => {
-                                base_url.pop();
-                            }
-                            3 => {
-                                credential_input.pop();
-                            }
-                            _ => {}
-                        }
-                    }
-                    KeyCode::Char(c) if is_plain_char(key) => {
-                        error = None;
-                        match field {
-                            0 => name.push(c),
-                            1 => base_url.push(c),
-                            3 => credential_input.push(c),
-                            _ => {}
-                        }
                     }
                     KeyCode::Enter => {
                         should_submit = true;
                     }
-                    _ => {}
+                    _ => {
+                        let consumed = match field {
+                            0 => name.handle_key(key),
+                            1 => base_url.handle_key(key),
+                            3 => credential.handle_key(key),
+                            _ => false,
+                        };
+                        if consumed {
+                            error = None;
+                        }
+                    }
                 }
                 if should_submit {
-                    let trimmed_name = name.trim();
-                    let trimmed_url = base_url.trim();
+                    let trimmed_name = name.text().trim();
+                    let trimmed_url = base_url.text().trim();
                     if trimmed_name.is_empty() {
                         error = Some("Name cannot be empty.".into());
                     } else if trimmed_url.is_empty() {
@@ -1642,7 +1880,7 @@ impl TuiState {
                             trimmed_url.to_string(),
                             if enabled { "--enabled" } else { "--disabled" }.to_string(),
                         ];
-                        let cred = credential_input.trim();
+                        let cred = credential.text().trim();
                         if clear_credential {
                             argv.push("--clear-credential".to_string());
                         } else if let Some(var) = cred.strip_prefix("env:") {
@@ -1682,7 +1920,7 @@ impl TuiState {
                                     }));
                                 return;
                             } else {
-                                error = Some(err.trim().to_string());
+                                error = Some(crate::security::scrub_secrets_in_text(err.trim()));
                             }
                         }
                     }
@@ -1693,8 +1931,208 @@ impl TuiState {
                     name,
                     base_url,
                     enabled,
-                    credential_input,
+                    credential,
                     clear_credential,
+                    error,
+                };
+                self.modal = OverlayModal::Endpoints(mode);
+            }
+            EndpointModalMode::Models {
+                endpoint_id,
+                endpoint_name,
+                mut cursor,
+                mut models,
+                mut edit_mode,
+                mut error,
+            } => {
+                use super::state::EndpointModelEditMode;
+                match edit_mode {
+                    EndpointModelEditMode::None => match key.code {
+                        KeyCode::Esc => {
+                            let cur = self
+                                .available_endpoints
+                                .iter()
+                                .position(|e| e.id == endpoint_id)
+                                .unwrap_or(0);
+                            self.modal =
+                                OverlayModal::Endpoints(Box::new(EndpointModalMode::List {
+                                    cursor: cur,
+                                }));
+                            return;
+                        }
+                        KeyCode::Up | KeyCode::Char('k') => {
+                            cursor = cursor.saturating_sub(1);
+                            error = None;
+                        }
+                        KeyCode::Down | KeyCode::Char('j') => {
+                            if cursor + 1 < models.len() {
+                                cursor += 1;
+                            }
+                            error = None;
+                        }
+                        KeyCode::Char('a') | KeyCode::Char('A') if is_plain_char(key) => {
+                            edit_mode = EndpointModelEditMode::Add {
+                                input: super::text_editor::SingleLineEditor::new(""),
+                            };
+                            error = None;
+                        }
+                        KeyCode::Char('e') | KeyCode::Char('E') | KeyCode::Enter => {
+                            if let Some(m) = models.get(cursor) {
+                                edit_mode = EndpointModelEditMode::Rename {
+                                    old_id: m.id.clone(),
+                                    input: super::text_editor::SingleLineEditor::new(m.id.clone()),
+                                };
+                                error = None;
+                            }
+                        }
+                        KeyCode::Char('d') | KeyCode::Char('D') | KeyCode::Delete => {
+                            if let Some(m) = models.get(cursor) {
+                                if m.is_active {
+                                    error = Some(format!(
+                                        "Cannot remove active model '{}'. Press s on another model first.",
+                                        m.id
+                                    ));
+                                } else {
+                                    edit_mode = EndpointModelEditMode::ConfirmRemove {
+                                        model_id: m.id.clone(),
+                                    };
+                                    error = None;
+                                }
+                            }
+                        }
+                        KeyCode::Char('s') | KeyCode::Char('S') if is_plain_char(key) => {
+                            if let Some(m) = models.get(cursor).cloned() {
+                                let (code, _, err) = crate::provider_cmd::run_model(
+                                    &self.workspace,
+                                    &[
+                                        "model".into(),
+                                        "use".into(),
+                                        format!("{endpoint_id}/{}", m.id),
+                                    ],
+                                );
+                                if code == 0 {
+                                    self.refresh_models();
+                                    models =
+                                        crate::provider_cmd::list_endpoint_models(&endpoint_id)
+                                            .unwrap_or_default();
+                                    error = None;
+                                    self.push_item(
+                                        TranscriptKind::System,
+                                        format!("Selected active model {endpoint_id}/{}.", m.id),
+                                    );
+                                } else {
+                                    error =
+                                        Some(crate::security::scrub_secrets_in_text(err.trim()));
+                                }
+                            }
+                        }
+                        _ => {}
+                    },
+                    EndpointModelEditMode::Add { ref mut input } => match key.code {
+                        KeyCode::Esc => {
+                            edit_mode = EndpointModelEditMode::None;
+                            error = None;
+                        }
+                        KeyCode::Enter => {
+                            match crate::provider_cmd::add_model_to_endpoint(
+                                &endpoint_id,
+                                input.text(),
+                            ) {
+                                Ok(_) => {
+                                    self.refresh_endpoints();
+                                    self.refresh_models();
+                                    models =
+                                        crate::provider_cmd::list_endpoint_models(&endpoint_id)
+                                            .unwrap_or_default();
+                                    cursor = models.len().saturating_sub(1);
+                                    edit_mode = EndpointModelEditMode::None;
+                                    error = None;
+                                }
+                                Err(e) => {
+                                    error = Some(e);
+                                }
+                            }
+                        }
+                        _ => {
+                            if input.handle_key(key) {
+                                error = None;
+                            }
+                        }
+                    },
+                    EndpointModelEditMode::Rename {
+                        ref old_id,
+                        ref mut input,
+                    } => {
+                        let old_owned = old_id.clone();
+                        match key.code {
+                            KeyCode::Esc => {
+                                edit_mode = EndpointModelEditMode::None;
+                                error = None;
+                            }
+                            KeyCode::Enter => {
+                                match crate::provider_cmd::edit_model_in_endpoint(
+                                    &endpoint_id,
+                                    &old_owned,
+                                    input.text(),
+                                ) {
+                                    Ok(_) => {
+                                        self.refresh_endpoints();
+                                        self.refresh_models();
+                                        models =
+                                            crate::provider_cmd::list_endpoint_models(&endpoint_id)
+                                                .unwrap_or_default();
+                                        edit_mode = EndpointModelEditMode::None;
+                                        error = None;
+                                    }
+                                    Err(e) => {
+                                        error = Some(e);
+                                    }
+                                }
+                            }
+                            _ => {
+                                if input.handle_key(key) {
+                                    error = None;
+                                }
+                            }
+                        }
+                    }
+                    EndpointModelEditMode::ConfirmRemove { ref model_id } => {
+                        let target = model_id.clone();
+                        match key.code {
+                            KeyCode::Esc | KeyCode::Char('n') | KeyCode::Char('N') => {
+                                edit_mode = EndpointModelEditMode::None;
+                                error = None;
+                            }
+                            KeyCode::Enter | KeyCode::Char('y') | KeyCode::Char('Y') => {
+                                match crate::provider_cmd::remove_model_from_endpoint(
+                                    &endpoint_id,
+                                    &target,
+                                ) {
+                                    Ok(()) => {
+                                        self.refresh_endpoints();
+                                        self.refresh_models();
+                                        models =
+                                            crate::provider_cmd::list_endpoint_models(&endpoint_id)
+                                                .unwrap_or_default();
+                                        cursor = cursor.min(models.len().saturating_sub(1));
+                                        error = None;
+                                    }
+                                    Err(e) => {
+                                        error = Some(e);
+                                    }
+                                }
+                                edit_mode = EndpointModelEditMode::None;
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+                *mode = EndpointModalMode::Models {
+                    endpoint_id,
+                    endpoint_name,
+                    cursor,
+                    models,
+                    edit_mode,
                     error,
                 };
                 self.modal = OverlayModal::Endpoints(mode);
@@ -1750,44 +2188,6 @@ impl TuiState {
                     self.modal = OverlayModal::None;
                     return;
                 }
-                KeyCode::Backspace => {
-                    let cur = ob.url_cursor.min(ob.url_input.len());
-                    if cur > 0 {
-                        let prev = prev_char_boundary(&ob.url_input, cur);
-                        ob.url_input.drain(prev..cur);
-                        ob.url_cursor = prev;
-                    }
-                    ob.error_banner = None;
-                }
-                KeyCode::Delete => {
-                    let cur = ob.url_cursor.min(ob.url_input.len());
-                    if cur < ob.url_input.len() {
-                        let next = next_char_boundary(&ob.url_input, cur);
-                        ob.url_input.drain(cur..next);
-                        ob.url_cursor = cur;
-                    }
-                    ob.error_banner = None;
-                }
-                KeyCode::Left => {
-                    let cur = ob.url_cursor.min(ob.url_input.len());
-                    ob.url_cursor = prev_char_boundary(&ob.url_input, cur);
-                }
-                KeyCode::Right => {
-                    let cur = ob.url_cursor.min(ob.url_input.len());
-                    ob.url_cursor = next_char_boundary(&ob.url_input, cur);
-                }
-                KeyCode::Home => {
-                    ob.url_cursor = 0;
-                }
-                KeyCode::End => {
-                    ob.url_cursor = ob.url_input.len();
-                }
-                KeyCode::Char(c) if is_plain_char(key) => {
-                    let pos = ob.url_cursor.min(ob.url_input.len());
-                    ob.url_input.insert(pos, c);
-                    ob.url_cursor = pos + c.len_utf8();
-                    ob.error_banner = None;
-                }
                 KeyCode::Enter => {
                     let url = ob.url_input.trim().to_string();
                     if url.is_empty() {
@@ -1806,7 +2206,9 @@ impl TuiState {
                         ob.step = OnboardingStep::Probing { url: display_url };
                     }
                 }
-                _ => {}
+                _ => {
+                    ob.edit_url_key(key);
+                }
             },
             OnboardingStep::Probing { .. } | OnboardingStep::Saving => {
                 if key.code == KeyCode::Esc {
@@ -1820,44 +2222,6 @@ impl TuiState {
                     KeyCode::Esc => {
                         ob.error_banner = None;
                         ob.step = OnboardingStep::EnterUrl;
-                    }
-                    KeyCode::Backspace => {
-                        let cur = ob.auth_cursor.min(ob.auth_input.len());
-                        if cur > 0 {
-                            let prev = prev_char_boundary(&ob.auth_input, cur);
-                            ob.auth_input.drain(prev..cur);
-                            ob.auth_cursor = prev;
-                        }
-                        ob.error_banner = None;
-                    }
-                    KeyCode::Delete => {
-                        let cur = ob.auth_cursor.min(ob.auth_input.len());
-                        if cur < ob.auth_input.len() {
-                            let next = next_char_boundary(&ob.auth_input, cur);
-                            ob.auth_input.drain(cur..next);
-                            ob.auth_cursor = cur;
-                        }
-                        ob.error_banner = None;
-                    }
-                    KeyCode::Left => {
-                        let cur = ob.auth_cursor.min(ob.auth_input.len());
-                        ob.auth_cursor = prev_char_boundary(&ob.auth_input, cur);
-                    }
-                    KeyCode::Right => {
-                        let cur = ob.auth_cursor.min(ob.auth_input.len());
-                        ob.auth_cursor = next_char_boundary(&ob.auth_input, cur);
-                    }
-                    KeyCode::Home => {
-                        ob.auth_cursor = 0;
-                    }
-                    KeyCode::End => {
-                        ob.auth_cursor = ob.auth_input.len();
-                    }
-                    KeyCode::Char(c) if is_plain_char(key) => {
-                        let pos = ob.auth_cursor.min(ob.auth_input.len());
-                        ob.auth_input.insert(pos, c);
-                        ob.auth_cursor = pos + c.len_utf8();
-                        ob.error_banner = None;
                     }
                     KeyCode::Enter => {
                         let trimmed = ob.auth_input.trim().to_string();
@@ -1891,7 +2255,9 @@ impl TuiState {
                             ob.step = OnboardingStep::Probing { url: target_url };
                         }
                     }
-                    _ => {}
+                    _ => {
+                        ob.edit_auth_key(key);
+                    }
                 }
             }
             OnboardingStep::SelectModel {
@@ -1961,6 +2327,7 @@ impl TuiState {
         match key.code {
             KeyCode::Esc => {
                 self.modal = OverlayModal::None;
+                self.modal_scroll = 0;
             }
             KeyCode::Up => {
                 cur = cur.saturating_sub(1);
@@ -2214,15 +2581,18 @@ impl TuiState {
             return;
         }
         if trimmed == "/integrations" {
+            self.modal_scroll = 0;
             self.modal = OverlayModal::Integrations;
             let _ = cmd_tx.send(WorkerCmd::SyncIntegrations);
             return;
         }
         if trimmed == "/plan" {
+            self.modal_scroll = 0;
             self.modal = OverlayModal::Plan;
             return;
         }
         if trimmed == "/details" {
+            self.modal_scroll = 0;
             self.modal = OverlayModal::Details;
             return;
         }
@@ -2329,7 +2699,8 @@ impl TuiState {
                     | "/mode"
                     | "/skill"
                     | "/allow-session"
-            ) || is_custom_skill;
+            ) || (cmd_word == "/sessions" && trimmed != "/sessions")
+                || is_custom_skill;
             if self.busy && is_mutating {
                 self.push_item(
                     TranscriptKind::System,

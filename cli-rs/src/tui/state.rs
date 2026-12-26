@@ -75,7 +75,11 @@ mod delegated_agent_progress_tests {
             "Running tool with key=sk-ant-abcdefghijk123456".into(),
         ));
         assert!(card.activity.back().unwrap().contains("[REDACTED]"));
-        assert!(!card.activity.back().unwrap().contains("sk-ant-abcdefghijk123456"));
+        assert!(!card
+            .activity
+            .back()
+            .unwrap()
+            .contains("sk-ant-abcdefghijk123456"));
 
         card.apply(DelegatedAgentEvent::Finished(TerminalStatus::Completed));
         assert_eq!(card.status, DelegatedAgentStatus::Succeeded);
@@ -327,6 +331,54 @@ pub struct OnboardingModalState {
     pub step: OnboardingStep,
 }
 
+impl OnboardingModalState {
+    /// Route a key event through the reusable `SingleLineEditor` for the URL field.
+    pub fn edit_url_key(&mut self, key: KeyEvent) -> bool {
+        let mut ed = super::text_editor::SingleLineEditor::new(self.url_input.clone());
+        ed.set_cursor(self.url_cursor);
+        let handled = ed.handle_key(key);
+        if handled {
+            self.url_input = ed.text().to_string();
+            self.url_cursor = ed.cursor();
+            self.error_banner = None;
+        }
+        handled
+    }
+
+    /// Safely paste text into the URL field via `SingleLineEditor`.
+    pub fn paste_url(&mut self, raw: &str) {
+        let mut ed = super::text_editor::SingleLineEditor::new(self.url_input.clone());
+        ed.set_cursor(self.url_cursor);
+        ed.insert_paste(raw);
+        self.url_input = ed.text().to_string();
+        self.url_cursor = ed.cursor();
+        self.error_banner = None;
+    }
+
+    /// Route a key event through the reusable masked `SingleLineEditor` for auth.
+    pub fn edit_auth_key(&mut self, key: KeyEvent) -> bool {
+        let mut ed = super::text_editor::SingleLineEditor::new_secret(self.auth_input.clone());
+        ed.set_cursor(self.auth_cursor);
+        let handled = ed.handle_key(key);
+        if handled {
+            self.auth_input = ed.text().to_string();
+            self.auth_cursor = ed.cursor();
+            self.error_banner = None;
+        }
+        handled
+    }
+
+    /// Safely paste text into the masked auth field via `SingleLineEditor`.
+    pub fn paste_auth(&mut self, raw: &str) {
+        let mut ed = super::text_editor::SingleLineEditor::new_secret(self.auth_input.clone());
+        ed.set_cursor(self.auth_cursor);
+        ed.insert_paste(raw);
+        self.auth_input = ed.text().to_string();
+        self.auth_cursor = ed.cursor();
+        self.error_banner = None;
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct TranscriptScrollAnchor {
     pub item_index: usize,
@@ -396,11 +448,122 @@ impl DelegatedAgentCard {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InputVisualRow {
+    pub start: usize,
+    pub end: usize,
+    pub prefix: &'static str,
+    pub ends_with_wrap: bool,
+}
+
+fn input_char_width(ch: char) -> usize {
+    if ch.is_ascii() {
+        if ch.is_ascii_control() {
+            0
+        } else {
+            1
+        }
+    } else {
+        let mut buf = [0u8; 4];
+        let s: &str = ch.encode_utf8(&mut buf);
+        ratatui::text::Span::raw(s).width()
+    }
+}
+
+pub fn input_text_width(text: &str) -> usize {
+    text.chars().map(input_char_width).sum()
+}
+
+pub fn wrap_input_rows(text: &str, width: usize) -> Vec<InputVisualRow> {
+    let content_w = width.saturating_sub(2).max(1);
+    let mut rows = Vec::new();
+    let mut line_start = 0usize;
+    for (line_idx, logical) in text.split('\n').enumerate() {
+        let line_end = line_start + logical.len();
+        let mut row_start = line_start;
+        let mut row_width = 0usize;
+        let mut first_row_of_line = true;
+        for (rel_idx, ch) in logical.char_indices() {
+            let abs_idx = line_start + rel_idx;
+            let cw = input_char_width(ch);
+            if row_width > 0 && row_width + cw > content_w {
+                rows.push(InputVisualRow {
+                    start: row_start,
+                    end: abs_idx,
+                    prefix: if line_idx == 0 && first_row_of_line {
+                        "> "
+                    } else {
+                        "  "
+                    },
+                    ends_with_wrap: true,
+                });
+                first_row_of_line = false;
+                row_start = abs_idx;
+                row_width = cw;
+            } else {
+                row_width += cw;
+            }
+        }
+        rows.push(InputVisualRow {
+            start: row_start,
+            end: line_end,
+            prefix: if line_idx == 0 && first_row_of_line {
+                "> "
+            } else {
+                "  "
+            },
+            ends_with_wrap: false,
+        });
+        line_start = line_end + 1;
+    }
+    if rows.is_empty() {
+        rows.push(InputVisualRow {
+            start: 0,
+            end: 0,
+            prefix: "> ",
+            ends_with_wrap: false,
+        });
+    }
+    rows
+}
+
+pub fn cursor_visual_pos(rows: &[InputVisualRow], text: &str, cursor_pos: usize) -> (usize, usize) {
+    let pos = cursor_pos.min(text.len());
+    for (idx, row) in rows.iter().enumerate() {
+        let matches = if row.ends_with_wrap {
+            pos >= row.start && pos < row.end
+        } else {
+            pos >= row.start && pos <= row.end
+        };
+        if matches {
+            let col = 2 + input_text_width(&text[row.start..pos]);
+            return (idx, col);
+        }
+    }
+    let last_idx = rows.len().saturating_sub(1);
+    let last = &rows[last_idx];
+    (last_idx, 2 + input_text_width(&text[last.start..last.end]))
+}
+
+pub fn byte_index_at_visual_col(row: &InputVisualRow, text: &str, target_col: usize) -> usize {
+    let content_col = target_col.saturating_sub(2);
+    let mut col = 0usize;
+    for (rel_idx, ch) in text[row.start..row.end].char_indices() {
+        let cw = input_char_width(ch);
+        if col + cw > content_col {
+            return row.start + rel_idx;
+        }
+        col += cw;
+    }
+    row.end
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct TuiClickRegions {
     pub composer_model: Option<Rect>,
     pub composer_health: Option<Rect>,
     pub composer_mode: Option<Rect>,
+    pub composer_sandbox: Option<Rect>,
     pub attention_drawer_btn: Option<Rect>,
     pub attention_doctor_btn: Option<Rect>,
     pub rail_rows: Vec<(Rect, ActiveInspector)>,
@@ -411,6 +574,8 @@ pub struct TuiClickRegions {
     pub modal_rect: Option<Rect>,
     pub jump_to_latest_btn: Option<Rect>,
     pub modal_list_rows: Vec<(Rect, usize)>,
+    pub autocomplete_popup_rect: Option<Rect>,
+    pub autocomplete_rows: Vec<(Rect, usize)>,
     pub tool_card_rows: Vec<(Rect, usize)>,
 }
 
@@ -426,6 +591,21 @@ pub struct EndpointRow {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub enum EndpointModelEditMode {
+    None,
+    Add {
+        input: super::text_editor::SingleLineEditor,
+    },
+    Rename {
+        old_id: String,
+        input: super::text_editor::SingleLineEditor,
+    },
+    ConfirmRemove {
+        model_id: String,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum EndpointModalMode {
     List {
         cursor: usize,
@@ -433,11 +613,19 @@ pub enum EndpointModalMode {
     Edit {
         id: String,
         field: usize,
-        name: String,
-        base_url: String,
+        name: super::text_editor::SingleLineEditor,
+        base_url: super::text_editor::SingleLineEditor,
         enabled: bool,
-        credential_input: String,
+        credential: super::text_editor::SingleLineEditor,
         clear_credential: bool,
+        error: Option<String>,
+    },
+    Models {
+        endpoint_id: String,
+        endpoint_name: String,
+        cursor: usize,
+        models: Vec<crate::provider_cmd::EndpointModelEntry>,
+        edit_mode: EndpointModelEditMode,
         error: Option<String>,
     },
     ConfirmDelete {
@@ -472,12 +660,15 @@ pub enum OverlayModal {
 pub enum EndpointHealthStatus {
     #[default]
     Unknown,
+    Empty,
+    NoModel,
     Checking,
     Online {
         latency_ms: u64,
     },
     AuthError(String),
     Offline(String),
+    InvalidConfig(String),
     Disabled,
 }
 
@@ -485,20 +676,84 @@ impl EndpointHealthStatus {
     pub fn badge(&self) -> String {
         match self {
             EndpointHealthStatus::Unknown => "○ Unchecked".into(),
+            EndpointHealthStatus::Empty => "○ No endpoint".into(),
+            EndpointHealthStatus::NoModel => "○ No model".into(),
             EndpointHealthStatus::Checking => "◌ Checking…".into(),
             EndpointHealthStatus::Online { latency_ms } => format!("● Online ({latency_ms}ms)"),
             EndpointHealthStatus::AuthError(_) => "● Auth error".into(),
             EndpointHealthStatus::Offline(_) => "● Offline".into(),
+            EndpointHealthStatus::InvalidConfig(_) => "● Invalid config".into(),
             EndpointHealthStatus::Disabled => "○ Disabled".into(),
         }
     }
 
     pub fn detail(&self) -> Option<&str> {
         match self {
-            EndpointHealthStatus::AuthError(msg) | EndpointHealthStatus::Offline(msg) => {
-                Some(msg.as_str())
-            }
+            EndpointHealthStatus::AuthError(msg)
+            | EndpointHealthStatus::Offline(msg)
+            | EndpointHealthStatus::InvalidConfig(msg) => Some(msg.as_str()),
             _ => None,
+        }
+    }
+
+    /// Redacted, user-safe explanation of the current connection state.
+    pub fn explanation(&self) -> String {
+        match self {
+            EndpointHealthStatus::Empty => {
+                "No LLM endpoint is configured yet. Add an Ollama or OpenAI-compatible endpoint to get started.".into()
+            }
+            EndpointHealthStatus::NoModel => {
+                "Endpoint is configured, but no models are registered in its catalogue.".into()
+            }
+            EndpointHealthStatus::Unknown => {
+                "Endpoint connectivity has not been checked in this session.".into()
+            }
+            EndpointHealthStatus::Checking => {
+                "Connecting to endpoint and checking available models…".into()
+            }
+            EndpointHealthStatus::Online { latency_ms } => {
+                format!("Connected and responding ({latency_ms}ms latency).")
+            }
+            EndpointHealthStatus::AuthError(msg) => {
+                format!(
+                    "Authentication failed: {}",
+                    crate::security::scrub_secrets_in_text(msg)
+                )
+            }
+            EndpointHealthStatus::Offline(msg) => {
+                format!(
+                    "Endpoint is unreachable: {}",
+                    crate::security::scrub_secrets_in_text(msg)
+                )
+            }
+            EndpointHealthStatus::InvalidConfig(msg) => {
+                format!(
+                    "Endpoint configuration is invalid: {}",
+                    crate::security::scrub_secrets_in_text(msg)
+                )
+            }
+            EndpointHealthStatus::Disabled => {
+                "Endpoint is currently disabled in configuration.".into()
+            }
+        }
+    }
+
+    /// Actionable next step for the current connection state.
+    pub fn next_action(&self) -> &'static str {
+        match self {
+            EndpointHealthStatus::Empty => "Press n to add an endpoint.",
+            EndpointHealthStatus::NoModel => "Press m to manage models and add one.",
+            EndpointHealthStatus::Unknown => "Press p to test connectivity.",
+            EndpointHealthStatus::Checking => "Wait for the probe to finish, or press Esc.",
+            EndpointHealthStatus::Online { .. } => "Press Enter/e to edit or m to manage models.",
+            EndpointHealthStatus::AuthError(_) => "Press e to update credentials, then p to retry.",
+            EndpointHealthStatus::Offline(_) => {
+                "Check that the server is running, then press p to retry."
+            }
+            EndpointHealthStatus::InvalidConfig(_) => {
+                "Press e to fix the endpoint URL or settings."
+            }
+            EndpointHealthStatus::Disabled => "Press t to re-enable this endpoint.",
         }
     }
 }
@@ -1246,8 +1501,14 @@ pub struct TuiState {
     pub(crate) streaming_unseen_counted: bool,
     pub transcript: Vec<TranscriptItem>,
     pub(crate) transcript_layout_revision: u64,
-    pub(crate) transcript_layout_cache:
-        RefCell<Option<(u16, u64, TuiTheme, super::cockpit_render::TranscriptPrefixLayout)>>,
+    pub(crate) transcript_layout_cache: RefCell<
+        Option<(
+            u16,
+            u64,
+            TuiTheme,
+            super::cockpit_render::TranscriptPrefixLayout,
+        )>,
+    >,
     pub streaming_buf: String,
     pub reasoning_buf: String,
     pub busy: bool,
@@ -1287,6 +1548,7 @@ pub struct TuiState {
     pub rail_overlay_open: bool,
     pub last_term_width: u16,
     pub input_inner_rect: Option<Rect>,
+    pub input_scroll: usize,
     pub click_regions: TuiClickRegions,
     pub last_failed_prompt: Option<String>,
     pub health_latency_ms: Option<u64>,
@@ -1296,7 +1558,9 @@ pub struct TuiState {
     pub git_branch: Option<String>,
     pub show_keybindings: bool,
     pub mouse_capture_enabled: bool,
+    pub pending_terminal_clear: bool,
     pub logs_scroll: usize,
+    pub modal_scroll: usize,
     pub worker_tx: Option<mpsc::Sender<WorkerCmd>>,
     pub active_endpoint_id: String,
     pub endpoint_health: HashMap<String, EndpointHealthStatus>,
@@ -1471,6 +1735,7 @@ impl TuiState {
             rail_overlay_open: false,
             last_term_width: 120,
             input_inner_rect: None,
+            input_scroll: 0,
             click_regions: TuiClickRegions::default(),
             last_failed_prompt: None,
             health_latency_ms: None,
@@ -1480,7 +1745,9 @@ impl TuiState {
             git_branch: Self::detect_git_branch(workspace),
             show_keybindings: false,
             mouse_capture_enabled: super::clipboard::mouse_enabled_from_env(),
+            pending_terminal_clear: false,
             logs_scroll: 0,
+            modal_scroll: 0,
             worker_tx: None,
             active_endpoint_id: ctx.endpoint.id.clone(),
             endpoint_health: HashMap::new(),
@@ -1583,13 +1850,7 @@ impl TuiState {
         if term_width < 100 {
             return false;
         }
-        if let Some(pinned) = self.rail_pinned_override {
-            return pinned;
-        }
-        self.ssh_info.is_some()
-            || !self.changed_files.is_empty()
-            || !self.plan_items.is_empty()
-            || self.active_job_count() > 0
+        self.rail_pinned_override.unwrap_or(true)
     }
 
     pub fn plan_done_count(&self) -> usize {
@@ -1627,8 +1888,10 @@ impl TuiState {
             ("/theme".into(), "Switch theme (/theme light|dark)".into()),
             ("/settings".into(), "Open settings & theme".into()),
             ("/compact".into(), "Compact context window".into()),
-            ("/session".into(), "Load or list sessions".into()),
-            ("/sessions".into(), "Browse & resume sessions".into()),
+            (
+                "/sessions".into(),
+                "Browse, list, or resume sessions (/sessions <id>)".into(),
+            ),
             (
                 "/rewind".into(),
                 "Restore last file + message checkpoint".into(),
@@ -1970,6 +2233,11 @@ impl TuiState {
         self.expanded_tool = None;
         self.plan_items.clear();
         self.changed_files.clear();
+        self.tokens_est = 0;
+        self.attention_reason = None;
+        self.last_failed_prompt = None;
+        self.text_selection = None;
+        self.pending_terminal_clear = true;
         self.jump_to_bottom();
     }
 
@@ -2596,6 +2864,9 @@ impl TuiState {
                     Some(
                         EndpointHealthStatus::AuthError(_)
                         | EndpointHealthStatus::Offline(_)
+                        | EndpointHealthStatus::InvalidConfig(_)
+                        | EndpointHealthStatus::Empty
+                        | EndpointHealthStatus::NoModel
                         | EndpointHealthStatus::Disabled,
                     ) => {
                         self.doctor_dot = "down".into();
@@ -2767,7 +3038,11 @@ impl TuiState {
                             self.doctor_dot = "ok".into();
                             self.health_latency_ms = Some(*latency_ms);
                         }
-                        EndpointHealthStatus::AuthError(_) | EndpointHealthStatus::Offline(_) => {
+                        EndpointHealthStatus::AuthError(_)
+                        | EndpointHealthStatus::Offline(_)
+                        | EndpointHealthStatus::InvalidConfig(_)
+                        | EndpointHealthStatus::Empty
+                        | EndpointHealthStatus::NoModel => {
                             self.doctor_dot = "down".into();
                             self.health_latency_ms = None;
                         }

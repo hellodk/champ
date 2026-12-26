@@ -775,6 +775,7 @@ struct ComposerTopRender {
     model_span: (u16, u16),
     health_span: (u16, u16),
     mode_span: (u16, u16),
+    sandbox_span: (u16, u16),
 }
 
 fn composer_top_render(state: &TuiState, compact: bool) -> ComposerTopRender {
@@ -875,6 +876,9 @@ fn composer_top_render(state: &TuiState, compact: bool) -> ComposerTopRender {
     let sep_mid = "  ";
     let sep_pipe = " | ";
 
+    let (sandbox_active, sandbox_label) = crate::agent::jobs::sandbox_badge();
+    let sandbox_color = if sandbox_active { t.ok() } else { t.warn() };
+
     let diag_prefix_w = diag_badge
         .as_ref()
         .map(|badge| Span::raw(badge.as_str()).width().saturating_add(3) as u16)
@@ -885,10 +889,12 @@ fn composer_top_render(state: &TuiState, compact: bool) -> ComposerTopRender {
     let health_w = Span::raw(&health_label).width() as u16;
     let sep_pipe_w = sep_pipe.len() as u16;
     let mode_w = Span::raw(&mode_text).width() as u16;
+    let sandbox_w = Span::raw(sandbox_label).width() as u16;
 
     let model_start = diag_prefix_w + ws_w;
     let health_start = model_start + model_w + sep_mid_w;
     let mode_start = health_start + health_w + sep_pipe_w;
+    let sandbox_start = mode_start + mode_w + sep_pipe_w;
 
     let mut spans = Vec::new();
     if let Some(diag_badge) = &diag_badge {
@@ -907,8 +913,6 @@ fn composer_top_render(state: &TuiState, compact: bool) -> ComposerTopRender {
         ));
         spans.push(Span::styled(" | ", Style::default().fg(t.muted())));
     }
-    let (sandbox_active, sandbox_label) = crate::agent::jobs::sandbox_badge();
-    let sandbox_color = if sandbox_active { t.ok() } else { t.warn() };
     spans.extend([
         Span::styled(left_prefix, Style::default().fg(t.muted())),
         Span::styled(
@@ -941,6 +945,7 @@ fn composer_top_render(state: &TuiState, compact: bool) -> ComposerTopRender {
         model_span: (model_start, model_w),
         health_span: (health_start, health_w),
         mode_span: (mode_start, mode_w),
+        sandbox_span: (sandbox_start, sandbox_w),
     }
 }
 
@@ -1006,7 +1011,9 @@ pub fn draw_v8_layout(f: &mut Frame, state: &mut TuiState) {
         (job_count.min(2) as u16) + if job_count > 2 { 1 } else { 0 } + 1
     };
 
-    let input_rows = state.input.split('\n').count().clamp(1, 5) as u16;
+    let visual_rows = super::state::wrap_input_rows(&state.input, area.width as usize);
+    let max_input_rows = 6usize.min(area.height.saturating_sub(8).max(1) as usize);
+    let input_rows = visual_rows.len().clamp(1, max_input_rows) as u16;
     // Composer = 1 top hairline + 1 composer-top + input_rows + 1 bottom hairline = input_rows + 3
     let composer_height = input_rows + 3;
 
@@ -1471,6 +1478,12 @@ pub fn draw_v8_layout(f: &mut Frame, state: &mut TuiState) {
         top.mode_span.1,
         1,
     ));
+    state.click_regions.composer_sandbox = Some(Rect::new(
+        comp_chunks[0].x.saturating_add(top.sandbox_span.0),
+        top_text_y,
+        top.sandbox_span.1,
+        1,
+    ));
 
     f.render_widget(
         Paragraph::new(top.line).block(
@@ -1482,30 +1495,48 @@ pub fn draw_v8_layout(f: &mut Frame, state: &mut TuiState) {
         comp_chunks[0],
     );
 
-    let input_block = Block::default()
+    let visible = input_rows as usize;
+    let (cur_row, _) =
+        super::state::cursor_visual_pos(&visual_rows, &state.input, state.cursor_pos);
+    let max_scroll = visual_rows.len().saturating_sub(visible);
+    let mut scroll = state.input_scroll.min(max_scroll);
+    if cur_row < scroll {
+        scroll = cur_row;
+    } else if cur_row >= scroll + visible {
+        scroll = cur_row + 1 - visible;
+    }
+    state.input_scroll = scroll;
+
+    let mut input_block = Block::default()
         .borders(Borders::BOTTOM)
         .border_style(Style::default().fg(t.hairline()))
         .style(Style::default().bg(t.composer_bg()).fg(t.fg()));
+    if visual_rows.len() > visible {
+        input_block = input_block.title_bottom(
+            Line::from(format!(" {}/{} ", cur_row + 1, visual_rows.len()))
+                .style(Style::default().fg(t.muted()))
+                .right_aligned(),
+        );
+    }
     state.input_inner_rect = Some(input_block.inner(comp_chunks[1]));
 
-    let input_lines: Vec<Line<'static>> = state
-        .input
-        .split('\n')
-        .enumerate()
-        .map(|(i, line_str)| {
-            let prefix = if i == 0 { "> " } else { "  " };
+    let end_row = (scroll + visible).min(visual_rows.len());
+    let input_lines: Vec<Line<'static>> = visual_rows[scroll..end_row]
+        .iter()
+        .map(|row| {
             Line::from(vec![
                 Span::styled(
-                    prefix,
+                    row.prefix,
                     Style::default().fg(t.accent()).add_modifier(Modifier::BOLD),
                 ),
-                Span::styled(line_str.to_string(), Style::default().fg(t.fg())),
+                Span::styled(
+                    state.input[row.start..row.end].to_string(),
+                    Style::default().fg(t.fg()),
+                ),
             ])
         })
         .collect();
-    let input = Paragraph::new(input_lines)
-        .wrap(Wrap { trim: false })
-        .block(input_block);
+    let input = Paragraph::new(input_lines).block(input_block);
     f.render_widget(input, comp_chunks[1]);
 
     f.render_widget(
@@ -1536,9 +1567,11 @@ pub fn draw_v8_layout(f: &mut Frame, state: &mut TuiState) {
             55,
             area,
         ));
+        state.click_regions.modal_rect = Some(popup);
         f.render_widget(Clear, popup);
         f.render_widget(
             Paragraph::new(help)
+                .scroll((state.modal_scroll.min(u16::MAX as usize) as u16, 0))
                 .wrap(Wrap { trim: false })
                 .style(Style::default().bg(t.llm_card_bg()).fg(t.fg()))
                 .block(

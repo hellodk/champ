@@ -167,6 +167,7 @@ fn rust_server_def() -> LspServerDef {
         args: vec![],
         root_patterns: vec!["Cargo.toml".into()],
         file_extensions: vec![".rs".into()],
+        initialization_options: None,
     }
 }
 
@@ -845,4 +846,208 @@ async fn lsp_header_content_length_and_document_size_bounds() {
         .expect("debug state");
     assert_eq!(st.synced_docs, 0);
     assert_eq!(st.pending_requests, 0);
+}
+
+/// Issue #647: fixture workspace covering nested root detection, files with
+/// spaces & non-ASCII characters, core language features, diagnostics
+/// publish/clear, and explicit unsupported capability handling.
+#[tokio::test]
+async fn lsp_fixture_workspace_core_features_and_unicode_paths() {
+    let ws = TestWorkspace::new("fixture-core");
+    let nested = ws.path().join("packages/app");
+    ws.write_file(
+        "packages/app/Cargo.toml",
+        "[package]\nname = \"app\"\nversion = \"0.1.0\"\n",
+    );
+    let spaced_file = ws.write_file(
+        "packages/app/src/my café.rs",
+        "pub fn greet() -> &'static str { \"hi\" }\n",
+    );
+    let root = champ_cli_rs::lsp_manager::find_project_root(
+        ws.path(),
+        &spaced_file,
+        &["Cargo.toml".into()],
+    );
+    assert_eq!(
+        root.canonicalize().unwrap(),
+        nested.canonicalize().unwrap(),
+        "nested Cargo.toml must be detected as project root"
+    );
+
+    let mut def = rust_server_def();
+    def.initialization_options = Some(json!({ "fixture": true }));
+    let (client_io, server_io) = tokio::io::duplex(256 * 1024);
+    let (client_r, client_w) = tokio::io::split(client_io);
+    let mgr = Arc::new(LspManager::with_servers(ws.path(), vec![def.clone()]));
+    let mut server = FakeLspServer::new(server_io);
+
+    let attach_mgr = Arc::clone(&mgr);
+    let attach_root = nested.clone();
+    let attach_task = tokio::spawn(async move {
+        attach_mgr
+            .attach_io_session(def, attach_root, client_r, client_w, Duration::from_secs(5))
+            .await
+    });
+    let init_req = server.recv_expect().await;
+    assert_eq!(init_req["method"], "initialize");
+    assert_eq!(
+        init_req["params"]["initializationOptions"],
+        json!({ "fixture": true })
+    );
+    server
+        .send_response(init_req["id"].clone(), json!({ "capabilities": {} }))
+        .await;
+    let initialized = server.recv_expect().await;
+    assert_eq!(initialized["method"], "initialized");
+    attach_task
+        .await
+        .expect("attach join")
+        .expect("attach session");
+
+    let expected_uri = format!(
+        "file://{}",
+        spaced_file
+            .canonicalize()
+            .unwrap()
+            .to_string_lossy()
+            .replace(' ', "%20")
+            .replace("é", "%C3%A9")
+    );
+
+    // Diagnostics publish then clear on the spaced/non-ASCII URI.
+    server
+        .send_publish_diagnostics(
+            &expected_uri,
+            Some(1),
+            vec![json!({
+                "range": { "start": { "line": 0, "character": 0 }, "end": { "line": 0, "character": 3 } },
+                "severity": 1,
+                "message": "fixture error"
+            })],
+        )
+        .await;
+    let mgr_hover = Arc::clone(&mgr);
+    let hover_task = tokio::spawn(async move {
+        mgr_hover
+            .execute_tool(
+                "lsp_hover",
+                &json!({ "path": "packages/app/src/my café.rs", "line": 1, "character": 7 }),
+            )
+            .await
+    });
+    let did_open = server.recv_expect().await;
+    assert_eq!(did_open["method"], "textDocument/didOpen");
+    assert_eq!(did_open["params"]["textDocument"]["uri"], expected_uri);
+    let hover_req = server.recv_expect().await;
+    assert_eq!(hover_req["method"], "textDocument/hover");
+    server
+        .send_response(
+            hover_req["id"].clone(),
+            json!({ "contents": { "kind": "markdown", "value": "fn greet() -> &'static str" } }),
+        )
+        .await;
+    let hover_out = hover_task.await.unwrap().expect("hover ok");
+    assert!(hover_out.contains("fn greet()"), "got: {hover_out}");
+
+    // Definition & unsupported references (null result handled gracefully).
+    let mgr_def = Arc::clone(&mgr);
+    let def_task = tokio::spawn(async move {
+        mgr_def
+            .execute_tool(
+                "lsp_definition",
+                &json!({ "path": "packages/app/src/my café.rs", "line": 1, "character": 7 }),
+            )
+            .await
+    });
+    let def_req = server.recv_expect().await;
+    assert_eq!(def_req["method"], "textDocument/definition");
+    server
+        .send_response(
+            def_req["id"].clone(),
+            json!({
+                "uri": expected_uri,
+                "range": { "start": { "line": 0, "character": 7 }, "end": { "line": 0, "character": 12 } }
+            }),
+        )
+        .await;
+    let def_out = def_task.await.unwrap().expect("def ok");
+    assert!(def_out.contains("my café.rs"), "got: {def_out}");
+
+    let mgr_refs = Arc::clone(&mgr);
+    let refs_task = tokio::spawn(async move {
+        mgr_refs
+            .execute_tool(
+                "lsp_references",
+                &json!({ "path": "packages/app/src/my café.rs", "line": 1, "character": 7 }),
+            )
+            .await
+    });
+    let refs_req = server.recv_expect().await;
+    assert_eq!(refs_req["method"], "textDocument/references");
+    server
+        .send_response(refs_req["id"].clone(), Value::Null)
+        .await;
+    let refs_out = refs_task.await.unwrap().expect("null refs should not fail");
+    assert!(refs_out.to_lowercase().contains("no "), "got: {refs_out}");
+
+    // Document symbols & workspace symbols.
+    let mgr_sym = Arc::clone(&mgr);
+    let sym_task = tokio::spawn(async move {
+        mgr_sym
+            .execute_tool(
+                "lsp_document_symbols",
+                &json!({ "path": "packages/app/src/my café.rs" }),
+            )
+            .await
+    });
+    let sym_req = server.recv_expect().await;
+    assert_eq!(sym_req["method"], "textDocument/documentSymbol");
+    server
+        .send_response(
+            sym_req["id"].clone(),
+            json!([{
+                "name": "greet",
+                "kind": 12,
+                "range": { "start": { "line": 0, "character": 0 }, "end": { "line": 0, "character": 38 } },
+                "selectionRange": { "start": { "line": 0, "character": 7 }, "end": { "line": 0, "character": 12 } }
+            }]),
+        )
+        .await;
+    let sym_out = sym_task.await.unwrap().expect("doc symbols ok");
+    assert!(sym_out.contains("greet"), "got: {sym_out}");
+
+    let mgr_ws = Arc::clone(&mgr);
+    let ws_task = tokio::spawn(async move {
+        mgr_ws
+            .execute_tool("lsp_workspace_symbols", &json!({ "query": "greet" }))
+            .await
+    });
+    let ws_req = server.recv_expect().await;
+    assert_eq!(ws_req["method"], "workspace/symbol");
+    server
+        .send_response(
+            ws_req["id"].clone(),
+            json!([{
+                "name": "greet",
+                "kind": 12,
+                "location": {
+                    "uri": expected_uri,
+                    "range": { "start": { "line": 0, "character": 0 }, "end": { "line": 0, "character": 12 } }
+                }
+            }]),
+        )
+        .await;
+    let ws_out = ws_task.await.unwrap().expect("ws symbols ok");
+    assert!(ws_out.contains("greet"), "got: {ws_out}");
+
+    // Diagnostics clear.
+    server
+        .send_publish_diagnostics(&expected_uri, Some(2), vec![])
+        .await;
+    let snap = mgr.diagnostics_snapshot_all().await;
+    assert!(
+        snap.items.is_empty(),
+        "expected diagnostics cleared, got: {:?}",
+        snap.items
+    );
 }

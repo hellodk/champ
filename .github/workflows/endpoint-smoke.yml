@@ -1,0 +1,34 @@
+name: Endpoint Compatibility Smoke
+
+on:
+  workflow_dispatch:
+    inputs:
+      run_live:
+        description: "Run live endpoint smoke tests (requires configured secrets/vars)"
+        type: boolean
+        default: false
+
+jobs:
+  endpoint-smoke:
+    name: Endpoint Smoke Tests (mock + optional live)
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: cli-rs
+      - name: Run deterministic endpoint compatibility smoke tests
+        working-directory: cli-rs
+        run: cargo test --test endpoint_compat_smoke
+      - name: Run optional live smoke tests
+        if: ${{ inputs.run_live }}
+        working-directory: cli-rs
+        env:
+          CHAMP_OLLAMA_BASE_URL: ${{ vars.CHAMP_OLLAMA_BASE_URL }}
+          CHAMP_OLLAMA_MODEL: ${{ vars.CHAMP_OLLAMA_MODEL }}
+          CHAMP_OPENAI_BASE_URL: ${{ vars.CHAMP_OPENAI_BASE_URL }}
+          CHAMP_OPENAI_MODEL: ${{ vars.CHAMP_OPENAI_MODEL }}
+          CHAMP_OPENAI_API_KEY: ${{ secrets.CHAMP_OPENAI_API_KEY }}
+        run: cargo test --test endpoint_compat_smoke -- --ignored --nocapture

@@ -239,17 +239,11 @@ fn shell_isolation_preview() -> (Option<String>, Option<bool>, Option<String>) {
                 Some(!allow_net),
                 None,
             ),
-            Err(reason) => (
-                Some("unavailable (fail-closed)".into()),
-                None,
-                Some(reason),
-            ),
+            Err(reason) => (Some("unavailable (fail-closed)".into()), None, Some(reason)),
         },
-        super::jobs::OsIsolationMode::Disabled => (
-            Some("host shell (sandbox off)".into()),
-            Some(false),
-            None,
-        ),
+        super::jobs::OsIsolationMode::Disabled => {
+            (Some("host shell (sandbox off)".into()), Some(false), None)
+        }
         super::jobs::OsIsolationMode::Auto => {
             let (active, label) = super::jobs::sandbox_status();
             if active {

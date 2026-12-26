@@ -142,13 +142,19 @@ fn adaptive_cockpit_rail_overlay_attention_and_inspector() {
     let (tx, _rx) = mpsc::channel::<WorkerCmd>();
     let abort = Arc::new(AtomicBool::new(false));
 
-    // Idle healthy local state hides Context Rail at 120x36
-    assert!(!st.should_show_context_rail(120));
+    // Wide terminals (>= 100 cols) keep Context Rail visible by default unless hidden with Ctrl+B
+    assert!(st.should_show_context_rail(120));
     let mut term = Terminal::new(TestBackend::new(120, 36)).unwrap();
+    term.draw(|f| draw_ui(f, &mut st)).unwrap();
+    assert!(buffer_text(&term).contains("CONTEXT"));
+
+    // Explicit toggle hides the Context Rail at 120x36
+    st.toggle_context_rail();
+    assert!(!st.should_show_context_rail(120));
     term.draw(|f| draw_ui(f, &mut st)).unwrap();
     assert!(!buffer_text(&term).contains("CONTEXT"));
 
-    // Attention strip appears at rest when attention_reason is set
+    // Attention strip appears when attention_reason is set and rail is hidden
     st.attention_reason = Some("Endpoint unreachable".into());
     term.draw(|f| draw_ui(f, &mut st)).unwrap();
     let att_text = buffer_text(&term);
@@ -156,6 +162,7 @@ fn adaptive_cockpit_rail_overlay_attention_and_inspector() {
     assert!(att_text.contains("[^B Context]"));
     assert!(att_text.contains("[/doctor]"));
     st.attention_reason = None;
+    st.rail_pinned_override = None;
 
     // Adding plan items auto-surfaces Context Rail at >= 100 cols
     st.plan_items.push(TodoItem {
@@ -351,6 +358,103 @@ fn shift_tab_and_mouse_click_cycle_permission_mode_and_bang_shell_parity() {
         parse_bang_shell_command("! ls -ltr")
     );
     assert_eq!(parse_bang_shell_command("!ls -ltr"), Some(Ok("ls -ltr")));
+
+    let _ = std::fs::remove_dir_all(&ws);
+}
+
+#[test]
+fn mouse_click_toggles_sandbox_mode() {
+    let _env_guard = champ_cli_rs::security::TEST_ENV_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    struct ResetOverride;
+    impl Drop for ResetOverride {
+        fn drop(&mut self) {
+            champ_cli_rs::agent::jobs::set_os_isolation_override(None);
+        }
+    }
+    let _reset = ResetOverride;
+
+    let ws = temp_ws("sandbox-click");
+    let mut st = build_state(&ws, TuiTheme::Light);
+    let (tx, _rx) = mpsc::channel::<WorkerCmd>();
+    let abort = Arc::new(AtomicBool::new(false));
+    let mut term = Terminal::new(TestBackend::new(120, 30)).unwrap();
+
+    // Start from explicit Disabled so the first toggle deterministically switches to Required.
+    champ_cli_rs::agent::jobs::set_os_isolation_override(Some(
+        champ_cli_rs::agent::jobs::OsIsolationMode::Disabled,
+    ));
+    term.draw(|f| draw_ui(f, &mut st)).unwrap();
+    let sandbox_rect = st
+        .click_regions
+        .composer_sandbox
+        .expect("composer_sandbox click rect");
+    let click = |st: &mut TuiState, rect: ratatui::layout::Rect| {
+        st.handle_mouse(
+            MouseEvent {
+                kind: MouseEventKind::Down(MouseButton::Left),
+                column: rect.x,
+                row: rect.y,
+                modifiers: KeyModifiers::NONE,
+            },
+            &tx,
+            &abort,
+        );
+        st.handle_mouse(
+            MouseEvent {
+                kind: MouseEventKind::Up(MouseButton::Left),
+                column: rect.x,
+                row: rect.y,
+                modifiers: KeyModifiers::NONE,
+            },
+            &tx,
+            &abort,
+        );
+    };
+
+    click(&mut st, sandbox_rect);
+    assert_eq!(
+        champ_cli_rs::agent::jobs::os_isolation_mode(),
+        champ_cli_rs::agent::jobs::OsIsolationMode::Required
+    );
+    assert!(st
+        .transcript
+        .iter()
+        .any(|item| item.text.starts_with("Shell mode set to ")));
+
+    // Re-render in case the badge width changed, then click again to disable.
+    term.draw(|f| draw_ui(f, &mut st)).unwrap();
+    let sandbox_rect = st
+        .click_regions
+        .composer_sandbox
+        .expect("composer_sandbox click rect after toggle");
+    click(&mut st, sandbox_rect);
+    assert_eq!(
+        champ_cli_rs::agent::jobs::os_isolation_mode(),
+        champ_cli_rs::agent::jobs::OsIsolationMode::Disabled
+    );
+
+    let _ = std::fs::remove_dir_all(&ws);
+}
+
+#[test]
+fn clear_conversation_resets_attention_tokens_and_requests_terminal_clear() {
+    let ws = temp_ws("clear-reset");
+    let mut st = build_state(&ws, TuiTheme::Light);
+    st.push_item(TranscriptKind::User, "hello");
+    st.tokens_est = 23_628;
+    st.attention_reason = Some("LLM HTTP 400 Bad Request: exceed_context_size_error".into());
+    st.last_failed_prompt = Some("hello".into());
+    st.pending_terminal_clear = false;
+
+    st.clear_conversation();
+
+    assert!(st.transcript.is_empty());
+    assert_eq!(st.tokens_est, 0);
+    assert_eq!(st.attention_reason, None);
+    assert_eq!(st.last_failed_prompt, None);
+    assert!(st.pending_terminal_clear);
 
     let _ = std::fs::remove_dir_all(&ws);
 }
