@@ -1443,10 +1443,17 @@ pub fn format_lsp_summary(statuses: &[crate::lsp_manager::LspServerStatus]) -> S
 }
 
 pub fn format_lsp_details(statuses: &[crate::lsp_manager::LspServerStatus]) -> Vec<String> {
+    use crate::lsp_manager::LspServerState;
     statuses
         .iter()
         .map(|s| {
-            let state = if s.running { "running" } else { "idle" };
+            let state = match s.state {
+                LspServerState::Starting => "starting",
+                LspServerState::Ready => "ready",
+                LspServerState::Unhealthy => "unhealthy",
+                LspServerState::Restarting => "restarting",
+                LspServerState::Stopped => "stopped",
+            };
             let diags = if s.diagnostics_files > 0 {
                 format!(" [{} diag files]", s.diagnostics_files)
             } else {
