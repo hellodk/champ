@@ -9,7 +9,7 @@ use champ_cli_rs::agent::tools::TodoItem;
 use champ_cli_rs::agent::AgentRuntimeContext;
 use champ_cli_rs::lsp_manager::{
     LspDiagnosticEntry, LspDiagnosticSeverity, LspDiagnosticsSnapshot, LspDiagnosticsStatus,
-    LspServerStatus,
+    LspServerState, LspServerStatus,
 };
 use champ_cli_rs::tui::cockpit_render::lsp_inspector_lines;
 use champ_cli_rs::tui::render::draw_ui;
@@ -100,6 +100,7 @@ fn apply_healthy_server(st: &mut TuiState) {
         id: "rust".into(),
         command: "rust-analyzer".into(),
         running: true,
+        state: LspServerState::Ready,
         root: Some(".".into()),
         diagnostics_files: 2,
         error: None,
@@ -438,10 +439,16 @@ fn lsp_diagnostics_redacts_secrets_and_bounds_rendered_output() {
         id: "rust".into(),
         command: "rust-analyzer".into(),
         running: false,
+        state: LspServerState::Unhealthy,
         root: None,
         diagnostics_files: 0,
         error: Some(format!("crash with {secret_github}")),
     }]);
+    assert!(
+        st.lsp_details[0].contains("unhealthy"),
+        "expected unhealthy state in formatted LSP detail, got: {}",
+        st.lsp_details[0]
+    );
     st.lsp_details.extend(
         (0..100).map(|idx| format!("server-{idx} {}", "D".repeat(MAX_LSP_DIAGNOSTIC_MSG_CHARS))),
     );
