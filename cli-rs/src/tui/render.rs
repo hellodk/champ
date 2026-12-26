@@ -42,12 +42,15 @@ fn blink_caret(tick: usize) -> &'static str {
 fn health_style(t: super::state::TuiTheme, status: &EndpointHealthStatus) -> Style {
     match status {
         EndpointHealthStatus::Online { .. } => Style::default().fg(t.ok()),
-        EndpointHealthStatus::AuthError(_) => Style::default().fg(t.warn()),
+        EndpointHealthStatus::AuthError(_) | EndpointHealthStatus::InvalidConfig(_) => {
+            Style::default().fg(t.warn())
+        }
         EndpointHealthStatus::Offline(_) => Style::default().fg(t.err()),
         EndpointHealthStatus::Checking => Style::default().fg(t.accent()),
-        EndpointHealthStatus::Disabled | EndpointHealthStatus::Unknown => {
-            Style::default().fg(t.muted())
-        }
+        EndpointHealthStatus::Disabled
+        | EndpointHealthStatus::Unknown
+        | EndpointHealthStatus::Empty
+        | EndpointHealthStatus::NoModel => Style::default().fg(t.muted()),
     }
 }
 
@@ -469,8 +472,8 @@ fn draw_ui_inner(f: &mut Frame, state: &mut TuiState) {
             ),
             Span::styled(pq.answer.clone(), Style::default().fg(t.fg())),
         ]))
-            .style(modal_surface_style(t))
-            .scroll((0, ans_h_scroll as u16));
+        .style(modal_surface_style(t))
+        .scroll((0, ans_h_scroll as u16));
         f.render_widget(ans_para, q_chunks[1]);
         f.render_widget(
             Paragraph::new("[Enter] Submit   [Esc] Dismiss")
@@ -971,7 +974,9 @@ fn draw_overlay_modal(f: &mut Frame, state: &mut TuiState, compact: bool, area: 
                     "  No plan items recorded yet (todo_write updates appear here).",
                 )]
             } else {
-                let start = state.modal_scroll.min(state.plan_items.len().saturating_sub(1));
+                let start = state
+                    .modal_scroll
+                    .min(state.plan_items.len().saturating_sub(1));
                 state.plan_items[start..]
                     .iter()
                     .map(|item| {
@@ -1474,7 +1479,7 @@ fn draw_overlay_modal(f: &mut Frame, state: &mut TuiState, compact: bool, area: 
                 EndpointModalMode::List { cursor } => {
                     let outer = Block::default()
                         .title(
-                            " Endpoints (Enter/e=Edit, p=Test, t=Toggle, d=Delete, n=New, Esc=Close) ",
+                            " Endpoints (Enter/e=Edit, m=Models, p=Test, t=Toggle, d=Delete, n=New, Esc=Close) ",
                         )
                         .borders(Borders::ALL)
                         .border_style(Style::default().fg(t.accent()))
@@ -1556,6 +1561,8 @@ fn draw_overlay_modal(f: &mut Frame, state: &mut TuiState, compact: bool, area: 
                     let footer_line = if let Some(ep) = state.available_endpoints.get(cur) {
                         let health = if !ep.enabled {
                             EndpointHealthStatus::Disabled
+                        } else if ep.model_count == 0 {
+                            EndpointHealthStatus::NoModel
                         } else {
                             state
                                 .endpoint_health
@@ -1563,24 +1570,26 @@ fn draw_overlay_modal(f: &mut Frame, state: &mut TuiState, compact: bool, area: 
                                 .cloned()
                                 .unwrap_or(EndpointHealthStatus::Unknown)
                         };
-                        if let Some(detail) = health.detail() {
+                        if health.detail().is_some() {
                             Line::from(Span::styled(
                                 format!(
-                                    "⚠ {}: {} — press p to re-test",
+                                    "⚠ {}: {} — {}",
                                     ep.name,
-                                    truncate_chars(detail, 70)
+                                    truncate_chars(&health.explanation(), 64),
+                                    health.next_action(),
                                 ),
                                 Style::default().fg(t.err()),
                             ))
                         } else {
                             Line::from(Span::styled(
-                                "Press p to test all endpoints · y/c to copy URL · Enter/e to edit",
+                                format!("{} {}", health.explanation(), health.next_action()),
                                 Style::default().fg(t.muted()),
                             ))
                         }
                     } else {
+                        let empty = EndpointHealthStatus::Empty;
                         Line::from(Span::styled(
-                            "Press n to onboard a new LLM endpoint",
+                            format!("{} {}", empty.explanation(), empty.next_action()),
                             Style::default().fg(t.muted()),
                         ))
                     };
@@ -1597,7 +1606,7 @@ fn draw_overlay_modal(f: &mut Frame, state: &mut TuiState, compact: bool, area: 
                     name,
                     base_url,
                     enabled,
-                    credential_input,
+                    credential,
                     clear_credential,
                     error,
                 } => {
@@ -1609,54 +1618,64 @@ fn draw_overlay_modal(f: &mut Frame, state: &mut TuiState, compact: bool, area: 
                         }
                     };
                     let marker = |idx: usize| if *field == idx { "▶ " } else { "  " };
-                    let cred_display = if credential_input.is_empty() {
-                        "(unchanged — type key or env:VAR)".to_string()
-                    } else if credential_input.starts_with("env:") {
-                        credential_input.clone()
-                    } else {
-                        "•".repeat(credential_input.chars().count().min(32))
-                    };
-                    let name_caret = if *field == 0 { caret } else { "" };
-                    let url_caret = if *field == 1 { caret } else { "" };
-                    let cred_caret = if *field == 3 { caret } else { "" };
-                    let cred_line = if *field == 3 && credential_input.is_empty() {
-                        Line::from(vec![
-                            Span::styled(
-                                format!("{}Credential:       ", marker(3)),
-                                field_style(3),
-                            ),
-                            Span::styled(cred_caret, Style::default().fg(t.accent())),
-                            Span::styled(cred_display.clone(), Style::default().fg(t.muted())),
-                        ])
-                    } else {
-                        Line::from(vec![
-                            Span::styled(
-                                format!("{}Credential:       {cred_display}", marker(3)),
-                                field_style(3),
-                            ),
-                            Span::styled(cred_caret, Style::default().fg(t.accent())),
-                        ])
-                    };
+                    let render_editor_spans =
+                        |label: String,
+                         ed: &super::text_editor::SingleLineEditor,
+                         idx: usize,
+                         placeholder: Option<&str>| {
+                            let mut spans = vec![Span::styled(label, field_style(idx))];
+                            if ed.is_empty() {
+                                if *field == idx {
+                                    spans
+                                        .push(Span::styled(caret, Style::default().fg(t.accent())));
+                                }
+                                if let Some(ph) = placeholder {
+                                    spans.push(Span::styled(
+                                        ph.to_string(),
+                                        Style::default().fg(t.muted()),
+                                    ));
+                                }
+                                return (Line::from(spans), 0u16);
+                            }
+                            let parts = ed.display_parts();
+                            spans.push(Span::styled(parts.before, field_style(idx)));
+                            if !parts.selected.is_empty() {
+                                spans.push(Span::styled(
+                                    parts.selected,
+                                    Style::default().bg(t.accent()).fg(t.bg()),
+                                ));
+                            } else if *field == idx {
+                                spans.push(Span::styled(caret, Style::default().fg(t.accent())));
+                            }
+                            spans.push(Span::styled(parts.after, field_style(idx)));
+                            (Line::from(spans), parts.cursor_col)
+                        };
+                    let (name_line, name_col) = render_editor_spans(
+                        format!("{}Name:             ", marker(0)),
+                        name,
+                        0,
+                        None,
+                    );
+                    let (url_line, url_col) = render_editor_spans(
+                        format!("{}Base URL:         ", marker(1)),
+                        base_url,
+                        1,
+                        None,
+                    );
+                    let (cred_line, cred_col) = render_editor_spans(
+                        format!("{}Credential:       ", marker(3)),
+                        credential,
+                        3,
+                        Some("(unchanged — type key or env:VAR)"),
+                    );
                     let mut lines = vec![
                         Line::from(Span::styled(
                             format!("Editing endpoint: {id}"),
                             Style::default().fg(t.muted()),
                         )),
                         Line::from(""),
-                        Line::from(vec![
-                            Span::styled(
-                                format!("{}Name:             {name}", marker(0)),
-                                field_style(0),
-                            ),
-                            Span::styled(name_caret, Style::default().fg(t.accent())),
-                        ]),
-                        Line::from(vec![
-                            Span::styled(
-                                format!("{}Base URL:         {base_url}", marker(1)),
-                                field_style(1),
-                            ),
-                            Span::styled(url_caret, Style::default().fg(t.accent())),
-                        ]),
+                        name_line,
+                        url_line,
                         Line::from(Span::styled(
                             format!(
                                 "{}Enabled:          [{}]",
@@ -1676,7 +1695,7 @@ fn draw_overlay_modal(f: &mut Frame, state: &mut TuiState, compact: bool, area: 
                         )),
                         Line::from(""),
                         Line::from(Span::styled(
-                            "Tab/↑/↓=Field · Space=Toggle · Enter=Save · Esc=Back",
+                            "Tab/↑/↓=Field · Left/Right/Home/End/Ctrl+A · Space=Toggle · Enter=Save · Esc=Back",
                             Style::default().fg(t.muted()),
                         )),
                     ];
@@ -1700,19 +1719,11 @@ fn draw_overlay_modal(f: &mut Frame, state: &mut TuiState, compact: bool, area: 
                             .style(modal_surface_style(t)),
                         inner,
                     );
-                    // Position real blinking terminal cursor on active text field
                     if inner.width > 20 && inner.height > 6 {
                         let cursor_pos_opt = match *field {
-                            0 => Some((20 + Line::raw(name.as_str()).width() as u16, 2u16)),
-                            1 => Some((20 + Line::raw(base_url.as_str()).width() as u16, 3u16)),
-                            3 => {
-                                let w = if credential_input.is_empty() {
-                                    0
-                                } else {
-                                    Line::raw(cred_display.as_str()).width() as u16
-                                };
-                                Some((20 + w, 5u16))
-                            }
+                            0 => Some((20 + name_col, 2u16)),
+                            1 => Some((20 + url_col, 3u16)),
+                            3 => Some((20 + cred_col, 5u16)),
                             _ => None,
                         };
                         if let Some((col_off, row_off)) = cursor_pos_opt {
@@ -1727,6 +1738,131 @@ fn draw_overlay_modal(f: &mut Frame, state: &mut TuiState, compact: bool, area: 
                             f.set_cursor_position((cx, cy));
                         }
                     }
+                }
+                EndpointModalMode::Models {
+                    endpoint_id,
+                    endpoint_name,
+                    cursor,
+                    models,
+                    edit_mode,
+                    error,
+                } => {
+                    use super::state::EndpointModelEditMode;
+                    let outer = Block::default()
+                        .title(format!(" Models — {endpoint_name} ({endpoint_id}) "))
+                        .borders(Borders::ALL)
+                        .border_style(Style::default().fg(t.accent()))
+                        .style(modal_surface_style(t));
+                    let inner = outer.inner(popup);
+                    f.render_widget(outer, popup);
+
+                    let chunks = Layout::default()
+                        .direction(Direction::Vertical)
+                        .constraints([Constraint::Min(1), Constraint::Length(4)])
+                        .split(inner);
+
+                    let items: Vec<ListItem> = if models.is_empty() {
+                        vec![ListItem::new(
+                            "  No models in catalogue yet. Press a to add a model.",
+                        )]
+                    } else {
+                        models
+                            .iter()
+                            .enumerate()
+                            .map(|(i, m)| {
+                                let prefix = if i == *cursor { "▶ " } else { "  " };
+                                let active_tag = if m.is_active { " [active]" } else { "" };
+                                let caps = if m.caps.is_empty() {
+                                    String::new()
+                                } else {
+                                    format!(
+                                        " {}",
+                                        m.caps
+                                            .iter()
+                                            .map(|c| format!("[{c}]"))
+                                            .collect::<Vec<_>>()
+                                            .join(" ")
+                                    )
+                                };
+                                let style = if i == *cursor {
+                                    Style::default().fg(t.accent()).add_modifier(Modifier::BOLD)
+                                } else if m.is_active {
+                                    Style::default().fg(t.ok())
+                                } else {
+                                    Style::default().fg(t.fg())
+                                };
+                                ListItem::new(Span::styled(
+                                    format!("{prefix}{}{active_tag}{caps}", m.id),
+                                    style,
+                                ))
+                            })
+                            .collect()
+                    };
+                    let sel = if models.is_empty() {
+                        None
+                    } else {
+                        Some((*cursor).min(models.len().saturating_sub(1)))
+                    };
+                    let list = List::new(items).style(modal_surface_style(t));
+                    let mut list_state = ListState::default().with_selected(sel);
+                    f.render_stateful_widget(list, chunks[0], &mut list_state);
+
+                    let mut footer_lines = Vec::new();
+                    match edit_mode {
+                        EndpointModelEditMode::None => {
+                            footer_lines.push(Line::from(Span::styled(
+                                "a=Add · Enter/e=Rename · s=Set Active · d=Remove · Esc=Back",
+                                Style::default().fg(t.muted()),
+                            )));
+                        }
+                        EndpointModelEditMode::Add { input } => {
+                            let parts = input.display_parts();
+                            footer_lines.push(Line::from(vec![
+                                Span::styled("Add model ID: ", Style::default().fg(t.accent())),
+                                Span::styled(parts.before, Style::default().fg(t.fg())),
+                                Span::styled(caret, Style::default().fg(t.accent())),
+                                Span::styled(parts.after, Style::default().fg(t.fg())),
+                            ]));
+                            footer_lines.push(Line::from(Span::styled(
+                                "Enter=Save · Esc=Cancel",
+                                Style::default().fg(t.muted()),
+                            )));
+                        }
+                        EndpointModelEditMode::Rename { old_id, input } => {
+                            let parts = input.display_parts();
+                            footer_lines.push(Line::from(vec![
+                                Span::styled(
+                                    format!("Rename '{old_id}' → "),
+                                    Style::default().fg(t.accent()),
+                                ),
+                                Span::styled(parts.before, Style::default().fg(t.fg())),
+                                Span::styled(caret, Style::default().fg(t.accent())),
+                                Span::styled(parts.after, Style::default().fg(t.fg())),
+                            ]));
+                            footer_lines.push(Line::from(Span::styled(
+                                "Enter=Save · Esc=Cancel",
+                                Style::default().fg(t.muted()),
+                            )));
+                        }
+                        EndpointModelEditMode::ConfirmRemove { model_id } => {
+                            footer_lines.push(Line::from(Span::styled(
+                                format!("Remove model '{model_id}' from {endpoint_name}? y/Enter=Yes · n/Esc=Cancel"),
+                                Style::default().fg(t.warn()).add_modifier(Modifier::BOLD),
+                            )));
+                        }
+                    }
+                    if let Some(err) = error {
+                        footer_lines.push(Line::from(Span::styled(
+                            format!("⚠ {err}"),
+                            Style::default().fg(t.err()),
+                        )));
+                    }
+                    f.render_widget(
+                        Paragraph::new(footer_lines)
+                            .wrap(Wrap { trim: false })
+                            .style(modal_surface_style(t)),
+                        chunks[1],
+                    );
                 }
                 EndpointModalMode::ConfirmDelete { id, name } => {
                     let lines = vec![

@@ -75,7 +75,11 @@ mod delegated_agent_progress_tests {
             "Running tool with key=sk-ant-abcdefghijk123456".into(),
         ));
         assert!(card.activity.back().unwrap().contains("[REDACTED]"));
-        assert!(!card.activity.back().unwrap().contains("sk-ant-abcdefghijk123456"));
+        assert!(!card
+            .activity
+            .back()
+            .unwrap()
+            .contains("sk-ant-abcdefghijk123456"));
 
         card.apply(DelegatedAgentEvent::Finished(TerminalStatus::Completed));
         assert_eq!(card.status, DelegatedAgentStatus::Succeeded);
@@ -327,6 +331,54 @@ pub struct OnboardingModalState {
     pub step: OnboardingStep,
 }
 
+impl OnboardingModalState {
+    /// Route a key event through the reusable `SingleLineEditor` for the URL field.
+    pub fn edit_url_key(&mut self, key: KeyEvent) -> bool {
+        let mut ed = super::text_editor::SingleLineEditor::new(self.url_input.clone());
+        ed.set_cursor(self.url_cursor);
+        let handled = ed.handle_key(key);
+        if handled {
+            self.url_input = ed.text().to_string();
+            self.url_cursor = ed.cursor();
+            self.error_banner = None;
+        }
+        handled
+    }
+
+    /// Safely paste text into the URL field via `SingleLineEditor`.
+    pub fn paste_url(&mut self, raw: &str) {
+        let mut ed = super::text_editor::SingleLineEditor::new(self.url_input.clone());
+        ed.set_cursor(self.url_cursor);
+        ed.insert_paste(raw);
+        self.url_input = ed.text().to_string();
+        self.url_cursor = ed.cursor();
+        self.error_banner = None;
+    }
+
+    /// Route a key event through the reusable masked `SingleLineEditor` for auth.
+    pub fn edit_auth_key(&mut self, key: KeyEvent) -> bool {
+        let mut ed = super::text_editor::SingleLineEditor::new_secret(self.auth_input.clone());
+        ed.set_cursor(self.auth_cursor);
+        let handled = ed.handle_key(key);
+        if handled {
+            self.auth_input = ed.text().to_string();
+            self.auth_cursor = ed.cursor();
+            self.error_banner = None;
+        }
+        handled
+    }
+
+    /// Safely paste text into the masked auth field via `SingleLineEditor`.
+    pub fn paste_auth(&mut self, raw: &str) {
+        let mut ed = super::text_editor::SingleLineEditor::new_secret(self.auth_input.clone());
+        ed.set_cursor(self.auth_cursor);
+        ed.insert_paste(raw);
+        self.auth_input = ed.text().to_string();
+        self.auth_cursor = ed.cursor();
+        self.error_banner = None;
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct TranscriptScrollAnchor {
     pub item_index: usize,
@@ -538,6 +590,21 @@ pub struct EndpointRow {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub enum EndpointModelEditMode {
+    None,
+    Add {
+        input: super::text_editor::SingleLineEditor,
+    },
+    Rename {
+        old_id: String,
+        input: super::text_editor::SingleLineEditor,
+    },
+    ConfirmRemove {
+        model_id: String,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum EndpointModalMode {
     List {
         cursor: usize,
@@ -545,11 +612,19 @@ pub enum EndpointModalMode {
     Edit {
         id: String,
         field: usize,
-        name: String,
-        base_url: String,
+        name: super::text_editor::SingleLineEditor,
+        base_url: super::text_editor::SingleLineEditor,
         enabled: bool,
-        credential_input: String,
+        credential: super::text_editor::SingleLineEditor,
         clear_credential: bool,
+        error: Option<String>,
+    },
+    Models {
+        endpoint_id: String,
+        endpoint_name: String,
+        cursor: usize,
+        models: Vec<crate::provider_cmd::EndpointModelEntry>,
+        edit_mode: EndpointModelEditMode,
         error: Option<String>,
     },
     ConfirmDelete {
@@ -584,12 +659,15 @@ pub enum OverlayModal {
 pub enum EndpointHealthStatus {
     #[default]
     Unknown,
+    Empty,
+    NoModel,
     Checking,
     Online {
         latency_ms: u64,
     },
     AuthError(String),
     Offline(String),
+    InvalidConfig(String),
     Disabled,
 }
 
@@ -597,20 +675,84 @@ impl EndpointHealthStatus {
     pub fn badge(&self) -> String {
         match self {
             EndpointHealthStatus::Unknown => "○ Unchecked".into(),
+            EndpointHealthStatus::Empty => "○ No endpoint".into(),
+            EndpointHealthStatus::NoModel => "○ No model".into(),
             EndpointHealthStatus::Checking => "◌ Checking…".into(),
             EndpointHealthStatus::Online { latency_ms } => format!("● Online ({latency_ms}ms)"),
             EndpointHealthStatus::AuthError(_) => "● Auth error".into(),
             EndpointHealthStatus::Offline(_) => "● Offline".into(),
+            EndpointHealthStatus::InvalidConfig(_) => "● Invalid config".into(),
             EndpointHealthStatus::Disabled => "○ Disabled".into(),
         }
     }
 
     pub fn detail(&self) -> Option<&str> {
         match self {
-            EndpointHealthStatus::AuthError(msg) | EndpointHealthStatus::Offline(msg) => {
-                Some(msg.as_str())
-            }
+            EndpointHealthStatus::AuthError(msg)
+            | EndpointHealthStatus::Offline(msg)
+            | EndpointHealthStatus::InvalidConfig(msg) => Some(msg.as_str()),
             _ => None,
+        }
+    }
+
+    /// Redacted, user-safe explanation of the current connection state.
+    pub fn explanation(&self) -> String {
+        match self {
+            EndpointHealthStatus::Empty => {
+                "No LLM endpoint is configured yet. Add an Ollama or OpenAI-compatible endpoint to get started.".into()
+            }
+            EndpointHealthStatus::NoModel => {
+                "Endpoint is configured, but no models are registered in its catalogue.".into()
+            }
+            EndpointHealthStatus::Unknown => {
+                "Endpoint connectivity has not been checked in this session.".into()
+            }
+            EndpointHealthStatus::Checking => {
+                "Connecting to endpoint and checking available models…".into()
+            }
+            EndpointHealthStatus::Online { latency_ms } => {
+                format!("Connected and responding ({latency_ms}ms latency).")
+            }
+            EndpointHealthStatus::AuthError(msg) => {
+                format!(
+                    "Authentication failed: {}",
+                    crate::security::scrub_secrets_in_text(msg)
+                )
+            }
+            EndpointHealthStatus::Offline(msg) => {
+                format!(
+                    "Endpoint is unreachable: {}",
+                    crate::security::scrub_secrets_in_text(msg)
+                )
+            }
+            EndpointHealthStatus::InvalidConfig(msg) => {
+                format!(
+                    "Endpoint configuration is invalid: {}",
+                    crate::security::scrub_secrets_in_text(msg)
+                )
+            }
+            EndpointHealthStatus::Disabled => {
+                "Endpoint is currently disabled in configuration.".into()
+            }
+        }
+    }
+
+    /// Actionable next step for the current connection state.
+    pub fn next_action(&self) -> &'static str {
+        match self {
+            EndpointHealthStatus::Empty => "Press n to add an endpoint.",
+            EndpointHealthStatus::NoModel => "Press m to manage models and add one.",
+            EndpointHealthStatus::Unknown => "Press p to test connectivity.",
+            EndpointHealthStatus::Checking => "Wait for the probe to finish, or press Esc.",
+            EndpointHealthStatus::Online { .. } => "Press Enter/e to edit or m to manage models.",
+            EndpointHealthStatus::AuthError(_) => "Press e to update credentials, then p to retry.",
+            EndpointHealthStatus::Offline(_) => {
+                "Check that the server is running, then press p to retry."
+            }
+            EndpointHealthStatus::InvalidConfig(_) => {
+                "Press e to fix the endpoint URL or settings."
+            }
+            EndpointHealthStatus::Disabled => "Press t to re-enable this endpoint.",
         }
     }
 }
@@ -1358,8 +1500,14 @@ pub struct TuiState {
     pub(crate) streaming_unseen_counted: bool,
     pub transcript: Vec<TranscriptItem>,
     pub(crate) transcript_layout_revision: u64,
-    pub(crate) transcript_layout_cache:
-        RefCell<Option<(u16, u64, TuiTheme, super::cockpit_render::TranscriptPrefixLayout)>>,
+    pub(crate) transcript_layout_cache: RefCell<
+        Option<(
+            u16,
+            u64,
+            TuiTheme,
+            super::cockpit_render::TranscriptPrefixLayout,
+        )>,
+    >,
     pub streaming_buf: String,
     pub reasoning_buf: String,
     pub busy: bool,
@@ -2712,6 +2860,9 @@ impl TuiState {
                     Some(
                         EndpointHealthStatus::AuthError(_)
                         | EndpointHealthStatus::Offline(_)
+                        | EndpointHealthStatus::InvalidConfig(_)
+                        | EndpointHealthStatus::Empty
+                        | EndpointHealthStatus::NoModel
                         | EndpointHealthStatus::Disabled,
                     ) => {
                         self.doctor_dot = "down".into();
@@ -2883,7 +3034,11 @@ impl TuiState {
                             self.doctor_dot = "ok".into();
                             self.health_latency_ms = Some(*latency_ms);
                         }
-                        EndpointHealthStatus::AuthError(_) | EndpointHealthStatus::Offline(_) => {
+                        EndpointHealthStatus::AuthError(_)
+                        | EndpointHealthStatus::Offline(_)
+                        | EndpointHealthStatus::InvalidConfig(_)
+                        | EndpointHealthStatus::Empty
+                        | EndpointHealthStatus::NoModel => {
                             self.doctor_dot = "down".into();
                             self.health_latency_ms = None;
                         }
