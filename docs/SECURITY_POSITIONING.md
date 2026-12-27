@@ -41,14 +41,13 @@ This is not a certification or penetration-test report. For operational hardenin
 
 ## Control layers (defense in depth)
 
-```
-User / CI prompt
-    → Rust permission profile + policy evaluation
-    → Permission profile + policy.json (allow/deny tools, paths, shell)
-    → Per-tool approval (VS Code / terminal when interactive)
-    → UX command classifier + Linux OS isolation when active
-    → Rust secret redaction on selected surfaces (not every generic tool result)
-    → Hash-chained audit log
+```mermaid
+flowchart TD
+    I["User / CI Prompt"] --> P["Permission Profile & policy.json"]
+    P --> A["Per-Tool Approval Preview (TUI / VS Code / RPC)"]
+    A --> S["Command Classifier + Linux OS Sandbox (Bubblewrap Auto)"]
+    S --> R["Secret Redaction (preview / audit / diagnostics)"]
+    R --> L["Hash-Chained Audit Log (.champ/audit.jsonl)"]
 ```
 
 Enterprise operators use:
@@ -73,8 +72,8 @@ champ policy validate
 Documented gaps (see [LOCAL_FIRST_GAPS_IMPLEMENTATION.md](plans/LOCAL_FIRST_GAPS_IMPLEMENTATION.md)):
 
 1. **Windows OS-level isolation** — Linux Bubblewrap path is documented; Windows relies on sandbox + policy without full OS sandbox parity.
-2. **Optional Node stack** — install `champ-ts` only when you need the legacy Ink TUI; indexing does not require it on current releases.
-3. **Terminal UX for permissions** — Crush ships a polished permission flow in TUI; Champ’s Rust TUI is still catching up to Ink.
+2. **Legacy TS agent loop in IDE** — `champ-ts` was retired in v3.0.0 and indexing is native in Rust; the VS Code extension still carries a legacy TS agent loop when `champ.experimental.rustAgent` is explicitly set to `false`.
+3. **Terminal UX for permissions** — Ratatui TUI has clickable modals, `/sandbox`, and approval previews; full parity polish continues across releases.
 
 ---
 

@@ -21,34 +21,32 @@ champ --version
 which champ   # should point at the Rust binary, not node
 ```
 
-Do **not** put `dist/cli.js` on your PATH as `champ` unless you intentionally use the legacy stack (`CHAMP_USE_TS_CLI=1`).
+Do **not** put `dist/cli.js` on your PATH as `champ`. Native `champ` is the sole CLI binary in v3.0.0+ and **rejects `CHAMP_USE_TS_CLI=1`**.
 
-## Rust vs TypeScript on the same machine
+## Native `champ` vs dev-only `dist/cli.js`
 
-After `./scripts/install-from-git.sh` with `cli-rs/` present:
+In v3.0.0+, global `champ-ts` is no longer published or installed:
 
 | Command | Runtime | Use for |
 |--------|---------|---------|
-| `champ` | Rust binary (`ELF`) | Headless agent, `config`, `doctor`, policy, native tools |
-| `champ-ts` | Node → `dist/cli.js` | Ink TUI, MCP, full LSP agent stack, REPL |
+| `champ` | Rust binary (`ELF` / Mach-O / PE) | Headless agent, Ratatui TUI, `config`, `doctor`, policy, MCP, LSP, index, native tools |
+| `node dist/cli.js` | Node (git checkout dev only) | Extension/CLI development only — not installed globally |
 
 Quick checks:
 
 ```bash
-file "$(command -v champ)"      # ELF … executable
-file "$(command -v champ-ts)"   # script / Node wrapper
+file "$(command -v champ)"      # native executable
 champ --help | head -5          # mentions "native Rust binary"
-champ-ts --help | head -5       # full TS command surface
 ```
 
 Dev checkout without install scripts:
 
 ```bash
-cli-rs/target/release/champ …     # Rust
-node dist/cli.js …              # TypeScript (after pnpm run compile)
+cli-rs/target/release/champ …     # Rust (installed/release CLI)
+node dist/cli.js …                # TypeScript (dev only, after pnpm run compile)
 ```
 
-Rust can delegate unsupported work to TS when you set `CHAMP_USE_TS_CLI=1` and `CHAMP_TS_CLI` points at `dist/cli.js`.
+`CHAMP_USE_TS_CLI=1` is **no longer supported** on the native Rust binary and exits with an error.
 
 ## First run (local, supervised)
 
@@ -131,9 +129,9 @@ champ "search Jira for open bugs in project FOO"
 
 Confluence: `CONFLUENCE_BASE_URL`, `CONFLUENCE_EMAIL`, `CONFLUENCE_API_TOKEN`.
 
-## VS Code + full TUI
+## VS Code + TUI
 
-The **extension and legacy Ink TUI** run on the TypeScript build (`champ-ts`). Native `champ` uses the **Ratatui TUI** by default on a TTY (`champ` / `champ --tui`). Set `CHAMP_USE_TS_CLI=1` (or run `champ-ts`) to fall back to the legacy TypeScript CLI.
+Native `champ` uses the **Ratatui TUI** by default on a TTY (`champ` / `champ --tui`). The VS Code extension defaults to the native Rust RPC agent (`champ.experimental.rustAgent: true`); setting it to `false` selects the legacy TypeScript loop during transition. The legacy global `champ-ts` CLI and `CHAMP_USE_TS_CLI=1` delegation were retired in **v3.0.0**.
 
 ### TUI clipboard & mouse controls
 - `/copy` — copy the last assistant response via OSC 52 (works locally and over SSH).

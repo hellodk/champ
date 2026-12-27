@@ -26,7 +26,7 @@ Champ separates **provider endpoint management** (`~/.champ/providers.json`) fro
 
 `userRules`, `agent`, `autocomplete`, `indexing`, `mcp`, `triggers`, `routing`, `telemetry`, `fallback`, `rateLimit`, and `ssh` are read from the single user file `~/.champ/config.yaml` (or `CHAMP_CONFIG`). Workspace `.champ/config.yaml` is not read; workspace overrides use `.champ/provider.json`, `.champ/rules/*.md`, `.champ/skills/*.md`, `.champ/agents/*.md`, and `.champ/teams/*.yaml`.
 
-Saving `~/.champ/providers.json` or `~/.champ/config.yaml` triggers automatic hot reload in VS Code via `ConfigWatcher`. Both the Ink TUI **Settings** screen and the VS Code webview **Settings** panel are generated from the shared `SETTINGS_REGISTRY` (`src/config/settings-registry.ts`) with consistent categories, validation, and restart indicators.
+Saving `~/.champ/providers.json` or `~/.champ/config.yaml` triggers automatic hot reload in VS Code via `ConfigWatcher`. The VS Code webview **Settings** panel is generated from the shared `SETTINGS_REGISTRY` (`src/config/settings-registry.ts`), and the native Ratatui TUI **Settings** modal reads/writes the same config schema with consistent validation.
 
 ### Recommended vs advanced providers
 

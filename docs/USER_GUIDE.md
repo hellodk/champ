@@ -15,12 +15,12 @@ Complete guide for the **Champ VS Code extension** and the **headless `champ` CL
 | `codebase_search` / index | Native `champ index --rebuild` / `--watch` | Uses workspace index + tools |
 | MCP / LSP tools | Native CLI + agent loop | Full UI panels + agent loop |
 | Teams / worktrees | `champ team run` | Team builder + graph |
-| Browser automation | Remote WebDriver / optional `CHAMP_USE_TS_CLI` Playwright | Extension tools (provider-dependent) |
+| Browser automation | Remote WebDriver (W3C) adapter | Extension tools (provider-dependent) |
 | Updates | `champ update` (release binaries) | VSIX reinstall / `scripts/champ install` |
 
-Agent loop implementation: **Rust** in the CLI today; **TypeScript** in the extension today — behavior is covered by parity tests.
+Agent loop implementation: **Rust** in the CLI, and **Rust via native RPC by default** in the VS Code extension (`champ.experimental.rustAgent: true`). Set `champ.experimental.rustAgent` to `false` only if you need the legacy TypeScript loop.
 
-**Direction (accepted 2026-12-24):** [plans/DECISION_MAXIMUM_RUST.md](plans/DECISION_MAXIMUM_RUST.md) — extension delegates turn execution to the **same bundled `champ` binary** (RPC) for speed/efficiency; TS remains thin VS Code glue + webview UI. **MR-2** (`champ.experimental.rustAgent`, default **on**) uses the native RPC agent; set the setting `false` for the legacy TypeScript loop. See [plans/TS_SUNSET_UX_README_PLAN.md](plans/TS_SUNSET_UX_README_PLAN.md) (**G4**, **W-RUST-EXT**).
+**Direction (accepted 2026-12-24):** [plans/DECISION_MAXIMUM_RUST.md](plans/DECISION_MAXIMUM_RUST.md) — extension delegates turn execution to the **same bundled `champ` binary** (RPC) for speed/efficiency; TS remains thin VS Code glue + webview UI. See [plans/TS_SUNSET_UX_README_PLAN.md](plans/TS_SUNSET_UX_README_PLAN.md) (**G4**, **W-RUST-EXT**).
 
 ## Index
 
