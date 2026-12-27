@@ -232,9 +232,11 @@ jobs:
           # - runner: ubuntu-24.04-arm
           #   artifact: aarch64-unknown-linux-gnu
           #   targets: aarch64-unknown-linux-gnu
-          # Build both Apple Silicon and Intel macOS binaries on a single macos-latest
-          # runner to minimize macOS runner allocation and avoid partial-queue failures.
-          - runner: macos-latest
+          # Build both Apple Silicon and Intel macOS binaries on a single macos-15-intel
+          # runner to avoid macos-arm64 hosted runner queue timeouts (until self-hosted
+          # runner is available post-Dec 31). Cross-compiles aarch64-apple-darwin with
+          # native Xcode SDK + codesign via scripts/package-rust-release.sh.
+          - runner: macos-15-intel
             artifact: apple-darwin
             targets: aarch64-apple-darwin x86_64-apple-darwin
           - runner: windows-latest
