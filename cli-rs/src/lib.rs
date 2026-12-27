@@ -93,9 +93,11 @@ Commands:
   logs [--tail <N>] [--clear]             Show or clear diagnostic logs (~/.champ/logs/champ.log)
 
 Interactive TUI / REPL:
+  ^P                      Action palette (primary navigation: models, endpoints, inspect, tools)
   !<cmd> / ! <cmd>        Run a local shell command directly (e.g. `! ls -ltr`)
   /<skill> [args]         Invoke a skill (`/skills` lists built-in, user & plugin skills)
-  /compact /rewind /model /mode /session /plan /details /mcp /lsp /plugins /jobs /logs /queue /clear /quit
+  /help /model /endpoints /onboard /settings /doctor /sessions /tasks /compact /rewind /mode
+  /plan /details /mcp /lsp /plugins /jobs /logs /queue /copy [code] /mouse [on|off] /clear /quit
 
 Options:
   -h, --help              Show this help

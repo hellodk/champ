@@ -600,9 +600,34 @@ pub enum EndpointModelEditMode {
         old_id: String,
         input: super::text_editor::SingleLineEditor,
     },
+    EditCaps {
+        model_id: String,
+        input: super::text_editor::SingleLineEditor,
+    },
+    EditContextWindow {
+        model_id: String,
+        input: super::text_editor::SingleLineEditor,
+    },
     ConfirmRemove {
         model_id: String,
     },
+}
+
+pub fn filter_endpoint_models<'a>(
+    models: &'a [crate::provider_cmd::EndpointModelEntry],
+    filter: &str,
+) -> Vec<&'a crate::provider_cmd::EndpointModelEntry> {
+    let q = filter.trim().to_ascii_lowercase();
+    if q.is_empty() {
+        return models.iter().collect();
+    }
+    models
+        .iter()
+        .filter(|m| {
+            m.id.to_ascii_lowercase().contains(&q)
+                || m.caps.iter().any(|c| c.to_ascii_lowercase().contains(&q))
+        })
+        .collect()
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -625,6 +650,8 @@ pub enum EndpointModalMode {
         endpoint_name: String,
         cursor: usize,
         models: Vec<crate::provider_cmd::EndpointModelEntry>,
+        filter: String,
+        searching: bool,
         edit_mode: EndpointModelEditMode,
         error: Option<String>,
     },
@@ -801,6 +828,9 @@ pub enum ModelPickerRow {
         info: ModelChoiceInfo,
     },
     ActionsHeader,
+    ManageModels {
+        selectable_idx: usize,
+    },
     AddEndpoint {
         selectable_idx: usize,
     },
@@ -2066,6 +2096,8 @@ impl TuiState {
             }
         }
         rows.push(ModelPickerRow::ActionsHeader);
+        rows.push(ModelPickerRow::ManageModels { selectable_idx });
+        selectable_idx += 1;
         rows.push(ModelPickerRow::AddEndpoint { selectable_idx });
         selectable_idx += 1;
         rows.push(ModelPickerRow::ManageEndpoints { selectable_idx });
@@ -2073,7 +2105,7 @@ impl TuiState {
     }
 
     pub fn model_picker_selectable_count(&self, filter: &str) -> usize {
-        self.filtered_model_infos(filter).len() + 2
+        self.filtered_model_infos(filter).len() + 3
     }
 
     pub fn trigger_endpoint_probes(&mut self, cmd_tx: Option<&mpsc::Sender<WorkerCmd>>) {

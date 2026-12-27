@@ -756,16 +756,16 @@ fn whisper_footer(state: &TuiState, compact: bool, wide: bool) -> String {
     let active =
         state.ssh_info.is_some() || state.active_job_count() > 0 || !state.changed_files.is_empty();
     if compact || !wide {
-        "? shortcuts · ! shell · / cmd · ^P actions  |  ^B context · ^C abort".into()
+        "^P Actions (Primary) · ? Help · ^C Abort".into()
     } else if active {
         format!(
-            "? shortcuts · Shift+Tab mode · ^P actions  |  {} · {} job(s) · {} diff · ^B context · /tasks",
+            "^P Actions (Primary) · {} · {} job(s) · {} diff · ? Help · ^C Abort",
             state.mode_label,
             state.active_job_count(),
             state.changed_files.len()
         )
     } else {
-        "? shortcuts · ! shell · / cmd · @ file  |  Shift+Tab mode · ^B context · ^P actions · ^C abort"
+        "^P Actions (Primary) · Models, Endpoints, Inspect, Tools · / cmd · ? Help · ^C Abort"
             .into()
     }
 }
@@ -1548,8 +1548,9 @@ pub fn draw_v8_layout(f: &mut Frame, state: &mut TuiState) {
     if state.show_keybindings || matches!(state.modal, OverlayModal::KeybindingsHelp) {
         let help = [
             "Keyboard Shortcuts (Esc or ? to close)",
+            "Tip: Press ^P to search and run any action without memorizing shortcuts.",
             "",
-            "  ^P        Actions & quick command palette (LSP/Diagnostics, Diffs, Plan)",
+            "  ^P        Actions & command palette (primary navigation)",
             "  ^B        Toggle Context Rail / overlay drawer",
             "  Shift+Tab Cycle mode (supervised → read-only → autonomous)",
             "  ^T        Toggle Light / Dark theme",
