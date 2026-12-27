@@ -101,11 +101,25 @@ pub struct ResolvedLspConfig {
     pub sources: Vec<String>,
 }
 
+const MAX_LSP_STDERR_BYTES: usize = 8 * 1024;
+const MAX_CONSECUTIVE_RESTARTS: u32 = 3;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LspServerState {
+    Starting,
+    Ready,
+    Unhealthy,
+    Restarting,
+    Stopped,
+}
+
 #[derive(Debug, Clone, Serialize)]
 pub struct LspServerStatus {
     pub id: String,
     pub command: String,
     pub running: bool,
+    pub state: LspServerState,
     pub root: Option<String>,
     pub diagnostics_files: usize,
     pub error: Option<String>,
@@ -893,7 +907,7 @@ impl LspSession {
             .kill_on_drop(true)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
-            .stderr(Stdio::null());
+            .stderr(Stdio::piped());
         #[cfg(windows)]
         {
             const CREATE_NO_WINDOW: u32 = 0x08000000;
@@ -905,7 +919,26 @@ impl LspSession {
             .map_err(|e| crate::remote_ssh::format_spawn_error(&def.command, &e))?;
         let stdin_raw = child.stdin.take().ok_or("missing LSP stdin")?;
         let stdout = child.stdout.take().ok_or("missing LSP stdout")?;
-        Self::start_with_io(
+        let stderr_buf = Arc::new(Mutex::new(Vec::<u8>::new()));
+        if let Some(mut stderr) = child.stderr.take() {
+            let buf_ref = Arc::clone(&stderr_buf);
+            tokio::spawn(async move {
+                let mut chunk = [0u8; 1024];
+                loop {
+                    match stderr.read(&mut chunk).await {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => {
+                            let mut guard = buf_ref.lock().await;
+                            let remaining = MAX_LSP_STDERR_BYTES.saturating_sub(guard.len());
+                            if remaining > 0 {
+                                guard.extend_from_slice(&chunk[..n.min(remaining)]);
+                            }
+                        }
+                    }
+                }
+            });
+        }
+        let res = Self::start_with_io(
             def,
             root,
             Some(child),
@@ -914,7 +947,26 @@ impl LspSession {
             Duration::from_secs(LSP_TIMEOUT_SECS),
             cancel,
         )
-        .await
+        .await;
+        match res {
+            Ok(sess) => Ok(sess),
+            Err(err) => {
+                // Brief yield so the stderr reader task can drain startup diagnostics.
+                tokio::time::sleep(Duration::from_millis(20)).await;
+                let bytes = stderr_buf.lock().await.clone();
+                if bytes.is_empty() {
+                    Err(err)
+                } else {
+                    let text = String::from_utf8_lossy(&bytes);
+                    let scrubbed = crate::security::scrub_secrets_in_text(text.trim());
+                    if scrubbed.is_empty() {
+                        Err(err)
+                    } else {
+                        Err(format!("{err} (stderr: {scrubbed})"))
+                    }
+                }
+            }
+        }
     }
 
     async fn start_with_io<R, W>(
@@ -1605,6 +1657,7 @@ pub struct LspManager {
     sessions: Mutex<HashMap<SessionKey, Arc<LspSession>>>,
     slot_locks: Mutex<SlotLockMap>,
     errors: Mutex<HashMap<String, String>>,
+    restart_counts: Mutex<HashMap<SessionKey, u32>>,
 }
 
 impl LspManager {
@@ -1620,6 +1673,7 @@ impl LspManager {
             sessions: Mutex::new(HashMap::new()),
             slot_locks: Mutex::new(HashMap::new()),
             errors: Mutex::new(HashMap::new()),
+            restart_counts: Mutex::new(HashMap::new()),
         }
     }
 
@@ -1636,7 +1690,16 @@ impl LspManager {
             sessions: Mutex::new(HashMap::new()),
             slot_locks: Mutex::new(HashMap::new()),
             errors: Mutex::new(HashMap::new()),
+            restart_counts: Mutex::new(HashMap::new()),
         }
+    }
+
+    /// Public helper for reproducible workspace-discovery benchmarking (#649).
+    /// Returns `(target_groups, total_files, truncated_files)`.
+    pub fn benchmark_discovery(&self) -> (usize, usize, usize) {
+        let disc = self.discover_workspace_targets();
+        let total: usize = disc.targets.iter().map(|t| t.files.len()).sum();
+        (disc.targets.len(), total, disc.truncated_files)
     }
 
     pub fn is_enabled(&self) -> bool {
@@ -1859,8 +1922,29 @@ impl LspManager {
             sess.terminate().await;
         }
 
+        let failures = self
+            .restart_counts
+            .lock()
+            .await
+            .get(&key)
+            .copied()
+            .unwrap_or(0);
+        if failures >= MAX_CONSECUTIVE_RESTARTS {
+            let msg = format!(
+                "LSP server '{}' exceeded {MAX_CONSECUTIVE_RESTARTS} consecutive startup/crash failures; run `champ lsp doctor` for diagnostics",
+                def.id
+            );
+            self.errors.lock().await.insert(def.id.clone(), msg.clone());
+            return Err(msg);
+        }
+        if failures > 0 {
+            let backoff_ms = 50u64.saturating_mul(1u64 << (failures - 1)).min(500);
+            tokio::time::sleep(Duration::from_millis(backoff_ms)).await;
+        }
+
         match LspSession::start_with_cancel(def.clone(), root, cancel).await {
             Ok(sess) => {
+                self.restart_counts.lock().await.remove(&key);
                 {
                     let mut guard = self.sessions.lock().await;
                     guard.insert(key, Arc::clone(&sess));
@@ -1872,6 +1956,10 @@ impl LspManager {
                 Ok(sess)
             }
             Err(e) => {
+                {
+                    let mut rc = self.restart_counts.lock().await;
+                    *rc.entry(key).or_insert(0) += 1;
+                }
                 self.errors.lock().await.insert(def.id.clone(), e.clone());
                 Err(e)
             }
@@ -2573,17 +2661,26 @@ impl LspManager {
                     }
                     diag_count += s.diag_state.lock().await.diagnostics.len();
                 }
+                let err = if any_alive {
+                    None
+                } else {
+                    errors.get(&def.id).cloned()
+                };
+                let state = if any_alive {
+                    LspServerState::Ready
+                } else if err.is_some() {
+                    LspServerState::Unhealthy
+                } else {
+                    LspServerState::Stopped
+                };
                 out.push(LspServerStatus {
                     id: def.id.clone(),
                     command: def.command.clone(),
                     running: any_alive,
+                    state,
                     root: Some(sess.root.display().to_string()),
                     diagnostics_files: diag_count,
-                    error: if any_alive {
-                        None
-                    } else {
-                        errors.get(&def.id).cloned()
-                    },
+                    error: err,
                 });
             } else {
                 out.push(LspServerDefStatus::from_def(
@@ -2713,10 +2810,16 @@ impl LspManager {
 struct LspServerDefStatus;
 impl LspServerDefStatus {
     fn from_def(def: &LspServerDef, error: Option<String>) -> LspServerStatus {
+        let state = if error.is_some() {
+            LspServerState::Unhealthy
+        } else {
+            LspServerState::Stopped
+        };
         LspServerStatus {
             id: def.id.clone(),
             command: def.command.clone(),
             running: false,
+            state,
             root: None,
             diagnostics_files: 0,
             error,

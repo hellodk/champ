@@ -9,7 +9,7 @@ use champ_cli_rs::agent::llm::LlmEndpoint;
 use champ_cli_rs::agent::providers::{detect_capabilities, ProviderKind};
 use champ_cli_rs::agent::tool_preview::ApprovalRequest;
 use champ_cli_rs::agent::AgentRuntimeContext;
-use champ_cli_rs::lsp_manager::LspServerStatus;
+use champ_cli_rs::lsp_manager::{LspServerState, LspServerStatus};
 use champ_cli_rs::mcp_client::McpServerStatus;
 use champ_cli_rs::tui::render::{draw_ui, wrapped_line_count};
 use champ_cli_rs::tui::state::{
@@ -404,6 +404,7 @@ async fn live_lsp_mcp_sync_and_unshadowed_slash_commands() {
             id: "rust".into(),
             command: "rust-analyzer".into(),
             running: true,
+            state: LspServerState::Ready,
             root: Some(".".into()),
             diagnostics_files: 2,
             error: None,
@@ -412,6 +413,7 @@ async fn live_lsp_mcp_sync_and_unshadowed_slash_commands() {
             id: "ts".into(),
             command: "typescript-language-server".into(),
             running: false,
+            state: LspServerState::Unhealthy,
             root: None,
             diagnostics_files: 0,
             error: Some("not installed".into()),

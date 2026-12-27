@@ -1051,3 +1051,86 @@ async fn lsp_fixture_workspace_core_features_and_unicode_paths() {
         snap.items
     );
 }
+
+/// Issue #648: bounded restarts, explicit lifecycle states, and redacted startup stderr.
+#[tokio::test]
+async fn lsp_lifecycle_bounds_restarts_and_surfaces_unhealthy_state() {
+    use champ_cli_rs::lsp_manager::LspServerState;
+
+    let ws = TestWorkspace::new("restart-bound");
+    ws.write_file(
+        "Cargo.toml",
+        "[package]\nname = \"demo\"\nversion = \"0.1.0\"\n",
+    );
+    ws.write_file("src/lib.rs", "pub fn x() {}\n");
+
+    let missing_def = LspServerDef {
+        id: "rust".into(),
+        command: "definitely-nonexistent-champ-lsp-bin".into(),
+        args: vec![],
+        root_patterns: vec!["Cargo.toml".into()],
+        file_extensions: vec![".rs".into()],
+        initialization_options: None,
+    };
+    let mgr = LspManager::with_servers(ws.path(), vec![missing_def]);
+
+    let initial = mgr.statuses().await;
+    assert_eq!(initial[0].state, LspServerState::Stopped);
+
+    // Exhaust MAX_CONSECUTIVE_RESTARTS (3) attempts.
+    for _ in 0..3 {
+        let err = mgr
+            .execute_tool(
+                "lsp_hover",
+                &json!({ "path": "src/lib.rs", "line": 1, "character": 0 }),
+            )
+            .await
+            .unwrap_err();
+        assert!(!err.is_empty());
+    }
+    let capped_err = mgr
+        .execute_tool(
+            "lsp_hover",
+            &json!({ "path": "src/lib.rs", "line": 1, "character": 0 }),
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        capped_err.contains("consecutive startup/crash failures"),
+        "expected bounded restart error, got: {capped_err}"
+    );
+
+    let after = mgr.statuses().await;
+    assert_eq!(after[0].state, LspServerState::Unhealthy);
+    assert!(after[0].error.is_some());
+}
+
+/// Issue #649: reproducible small (10), medium (100), and large (1,000) file
+/// workspace discovery benchmark.
+#[test]
+fn lsp_benchmark_workspace_discovery_scales() {
+    for count in [10usize, 100, 1000] {
+        let ws = TestWorkspace::new(&format!("bench-{count}"));
+        ws.write_file(
+            "Cargo.toml",
+            "[package]\nname = \"bench\"\nversion = \"0.1.0\"\n",
+        );
+        for i in 0..count {
+            let dir = i / 50;
+            ws.write_file(
+                &format!("src/mod_{dir}/file_{i}.rs"),
+                &format!("pub fn f_{i}() -> usize {{ {i} }}\n"),
+            );
+        }
+        let mgr = LspManager::new(ws.path());
+        let start = std::time::Instant::now();
+        let (groups, discovered, truncated) = mgr.benchmark_discovery();
+        let elapsed = start.elapsed();
+        eprintln!(
+            "lsp_bench size={count} groups={groups} discovered={discovered} truncated={truncated} elapsed_ms={:.2}",
+            elapsed.as_secs_f64() * 1000.0
+        );
+        assert_eq!(discovered, count, "expected all {count} files discovered");
+        assert_eq!(truncated, 0);
+    }
+}
