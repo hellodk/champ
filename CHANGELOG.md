@@ -5,6 +5,32 @@ All notable changes to Champ will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Added
+
+- **Ratatui TUI mouse & UX polish (#642, #650–#656)** — clickable slash commands and modals, multiline prompt wrapping/scrolling/navigation, sandbox chip click toggle, overflow auto-recovery, clean `/clear`, grapheme-aware masked `SingleLineEditor`, `m=Models` CRUD modal with active-model removal guard, and expanded `EndpointHealthStatus` diagnostics.
+- **Parent-child agent contract, run budgets & eval suite (#643–#645)** — `SubagentRunState` transition enforcement, run budgets, and `agent_eval_suite` baseline (`docs/PARENT_CHILD_AGENT_CONTRACT.md`).
+- **OpenSRE MCP workflows & endpoint smoke tests (#658–#659)** — read-only OpenSRE MCP integration workflows and 4-category smoke suite (`docs/OPENSRE_MCP_WORKFLOWS.md`, `docs/ENDPOINT_SMOKE_TESTS.md`).
+- **LSP hardening & benchmark baseline (#646–#649)** — canonical config resolver, lifecycle restart hardening, `LspServerState` surfaced in TUI details, and workspace discovery benchmark (`docs/plans/LSP_BENCHMARK_BASELINE.md`).
+
+## [3.1.0] — 2026-12-26
+
+### Added
+
+- **TUI `/sandbox` command & approval highlighting (#635)** — `/sandbox` command, mode signals, scroll fixes, highlighted commands/steps/diffs/options in prompts, and native clipboard selection retention.
+- **Shell execution & loop guard hardening (#636)** — preserve shell exit status, tighten loop guard, cap tool cards, and Windows session path validation.
+
+### Changed
+
+- **Routine CI matrix (#637–#639)** — Linux amd64 + macOS arm64 routine CI (`windows-latest` jobs disabled); inline markdown rendering, wrap gutter preservation, and W3C WebDriver architecture docs.
+
+## [3.0.1] — 2026-12-25
+
+### Fixed
+
+- **TUI mouse selection & job wall-clock budgets (#626, #627, #633)** — map mouse selection to terminal cells (#574), bound background jobs and turn wall-clock budgets (#558), and stabilize Rust CI cold-start diagnostics.
+
 ## [3.0.0] — 2026-12-25
 
 ### Changed

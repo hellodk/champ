@@ -6,14 +6,17 @@
 
 **Local-first, security-visible coding agent** for the **terminal** and **VS Code** — a self-hosted stack with explicit approvals and audit, not a drop-in replacement for another vendor’s agent. Single native Rust `champ` binary (no Node.js required at runtime), Ollama / OpenAI-compatible defaults, task-aware routing, hybrid RAG index, headless LSP, MCP, policy-gated tools, and hash-chained audit.
 
-```
-You ──▶ champ (Rust) / VS Code ──▶ Agent ─┬─▶ SmartRouter (coding · chat · embedding)
-                                         ├─▶ Policy · approvals · Bubblewrap · audit trail
-                                         ├─▶ RAG index (vector + lexical) & headless LSP
-                                         └─▶ Teams (--worktree) · MCP · Plugins · Skills
+```mermaid
+flowchart LR
+    U["You (Terminal / VS Code)"] --> C["champ (Native Rust Binary)"]
+    C --> A["Agent Loop"]
+    A --> P["Policy · Approvals · Bubblewrap · Audit Log"]
+    A --> I["Hybrid RAG Index · Headless LSP"]
+    A --> E["Teams (--worktree) · MCP · Plugins · Skills"]
+    A --> M["Ollama / OpenAI-Compatible Endpoint"]
 ```
 
-This `README.md` is the **single comprehensive User Guide & Reference** for Champ. Detailed reference archives and design specs live under [docs/](docs/README.md).
+This `README.md` is the **single comprehensive User Guide & Reference** for Champ. Deep-dive guides, contracts, and architecture live under [docs/](docs/README.md): [Install](docs/INSTALL.md) · [Rust CLI & TUI](docs/RUST_CLI_USAGE.md) · [Config](docs/CONFIG.md) · [Policy](docs/POLICY.md) · [Sandbox](docs/SANDBOX.md) · [Security](docs/SECURITY_POSITIONING.md) · [Tools](docs/TOOLS_REFERENCE.md).
 
 ---
 
@@ -26,6 +29,7 @@ This `README.md` is the **single comprehensive User Guide & Reference** for Cham
 - [Platforms](#platforms)
 - [Install](#install)
 - [Quickstart](#quickstart)
+- [5-Minute Recipes](#5-minute-recipes)
 - [Native Rust TUI & REPL](#native-rust-tui--repl)
 - [Models & Providers](#models--providers)
 - [Extensibility & Operations](#extensibility--operations)
@@ -66,14 +70,14 @@ Honest **UX-only** snapshot (terminal + IDE surfaces, not model quality). Scores
 
 | Dimension | Typical terminal agent | Typical IDE chat extension | Typical git-diff agent | **Champ** |
 |-----------|------------------------|----------------------------|------------------------|-----------|
-| **Terminal polish** | Often high | — | Low (by design) | **Mid–high** — Ratatui TUI/REPL/RPC; legacy Ink TUI deprecated for v3 |
+| **Terminal polish** | Often high | — | Low (by design) | **Mid–high** — Ratatui TUI/REPL/RPC with mouse & multiline support; legacy Ink TUI retired in v3 |
 | **IDE polish** | Weak / optional | Often high (chat-native) | — | **Mid** — broad panels (MCP, teams, memory); chat shell is Preact + typed bootstrap (`chat-shell-bootstrap.ts`) |
 | **Approvals & trust** | Varies | Often strong diff review | Git diff review | **Strong** — structured previews, policy profiles, Bubblewrap, hash-chained audit |
 | **Local / offline LLM** | Often cloud-first | Provider-dependent | API-flexible | **Strong** — Ollama defaults, endpoint-first onboarding, **no Node for the Rust CLI** |
 | **Complexity** | Medium | Low–medium in VS Code | **Low** | **High** — many commands, TUI screens, extension panels; payoff is depth for self-hosted teams |
 
 **Strengths:** security-visible UX, local-first installs, terminal **and** IDE breadth (sessions, teams, MCP, LSP tools, checkpoints).  
-**Gaps vs polished daily drivers:** extension still carries a legacy TS agent loop behind `champ.experimental.rustAgent: false`, smaller public adoption than mainstream agents.
+**Gaps vs polished daily drivers:** extension still carries a legacy TS agent loop when `champ.experimental.rustAgent` is set to `false` (default is `true`, native RPC), and has smaller public adoption than mainstream agents.
 
 ---
 
@@ -101,7 +105,7 @@ Champ ships **one headless path** (native Rust `champ`) and **one IDE path** (VS
 
 **Plans & gates:** [TS sunset + UX plan](docs/plans/TS_SUNSET_UX_README_PLAN.md) (execution order), [Engineering roadmap](docs/IMPLEMENTATION_PLAN.md) (CI gates and workstream table). Sync GitHub epics with `scripts/create-ts-sunset-roadmap-github-issues.sh --apply`.
 
-**Release cadence:** conventional commits on `master` open an auto-merge version PR ([Releasing](docs/RELEASING.md)); **v3.0.0** on `develop` removes the published TypeScript global CLI; **v2.22.x** remains the last line with optional `champ-ts` install.
+**Release cadence:** conventional commits on `master` open an auto-merge version PR ([Releasing](docs/RELEASING.md)); **v3.0.0** removed the published TypeScript global CLI, **v3.1.0** is the latest tagged release on `master`, and **v2.22.x** remains the last line with optional `champ-ts` install.
 
 ---
 
@@ -111,7 +115,7 @@ Champ ships **one headless path** (native Rust `champ`) and **one IDE path** (VS
 |-------------|------------|---------|--------|
 | Linux (glibc) | ✅ | ✅ | Primary CI; Bubblewrap (`bwrap`) OS isolation supported |
 | macOS (arm64 / x64) | ✅ | ✅ | Release + CI |
-| Windows (MSVC) | ✅ | ✅ | `scripts/install.ps1`; CI on `windows-latest` |
+| Windows (MSVC) | ✅ | ✅ | `scripts/install.ps1` (routine CI runs Linux amd64 + macOS arm64) |
 | WSL2 | ✅ | ✅ | Recommended inside WSL for Linux tooling |
 | Node.js | **Not required** for Rust `champ` | Bundled with VS Code 1.95+ | Node 20+ for extension/webview development only |
 
@@ -208,6 +212,38 @@ Model replies go to **stdout**; diagnostics, approval prompts, and logs go to **
 
 ---
 
+## 5-Minute Recipes
+
+**1. Review a PR safely (read-only mode)**
+
+```bash
+git diff main...HEAD | champ --permission-profile read-only "review this diff for bugs, security risks, and missing tests"
+```
+
+**2. Air-gapped local Ollama + Bubblewrap sandbox**
+
+```bash
+champ setup --yes --ollama
+champ index --rebuild
+champ --permission-profile supervised "explain how auth middleware validates tokens"
+# Linux defaults to bwrap Auto isolation (fails closed if unavailable)
+```
+
+**3. Run a parallel 2-agent team in isolated git worktrees**
+
+```bash
+champ team list
+champ team run dev --worktree "split API handler updates and unit tests across two agents"
+```
+
+**4. Debug a remote host over `ssh://` (OpenSSH >= 8.4)**
+
+```bash
+champ ssh://ops@prod-01:2222/etc/nginx "check git status and recent nginx errors"
+```
+
+---
+
 ## Native Rust TUI & REPL
 
 `champ` / `champ --tui` run the **native Ratatui** terminal UI in the Rust binary. **Node.js is not required** and the CLI does not spawn a TypeScript TUI. See [Migration from champ-ts](#migration-from-champ-ts) for upgrades from v2.
@@ -242,7 +278,7 @@ Launch modes:
 
 ### TUI Keyboard Shortcuts (v8 Adaptive Cockpit)
 
-The native TUI defaults to **Light** theme (`--theme dark`, `Ctrl+T`, or `/theme dark|light` switches anytime), uses a borderless hairline layout with an auto-surfacing Context Rail (hidden at rest, opens automatically on SSH/diffs/plans/jobs or via `Ctrl+B`), and avoids GNOME/macOS `F1`/`F10` dependencies:
+The native TUI defaults to **Light** theme (`--theme dark`, `Ctrl+T`, or `/theme dark|light` switches anytime), uses a borderless hairline layout with a Context Rail (**visible by default on wide terminals `>= 100` cols**; toggle anytime with `Ctrl+B`), full mouse support across slash commands and modals, and avoids GNOME/macOS `F1`/`F10` dependencies:
 
 | Key | Action |
 |-----|--------|
@@ -287,6 +323,9 @@ _(Legacy `F2`–`F12` bindings remain available as silent aliases.)_
 | `/plugins` | List loaded plugins |
 | `/jobs` / `/tasks` / `/kill-job <id>` | Inspect or terminate workspace background shell jobs |
 | `/allow-session <tool>` | Cache session-level approval for `<tool>` |
+| `/sandbox` | Inspect or toggle OS sandbox (`bwrap`) status |
+| `/endpoints` / `/providers` | Open endpoint management modal (edit, toggle, clear credential, delete) |
+| `/logs` | Open diagnostic log viewer |
 | `/settings` / `/sessions` / `/theme [light\|dark]` | Open Settings modal, Sessions modal, or switch Light/Dark theme |
 | `/clear` / `/quit` / `/exit` | Clear conversation history or exit |
 
@@ -445,7 +484,7 @@ champ team resume <run-id> [--worktree | --no-worktree]
   champ policy validate
   ```
 - **Hash-chained audit log**: Every tool execution and model switch is appended to `.champ/audit.jsonl` with SHA-256 hash chaining.
-- **OS Sandboxing (Bubblewrap)**: Set `CHAMP_REQUIRE_OS_ISOLATION=1` to run all `run_terminal_cmd` shell commands inside Bubblewrap (`bwrap --unshare-all --die-with-parent --new-session`) and **fail closed** if `bwrap` is unavailable rather than executing unisolated.
+- **OS Sandboxing (Bubblewrap)**: On Linux, `Auto` mode (default) runs `run_terminal_cmd` shell commands inside Bubblewrap (`bwrap --unshare-all --die-with-parent --new-session`) when installed and the namespace probe succeeds, and **fails closed** when unavailable. Set `CHAMP_REQUIRE_OS_ISOLATION=0` to opt out to the host shell (or `1` to require isolation explicitly). See [docs/SANDBOX.md](docs/SANDBOX.md).
 
 ### Review Queue & Turn Checkpoints
 
@@ -546,14 +585,14 @@ champ config routing <auto|manual>        # set SmartRouter mode
 | `CHAMP_EMBEDDING_MODEL`, `CHAMP_EMBEDDING_PROVIDER` | Embedding model/provider overrides |
 | `CHAMP_PERMISSION_PROFILE` | Force `read-only` \| `supervised` \| `autonomous` |
 | `CHAMP_TRUST_WORKSPACE=1` | Mark current workspace as trusted |
-| `CHAMP_REQUIRE_OS_ISOLATION=1` | Require Bubblewrap (`bwrap`) for shell commands; fail closed if unavailable |
+| `CHAMP_REQUIRE_OS_ISOLATION` | Override Linux Bubblewrap (`bwrap`) OS isolation (`Auto` default fails closed; `0` opts out to host shell, `1` requires isolation) |
 | `CHAMP_ISOLATION_ALLOW_NETWORK=1` | Pass `--share-net` inside Bubblewrap sandbox |
 | `CHAMP_COMPACT_RATIO` | Auto-compaction context threshold ratio (default `0.85`) |
 | `CHAMP_LLM_TIMEOUT_SECS`, `CHAMP_LLM_MAX_RETRIES` | LLM HTTP timeout (default `120`s) & retry count (default `3`) |
 | `CHAMP_SHELL_TIMEOUT_SECS` | Shell command timeout (default `120`s) |
 | `CHAMP_BOARD_FILE` | Override Kanban board JSON path |
 | `CHAMP_SERVER_TOKEN` | Bearer token for `champ server` / `champ connect` |
-| `CHAMP_USE_TS_CLI=1` | Delegate to legacy TypeScript CLI (`champ-ts` / `CHAMP_TS_CLI`) |
+| `CHAMP_USE_TS_CLI=1` | **Unsupported / rejected** on the native Rust binary (`cli-rs` exits with an error; legacy `champ-ts` removed in v3.0.0) |
 | `JIRA_BASE_URL`, `JIRA_EMAIL`, `JIRA_API_TOKEN` | Jira search integration (`CONFLUENCE_*` for Confluence) |
 
 ---
@@ -589,7 +628,7 @@ The native Rust `champ` binary handles the agent loop, Ratatui TUI/REPL/RPC, `ch
 | Milestone | What changes |
 |-----------|----------------|
 | **v2.22.x and earlier** | Optional global `champ-ts` via `CHAMP_INSTALL_TS=1` |
-| **v3.0.0 (current on develop)** | **No published `champ-ts`** — registry tarball is metadata-only; `install.sh` rejects `CHAMP_INSTALL_TS=1` and signed tarball installs ([#621](https://github.com/hellodk/champ/pull/621)) |
+| **v3.0.0+ (shipped on `master`, latest `v3.1.0`)** | **No published `champ-ts`** — registry tarball is metadata-only; `install.sh` rejects `CHAMP_INSTALL_TS=1` and signed tarball installs ([#621](https://github.com/hellodk/champ/pull/621)) |
 | **Git checkout dev** | `node dist/cli.js` remains for extension/CLI development only; not installed globally |
 
 Upgrade: reinstall with `curl …/install.sh | bash` (or release asset). Remove stale global `champ-ts` if present. Node.js is required **only** for extension/webview development — not for the Rust CLI.

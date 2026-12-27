@@ -61,10 +61,10 @@ cd cli-rs && cargo build --release
 # ~/.local/bin/champ — copy target/release/champ
 ```
 
-Optional: `CHAMP_USE_TS_CLI=1` and `CHAMP_TS_CLI=/path/to/dist/cli.js` only for legacy TS behavior during migration.
+`CHAMP_USE_TS_CLI=1` is **no longer supported** on the native Rust binary (removed in v3.0.0).
 
 ## VS Code extension
 
-The extension still uses the TypeScript runtime for full TUI, MCP lifecycle, and LSP-rich IDE integration. The Rust binary targets **headless, local, policy-governed** development and CI.
+The VS Code extension defaults to the native Rust RPC agent (`champ.experimental.rustAgent: true`), with a legacy TypeScript fallback when explicitly set to `false` for IDE-specific transition paths. The Rust binary is the sole headless CLI for local, policy-governed development and CI.
 
 Full usage guide: [RUST_CLI_USAGE.md](RUST_CLI_USAGE.md). Security comparison: [SECURITY_POSITIONING.md](SECURITY_POSITIONING.md). TS sunset: [DEPRECATE_TS_CLI.md](DEPRECATE_TS_CLI.md).
