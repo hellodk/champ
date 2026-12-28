@@ -357,11 +357,13 @@ impl TuiState {
         };
         crate::agent::jobs::set_os_isolation_override(Some(next));
         let (active, label) = crate::agent::jobs::sandbox_status();
-        let badge = if active { "sandbox" } else { "host" };
-        self.push_item(
-            TranscriptKind::System,
-            format!("Shell mode set to {badge} — {label}"),
-        );
+        let badge = if active { "sandboxed" } else { "unconfined" };
+        let msg = if next == crate::agent::jobs::OsIsolationMode::Required && !active {
+            format!("Shell remains {badge} — {label}")
+        } else {
+            format!("Shell mode set to {badge} — {label}")
+        };
+        self.push_item(TranscriptKind::System, msg);
     }
 
     pub fn toggle_mouse_capture(&mut self) {
@@ -2762,6 +2764,21 @@ impl TuiState {
             self.modal = OverlayModal::Logs;
             return;
         }
+        if trimmed == "/audit" {
+            self.modal_scroll = 0;
+            self.modal = OverlayModal::Audit;
+            return;
+        }
+        if trimmed == "/policy" {
+            self.modal_scroll = 0;
+            self.modal = OverlayModal::Policy;
+            return;
+        }
+        if trimmed == "/routing" {
+            self.modal_scroll = 0;
+            self.modal = OverlayModal::RoutingExplain;
+            return;
+        }
         if trimmed == "/mouse" || trimmed == "/mouse toggle" {
             self.toggle_mouse_capture();
             return;
@@ -2811,11 +2828,13 @@ impl TuiState {
             };
             crate::agent::jobs::set_os_isolation_override(mode);
             let (active, label) = crate::agent::jobs::sandbox_status();
-            let badge = if active { "sandbox" } else { "host" };
-            self.push_item(
-                TranscriptKind::System,
-                format!("Shell mode set to {badge} — {label}"),
-            );
+            let badge = if active { "sandboxed" } else { "unconfined" };
+            let msg = if mode == Some(crate::agent::jobs::OsIsolationMode::Required) && !active {
+                format!("Shell remains {badge} — {label}")
+            } else {
+                format!("Shell mode set to {badge} — {label}")
+            };
+            self.push_item(TranscriptKind::System, msg);
             return;
         }
         if trimmed == "/copy" {

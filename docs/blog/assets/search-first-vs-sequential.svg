@@ -1,0 +1,69 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="960" height="340" viewBox="0 0 960 340" font-family="system-ui, -apple-system, Segoe UI, Roboto, sans-serif">
+  <defs>
+    <marker id="arrow-red" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto">
+      <path d="M 0 0 L 10 5 L 0 10 z" fill="#DC2626"/>
+    </marker>
+    <marker id="arrow-green" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto">
+      <path d="M 0 0 L 10 5 L 0 10 z" fill="#16A34A"/>
+    </marker>
+  </defs>
+
+  <rect width="960" height="340" rx="16" fill="#F9FAFB" stroke="#E5E7EB" stroke-width="1.5"/>
+
+  <text x="32" y="42" font-size="20" font-weight="700" fill="#111827">Sequential Crawl vs Search-First Batching</text>
+  <text x="32" y="64" font-size="12" font-weight="600" fill="#4B5563" letter-spacing="0.8">EXAMPLE: AUDITING 20 TERRAFORM FILES ON A SMALL LOCAL MODEL</text>
+
+  <!-- Panel 1: Sequential (Top Row) -->
+  <rect x="32" y="88" width="896" height="104" rx="12" fill="#FFFFFF" stroke="#E5E7EB" stroke-width="1.5"/>
+  <rect x="32" y="88" width="6" height="104" rx="3" fill="#DC2626"/>
+  <text x="56" y="114" font-size="13" font-weight="700" fill="#DC2626">Avoid: One-By-One File Crawl (22+ Turns)</text>
+
+  <rect x="56" y="128" width="144" height="48" rx="8" fill="#FEF2F2" stroke="#FCA5A5" stroke-width="1.2"/>
+  <text x="128" y="149" font-size="12" font-weight="600" fill="#111827" text-anchor="middle">List Directory</text>
+  <text x="128" y="166" font-size="12" font-weight="400" fill="#4B5563" text-anchor="middle">Turn 1</text>
+
+  <line x1="200" y1="152" x2="236" y2="152" stroke="#DC2626" stroke-width="2" marker-end="url(#arrow-red)"/>
+
+  <rect x="240" y="128" width="180" height="48" rx="8" fill="#FEF2F2" stroke="#FCA5A5" stroke-width="1.2"/>
+  <text x="330" y="149" font-size="12" font-weight="600" fill="#111827" text-anchor="middle">Read File 1 ... File 20</text>
+  <text x="330" y="166" font-size="12" font-weight="400" fill="#4B5563" text-anchor="middle">Turns 2 To 21</text>
+
+  <line x1="420" y1="152" x2="456" y2="152" stroke="#DC2626" stroke-width="2" marker-end="url(#arrow-red)"/>
+
+  <rect x="460" y="128" width="190" height="48" rx="8" fill="#FEF2F2" stroke="#FCA5A5" stroke-width="1.2"/>
+  <text x="555" y="149" font-size="12" font-weight="600" fill="#111827" text-anchor="middle">Context Fills &amp; Compacts</text>
+  <text x="555" y="166" font-size="12" font-weight="400" fill="#4B5563" text-anchor="middle">Turns 22+</text>
+
+  <line x1="650" y1="152" x2="686" y2="152" stroke="#DC2626" stroke-width="2" marker-end="url(#arrow-red)"/>
+
+  <rect x="690" y="128" width="212" height="48" rx="8" fill="#DC2626"/>
+  <text x="796" y="149" font-size="12" font-weight="700" fill="#FFFFFF" text-anchor="middle">Hits Max Iterations</text>
+  <text x="796" y="166" font-size="12" font-weight="400" fill="#FEE2E2" text-anchor="middle">Task Incomplete</text>
+
+  <!-- Panel 2: Search-First Batch (Bottom Row) -->
+  <rect x="32" y="212" width="896" height="104" rx="12" fill="#FFFFFF" stroke="#E5E7EB" stroke-width="1.5"/>
+  <rect x="32" y="212" width="6" height="104" rx="3" fill="#16A34A"/>
+  <text x="56" y="238" font-size="13" font-weight="700" fill="#16A34A">Recommended: Search-First + Batch Reads (3 To 4 Turns)</text>
+
+  <rect x="56" y="252" width="176" height="48" rx="8" fill="#ECFDF5" stroke="#86EFAC" stroke-width="1.2"/>
+  <text x="144" y="273" font-size="12" font-weight="600" fill="#111827" text-anchor="middle">Index &amp; Search First</text>
+  <text x="144" y="290" font-size="12" font-weight="400" fill="#4B5563" text-anchor="middle">Turn 1 (Grep / LSP / RAG)</text>
+
+  <line x1="232" y1="276" x2="268" y2="276" stroke="#16A34A" stroke-width="2" marker-end="url(#arrow-green)"/>
+
+  <rect x="272" y="252" width="188" height="48" rx="8" fill="#ECFDF5" stroke="#86EFAC" stroke-width="1.2"/>
+  <text x="366" y="273" font-size="12" font-weight="600" fill="#111827" text-anchor="middle">Batch Read Files</text>
+  <text x="366" y="290" font-size="12" font-weight="400" fill="#4B5563" text-anchor="middle">Turn 2 (Up To 25 Files)</text>
+
+  <line x1="460" y1="276" x2="496" y2="276" stroke="#16A34A" stroke-width="2" marker-end="url(#arrow-green)"/>
+
+  <rect x="500" y="252" width="168" height="48" rx="8" fill="#ECFDF5" stroke="#86EFAC" stroke-width="1.2"/>
+  <text x="584" y="273" font-size="12" font-weight="600" fill="#111827" text-anchor="middle">Apply Scoped Fix</text>
+  <text x="584" y="290" font-size="12" font-weight="400" fill="#4B5563" text-anchor="middle">Turn 3 (Edit &amp; Verify)</text>
+
+  <line x1="668" y1="276" x2="704" y2="276" stroke="#16A34A" stroke-width="2" marker-end="url(#arrow-green)"/>
+
+  <rect x="708" y="252" width="194" height="48" rx="8" fill="#16A34A"/>
+  <text x="805" y="273" font-size="12" font-weight="700" fill="#FFFFFF" text-anchor="middle">Verified Completion</text>
+  <text x="805" y="290" font-size="12" font-weight="400" fill="#DCFCE7" text-anchor="middle">Headroom To Spare</text>
+</svg>

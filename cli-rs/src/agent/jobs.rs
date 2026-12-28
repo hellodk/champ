@@ -694,7 +694,7 @@ pub fn probe_bwrap_isolation() -> Result<String, String> {
     #[cfg(not(target_os = "linux"))]
     {
         return Err(format!(
-            "bubblewrap (bwrap) is only supported on Linux (host OS: {}); unset CHAMP_REQUIRE_OS_ISOLATION or run on Linux",
+            "OS shell sandboxing is currently Linux-only (bubblewrap); {} has no built-in sandbox backend yet, so commands run unconfined",
             std::env::consts::OS
         ));
     }
