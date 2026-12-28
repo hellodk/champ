@@ -473,7 +473,7 @@
     }
   },
   "dependencies": {
-    "@anthropic-ai/sdk": "^0.39.0",
+    "@anthropic-ai/sdk": "^1.25.0",
     "@google/generative-ai": "^0.24.1",
     "@vscode/codicons": "^0.0.45",
     "highlight.js": "^11.13.0",
