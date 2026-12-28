@@ -1,0 +1,50 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="960" height="320" viewBox="0 0 960 320" font-family="system-ui, -apple-system, Segoe UI, Roboto, sans-serif">
+  <defs>
+    <marker id="arrow-blue" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto">
+      <path d="M 0 0 L 10 5 L 0 10 z" fill="#1D4ED8"/>
+    </marker>
+    <marker id="arrow-violet" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto">
+      <path d="M 0 0 L 10 5 L 0 10 z" fill="#6D28D9"/>
+    </marker>
+    <marker id="arrow-teal" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto">
+      <path d="M 0 0 L 10 5 L 0 10 z" fill="#0E7490"/>
+    </marker>
+  </defs>
+
+  <rect width="960" height="320" rx="16" fill="#F9FAFB" stroke="#E5E7EB" stroke-width="1.5"/>
+  <text x="32" y="42" font-size="20" font-weight="700" fill="#111827">Dual-Model Workflow With SmartRouter</text>
+  <text x="32" y="64" font-size="12" font-weight="600" fill="#4B5563" letter-spacing="0.8">KEEP FAST LOCAL MODELS FOR ROUTINE WORK; ESCALATE ONLY MULTI-FILE PLANNING</text>
+
+  <!-- Left: User Prompt -->
+  <rect x="40" y="136" width="180" height="84" rx="12" fill="#FFFFFF" stroke="#1D4ED8" stroke-width="1.8"/>
+  <text x="130" y="170" font-size="14" font-weight="700" fill="#111827" text-anchor="middle">Scoped Prompt</text>
+  <text x="130" y="191" font-size="12" font-weight="400" fill="#4B5563" text-anchor="middle">Repo Path + Goal</text>
+  <text x="130" y="208" font-size="12" font-weight="400" fill="#4B5563" text-anchor="middle">Champ CLI / TUI</text>
+
+  <!-- Straight Horizontal Arrow to Router -->
+  <line x1="220" y1="178" x2="294" y2="178" stroke="#1D4ED8" stroke-width="2" marker-end="url(#arrow-blue)"/>
+  <text x="257" y="168" font-size="12" font-weight="600" fill="#4B5563" text-anchor="middle">Task</text>
+
+  <!-- Center: SmartRouter Anchor -->
+  <rect x="298" y="128" width="212" height="100" rx="12" fill="#111827"/>
+  <text x="404" y="168" font-size="15" font-weight="700" fill="#FFFFFF" text-anchor="middle">SmartRouter</text>
+  <text x="404" y="190" font-size="12" font-weight="400" fill="#CBD5E1" text-anchor="middle">Task-Aware Assignment</text>
+  <text x="404" y="208" font-size="12" font-weight="400" fill="#93C5FD" text-anchor="middle">champ model assign</text>
+
+  <!-- Orthogonal L-bends to Right Cards -->
+  <path d="M 510 150 L 570 150 L 570 124 L 614 124" fill="none" stroke="#0E7490" stroke-width="2" marker-end="url(#arrow-teal)"/>
+  <text x="562" y="114" font-size="12" font-weight="600" fill="#0E7490" text-anchor="middle">Fast</text>
+
+  <path d="M 510 206 L 570 206 L 570 232 L 614 232" fill="none" stroke="#6D28D9" stroke-width="2" marker-end="url(#arrow-violet)"/>
+  <text x="562" y="252" font-size="12" font-weight="600" fill="#6D28D9" text-anchor="middle">Complex</text>
+
+  <!-- Right Top: Fast Local Model -->
+  <rect x="618" y="88" width="302" height="72" rx="10" fill="#FFFFFF" stroke="#0E7490" stroke-width="1.5"/>
+  <text x="640" y="116" font-size="14" font-weight="700" fill="#0E7490">Local Fast Model (7B To 8B)</text>
+  <text x="640" y="138" font-size="12" font-weight="400" fill="#4B5563">Autocomplete · Summaries · Quick Edits</text>
+
+  <!-- Right Bottom: Larger Coding Model -->
+  <rect x="618" y="196" width="302" height="72" rx="10" fill="#FFFFFF" stroke="#6D28D9" stroke-width="1.5"/>
+  <text x="640" y="224" font-size="14" font-weight="700" fill="#6D28D9">Larger Coding Model (14B+)</text>
+  <text x="640" y="246" font-size="12" font-weight="400" fill="#4B5563">Multi-File Refactors · Deep Debugging</text>
+</svg>

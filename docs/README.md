@@ -58,6 +58,7 @@ Welcome to **Champ** — a local-first, security-visible coding agent for the **
 
 ## Planning, Benchmarks & Archive
 
+- **[docs/blog/](blog/README.md)** — Practical guides, workflows, and SVG-illustrated tricks for working with Champ in real repositories (including [Big Repositories With Smaller Local Models](blog/big-repos-with-local-models.md)).
 - **[docs/plans/](plans/README.md)** — Active engineering plans, ADRs, checklists, and benchmark baselines (including the [Engineering Roadmap](IMPLEMENTATION_PLAN.md) and [LSP Benchmark Baseline](plans/LSP_BENCHMARK_BASELINE.md)).
 - **[docs/archive/](archive/)** — Historical audits, dated implementation plans, and completed verification records.
 - *Historical reference:* [TUI_UX_REFRESH.md](TUI_UX_REFRESH.md) is an archived Ink TUI audit (`src/tui/`) retained for context.
