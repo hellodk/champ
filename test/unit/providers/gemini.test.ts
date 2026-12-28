@@ -95,6 +95,10 @@ describe("GeminiProvider", () => {
 
     // 1) Signal is forwarded to generateContentStream and aborts while connecting.
     const connectController = new AbortController();
+    let resolveStarted!: () => void;
+    const streamStarted = new Promise<void>((resolve) => {
+      resolveStarted = resolve;
+    });
     generateContentStream.mockImplementationOnce(
       (_req: unknown, reqOpts?: { signal?: AbortSignal }) =>
         new Promise((_resolve, reject) => {
@@ -102,6 +106,7 @@ describe("GeminiProvider", () => {
           reqOpts?.signal?.addEventListener("abort", () => {
             reject(new Error("Request aborted during connect"));
           });
+          resolveStarted();
         }),
     );
 
@@ -114,6 +119,7 @@ describe("GeminiProvider", () => {
         connectDeltas.push(delta);
       }
     })();
+    await streamStarted;
     connectController.abort();
     await connectPromise;
     expect(
