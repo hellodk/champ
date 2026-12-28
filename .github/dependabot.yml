@@ -22,6 +22,9 @@ updates:
       # @types/vscode must remain aligned with package.json engines.vscode (^1.95.0)
       # or `vsce package` fails during release builds.
       - dependency-name: "@types/vscode"
+      # vitest 4 removes environmentMatchGlobs and breaks 36 unit tests until config is migrated.
+      - dependency-name: "vitest"
+        versions: [">= 4.0.0"]
     groups:
       dev-dependencies-minor-patch:
         dependency-type: "development"
