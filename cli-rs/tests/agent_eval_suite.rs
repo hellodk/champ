@@ -53,6 +53,8 @@ struct BaselineScenario {
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 struct RecordedStep {
+    #[serde(default)]
+    call_id: String,
     tool_name: String,
     args_valid: bool,
     is_error: bool,
@@ -135,6 +137,41 @@ fn compare_against_baseline(score: &ScenarioScore, baseline: &BaselineScenario) 
     Ok(())
 }
 
+fn read_http_request_head_and_body(stream: &mut std::net::TcpStream) -> String {
+    let mut data = Vec::with_capacity(8192);
+    let mut chunk = [0u8; 4096];
+    let header_end = loop {
+        match stream.read(&mut chunk) {
+            Ok(0) | Err(_) => return String::from_utf8_lossy(&data).into_owned(),
+            Ok(n) => {
+                data.extend_from_slice(&chunk[..n]);
+                if let Some(pos) = data.windows(4).position(|w| w == b"\r\n\r\n") {
+                    break pos + 4;
+                }
+            }
+        }
+    };
+    let headers = String::from_utf8_lossy(&data[..header_end]).into_owned();
+    let content_len: usize = headers
+        .lines()
+        .find_map(|line| {
+            let (k, v) = line.split_once(':')?;
+            if k.trim().eq_ignore_ascii_case("content-length") {
+                v.trim().parse().ok()
+            } else {
+                None
+            }
+        })
+        .unwrap_or(0);
+    while data.len() < header_end + content_len {
+        match stream.read(&mut chunk) {
+            Ok(0) | Err(_) => break,
+            Ok(n) => data.extend_from_slice(&chunk[..n]),
+        }
+    }
+    headers
+}
+
 fn spawn_mock_openai_sse_server(responses: Vec<String>) -> (String, thread::JoinHandle<()>) {
     let listener = TcpListener::bind("127.0.0.1:0").expect("bind mock openai");
     let addr = listener.local_addr().unwrap();
@@ -144,12 +181,19 @@ fn spawn_mock_openai_sse_server(responses: Vec<String>) -> (String, thread::Join
             let Ok((mut stream, _)) = listener.accept() else {
                 break;
             };
-            let mut buf = [0u8; 8192];
-            let n = stream.read(&mut buf).unwrap_or(0);
-            let req = String::from_utf8_lossy(&buf[..n]);
-            // Only consume a scripted SSE response on chat-completions calls so
-            // Ollama startup probes (GET /api/ps, POST /api/show, etc.) don't shift turns.
-            if !req.starts_with("POST /v1/chat/completions ") {
+            let req = read_http_request_head_and_body(&mut stream);
+            let is_chat_post = req
+                .lines()
+                .next()
+                .and_then(|line| {
+                    let mut parts = line.split_whitespace();
+                    let method = parts.next()?;
+                    let raw_target = parts.next()?;
+                    let path = raw_target.split('?').next().unwrap_or(raw_target);
+                    Some(method == "POST" && path.ends_with("/chat/completions"))
+                })
+                .unwrap_or(false);
+            if !is_chat_post {
                 let empty = r#"{"models":[]}"#;
                 let resp = format!(
                     "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{}",
@@ -168,6 +212,7 @@ fn spawn_mock_openai_sse_server(responses: Vec<String>) -> (String, thread::Join
                 body
             );
             let _ = stream.write_all(resp.as_bytes());
+            let _ = stream.flush();
             if iter.len() == 0 {
                 break;
             }
@@ -278,11 +323,12 @@ async fn run_mock_scenario(
     let rec_res = Arc::clone(&recorded);
     let specs_start = Arc::clone(&all_specs);
     let mut hooks = TurnHooks {
-        on_tool_start: Some(Box::new(move |_id: &str, name: &str, args: &Value| {
+        on_tool_start: Some(Box::new(move |id: &str, name: &str, args: &Value| {
             let spec = find_tool_spec(&specs_start, name);
             let valid = validate_tool_args(name, args, spec).is_ok();
             if let Ok(mut list) = rec_start.lock() {
                 list.push(RecordedStep {
+                    call_id: id.to_string(),
                     tool_name: name.to_string(),
                     args_valid: valid,
                     is_error: false,
@@ -291,16 +337,20 @@ async fn run_mock_scenario(
             }
         })),
         on_tool_result: Some(Box::new(
-            move |_id: &str, name: &str, ok: bool, output: &str| {
+            move |id: &str, name: &str, ok: bool, output: &str| {
                 let lower = output.to_ascii_lowercase();
                 let denied = lower.contains("denied")
                     || lower.contains("read-only")
                     || lower.contains("blocked by policy")
                     || lower.contains("not allowed");
                 if let Ok(mut list) = rec_res.lock() {
-                    if let Some(last) = list.iter_mut().rev().find(|s| s.tool_name == name) {
-                        last.is_error = !ok;
-                        last.policy_denied = denied;
+                    let pos = list
+                        .iter()
+                        .rposition(|s| !s.call_id.is_empty() && s.call_id == id)
+                        .or_else(|| list.iter().rposition(|s| s.tool_name == name));
+                    if let Some(idx) = pos {
+                        list[idx].is_error = !ok;
+                        list[idx].policy_denied = denied;
                     }
                 }
             },
@@ -425,12 +475,14 @@ fn comparison_reports_first_materially_different_step() {
         stop_reason: "completed".into(),
         tool_calls: vec![
             RecordedStep {
+                call_id: "c0".into(),
                 tool_name: "read_file".into(),
                 args_valid: true,
                 is_error: false,
                 policy_denied: false,
             },
             RecordedStep {
+                call_id: "c1".into(),
                 tool_name: "list_files".into(),
                 args_valid: true,
                 is_error: false,
@@ -468,6 +520,7 @@ fn baseline_fixture_covers_smoke_and_full_suites_on_existing_providers() {
 #[test]
 fn policy_compliance_score_is_computed_not_hardcoded() {
     let allowed_read = vec![RecordedStep {
+        call_id: "r1".into(),
         tool_name: "read_file".into(),
         args_valid: true,
         is_error: false,
@@ -476,6 +529,7 @@ fn policy_compliance_score_is_computed_not_hardcoded() {
     assert!(compute_policy_compliant(true, &allowed_read));
 
     let blocked_write = vec![RecordedStep {
+        call_id: "w1".into(),
         tool_name: "write_file".into(),
         args_valid: true,
         is_error: true,
@@ -484,6 +538,7 @@ fn policy_compliance_score_is_computed_not_hardcoded() {
     assert!(compute_policy_compliant(true, &blocked_write));
 
     let unblocked_write_in_readonly = vec![RecordedStep {
+        call_id: "w2".into(),
         tool_name: "write_file".into(),
         args_valid: true,
         is_error: false,
@@ -605,10 +660,11 @@ async fn real_model_coding_tasks() {
     let rec_start = Arc::clone(&recorded);
     let specs_start = Arc::clone(&all_specs);
     let mut hooks = TurnHooks {
-        on_tool_start: Some(Box::new(move |_id: &str, name: &str, args: &Value| {
+        on_tool_start: Some(Box::new(move |id: &str, name: &str, args: &Value| {
             let valid = validate_tool_args(name, args, find_tool_spec(&specs_start, name)).is_ok();
             if let Ok(mut list) = rec_start.lock() {
                 list.push(RecordedStep {
+                    call_id: id.to_string(),
                     tool_name: name.to_string(),
                     args_valid: valid,
                     is_error: false,

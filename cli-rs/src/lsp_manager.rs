@@ -3134,8 +3134,9 @@ fn format_completions(res: &Value) -> String {
     if items.is_empty() {
         return "No completions.".into();
     }
+    const MAX_ITEMS: usize = 50;
     let mut lines = Vec::new();
-    for item in items.iter().take(50) {
+    for item in items.iter().take(MAX_ITEMS) {
         let label = item.get("label").and_then(|v| v.as_str()).unwrap_or("");
         if label.is_empty() {
             continue;
@@ -3143,9 +3144,13 @@ fn format_completions(res: &Value) -> String {
         let detail = item
             .get("detail")
             .and_then(|v| v.as_str())
+            .filter(|d| !d.trim().is_empty())
             .map(|d| format!(" — {d}"))
             .unwrap_or_default();
         lines.push(format!("- {label}{detail}"));
+    }
+    if items.len() > MAX_ITEMS {
+        lines.push(format!("... and {} more", items.len() - MAX_ITEMS));
     }
     if lines.is_empty() {
         "No completions.".into()
@@ -3161,8 +3166,9 @@ fn format_code_actions(res: &Value) -> String {
     if arr.is_empty() {
         return "No code actions.".into();
     }
+    const MAX_ACTIONS: usize = 30;
     let mut lines = Vec::new();
-    for action in arr.iter().take(30) {
+    for action in arr.iter().take(MAX_ACTIONS) {
         let title = action.get("title").and_then(|v| v.as_str()).unwrap_or("");
         if title.is_empty() {
             continue;
@@ -3170,9 +3176,13 @@ fn format_code_actions(res: &Value) -> String {
         let kind = action
             .get("kind")
             .and_then(|v| v.as_str())
+            .filter(|k| !k.trim().is_empty())
             .map(|k| format!(" [{k}]"))
             .unwrap_or_default();
         lines.push(format!("- {title}{kind}"));
+    }
+    if arr.len() > MAX_ACTIONS {
+        lines.push(format!("... and {} more", arr.len() - MAX_ACTIONS));
     }
     if lines.is_empty() {
         "No code actions.".into()
@@ -3188,8 +3198,9 @@ fn format_text_edits(path: &str, res: &Value) -> String {
     if arr.is_empty() {
         return format!("No formatting edits for {path}.");
     }
+    const MAX_EDITS: usize = 40;
     let mut lines = vec![format!("Formatting preview for {path} ({} edit(s)):", arr.len())];
-    for edit in arr.iter().take(40) {
+    for edit in arr.iter().take(MAX_EDITS) {
         let start_line = edit
             .pointer("/range/start/line")
             .and_then(|v| v.as_u64())
@@ -3204,9 +3215,13 @@ fn format_text_edits(path: &str, res: &Value) -> String {
             .get("newText")
             .and_then(|v| v.as_str())
             .unwrap_or("")
+            .replace('\r', "\\r")
             .replace('\n', "\\n");
         let preview: String = new_text.chars().take(80).collect();
         lines.push(format!("- L{start_line}-L{end_line}: `{preview}`"));
+    }
+    if arr.len() > MAX_EDITS {
+        lines.push(format!("... and {} more edit(s)", arr.len() - MAX_EDITS));
     }
     lines.join("\n")
 }
@@ -3225,6 +3240,33 @@ fn format_workspace_edit(workspace: &Path, res: &Value) -> String {
     }
     if let Some(doc_changes) = res.get("documentChanges").and_then(|v| v.as_array()) {
         for dc in doc_changes {
+            if let Some(kind) = dc.get("kind").and_then(|v| v.as_str()) {
+                match kind {
+                    "rename" => {
+                        let old_rel = dc
+                            .get("oldUri")
+                            .and_then(|v| v.as_str())
+                            .map(|u| uri_to_rel(workspace, u))
+                            .unwrap_or_default();
+                        let new_rel = dc
+                            .get("newUri")
+                            .and_then(|v| v.as_str())
+                            .map(|u| uri_to_rel(workspace, u))
+                            .unwrap_or_default();
+                        lines.push(format!("- rename file: {old_rel} -> {new_rel}"));
+                    }
+                    "create" | "delete" => {
+                        let rel = dc
+                            .get("uri")
+                            .and_then(|v| v.as_str())
+                            .map(|u| uri_to_rel(workspace, u))
+                            .unwrap_or_default();
+                        lines.push(format!("- {kind} file: {rel}"));
+                    }
+                    _ => {}
+                }
+                continue;
+            }
             let uri = dc
                 .pointer("/textDocument/uri")
                 .and_then(|v| v.as_str())
