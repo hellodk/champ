@@ -273,6 +273,9 @@ fn is_blocked_ip(ip: std::net::IpAddr) -> bool {
                 || v4.is_multicast()
         }
         std::net::IpAddr::V6(v6) => {
+            if let Some(mapped) = v6.to_ipv4_mapped() {
+                return is_blocked_ip(std::net::IpAddr::V4(mapped));
+            }
             v6.is_loopback()
                 || v6.is_unspecified()
                 || v6.is_multicast()
@@ -295,6 +298,10 @@ pub fn validate_public_http_url(raw: &str) -> Result<reqwest::Url, String> {
         .ok_or_else(|| "URL must include a hostname".to_string())?
         .trim_end_matches('.')
         .to_ascii_lowercase();
+    let ip_candidate = host
+        .strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+        .unwrap_or(&host);
     if host == "localhost"
         || host.ends_with(".localhost")
         || host.ends_with(".local")
@@ -303,7 +310,7 @@ pub fn validate_public_http_url(raw: &str) -> Result<reqwest::Url, String> {
     {
         return Err(format!("web_fetch blocked internal/local host: {host}"));
     }
-    if let Ok(ip) = host.parse::<std::net::IpAddr>() {
+    if let Ok(ip) = ip_candidate.parse::<std::net::IpAddr>() {
         if is_blocked_ip(ip) {
             return Err(format!("web_fetch blocked private/loopback IP: {ip}"));
         }
@@ -323,23 +330,24 @@ fn parse_ddg_html_results(html: &str, max_results: usize) -> Vec<(String, String
                 break;
             };
             rest = &rest[idx..];
-            let href = rest
+            let Some(gt) = rest.find('>') else {
+                break;
+            };
+            let open_tag = &rest[..gt];
+            let href = open_tag
                 .find("href=\"")
                 .and_then(|h| {
-                    let s = &rest[h + 6..];
+                    let s = &open_tag[h + 6..];
                     let end = s.find('"')?;
                     Some(s[..end].to_string())
                 })
                 .unwrap_or_default();
-            let title = rest
-                .find('>')
-                .and_then(|gt| {
-                    let s = &rest[gt + 1..];
-                    let end = s.find("</a>")?;
-                    Some(strip_html_tags(&s[..end], 180))
-                })
+            let after_gt = &rest[gt + 1..];
+            let title = after_gt
+                .find("</a>")
+                .map(|end| strip_html_tags(&after_gt[..end], 180))
                 .unwrap_or_default();
-            rest = &rest[marker.len()..];
+            rest = after_gt;
             if !title.is_empty() && !href.is_empty() {
                 out.push((title, href));
             }
@@ -1061,6 +1069,11 @@ mod tests {
         assert!(validate_public_http_url("http://169.254.169.254/latest/meta-data/").is_err());
         assert!(validate_public_http_url("http://10.0.0.5/internal").is_err());
         assert!(validate_public_http_url("https://user:pass@example.com/").is_err());
+        assert!(validate_public_http_url("http://[::1]:8080/admin").is_err());
+        assert!(validate_public_http_url("http://[::ffff:127.0.0.1]/admin").is_err());
+        assert!(validate_public_http_url("http://[::ffff:169.254.169.254]/meta").is_err());
+        assert!(validate_public_http_url("http://[fe80::1]/").is_err());
+        assert!(validate_public_http_url("http://[fc00::1]/").is_err());
     }
 
     #[test]

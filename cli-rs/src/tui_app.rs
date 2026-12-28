@@ -651,6 +651,13 @@ mod tests {
         st.handle_key(KeyEvent::from(KeyCode::Char('?')), &tx, &abort);
         assert_eq!(st.modal, OverlayModal::None);
 
+        // Typing '?' in an empty composer inserts '?' instead of opening help (use /help)
+        st.input.clear();
+        st.show_keybindings = false;
+        st.handle_key(KeyEvent::from(KeyCode::Char('?')), &tx, &abort);
+        assert!(!st.show_keybindings);
+        assert_eq!(st.input, "?");
+
         let _ = std::fs::remove_dir_all(&ws);
     }
 }
