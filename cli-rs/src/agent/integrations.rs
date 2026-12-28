@@ -447,15 +447,41 @@ pub async fn web_fetch(url: &str, max_bytes: usize) -> Result<String, String> {
     if !are_web_tools_enabled() {
         return Err("web_fetch is disabled via CHAMP_DISABLE_WEB_TOOLS".into());
     }
-    let parsed = validate_public_http_url(url)?;
+    let mut current = validate_public_http_url(url)?;
     let cap = max_bytes.clamp(1_024, 131_072);
     let client = http_client()?;
-    let resp = client
-        .get(parsed.clone())
-        .header("User-Agent", "Champ-CLI/1.0")
-        .send()
-        .await
-        .map_err(|e| format!("web_fetch request failed: {e}"))?;
+    let mut resp = None;
+    for _ in 0..=5 {
+        let r = client
+            .get(current.clone())
+            .header("User-Agent", "Champ-CLI/1.0")
+            .send()
+            .await
+            .map_err(|e| format!("web_fetch request failed: {e}"))?;
+        if matches!(
+            r.status().as_u16(),
+            301 | 302 | 303 | 307 | 308
+        ) {
+            let Some(loc) = r
+                .headers()
+                .get(reqwest::header::LOCATION)
+                .and_then(|v| v.to_str().ok())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            else {
+                return Err(format!("web_fetch HTTP {} without Location header", r.status()));
+            };
+            let next_url = current
+                .join(loc)
+                .map_err(|_| format!("web_fetch invalid redirect Location: {loc}"))?;
+            current = validate_public_http_url(next_url.as_str())?;
+            continue;
+        }
+        resp = Some(r);
+        break;
+    }
+    let resp = resp.ok_or_else(|| "web_fetch exceeded maximum redirects (5)".to_string())?;
+    let parsed = current;
     if !resp.status().is_success() {
         return Err(format!("web_fetch HTTP {}", resp.status()));
     }
