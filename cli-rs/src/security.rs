@@ -233,7 +233,7 @@ pub fn apply_safe_subprocess_env_tokio(cmd: &mut tokio::process::Command) {
 
 pub fn random_hex(num_bytes: usize) -> String {
     let mut buf = vec![0u8; num_bytes];
-    if getrandom::getrandom(&mut buf).is_ok() {
+    if getrandom::fill(&mut buf).is_ok() {
         return buf.iter().map(|b| format!("{b:02x}")).collect();
     }
     // Unreachable on modern Linux/macOS/Windows; avoid panicking.

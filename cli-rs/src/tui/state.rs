@@ -912,6 +912,7 @@ struct TuiSessionDiscoveryState {
     generation: u64,
     pending: bool,
     sessions: Vec<SessionRow>,
+    stale_count: usize,
     report: Option<String>,
 }
 
@@ -944,6 +945,17 @@ impl TuiSessionDiscoveryState {
         if generation != self.generation || !self.pending {
             return false;
         }
+        let now_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis() as i64)
+            .unwrap_or(0);
+        self.stale_count = discovery
+            .sessions
+            .iter()
+            .filter(|s| {
+                crate::session::is_session_stale(s, now_ms, crate::session::STALE_SESSION_AGE_MS)
+            })
+            .count();
         self.sessions = discovery
             .sessions
             .into_iter()
@@ -1607,6 +1619,7 @@ pub struct TuiState {
     pub copy_toast: Option<(String, usize)>,
     pub toasts: super::components::toast::ToastQueue,
     pub modal_transition: super::animations::TransitionState,
+    pub stale_session_notice_shown: bool,
 }
 
 impl TuiState {
@@ -1794,22 +1807,14 @@ impl TuiState {
             copy_toast: None,
             toasts: super::components::toast::ToastQueue::default(),
             modal_transition: super::animations::TransitionState::completed(),
+            stale_session_notice_shown: false,
         };
         for tool in crate::allowlist::load_tools(workspace) {
             s.persistent_allowed_tools.insert(tool);
         }
         if ctx.messages.len() > 1 {
             s.transcript = transcript_items_from_messages(&ctx.messages);
-            for item in &s.transcript {
-                if item.kind == TranscriptKind::User {
-                    let trimmed = item.text.trim();
-                    if !trimmed.is_empty()
-                        && s.prompt_history.last().map(|p| p.as_str()) != Some(trimmed)
-                    {
-                        s.prompt_history.push(trimmed.to_string());
-                    }
-                }
-            }
+            s.rebuild_prompt_history();
             if let Some(sid) = ctx.session_id.as_deref() {
                 s.push_item(TranscriptKind::System, format!("Loaded session '{sid}'."));
             }
@@ -2184,6 +2189,16 @@ impl TuiState {
                 format!("Session discovery: {report}"),
             );
         }
+        if !self.stale_session_notice_shown && self.session_discovery_state.stale_count > 0 {
+            let stale_count = self.session_discovery_state.stale_count;
+            self.stale_session_notice_shown = true;
+            let msg = format!(
+                "{stale_count} session(s) unused for over 7 days — open /sessions to review or clear them."
+            );
+            self.push_item(TranscriptKind::System, msg.clone());
+            self.toasts
+                .push(super::components::toast::ToastLevel::Warning, msg, 40);
+        }
     }
 
     pub fn refresh_endpoints(&mut self) {
@@ -2266,8 +2281,26 @@ impl TuiState {
             .collect();
     }
 
+    pub fn rebuild_prompt_history(&mut self) {
+        self.prompt_history.clear();
+        self.history_index = None;
+        self.history_draft.clear();
+        for item in &self.transcript {
+            if item.kind == TranscriptKind::User {
+                let trimmed = item.text.trim();
+                if !trimmed.is_empty()
+                    && self.prompt_history.last().map(|p| p.as_str()) != Some(trimmed)
+                {
+                    self.prompt_history.push(trimmed.to_string());
+                }
+            }
+        }
+    }
+
     pub fn clear_conversation(&mut self) {
         self.transcript.clear();
+        self.history_index = None;
+        self.history_draft.clear();
         self.invalidate_transcript_layout();
         self.streaming_buf.clear();
         self.reasoning_buf.clear();
@@ -2975,6 +3008,7 @@ impl TuiState {
             WorkerEvent::SessionLoaded { session_id, items } => {
                 self.clear_conversation();
                 self.transcript.extend(items);
+                self.rebuild_prompt_history();
                 self.push_item(
                     TranscriptKind::System,
                     format!("Loaded session '{session_id}'."),
@@ -2987,6 +3021,7 @@ impl TuiState {
             } => {
                 self.clear_conversation();
                 self.transcript.extend(items);
+                self.rebuild_prompt_history();
                 let msg = if restored_files.is_empty() {
                     "Rewound conversation turn cleanly.".to_string()
                 } else {
@@ -2997,6 +3032,7 @@ impl TuiState {
             }
             WorkerEvent::ConversationCleared => {
                 self.clear_conversation();
+                self.rebuild_prompt_history();
                 self.push_item(TranscriptKind::System, "Cleared conversation history.");
             }
             WorkerEvent::Info(msg) => {

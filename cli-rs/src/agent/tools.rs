@@ -2087,6 +2087,7 @@ pub fn is_ignored_dir_name(name: &str) -> bool {
     matches!(
         name,
         ".git"
+            | ".champ"
             | "node_modules"
             | "target"
             | ".next"

@@ -31,7 +31,7 @@ jobs:
             bin: champ.exe
 
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
@@ -62,7 +62,7 @@ jobs:
         run: ./cli-rs/target/${{ matrix.target }}/release/champ --version
 
       - name: Upload release artifacts
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: champ-${{ matrix.target }}
           path: release-artifacts/*
