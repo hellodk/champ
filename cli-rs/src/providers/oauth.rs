@@ -36,7 +36,7 @@ impl OAuthTokenSet {
 /// Generate a high-entropy RFC 7636 PKCE verifier and S256 challenge using OS CSPRNG.
 pub fn generate_pkce_pair() -> ChampResult<PkcePair> {
     let mut raw = [0u8; 32];
-    getrandom::getrandom(&mut raw)
+    getrandom::fill(&mut raw)
         .map_err(|e| ChampError::internal(format!("CSPRNG failed for PKCE verifier: {e}")))?;
     let verifier = base64url_no_pad(&raw);
     let digest = Sha256::digest(verifier.as_bytes());
@@ -51,7 +51,7 @@ pub fn generate_pkce_pair() -> ChampResult<PkcePair> {
 /// Generate a random CSRF `state` token for OAuth authorization redirects.
 pub fn generate_oauth_state() -> ChampResult<String> {
     let mut raw = [0u8; 24];
-    getrandom::getrandom(&mut raw)
+    getrandom::fill(&mut raw)
         .map_err(|e| ChampError::internal(format!("CSPRNG failed for OAuth state: {e}")))?;
     Ok(base64url_no_pad(&raw))
 }
