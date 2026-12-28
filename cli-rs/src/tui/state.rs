@@ -653,6 +653,7 @@ pub enum EndpointModalMode {
         filter: String,
         searching: bool,
         edit_mode: EndpointModelEditMode,
+        notice: Option<String>,
         error: Option<String>,
     },
     ConfirmDelete {

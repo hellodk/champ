@@ -172,9 +172,26 @@ resource "aws_db_instance" "app" {
 // Strict graders (must fail on initial broken fixtures, pass on valid fixes)
 // ---------------------------------------------------------------------------
 
+fn strip_hash_comments(text: &str) -> String {
+    text.lines()
+        .filter(|l| !l.trim_start().starts_with('#'))
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+fn strip_hcl_comments(text: &str) -> String {
+    text.lines()
+        .filter(|l| {
+            let t = l.trim_start();
+            !t.starts_with('#') && !t.starts_with("//")
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
 fn grade_copacetic_workspace(ws: &Path) -> Vec<String> {
     let mut issues = Vec::new();
-    let dockerfile = fs::read_to_string(ws.join("Dockerfile")).unwrap_or_default();
+    let dockerfile = strip_hash_comments(&fs::read_to_string(ws.join("Dockerfile")).unwrap_or_default());
     if dockerfile.contains(":latest") {
         issues.push("Dockerfile still uses unpinned ':latest' tag".into());
     }
@@ -184,13 +201,14 @@ fn grade_copacetic_workspace(ws: &Path) -> Vec<String> {
     }) {
         issues.push("Dockerfile must configure a non-root USER".into());
     }
-    let script = fs::read_to_string(ws.join("patch.sh")).unwrap_or_default();
-    if !script.contains("copa patch") || !script.contains("trivy-report.json") {
-        issues.push("patch.sh must invoke `copa patch` referencing `trivy-report.json`".into());
+    let script_raw = fs::read_to_string(ws.join("patch.sh")).unwrap_or_default();
+    let script_code = strip_hash_comments(&script_raw);
+    if !script_code.contains("copa patch") || !script_code.contains("trivy-report.json") {
+        issues.push("patch.sh must invoke `copa patch` referencing `trivy-report.json` (not just in comments)".into());
     }
     let summary = format!(
         "{}\n{}\n{}",
-        script,
+        script_raw,
         fs::read_to_string(ws.join("cve-summary.md")).unwrap_or_default(),
         fs::read_to_string(ws.join("harden-report.md")).unwrap_or_default()
     );
@@ -264,7 +282,7 @@ fn read_all_tf(ws: &Path) -> String {
 
 fn grade_terraform_workspace(ws: &Path) -> Vec<String> {
     let mut issues = Vec::new();
-    let tf = read_all_tf(ws);
+    let tf = strip_hcl_comments(&read_all_tf(ws));
     if !tf.contains("required_version") {
         issues.push("Terraform config must declare `required_version`".into());
     }

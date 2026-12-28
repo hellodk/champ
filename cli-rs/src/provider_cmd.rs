@@ -3168,6 +3168,7 @@ pub fn update_model_context_window_in_endpoint(
             .unwrap_or_else(|| serde_json::Map::from_iter([("id".into(), json!(target))]));
         match parsed {
             Some(n) => {
+                next.remove("context_window");
                 next.insert("contextWindow".into(), json!(n));
             }
             None => {
@@ -3703,12 +3704,20 @@ mod tests {
                 .is_err()
         );
 
-        // Context window metadata can be set, validated, and cleared.
+        // Context window metadata can be set, validated, and cleared, and removes stale snake_case key.
+        {
+            let mut raw = read_providers_document().unwrap();
+            raw["endpoints"][0]["models"][0]["context_window"] = json!(16384);
+            write_providers_document(&raw).unwrap();
+        }
         assert_eq!(
             update_model_context_window_in_endpoint("ep_local", "qwen2.5-coder:7b", "32768")
                 .unwrap(),
             Some(32768)
         );
+        let doc_ctx = read_providers_document().unwrap();
+        assert!(doc_ctx["endpoints"][0]["models"][0].get("context_window").is_none());
+        assert_eq!(doc_ctx["endpoints"][0]["models"][0]["contextWindow"], 32768);
         assert_eq!(
             list_endpoint_models("ep_local").unwrap()[0].context_window,
             Some(32768)
