@@ -5,7 +5,11 @@ use regex::{Regex, RegexBuilder};
 use serde_json::{json, Value};
 use walkdir::WalkDir;
 
-use super::integrations::{confluence_search, jira_search};
+use super::integrations::{
+    confluence_search, jenkins_build_status, jenkins_console_log, jira_add_comment,
+    jira_create_issue, jira_search, jira_update_issue, quay_get_security_report, recall_note,
+    save_note, summarize_trivy_json, web_fetch, web_search,
+};
 use super::jobs::{build_shell_command, JobManager};
 use super::sandbox::{check_command, SandboxCheck};
 use crate::hooks::{run_tool_hooks, HookEvent};
@@ -30,6 +34,13 @@ pub fn is_read_only_tool(name: &str) -> bool {
             | "fetch_rules"
             | "jira_search"
             | "confluence_search"
+            | "web_search"
+            | "web_fetch"
+            | "trivy_summarize"
+            | "quay_get_security_report"
+            | "jenkins_build_status"
+            | "jenkins_console_log"
+            | "recall_note"
             | "git_status"
             | "git_diff"
             | "git_log"
@@ -330,6 +341,94 @@ pub fn tool_specs(read_only: bool, mcp: Option<&crate::mcp_client::McpHub>) -> V
             }),
         ),
     ];
+    if super::integrations::are_web_tools_enabled() {
+        tools.push(tool(
+            "web_search",
+            "Search the public web for up-to-date information (runs outside shell sandbox; uses Brave API if BRAVE_API_KEY is set, otherwise DuckDuckGo HTML)",
+            json!({
+                "type": "object",
+                "properties": {
+                    "query": { "type": "string" },
+                    "count": { "type": "integer" }
+                },
+                "required": ["query"]
+            }),
+        ));
+        tools.push(tool(
+            "web_fetch",
+            "Fetch a public http(s) URL outside the shell sandbox (SSRF-guarded, stripped text preview)",
+            json!({
+                "type": "object",
+                "properties": {
+                    "url": { "type": "string" },
+                    "max_bytes": { "type": "integer" }
+                },
+                "required": ["url"]
+            }),
+        ));
+    }
+    tools.push(tool(
+        "trivy_summarize",
+        "Summarize a Trivy JSON report in the workspace, grouping fixable CVEs by severity",
+        json!({
+            "type": "object",
+            "properties": {
+                "path": { "type": "string" },
+                "min_severity": { "type": "string" }
+            },
+            "required": ["path"]
+        }),
+    ));
+    tools.push(tool(
+        "quay_get_security_report",
+        "Query Quay's security API for a repository manifest digest and list fixable CVEs",
+        json!({
+            "type": "object",
+            "properties": {
+                "repository": { "type": "string" },
+                "digest": { "type": "string" },
+                "min_severity": { "type": "string" }
+            },
+            "required": ["repository", "digest"]
+        }),
+    ));
+    tools.push(tool(
+        "recall_note",
+        "Search saved runbook/org-standard notes in .champ/notes.json",
+        json!({
+            "type": "object",
+            "properties": {
+                "query": { "type": "string" }
+            }
+        }),
+    ));
+    if super::integrations::is_jenkins_configured() {
+        tools.push(tool(
+            "jenkins_build_status",
+            "Get build status for a Jenkins job (requires JENKINS_URL)",
+            json!({
+                "type": "object",
+                "properties": {
+                    "job": { "type": "string" },
+                    "build": { "type": "string" }
+                },
+                "required": ["job"]
+            }),
+        ));
+        tools.push(tool(
+            "jenkins_console_log",
+            "Read bounded tail of a Jenkins build console log (requires JENKINS_URL)",
+            json!({
+                "type": "object",
+                "properties": {
+                    "job": { "type": "string" },
+                    "build": { "type": "string" },
+                    "tail_lines": { "type": "integer" }
+                },
+                "required": ["job"]
+            }),
+        ));
+    }
     if super::integrations::is_jira_configured() {
         tools.push(tool(
             "jira_search",
@@ -359,6 +458,60 @@ pub fn tool_specs(read_only: bool, mcp: Option<&crate::mcp_client::McpHub>) -> V
         ));
     }
     if !read_only {
+        tools.push(tool(
+            "save_note",
+            "Persist a runbook note or team standard in .champ/notes.json across sessions",
+            json!({
+                "type": "object",
+                "properties": {
+                    "key": { "type": "string" },
+                    "content": { "type": "string" },
+                    "tags": { "type": "array", "items": { "type": "string" } }
+                },
+                "required": ["key", "content"]
+            }),
+        ));
+        if super::integrations::is_jira_configured() {
+            tools.push(tool(
+                "jira_create_issue",
+                "Create a Jira issue (requires JIRA_* env vars)",
+                json!({
+                    "type": "object",
+                    "properties": {
+                        "project_key": { "type": "string" },
+                        "summary": { "type": "string" },
+                        "description": { "type": "string" },
+                        "issue_type": { "type": "string" }
+                    },
+                    "required": ["project_key", "summary"]
+                }),
+            ));
+            tools.push(tool(
+                "jira_update_issue",
+                "Update summary or description of a Jira issue",
+                json!({
+                    "type": "object",
+                    "properties": {
+                        "issue_key": { "type": "string" },
+                        "summary": { "type": "string" },
+                        "description": { "type": "string" }
+                    },
+                    "required": ["issue_key"]
+                }),
+            ));
+            tools.push(tool(
+                "jira_add_comment",
+                "Add a comment to a Jira issue",
+                json!({
+                    "type": "object",
+                    "properties": {
+                        "issue_key": { "type": "string" },
+                        "body": { "type": "string" }
+                    },
+                    "required": ["issue_key", "body"]
+                }),
+            ));
+        }
         tools.push(tool(
             "write_file",
             "Create or overwrite a text file in the workspace",
@@ -1526,6 +1679,94 @@ pub(super) async fn execute_inner_with_context(
             let cql = arg_str(args, "cql")?;
             let limit = args.get("limit").and_then(|v| v.as_u64()).unwrap_or(10) as u32;
             confluence_search(&cql, limit).await
+        }
+        "web_search" => {
+            let query = arg_str(args, "query")?;
+            let count = args.get("count").and_then(|v| v.as_u64()).unwrap_or(5) as u32;
+            web_search(&query, count).await
+        }
+        "web_fetch" => {
+            let url = arg_str(args, "url")?;
+            let max_bytes = args
+                .get("max_bytes")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(16_384) as usize;
+            web_fetch(&url, max_bytes).await
+        }
+        "trivy_summarize" => {
+            let rel = arg_str(args, "path")?;
+            let min_sev = args
+                .get("min_severity")
+                .and_then(|v| v.as_str())
+                .unwrap_or("LOW");
+            let contained = super::contained_fs::ContainedPath::open_read(workspace, &rel)?;
+            let raw = contained.read_to_string()?;
+            summarize_trivy_json(&raw, min_sev)
+        }
+        "quay_get_security_report" => {
+            let repo = arg_str(args, "repository")?;
+            let digest = arg_str(args, "digest")?;
+            let min_sev = args
+                .get("min_severity")
+                .and_then(|v| v.as_str())
+                .unwrap_or("LOW");
+            quay_get_security_report(&repo, &digest, min_sev).await
+        }
+        "jenkins_build_status" => {
+            let job = arg_str(args, "job")?;
+            let build = args.get("build").and_then(|v| v.as_str()).unwrap_or("");
+            jenkins_build_status(&job, build).await
+        }
+        "jenkins_console_log" => {
+            let job = arg_str(args, "job")?;
+            let build = args.get("build").and_then(|v| v.as_str()).unwrap_or("");
+            let tail = args
+                .get("tail_lines")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(100) as usize;
+            jenkins_console_log(&job, build, tail).await
+        }
+        "jira_create_issue" => {
+            let project_key = arg_str(args, "project_key")?;
+            let summary = arg_str(args, "summary")?;
+            let description = args
+                .get("description")
+                .and_then(|v| v.as_str())
+                .unwrap_or("");
+            let issue_type = args
+                .get("issue_type")
+                .and_then(|v| v.as_str())
+                .unwrap_or("Task");
+            jira_create_issue(&project_key, &summary, description, issue_type).await
+        }
+        "jira_update_issue" => {
+            let issue_key = arg_str(args, "issue_key")?;
+            let summary = args.get("summary").and_then(|v| v.as_str());
+            let description = args.get("description").and_then(|v| v.as_str());
+            jira_update_issue(&issue_key, summary, description).await
+        }
+        "jira_add_comment" => {
+            let issue_key = arg_str(args, "issue_key")?;
+            let body = arg_str(args, "body")?;
+            jira_add_comment(&issue_key, &body).await
+        }
+        "save_note" => {
+            let key = arg_str(args, "key")?;
+            let content = arg_str(args, "content")?;
+            let tags: Vec<String> = args
+                .get("tags")
+                .and_then(|v| v.as_array())
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|x| x.as_str().map(str::to_string))
+                        .collect()
+                })
+                .unwrap_or_default();
+            save_note(workspace, &key, &content, &tags)
+        }
+        "recall_note" => {
+            let query = args.get("query").and_then(|v| v.as_str()).unwrap_or("");
+            recall_note(workspace, query)
         }
         "write_file" => {
             let rel = arg_str(args, "path")?;
