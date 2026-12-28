@@ -95,10 +95,31 @@ CHAMP_LOG_LEVEL=debug champ   # enable verbose logging (error|warn|info|debug)
 CHAMP_VERIFY_AFTER_EDIT=1 champ  # opt-in automatic post-edit check (cargo/npm/pytest or custom cmd)
 ```
 
-In the TUI:
+In the TUI (press `Ctrl+P` to open the Action Palette — the primary navigation path):
+- **Manage Models** (directly in `Ctrl+P`, inside `/model`, or `/endpoints` → `m`) opens the endpoint model catalogue with:
+  - `/` search/filter by model ID or capability tag
+  - `a` add model ID (with non-blocking endpoint verification check)
+  - `e` / `Enter` rename model ID (updates active task assignments)
+  - `c` edit comma-separated capability metadata tags (e.g. `chat, tools, vision`)
+  - `w` edit or clear `contextWindow` metadata (tokens, e.g. `32768`)
+  - `v` verify the selected model against endpoint discovery
+  - `s` set active model
+  - `d` / `Delete` remove model (guards against removing the currently active model)
+- `/endpoints` opens the endpoint management modal (edit, toggle, manage models, clear credential, delete).
 - `/logs` opens the diagnostic log viewer.
 - `/queue` inspects queued prompts submitted while a turn is busy; `/queue clear` clears them.
-- `/endpoints` opens the endpoint management modal (edit, toggle, clear credential, delete).
+
+CLI model selection & catalogue commands:
+
+```bash
+champ models [refresh] [--endpoint <id>] [--details]
+champ model use <endpoint-id>/<model-id> [--workspace]
+champ model assign <task> <endpoint-id>/<model-id>
+champ model smart [--preference <p>]
+champ model scope <endpoint|pool|global> [id]
+champ model pool add <name> <id,id,...>
+champ model failover <on|off> [--max-attempts <n>]
+```
 
 **`champ index --clear`**, **`--rebuild`**, and **`--watch`** are native (no Node). Use them after `champ setup` points the **embedding** task at a model such as `nomic-embed-text` on Ollama.
 

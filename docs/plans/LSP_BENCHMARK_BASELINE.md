@@ -21,3 +21,18 @@ Synthetic Rust workspaces with nested `src/mod_N/file_M.rs` modules (50 files pe
 
 - Discovery scales linearly (~16 µs/file in unoptimized debug builds).
 - No premature caching or extra concurrency is warranted for filesystem discovery itself; future optimization focus should stay on real language-server cold-start and `didOpen` sync batching when measured against real `rust-analyzer` / `typescript-language-server` / `pyright` processes.
+
+## Real-Server Benchmark Harness (`cli-rs/tests/lsp_real_bench.rs`)
+
+An opt-in benchmark harness measures real language-server cold-start + first diagnostics, `definition` latency, `references` latency, Linux `/proc` RSS memory, and cancellation latency on a representative workspace:
+
+```sh
+cargo test --manifest-path cli-rs/Cargo.toml --test lsp_real_bench \
+  -- --ignored --nocapture --test-threads=1
+```
+
+**Current host status (2026-12-28):** real-server measurements have **not** been recorded in this environment because `rust-analyzer` resolves only to the rustup proxy stub (`Unknown binary 'rust-analyzer' in official toolchain 'stable-x86_64-unknown-linux-gnu'`), and `typescript-language-server` / `pyright` / `pylsp` are not installed. Install a real server binary (e.g., `rustup component add rust-analyzer`) and run the command above to populate baseline rows below:
+
+| Server | Workspace | First diagnostics | Definition | References | RSS | Cancel latency |
+|--------|-----------|-------------------|------------|------------|-----|----------------|
+| `rust-analyzer` | Representative Rust crate | _pending_ | _pending_ | _pending_ | _pending_ | _pending_ |

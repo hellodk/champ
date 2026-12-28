@@ -225,14 +225,14 @@ describe("release automation", () => {
     expect(rustSection).toContain("Swatinem/rust-cache@v2");
   });
 
-  it("builds both macOS targets on a single macos-latest runner", () => {
+  it("builds both macOS targets on a single macos-15-intel runner", () => {
     const rustStart = workflow.indexOf("\n  rust-binaries:");
     const publishStart = workflow.indexOf("\n  publish:");
     expect(rustStart).toBeGreaterThan(-1);
     expect(publishStart).toBeGreaterThan(rustStart);
     const rustSection = workflow.slice(rustStart, publishStart);
     const macosRunnerMatches =
-      rustSection.match(/runner:\s*macos-latest/g) ?? [];
+      rustSection.match(/runner:\s*macos-15-intel/g) ?? [];
     expect(macosRunnerMatches).toHaveLength(1);
     expect(rustSection).toContain("aarch64-apple-darwin");
     expect(rustSection).toContain("x86_64-apple-darwin");

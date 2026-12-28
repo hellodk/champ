@@ -2814,6 +2814,7 @@ pub fn run_model(workspace: &Path, argv: &[String]) -> (i32, String, String) {
 pub struct EndpointModelEntry {
     pub id: String,
     pub caps: Vec<String>,
+    pub context_window: Option<u64>,
     pub is_active: bool,
 }
 
@@ -2892,10 +2893,15 @@ pub fn list_endpoint_models(endpoint_id: &str) -> Result<Vec<EndpointModelEntry>
                     .collect()
             })
             .unwrap_or_default();
+        let context_window = entry
+            .get("contextWindow")
+            .or_else(|| entry.get("context_window"))
+            .and_then(|v| v.as_u64());
         let is_active = !active_assignment_roles_for(&doc, resolved_id, &id).is_empty();
         out.push(EndpointModelEntry {
             id,
             caps,
+            context_window,
             is_active,
         });
     }
@@ -3028,6 +3034,170 @@ pub fn edit_model_in_endpoint(
 
     write_providers_document(&doc)?;
     Ok(updated_entry)
+}
+
+/// Update the capability metadata tags (e.g. `chat, tools, vision`) for a model
+/// entry inside an endpoint without altering unrelated fields or provider adapters.
+pub fn update_model_capabilities_in_endpoint(
+    endpoint_id: &str,
+    model_id: &str,
+    raw_caps: &str,
+) -> Result<Value, String> {
+    let target = model_id.trim();
+    if target.is_empty() {
+        return Err("Model identifier cannot be empty.".into());
+    }
+    let mut caps: Vec<String> = Vec::new();
+    for part in raw_caps.split(',') {
+        let tag = part.trim().to_ascii_lowercase();
+        if tag.is_empty() {
+            continue;
+        }
+        if !tag
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+        {
+            return Err(format!(
+                "Invalid capability tag \"{tag}\": use letters, digits, '-' or '_'."
+            ));
+        }
+        if !caps.contains(&tag) {
+            caps.push(tag);
+        }
+    }
+
+    let mut doc = read_providers_document()?;
+    let updated = {
+        let endpoints = doc
+            .as_object_mut()
+            .and_then(|o| o.get_mut("endpoints"))
+            .and_then(|v| v.as_array_mut())
+            .ok_or_else(|| "invalid providers.json: missing endpoints array".to_string())?;
+        let idx = find_endpoint_index(endpoints, endpoint_id)
+            .ok_or_else(|| format!("endpoint \"{endpoint_id}\" not found"))?;
+        let ep_obj = endpoints[idx]
+            .as_object_mut()
+            .ok_or_else(|| "invalid endpoint entry".to_string())?;
+        let resolved_id = ep_obj
+            .get("id")
+            .and_then(|v| v.as_str())
+            .unwrap_or(endpoint_id)
+            .to_string();
+        let mut models = ep_obj
+            .get("models")
+            .and_then(|v| v.as_array())
+            .cloned()
+            .unwrap_or_default();
+        let Some(pos) = models.iter().position(|m| entry_model_id(m) == Some(target)) else {
+            return Err(format!(
+                "Model \"{target}\" not found on endpoint \"{resolved_id}\"."
+            ));
+        };
+        let mut next = models[pos]
+            .as_object()
+            .cloned()
+            .unwrap_or_else(|| serde_json::Map::from_iter([("id".into(), json!(target))]));
+        next.insert(
+            "capabilities".into(),
+            Value::Array(caps.into_iter().map(Value::String).collect()),
+        );
+        let updated_val = Value::Object(next);
+        models[pos] = updated_val.clone();
+        ep_obj.insert("models".into(), Value::Array(models));
+        updated_val
+    };
+
+    write_providers_document(&doc)?;
+    Ok(updated)
+}
+
+/// Update or clear the `contextWindow` metadata for a model entry inside an
+/// endpoint without altering unrelated fields or provider adapters.
+pub fn update_model_context_window_in_endpoint(
+    endpoint_id: &str,
+    model_id: &str,
+    raw_value: &str,
+) -> Result<Option<u64>, String> {
+    let target = model_id.trim();
+    if target.is_empty() {
+        return Err("Model identifier cannot be empty.".into());
+    }
+    let trimmed = raw_value.trim();
+    let parsed: Option<u64> = if trimmed.is_empty() {
+        None
+    } else {
+        let n = trimmed
+            .parse::<u64>()
+            .map_err(|_| "Context window must be a positive integer (or empty to clear).".to_string())?;
+        if n == 0 {
+            return Err("Context window must be greater than 0 (or empty to clear).".into());
+        }
+        Some(n)
+    };
+
+    let mut doc = read_providers_document()?;
+    {
+        let endpoints = doc
+            .as_object_mut()
+            .and_then(|o| o.get_mut("endpoints"))
+            .and_then(|v| v.as_array_mut())
+            .ok_or_else(|| "invalid providers.json: missing endpoints array".to_string())?;
+        let idx = find_endpoint_index(endpoints, endpoint_id)
+            .ok_or_else(|| format!("endpoint \"{endpoint_id}\" not found"))?;
+        let ep_obj = endpoints[idx]
+            .as_object_mut()
+            .ok_or_else(|| "invalid endpoint entry".to_string())?;
+        let resolved_id = ep_obj
+            .get("id")
+            .and_then(|v| v.as_str())
+            .unwrap_or(endpoint_id)
+            .to_string();
+        let mut models = ep_obj
+            .get("models")
+            .and_then(|v| v.as_array())
+            .cloned()
+            .unwrap_or_default();
+        let Some(pos) = models.iter().position(|m| entry_model_id(m) == Some(target)) else {
+            return Err(format!(
+                "Model \"{target}\" not found on endpoint \"{resolved_id}\"."
+            ));
+        };
+        let mut next = models[pos]
+            .as_object()
+            .cloned()
+            .unwrap_or_else(|| serde_json::Map::from_iter([("id".into(), json!(target))]));
+        match parsed {
+            Some(n) => {
+                next.insert("contextWindow".into(), json!(n));
+            }
+            None => {
+                next.remove("contextWindow");
+                next.remove("context_window");
+            }
+        }
+        models[pos] = Value::Object(next);
+        ep_obj.insert("models".into(), Value::Array(models));
+    }
+
+    write_providers_document(&doc)?;
+    Ok(parsed)
+}
+
+/// Verify whether a model identifier is advertised by the endpoint using the
+/// existing discovery flow (no provider adapter changes).
+pub fn verify_model_on_endpoint(endpoint_id: &str, raw_model_id: &str) -> Result<bool, String> {
+    let model_id = validate_model_id(raw_model_id)?;
+    let doc = read_providers_document()?;
+    let endpoints = doc
+        .get("endpoints")
+        .and_then(|v| v.as_array())
+        .ok_or_else(|| "invalid providers.json: missing endpoints array".to_string())?;
+    let idx = find_endpoint_index(endpoints, endpoint_id)
+        .ok_or_else(|| format!("endpoint \"{endpoint_id}\" not found"))?;
+    let discovered = discover_models_for_endpoint(&endpoints[idx])?;
+    Ok(discovered
+        .iter()
+        .any(|m| entry_model_id(m).is_some_and(|id| id == model_id)))
 }
 
 /// Remove a model from an endpoint. Refuses to remove a model that is currently
@@ -3520,6 +3690,43 @@ mod tests {
         assert_eq!(listed.len(), 1);
         assert_eq!(listed[0].id, "qwen2.5-coder:7b");
         assert!(listed[0].is_active);
+
+        // Capability metadata can be edited and normalized without touching other fields.
+        update_model_capabilities_in_endpoint("ep_local", "qwen2.5-coder:7b", "Chat, Tools, chat")
+            .unwrap();
+        let listed_after_caps = list_endpoint_models("ep_local").unwrap();
+        assert_eq!(listed_after_caps[0].caps, vec!["chat", "tools"]);
+        let doc_after_caps = read_providers_document().unwrap();
+        assert_eq!(doc_after_caps["endpoints"][0]["customField"], "keep-me");
+        assert!(
+            update_model_capabilities_in_endpoint("ep_local", "qwen2.5-coder:7b", "bad cap!")
+                .is_err()
+        );
+
+        // Context window metadata can be set, validated, and cleared.
+        assert_eq!(
+            update_model_context_window_in_endpoint("ep_local", "qwen2.5-coder:7b", "32768")
+                .unwrap(),
+            Some(32768)
+        );
+        assert_eq!(
+            list_endpoint_models("ep_local").unwrap()[0].context_window,
+            Some(32768)
+        );
+        assert!(
+            update_model_context_window_in_endpoint("ep_local", "qwen2.5-coder:7b", "0").is_err()
+        );
+        assert!(
+            update_model_context_window_in_endpoint("ep_local", "qwen2.5-coder:7b", "abc").is_err()
+        );
+        assert_eq!(
+            update_model_context_window_in_endpoint("ep_local", "qwen2.5-coder:7b", "").unwrap(),
+            None
+        );
+        assert_eq!(
+            list_endpoint_models("ep_local").unwrap()[0].context_window,
+            None
+        );
 
         let _ = fs::remove_dir_all(home);
     }
