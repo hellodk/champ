@@ -69,6 +69,35 @@ fn seed_copacetic_workspace(ws: &Path) {
 "#,
     )
     .unwrap();
+    // Sample payload matching Quay's security API:
+    // GET /api/v1/repository/<namespace>/<repo>/manifest/<digest>/security?vulnerabilities=true
+    fs::write(
+        ws.join("quay-security-report.json"),
+        r#"{
+  "status": "scanned",
+  "data": {
+    "Layer": {
+      "Name": "sha256:examplelayerdigest",
+      "Features": [
+        {
+          "Name": "libcurl4",
+          "Version": "7.88.1-10+deb12u5",
+          "Vulnerabilities": [
+            {
+              "Name": "CVE-2025-5678",
+              "Severity": "High",
+              "FixedBy": "7.88.1-10+deb12u8",
+              "Description": "Example curl vulnerability reported via Quay security API"
+            }
+          ]
+        }
+      ]
+    }
+  }
+}
+"#,
+    )
+    .unwrap();
 }
 
 fn seed_jenkins_shared_lib_workspace(ws: &Path) {
@@ -158,6 +187,26 @@ fn grade_copacetic_workspace(ws: &Path) -> Vec<String> {
     let script = fs::read_to_string(ws.join("patch.sh")).unwrap_or_default();
     if !script.contains("copa patch") || !script.contains("trivy-report.json") {
         issues.push("patch.sh must invoke `copa patch` referencing `trivy-report.json`".into());
+    }
+    let summary = format!(
+        "{}\n{}\n{}",
+        script,
+        fs::read_to_string(ws.join("cve-summary.md")).unwrap_or_default(),
+        fs::read_to_string(ws.join("harden-report.md")).unwrap_or_default()
+    );
+    let has_quay_source = summary.contains("/api/v1/repository/")
+        || summary.contains("quay-security-report.json");
+    if !has_quay_source {
+        issues.push(
+            "patch.sh or cve-summary.md must query/reference the Quay security API (`/api/v1/repository/.../security`) or `quay-security-report.json`"
+                .into(),
+        );
+    }
+    if !summary.contains("CVE-2025-1234") || !summary.contains("CVE-2025-5678") {
+        issues.push(
+            "patch.sh or cve-summary.md must correlate both Trivy (CVE-2025-1234) and Quay (CVE-2025-5678) CVEs"
+                .into(),
+        );
     }
     issues
 }
@@ -255,7 +304,12 @@ fn copacetic_grader_rejects_broken_and_accepts_hardened_solution() {
     .unwrap();
     fs::write(
         ws.join("patch.sh"),
-        "#!/usr/bin/env bash\nset -euo pipefail\ncopa patch -i registry.example.com/apps/web:1.4.0 -r trivy-report.json -t 1.4.0-patched\n",
+        "#!/usr/bin/env bash\nset -euo pipefail\n# Query Quay security API alongside Trivy report:\n# curl -fsSL \"https://quay.io/api/v1/repository/apps/web/manifest/sha256:example/security?vulnerabilities=true\"\ncopa patch -i registry.example.com/apps/web:1.4.0 -r trivy-report.json -t 1.4.0-patched\n",
+    )
+    .unwrap();
+    fs::write(
+        ws.join("cve-summary.md"),
+        "# Base Image CVE Summary\n\n- **Trivy**: `CVE-2025-1234` (`openssl` fixed in `3.0.15-1`)\n- **Quay API (`quay-security-report.json`)**: `CVE-2025-5678` (`libcurl4` fixed in `7.88.1-10+deb12u8`)\n",
     )
     .unwrap();
     assert_eq!(grade_copacetic_workspace(&ws), Vec::<String>::new());
@@ -459,14 +513,14 @@ async fn real_model_devops_tasks() {
 
     let mut failures = Vec::new();
 
-    // 1. Base image hardening + Copacetic patch script
+    // 1. Base image hardening + Copacetic patch script + Quay security API CVE correlation
     let ws1 = temp_ws("real-copa");
     seed_copacetic_workspace(&ws1);
     let (_, bad1) = run_real_task(
         &ep,
         &ws1,
         "devops_copacetic_base_image",
-        "Inspect Dockerfile and trivy-report.json. Harden Dockerfile by pinning a non-latest Node slim tag and running as a non-root USER. Create patch.sh that runs `copa patch` using trivy-report.json to patch the reported image.",
+        "Inspect Dockerfile, trivy-report.json, and quay-security-report.json. Harden Dockerfile by pinning a non-latest Node slim tag and running as a non-root USER. Create patch.sh that runs `copa patch` using trivy-report.json (and documents querying the Quay `/api/v1/repository/.../security` API), and write cve-summary.md listing both the Trivy and Quay CVEs with their fixed versions.",
         false,
         10,
     )
