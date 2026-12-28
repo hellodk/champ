@@ -41,6 +41,10 @@ updates:
       interval: "weekly"
       day: "monday"
     open-pull-requests-limit: 5
+    ignore:
+      # rsa 0.9.x requires digest 0.10 / const-oid 0.9; sha2 0.11 pulls digest 0.11 / const-oid 0.10.
+      - dependency-name: "sha2"
+        versions: [">= 0.11.0"]
     groups:
       rust-minor-patch:
         update-types:
