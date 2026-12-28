@@ -1254,7 +1254,7 @@ pub fn index_status_label(workspace: &Path) -> String {
     if crate::index_cmd::read_index_manifest(&cache).is_some() {
         "index: ready".into()
     } else {
-        "index: none (run index --rebuild)".into()
+        "none (champ index)".into()
     }
 }
 
@@ -1964,6 +1964,11 @@ impl TuiState {
                 "/queue".into(),
                 "Inspect or clear queued prompts (/queue clear)".into(),
             ),
+            ("/providers".into(), "Alias for /endpoints".into()),
+            ("/integrations".into(), "Inspect configured integrations".into()),
+            ("/ssh".into(), "Show or manage remote SSH workspace".into()),
+            ("/kill-job".into(), "Stop a running background job".into()),
+            ("/allow-session".into(), "Allow a tool for this session".into()),
             ("/clear".into(), "Clear conversation".into()),
             ("/quit".into(), "Exit Champ".into()),
         ];
