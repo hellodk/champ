@@ -64,7 +64,7 @@ pub fn tool_family(name: &str) -> ToolFamily {
         "run_tests" => ToolFamily::Test,
         "git_status" | "git_diff" | "git_log" | "git" => ToolFamily::Git,
         "delegate_task" => ToolFamily::Delegate,
-        "web_search" | "fetch_url" | "browser" => ToolFamily::Web,
+        "web_search" | "web_fetch" | "fetch_url" | "browser" => ToolFamily::Web,
         _ if n.starts_with("mcp_") => ToolFamily::Mcp,
         _ if n.starts_with("lsp_") || n == "wait_for_diagnostics" => ToolFamily::Lsp,
         _ => ToolFamily::Other,
@@ -92,6 +92,7 @@ pub fn extract_target(name: &str, args_json: &str) -> Option<String> {
         ToolFamily::File => &["path", "directory", "file"],
         ToolFamily::Search => &["query", "pattern", "path"],
         ToolFamily::Shell => &["command"],
+        ToolFamily::Web => &["url", "query"],
         _ => &["path", "query", "command", "target"],
     };
     for k in key_list {
