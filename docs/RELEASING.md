@@ -64,15 +64,14 @@ commit that contains the version bump.
 
 Because `RELEASE_TOKEN` (a trusted PAT, not `GITHUB_TOKEN`) both pushes the
 `release/v<next>` branch and enables auto-merge on the version PR, merging the
-release PR reliably emits both a `master` `push` event and a `pull_request`
-(`closed`, `merged: true`) event, either of which triggers Stage 2 (`publish`).
-`workflow_dispatch` is available for manual recovery. Concurrency is split into
-separate groups (`release-version-master` for planning, `release-publish-master`
-for publishing, and unique per-run groups for non-release `pull_request` no-ops)
-so back-to-back merges refresh the open release PR without cancelling an
-in-flight publish. A release is skipped only once a non-draft GitHub release
-exists with every required asset, so incomplete/failed uploads self-heal on
-re-run.
+release PR reliably emits a `master` `push` event that triggers Stage 2
+(`publish`). There is no duplicate `pull_request` trigger; `workflow_dispatch`
+is available for manual recovery. Concurrency is split into separate groups
+(`release-version-master` for planning and `release-publish-master` for
+publishing) so back-to-back merges refresh the open release PR without
+cancelling an in-flight publish. A release is skipped only once a non-draft
+GitHub release exists with every required asset, so incomplete/failed uploads
+self-heal on re-run.
 
 To recover a missed publish, run the workflow manually from the Actions tab or:
 

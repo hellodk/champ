@@ -18,13 +18,9 @@ describe("release automation", () => {
     expect(workflow).toMatch(/on:\s*\n\s*push:\s*\n\s*branches: \[master\]/);
   });
 
-  it("publishes on PR merge and on manual dispatch, not only on push", () => {
-    expect(workflow).toMatch(/pull_request:\s*\n\s*types: \[closed\]/);
+  it("publishes on master chore(release) push and manual dispatch without duplicate pull_request trigger", () => {
+    expect(workflow).not.toMatch(/pull_request:\s*\n\s*types: \[closed\]/);
     expect(workflow).toMatch(/^\s*workflow_dispatch:[ \t]*$/m);
-    expect(workflow).toContain("github.event.pull_request.merged");
-    expect(workflow).toContain(
-      "startsWith(github.event.pull_request.title, 'chore(release):')",
-    );
     expect(workflow).toContain("github.event_name == 'workflow_dispatch'");
   });
 
@@ -33,7 +29,7 @@ describe("release automation", () => {
       /if: \$\{\{ github\.event_name == 'push' && !startsWith\(github\.event\.head_commit\.message, 'chore\(release\):'\) \}\}/,
     );
     expect(workflow).toContain(
-      "ref: ${{ github.event.inputs.ref || github.event.pull_request.merge_commit_sha || github.sha }}",
+      "ref: ${{ github.event.inputs.ref || github.sha }}",
     );
     expect(workflow).toContain("name: Plan next version");
     expect(workflow).toContain("name: Build and publish release");
@@ -52,7 +48,7 @@ describe("release automation", () => {
     expect(workflow).toContain("gh pr merge --auto --squash");
     expect(workflow).not.toContain("--json number --jq .number");
     expect(workflow).not.toContain("git push origin HEAD:master");
-    expect(workflow).toContain("release-noop-");
+    expect(workflow).not.toContain("release-noop-");
     expect(workflow).toContain("'release-version-master'");
     expect(workflow).toContain("'release-publish-master'");
     const concurrencyStart = workflow.indexOf("\nconcurrency:");
@@ -61,7 +57,7 @@ describe("release automation", () => {
     expect(jobsStart).toBeGreaterThan(concurrencyStart);
     const concurrencySection = workflow.slice(concurrencyStart, jobsStart);
     expect(concurrencySection).toContain(
-      "!(github.event.pull_request.merged && startsWith(github.event.pull_request.title, 'chore(release):'))",
+      "github.event_name == 'push' && !startsWith(github.event.head_commit.message, 'chore(release):')",
     );
   });
 
