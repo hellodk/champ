@@ -30,7 +30,7 @@ interface LedgerFile {
   entries: Record<string, BudgetTotals>;
 }
 
-const LOCK_TIMEOUT_MS = 2_000;
+const LOCK_TIMEOUT_MS = 10_000;
 const STALE_LOCK_MS = 5_000;
 const sleep = new Int32Array(new SharedArrayBuffer(4));
 

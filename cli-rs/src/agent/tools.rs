@@ -5,7 +5,7 @@ use regex::{Regex, RegexBuilder};
 use serde_json::{json, Value};
 use walkdir::WalkDir;
 
-use super::integrations::{confluence_search, jira_search};
+use super::integrations::{confluence_search, jira_search, web_fetch, web_search};
 use super::jobs::{build_shell_command, JobManager};
 use super::sandbox::{check_command, SandboxCheck};
 use crate::hooks::{run_tool_hooks, HookEvent};
@@ -30,6 +30,8 @@ pub fn is_read_only_tool(name: &str) -> bool {
             | "fetch_rules"
             | "jira_search"
             | "confluence_search"
+            | "web_search"
+            | "web_fetch"
             | "git_status"
             | "git_diff"
             | "git_log"
@@ -330,6 +332,32 @@ pub fn tool_specs(read_only: bool, mcp: Option<&crate::mcp_client::McpHub>) -> V
             }),
         ),
     ];
+    if super::integrations::are_web_tools_enabled() {
+        tools.push(tool(
+            "web_search",
+            "Search the public web for up-to-date information (runs outside shell sandbox; uses Brave API if BRAVE_API_KEY is set, otherwise DuckDuckGo HTML)",
+            json!({
+                "type": "object",
+                "properties": {
+                    "query": { "type": "string" },
+                    "count": { "type": "integer" }
+                },
+                "required": ["query"]
+            }),
+        ));
+        tools.push(tool(
+            "web_fetch",
+            "Fetch a public http(s) URL outside the shell sandbox (SSRF-guarded, stripped text preview)",
+            json!({
+                "type": "object",
+                "properties": {
+                    "url": { "type": "string" },
+                    "max_bytes": { "type": "integer" }
+                },
+                "required": ["url"]
+            }),
+        ));
+    }
     if super::integrations::is_jira_configured() {
         tools.push(tool(
             "jira_search",
@@ -1526,6 +1554,19 @@ pub(super) async fn execute_inner_with_context(
             let cql = arg_str(args, "cql")?;
             let limit = args.get("limit").and_then(|v| v.as_u64()).unwrap_or(10) as u32;
             confluence_search(&cql, limit).await
+        }
+        "web_search" => {
+            let query = arg_str(args, "query")?;
+            let count = args.get("count").and_then(|v| v.as_u64()).unwrap_or(5) as u32;
+            web_search(&query, count).await
+        }
+        "web_fetch" => {
+            let url = arg_str(args, "url")?;
+            let max_bytes = args
+                .get("max_bytes")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(16_384) as usize;
+            web_fetch(&url, max_bytes).await
         }
         "write_file" => {
             let rel = arg_str(args, "path")?;
