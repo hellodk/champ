@@ -1616,7 +1616,7 @@ pub fn draw_v8_layout(f: &mut Frame, state: &mut TuiState) {
         Line::from(vec![
             keycap("^P"),
             Span::styled(" Actions  ", Style::default().fg(tok.fg_tertiary)),
-            keycap("?"),
+            keycap("/help"),
             Span::styled(" Help  ", Style::default().fg(tok.fg_tertiary)),
             keycap("^C"),
             Span::styled(" Abort", Style::default().fg(tok.fg_tertiary)),
@@ -1636,7 +1636,7 @@ pub fn draw_v8_layout(f: &mut Frame, state: &mut TuiState) {
                 ),
                 Style::default().fg(tok.fg_tertiary),
             ),
-            keycap("?"),
+            keycap("/help"),
             Span::styled(" Help  ", Style::default().fg(tok.fg_tertiary)),
             keycap("^C"),
             Span::styled(" Abort", Style::default().fg(tok.fg_tertiary)),
@@ -1644,13 +1644,10 @@ pub fn draw_v8_layout(f: &mut Frame, state: &mut TuiState) {
     } else {
         Line::from(vec![
             keycap("^P"),
-            Span::styled(
-                " Actions (Primary: Models, Endpoints, Inspect)  ",
-                Style::default().fg(tok.fg_tertiary),
-            ),
+            Span::styled(" Actions  ", Style::default().fg(tok.fg_tertiary)),
             keycap("/"),
-            Span::styled(" cmd  ", Style::default().fg(tok.fg_tertiary)),
-            keycap("?"),
+            Span::styled(" Commands  ", Style::default().fg(tok.fg_tertiary)),
+            keycap("/help"),
             Span::styled(" Help  ", Style::default().fg(tok.fg_tertiary)),
             keycap("^C"),
             Span::styled(" Abort", Style::default().fg(tok.fg_tertiary)),
@@ -1663,7 +1660,7 @@ pub fn draw_v8_layout(f: &mut Frame, state: &mut TuiState) {
 
     if state.show_keybindings || matches!(state.modal, OverlayModal::KeybindingsHelp) {
         let help = [
-            "Keyboard Shortcuts (Esc or ? to close)",
+            "Keyboard Shortcuts (Esc to close)",
             "Tip: Press ^P to search and run any action without memorizing shortcuts.",
             "",
             "  ^P        Actions & command palette (primary navigation)",

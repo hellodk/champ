@@ -54,7 +54,7 @@ pub const ACTION_PALETTE_ITEMS: &[(&str, &str)] = &[
     ("doctor", "Run /doctor"),
     ("theme", "Toggle Theme (^T)"),
     ("sessions", "Sessions (/sessions)"),
-    ("help", "Shortcuts Help (?)"),
+    ("help", "Shortcuts Help (/help)"),
 ];
 
 pub fn filtered_palette_actions(filter: &str) -> Vec<(&'static str, &'static str)> {
@@ -236,7 +236,11 @@ impl TuiState {
                     *error = None;
                     *notice = None;
                     if *searching {
-                        filter.push_str(&normalized);
+                        let single_line: String = normalized
+                            .chars()
+                            .filter(|c| *c != '\n' && *c != '\r' && *c != '\t')
+                            .collect();
+                        filter.push_str(&single_line);
                         *cursor = 0;
                         return;
                     }
@@ -596,9 +600,11 @@ impl TuiState {
         if self.modal != OverlayModal::None || self.show_keybindings {
             if let Some(modal_rect) = self.click_regions.modal_rect {
                 if !rect_contains(Some(modal_rect), c, r) {
-                    if self.modal_dismissible_on_outside_click() || self.show_keybindings {
-                        self.modal = OverlayModal::None;
+                    if self.show_keybindings {
                         self.show_keybindings = false;
+                        self.modal_scroll = 0;
+                    } else if self.modal_dismissible_on_outside_click() {
+                        self.modal = OverlayModal::None;
                         self.modal_scroll = 0;
                     }
                     return;
@@ -1711,7 +1717,7 @@ impl TuiState {
                     }
                     Some("logs") => {
                         self.modal = OverlayModal::Logs;
-                        self.modal_scroll = 0;
+                        self.logs_scroll = 0;
                     }
                     Some("audit") => {
                         self.modal = OverlayModal::Audit;
@@ -1737,7 +1743,9 @@ impl TuiState {
                         self.modal = OverlayModal::Sessions { cursor: 0 };
                     }
                     Some("help") => {
-                        self.show_keybindings = true;
+                        self.show_keybindings = false;
+                        self.modal = OverlayModal::KeybindingsHelp;
+                        self.modal_scroll = 0;
                     }
                     _ => {}
                 }

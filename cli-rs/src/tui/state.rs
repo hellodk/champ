@@ -2268,6 +2268,8 @@ impl TuiState {
 
     pub fn clear_conversation(&mut self) {
         self.transcript.clear();
+        self.history_index = None;
+        self.history_draft.clear();
         self.invalidate_transcript_layout();
         self.streaming_buf.clear();
         self.reasoning_buf.clear();

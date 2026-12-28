@@ -249,6 +249,7 @@ pub fn discover_sessions_bounded(
 
     let mut paths = Vec::new();
     let mut discovery = BoundedSessionDiscovery::default();
+    let mut seen_ids = HashSet::new();
     for entry in entries {
         let entry = match entry {
             Ok(entry) => entry,
@@ -337,6 +338,10 @@ pub fn discover_sessions_bounded(
             discovery.invalid_entries += 1;
             continue;
         };
+        if !seen_ids.insert(header_id.clone()) {
+            discovery.invalid_entries += 1;
+            continue;
+        }
         discovery.sessions.push(SessionSummary {
             id: header_id,
             model: parsed.model,
