@@ -178,7 +178,7 @@ impl TuiTheme {
     pub fn accent(&self) -> Color {
         match self {
             Self::Dark => Color::Rgb(96, 165, 250),
-            Self::Light => Color::Rgb(37, 99, 235),
+            Self::Light => Color::Rgb(29, 78, 216),
         }
     }
 
@@ -653,6 +653,7 @@ pub enum EndpointModalMode {
         filter: String,
         searching: bool,
         edit_mode: EndpointModelEditMode,
+        notice: Option<String>,
         error: Option<String>,
     },
     ConfirmDelete {

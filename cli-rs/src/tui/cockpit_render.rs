@@ -536,6 +536,7 @@ fn transcript_prefix_lines(state: &TuiState, width: u16) -> TranscriptRenderResu
             _ => t.llm_card_bg(),
         };
         let bar_color = match item.kind {
+            TranscriptKind::Error => t.err(),
             TranscriptKind::User if item.inline_error.is_some() => t.err(),
             TranscriptKind::User => t.accent(),
             _ => t.hairline(),
@@ -752,24 +753,6 @@ fn live_tail_lines(state: &TuiState, width: u16) -> Vec<Line<'static>> {
     lines
 }
 
-fn whisper_footer(state: &TuiState, compact: bool, wide: bool) -> String {
-    let active =
-        state.ssh_info.is_some() || state.active_job_count() > 0 || !state.changed_files.is_empty();
-    if compact || !wide {
-        "^P Actions (Primary) · ? Help · ^C Abort".into()
-    } else if active {
-        format!(
-            "^P Actions (Primary) · {} · {} job(s) · {} diff · ? Help · ^C Abort",
-            state.mode_label,
-            state.active_job_count(),
-            state.changed_files.len()
-        )
-    } else {
-        "^P Actions (Primary) · Models, Endpoints, Inspect, Tools · / cmd · ? Help · ^C Abort"
-            .into()
-    }
-}
-
 struct ComposerTopRender {
     line: Line<'static>,
     model_span: (u16, u16),
@@ -867,10 +850,23 @@ fn composer_top_render(state: &TuiState, compact: bool) -> ComposerTopRender {
         "read-only" => t.accent(),
         _ => t.fg(),
     };
+    let ctx_filled = ((ctx_pct as usize) * 5).div_ceil(100).min(5);
+    let ctx_bar: String = (0..5)
+        .map(|i| if i < ctx_filled { '▰' } else { '▱' })
+        .collect();
+    let ctx_color = if ctx_pct >= 85 {
+        t.err()
+    } else if ctx_pct >= 60 {
+        t.warn()
+    } else {
+        t.ok()
+    };
     let ctx_text = if compact {
         format!(" | {ctx_pct}%")
+    } else if !state.queued_prompts.is_empty() {
+        format!(" | ctx {ctx_pct}%")
     } else {
-        format!(" | ctx {ctx_pct}% ({}t)", state.tokens_est)
+        format!(" | ctx {ctx_bar} {ctx_pct}% ({}t)", state.tokens_est)
     };
 
     let sep_mid = "  ";
@@ -930,7 +926,7 @@ fn composer_top_render(state: &TuiState, compact: bool) -> ComposerTopRender {
                 .fg(sandbox_color)
                 .add_modifier(Modifier::BOLD),
         ),
-        Span::styled(ctx_text, Style::default().fg(t.muted())),
+        Span::styled(ctx_text, Style::default().fg(ctx_color)),
     ]);
     if !state.queued_prompts.is_empty() {
         spans.push(Span::styled(
@@ -1539,9 +1535,62 @@ pub fn draw_v8_layout(f: &mut Frame, state: &mut TuiState) {
     let input = Paragraph::new(input_lines).block(input_block);
     f.render_widget(input, comp_chunks[1]);
 
+    let tok = super::theme::ThemeTokens::for_theme(t);
+    let keycap = |label: &'static str| {
+        Span::styled(
+            format!(" {label} "),
+            Style::default()
+                .fg(tok.keycap_fg)
+                .bg(tok.keycap_bg)
+                .add_modifier(Modifier::BOLD),
+        )
+    };
+    let footer_line = if compact || !wide {
+        Line::from(vec![
+            keycap("^P"),
+            Span::styled(" Actions  ", Style::default().fg(tok.fg_tertiary)),
+            keycap("?"),
+            Span::styled(" Help  ", Style::default().fg(tok.fg_tertiary)),
+            keycap("^C"),
+            Span::styled(" Abort", Style::default().fg(tok.fg_tertiary)),
+        ])
+    } else if state.ssh_info.is_some()
+        || state.active_job_count() > 0
+        || !state.changed_files.is_empty()
+    {
+        Line::from(vec![
+            keycap("^P"),
+            Span::styled(
+                format!(
+                    " Actions · {} · {} job(s) · {} diff  ",
+                    state.mode_label,
+                    state.active_job_count(),
+                    state.changed_files.len()
+                ),
+                Style::default().fg(tok.fg_tertiary),
+            ),
+            keycap("?"),
+            Span::styled(" Help  ", Style::default().fg(tok.fg_tertiary)),
+            keycap("^C"),
+            Span::styled(" Abort", Style::default().fg(tok.fg_tertiary)),
+        ])
+    } else {
+        Line::from(vec![
+            keycap("^P"),
+            Span::styled(
+                " Actions (Primary: Models, Endpoints, Inspect)  ",
+                Style::default().fg(tok.fg_tertiary),
+            ),
+            keycap("/"),
+            Span::styled(" cmd  ", Style::default().fg(tok.fg_tertiary)),
+            keycap("?"),
+            Span::styled(" Help  ", Style::default().fg(tok.fg_tertiary)),
+            keycap("^C"),
+            Span::styled(" Abort", Style::default().fg(tok.fg_tertiary)),
+        ])
+    };
     f.render_widget(
-        Paragraph::new(whisper_footer(state, compact, wide))
-            .style(Style::default().bg(t.bg()).fg(t.muted())),
+        Paragraph::new(footer_line).style(Style::default().bg(t.bg()).fg(t.muted())),
         footer_area,
     );
 

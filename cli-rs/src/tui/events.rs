@@ -46,6 +46,11 @@ pub const ACTION_PALETTE_ITEMS: &[(&str, &str)] = &[
     ("plan", "Inspect Plan"),
     ("mcp", "Inspect MCP"),
     ("lsp", "Inspect LSP & Diagnostics"),
+    ("logs", "Diagnostic Logs (/logs)"),
+    ("audit", "Audit Log (/audit)"),
+    ("policy", "Tool Policy (/policy)"),
+    ("routing", "Routing Explain (/routing)"),
+    ("settings", "Settings (/settings)"),
     ("doctor", "Run /doctor"),
     ("theme", "Toggle Theme (^T)"),
     ("sessions", "Sessions (/sessions)"),
@@ -220,15 +225,19 @@ impl TuiState {
                     }
                 }
                 EndpointModalMode::Models {
+                    cursor,
                     edit_mode,
                     filter,
                     searching,
+                    notice,
                     error,
                     ..
                 } => {
                     *error = None;
+                    *notice = None;
                     if *searching {
                         filter.push_str(&normalized);
+                        *cursor = 0;
                         return;
                     }
                     match edit_mode {
@@ -1630,8 +1639,16 @@ impl TuiState {
 
         match key.code {
             KeyCode::Esc => {
-                self.modal = OverlayModal::None;
-                self.modal_scroll = 0;
+                if !next_filter.is_empty() {
+                    next_filter.clear();
+                    self.modal = OverlayModal::ActionPalette {
+                        cursor: 0,
+                        filter: next_filter,
+                    };
+                } else {
+                    self.modal = OverlayModal::None;
+                    self.modal_scroll = 0;
+                }
             }
             KeyCode::Up => {
                 cur = cur.saturating_sub(1);
@@ -1697,6 +1714,25 @@ impl TuiState {
                         self.rail_overlay_open = false;
                         let _ = cmd_tx.send(WorkerCmd::SyncIntegrations);
                     }
+                    Some("logs") => {
+                        self.modal = OverlayModal::Logs;
+                        self.modal_scroll = 0;
+                    }
+                    Some("audit") => {
+                        self.modal = OverlayModal::Audit;
+                        self.modal_scroll = 0;
+                    }
+                    Some("policy") => {
+                        self.modal = OverlayModal::Policy;
+                        self.modal_scroll = 0;
+                    }
+                    Some("routing") => {
+                        self.modal = OverlayModal::RoutingExplain;
+                        self.modal_scroll = 0;
+                    }
+                    Some("settings") => {
+                        self.modal = OverlayModal::Settings { cursor: 0 };
+                    }
                     Some("doctor") => self.open_doctor_modal(),
                     Some("theme") => {
                         self.theme = self.theme.toggle();
@@ -1725,7 +1761,8 @@ impl TuiState {
         let active_ep = self
             .available_endpoints
             .iter()
-            .find(|e| e.enabled)
+            .find(|e| !self.active_endpoint_id.is_empty() && e.id == self.active_endpoint_id)
+            .or_else(|| self.available_endpoints.iter().find(|e| e.enabled))
             .or_else(|| self.available_endpoints.first())
             .cloned();
         if let Some(ep) = active_ep {
@@ -1738,6 +1775,7 @@ impl TuiState {
                 filter: String::new(),
                 searching: false,
                 edit_mode: super::state::EndpointModelEditMode::None,
+                notice: None,
                 error: None,
             }));
         } else {
@@ -1804,6 +1842,7 @@ impl TuiState {
                             filter: String::new(),
                             searching: false,
                             edit_mode: super::state::EndpointModelEditMode::None,
+                            notice: None,
                             error: None,
                         }));
                     }
@@ -1988,6 +2027,7 @@ impl TuiState {
                 mut filter,
                 mut searching,
                 mut edit_mode,
+                mut notice,
                 mut error,
             } => {
                 use super::state::{filter_endpoint_models, EndpointModelEditMode};
@@ -2020,6 +2060,7 @@ impl TuiState {
                         filter,
                         searching,
                         edit_mode,
+                        notice,
                         error,
                     };
                     self.modal = OverlayModal::Endpoints(mode);
@@ -2117,16 +2158,14 @@ impl TuiState {
                                 ) {
                                     Ok(true) => {
                                         error = None;
-                                        self.push_item(
-                                            TranscriptKind::System,
-                                            format!(
-                                                "Verified: '{endpoint_id}/{}' is advertised by the endpoint.",
-                                                m.id
-                                            ),
-                                        );
+                                        notice = Some(format!(
+                                            "Verified: '{}' is advertised by the endpoint.",
+                                            m.id
+                                        ));
                                     }
                                     Ok(false) => {
-                                        error = Some(format!(
+                                        error = None;
+                                        notice = Some(format!(
                                             "Model '{}' was not returned by endpoint discovery.",
                                             m.id
                                         ));
@@ -2211,11 +2250,16 @@ impl TuiState {
                                     models =
                                         crate::provider_cmd::list_endpoint_models(&endpoint_id)
                                             .unwrap_or_default();
-                                    cursor = filter_endpoint_models(&models, &filter)
-                                        .len()
-                                        .saturating_sub(1);
+                                    let visible_after = filter_endpoint_models(&models, &filter);
+                                    cursor = visible_after
+                                        .iter()
+                                        .position(|m| m.id == new_id)
+                                        .unwrap_or_else(|| {
+                                            cursor.min(visible_after.len().saturating_sub(1))
+                                        });
                                     edit_mode = EndpointModelEditMode::None;
-                                    error = verify_note;
+                                    notice = verify_note;
+                                    error = None;
                                 }
                                 Err(e) => {
                                     error = Some(e);
@@ -2250,6 +2294,15 @@ impl TuiState {
                                         models =
                                             crate::provider_cmd::list_endpoint_models(&endpoint_id)
                                                 .unwrap_or_default();
+                                        let visible_after =
+                                            filter_endpoint_models(&models, &filter);
+                                        let renamed = input.text().trim();
+                                        cursor = visible_after
+                                            .iter()
+                                            .position(|m| m.id == renamed)
+                                            .unwrap_or_else(|| {
+                                                cursor.min(visible_after.len().saturating_sub(1))
+                                            });
                                         edit_mode = EndpointModelEditMode::None;
                                         error = None;
                                     }
@@ -2287,6 +2340,14 @@ impl TuiState {
                                         models =
                                             crate::provider_cmd::list_endpoint_models(&endpoint_id)
                                                 .unwrap_or_default();
+                                        let visible_after =
+                                            filter_endpoint_models(&models, &filter);
+                                        cursor = visible_after
+                                            .iter()
+                                            .position(|m| m.id == target)
+                                            .unwrap_or_else(|| {
+                                                cursor.min(visible_after.len().saturating_sub(1))
+                                            });
                                         edit_mode = EndpointModelEditMode::None;
                                         error = None;
                                     }
@@ -2380,6 +2441,7 @@ impl TuiState {
                     filter,
                     searching,
                     edit_mode,
+                    notice,
                     error,
                 };
                 self.modal = OverlayModal::Endpoints(mode);
@@ -2573,8 +2635,16 @@ impl TuiState {
 
         match key.code {
             KeyCode::Esc => {
-                self.modal = OverlayModal::None;
-                self.modal_scroll = 0;
+                if !next_filter.is_empty() {
+                    next_filter.clear();
+                    self.modal = OverlayModal::ModelPicker {
+                        cursor: 0,
+                        filter: next_filter,
+                    };
+                } else {
+                    self.modal = OverlayModal::None;
+                    self.modal_scroll = 0;
+                }
             }
             KeyCode::Up => {
                 cur = cur.saturating_sub(1);

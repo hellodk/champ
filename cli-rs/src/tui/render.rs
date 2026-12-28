@@ -1764,6 +1764,7 @@ fn draw_overlay_modal(f: &mut Frame, state: &mut TuiState, compact: bool, area: 
                     filter,
                     searching,
                     edit_mode,
+                    notice,
                     error,
                 } => {
                     use super::state::{filter_endpoint_models, EndpointModelEditMode};
@@ -1775,12 +1776,8 @@ fn draw_overlay_modal(f: &mut Frame, state: &mut TuiState, compact: bool, area: 
                     let inner = outer.inner(popup);
                     f.render_widget(outer, popup);
 
-                    let chunks = Layout::default()
-                        .direction(Direction::Vertical)
-                        .constraints([Constraint::Min(1), Constraint::Length(5)])
-                        .split(inner);
-
                     let visible = filter_endpoint_models(models, filter);
+                    let clamped_cursor = (*cursor).min(visible.len().saturating_sub(1));
                     let items: Vec<ListItem> = if visible.is_empty() && !filter.is_empty() {
                         vec![ListItem::new(format!(
                             "  No models matching '{filter}'. Press Esc to clear filter."
@@ -1794,7 +1791,7 @@ fn draw_overlay_modal(f: &mut Frame, state: &mut TuiState, compact: bool, area: 
                             .iter()
                             .enumerate()
                             .map(|(i, m)| {
-                                let prefix = if i == *cursor { "▶ " } else { "  " };
+                                let prefix = if i == clamped_cursor { "▶ " } else { "  " };
                                 let active_tag = if m.is_active { " [active]" } else { "" };
                                 let caps = if m.caps.is_empty() {
                                     String::new()
@@ -1812,7 +1809,7 @@ fn draw_overlay_modal(f: &mut Frame, state: &mut TuiState, compact: bool, area: 
                                     .context_window
                                     .map(|n| format!(" [ctx={n}]"))
                                     .unwrap_or_default();
-                                let style = if i == *cursor {
+                                let style = if i == clamped_cursor {
                                     Style::default().fg(t.accent()).add_modifier(Modifier::BOLD)
                                 } else if m.is_active {
                                     Style::default().fg(t.ok())
@@ -1829,11 +1826,8 @@ fn draw_overlay_modal(f: &mut Frame, state: &mut TuiState, compact: bool, area: 
                     let sel = if visible.is_empty() {
                         None
                     } else {
-                        Some((*cursor).min(visible.len().saturating_sub(1)))
+                        Some(clamped_cursor)
                     };
-                    let list = List::new(items).style(modal_surface_style(t));
-                    let mut list_state = ListState::default().with_selected(sel);
-                    f.render_stateful_widget(list, chunks[0], &mut list_state);
 
                     let mut footer_lines = Vec::new();
                     if *searching {
@@ -1929,12 +1923,32 @@ fn draw_overlay_modal(f: &mut Frame, state: &mut TuiState, compact: bool, area: 
                             }
                         }
                     }
+                    if let Some(note) = notice {
+                        footer_lines.push(Line::from(Span::styled(
+                            format!("ℹ {note}"),
+                            Style::default().fg(t.warn()),
+                        )));
+                    }
                     if let Some(err) = error {
                         footer_lines.push(Line::from(Span::styled(
                             format!("⚠ {err}"),
                             Style::default().fg(t.err()),
                         )));
                     }
+                    let footer_width = inner.width.max(1) as usize;
+                    let wrapped_rows: usize = footer_lines
+                        .iter()
+                        .map(|l| l.width().max(1).div_ceil(footer_width))
+                        .sum();
+                    let footer_height = (wrapped_rows as u16)
+                        .clamp(2, inner.height.saturating_sub(2).max(2));
+                    let chunks = Layout::default()
+                        .direction(Direction::Vertical)
+                        .constraints([Constraint::Min(1), Constraint::Length(footer_height)])
+                        .split(inner);
+                    let list = List::new(items).style(modal_surface_style(t));
+                    let mut list_state = ListState::default().with_selected(sel);
+                    f.render_stateful_widget(list, chunks[0], &mut list_state);
                     f.render_widget(
                         Paragraph::new(footer_lines)
                             .wrap(Wrap { trim: false })
@@ -2026,10 +2040,16 @@ fn draw_overlay_modal(f: &mut Frame, state: &mut TuiState, compact: bool, area: 
                     .collect();
                 (rows, Some(sel))
             };
+            let tok = super::theme::ThemeTokens::for_theme(t);
             let list = List::new(items)
                 .style(modal_surface_style(t))
                 .highlight_symbol("▶ ")
-                .highlight_style(Style::default().fg(t.accent()).add_modifier(Modifier::BOLD));
+                .highlight_style(
+                    Style::default()
+                        .fg(tok.accent)
+                        .bg(tok.selected_bg)
+                        .add_modifier(Modifier::BOLD),
+                );
             let mut list_state = ListState::default().with_selected(selected);
             let total_ap = selected.map(|_| filtered.len()).unwrap_or(0);
             f.render_stateful_widget(list, ap_chunks[1], &mut list_state);
