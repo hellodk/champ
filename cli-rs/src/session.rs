@@ -1024,6 +1024,41 @@ pub fn delete_session_from_path(
     .map_err(|e| format!("delete session: {e}"))
 }
 
+pub const STALE_SESSION_AGE_MS: i64 = 7 * 24 * 60 * 60 * 1000;
+
+pub fn is_timestamp_stale(last_activity_at: i64, now_ms: i64, max_age_ms: i64) -> bool {
+    last_activity_at > 0 && now_ms.saturating_sub(last_activity_at) >= max_age_ms
+}
+
+pub fn is_session_stale(summary: &SessionSummary, now_ms: i64, max_age_ms: i64) -> bool {
+    is_timestamp_stale(summary.last_activity_at, now_ms, max_age_ms)
+}
+
+pub fn list_stale_sessions(
+    workspace: &Path,
+    now_ms: i64,
+    max_age_ms: i64,
+) -> Result<Vec<SessionSummary>, String> {
+    Ok(list_sessions(workspace)?
+        .into_iter()
+        .filter(|s| is_session_stale(s, now_ms, max_age_ms))
+        .collect())
+}
+
+pub fn prune_stale_sessions(
+    workspace: &Path,
+    now_ms: i64,
+    max_age_ms: i64,
+) -> Result<usize, String> {
+    let mut removed = 0usize;
+    for s in list_stale_sessions(workspace, now_ms, max_age_ms)? {
+        if delete_session_from_path(workspace, &s.id, &s.path).is_ok() {
+            removed += 1;
+        }
+    }
+    Ok(removed)
+}
+
 pub fn prune_empty_sessions(workspace: &Path) -> Result<String, String> {
     let mut removed = 0usize;
     for s in list_sessions(workspace)? {
@@ -1586,6 +1621,42 @@ mod tests {
         assert_eq!(msgs.len(), 2);
         assert_eq!(msgs[0]["content"], "first");
         assert_eq!(msgs[1]["content"], "recovered");
+        let _ = fs::remove_dir_all(&ws);
+    }
+
+    #[test]
+    fn stale_session_detection_and_prune_respect_7_day_threshold() {
+        let ws = tmp_ws("stale-7d");
+        let dir = sessions_dir(&ws);
+        let now_ms: i64 = 1_700_000_000_000;
+        let eight_days_ago = now_ms - (8 * 24 * 60 * 60 * 1000);
+        let six_days_ago = now_ms - (6 * 24 * 60 * 60 * 1000);
+
+        fs::write(
+            dir.join("old-sess.jsonl"),
+            format!(
+                "{{\"v\":1,\"kind\":\"header\",\"id\":\"old-sess\",\"createdAt\":{eight_days_ago},\"workspace\":\"/ws\"}}\n"
+            ),
+        )
+        .unwrap();
+        fs::write(
+            dir.join("fresh-sess.jsonl"),
+            format!(
+                "{{\"v\":1,\"kind\":\"header\",\"id\":\"fresh-sess\",\"createdAt\":{six_days_ago},\"workspace\":\"/ws\"}}\n"
+            ),
+        )
+        .unwrap();
+
+        let stale = list_stale_sessions(&ws, now_ms, STALE_SESSION_AGE_MS).unwrap();
+        assert_eq!(stale.len(), 1);
+        assert_eq!(stale[0].id, "old-sess");
+
+        let removed = prune_stale_sessions(&ws, now_ms, STALE_SESSION_AGE_MS).unwrap();
+        assert_eq!(removed, 1);
+
+        let remaining = list_sessions(&ws).unwrap();
+        assert_eq!(remaining.len(), 1);
+        assert_eq!(remaining[0].id, "fresh-sess");
         let _ = fs::remove_dir_all(&ws);
     }
 }
