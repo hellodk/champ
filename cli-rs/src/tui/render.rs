@@ -764,6 +764,23 @@ fn draw_overlay_modal(f: &mut Frame, state: &mut TuiState, compact: bool, area: 
                         )));
                         visual_to_selectable.push(None);
                     }
+                    ModelPickerRow::ManageModels { selectable_idx } => {
+                        let is_sel = *selectable_idx == clamped_cursor;
+                        if is_sel {
+                            selected_visual_idx = Some(visual_idx);
+                        }
+                        let prefix = if is_sel { "▶ " } else { "  " };
+                        let style = if is_sel {
+                            Style::default().fg(t.accent()).add_modifier(Modifier::BOLD)
+                        } else {
+                            Style::default().fg(t.accent())
+                        };
+                        list_items.push(ListItem::new(Span::styled(
+                            format!("{prefix}✎ Manage Models (add, search, verify, caps, ctx)"),
+                            style,
+                        )));
+                        visual_to_selectable.push(Some(*selectable_idx));
+                    }
                     ModelPickerRow::AddEndpoint { selectable_idx } => {
                         let is_sel = *selectable_idx == clamped_cursor;
                         if is_sel {
@@ -1744,10 +1761,12 @@ fn draw_overlay_modal(f: &mut Frame, state: &mut TuiState, compact: bool, area: 
                     endpoint_name,
                     cursor,
                     models,
+                    filter,
+                    searching,
                     edit_mode,
                     error,
                 } => {
-                    use super::state::EndpointModelEditMode;
+                    use super::state::{filter_endpoint_models, EndpointModelEditMode};
                     let outer = Block::default()
                         .title(format!(" Models — {endpoint_name} ({endpoint_id}) "))
                         .borders(Borders::ALL)
@@ -1758,15 +1777,20 @@ fn draw_overlay_modal(f: &mut Frame, state: &mut TuiState, compact: bool, area: 
 
                     let chunks = Layout::default()
                         .direction(Direction::Vertical)
-                        .constraints([Constraint::Min(1), Constraint::Length(4)])
+                        .constraints([Constraint::Min(1), Constraint::Length(5)])
                         .split(inner);
 
-                    let items: Vec<ListItem> = if models.is_empty() {
+                    let visible = filter_endpoint_models(models, filter);
+                    let items: Vec<ListItem> = if visible.is_empty() && !filter.is_empty() {
+                        vec![ListItem::new(format!(
+                            "  No models matching '{filter}'. Press Esc to clear filter."
+                        ))]
+                    } else if visible.is_empty() {
                         vec![ListItem::new(
                             "  No models in catalogue yet. Press a to add a model.",
                         )]
                     } else {
-                        models
+                        visible
                             .iter()
                             .enumerate()
                             .map(|(i, m)| {
@@ -1784,6 +1808,10 @@ fn draw_overlay_modal(f: &mut Frame, state: &mut TuiState, compact: bool, area: 
                                             .join(" ")
                                     )
                                 };
+                                let ctx_tag = m
+                                    .context_window
+                                    .map(|n| format!(" [ctx={n}]"))
+                                    .unwrap_or_default();
                                 let style = if i == *cursor {
                                     Style::default().fg(t.accent()).add_modifier(Modifier::BOLD)
                                 } else if m.is_active {
@@ -1792,63 +1820,113 @@ fn draw_overlay_modal(f: &mut Frame, state: &mut TuiState, compact: bool, area: 
                                     Style::default().fg(t.fg())
                                 };
                                 ListItem::new(Span::styled(
-                                    format!("{prefix}{}{active_tag}{caps}", m.id),
+                                    format!("{prefix}{}{active_tag}{ctx_tag}{caps}", m.id),
                                     style,
                                 ))
                             })
                             .collect()
                     };
-                    let sel = if models.is_empty() {
+                    let sel = if visible.is_empty() {
                         None
                     } else {
-                        Some((*cursor).min(models.len().saturating_sub(1)))
+                        Some((*cursor).min(visible.len().saturating_sub(1)))
                     };
                     let list = List::new(items).style(modal_surface_style(t));
                     let mut list_state = ListState::default().with_selected(sel);
                     f.render_stateful_widget(list, chunks[0], &mut list_state);
 
                     let mut footer_lines = Vec::new();
-                    match edit_mode {
-                        EndpointModelEditMode::None => {
+                    if *searching {
+                        footer_lines.push(Line::from(vec![
+                            Span::styled("Search models: ", Style::default().fg(t.accent())),
+                            Span::styled(filter.as_str(), Style::default().fg(t.fg())),
+                            Span::styled(caret, Style::default().fg(t.accent())),
+                        ]));
+                        footer_lines.push(Line::from(Span::styled(
+                            "Enter=Apply Filter · Esc=Clear",
+                            Style::default().fg(t.muted()),
+                        )));
+                    } else {
+                        if !filter.is_empty() {
                             footer_lines.push(Line::from(Span::styled(
-                                "a=Add · Enter/e=Rename · s=Set Active · d=Remove · Esc=Back",
-                                Style::default().fg(t.muted()),
+                                format!("Filter: {filter} (Esc to clear)"),
+                                Style::default().fg(t.accent()),
                             )));
                         }
-                        EndpointModelEditMode::Add { input } => {
-                            let parts = input.display_parts();
-                            footer_lines.push(Line::from(vec![
-                                Span::styled("Add model ID: ", Style::default().fg(t.accent())),
-                                Span::styled(parts.before, Style::default().fg(t.fg())),
-                                Span::styled(caret, Style::default().fg(t.accent())),
-                                Span::styled(parts.after, Style::default().fg(t.fg())),
-                            ]));
-                            footer_lines.push(Line::from(Span::styled(
-                                "Enter=Save · Esc=Cancel",
-                                Style::default().fg(t.muted()),
-                            )));
-                        }
-                        EndpointModelEditMode::Rename { old_id, input } => {
-                            let parts = input.display_parts();
-                            footer_lines.push(Line::from(vec![
-                                Span::styled(
-                                    format!("Rename '{old_id}' → "),
-                                    Style::default().fg(t.accent()),
-                                ),
-                                Span::styled(parts.before, Style::default().fg(t.fg())),
-                                Span::styled(caret, Style::default().fg(t.accent())),
-                                Span::styled(parts.after, Style::default().fg(t.fg())),
-                            ]));
-                            footer_lines.push(Line::from(Span::styled(
-                                "Enter=Save · Esc=Cancel",
-                                Style::default().fg(t.muted()),
-                            )));
-                        }
-                        EndpointModelEditMode::ConfirmRemove { model_id } => {
-                            footer_lines.push(Line::from(Span::styled(
-                                format!("Remove model '{model_id}' from {endpoint_name}? y/Enter=Yes · n/Esc=Cancel"),
-                                Style::default().fg(t.warn()).add_modifier(Modifier::BOLD),
-                            )));
+                        match edit_mode {
+                            EndpointModelEditMode::None => {
+                                footer_lines.push(Line::from(Span::styled(
+                                    "/=Search · a=Add · e=Rename · c=Caps · w=Ctx · v=Verify · s=Active · d=Remove · Esc=Back",
+                                    Style::default().fg(t.muted()),
+                                )));
+                            }
+                            EndpointModelEditMode::Add { input } => {
+                                let parts = input.display_parts();
+                                footer_lines.push(Line::from(vec![
+                                    Span::styled("Add model ID: ", Style::default().fg(t.accent())),
+                                    Span::styled(parts.before, Style::default().fg(t.fg())),
+                                    Span::styled(caret, Style::default().fg(t.accent())),
+                                    Span::styled(parts.after, Style::default().fg(t.fg())),
+                                ]));
+                                footer_lines.push(Line::from(Span::styled(
+                                    "Enter=Save & Verify · Esc=Cancel",
+                                    Style::default().fg(t.muted()),
+                                )));
+                            }
+                            EndpointModelEditMode::Rename { old_id, input } => {
+                                let parts = input.display_parts();
+                                footer_lines.push(Line::from(vec![
+                                    Span::styled(
+                                        format!("Rename '{old_id}' → "),
+                                        Style::default().fg(t.accent()),
+                                    ),
+                                    Span::styled(parts.before, Style::default().fg(t.fg())),
+                                    Span::styled(caret, Style::default().fg(t.accent())),
+                                    Span::styled(parts.after, Style::default().fg(t.fg())),
+                                ]));
+                                footer_lines.push(Line::from(Span::styled(
+                                    "Enter=Save · Esc=Cancel",
+                                    Style::default().fg(t.muted()),
+                                )));
+                            }
+                            EndpointModelEditMode::EditCaps { model_id, input } => {
+                                let parts = input.display_parts();
+                                footer_lines.push(Line::from(vec![
+                                    Span::styled(
+                                        format!("Capabilities for '{model_id}' (comma-sep): "),
+                                        Style::default().fg(t.accent()),
+                                    ),
+                                    Span::styled(parts.before, Style::default().fg(t.fg())),
+                                    Span::styled(caret, Style::default().fg(t.accent())),
+                                    Span::styled(parts.after, Style::default().fg(t.fg())),
+                                ]));
+                                footer_lines.push(Line::from(Span::styled(
+                                    "Enter=Save (e.g. chat, tools, vision) · Esc=Cancel",
+                                    Style::default().fg(t.muted()),
+                                )));
+                            }
+                            EndpointModelEditMode::EditContextWindow { model_id, input } => {
+                                let parts = input.display_parts();
+                                footer_lines.push(Line::from(vec![
+                                    Span::styled(
+                                        format!("Context window for '{model_id}' (tokens, empty=clear): "),
+                                        Style::default().fg(t.accent()),
+                                    ),
+                                    Span::styled(parts.before, Style::default().fg(t.fg())),
+                                    Span::styled(caret, Style::default().fg(t.accent())),
+                                    Span::styled(parts.after, Style::default().fg(t.fg())),
+                                ]));
+                                footer_lines.push(Line::from(Span::styled(
+                                    "Enter=Save (e.g. 32768) · Esc=Cancel",
+                                    Style::default().fg(t.muted()),
+                                )));
+                            }
+                            EndpointModelEditMode::ConfirmRemove { model_id } => {
+                                footer_lines.push(Line::from(Span::styled(
+                                    format!("Remove model '{model_id}' from {endpoint_name}? y/Enter=Yes · n/Esc=Cancel"),
+                                    Style::default().fg(t.warn()).add_modifier(Modifier::BOLD),
+                                )));
+                            }
                         }
                     }
                     if let Some(err) = error {
