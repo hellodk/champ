@@ -220,7 +220,7 @@ jobs:
         needs.check-published.result == 'success' &&
         needs.check-published.outputs.skip != 'true'
       }}
-    timeout-minutes: 25
+    timeout-minutes: 50
     strategy:
       fail-fast: false
       matrix:
