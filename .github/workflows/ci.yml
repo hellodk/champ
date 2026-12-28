@@ -87,7 +87,12 @@ jobs:
           TS_PKG: ${{ github.event_name == 'pull_request' && steps.filter.outputs.ts_pkg || '' }}
           BASE_SHA: ${{ github.event_name == 'pull_request' && github.event.pull_request.base.sha || '' }}
         run: |
-          if [[ "${{ github.event_name }}" == "push" || "${{ github.event_name }}" == "workflow_dispatch" ]]; then
+          if [[ "${{ github.event_name }}" == "push" && "${{ github.ref }}" == "refs/heads/master" && "${{ startsWith(github.event.head_commit.message, 'chore(release):') }}" == "true" ]]; then
+            # Release PRs already passed all required checks before squash-merge into master.
+            echo "ts_light=false" >> "$GITHUB_OUTPUT"
+            echo "ts_matrix=false" >> "$GITHUB_OUTPUT"
+            echo "rust=false" >> "$GITHUB_OUTPUT"
+          elif [[ "${{ github.event_name }}" == "push" || "${{ github.event_name }}" == "workflow_dispatch" ]]; then
             echo "ts_light=true" >> "$GITHUB_OUTPUT"
             echo "ts_matrix=true" >> "$GITHUB_OUTPUT"
             echo "rust=true" >> "$GITHUB_OUTPUT"
