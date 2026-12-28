@@ -873,7 +873,7 @@ fn composer_top_render(state: &TuiState, compact: bool) -> ComposerTopRender {
     let sep_pipe = " | ";
 
     let (sandbox_active, sandbox_label) = crate::agent::jobs::sandbox_badge();
-    let sandbox_color = if sandbox_active { t.ok() } else { t.warn() };
+    let sandbox_color = if sandbox_active { t.ok() } else { t.err() };
 
     let diag_prefix_w = diag_badge
         .as_ref()

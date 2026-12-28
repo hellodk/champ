@@ -1944,6 +1944,9 @@ impl TuiState {
             ("/jobs".into(), "List background jobs".into()),
             ("/tasks".into(), "Inspect active background jobs".into()),
             ("/logs".into(), "View recent diagnostic log entries".into()),
+            ("/audit".into(), "Inspect hash-chained audit log".into()),
+            ("/policy".into(), "Inspect layered tool policy".into()),
+            ("/routing".into(), "Explain last SmartRouter decision".into()),
             (
                 "/copy".into(),
                 "Copy last assistant response via OSC 52".into(),
