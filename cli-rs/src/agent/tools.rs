@@ -42,6 +42,10 @@ pub fn is_read_only_tool(name: &str) -> bool {
             | "lsp_hover"
             | "lsp_document_symbols"
             | "lsp_workspace_symbols"
+            | "lsp_completion"
+            | "lsp_code_actions"
+            | "lsp_format"
+            | "lsp_rename"
     )
 }
 

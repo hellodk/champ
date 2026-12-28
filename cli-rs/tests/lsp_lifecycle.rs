@@ -1134,3 +1134,122 @@ fn lsp_benchmark_workspace_discovery_scales() {
         assert_eq!(truncated, 0);
     }
 }
+
+#[tokio::test]
+async fn lsp_extended_read_only_tools_completion_code_actions_format_rename() {
+    let ws = TestWorkspace::new("ext-tools");
+    ws.write_file("Cargo.toml", "[package]\nname = \"ext\"\nversion = \"0.1.0\"\n");
+    ws.write_file("src/lib.rs", "pub fn old_name() -> i32 { 1 }\n");
+
+    let (mgr, mut server) =
+        setup_connected_manager(&ws, json!({}), Duration::from_secs(5)).await;
+
+    // 1. lsp_completion
+    let comp_task = {
+        let mgr = mgr.clone();
+        tokio::spawn(async move {
+            mgr.execute_tool_with_cancel(
+                "lsp_completion",
+                &json!({ "path": "src/lib.rs", "line": 1, "character": 7 }),
+                None,
+            )
+            .await
+        })
+    };
+    let did_open = server.recv_expect().await;
+    assert_eq!(did_open["method"], "textDocument/didOpen");
+    let req = server.recv_expect().await;
+    assert_eq!(req["method"], "textDocument/completion");
+    server
+        .send_response(
+            req["id"].clone(),
+            json!({ "items": [{ "label": "old_name", "detail": "fn() -> i32" }] }),
+        )
+        .await;
+    let out = comp_task.await.unwrap().unwrap();
+    assert!(out.contains("old_name"), "got: {out}");
+
+    // 2. lsp_code_actions
+    let ca_task = {
+        let mgr = mgr.clone();
+        tokio::spawn(async move {
+            mgr.execute_tool_with_cancel(
+                "lsp_code_actions",
+                &json!({ "path": "src/lib.rs", "line": 1, "character": 0 }),
+                None,
+            )
+            .await
+        })
+    };
+    let req = server.recv_expect().await;
+    assert_eq!(req["method"], "textDocument/codeAction");
+    server
+        .send_response(
+            req["id"].clone(),
+            json!([{ "title": "Add doc comment", "kind": "refactor" }]),
+        )
+        .await;
+    let out = ca_task.await.unwrap().unwrap();
+    assert!(out.contains("Add doc comment"), "got: {out}");
+
+    // 3. lsp_format (preview-only, does not mutate file)
+    let fmt_task = {
+        let mgr = mgr.clone();
+        tokio::spawn(async move {
+            mgr.execute_tool_with_cancel(
+                "lsp_format",
+                &json!({ "path": "src/lib.rs", "tabSize": 4, "insertSpaces": true }),
+                None,
+            )
+            .await
+        })
+    };
+    let req = server.recv_expect().await;
+    assert_eq!(req["method"], "textDocument/formatting");
+    server
+        .send_response(
+            req["id"].clone(),
+            json!([{
+                "range": { "start": { "line": 0, "character": 0 }, "end": { "line": 0, "character": 10 } },
+                "newText": "pub fn old_name()"
+            }]),
+        )
+        .await;
+    let out = fmt_task.await.unwrap().unwrap();
+    assert!(out.contains("Formatting preview"), "got: {out}");
+
+    // 4. lsp_rename (preview-only, does not mutate file)
+    let ren_task = {
+        let mgr = mgr.clone();
+        tokio::spawn(async move {
+            mgr.execute_tool_with_cancel(
+                "lsp_rename",
+                &json!({ "path": "src/lib.rs", "line": 1, "character": 7, "newName": "new_name" }),
+                None,
+            )
+            .await
+        })
+    };
+    let req = server.recv_expect().await;
+    assert_eq!(req["method"], "textDocument/rename");
+    assert_eq!(req["params"]["newName"], "new_name");
+    let uri = format!("file://{}", ws.path().join("src/lib.rs").display());
+    server
+        .send_response(
+            req["id"].clone(),
+            json!({
+                "changes": {
+                    uri: [{
+                        "range": { "start": { "line": 0, "character": 7 }, "end": { "line": 0, "character": 15 } },
+                        "newText": "new_name"
+                    }]
+                }
+            }),
+        )
+        .await;
+    let out = ren_task.await.unwrap().unwrap();
+    assert!(out.contains("Rename preview"), "got: {out}");
+    assert!(out.contains("src/lib.rs: 1 edit(s)"), "got: {out}");
+
+    mgr.shutdown().await;
+}

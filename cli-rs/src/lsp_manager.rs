@@ -1858,6 +1858,45 @@ impl LspManager {
                 },
                 "required": ["query"]
             })),
+            lsp_tool("lsp_completion", "Return completion candidates at (path, 1-based line, 0-based character).", json!({
+                "type": "object",
+                "properties": {
+                    "path": { "type": "string" },
+                    "line": { "type": "integer" },
+                    "character": { "type": "integer" }
+                },
+                "required": ["path", "line", "character"]
+            })),
+            lsp_tool("lsp_code_actions", "List available code actions/quick-fixes for a line range (read-only proposal).", json!({
+                "type": "object",
+                "properties": {
+                    "path": { "type": "string" },
+                    "line": { "type": "integer" },
+                    "character": { "type": "integer" },
+                    "endLine": { "type": "integer" },
+                    "endCharacter": { "type": "integer" }
+                },
+                "required": ["path", "line", "character"]
+            })),
+            lsp_tool("lsp_format", "Return language-server formatting edits for a file without modifying it.", json!({
+                "type": "object",
+                "properties": {
+                    "path": { "type": "string" },
+                    "tabSize": { "type": "integer" },
+                    "insertSpaces": { "type": "boolean" }
+                },
+                "required": ["path"]
+            })),
+            lsp_tool("lsp_rename", "Preview workspace rename edits for a symbol at (path, 1-based line, 0-based character) without modifying files.", json!({
+                "type": "object",
+                "properties": {
+                    "path": { "type": "string" },
+                    "line": { "type": "integer" },
+                    "character": { "type": "integer" },
+                    "newName": { "type": "string" }
+                },
+                "required": ["path", "line", "character", "newName"]
+            })),
         ]
     }
 
@@ -1871,6 +1910,10 @@ impl LspManager {
                 | "lsp_hover"
                 | "lsp_document_symbols"
                 | "lsp_workspace_symbols"
+                | "lsp_completion"
+                | "lsp_code_actions"
+                | "lsp_format"
+                | "lsp_rename"
         )
     }
 
@@ -2581,6 +2624,99 @@ impl LspManager {
                     .await?;
                 Ok(format_symbols(&res))
             }
+            "lsp_completion" | "lsp_code_actions" | "lsp_rename" => {
+                let rel = args
+                    .get("path")
+                    .and_then(|v| v.as_str())
+                    .ok_or("missing path")?;
+                let line1 = args
+                    .get("line")
+                    .and_then(|v| v.as_u64())
+                    .ok_or("missing line")?;
+                let ch = args
+                    .get("character")
+                    .and_then(|v| v.as_u64())
+                    .ok_or("missing character")?;
+                let (sess, abs, _) = self.session_for_file(rel, cancel).await?;
+                let sync = sess.sync_document(&abs, rel).await?;
+                let pos = json!({ "line": line1.saturating_sub(1), "character": ch });
+                match name {
+                    "lsp_completion" => {
+                        let res = sess
+                            .request_with_cancel(
+                                "textDocument/completion",
+                                json!({ "textDocument": { "uri": sync.uri }, "position": pos }),
+                                cancel,
+                            )
+                            .await?;
+                        Ok(format_completions(&res))
+                    }
+                    "lsp_code_actions" => {
+                        let end_line1 = args.get("endLine").and_then(|v| v.as_u64()).unwrap_or(line1);
+                        let end_ch = args.get("endCharacter").and_then(|v| v.as_u64()).unwrap_or(ch);
+                        let range = json!({
+                            "start": pos,
+                            "end": { "line": end_line1.saturating_sub(1), "character": end_ch }
+                        });
+                        let res = sess
+                            .request_with_cancel(
+                                "textDocument/codeAction",
+                                json!({
+                                    "textDocument": { "uri": sync.uri },
+                                    "range": range,
+                                    "context": { "diagnostics": [] }
+                                }),
+                                cancel,
+                            )
+                            .await?;
+                        Ok(format_code_actions(&res))
+                    }
+                    _ => {
+                        let new_name = args
+                            .get("newName")
+                            .and_then(|v| v.as_str())
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .ok_or("missing newName")?;
+                        let res = sess
+                            .request_with_cancel(
+                                "textDocument/rename",
+                                json!({
+                                    "textDocument": { "uri": sync.uri },
+                                    "position": pos,
+                                    "newName": new_name
+                                }),
+                                cancel,
+                            )
+                            .await?;
+                        Ok(format_workspace_edit(&self.workspace, &res))
+                    }
+                }
+            }
+            "lsp_format" => {
+                let rel = args
+                    .get("path")
+                    .and_then(|v| v.as_str())
+                    .ok_or("missing path")?;
+                let tab_size = args.get("tabSize").and_then(|v| v.as_u64()).unwrap_or(4);
+                let insert_spaces = args
+                    .get("insertSpaces")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(true);
+                let (sess, abs, _) = self.session_for_file(rel, cancel).await?;
+                let sync = sess.sync_document(&abs, rel).await?;
+                let res = sess
+                    .request_with_cancel(
+                        "textDocument/formatting",
+                        json!({
+                            "textDocument": { "uri": sync.uri },
+                            "options": { "tabSize": tab_size, "insertSpaces": insert_spaces }
+                        }),
+                        cancel,
+                    )
+                    .await?;
+                Ok(format_text_edits(rel, &res))
+            }
             "lsp_workspace_symbols" => {
                 let query = args
                     .get("query")
@@ -2984,6 +3120,126 @@ fn collect_symbols_recursive(
         if let Some(children) = item.get("children").and_then(|v| v.as_array()) {
             collect_symbols_recursive(children, depth + 1, lines, max_lines);
         }
+    }
+}
+
+fn format_completions(res: &Value) -> String {
+    let items = if let Some(arr) = res.as_array() {
+        arr
+    } else if let Some(arr) = res.get("items").and_then(|v| v.as_array()) {
+        arr
+    } else {
+        return "No completions.".into();
+    };
+    if items.is_empty() {
+        return "No completions.".into();
+    }
+    let mut lines = Vec::new();
+    for item in items.iter().take(50) {
+        let label = item.get("label").and_then(|v| v.as_str()).unwrap_or("");
+        if label.is_empty() {
+            continue;
+        }
+        let detail = item
+            .get("detail")
+            .and_then(|v| v.as_str())
+            .map(|d| format!(" — {d}"))
+            .unwrap_or_default();
+        lines.push(format!("- {label}{detail}"));
+    }
+    if lines.is_empty() {
+        "No completions.".into()
+    } else {
+        lines.join("\n")
+    }
+}
+
+fn format_code_actions(res: &Value) -> String {
+    let Some(arr) = res.as_array() else {
+        return "No code actions.".into();
+    };
+    if arr.is_empty() {
+        return "No code actions.".into();
+    }
+    let mut lines = Vec::new();
+    for action in arr.iter().take(30) {
+        let title = action.get("title").and_then(|v| v.as_str()).unwrap_or("");
+        if title.is_empty() {
+            continue;
+        }
+        let kind = action
+            .get("kind")
+            .and_then(|v| v.as_str())
+            .map(|k| format!(" [{k}]"))
+            .unwrap_or_default();
+        lines.push(format!("- {title}{kind}"));
+    }
+    if lines.is_empty() {
+        "No code actions.".into()
+    } else {
+        lines.join("\n")
+    }
+}
+
+fn format_text_edits(path: &str, res: &Value) -> String {
+    let Some(arr) = res.as_array() else {
+        return format!("No formatting edits for {path}.");
+    };
+    if arr.is_empty() {
+        return format!("No formatting edits for {path}.");
+    }
+    let mut lines = vec![format!("Formatting preview for {path} ({} edit(s)):", arr.len())];
+    for edit in arr.iter().take(40) {
+        let start_line = edit
+            .pointer("/range/start/line")
+            .and_then(|v| v.as_u64())
+            .unwrap_or(0)
+            + 1;
+        let end_line = edit
+            .pointer("/range/end/line")
+            .and_then(|v| v.as_u64())
+            .unwrap_or(0)
+            + 1;
+        let new_text = edit
+            .get("newText")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .replace('\n', "\\n");
+        let preview: String = new_text.chars().take(80).collect();
+        lines.push(format!("- L{start_line}-L{end_line}: `{preview}`"));
+    }
+    lines.join("\n")
+}
+
+fn format_workspace_edit(workspace: &Path, res: &Value) -> String {
+    if res.is_null() {
+        return "No rename edits proposed.".into();
+    }
+    let mut lines = Vec::new();
+    if let Some(changes) = res.get("changes").and_then(|v| v.as_object()) {
+        for (uri, edits) in changes {
+            let rel = uri_to_rel(workspace, uri);
+            let count = edits.as_array().map(|a| a.len()).unwrap_or(0);
+            lines.push(format!("- {rel}: {count} edit(s)"));
+        }
+    }
+    if let Some(doc_changes) = res.get("documentChanges").and_then(|v| v.as_array()) {
+        for dc in doc_changes {
+            let uri = dc
+                .pointer("/textDocument/uri")
+                .and_then(|v| v.as_str())
+                .unwrap_or("");
+            if !uri.is_empty() {
+                let rel = uri_to_rel(workspace, uri);
+                let count = dc.get("edits").and_then(|v| v.as_array()).map(|a| a.len()).unwrap_or(0);
+                lines.push(format!("- {rel}: {count} edit(s)"));
+            }
+        }
+    }
+    if lines.is_empty() {
+        "No rename edits proposed.".into()
+    } else {
+        format!("Rename preview (read-only, apply via edit_file):\n{}", lines.join("\n"))
     }
 }
 
