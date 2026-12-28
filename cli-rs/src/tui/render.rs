@@ -354,7 +354,12 @@ fn draw_ui_inner(f: &mut Frame, state: &mut TuiState) {
         let ac_list = List::new(list_items)
             .style(modal_surface_style(t))
             .highlight_symbol("▶ ")
-            .highlight_style(Style::default().fg(t.accent()).add_modifier(Modifier::BOLD))
+            .highlight_style(
+                    Style::default()
+                        .fg(super::theme::ThemeTokens::for_theme(t).accent)
+                        .bg(super::theme::ThemeTokens::for_theme(t).selected_bg)
+                        .add_modifier(Modifier::BOLD),
+                )
             .block(
                 Block::default()
                     .title(" Suggestions (Tab=Complete, Click/Scroll) ")
@@ -600,9 +605,60 @@ fn modal_popup_rect(modal: &OverlayModal, compact: bool, area: Rect) -> Option<R
     Some(centered_rect(px, py, area))
 }
 
+fn dim_buffer_scrim(buf: &mut ratatui::buffer::Buffer) {
+    if super::animations::no_color_enabled() {
+        return;
+    }
+    let area = buf.area;
+    for y in area.top()..area.bottom() {
+        for x in area.left()..area.right() {
+            if let Some(cell) = buf.cell_mut((x, y)) {
+                cell.modifier.insert(Modifier::DIM);
+            }
+        }
+    }
+}
+
+fn wrap_plain_text_to_width(text: &str, max_width: usize) -> String {
+    let w = max_width.max(8);
+    let mut out = Vec::new();
+    for raw in text.split('\n') {
+        let line = raw.strip_suffix('\r').unwrap_or(raw);
+        if line.is_empty() {
+            out.push(String::new());
+            continue;
+        }
+        let mut cur = String::new();
+        let mut cur_w = 0usize;
+        for ch in line.chars() {
+            if ch.is_control() && ch != '\t' {
+                continue;
+            }
+            let cw = if ch == '\t' {
+                4
+            } else {
+                Span::raw(ch.to_string()).width()
+            };
+            if cur_w + cw > w && !cur.is_empty() {
+                out.push(std::mem::take(&mut cur));
+                cur_w = 0;
+            }
+            cur.push(ch);
+            cur_w += cw;
+        }
+        if !cur.is_empty() {
+            out.push(cur);
+        }
+    }
+    out.join("\n")
+}
+
 fn draw_overlay_modal(f: &mut Frame, state: &mut TuiState, compact: bool, area: Rect) {
     let t = state.theme;
     state.click_regions.modal_list_rows.clear();
+    if state.modal != OverlayModal::None {
+        dim_buffer_scrim(f.buffer_mut());
+    }
     let area = state.modal_transition.interpolate_rect(area);
     if state.modal != OverlayModal::None {
         state.click_regions.modal_rect = modal_popup_rect(&state.modal, compact, area);
@@ -619,6 +675,7 @@ fn draw_overlay_modal(f: &mut Frame, state: &mut TuiState, compact: bool, area: 
                     " Select Model (Type to filter, Enter=Switch, Tab=IDs, Drag=Copy, Esc=Close) ",
                 )
                 .borders(Borders::ALL)
+                .border_type(ratatui::widgets::BorderType::Rounded)
                 .border_style(Style::default().fg(t.accent()))
                 .style(modal_surface_style(t));
             let inner = outer.inner(popup);
@@ -903,7 +960,12 @@ fn draw_overlay_modal(f: &mut Frame, state: &mut TuiState, compact: bool, area: 
             let list = List::new(items)
                 .style(modal_surface_style(t))
                 .highlight_symbol("▶ ")
-                .highlight_style(Style::default().fg(t.accent()).add_modifier(Modifier::BOLD))
+                .highlight_style(
+                    Style::default()
+                        .fg(super::theme::ThemeTokens::for_theme(t).accent)
+                        .bg(super::theme::ThemeTokens::for_theme(t).selected_bg)
+                        .add_modifier(Modifier::BOLD),
+                )
                 .block(
                     Block::default()
                         .title(" Sessions (Enter=Resume, k=Delete…, d=IDs, Esc=Close) ")
@@ -1048,7 +1110,12 @@ fn draw_overlay_modal(f: &mut Frame, state: &mut TuiState, compact: bool, area: 
             let list = List::new(items)
                 .style(modal_surface_style(t))
                 .highlight_symbol("▶ ")
-                .highlight_style(Style::default().fg(t.accent()).add_modifier(Modifier::BOLD))
+                .highlight_style(
+                    Style::default()
+                        .fg(super::theme::ThemeTokens::for_theme(t).accent)
+                        .bg(super::theme::ThemeTokens::for_theme(t).selected_bg)
+                        .add_modifier(Modifier::BOLD),
+                )
                 .block(
                     Block::default()
                         .title(" Background jobs (x=Kill, Esc=Close) ")
@@ -1073,19 +1140,21 @@ fn draw_overlay_modal(f: &mut Frame, state: &mut TuiState, compact: bool, area: 
         OverlayModal::Doctor => {
             let popup = centered_rect(if compact { 92 } else { 75 }, 65, area);
             f.render_widget(Clear, popup);
-            let body = if state.doctor_report.is_empty() {
+            let raw_body = if state.doctor_report.is_empty() {
                 "Press F12 to refresh doctor report.".into()
             } else {
                 expand_tabs_for_tui(&state.doctor_report)
             };
+            let inner_w = popup.width.saturating_sub(2) as usize;
+            let body = wrap_plain_text_to_width(&raw_body, inner_w);
             let p = Paragraph::new(body)
                 .style(modal_surface_style(t))
                 .scroll((state.modal_scroll.min(u16::MAX as usize) as u16, 0))
-                .wrap(Wrap { trim: false })
                 .block(
                     Block::default()
                         .title(" Champ Doctor (F12=Refresh, Esc=Close) ")
                         .borders(Borders::ALL)
+                        .border_type(ratatui::widgets::BorderType::Rounded)
                         .border_style(Style::default().fg(t.ok()))
                         .style(modal_surface_style(t)),
                 );

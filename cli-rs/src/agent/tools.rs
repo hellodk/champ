@@ -1222,7 +1222,7 @@ pub(super) async fn execute_inner_with_context(
             if paths_arr.is_empty() {
                 return Err("paths array must not be empty".into());
             }
-            const MAX_BATCH_FILES: usize = 12;
+            const MAX_BATCH_FILES: usize = 25;
             let per_file_cap = args
                 .get("max_chars_per_file")
                 .and_then(|v| v.as_u64())

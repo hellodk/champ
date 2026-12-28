@@ -529,6 +529,7 @@ fn transcript_prefix_lines(state: &TuiState, width: u16) -> TranscriptRenderResu
     let mut last_error_action_line_idx = None;
     let mut item_line_ranges: Vec<(usize, usize)> = Vec::with_capacity(state.transcript.len());
 
+    let tok = super::theme::ThemeTokens::for_theme(t);
     for item in &state.transcript {
         let item_start = lines.len();
         let card_bg = match item.kind {
@@ -539,11 +540,24 @@ fn transcript_prefix_lines(state: &TuiState, width: u16) -> TranscriptRenderResu
             TranscriptKind::Error => t.err(),
             TranscriptKind::User if item.inline_error.is_some() => t.err(),
             TranscriptKind::User => t.accent(),
+            TranscriptKind::Tool => {
+                let lower = item.text.to_ascii_lowercase();
+                if lower.contains("shell") || lower.contains("terminal") || lower.contains("test") {
+                    tok.sem_shell
+                } else if lower.contains("mcp") || lower.contains("web") || lower.contains("delegate") {
+                    tok.sem_mcp
+                } else if lower.contains("write") || lower.contains("edit") || lower.contains("delete") {
+                    tok.sem_write
+                } else {
+                    tok.sem_read
+                }
+            }
+            TranscriptKind::System => tok.fg_tertiary,
             _ => t.hairline(),
         };
         let text_fg = match item.kind {
             TranscriptKind::Error => t.err(),
-            TranscriptKind::System => t.muted(),
+            TranscriptKind::System => tok.fg_tertiary,
             _ => t.fg(),
         };
         let row_style = Style::default().bg(card_bg);
@@ -574,18 +588,61 @@ fn transcript_prefix_lines(state: &TuiState, width: u16) -> TranscriptRenderResu
         let code_style = Style::default()
             .fg(t.accent())
             .bg(t.user_card_bg());
+        let mut in_fence = false;
         for raw_l in item.text.split('\n') {
             let l = raw_l.strip_suffix('\r').unwrap_or(raw_l);
+            if item.kind == TranscriptKind::Assistant && l.trim_start().starts_with("```") {
+                in_fence = !in_fence;
+                let lang = l.trim_start().trim_start_matches('`').trim();
+                let label = if in_fence {
+                    if lang.is_empty() {
+                        "╭─ code ─".to_string()
+                    } else {
+                        format!("╭─ {lang} ─")
+                    }
+                } else {
+                    "╰────────".to_string()
+                };
+                lines.push(
+                    Line::from(vec![
+                        Span::styled("▎ ", Style::default().fg(bar_color).bg(card_bg)),
+                        Span::styled(
+                            label,
+                            Style::default().fg(tok.fg_tertiary).bg(tok.elevated_bg),
+                        ),
+                    ])
+                    .style(Style::default().bg(tok.elevated_bg)),
+                );
+                continue;
+            }
             let wrapped_rows = if width > 0 {
                 wrap_line_for_gutter(l, content_w)
             } else {
                 vec![l.to_string()]
             };
             for row_text in wrapped_rows {
-                let mut spans = vec![
-                    Span::styled("▎ ", Style::default().fg(bar_color).bg(card_bg)),
-                ];
-                if item.kind == TranscriptKind::Assistant {
+                let mut spans = vec![Span::styled(
+                    "▎ ",
+                    Style::default().fg(bar_color).bg(card_bg),
+                )];
+                if item.kind == TranscriptKind::Assistant && in_fence {
+                    spans.push(Span::styled(
+                        row_text,
+                        Style::default().fg(tok.sem_read).bg(tok.elevated_bg),
+                    ));
+                } else if item.kind == TranscriptKind::Assistant
+                    && (row_text.starts_with("# ")
+                        || row_text.starts_with("## ")
+                        || row_text.starts_with("### "))
+                {
+                    spans.push(Span::styled(
+                        row_text,
+                        Style::default()
+                            .fg(t.accent())
+                            .bg(card_bg)
+                            .add_modifier(Modifier::BOLD),
+                    ));
+                } else if item.kind == TranscriptKind::Assistant {
                     spans.extend(parse_inline_markdown_spans(
                         &row_text,
                         base_text_style,
@@ -1503,9 +1560,19 @@ pub fn draw_v8_layout(f: &mut Frame, state: &mut TuiState) {
     }
     state.input_scroll = scroll;
 
+    let composer_border_color = if state.modal != OverlayModal::None
+        || state.pending_approval.is_some()
+        || state.pending_question.is_some()
+    {
+        t.hairline()
+    } else if state.mode_label.eq_ignore_ascii_case("autonomous") {
+        t.warn()
+    } else {
+        t.accent()
+    };
     let mut input_block = Block::default()
         .borders(Borders::BOTTOM)
-        .border_style(Style::default().fg(t.hairline()))
+        .border_style(Style::default().fg(composer_border_color))
         .style(Style::default().bg(t.composer_bg()).fg(t.fg()));
     if visual_rows.len() > visible {
         input_block = input_block.title_bottom(
