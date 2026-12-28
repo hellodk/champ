@@ -873,13 +873,6 @@ impl TuiState {
             self.cycle_permission_mode(cmd_tx);
             return;
         }
-        if key.code == KeyCode::Char('?')
-            && self.input.is_empty()
-            && self.modal == OverlayModal::None
-        {
-            self.show_keybindings = !self.show_keybindings;
-            return;
-        }
         if key.code == KeyCode::Esc
             && self.modal == OverlayModal::None
             && self.pending_approval.is_none()
