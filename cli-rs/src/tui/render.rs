@@ -2026,10 +2026,16 @@ fn draw_overlay_modal(f: &mut Frame, state: &mut TuiState, compact: bool, area: 
                     .collect();
                 (rows, Some(sel))
             };
+            let tok = super::theme::ThemeTokens::for_theme(t);
             let list = List::new(items)
                 .style(modal_surface_style(t))
                 .highlight_symbol("▶ ")
-                .highlight_style(Style::default().fg(t.accent()).add_modifier(Modifier::BOLD));
+                .highlight_style(
+                    Style::default()
+                        .fg(tok.accent)
+                        .bg(tok.selected_bg)
+                        .add_modifier(Modifier::BOLD),
+                );
             let mut list_state = ListState::default().with_selected(selected);
             let total_ap = selected.map(|_| filtered.len()).unwrap_or(0);
             f.render_stateful_widget(list, ap_chunks[1], &mut list_state);

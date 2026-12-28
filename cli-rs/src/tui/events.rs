@@ -46,6 +46,11 @@ pub const ACTION_PALETTE_ITEMS: &[(&str, &str)] = &[
     ("plan", "Inspect Plan"),
     ("mcp", "Inspect MCP"),
     ("lsp", "Inspect LSP & Diagnostics"),
+    ("logs", "Diagnostic Logs (/logs)"),
+    ("audit", "Audit Log (/audit)"),
+    ("policy", "Tool Policy (/policy)"),
+    ("routing", "Routing Explain (/routing)"),
+    ("settings", "Settings (/settings)"),
     ("doctor", "Run /doctor"),
     ("theme", "Toggle Theme (^T)"),
     ("sessions", "Sessions (/sessions)"),
@@ -1630,8 +1635,16 @@ impl TuiState {
 
         match key.code {
             KeyCode::Esc => {
-                self.modal = OverlayModal::None;
-                self.modal_scroll = 0;
+                if !next_filter.is_empty() {
+                    next_filter.clear();
+                    self.modal = OverlayModal::ActionPalette {
+                        cursor: 0,
+                        filter: next_filter,
+                    };
+                } else {
+                    self.modal = OverlayModal::None;
+                    self.modal_scroll = 0;
+                }
             }
             KeyCode::Up => {
                 cur = cur.saturating_sub(1);
@@ -1696,6 +1709,25 @@ impl TuiState {
                         self.active_inspector = ActiveInspector::Lsp;
                         self.rail_overlay_open = false;
                         let _ = cmd_tx.send(WorkerCmd::SyncIntegrations);
+                    }
+                    Some("logs") => {
+                        self.modal = OverlayModal::Logs;
+                        self.modal_scroll = 0;
+                    }
+                    Some("audit") => {
+                        self.modal = OverlayModal::Audit;
+                        self.modal_scroll = 0;
+                    }
+                    Some("policy") => {
+                        self.modal = OverlayModal::Policy;
+                        self.modal_scroll = 0;
+                    }
+                    Some("routing") => {
+                        self.modal = OverlayModal::RoutingExplain;
+                        self.modal_scroll = 0;
+                    }
+                    Some("settings") => {
+                        self.modal = OverlayModal::Settings { cursor: 0 };
                     }
                     Some("doctor") => self.open_doctor_modal(),
                     Some("theme") => {
@@ -2573,8 +2605,16 @@ impl TuiState {
 
         match key.code {
             KeyCode::Esc => {
-                self.modal = OverlayModal::None;
-                self.modal_scroll = 0;
+                if !next_filter.is_empty() {
+                    next_filter.clear();
+                    self.modal = OverlayModal::ModelPicker {
+                        cursor: 0,
+                        filter: next_filter,
+                    };
+                } else {
+                    self.modal = OverlayModal::None;
+                    self.modal_scroll = 0;
+                }
             }
             KeyCode::Up => {
                 cur = cur.saturating_sub(1);
