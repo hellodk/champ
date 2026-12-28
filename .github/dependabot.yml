@@ -34,3 +34,17 @@ updates:
           - "patch"
     commit-message:
       prefix: "chore(deps)"
+
+  - package-ecosystem: "cargo"
+    directory: "/cli-rs"
+    schedule:
+      interval: "weekly"
+      day: "monday"
+    open-pull-requests-limit: 5
+    groups:
+      rust-minor-patch:
+        update-types:
+          - "minor"
+          - "patch"
+    commit-message:
+      prefix: "chore(deps-rust)"
