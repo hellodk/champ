@@ -8,6 +8,9 @@ on:
         type: boolean
         default: false
 
+permissions:
+  contents: read
+
 jobs:
   endpoint-smoke:
     name: Endpoint Smoke Tests (mock + optional live)
