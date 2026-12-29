@@ -460,6 +460,187 @@ fn clear_conversation_resets_attention_tokens_and_requests_terminal_clear() {
 }
 
 #[test]
+fn conversation_cleared_preserves_prompt_history_for_up_arrow() {
+    let ws = temp_ws("clear-preserves-history");
+    let mut st = build_state(&ws, TuiTheme::Light);
+    st.prompt_history = vec!["/model".into(), "explain src/main.rs".into()];
+    st.history_index = Some(1);
+    st.history_draft = "draft".into();
+    st.push_item(TranscriptKind::User, "explain src/main.rs");
+
+    st.apply_worker_event(champ_cli_rs::tui::state::WorkerEvent::ConversationCleared);
+
+    assert_eq!(
+        st.prompt_history,
+        vec!["/model".to_string(), "explain src/main.rs".to_string()]
+    );
+    assert_eq!(st.history_index, None);
+    assert!(st.history_draft.is_empty());
+
+    let _ = std::fs::remove_dir_all(&ws);
+}
+
+#[test]
+fn sessions_discovery_exposes_created_at_preview_and_prune_stale() {
+    let ws = temp_ws("sessions-metadata-prune");
+    let sessions_dir = champ_cli_rs::session::sessions_dir(&ws);
+    std::fs::create_dir_all(&sessions_dir).unwrap();
+
+    let now_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as i64;
+    let old_ms = now_ms - (10 * 24 * 60 * 60 * 1000);
+
+    let fresh_path = sessions_dir.join("sess-fresh.jsonl");
+    std::fs::write(
+        &fresh_path,
+        format!(
+            "{{\"kind\":\"header\",\"id\":\"sess-fresh\",\"createdAt\":{now_ms},\"model\":\"test-model\"}}\n{{\"kind\":\"messages\",\"at\":{now_ms},\"messages\":[{{\"role\":\"user\",\"content\":\"fix login redirect bug\"}}]}}\n"
+        ),
+    )
+    .unwrap();
+
+    let stale_path = sessions_dir.join("sess-stale.jsonl");
+    std::fs::write(
+        &stale_path,
+        format!(
+            "{{\"kind\":\"header\",\"id\":\"sess-stale\",\"createdAt\":{old_ms},\"model\":\"old-model\"}}\n{{\"kind\":\"messages\",\"at\":{old_ms},\"messages\":[{{\"role\":\"user\",\"content\":\"old experiment\"}}]}}\n"
+        ),
+    )
+    .unwrap();
+
+    let discovery = champ_cli_rs::session::discover_sessions_bounded(
+        &ws,
+        champ_cli_rs::session::TUI_SESSION_DISCOVERY_BUDGET,
+    )
+    .unwrap();
+    assert_eq!(discovery.sessions.len(), 2);
+    let fresh = discovery
+        .sessions
+        .iter()
+        .find(|s| s.id == "sess-fresh")
+        .unwrap();
+    assert_eq!(fresh.created_at, Some(now_ms));
+    assert_eq!(fresh.preview.as_deref(), Some("fix login redirect bug"));
+
+    let mut st = build_state(&ws, TuiTheme::Light);
+    st.available_sessions = discovery
+        .sessions
+        .into_iter()
+        .map(|s| champ_cli_rs::tui::state::SessionRow {
+            stale: champ_cli_rs::session::is_session_stale(
+                &s,
+                now_ms,
+                champ_cli_rs::session::STALE_SESSION_AGE_MS,
+            ),
+            label: s.id.clone(),
+            id: s.id,
+            created_at: s.created_at,
+            last_activity_at: s.last_activity_at,
+            model: s.model,
+            messages: s.messages,
+            checkpoints: s.checkpoints,
+            preview: s.preview,
+            path: s.path,
+        })
+        .collect();
+    st.modal = champ_cli_rs::tui::state::OverlayModal::Sessions { cursor: 0 };
+
+    let (cmd_tx, _cmd_rx) = std::sync::mpsc::channel();
+    let abort = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    st.handle_key(
+        crossterm::event::KeyEvent::new(
+            crossterm::event::KeyCode::Char('p'),
+            crossterm::event::KeyModifiers::NONE,
+        ),
+        &cmd_tx,
+        &abort,
+    );
+    assert!(matches!(
+        st.modal,
+        champ_cli_rs::tui::state::OverlayModal::ConfirmPruneStaleSessions { count: 1, .. }
+    ));
+
+    st.handle_key(
+        crossterm::event::KeyEvent::new(
+            crossterm::event::KeyCode::Enter,
+            crossterm::event::KeyModifiers::NONE,
+        ),
+        &cmd_tx,
+        &abort,
+    );
+    assert_eq!(st.available_sessions.len(), 1);
+    assert_eq!(st.available_sessions[0].id, "sess-fresh");
+    assert!(fresh_path.exists());
+    assert!(!stale_path.exists());
+
+    let _ = std::fs::remove_dir_all(&ws);
+}
+
+#[test]
+fn single_muted_wood_bell_triggers_on_turn_done_error_approval_and_question() {
+    use champ_cli_rs::tui::bell::BellCue;
+    use champ_cli_rs::tui::state::WorkerEvent;
+
+    let ws = temp_ws("bell-everywhere");
+    let mut st = build_state(&ws, TuiTheme::Light);
+
+    // Cancelled turn should NOT ring
+    st.apply_worker_event(WorkerEvent::TurnFinished {
+        ok: false,
+        cancelled: true,
+        message: "Cancelled".into(),
+        provider: "p".into(),
+        model: "m".into(),
+        context_window: 0,
+        tokens_est: 0,
+        mode_label: "supervised".into(),
+        route_label: String::new(),
+    });
+    assert_eq!(st.pending_bell, None);
+
+    // Successful turn rings
+    st.apply_worker_event(WorkerEvent::TurnFinished {
+        ok: true,
+        cancelled: false,
+        message: "Done".into(),
+        provider: "p".into(),
+        model: "m".into(),
+        context_window: 0,
+        tokens_est: 0,
+        mode_label: "supervised".into(),
+        route_label: String::new(),
+    });
+    assert_eq!(st.pending_bell.take(), Some(BellCue::MutedWoodError));
+
+    // Failed turn rings
+    st.apply_worker_event(WorkerEvent::TurnFinished {
+        ok: false,
+        cancelled: false,
+        message: "boom".into(),
+        provider: "p".into(),
+        model: "m".into(),
+        context_window: 0,
+        tokens_est: 0,
+        mode_label: "supervised".into(),
+        route_label: String::new(),
+    });
+    assert_eq!(st.pending_bell.take(), Some(BellCue::MutedWoodError));
+
+    // Question prompt rings
+    let (tx, _rx) = std::sync::mpsc::channel();
+    st.apply_worker_event(WorkerEvent::AskUserRequest {
+        question: "Continue?".into(),
+        options: vec!["Yes".into(), "No".into()],
+        reply: tx,
+    });
+    assert_eq!(st.pending_bell.take(), Some(BellCue::MutedWoodError));
+
+    let _ = std::fs::remove_dir_all(&ws);
+}
+
+#[test]
 fn job_tray_shows_elapsed_no_timeout_and_stuck_attention_strip() {
     let _env_guard = champ_cli_rs::security::TEST_ENV_LOCK
         .lock()

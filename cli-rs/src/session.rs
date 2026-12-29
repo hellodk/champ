@@ -7,10 +7,12 @@ use serde_json::{json, Value};
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SessionSummary {
     pub id: String,
+    pub created_at: Option<i64>,
     pub model: Option<String>,
     pub messages: usize,
     pub checkpoints: usize,
     pub last_activity_at: i64,
+    pub preview: Option<String>,
     pub path: PathBuf,
 }
 
@@ -96,6 +98,22 @@ struct ParsedLog {
     messages: usize,
     checkpoints: usize,
     last_activity_at: i64,
+    preview: Option<String>,
+}
+
+fn extract_prompt_preview(raw: &str) -> Option<String> {
+    let single = raw.split_whitespace().collect::<Vec<_>>().join(" ");
+    if single.is_empty() {
+        return None;
+    }
+    const MAX_PREVIEW_CHARS: usize = 60;
+    if single.chars().count() <= MAX_PREVIEW_CHARS {
+        Some(single)
+    } else {
+        let mut s: String = single.chars().take(MAX_PREVIEW_CHARS - 1).collect();
+        s.push('…');
+        Some(s)
+    }
 }
 
 fn parse_log(raw: &str) -> ParsedLog {
@@ -106,6 +124,7 @@ fn parse_log(raw: &str) -> ParsedLog {
         messages: 0,
         checkpoints: 0,
         last_activity_at: 0,
+        preview: None,
     };
     for line in raw.lines() {
         let trimmed = line.trim();
@@ -138,11 +157,22 @@ fn parse_log(raw: &str) -> ParsedLog {
                 }
             }
             "messages" => {
-                let count = record
-                    .get("messages")
-                    .and_then(|m| m.as_array())
-                    .map(|a| a.len())
-                    .unwrap_or(0);
+                let msgs = record.get("messages").and_then(|m| m.as_array());
+                let count = msgs.map(|a| a.len()).unwrap_or(0);
+                if out.preview.is_none() {
+                    if let Some(arr) = msgs {
+                        for msg in arr {
+                            if msg.get("role").and_then(|r| r.as_str()) == Some("user") {
+                                if let Some(content) = msg.get("content").and_then(|c| c.as_str()) {
+                                    if let Some(p) = extract_prompt_preview(content) {
+                                        out.preview = Some(p);
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
                 out.messages += count;
                 if let Some(ts) = record.get("at").and_then(|v| v.as_i64()) {
                     if ts > out.last_activity_at {
@@ -216,10 +246,12 @@ pub fn list_sessions(workspace: &Path) -> Result<Vec<SessionSummary>, String> {
         }
         summaries.push(SessionSummary {
             id: id.to_string(),
+            created_at: parsed.created_at,
             model: parsed.model,
             messages: parsed.messages,
             checkpoints: parsed.checkpoints,
             last_activity_at: parsed.last_activity_at,
+            preview: parsed.preview,
             path,
         });
     }
@@ -344,10 +376,12 @@ pub fn discover_sessions_bounded(
         }
         discovery.sessions.push(SessionSummary {
             id: header_id,
+            created_at: parsed.created_at,
             model: parsed.model,
             messages: parsed.messages,
             checkpoints: parsed.checkpoints,
             last_activity_at: parsed.last_activity_at,
+            preview: parsed.preview,
             path,
         });
     }
@@ -360,7 +394,7 @@ pub fn discover_sessions_bounded(
     Ok(discovery)
 }
 
-fn format_last_activity_ist(ms: i64) -> String {
+pub fn format_last_activity_ist(ms: i64) -> String {
     // Compute IST (UTC+5:30) manually to avoid tz deps.
     if ms <= 0 {
         return "unknown".to_string();
@@ -389,6 +423,22 @@ fn format_last_activity_ist(ms: i64) -> String {
         _ => "???",
     };
     format!("{day:02} {month_name} {year}, {hour:02}:{min:02}:{sec:02} IST")
+}
+
+pub fn format_relative_age(ms: i64, now_ms: i64) -> String {
+    if ms <= 0 || now_ms <= 0 {
+        return "unknown".to_string();
+    }
+    let delta_secs = now_ms.saturating_sub(ms).max(0) / 1000;
+    if delta_secs < 60 {
+        "just now".to_string()
+    } else if delta_secs < 3600 {
+        format!("{}m ago", delta_secs / 60)
+    } else if delta_secs < 86_400 {
+        format!("{}h ago", delta_secs / 3600)
+    } else {
+        format!("{}d ago", delta_secs / 86_400)
+    }
 }
 
 // Howard Hinnant civil_from_days algorithm (public domain).

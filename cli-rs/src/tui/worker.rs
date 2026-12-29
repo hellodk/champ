@@ -1360,6 +1360,9 @@ pub fn run_tui_sync(workspace: &Path, flags: &Flags) -> i32 {
             state.pending_terminal_clear = false;
             let _ = terminal.clear();
         }
+        if let Some(cue) = state.pending_bell.take() {
+            super::bell::play_async(cue);
+        }
         let _ = terminal.draw(|f| draw_ui(f, &mut state));
 
         if event::poll(Duration::from_millis(60)).unwrap_or(false) {

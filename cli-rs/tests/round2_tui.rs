@@ -304,7 +304,13 @@ async fn scrollable_modals_and_searchable_model_picker() {
         .map(|i| SessionRow {
             id: format!("sess-{i:02}"),
             label: format!("sess-{i:02} · {i} msgs"),
+            created_at: None,
+            last_activity_at: 0,
+            model: None,
             messages: i,
+            checkpoints: 0,
+            preview: None,
+            stale: false,
             path: ws
                 .join(".champ")
                 .join("sessions")
@@ -936,7 +942,13 @@ async fn modal_mouse_scroll_and_row_click_and_copy_mouse_commands() {
         .map(|i| champ_cli_rs::tui::state::SessionRow {
             id: format!("s-{i}"),
             label: format!("Session {i}"),
+            created_at: None,
+            last_activity_at: 0,
+            model: None,
             messages: i + 1,
+            checkpoints: 0,
+            preview: None,
+            stale: false,
             path: ws
                 .join(".champ")
                 .join("sessions")
@@ -1433,7 +1445,13 @@ async fn sessions_modal_enter_emits_resume_session() {
     st.available_sessions = vec![SessionRow {
         id: "alpha".into(),
         label: "Alpha".into(),
+        created_at: None,
+        last_activity_at: 0,
+        model: None,
         messages: 3,
+        checkpoints: 0,
+        preview: None,
+        stale: false,
         path: path.clone(),
     }];
     st.modal = OverlayModal::Sessions { cursor: 0 };

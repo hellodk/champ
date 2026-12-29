@@ -227,7 +227,13 @@ fn apply_ui_setup(st: &mut TuiState, setup: &UiSetup) {
                 .map(|r| SessionRow {
                     id: r.id.clone(),
                     label: r.label.clone(),
+                    created_at: None,
+                    last_activity_at: 0,
+                    model: None,
                     messages: r.messages,
+                    checkpoints: 0,
+                    preview: None,
+                    stale: false,
                     path: sessions_dir.join(format!("{}.jsonl", r.id)),
                 })
                 .collect();

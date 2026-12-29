@@ -670,6 +670,7 @@ pub enum OverlayModal {
     Integrations,
     Sessions { cursor: usize },
     ConfirmSessionDelete { cursor: usize, row: SessionRow },
+    ConfirmPruneStaleSessions { cursor: usize, count: usize },
     Jobs { cursor: usize },
     Plan,
     Details,
@@ -903,7 +904,13 @@ pub fn capability_tags(caps: &crate::agent::providers::ModelCapabilities) -> Vec
 pub struct SessionRow {
     pub id: String,
     pub label: String,
+    pub created_at: Option<i64>,
+    pub last_activity_at: i64,
+    pub model: Option<String>,
     pub messages: usize,
+    pub checkpoints: usize,
+    pub preview: Option<String>,
+    pub stale: bool,
     pub path: PathBuf,
 }
 
@@ -959,15 +966,31 @@ impl TuiSessionDiscoveryState {
         self.sessions = discovery
             .sessions
             .into_iter()
-            .map(|session| SessionRow {
-                label: format!(
-                    "{} · {} msgs",
-                    truncate_chars(&session.id, 12),
-                    session.messages
-                ),
-                id: session.id,
-                messages: session.messages,
-                path: session.path,
+            .map(|session| {
+                let stale = crate::session::is_session_stale(
+                    &session,
+                    now_ms,
+                    crate::session::STALE_SESSION_AGE_MS,
+                );
+                let title = session
+                    .preview
+                    .as_deref()
+                    .map(|p| truncate_chars(p, 38))
+                    .unwrap_or_else(|| truncate_chars(&session.id, 12));
+                let age = crate::session::format_relative_age(session.last_activity_at, now_ms);
+                let stale_tag = if stale { " [stale]" } else { "" };
+                SessionRow {
+                    label: format!("{title} · {} msgs · {age}{stale_tag}", session.messages),
+                    id: session.id,
+                    created_at: session.created_at,
+                    last_activity_at: session.last_activity_at,
+                    model: session.model,
+                    messages: session.messages,
+                    checkpoints: session.checkpoints,
+                    preview: session.preview,
+                    stale,
+                    path: session.path,
+                }
             })
             .collect();
         self.report = if discovery.omitted_entries > 0
@@ -1609,6 +1632,7 @@ pub struct TuiState {
     pub show_keybindings: bool,
     pub mouse_capture_enabled: bool,
     pub pending_terminal_clear: bool,
+    pub pending_bell: Option<super::bell::BellCue>,
     pub logs_scroll: usize,
     pub modal_scroll: usize,
     pub worker_tx: Option<mpsc::Sender<WorkerCmd>>,
@@ -1797,6 +1821,7 @@ impl TuiState {
             show_keybindings: false,
             mouse_capture_enabled: super::clipboard::mouse_enabled_from_env(),
             pending_terminal_clear: false,
+            pending_bell: None,
             logs_scroll: 0,
             modal_scroll: 0,
             worker_tx: None,
@@ -2800,6 +2825,7 @@ impl TuiState {
                     let _ = reply.send(true);
                 } else {
                     self.pending_approval = Some(PendingApprovalState { request, reply });
+                    self.pending_bell = Some(super::bell::BellCue::MutedWoodError);
                 }
             }
             WorkerEvent::AskUserRequest {
@@ -2814,6 +2840,7 @@ impl TuiState {
                     answer: String::new(),
                     cursor: 0,
                 });
+                self.pending_bell = Some(super::bell::BellCue::MutedWoodError);
             }
             WorkerEvent::TurnFinished {
                 ok,
@@ -2850,6 +2877,7 @@ impl TuiState {
                             ),
                         );
                         self.attention_reason = Some(message.clone());
+                        self.pending_bell = Some(super::bell::BellCue::MutedWoodError);
                         let attached_inline = if !had_streamed {
                             if let Some(last) = self.transcript.last_mut() {
                                 if last.kind == TranscriptKind::User {
@@ -2899,6 +2927,9 @@ impl TuiState {
                 self.mode_label = mode_label;
                 if !route_label.is_empty() {
                     self.route_label = route_label;
+                }
+                if !cancelled {
+                    self.pending_bell = Some(super::bell::BellCue::MutedWoodError);
                 }
                 if !ok && !cancelled {
                     self.doctor_dot = "down".into();
@@ -3032,7 +3063,6 @@ impl TuiState {
             }
             WorkerEvent::ConversationCleared => {
                 self.clear_conversation();
-                self.rebuild_prompt_history();
                 self.push_item(TranscriptKind::System, "Cleared conversation history.");
             }
             WorkerEvent::Info(msg) => {
