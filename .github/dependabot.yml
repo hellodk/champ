@@ -25,6 +25,11 @@ updates:
       # vitest 4 removes environmentMatchGlobs and breaks 36 unit tests until config is migrated.
       - dependency-name: "vitest"
         versions: [">= 4.0.0"]
+      # Breaking major bumps held until dedicated migration PRs:
+      - dependency-name: "@anthropic-ai/sdk"
+        versions: [">= 1.0.0"]
+      - dependency-name: "js-yaml"
+        versions: [">= 5.0.0"]
     groups:
       dev-dependencies-minor-patch:
         dependency-type: "development"
@@ -48,6 +53,9 @@ updates:
       # rsa 0.9.x requires digest 0.10 / const-oid 0.9; sha2 0.11 pulls digest 0.11 / const-oid 0.10.
       - dependency-name: "sha2"
         versions: [">= 0.11.0"]
+      # walkdir 3 breaks cli-rs compilation until migrated.
+      - dependency-name: "walkdir"
+        versions: [">= 3.0.0"]
     groups:
       rust-minor-patch:
         update-types:
