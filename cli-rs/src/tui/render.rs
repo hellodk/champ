@@ -587,7 +587,8 @@ fn modal_popup_rect(modal: &OverlayModal, compact: bool, area: Rect) -> Option<R
         OverlayModal::KeybindingsHelp => (if compact { 92 } else { 72 }, 55),
         OverlayModal::ModelPicker { .. } => (if compact { 94 } else { 76 }, 68),
         OverlayModal::Settings { .. } => (if compact { 90 } else { 60 }, 45),
-        OverlayModal::Sessions { .. } => (if compact { 90 } else { 65 }, 55),
+        OverlayModal::Sessions { .. } => (if compact { 92 } else { 74 }, 62),
+        OverlayModal::ConfirmPruneStaleSessions { .. } => (if compact { 88 } else { 55 }, 24),
         OverlayModal::ConfirmSessionDelete { .. } => (if compact { 88 } else { 55 }, 24),
         OverlayModal::Integrations => (if compact { 90 } else { 72 }, 55),
         OverlayModal::Plan => (if compact { 92 } else { 70 }, 55),
@@ -933,12 +934,32 @@ fn draw_overlay_modal(f: &mut Frame, state: &mut TuiState, compact: bool, area: 
             record_list_rows(state, inner, opts.len(), 0);
         }
         OverlayModal::Sessions { cursor } => {
-            let popup = centered_rect(if compact { 90 } else { 65 }, 55, area);
+            let popup = centered_rect(if compact { 92 } else { 74 }, 62, area);
             f.render_widget(Clear, popup);
-            let (items, selected): (Vec<ListItem>, Option<usize>) =
+            let outer = Block::default()
+                .title(" Sessions (Enter=Resume, k/Del=Delete…, p=Prune stale, d=IDs, Esc=Close) ")
+                .borders(Borders::ALL)
+                .border_style(Style::default().fg(t.accent()))
+                .style(modal_surface_style(t));
+            let content = outer.inner(popup);
+            f.render_widget(outer, popup);
+
+            let chunks = Layout::default()
+                .direction(Direction::Vertical)
+                .constraints([Constraint::Min(3), Constraint::Length(4)])
+                .split(content);
+            let list_area = chunks[0];
+            let detail_area = chunks[1];
+
+            let (items, selected, sel_row): (
+                Vec<ListItem>,
+                Option<usize>,
+                Option<&super::state::SessionRow>,
+            ) =
                 if state.available_sessions.is_empty() {
                     (
                         vec![ListItem::new("  (no saved sessions in .champ/sessions)")],
+                        None,
                         None,
                     )
                 } else {
@@ -948,14 +969,15 @@ fn draw_overlay_modal(f: &mut Frame, state: &mut TuiState, compact: bool, area: 
                         .iter()
                         .map(|row| {
                             let label = if state.show_technical_details {
-                                format!("{} · {} msgs", row.id, row.messages)
+                                let stale_tag = if row.stale { " [stale]" } else { "" };
+                                format!("{} · {} msgs{stale_tag}", row.id, row.messages)
                             } else {
                                 row.label.clone()
                             };
                             ListItem::new(label)
                         })
                         .collect();
-                    (rows, Some(sel))
+                    (rows, Some(sel), state.available_sessions.get(sel))
                 };
             let list = List::new(items)
                 .style(modal_surface_style(t))
@@ -965,27 +987,58 @@ fn draw_overlay_modal(f: &mut Frame, state: &mut TuiState, compact: bool, area: 
                         .fg(super::theme::ThemeTokens::for_theme(t).accent)
                         .bg(super::theme::ThemeTokens::for_theme(t).selected_bg)
                         .add_modifier(Modifier::BOLD),
-                )
-                .block(
-                    Block::default()
-                        .title(" Sessions (Enter=Resume, k=Delete…, d=IDs, Esc=Close) ")
-                        .borders(Borders::ALL)
-                        .border_style(Style::default().fg(t.accent()))
-                        .style(modal_surface_style(t)),
                 );
             let mut list_state = ListState::default().with_selected(selected);
-            let inner = Rect::new(
-                popup.x.saturating_add(1),
-                popup.y.saturating_add(1),
-                popup.width.saturating_sub(2),
-                popup.height.saturating_sub(2),
-            );
             let sess_count = state.available_sessions.len();
-            f.render_stateful_widget(list, popup, &mut list_state);
+            f.render_stateful_widget(list, list_area, &mut list_state);
             let sess_offset = list_state.offset();
+            let detail_text = if let Some(row) = sel_row {
+                let started = row
+                    .created_at
+                    .map(crate::session::format_last_activity_ist)
+                    .unwrap_or_else(|| "unknown".into());
+                let last_used = crate::session::format_last_activity_ist(row.last_activity_at);
+                let model = row.model.as_deref().unwrap_or("default");
+                let stale_note = if row.stale { "  ·  stale (>7d)" } else { "" };
+                let id_line = if state.show_technical_details {
+                    format!("ID: {}  ·  {}", row.id, row.path.display())
+                } else {
+                    format!("ID: {}", row.id)
+                };
+                format!(
+                    "Started: {started}  ·  Last used: {last_used}\nModel: {model}  ·  Checkpoints: {}{stale_note}\n{id_line}",
+                    row.checkpoints
+                )
+            } else {
+                "No session selected.".to_string()
+            };
             if sess_count > 0 {
-                record_list_rows(state, inner, sess_count, sess_offset);
+                record_list_rows(state, list_area, sess_count, sess_offset);
             }
+            let detail = Paragraph::new(detail_text)
+                .wrap(Wrap { trim: true })
+                .style(Style::default().fg(t.muted()))
+                .block(
+                    Block::default()
+                        .borders(Borders::TOP)
+                        .border_style(Style::default().fg(t.border())),
+                );
+            f.render_widget(detail, detail_area);
+        }
+        OverlayModal::ConfirmPruneStaleSessions { count, .. } => {
+            let popup = centered_rect(if compact { 88 } else { 55 }, 24, area);
+            f.render_widget(Clear, popup);
+            let prompt = format!(
+                "Delete {count} stale session(s) unused for over 7 days?\nThis cannot be undone.\n\nEnter = Delete All Stale    Esc = Cancel"
+            );
+            let widget = Paragraph::new(prompt).wrap(Wrap { trim: true }).block(
+                Block::default()
+                    .title(" Confirm Prune Stale Sessions ")
+                    .borders(Borders::ALL)
+                    .border_style(Style::default().fg(t.err()))
+                    .style(modal_surface_style(t)),
+            );
+            f.render_widget(widget, popup);
         }
         OverlayModal::ConfirmSessionDelete { row, .. } => {
             let popup = centered_rect(if compact { 88 } else { 55 }, 24, area);
