@@ -641,6 +641,32 @@ fn single_muted_wood_bell_triggers_on_turn_done_error_approval_and_question() {
 }
 
 #[test]
+fn export_transcript_writes_redacted_markdown_and_json_files() {
+    let ws = temp_ws("export-session-logs");
+    let mut st = build_state(&ws, TuiTheme::Light);
+    let secret = format!("ghp_{}", "x".repeat(24));
+    st.push_item(TranscriptKind::User, "diagnose build failure");
+    st.push_item(TranscriptKind::Assistant, format!("token was {secret}"));
+
+    let md_path = st.export_transcript_to_file(false, None).unwrap();
+    let md = std::fs::read_to_string(&md_path).unwrap();
+    assert!(md.contains("# Champ Session Log Export"));
+    assert!(md.contains("diagnose build failure"));
+    assert!(md.contains("[REDACTED]"));
+    assert!(!md.contains(&secret));
+
+    let json_path = st
+        .export_transcript_to_file(true, Some("out/session.json"))
+        .unwrap();
+    let raw_json = std::fs::read_to_string(&json_path).unwrap();
+    let doc: serde_json::Value = serde_json::from_str(&raw_json).unwrap();
+    assert_eq!(doc["items"].as_array().unwrap().len(), st.transcript.len());
+    assert!(!raw_json.contains(&secret));
+
+    let _ = std::fs::remove_dir_all(&ws);
+}
+
+#[test]
 fn job_tray_shows_elapsed_no_timeout_and_stuck_attention_strip() {
     let _env_guard = champ_cli_rs::security::TEST_ENV_LOCK
         .lock()
