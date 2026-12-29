@@ -9,6 +9,9 @@
 
 use std::io::Write;
 use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering};
+
+static BELL_SEQ: AtomicU64 = AtomicU64::new(0);
 
 const SAMPLE_RATE: u32 = 44_100;
 const MASTER_GAIN: f32 = 0.42;
@@ -54,7 +57,8 @@ pub fn play_async(cue: BellCue) {
 }
 
 fn try_play_wav_bytes(wav: &[u8]) -> bool {
-    let path = std::env::temp_dir().join(format!("champ-bell-{}.wav", std::process::id()));
+    let seq = BELL_SEQ.fetch_add(1, Ordering::Relaxed);
+    let path = std::env::temp_dir().join(format!("champ-bell-{}-{seq}.wav", std::process::id()));
     if std::fs::write(&path, wav).is_err() {
         return false;
     }

@@ -1,0 +1,8 @@
+[advisories]
+ignore = [
+    # RUSTSEC-2023-0071 (Marvin Attack: private-key timing sidechannel in rsa 0.9.x).
+    # Non-exploitable here: cli-rs/src/release_signing.rs uses RsaPublicKey only for
+    # public-key signature verification (no private-key decryption or signing).
+    # Re-evaluate when rsa >= 0.10.0 aligns with sha2 / digest.
+    "RUSTSEC-2023-0071",
+]
