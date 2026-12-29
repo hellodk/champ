@@ -478,7 +478,8 @@ impl TuiState {
                 }
                 true
             }
-            OverlayModal::ConfirmSessionDelete { .. } => true,
+            OverlayModal::ConfirmSessionDelete { .. }
+            | OverlayModal::ConfirmPruneStaleSessions { .. } => true,
         }
     }
 
@@ -1433,6 +1434,57 @@ impl TuiState {
     }
 
     fn handle_modal_key(&mut self, key: KeyEvent, cmd_tx: &mpsc::Sender<WorkerCmd>) {
+        if let OverlayModal::ConfirmPruneStaleSessions { cursor, .. } = self.modal.clone() {
+            match key.code {
+                KeyCode::Enter => {
+                    let stale_rows: Vec<SessionRow> = self
+                        .available_sessions
+                        .iter()
+                        .filter(|s| s.stale)
+                        .cloned()
+                        .collect();
+                    let mut deleted = 0usize;
+                    let mut failed = 0usize;
+                    for row in stale_rows {
+                        match crate::session::delete_session_from_path(
+                            &self.workspace,
+                            &row.id,
+                            &row.path,
+                        ) {
+                            Ok(()) => {
+                                self.available_sessions.retain(|s| s.path != row.path);
+                                deleted += 1;
+                            }
+                            Err(_) => failed += 1,
+                        }
+                    }
+                    if failed > 0 {
+                        self.push_item(
+                            TranscriptKind::System,
+                            format!("Pruned {deleted} stale session(s) ({failed} failed)."),
+                        );
+                    } else {
+                        self.push_item(
+                            TranscriptKind::System,
+                            format!("Pruned {deleted} stale session(s)."),
+                        );
+                    }
+                    let next_cursor = if self.available_sessions.is_empty() {
+                        0
+                    } else {
+                        cursor.min(self.available_sessions.len() - 1)
+                    };
+                    self.modal = OverlayModal::Sessions {
+                        cursor: next_cursor,
+                    };
+                }
+                KeyCode::Esc => {
+                    self.modal = OverlayModal::Sessions { cursor };
+                }
+                _ => {}
+            }
+            return;
+        }
         if let OverlayModal::ConfirmSessionDelete { cursor, row } = self.modal.clone() {
             match resolve_session_delete_confirmation(&self.workspace, &row, key.code) {
                 SessionDeleteConfirmation::Confirmed(result) => {
@@ -1560,6 +1612,32 @@ impl TuiState {
                             cursor: *cursor,
                             row,
                         };
+                    }
+                }
+            }
+            KeyCode::Delete => {
+                if let OverlayModal::Sessions { cursor } = &self.modal {
+                    if let Some(row) = self.available_sessions.get(*cursor).cloned() {
+                        self.modal = OverlayModal::ConfirmSessionDelete {
+                            cursor: *cursor,
+                            row,
+                        };
+                    }
+                }
+            }
+            KeyCode::Char('p') | KeyCode::Char('P') if is_plain_char(key) => {
+                if let OverlayModal::Sessions { cursor } = &self.modal {
+                    let count = self.available_sessions.iter().filter(|s| s.stale).count();
+                    if count > 0 {
+                        self.modal = OverlayModal::ConfirmPruneStaleSessions {
+                            cursor: *cursor,
+                            count,
+                        };
+                    } else {
+                        self.push_item(
+                            TranscriptKind::System,
+                            "No stale sessions (>7 days unused) to prune.",
+                        );
                     }
                 }
             }
@@ -3095,7 +3173,13 @@ mod session_identity_tests {
         let row = SessionRow {
             id: "sess-delete".into(),
             label: "sess-delete".into(),
+            created_at: None,
+            last_activity_at: 0,
+            model: None,
             messages: 0,
+            checkpoints: 0,
+            preview: None,
+            stale: false,
             path,
         };
         (workspace, row)

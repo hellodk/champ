@@ -9,6 +9,40 @@ use ratatui::layout::Rect;
 use ratatui::text::Span;
 use unicode_segmentation::UnicodeSegmentation;
 
+/// Display column width of a string summed over Unicode grapheme clusters.
+pub fn display_width_str(text: &str) -> usize {
+    text.graphemes(true)
+        .map(|g| grapheme_display_width(g) as usize)
+        .sum()
+}
+
+/// Truncate `text` to at most `max_cols` terminal display columns, appending `…`
+/// when truncated. Grapheme- and double-width-safe for CJK, emoji, and combining marks.
+pub fn truncate_display_width(text: &str, max_cols: usize) -> String {
+    if max_cols == 0 {
+        return String::new();
+    }
+    if display_width_str(text) <= max_cols {
+        return text.to_string();
+    }
+    if max_cols == 1 {
+        return "…".to_string();
+    }
+    let budget = max_cols - 1;
+    let mut used = 0usize;
+    let mut out = String::new();
+    for g in text.graphemes(true) {
+        let w = grapheme_display_width(g) as usize;
+        if used + w > budget {
+            break;
+        }
+        out.push_str(g);
+        used += w;
+    }
+    out.push('…');
+    out
+}
+
 /// Per-column cell symbols from the last rendered frame (for drag-to-copy).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct FrameCellSnapshot {
@@ -240,5 +274,19 @@ mod tests {
         });
         let text = extract_selected_text(&snap, (0, 1), (4, 2));
         assert_eq!(text, "line1\nline2");
+    }
+
+    #[test]
+    fn truncate_display_width_respects_cjk_emoji_and_widths() {
+        let mixed = format!("{}日本語テスト👩‍💻{}", "a".repeat(30), "b".repeat(120));
+        for cols in [10usize, 60, 80, 100, 120, 140] {
+            let out = truncate_display_width(&mixed, cols);
+            let w = display_width_str(&out);
+            assert!(w <= cols, "width {w} exceeded max_cols {cols} for {out:?}");
+            assert!(out.ends_with('…'));
+        }
+        assert_eq!(truncate_display_width("hello", 10), "hello");
+        assert_eq!(truncate_display_width("日本語", 4), "日…");
+        assert_eq!(truncate_display_width("cafe\u{0301}!", 5), "cafe\u{0301}!");
     }
 }
