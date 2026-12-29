@@ -657,30 +657,154 @@ pub fn summarize_quay_security_json(
     out.join("\n") + "\n"
 }
 
-pub async fn quay_get_security_report(
+/// Parse a Quay repository/image reference into `(repo, optional_digest, optional_tag)`.
+/// Accepts:
+/// - `namespace/repo`
+/// - `namespace/repo:tag`
+/// - `namespace/repo@sha256:...`
+/// - `quay.io/namespace/repo:tag` or `https://custom-quay.example/namespace/repo:tag`
+pub fn parse_quay_image_ref(
+    raw_repo: &str,
+    explicit_digest: Option<&str>,
+    explicit_tag: Option<&str>,
+) -> Result<(String, Option<String>, Option<String>), String> {
+    let mut s = raw_repo.trim();
+    for prefix in ["https://", "http://"] {
+        if let Some(rest) = s.strip_prefix(prefix) {
+            s = rest;
+        }
+    }
+    s = s.trim_matches('/');
+
+    // Strip leading registry host (e.g. `quay.io/` or `registry.internal:5000/`) when 3+ segments.
+    if let Some((first, rest)) = s.split_once('/') {
+        if (first.contains('.') || first.contains(':') || first == "localhost")
+            && rest.contains('/')
+        {
+            s = rest;
+        }
+    }
+
+    let mut embedded_digest: Option<String> = None;
+    let mut embedded_tag: Option<String> = None;
+
+    if let Some((repo_part, dig)) = s.split_once('@') {
+        s = repo_part;
+        let d = dig.trim();
+        if !d.is_empty() {
+            embedded_digest = Some(d.to_string());
+        }
+    } else if let Some((repo_part, tag)) = s.rsplit_once(':') {
+        // Only treat `:` as a tag separator if it comes after the last `/`.
+        if !tag.contains('/') {
+            s = repo_part;
+            let t = tag.trim();
+            if !t.is_empty() {
+                embedded_tag = Some(t.to_string());
+            }
+        }
+    }
+
+    let repo = s.trim().trim_matches('/').to_string();
+    if repo.is_empty() || !repo.contains('/') {
+        return Err(
+            "repository must be in 'namespace/repo' format (or 'quay.io/namespace/repo:tag')".into(),
+        );
+    }
+
+    let digest = explicit_digest
+        .map(str::trim)
+        .filter(|d| !d.is_empty())
+        .map(str::to_string)
+        .or(embedded_digest);
+    let tag = explicit_tag
+        .map(str::trim)
+        .filter(|t| !t.is_empty())
+        .map(str::to_string)
+        .or(embedded_tag);
+
+    Ok((repo, digest, tag))
+}
+
+async fn resolve_quay_tag_digest(
+    client: &reqwest::Client,
+    base: &str,
+    repo: &str,
+    tag: &str,
+    token: Option<&str>,
+) -> Result<String, String> {
+    let base_trimmed = base.trim_end_matches('/');
+    let encoded_tag = urlencoding(tag);
+    for only_active in [true, false] {
+        let url = if only_active {
+            format!("{base_trimmed}/api/v1/repository/{repo}/tag/?specificTag={encoded_tag}&onlyActiveTags=true")
+        } else {
+            format!("{base_trimmed}/api/v1/repository/{repo}/tag/?specificTag={encoded_tag}")
+        };
+        let mut req = client.get(&url);
+        if let Some(tok) = token {
+            req = req.bearer_auth(tok);
+        }
+        let resp = req
+            .send()
+            .await
+            .map_err(|e| format!("Quay tag lookup failed: {e}"))?;
+        if !resp.status().is_success() {
+            return Err(format!("Quay tag lookup HTTP {}", resp.status()));
+        }
+        let doc: Value = resp.json().await.map_err(|e| e.to_string())?;
+        if let Some(digest) = doc
+            .get("tags")
+            .and_then(|t| t.as_array())
+            .and_then(|arr| {
+                arr.iter()
+                    .find_map(|entry| entry.get("manifest_digest").and_then(|d| d.as_str()))
+            })
+        {
+            if !digest.trim().is_empty() {
+                return Ok(digest.trim().to_string());
+            }
+        }
+    }
+    Err(format!(
+        "Quay tag '{tag}' not found in repository '{repo}' (check repo visibility or QUAY_API_TOKEN)"
+    ))
+}
+
+pub async fn quay_get_security_report_with_tag(
     repository: &str,
-    digest: &str,
+    explicit_digest: Option<&str>,
+    explicit_tag: Option<&str>,
     min_severity: &str,
 ) -> Result<String, String> {
-    let repo = repository.trim().trim_matches('/');
-    let dig = digest.trim();
-    if repo.is_empty() || !repo.contains('/') {
-        return Err("repository must be in 'namespace/repo' format".into());
-    }
-    if dig.is_empty() {
-        return Err("digest cannot be empty (e.g. sha256:...)".into());
-    }
+    let (repo, maybe_digest, maybe_tag) =
+        parse_quay_image_ref(repository, explicit_digest, explicit_tag)?;
     let base = resolve_var(&["QUAY_BASE_URL"], "quay", "baseUrl", "")
         .unwrap_or_else(|_| "https://quay.io".into());
     validate_atlassian_base_url(&base)?;
+    let token = resolve_var(&["QUAY_API_TOKEN"], "quay", "apiToken", "").ok();
+    let client = http_client()?;
+
+    let dig = match (maybe_digest, maybe_tag) {
+        (Some(d), _) => d,
+        (None, Some(t)) => {
+            resolve_quay_tag_digest(&client, &base, &repo, &t, token.as_deref()).await?
+        }
+        (None, None) => {
+            return Err(
+                "provide a tag or digest (e.g. 'quay.io/namespace/repo:tag' or digest='sha256:...')"
+                    .into(),
+            );
+        }
+    };
+
     let url = format!(
         "{}/api/v1/repository/{repo}/manifest/{dig}/security?vulnerabilities=true",
         base.trim_end_matches('/')
     );
-    let client = http_client()?;
     let mut req = client.get(&url);
-    if let Ok(token) = resolve_var(&["QUAY_API_TOKEN"], "quay", "apiToken", "") {
-        req = req.bearer_auth(token);
+    if let Some(tok) = token.as_deref() {
+        req = req.bearer_auth(tok);
     }
     let resp = req
         .send()
@@ -690,17 +814,36 @@ pub async fn quay_get_security_report(
         return Err(format!("Quay HTTP {}", resp.status()));
     }
     let doc: Value = resp.json().await.map_err(|e| e.to_string())?;
-    Ok(summarize_quay_security_json(repo, dig, &doc, min_severity))
+    Ok(summarize_quay_security_json(&repo, &dig, &doc, min_severity))
 }
 
 fn jenkins_job_path(job: &str) -> Result<String, String> {
-    let parts: Vec<String> = job
+    let raw_segs: Vec<&str> = job
         .trim()
         .trim_matches('/')
         .split('/')
         .filter(|s| !s.is_empty())
-        .map(|seg| format!("job/{}", urlencoding(seg)))
         .collect();
+    // Accept both `folder/my-job` and URL-copied `job/folder/job/my-job`.
+    let parts: Vec<String> = if raw_segs.len() >= 2 && raw_segs[0] == "job" {
+        raw_segs
+            .chunks(2)
+            .filter_map(|c| {
+                if c[0] == "job" {
+                    c.get(1).copied()
+                } else {
+                    Some(c[0])
+                }
+            })
+            .filter(|s| !s.is_empty())
+            .map(|seg| format!("job/{}", urlencoding(seg)))
+            .collect()
+    } else {
+        raw_segs
+            .into_iter()
+            .map(|seg| format!("job/{}", urlencoding(seg)))
+            .collect()
+    };
     if parts.is_empty() {
         return Err("Jenkins job path cannot be empty".into());
     }
@@ -1113,6 +1256,29 @@ mod tests {
         let qout = summarize_quay_security_json("apps/web", "sha256:abc", &quay, "MEDIUM");
         assert!(qout.contains("CVE-2025-5678"));
         assert!(qout.contains("1 fixable"));
+
+        let (repo, dig, tag) = parse_quay_image_ref(
+            "quay.io/hellodk/base-image:node-22.23.4-20261104-plain",
+            None,
+            None,
+        )
+        .unwrap();
+        assert_eq!(repo, "hellodk/base-image");
+        assert_eq!(dig, None);
+        assert_eq!(tag.as_deref(), Some("node-22.23.4-20261104-plain"));
+
+        let (repo2, dig2, tag2) =
+            parse_quay_image_ref("https://quay.io/hellodk/base-image@sha256:deadbeef", None, None)
+                .unwrap();
+        assert_eq!(repo2, "hellodk/base-image");
+        assert_eq!(dig2.as_deref(), Some("sha256:deadbeef"));
+        assert_eq!(tag2, None);
+
+        let (repo3, dig3, tag3) =
+            parse_quay_image_ref("hellodk/base-image", Some("sha256:1234"), None).unwrap();
+        assert_eq!(repo3, "hellodk/base-image");
+        assert_eq!(dig3.as_deref(), Some("sha256:1234"));
+        assert_eq!(tag3, None);
     }
 
     #[test]

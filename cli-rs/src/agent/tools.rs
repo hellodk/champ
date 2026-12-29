@@ -7,8 +7,8 @@ use walkdir::WalkDir;
 
 use super::integrations::{
     confluence_search, jenkins_build_status, jenkins_console_log, jira_add_comment,
-    jira_create_issue, jira_search, jira_update_issue, quay_get_security_report, recall_note,
-    save_note, summarize_trivy_json, web_fetch, web_search,
+    jira_create_issue, jira_search, jira_update_issue, quay_get_security_report_with_tag,
+    recall_note, save_note, summarize_trivy_json, web_fetch, web_search,
 };
 use super::jobs::{build_shell_command, JobManager};
 use super::sandbox::{check_command, SandboxCheck};
@@ -233,10 +233,9 @@ pub fn tool_specs(read_only: bool, mcp: Option<&crate::mcp_client::McpHub>) -> V
                 }
             }),
         ),
-        tool("list_directory", "List entries in a directory", json!({
+        tool("list_directory", "List entries in a directory (default '.')", json!({
             "type": "object",
-            "properties": { "path": { "type": "string" } },
-            "required": ["path"]
+            "properties": { "path": { "type": "string", "description": "Directory path (default '.')" } }
         })),
         tool(
             "file_search",
@@ -381,15 +380,28 @@ pub fn tool_specs(read_only: bool, mcp: Option<&crate::mcp_client::McpHub>) -> V
     ));
     tools.push(tool(
         "quay_get_security_report",
-        "Query Quay's security API for a repository manifest digest and list fixable CVEs",
+        "Query Quay's security API for CVE vulnerabilities on a container image. Accepts a full image reference (e.g. 'quay.io/namespace/repo:tag' or 'namespace/repo@sha256:...'), or 'repository' with either 'tag' or 'digest'. Automatically resolves tags to manifest digests.",
         json!({
             "type": "object",
             "properties": {
-                "repository": { "type": "string" },
-                "digest": { "type": "string" },
-                "min_severity": { "type": "string" }
+                "repository": {
+                    "type": "string",
+                    "description": "Image ref or repo ('quay.io/ns/repo:tag', 'ns/repo@sha256:...', or 'ns/repo')"
+                },
+                "tag": {
+                    "type": "string",
+                    "description": "Image tag (optional if included in repository or if digest is provided)"
+                },
+                "digest": {
+                    "type": "string",
+                    "description": "Manifest digest e.g. sha256:... (optional if tag is provided)"
+                },
+                "min_severity": {
+                    "type": "string",
+                    "description": "Minimum severity filter (LOW, MEDIUM, HIGH, CRITICAL)"
+                }
             },
-            "required": ["repository", "digest"]
+            "required": ["repository"]
         }),
     ));
     tools.push(tool(
@@ -1705,26 +1717,41 @@ pub(super) async fn execute_inner_with_context(
         }
         "quay_get_security_report" => {
             let repo = arg_str(args, "repository")?;
-            let digest = arg_str(args, "digest")?;
+            let digest = args.get("digest").and_then(|v| v.as_str());
+            let tag = args.get("tag").and_then(|v| v.as_str());
             let min_sev = args
                 .get("min_severity")
                 .and_then(|v| v.as_str())
                 .unwrap_or("LOW");
-            quay_get_security_report(&repo, &digest, min_sev).await
+            quay_get_security_report_with_tag(&repo, digest, tag, min_sev).await
         }
         "jenkins_build_status" => {
             let job = arg_str(args, "job")?;
-            let build = args.get("build").and_then(|v| v.as_str()).unwrap_or("");
-            jenkins_build_status(&job, build).await
+            let build = args
+                .get("build")
+                .and_then(|v| {
+                    v.as_str()
+                        .map(str::to_string)
+                        .or_else(|| v.as_u64().map(|n| n.to_string()))
+                })
+                .unwrap_or_default();
+            jenkins_build_status(&job, &build).await
         }
         "jenkins_console_log" => {
             let job = arg_str(args, "job")?;
-            let build = args.get("build").and_then(|v| v.as_str()).unwrap_or("");
+            let build = args
+                .get("build")
+                .and_then(|v| {
+                    v.as_str()
+                        .map(str::to_string)
+                        .or_else(|| v.as_u64().map(|n| n.to_string()))
+                })
+                .unwrap_or_default();
             let tail = args
                 .get("tail_lines")
                 .and_then(|v| v.as_u64())
                 .unwrap_or(100) as usize;
-            jenkins_console_log(&job, build, tail).await
+            jenkins_console_log(&job, &build, tail).await
         }
         "jira_create_issue" => {
             let project_key = arg_str(args, "project_key")?;
