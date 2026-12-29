@@ -1347,13 +1347,7 @@ pub fn next_char_boundary(s: &str, idx: usize) -> usize {
 }
 
 pub fn truncate_chars(s: &str, max_chars: usize) -> String {
-    if s.chars().count() <= max_chars {
-        return s.to_string();
-    }
-    let keep = max_chars.saturating_sub(1);
-    let mut out: String = s.chars().take(keep).collect();
-    out.push('…');
-    out
+    super::cell_text::truncate_display_width(s, max_chars)
 }
 
 pub fn tail_chars(s: &str, max_chars: usize) -> String {

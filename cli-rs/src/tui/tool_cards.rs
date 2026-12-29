@@ -192,10 +192,14 @@ impl ToolRecord {
         );
     }
 
-    /// Text shared by expanded inspection and copy. Truncated data always carries
-    /// an explicit byte range/total notice, so copied text cannot look complete.
+    /// Text shared by expanded inspection and copy. Renders a typed per-family
+    /// header (shell exit code + stderr tail, file path, search match count)
+    /// while keeping all output redacted and bounded. Truncated data always
+    /// carries an explicit byte range/total notice, so copied text cannot look complete.
     pub fn expanded_output(&self) -> String {
-        redact_bounded(&self.output_tail)
+        let body = redact_bounded(&self.output_tail);
+        let formatted = format_typed_expanded(self, &body);
+        bound_text(&formatted, MAX_TOOL_DETAIL_BYTES).text
     }
 
     pub fn to_card(&self) -> ToolCardModel {
@@ -235,6 +239,99 @@ fn bound_result_with_spill_reference(output: &str) -> String {
         }
     }
     bound_text(&bounded, MAX_TOOL_DETAIL_BYTES).text
+}
+
+fn format_typed_expanded(rec: &ToolRecord, redacted_body: &str) -> String {
+    let status = match rec.status {
+        ToolCardStatus::Running => "running",
+        ToolCardStatus::Succeeded => "ok",
+        ToolCardStatus::Failed => "failed",
+        ToolCardStatus::Interrupted => "interrupted",
+    };
+    let duration = rec
+        .duration
+        .map(|d| format!(" · {:.1}s", d.as_secs_f32()))
+        .unwrap_or_default();
+    let target = rec
+        .target
+        .as_deref()
+        .map(|t| crate::security::scrub_secrets_unbounded(t))
+        .unwrap_or_default();
+
+    match rec.family {
+        ToolFamily::Shell | ToolFamily::Test => {
+            let exit_code = extract_exit_code(redacted_body);
+            let exit_part = exit_code
+                .map(|c| format!(" · exit {c}"))
+                .unwrap_or_default();
+            let header = if target.is_empty() {
+                format!("[{}] {} ({status}{exit_part}{duration})", family_label(rec.family), rec.name)
+            } else {
+                format!(
+                    "[{}] {target} ({status}{exit_part}{duration})",
+                    family_label(rec.family)
+                )
+            };
+            let stderr_lines: Vec<&str> = redacted_body
+                .lines()
+                .filter(|l| {
+                    let t = l.trim_start().to_ascii_lowercase();
+                    t.starts_with("stderr:") || t.starts_with("error:") || t.starts_with("error[")
+                })
+                .collect();
+            if stderr_lines.is_empty() {
+                format!("{header}\n\n{redacted_body}")
+            } else {
+                let tail_start = stderr_lines.len().saturating_sub(20);
+                let stderr_block = stderr_lines[tail_start..].join("\n");
+                format!(
+                    "{header}\n\n--- stderr (last {}) ---\n{stderr_block}\n\n--- output ---\n{redacted_body}",
+                    stderr_lines.len() - tail_start
+                )
+            }
+        }
+        ToolFamily::File => {
+            let header = if target.is_empty() {
+                format!("[FILE] {} ({status}{duration})", rec.name)
+            } else {
+                format!("[FILE] {target} ({status}{duration})")
+            };
+            format!("{header}\n\n{redacted_body}")
+        }
+        ToolFamily::Search => {
+            let match_count = redacted_body
+                .lines()
+                .filter(|l| !l.trim().is_empty())
+                .count();
+            let header = if target.is_empty() {
+                format!("[SEARCH] {} · {match_count} line(s) ({status}{duration})", rec.name)
+            } else {
+                format!("[SEARCH] {target} · {match_count} line(s) ({status}{duration})")
+            };
+            format!("{header}\n\n{redacted_body}")
+        }
+        _ => redacted_body.to_string(),
+    }
+}
+
+fn extract_exit_code(output: &str) -> Option<i32> {
+    for line in output.lines().take(10).chain(output.lines().rev().take(10)) {
+        let lower = line.to_ascii_lowercase();
+        for marker in ["exit code:", "exit code ", "exit status:", "exit status ", "exited with code "] {
+            if let Some(idx) = lower.find(marker) {
+                let rest = &lower[idx + marker.len()..];
+                let num: String = rest
+                    .trim_start()
+                    .chars()
+                    .take_while(|c| c.is_ascii_digit() || *c == '-')
+                    .collect();
+                if let Ok(code) = num.parse::<i32>() {
+                    return Some(code);
+                }
+            }
+        }
+    }
+    None
 }
 
 fn redact_bounded(input: &str) -> String {
@@ -635,5 +732,27 @@ mod tests {
 
         assert!(!rec.expanded_output().contains("OUTSIDE-SENTINEL"));
         std::fs::remove_dir_all(workspace).unwrap();
+    }
+
+    #[test]
+    fn typed_expanded_output_renders_shell_file_and_search_layouts() {
+        let mut shell = ToolRecord::start(20, "run_terminal_cmd", r#"{"command":"cargo test"}"#);
+        shell.finish(false, "running tests\nstderr: assertion failed\nexit code: 101");
+        let shell_out = shell.expanded_output();
+        assert!(shell_out.contains("[SHELL] cargo test"));
+        assert!(shell_out.contains("exit 101"));
+        assert!(shell_out.contains("--- stderr (last 1) ---"));
+        assert!(shell_out.contains("stderr: assertion failed"));
+
+        let mut file = ToolRecord::start(21, "edit_file", r#"{"path":"src/main.rs"}"#);
+        file.finish(true, "@@ -1 +1 @@\n-old\n+new");
+        let file_out = file.expanded_output();
+        assert!(file_out.starts_with("[FILE] src/main.rs (ok"));
+        assert!(file_out.contains("+new"));
+
+        let mut search = ToolRecord::start(22, "grep_search", r#"{"query":"BellCue"}"#);
+        search.finish(true, "a.rs:1:BellCue\nb.rs:2:BellCue");
+        let search_out = search.expanded_output();
+        assert!(search_out.starts_with("[SEARCH] BellCue · 2 line(s) (ok"));
     }
 }
