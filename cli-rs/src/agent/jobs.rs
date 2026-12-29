@@ -616,7 +616,7 @@ pub fn sandbox_status() -> (bool, String) {
             }
         }
         OsIsolationMode::Required => match probe_bwrap_runtime_sandbox() {
-            Ok(ver) => (true, format!("active ({ver}, required)")),
+            Ok(ver) => (true, format!("active ({ver}, policy: required)")),
             Err(reason) => (false, format!("unavailable (required): {reason}")),
         },
         OsIsolationMode::Auto => {

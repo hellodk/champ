@@ -589,19 +589,28 @@ fn transcript_prefix_lines(state: &TuiState, width: u16) -> TranscriptRenderResu
             .fg(t.accent())
             .bg(t.user_card_bg());
         let mut in_fence = false;
+        let fence_border_w = content_w.clamp(12, 80);
         for raw_l in item.text.split('\n') {
             let l = raw_l.strip_suffix('\r').unwrap_or(raw_l);
+            if item.kind == TranscriptKind::Assistant {
+                let tline = l.trim();
+                if tline == "</tool_result>" || tline == "<tool_result>" {
+                    continue;
+                }
+            }
             if item.kind == TranscriptKind::Assistant && l.trim_start().starts_with("```") {
                 in_fence = !in_fence;
                 let lang = l.trim_start().trim_start_matches('`').trim();
                 let label = if in_fence {
-                    if lang.is_empty() {
-                        "╭─ code ─".to_string()
+                    let prefix = if lang.is_empty() {
+                        "╭─ code ".to_string()
                     } else {
-                        format!("╭─ {lang} ─")
-                    }
+                        format!("╭─ {lang} ")
+                    };
+                    let fill = fence_border_w.saturating_sub(prefix.chars().count());
+                    format!("{prefix}{}", "─".repeat(fill))
                 } else {
-                    "╰────────".to_string()
+                    format!("╰{}", "─".repeat(fence_border_w.saturating_sub(1)))
                 };
                 lines.push(
                     Line::from(vec![
@@ -635,12 +644,14 @@ fn transcript_prefix_lines(state: &TuiState, width: u16) -> TranscriptRenderResu
                         || row_text.starts_with("## ")
                         || row_text.starts_with("### "))
                 {
-                    spans.push(Span::styled(
-                        row_text,
-                        Style::default()
-                            .fg(t.accent())
-                            .bg(card_bg)
-                            .add_modifier(Modifier::BOLD),
+                    let heading_style = Style::default()
+                        .fg(t.accent())
+                        .bg(card_bg)
+                        .add_modifier(Modifier::BOLD);
+                    spans.extend(parse_inline_markdown_spans(
+                        &row_text,
+                        heading_style,
+                        code_style,
                     ));
                 } else if item.kind == TranscriptKind::Assistant {
                     spans.extend(parse_inline_markdown_spans(
