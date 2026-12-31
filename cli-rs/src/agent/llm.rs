@@ -284,13 +284,94 @@ fn thinking_disabled_by_env() -> bool {
         .is_some_and(|v| matches!(v.as_str(), "1" | "true" | "yes"))
 }
 
+pub fn render_xml_tools_prompt(tools: &[Value]) -> String {
+    let mut out = String::from(
+        "You can call tools by emitting one or more XML blocks with valid JSON arguments:\n\
+         <tool_call><name>TOOL_NAME</name><arguments>{\"key\":\"value\"}</arguments></tool_call>\n\n\
+         Available tools:\n",
+    );
+    for t in tools {
+        let func = t.get("function").unwrap_or(t);
+        let name = func.get("name").and_then(|v| v.as_str()).unwrap_or("");
+        if name.is_empty() {
+            continue;
+        }
+        let desc = func
+            .get("description")
+            .and_then(|v| v.as_str())
+            .unwrap_or("");
+        let params = func
+            .get("parameters")
+            .map(|v| v.to_string())
+            .unwrap_or_else(|| "{}".into());
+        out.push_str(&format!("- `{name}`: {desc} | params: {params}\n"));
+    }
+    out
+}
+
+pub fn parse_xml_tool_calls(text: &str) -> (String, Vec<NormalizedToolCall>) {
+    let mut calls = Vec::new();
+    let mut remaining = String::with_capacity(text.len());
+    let mut rest = text;
+    let mut idx = 0usize;
+
+    while let Some(start) = rest.find("<tool_call>") {
+        remaining.push_str(&rest[..start]);
+        let after_start = &rest[start + "<tool_call>".len()..];
+        let Some(end) = after_start.find("</tool_call>") else {
+            remaining.push_str(&rest[start..]);
+            rest = "";
+            break;
+        };
+        let block = &after_start[..end];
+        let name = extract_xml_tag(block, "name").map(str::trim);
+        let args = extract_xml_tag(block, "arguments")
+            .map(str::trim)
+            .unwrap_or("{}");
+        if let Some(name) = name.filter(|n| !n.is_empty()) {
+            if serde_json::from_str::<Value>(args).is_ok() {
+                calls.push(NormalizedToolCall {
+                    id: format!("xml_call_{idx}"),
+                    name: name.to_string(),
+                    arguments: args.to_string(),
+                });
+                idx += 1;
+            } else {
+                remaining.push_str(&rest[start..start + "<tool_call>".len() + end + "</tool_call>".len()]);
+            }
+        } else {
+            remaining.push_str(&rest[start..start + "<tool_call>".len() + end + "</tool_call>".len()]);
+        }
+        rest = &after_start[end + "</tool_call>".len()..];
+    }
+    remaining.push_str(rest);
+    (remaining.trim().to_string(), calls)
+}
+
+fn extract_xml_tag<'a>(block: &'a str, tag: &str) -> Option<&'a str> {
+    let open = format!("<{tag}>");
+    let close = format!("</{tag}>");
+    let start = block.find(&open)? + open.len();
+    let end = block[start..].find(&close)? + start;
+    Some(&block[start..end])
+}
+
 pub fn build_openai_request(
     ep: &LlmEndpoint,
     messages: &[Value],
     tools: &[Value],
     stream: bool,
 ) -> Value {
-    let (normalized_messages, _) = super::recovery::normalize_transcript_messages(messages);
+    let (mut normalized_messages, _) = super::recovery::normalize_transcript_messages(messages);
+    if !ep.capabilities.supports_tools && !tools.is_empty() {
+        normalized_messages.insert(
+            0,
+            json!({
+                "role": "system",
+                "content": render_xml_tools_prompt(tools)
+            }),
+        );
+    }
     let mut payload = json!({
         "model": ep.model,
         "messages": normalized_messages,
@@ -379,12 +460,28 @@ async fn send_openai(
                 Err(_) => return Err(SendErr::Fatal("LLM response body timed out".into())),
             }
         };
-        return parse_openai_json(&body, on_delta).map_err(SendErr::Fatal);
+        let mut turn = parse_openai_json(&body, on_delta).map_err(SendErr::Fatal)?;
+        if !ep.capabilities.supports_tools && !tools.is_empty() && turn.tool_calls.is_empty() {
+            let (clean, parsed) = parse_xml_tool_calls(&turn.content);
+            if !parsed.is_empty() {
+                turn.content = clean;
+                turn.tool_calls = parsed;
+            }
+        }
+        return Ok(turn);
     }
 
-    parse_openai_sse(resp, on_delta, abort)
+    let mut turn = parse_openai_sse(resp, on_delta, abort)
         .await
-        .map_err(SendErr::Fatal)
+        .map_err(SendErr::Fatal)?;
+    if !ep.capabilities.supports_tools && !tools.is_empty() && turn.tool_calls.is_empty() {
+        let (clean, parsed) = parse_xml_tool_calls(&turn.content);
+        if !parsed.is_empty() {
+            turn.content = clean;
+            turn.tool_calls = parsed;
+        }
+    }
+    Ok(turn)
 }
 
 pub fn parse_openai_json(
@@ -1740,5 +1837,23 @@ mod tests {
             Some(v) => std::env::set_var("CHAMP_NO_THINK", v),
             None => std::env::remove_var("CHAMP_NO_THINK"),
         }
+    }
+
+    #[test]
+    fn xml_tool_call_fallback_parses_valid_calls_and_preserves_prose() {
+        let reply = "Let me check.\n<tool_call><name>repo_map</name><arguments>{\"path\":\"src\"}</arguments></tool_call>\n<tool_call><name>bad</name><arguments>{not-json</arguments></tool_call>";
+        let (clean, calls) = parse_xml_tool_calls(reply);
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].name, "repo_map");
+        assert_eq!(calls[0].arguments, "{\"path\":\"src\"}");
+        assert!(clean.contains("Let me check."));
+        assert!(clean.contains("<tool_call><name>bad</name>"));
+
+        let prompt = render_xml_tools_prompt(&[json!({
+            "type": "function",
+            "function": { "name": "repo_map", "description": "map repo", "parameters": { "type": "object" } }
+        })]);
+        assert!(prompt.contains("repo_map"));
+        assert!(prompt.contains("<tool_call>"));
     }
 }

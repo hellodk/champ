@@ -103,12 +103,23 @@ const TEXT_EXTS = new Set([
   ".md",
   ".sh",
   ".bash",
-  ".env",
+  ".tf",
+  ".hcl",
 ]);
 
-/** True when the file's extension is part of the indexable whitelist. */
+const INDEXABLE_BASENAMES = new Set([
+  "dockerfile",
+  "containerfile",
+  "makefile",
+  "jenkinsfile",
+]);
+
+/** True when the file's extension or basename is part of the indexable whitelist. */
 export function isIndexableTextFile(filePath: string): boolean {
-  return TEXT_EXTS.has(path.extname(filePath).toLowerCase());
+  if (TEXT_EXTS.has(path.extname(filePath).toLowerCase())) {
+    return true;
+  }
+  return INDEXABLE_BASENAMES.has(path.basename(filePath).toLowerCase());
 }
 
 /** Debounce window for persisting incremental index updates to disk. */

@@ -410,6 +410,7 @@ pub fn run_index_clear(workspace: &Path) -> Result<String, String> {
         index_path.clone(),
         manifest_sidecar_path(&index_path),
         generation_pointer_path(&index_path),
+        crate::index_fts::fts_db_path(&index_path),
     ] {
         if p.exists() {
             if p.is_dir() {
@@ -491,9 +492,13 @@ fn index_status(workspace: &Path) -> Result<IndexStatusReport, String> {
     }
 
     let ignore_patterns = indexing_ignore_patterns(workspace)?;
+    let configured_identity = crate::index_search::resolve_embedding_endpoint()
+        .ok()
+        .map(|ep| format!("{}|{}", ep.base_url.trim_end_matches('/'), ep.model));
     let freshness = check_manifest_freshness(
         &manifest,
         &model_id,
+        configured_identity.as_deref(),
         &ignore_fingerprint(&ignore_patterns),
         &scan_workspace_files(workspace, &ignore_patterns)?,
     );
@@ -517,6 +522,7 @@ struct FreshnessResult {
 fn check_manifest_freshness(
     manifest: &IndexManifest,
     model_id: &str,
+    expected_identity: Option<&str>,
     ignore_fp: &str,
     files: &HashMap<String, FileScanState>,
 ) -> FreshnessResult {
@@ -528,6 +534,17 @@ fn check_manifest_freshness(
                 manifest.embedding_model_id, model_id
             ),
         };
+    }
+    if let (Some(saved_id), Some(cur_id)) = (
+        manifest.embedding_identity.as_deref(),
+        expected_identity,
+    ) {
+        if saved_id != cur_id {
+            return FreshnessResult {
+                fresh: false,
+                reason: format!("embedding endpoint identity changed ({saved_id} → {cur_id})"),
+            };
+        }
     }
     if manifest.ignore_fingerprint != ignore_fp {
         return FreshnessResult {
@@ -711,13 +728,18 @@ pub fn scan_workspace_metadata(
     Ok(out)
 }
 
+const MAX_INDEX_FILE_BYTES: u64 = 512 * 1024;
+
 fn scan_workspace_files(
     workspace: &Path,
     ignore_patterns: &[String],
 ) -> Result<HashMap<String, FileScanState>, String> {
     let entries = walk_indexable_entries(workspace, ignore_patterns)?;
     let mut out = HashMap::with_capacity(entries.len());
-    for (rel, path, _meta) in entries {
+    for (rel, path, meta) in entries {
+        if meta.len() > MAX_INDEX_FILE_BYTES {
+            continue;
+        }
         let content = match fs::read(&path) {
             Ok(c) => c,
             Err(_) => continue,
@@ -736,18 +758,25 @@ fn scan_workspace_files(
     Ok(out)
 }
 
-fn is_indexable_text_file(path: &Path) -> bool {
+pub(crate) fn is_indexable_text_file(path: &Path) -> bool {
     static EXTS: &[&str] = &[
         "ts", "tsx", "js", "jsx", "mjs", "cjs", "py", "go", "rs", "java", "kt", "swift", "rb",
-        "php", "cs", "cpp", "c", "h", "yaml", "yml", "json", "toml", "md", "sh", "bash", "env",
+        "php", "cs", "cpp", "c", "h", "yaml", "yml", "json", "toml", "md", "sh", "bash", "tf",
+        "hcl",
     ];
-    path.extension()
-        .and_then(|e| e.to_str())
-        .map(|e| {
-            let lower = e.to_ascii_lowercase();
-            EXTS.contains(&lower.as_str())
-        })
-        .unwrap_or(false)
+    if let Some(ext) = path.extension().and_then(|e| e.to_str()) {
+        let lower = ext.to_ascii_lowercase();
+        if EXTS.contains(&lower.as_str()) {
+            return true;
+        }
+    }
+    matches!(
+        path.file_name()
+            .and_then(|n| n.to_str())
+            .map(|s| s.to_ascii_lowercase())
+            .as_deref(),
+        Some("dockerfile" | "containerfile" | "makefile" | "jenkinsfile")
+    )
 }
 
 #[cfg(test)]
@@ -982,6 +1011,7 @@ pub(crate) struct RawChunk {
 
 pub(crate) fn chunk_file_lines(rel_path: &str, content: &str) -> Vec<RawChunk> {
     const MAX_CHUNK_LINES: usize = 150;
+    const MAX_CHUNK_CHARS: usize = 6_000;
     const SLIDING_LINES: usize = 100;
     const SLIDING_OVERLAP: usize = 20;
 
@@ -992,6 +1022,53 @@ pub(crate) fn chunk_file_lines(rel_path: &str, content: &str) -> Vec<RawChunk> {
     if lines.is_empty() {
         return Vec::new();
     }
+
+    let push_bounded = |out: &mut Vec<RawChunk>,
+                        snippet: &str,
+                        start_line: u32,
+                        end_line: u32,
+                        symbol_name: &Option<String>,
+                        chunk_type: &str| {
+        if snippet.trim().is_empty() {
+            return;
+        }
+        if snippet.chars().count() <= MAX_CHUNK_CHARS {
+            out.push(RawChunk {
+                file_path: rel_path.to_string(),
+                chunk_text: snippet.to_string(),
+                start_line,
+                end_line,
+                symbol_name: symbol_name.clone(),
+                chunk_type: chunk_type.to_string(),
+            });
+            return;
+        }
+        // Split oversized chunks by character ceiling (approx token budget) so embeddings don't fail.
+        let mut buf = String::new();
+        for ch in snippet.chars() {
+            buf.push(ch);
+            if buf.chars().count() >= MAX_CHUNK_CHARS {
+                out.push(RawChunk {
+                    file_path: rel_path.to_string(),
+                    chunk_text: std::mem::take(&mut buf),
+                    start_line,
+                    end_line,
+                    symbol_name: symbol_name.clone(),
+                    chunk_type: chunk_type.to_string(),
+                });
+            }
+        }
+        if !buf.trim().is_empty() {
+            out.push(RawChunk {
+                file_path: rel_path.to_string(),
+                chunk_text: buf,
+                start_line,
+                end_line,
+                symbol_name: symbol_name.clone(),
+                chunk_type: chunk_type.to_string(),
+            });
+        }
+    };
 
     let ext = Path::new(rel_path)
         .extension()
@@ -1019,16 +1096,14 @@ pub(crate) fn chunk_file_lines(rel_path: &str, content: &str) -> Vec<RawChunk> {
             while cur < end_bound {
                 let stop = (cur + MAX_CHUNK_LINES).min(end_bound);
                 let snippet = lines[cur..stop].join("\n");
-                if !snippet.trim().is_empty() {
-                    out.push(RawChunk {
-                        file_path: rel_path.to_string(),
-                        chunk_text: snippet,
-                        start_line: (cur + 1) as u32,
-                        end_line: stop as u32,
-                        symbol_name: Some(sym.clone()),
-                        chunk_type: kind.to_string(),
-                    });
-                }
+                push_bounded(
+                    &mut out,
+                    &snippet,
+                    (cur + 1) as u32,
+                    stop as u32,
+                    &Some(sym.clone()),
+                    kind,
+                );
                 if stop >= end_bound {
                     break;
                 }
@@ -1045,16 +1120,14 @@ pub(crate) fn chunk_file_lines(rel_path: &str, content: &str) -> Vec<RawChunk> {
     while start < lines.len() {
         let end = (start + SLIDING_LINES).min(lines.len());
         let snippet = lines[start..end].join("\n");
-        if !snippet.trim().is_empty() {
-            out.push(RawChunk {
-                file_path: rel_path.to_string(),
-                chunk_text: snippet,
-                start_line: (start + 1) as u32,
-                end_line: end as u32,
-                symbol_name: None,
-                chunk_type: "block".to_string(),
-            });
-        }
+        push_bounded(
+            &mut out,
+            &snippet,
+            (start + 1) as u32,
+            end as u32,
+            &None,
+            "block",
+        );
         if end >= lines.len() {
             break;
         }
@@ -1063,7 +1136,7 @@ pub(crate) fn chunk_file_lines(rel_path: &str, content: &str) -> Vec<RawChunk> {
     out
 }
 
-fn detect_declaration(ext: &str, line: &str) -> Option<(String, &'static str)> {
+pub(crate) fn detect_declaration(ext: &str, line: &str) -> Option<(String, &'static str)> {
     let t = line.trim_start();
     let extract_ident = |s: &str| -> Option<String> {
         let ident: String = s
@@ -1089,6 +1162,7 @@ fn detect_declaration(ext: &str, line: &str) -> Option<(String, &'static str)> {
                 .strip_prefix("struct ")
                 .or_else(|| bare.strip_prefix("enum "))
                 .or_else(|| bare.strip_prefix("trait "))
+                .or_else(|| bare.strip_prefix("type "))
             {
                 return extract_ident(rest).map(|s| (s, "class"));
             }
@@ -1104,8 +1178,16 @@ fn detect_declaration(ext: &str, line: &str) -> Option<(String, &'static str)> {
             if let Some(rest) = bare
                 .strip_prefix("class ")
                 .or_else(|| bare.strip_prefix("interface "))
+                .or_else(|| bare.strip_prefix("type "))
+                .or_else(|| bare.strip_prefix("enum "))
             {
                 return extract_ident(rest).map(|s| (s, "class"));
+            }
+            if let Some(rest) = bare.strip_prefix("const ") {
+                if rest.contains("=>") || rest.contains("function(") || rest.contains("function (")
+                {
+                    return extract_ident(rest).map(|s| (s, "function"));
+                }
             }
         }
         "py" => {
@@ -1127,6 +1209,94 @@ fn detect_declaration(ext: &str, line: &str) -> Option<(String, &'static str)> {
                 return extract_ident(clean).map(|s| (s, "function"));
             }
             if let Some(rest) = t.strip_prefix("type ") {
+                return extract_ident(rest).map(|s| (s, "class"));
+            }
+        }
+        "java" | "kt" | "cs" => {
+            let bare = t
+                .trim_start_matches("public ")
+                .trim_start_matches("private ")
+                .trim_start_matches("protected ")
+                .trim_start_matches("internal ")
+                .trim_start_matches("static ")
+                .trim_start_matches("final ")
+                .trim_start_matches("abstract ")
+                .trim_start_matches("data ")
+                .trim_start_matches("sealed ")
+                .trim_start_matches("async ")
+                .trim_start_matches("suspend ");
+            if let Some(rest) = bare
+                .strip_prefix("class ")
+                .or_else(|| bare.strip_prefix("interface "))
+                .or_else(|| bare.strip_prefix("enum "))
+                .or_else(|| bare.strip_prefix("record "))
+                .or_else(|| bare.strip_prefix("object "))
+                .or_else(|| bare.strip_prefix("struct "))
+            {
+                return extract_ident(rest).map(|s| (s, "class"));
+            }
+            if let Some(rest) = bare.strip_prefix("fun ") {
+                return extract_ident(rest).map(|s| (s, "function"));
+            }
+        }
+        "swift" => {
+            let bare = t
+                .trim_start_matches("public ")
+                .trim_start_matches("private ")
+                .trim_start_matches("internal ")
+                .trim_start_matches("fileprivate ")
+                .trim_start_matches("final ");
+            if let Some(rest) = bare.strip_prefix("func ") {
+                return extract_ident(rest).map(|s| (s, "function"));
+            }
+            if let Some(rest) = bare
+                .strip_prefix("class ")
+                .or_else(|| bare.strip_prefix("struct "))
+                .or_else(|| bare.strip_prefix("enum "))
+                .or_else(|| bare.strip_prefix("protocol "))
+                .or_else(|| bare.strip_prefix("actor "))
+            {
+                return extract_ident(rest).map(|s| (s, "class"));
+            }
+        }
+        "rb" => {
+            if let Some(rest) = t.strip_prefix("def ") {
+                return extract_ident(rest).map(|s| (s, "function"));
+            }
+            if let Some(rest) = t
+                .strip_prefix("class ")
+                .or_else(|| t.strip_prefix("module "))
+            {
+                return extract_ident(rest).map(|s| (s, "class"));
+            }
+        }
+        "php" => {
+            let bare = t
+                .trim_start_matches("public ")
+                .trim_start_matches("private ")
+                .trim_start_matches("protected ")
+                .trim_start_matches("static ")
+                .trim_start_matches("final ")
+                .trim_start_matches("abstract ");
+            if let Some(rest) = bare.strip_prefix("function ") {
+                return extract_ident(rest).map(|s| (s, "function"));
+            }
+            if let Some(rest) = bare
+                .strip_prefix("class ")
+                .or_else(|| bare.strip_prefix("interface "))
+                .or_else(|| bare.strip_prefix("trait "))
+                .or_else(|| bare.strip_prefix("enum "))
+            {
+                return extract_ident(rest).map(|s| (s, "class"));
+            }
+        }
+        "cpp" | "c" | "h" => {
+            if let Some(rest) = t
+                .strip_prefix("class ")
+                .or_else(|| t.strip_prefix("struct "))
+                .or_else(|| t.strip_prefix("enum class "))
+                .or_else(|| t.strip_prefix("enum "))
+            {
                 return extract_ident(rest).map(|s| (s, "class"));
             }
         }
@@ -1286,7 +1456,7 @@ pub async fn run_index_rebuild(workspace: &Path) -> Result<String, String> {
         }
     }
 
-    let dim = all_chunks.first().map(|c| c.embedding.len()).unwrap_or(0);
+    let dim = validate_chunk_embeddings(&all_chunks)?;
     if dim > 0 {
         let chunks_meta: Vec<serde_json::Value> = all_chunks
             .iter()
@@ -1318,8 +1488,7 @@ pub async fn run_index_rebuild(workspace: &Path) -> Result<String, String> {
         let mut buf = serde_json::to_vec(&header).map_err(|e| e.to_string())?;
         buf.push(b'\n');
         for ch in &all_chunks {
-            for i in 0..dim {
-                let val = ch.embedding.get(i).copied().unwrap_or(0.0);
+            for &val in &ch.embedding {
                 buf.extend_from_slice(&val.to_le_bytes());
             }
         }
@@ -1345,6 +1514,23 @@ pub async fn run_index_rebuild(workspace: &Path) -> Result<String, String> {
     let manifest_bytes = serde_json::to_vec_pretty(&manifest).map_err(|e| e.to_string())?;
     write_atomic_bytes(&manifest_sidecar_path(&index_path), &manifest_bytes)?;
 
+    let fts_entries: Vec<crate::index_fts::FtsChunkEntry> = all_chunks
+        .iter()
+        .map(|c| crate::index_fts::FtsChunkEntry {
+            path: c.file_path.clone(),
+            start_line: c.start_line,
+            end_line: c.end_line,
+            symbol: c.symbol_name.clone().unwrap_or_default(),
+            content: c.chunk_text.clone(),
+        })
+        .collect();
+    let fts_path = crate::index_fts::fts_db_path(&index_path);
+    if fts_entries.is_empty() {
+        let _ = fs::remove_file(&fts_path);
+    } else if let Err(e) = crate::index_fts::rebuild_fts_index(&fts_path, &fts_entries) {
+        eprintln!("warning: failed to build FTS5 lexical sidecar: {e}");
+    }
+
     Ok(format!(
         "Indexed {} file(s) ({} embedded, {} reused), {} chunk(s), dim={} -> {}\n",
         rel_paths.len(),
@@ -1354,6 +1540,34 @@ pub async fn run_index_rebuild(workspace: &Path) -> Result<String, String> {
         dim,
         index_path.display()
     ))
+}
+
+fn validate_chunk_embeddings(chunks: &[crate::index_search::VectorChunk]) -> Result<usize, String> {
+    let Some(first) = chunks.first() else {
+        return Ok(0);
+    };
+    let dim = first.embedding.len();
+    if dim == 0 {
+        return Err(format!(
+            "embedding validation failed: chunk {}:{}-{} returned an empty vector",
+            first.file_path, first.start_line, first.end_line
+        ));
+    }
+    for (idx, ch) in chunks.iter().enumerate() {
+        if ch.embedding.len() != dim {
+            return Err(format!(
+                "embedding validation failed: chunk #{idx} ({}:{}-{}) has dimension {}, expected {dim}",
+                ch.file_path, ch.start_line, ch.end_line, ch.embedding.len()
+            ));
+        }
+        if let Some(bad_pos) = ch.embedding.iter().position(|v| !v.is_finite()) {
+            return Err(format!(
+                "embedding validation failed: chunk #{idx} ({}:{}-{}) contains non-finite value at index {bad_pos}",
+                ch.file_path, ch.start_line, ch.end_line
+            ));
+        }
+    }
+    Ok(dim)
 }
 
 fn m_model_ok(manifest: &Option<IndexManifest>, model: &str) -> bool {
@@ -1421,6 +1635,8 @@ pub async fn run_index_watch(
     let mut prev_hashes = scan_workspace_files(workspace, &ignore_patterns)?;
     let mut cycles = 0usize;
     let mut updates = 0usize;
+    let mut poll_ms = 500u64;
+    const MAX_POLL_MS: u64 = 5_000;
 
     loop {
         if let Some(limit) = max_cycles {
@@ -1432,7 +1648,7 @@ pub async fn run_index_watch(
             _ = tokio::signal::ctrl_c() => {
                 break;
             }
-            _ = tokio::time::sleep(std::time::Duration::from_millis(500)) => {}
+            _ = tokio::time::sleep(std::time::Duration::from_millis(poll_ms)) => {}
         }
         cycles += 1;
         let current_meta = scan_workspace_metadata(workspace, &ignore_patterns)?;
@@ -1449,6 +1665,9 @@ pub async fn run_index_watch(
             prev_meta = scan_workspace_metadata(workspace, &ignore_patterns)?;
             prev_hashes = scan_workspace_files(workspace, &ignore_patterns)?;
             updates += 1;
+            poll_ms = 500;
+        } else {
+            poll_ms = (poll_ms * 2).min(MAX_POLL_MS);
         }
     }
     Ok(format!(
@@ -1668,6 +1887,79 @@ mod tests {
             });
         assert!(changed_edit);
         let _ = fs::remove_dir_all(&ws);
+    }
+
+    #[test]
+    fn validate_chunk_embeddings_rejects_mismatch_empty_and_non_finite() {
+        let make = |emb: Vec<f32>| crate::index_search::VectorChunk {
+            file_path: "src/a.rs".into(),
+            chunk_text: "fn a() {}".into(),
+            start_line: 1,
+            end_line: 1,
+            symbol_name: Some("a".into()),
+            chunk_type: "function".into(),
+            embedding: emb,
+        };
+        assert_eq!(validate_chunk_embeddings(&[]).unwrap(), 0);
+        assert_eq!(
+            validate_chunk_embeddings(&[make(vec![1.0, 2.0]), make(vec![3.0, 4.0])]).unwrap(),
+            2
+        );
+        assert!(validate_chunk_embeddings(&[make(vec![])]).is_err());
+        assert!(validate_chunk_embeddings(&[make(vec![1.0, 2.0]), make(vec![1.0])]).is_err());
+        assert!(validate_chunk_embeddings(&[make(vec![1.0, f32::NAN])]).is_err());
+        assert!(validate_chunk_embeddings(&[make(vec![f32::INFINITY, 0.0])]).is_err());
+    }
+
+    #[test]
+    fn is_indexable_text_file_handles_tf_extensionless_and_excludes_env() {
+        assert!(is_indexable_text_file(Path::new("infra/main.tf")));
+        assert!(is_indexable_text_file(Path::new("infra/terragrunt.hcl")));
+        assert!(is_indexable_text_file(Path::new("Dockerfile")));
+        assert!(is_indexable_text_file(Path::new("Containerfile")));
+        assert!(is_indexable_text_file(Path::new("Makefile")));
+        assert!(!is_indexable_text_file(Path::new("production.env")));
+        assert!(!is_indexable_text_file(Path::new(".env")));
+    }
+
+    #[test]
+    fn detect_declaration_matches_ts_arrow_exports_and_types() {
+        assert_eq!(
+            detect_declaration("ts", "export const validateToken = (t: string) => !!t;"),
+            Some(("validateToken".into(), "function"))
+        );
+        assert_eq!(
+            detect_declaration("ts", "export type SessionId = string;"),
+            Some(("SessionId".into(), "class"))
+        );
+        assert_eq!(
+            detect_declaration("rs", "pub type Alias = usize;"),
+            Some(("Alias".into(), "class"))
+        );
+        assert_eq!(
+            detect_declaration("java", "public class AuthService {"),
+            Some(("AuthService".into(), "class"))
+        );
+        assert_eq!(
+            detect_declaration("kt", "suspend fun fetchUser() {"),
+            Some(("fetchUser".into(), "function"))
+        );
+        assert_eq!(
+            detect_declaration("swift", "public actor SessionStore {"),
+            Some(("SessionStore".into(), "class"))
+        );
+        assert_eq!(
+            detect_declaration("rb", "def authenticate(user)"),
+            Some(("authenticate".into(), "function"))
+        );
+        assert_eq!(
+            detect_declaration("php", "public function handle() {"),
+            Some(("handle".into(), "function"))
+        );
+        assert_eq!(
+            detect_declaration("cpp", "class Router {"),
+            Some(("Router".into(), "class"))
+        );
     }
 
     fn tempfile_unique(prefix: &str) -> PathBuf {
