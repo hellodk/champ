@@ -1996,6 +1996,7 @@ impl TuiState {
             ("/ssh".into(), "Show or manage remote SSH workspace".into()),
             ("/kill-job".into(), "Stop a running background job".into()),
             ("/allow-session".into(), "Allow a tool for this session".into()),
+            ("/export".into(), "Export session logs to a file (/export [json] [path])".into()),
             ("/clear".into(), "Clear conversation".into()),
             ("/quit".into(), "Exit Champ".into()),
         ];
@@ -2314,6 +2315,145 @@ impl TuiState {
                 }
             }
         }
+    }
+
+    /// Export the current TUI transcript, expanded tool outputs, and inline errors
+    /// to a secret-redacted file for troubleshooting.
+    pub fn export_transcript_to_file(
+        &self,
+        as_json: bool,
+        custom_path: Option<&str>,
+    ) -> Result<PathBuf, String> {
+        let now_secs = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        let ext = if as_json { "json" } else { "md" };
+        let target = match custom_path.map(str::trim).filter(|s| !s.is_empty()) {
+            Some(p) => {
+                let pb = PathBuf::from(p);
+                if pb.is_absolute() {
+                    pb
+                } else {
+                    self.workspace.join(pb)
+                }
+            }
+            None => self
+                .workspace
+                .join(".champ")
+                .join("exports")
+                .join(format!("session-{now_secs}.{ext}")),
+        };
+        if let Some(parent) = target.parent() {
+            std::fs::create_dir_all(parent)
+                .map_err(|e| format!("failed to create {}: {e}", parent.display()))?;
+        }
+
+        let content = if as_json {
+            let items: Vec<serde_json::Value> = self
+                .transcript
+                .iter()
+                .enumerate()
+                .map(|(idx, item)| {
+                    let kind = match item.kind {
+                        TranscriptKind::User => "user",
+                        TranscriptKind::Assistant => "assistant",
+                        TranscriptKind::System => "system",
+                        TranscriptKind::Error => "error",
+                        TranscriptKind::Tool => "tool",
+                    };
+                    let mut obj = serde_json::json!({
+                        "kind": kind,
+                        "text": crate::security::scrub_secrets_unbounded(&item.text),
+                    });
+                    if let Some(err) = &item.inline_error {
+                        obj["inline_error"] = serde_json::json!({
+                            "title": err.title,
+                            "code_or_time": err.code_or_time,
+                            "detail": crate::security::scrub_secrets_unbounded(&err.detail),
+                        });
+                    }
+                    if let Some(rec) = self
+                        .tool_transcript_idx
+                        .iter()
+                        .find(|(_, &tidx)| tidx == idx)
+                        .and_then(|(call_id, _)| self.tool_id_map.get(call_id))
+                        .and_then(|&rec_idx| self.tool_records.get(rec_idx))
+                    {
+                        obj["tool"] = serde_json::json!({
+                            "name": rec.name,
+                            "expanded": rec.expanded_output(),
+                        });
+                    }
+                    obj
+                })
+                .collect();
+            let doc = serde_json::json!({
+                "workspace": self.workspace.display().to_string(),
+                "provider": self.provider_label,
+                "model": self.model_label,
+                "mode": self.mode_label,
+                "route": self.route_label,
+                "tokens_est": self.tokens_est,
+                "mcp": self.mcp_summary,
+                "lsp": self.lsp_summary,
+                "items": items,
+            });
+            serde_json::to_string_pretty(&doc).map_err(|e| e.to_string())?
+        } else {
+            let mut out = String::new();
+            out.push_str("# Champ Session Log Export\n\n");
+            out.push_str(&format!(
+                "- **Workspace:** `{}`\n- **Provider / Model:** `{}` / `{}`\n- **Mode / Route:** `{}` / `{}`\n- **Est. tokens:** {}\n- **MCP:** {}  ·  **LSP:** {}\n\n---\n\n",
+                self.workspace.display(),
+                self.provider_label,
+                self.model_label,
+                self.mode_label,
+                self.route_label,
+                self.tokens_est,
+                self.mcp_summary,
+                self.lsp_summary,
+            ));
+            for (idx, item) in self.transcript.iter().enumerate() {
+                let heading = match item.kind {
+                    TranscriptKind::User => "### User",
+                    TranscriptKind::Assistant => "### Assistant",
+                    TranscriptKind::System => "### System",
+                    TranscriptKind::Error => "### Error",
+                    TranscriptKind::Tool => "### Tool",
+                };
+                out.push_str(heading);
+                out.push('\n');
+                if let Some(rec) = self
+                    .tool_transcript_idx
+                    .iter()
+                    .find(|(_, &tidx)| tidx == idx)
+                    .and_then(|(call_id, _)| self.tool_id_map.get(call_id))
+                    .and_then(|&rec_idx| self.tool_records.get(rec_idx))
+                {
+                    out.push_str("```text\n");
+                    out.push_str(&rec.expanded_output());
+                    out.push_str("\n```\n\n");
+                    continue;
+                }
+                let text = crate::security::scrub_secrets_unbounded(&item.text);
+                out.push_str(&text);
+                out.push_str("\n\n");
+                if let Some(err) = &item.inline_error {
+                    out.push_str(&format!(
+                        "> **{} ({})**\n> {}\n\n",
+                        err.title,
+                        err.code_or_time,
+                        crate::security::scrub_secrets_unbounded(&err.detail)
+                    ));
+                }
+            }
+            out
+        };
+
+        std::fs::write(&target, content)
+            .map_err(|e| format!("failed to write {}: {e}", target.display()))?;
+        Ok(target)
     }
 
     pub fn clear_conversation(&mut self) {
@@ -2925,7 +3065,11 @@ impl TuiState {
                 if !cancelled {
                     self.pending_bell = Some(super::bell::BellCue::MutedWoodError);
                 }
-                if !ok && !cancelled {
+                let is_truncation = self
+                    .attention_reason
+                    .as_deref()
+                    .is_some_and(|r| r.contains("finish_reason: length") || r.contains("finish_reason: max_tokens"));
+                if !ok && !cancelled && !is_truncation {
                     self.doctor_dot = "down".into();
                     self.health_latency_ms = None;
                     if !self.active_endpoint_id.is_empty() {
