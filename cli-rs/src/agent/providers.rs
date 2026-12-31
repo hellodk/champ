@@ -140,10 +140,31 @@ pub fn detect_capabilities(
             } else {
                 32_768
             };
+            let known_tool_family = !m.contains("embed")
+                && (m.contains("qwen")
+                    || m.contains("llama3.1")
+                    || m.contains("llama3.2")
+                    || m.contains("llama3.3")
+                    || m.contains("llama-3")
+                    || m.contains("mistral")
+                    || m.contains("mixtral")
+                    || m.contains("devstral")
+                    || m.contains("codestral")
+                    || m.contains("deepseek")
+                    || m.contains("glm")
+                    || m.contains("gemma")
+                    || m.contains("phi-4")
+                    || m.contains("command-r")
+                    || m.contains("hermes")
+                    || m.contains("functionary")
+                    || m.contains("tool")
+                    || m.contains("granite")
+                    || m.contains("nemotron")
+                    || m.contains("gpt-oss"));
             ModelCapabilities {
                 context_window,
                 max_output_tokens: 4_096,
-                supports_tools: !m.contains("embed"),
+                supports_tools: known_tool_family,
                 supports_streaming: true,
                 supports_vision: m.contains("vision") || m.contains("vl") || m.contains("4o"),
                 supports_reasoning: m.contains("r1") || m.contains("qwq") || m.contains("thinking"),
@@ -1279,6 +1300,20 @@ mod tests {
         );
         assert_eq!(custom.context_window, 65_536);
         assert!(!custom.supports_tools);
+
+        // Unknown local model defaults conservatively to XML fallback unless metadata opts in.
+        let unknown = detect_capabilities(ProviderKind::Ollama, "my-finetune:7b", None);
+        assert!(!unknown.supports_tools);
+
+        let unknown_opt_in = detect_capabilities(
+            ProviderKind::Ollama,
+            "my-finetune:7b",
+            Some(&serde_json::json!({ "supportsTools": true })),
+        );
+        assert!(unknown_opt_in.supports_tools);
+
+        let known = detect_capabilities(ProviderKind::Ollama, "qwen2.5-coder:14b", None);
+        assert!(known.supports_tools);
     }
 
     #[test]

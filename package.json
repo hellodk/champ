@@ -426,6 +426,7 @@
     "test:report-legacy": "node scripts/run-tests-and-report.js",
     "lint": "eslint src/ test/ --ext .ts,.tsx",
     "format": "prettier --write 'src/**/*.ts' 'test/**/*.ts' 'webview-ui/src/**/*.tsx'",
+    "clean:rust": "bash scripts/clean-rust-artifacts.sh",
     "prepare": "husky",
     "w-verify:v1-live": "bash scripts/w-verify-v1-live-session.sh"
   },
