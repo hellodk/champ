@@ -61,15 +61,35 @@ Refactor.
 "#,
         ),
         (
+            "explore",
+            r#"---
+name: explore
+description: Build a structural map and explain repository architecture
+mode: ask
+allowedTools: [repo_map, repo_inventory, architecture_overview, read_file, read_files, codebase_search, grep_search, file_search]
+---
+
+Explore this repository systematically before answering:
+1. Call `repo_map` (and `repo_inventory` if needed) to map directories, modules, entry points, and symbol declarations.
+2. Check `architecture_overview` if `docs/ARCHITECTURE.md` exists, and inspect build manifests (`Cargo.toml`, `package.json`, `pyproject.toml`, `go.mod`, etc.) via `read_files`.
+3. Use `codebase_search` / `grep_search` to trace how the main components connect.
+4. Present a concise architecture summary citing exact file paths and symbol names. Clearly separate observed facts from anything uninspected.
+"#,
+        ),
+        (
             "review",
             r#"---
 name: review
-description: Code review the current selection
+description: Structured, evidence-backed repository or selection code review
 mode: ask
-allowedTools: [read_file, grep_search, file_search]
+allowedTools: [repo_map, repo_inventory, read_file, read_files, codebase_search, grep_search, file_search]
 ---
 
-Review.
+Perform a structured, evidence-backed review:
+1. Discovery: run `repo_map` and `repo_inventory` (or inspect the specified target files) to understand module boundaries, entry points, and tests.
+2. Investigate: batch-read key source files, error handling, auth/policy boundaries, config, and tests with `read_files` and `codebase_search`.
+3. Verify: confirm every finding against actual source lines. Never report speculative or generic advice.
+4. Report grouped findings by severity (Critical / High / Medium / Low). For each finding include: exact `file:line`, what the code actually does, why it is a problem, and a concrete fix.
 "#,
         ),
         (
@@ -674,5 +694,19 @@ mod tests {
         assert_eq!(found.allowed_tools, vec!["read_file", "grep_search"]);
         assert!(!loaded.problems.iter().any(|p| p.contains("multi.md")));
         let _ = fs::remove_dir_all(&ws);
+    }
+
+    #[test]
+    fn builtin_explore_and_review_skills_include_repo_intelligence_tools() {
+        let loaded = load_cli_skills(Path::new("/tmp"), false, None);
+        let explore = loaded.skills.iter().find(|s| s.name == "explore").expect("explore skill");
+        assert!(explore.allowed_tools.contains(&"repo_map".to_string()));
+        assert!(explore.allowed_tools.contains(&"codebase_search".to_string()));
+        assert!(explore.body.contains("repo_map"));
+
+        let review = loaded.skills.iter().find(|s| s.name == "review").expect("review skill");
+        assert!(review.allowed_tools.contains(&"repo_map".to_string()));
+        assert!(review.allowed_tools.contains(&"read_files".to_string()));
+        assert!(review.body.contains("file:line"));
     }
 }

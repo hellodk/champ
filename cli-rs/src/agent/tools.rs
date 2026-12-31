@@ -25,6 +25,7 @@ pub fn is_read_only_tool(name: &str) -> bool {
         "read_file"
             | "read_files"
             | "repo_inventory"
+            | "repo_map"
             | "list_directory"
             | "file_search"
             | "grep_search"
@@ -133,7 +134,7 @@ pub fn budget_tool_output_with_spill(
             .is_ok()
         {
             return format!(
-                "{head}\n\n... [output truncated ({total_chars} chars, budget {budget}); full output saved to {spill_rel} — use read_file with start_line/end_line to inspect] ...\n\n{tail}"
+                "{head}\n\n... [output truncated ({total_chars} chars, budget {budget})] ...\n\n{tail}\n[full output saved to {spill_rel} — use read_file with start_line/end_line to inspect]"
             );
         }
     }
@@ -205,14 +206,14 @@ pub fn tool_specs(read_only: bool, mcp: Option<&crate::mcp_client::McpHub>) -> V
         ),
         tool(
             "read_files",
-            "Read multiple UTF-8 text files in a single bounded batch (up to 12 paths per call). Prefer this over repeated single read_file calls when scanning a repository.",
+            "Read multiple UTF-8 text files in a single bounded batch (up to 25 paths per call). Prefer this over repeated single read_file calls when scanning a repository.",
             json!({
                 "type": "object",
                 "properties": {
                     "paths": {
                         "type": "array",
                         "items": { "type": "string" },
-                        "description": "List of relative file paths to read (max 12)"
+                        "description": "List of relative file paths to read (max 25)"
                     },
                     "max_chars_per_file": {
                         "type": "integer",
@@ -229,7 +230,20 @@ pub fn tool_specs(read_only: bool, mcp: Option<&crate::mcp_client::McpHub>) -> V
                 "type": "object",
                 "properties": {
                     "path": { "type": "string", "description": "Optional subdirectory path (default '.')" },
-                    "max_files": { "type": "integer", "description": "Maximum files to list (default 200)" }
+                    "max_files": { "type": "integer", "description": "Maximum files to list (default 200, max 500)" },
+                    "offset": { "type": "integer", "description": "Optional start offset for paginating large repositories (default 0)" }
+                }
+            }),
+        ),
+        tool(
+            "repo_map",
+            "Return a compact symbol/signature map of the workspace or subdirectory (functions, classes, structs, enums, traits, interfaces, Terraform blocks grouped by file) to understand architecture before reading full files.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "path": { "type": "string", "description": "Optional subdirectory path (default '.')" },
+                    "max_files": { "type": "integer", "description": "Maximum source files to scan (default 300, max 1000)" },
+                    "max_chars": { "type": "integer", "description": "Maximum output characters (default 12000, max 32000)" }
                 }
             }),
         ),
@@ -373,7 +387,11 @@ pub fn tool_specs(read_only: bool, mcp: Option<&crate::mcp_client::McpHub>) -> V
             "type": "object",
             "properties": {
                 "path": { "type": "string" },
-                "min_severity": { "type": "string" }
+                "min_severity": {
+                    "type": "string",
+                    "enum": ["LOW", "MEDIUM", "HIGH", "CRITICAL"],
+                    "description": "Minimum severity filter (default LOW)"
+                }
             },
             "required": ["path"]
         }),
@@ -398,7 +416,8 @@ pub fn tool_specs(read_only: bool, mcp: Option<&crate::mcp_client::McpHub>) -> V
                 },
                 "min_severity": {
                     "type": "string",
-                    "description": "Minimum severity filter (LOW, MEDIUM, HIGH, CRITICAL)"
+                    "enum": ["LOW", "MEDIUM", "HIGH", "CRITICAL"],
+                    "description": "Minimum severity filter (default LOW)"
                 }
             },
             "required": ["repository"]
@@ -1192,6 +1211,9 @@ pub(super) async fn execute_inner_with_context(
                         }
                     }
                 }
+                if out.is_empty() && s > line_no {
+                    return Ok(format!("(start_line {s} exceeds file length {line_no})\n"));
+                }
                 let joined = out.join("\n") + "\n";
                 return Ok(if joined.len() > MAX_READ {
                     truncate_utf8(&joined, MAX_READ)
@@ -1332,6 +1354,11 @@ pub(super) async fn execute_inner_with_context(
                 .and_then(|v| v.as_u64())
                 .map(|n| (n as usize).clamp(1, 500))
                 .unwrap_or(200);
+            let offset = args
+                .get("offset")
+                .and_then(|v| v.as_u64())
+                .map(|n| n as usize)
+                .unwrap_or(0);
             let root = resolve_in_workspace(workspace, &sub)?;
             let layers = load_search_policy_layers(workspace, session_rules)?;
             let mut ext_counts: std::collections::BTreeMap<String, usize> =
@@ -1406,13 +1433,15 @@ pub(super) async fn execute_inner_with_context(
                 out.push_str(&format!("By extension: {ext_summary}\n"));
             }
             out.push_str("Files:\n");
-            for (rel_p, size) in files.iter().take(max_files) {
+            let page_start = offset.min(files.len());
+            let page_end = (page_start + max_files).min(files.len());
+            for (rel_p, size) in &files[page_start..page_end] {
                 out.push_str(&format!("  {rel_p} ({size}B)\n"));
             }
-            if files.len() > max_files {
+            if page_end < files.len() {
                 out.push_str(&format!(
-                    "  ... ({} more files omitted; pass path or higher max_files)\n",
-                    files.len() - max_files
+                    "  ... ({} more files omitted; pass offset={page_end}, path, or higher max_files)\n",
+                    files.len() - page_end
                 ));
             }
             Ok(out)
@@ -1644,7 +1673,132 @@ pub(super) async fn execute_inner_with_context(
         "codebase_search" => {
             let query = arg_str(args, "query")?;
             let top_k = args.get("topK").and_then(|v| v.as_u64()).unwrap_or(8) as usize;
-            crate::index_search::codebase_search(workspace, &query, top_k).await
+            let layers = load_search_policy_layers(workspace, session_rules)?;
+            crate::index_search::codebase_search_filtered(workspace, &query, top_k, false, |rel| {
+                let Ok(resolved) = resolve_in_workspace(workspace, rel) else {
+                    return false;
+                };
+                entry_readable_under_policy(
+                    &layers,
+                    workspace,
+                    &resolved,
+                    false,
+                    headless,
+                    auto_approve,
+                )
+            })
+            .await
+        }
+        "repo_map" => {
+            let sub = arg_str(args, "path").unwrap_or_else(|_| ".".into());
+            let max_files = args
+                .get("max_files")
+                .and_then(|v| v.as_u64())
+                .map(|n| (n as usize).clamp(1, 1_000))
+                .unwrap_or(300);
+            let max_chars = args
+                .get("max_chars")
+                .and_then(|v| v.as_u64())
+                .map(|n| (n as usize).clamp(1_000, 32_000))
+                .unwrap_or(12_000);
+            let root = resolve_in_workspace(workspace, &sub)?;
+            let layers = load_search_policy_layers(workspace, session_rules)?;
+            let mut entries: Vec<(String, Vec<(usize, String, &'static str)>)> = Vec::new();
+            let mut scanned_files = 0usize;
+
+            for entry in WalkDir::new(&root)
+                .sort_by_file_name()
+                .into_iter()
+                .filter_entry(|e| {
+                    !should_skip_dir(e.path(), &root)
+                        && (!e.file_type().is_dir()
+                            || e.path() == root.as_path()
+                            || entry_readable_under_policy(
+                                &layers,
+                                workspace,
+                                e.path(),
+                                true,
+                                headless,
+                                auto_approve,
+                            ))
+                })
+                .filter_map(|e| e.ok())
+            {
+                if !entry.file_type().is_file() {
+                    continue;
+                }
+                if scanned_files >= max_files {
+                    break;
+                }
+                let path = entry.path();
+                if !crate::index_cmd::is_indexable_text_file(path) {
+                    continue;
+                }
+                if !entry_readable_under_policy(
+                    &layers,
+                    workspace,
+                    path,
+                    false,
+                    headless,
+                    auto_approve,
+                ) {
+                    continue;
+                }
+                let Ok(meta) = entry.metadata() else {
+                    continue;
+                };
+                if meta.len() == 0 || meta.len() > 256 * 1024 {
+                    continue;
+                }
+                let Ok(content) = fs::read_to_string(path) else {
+                    continue;
+                };
+                scanned_files += 1;
+                let ext = path
+                    .extension()
+                    .and_then(|e| e.to_str())
+                    .unwrap_or("")
+                    .to_ascii_lowercase();
+                let mut symbols: Vec<(usize, String, &'static str)> = Vec::new();
+                for (idx, line) in content.lines().enumerate() {
+                    if let Some((sym, kind)) = crate::index_cmd::detect_declaration(&ext, line) {
+                        symbols.push((idx + 1, sym, kind));
+                    }
+                }
+                if !symbols.is_empty() {
+                    let rel = path
+                        .strip_prefix(workspace)
+                        .map(|p| p.to_string_lossy().replace('\\', "/"))
+                        .unwrap_or_else(|_| path.display().to_string());
+                    entries.push((rel, symbols));
+                }
+            }
+
+            if entries.is_empty() {
+                return Ok(format!(
+                    "No indexed symbol declarations found under '{sub}' (scanned {scanned_files} file(s)).\n"
+                ));
+            }
+            let mut out = format!(
+                "Repository symbol map under '{sub}' ({} file(s) with declarations, {scanned_files} scanned):\n",
+                entries.len()
+            );
+            let mut truncated = false;
+            for (rel, symbols) in entries {
+                let mut block = format!("\n{rel}\n");
+                for (line_no, sym, kind) in symbols.into_iter().take(40) {
+                    block.push_str(&format!("  L{line_no}: [{kind}] {sym}\n"));
+                }
+                if out.len() + block.len() > max_chars {
+                    truncated = true;
+                    break;
+                }
+                out.push_str(&block);
+            }
+            if truncated {
+                out.push_str("\n... [repo_map truncated to max_chars; pass a subdirectory `path` to inspect further]\n");
+            }
+            Ok(out)
         }
         "search_docs" => {
             let query = arg_str(args, "query")?.to_lowercase();
@@ -2151,7 +2305,9 @@ fn should_skip_dir(path: &Path, root: &Path) -> bool {
 
 fn glob_to_regex(glob: &str) -> Result<Regex, String> {
     let mut re = String::from("^");
-    let chars: Vec<char> = glob.trim().chars().collect();
+    let normalized = glob.trim();
+    let normalized = normalized.strip_prefix("./").unwrap_or(normalized);
+    let chars: Vec<char> = normalized.chars().collect();
     let mut i = 0;
     while i < chars.len() {
         match chars[i] {
@@ -2394,6 +2550,14 @@ impl ShellExecutionResult {
             }
             text.push_str(
                 "Hint: shell sandbox has network disabled (set CHAMP_ISOLATION_ALLOW_NETWORK=1 to allow outbound access).\n",
+            );
+        }
+        if !self.succeeded() && text.contains("cannot skip downloading DB") {
+            if !text.is_empty() && !text.ends_with('\n') {
+                text.push('\n');
+            }
+            text.push_str(
+                "Hint: Trivy has no cached vulnerability DB here. For Quay images, call quay_get_security_report (accepts quay.io/ns/repo:tag and runs outside the sandbox), or drop --skip-db-update with network enabled.\n",
             );
         }
         let exit_label = match self.exit_code {
@@ -3018,5 +3182,141 @@ mod tests {
         assert!(!online
             .format_output()
             .contains("CHAMP_ISOLATION_ALLOW_NETWORK=1"));
+    }
+
+    #[test]
+    fn budget_tool_output_with_spill_puts_spill_path_in_tail() {
+        let ws = std::env::temp_dir().join(format!("champ-spill-tail-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&ws);
+        fs::create_dir_all(&ws).unwrap();
+        let big = "line\n".repeat(2_000);
+        let out = budget_tool_output_with_spill(Some(&ws), "call-1", &big, 1_000);
+        let spill_pos = out.find(".champ/tool-outputs/").expect("spill path present");
+        assert!(spill_pos > out.len() / 2);
+        let _ = fs::remove_dir_all(&ws);
+    }
+
+    #[test]
+    fn read_files_schema_matches_executor_batch_limit() {
+        let specs = tool_specs(true, None);
+        let read_files = specs
+            .iter()
+            .find(|s| s["function"]["name"] == "read_files")
+            .expect("read_files spec");
+        let desc = read_files["function"]["description"].as_str().unwrap_or("");
+        assert!(desc.contains("25"), "expected schema to mention 25, got: {desc}");
+    }
+
+    #[tokio::test]
+    async fn repo_map_lists_declarations_and_skips_env() {
+        let ws = std::env::temp_dir().join(format!("champ-repo-map-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&ws);
+        fs::create_dir_all(ws.join("src")).unwrap();
+        fs::write(ws.join("src/auth.rs"), "pub fn verify_token() {}\n").unwrap();
+        fs::write(ws.join("src/api.ts"), "export const handleReq = () => {};\n").unwrap();
+        fs::write(ws.join("production.env"), "SECRET=123\n").unwrap();
+
+        let mut pending = Vec::new();
+        let out = execute_with_session_rules(
+            &ws,
+            "repo_map",
+            &json!({}),
+            true,
+            true,
+            &[],
+            None,
+            &mut pending,
+            None,
+        )
+        .await
+        .expect("repo_map succeeds");
+        assert!(out.contains("src/auth.rs"));
+        assert!(out.contains("[function] verify_token"));
+        assert!(out.contains("src/api.ts"));
+        assert!(out.contains("[function] handleReq"));
+        assert!(!out.contains("production.env"));
+        let _ = fs::remove_dir_all(&ws);
+    }
+
+    #[tokio::test]
+    async fn repo_inventory_supports_offset_pagination() {
+        let ws = std::env::temp_dir().join(format!("champ-inv-page-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&ws);
+        fs::create_dir_all(&ws).unwrap();
+        for name in ["a.rs", "b.rs", "c.rs"] {
+            fs::write(ws.join(name), "fn x() {}\n").unwrap();
+        }
+        let mut pending = Vec::new();
+        let page1 = execute_with_session_rules(
+            &ws,
+            "repo_inventory",
+            &json!({ "max_files": 2, "offset": 0 }),
+            true,
+            true,
+            &[],
+            None,
+            &mut pending,
+            None,
+        )
+        .await
+        .unwrap();
+        assert!(page1.contains("a.rs"));
+        assert!(page1.contains("b.rs"));
+        assert!(page1.contains("offset=2"));
+
+        let page2 = execute_with_session_rules(
+            &ws,
+            "repo_inventory",
+            &json!({ "max_files": 2, "offset": 2 }),
+            true,
+            true,
+            &[],
+            None,
+            &mut pending,
+            None,
+        )
+        .await
+        .unwrap();
+        assert!(page2.contains("c.rs"));
+        assert!(!page2.contains("a.rs"));
+        let _ = fs::remove_dir_all(&ws);
+    }
+
+    #[tokio::test]
+    async fn codebase_search_filters_out_policy_denied_paths() {
+        let ws = std::env::temp_dir().join(format!("champ-search-acl-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&ws);
+        fs::create_dir_all(ws.join("src")).unwrap();
+        fs::create_dir_all(ws.join("secrets")).unwrap();
+        fs::write(ws.join("src/ok.rs"), "pub fn unique_needle_token() {}\n").unwrap();
+        fs::write(
+            ws.join("secrets/hidden.rs"),
+            "pub fn unique_needle_token() {}\n",
+        )
+        .unwrap();
+        let rules = vec![crate::policy_cmd::PolicyRule {
+            scope: "session".into(),
+            kind: "path".into(),
+            target: "secrets/**".into(),
+            decision: "deny".into(),
+            reason: Some("test deny secrets".into()),
+        }];
+        let mut pending = Vec::new();
+        let out = execute_with_session_rules(
+            &ws,
+            "codebase_search",
+            &json!({ "query": "unique_needle_token" }),
+            true,
+            true,
+            &rules,
+            None,
+            &mut pending,
+            None,
+        )
+        .await
+        .unwrap();
+        assert!(out.contains("src/ok.rs"));
+        assert!(!out.contains("secrets/hidden.rs"));
+        let _ = fs::remove_dir_all(&ws);
     }
 }
