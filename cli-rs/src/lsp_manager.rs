@@ -1072,11 +1072,11 @@ impl LspSession {
                                 let mut accept = true;
                                 let mut current_gen = 0u64;
                                 let mut is_versionless = pub_version.is_none();
-                                let (entry_stale, entry_gen, entry_fresh, entry_versionless) = state
+                                let (entry_stale, entry_gen, entry_fresh) = state
                                     .diagnostics
                                     .get(&key)
-                                    .map(|e| (e.stale, e.published_at_gen, !e.stale, e.versionless))
-                                    .unwrap_or((true, 0, false, false));
+                                    .map(|e| (e.stale, e.published_at_gen, !e.stale))
+                                    .unwrap_or((true, 0, false));
                                 if let Some(doc) = state.docs.get_mut(&key) {
                                     current_gen = doc.synced_gen;
                                     match pub_version {
@@ -1091,10 +1091,9 @@ impl LspSession {
                                         None => {
                                             if entry_gen >= current_gen
                                                 && entry_fresh
-                                                && !entry_versionless
                                                 && doc.version > 1
                                             {
-                                                // Supersede trailing versionless publishes after a fresh versioned snapshot.
+                                                // Supersede trailing versionless publishes after a fresh gen snapshot.
                                                 accept = false;
                                             } else if doc.sync_in_progress {
                                                 if doc.pending_publishes > 1 {
@@ -4857,10 +4856,15 @@ def send_msg(obj):
 def delayed_pub(delay, uri, msg):
     time.sleep(delay)
     send_msg({"jsonrpc":"2.0","method":"textDocument/publishDiagnostics","params":{"uri":uri,"diagnostics":[{"range":{"start":{"line":0,"character":0}},"severity":1,"message":msg}]}})
-changed = threading.Event()
-def after_change_pub(uri, msg):
-    changed.wait(timeout=2.0)
+v2_sent = threading.Event()
+def after_v2_pub(uri, msg):
+    v2_sent.wait(timeout=2.0)
+    time.sleep(0.01)
     send_msg({"jsonrpc":"2.0","method":"textDocument/publishDiagnostics","params":{"uri":uri,"diagnostics":[{"range":{"start":{"line":0,"character":0}},"severity":1,"message":msg}]}})
+def send_v2_pub(uri, msg):
+    time.sleep(0.02)
+    send_msg({"jsonrpc":"2.0","method":"textDocument/publishDiagnostics","params":{"uri":uri,"diagnostics":[{"range":{"start":{"line":0,"character":0}},"severity":1,"message":msg}]}})
+    v2_sent.set()
 while True:
     m = read_msg()
     if m is None: break
@@ -4871,11 +4875,10 @@ while True:
     elif method == "textDocument/didOpen":
         uri = m["params"]["textDocument"]["uri"]
         send_msg({"jsonrpc":"2.0","method":"textDocument/publishDiagnostics","params":{"uri":uri,"diagnostics":[{"range":{"start":{"line":0,"character":0}},"severity":1,"message":"v1-immediate"}]}})
-        threading.Thread(target=after_change_pub, args=(uri, "v1-late-stale"), daemon=True).start()
+        threading.Thread(target=after_v2_pub, args=(uri, "v1-late-stale"), daemon=True).start()
     elif method == "textDocument/didChange":
         uri = m["params"]["textDocument"]["uri"]
-        changed.set()
-        threading.Thread(target=delayed_pub, args=(0.06, uri, "v2-fresh-real"), daemon=True).start()
+        threading.Thread(target=send_v2_pub, args=(uri, "v2-fresh-real"), daemon=True).start()
     elif method == "shutdown":
         send_msg({"jsonrpc":"2.0","id":mid,"result":None})
 "#;
