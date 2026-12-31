@@ -1625,6 +1625,38 @@ impl TuiState {
                     }
                 }
             }
+            KeyCode::Char('e') | KeyCode::Char('E') if is_plain_char(key) => {
+                if let OverlayModal::Sessions { cursor } = &self.modal {
+                    if let Some(row) = self.available_sessions.get(*cursor).cloned() {
+                        match crate::session::export_session(&self.workspace, &row.id, true) {
+                            Ok(body) => {
+                                let out_dir = self.workspace.join(".champ").join("exports");
+                                let out_path = out_dir.join(format!("{}.md", row.id));
+                                let write_res = std::fs::create_dir_all(&out_dir)
+                                    .and_then(|()| std::fs::write(&out_path, body));
+                                match write_res {
+                                    Ok(()) => self.push_item(
+                                        TranscriptKind::System,
+                                        format!(
+                                            "Exported redacted session '{}' to {}",
+                                            row.id,
+                                            out_path.display()
+                                        ),
+                                    ),
+                                    Err(e) => self.push_item(
+                                        TranscriptKind::System,
+                                        format!("Export write failed: {e}"),
+                                    ),
+                                }
+                            }
+                            Err(e) => self.push_item(
+                                TranscriptKind::System,
+                                format!("Export failed: {e}"),
+                            ),
+                        }
+                    }
+                }
+            }
             KeyCode::Char('p') | KeyCode::Char('P') if is_plain_char(key) => {
                 if let OverlayModal::Sessions { cursor } = &self.modal {
                     let count = self.available_sessions.iter().filter(|s| s.stale).count();
@@ -1888,7 +1920,39 @@ impl TuiState {
                 KeyCode::Char('n') | KeyCode::Char('N') if is_plain_char(key) => {
                     self.modal = OverlayModal::Onboarding(TuiState::fresh_onboarding_state());
                 }
-                KeyCode::Char('p') | KeyCode::Char('P') if is_plain_char(key) => {
+                KeyCode::Char('e') | KeyCode::Char('E') if is_plain_char(key) => {
+                if let OverlayModal::Sessions { cursor } = &self.modal {
+                    if let Some(row) = self.available_sessions.get(*cursor).cloned() {
+                        match crate::session::export_session(&self.workspace, &row.id, true) {
+                            Ok(body) => {
+                                let out_dir = self.workspace.join(".champ").join("exports");
+                                let out_path = out_dir.join(format!("{}.md", row.id));
+                                let write_res = std::fs::create_dir_all(&out_dir)
+                                    .and_then(|()| std::fs::write(&out_path, body));
+                                match write_res {
+                                    Ok(()) => self.push_item(
+                                        TranscriptKind::System,
+                                        format!(
+                                            "Exported redacted session '{}' to {}",
+                                            row.id,
+                                            out_path.display()
+                                        ),
+                                    ),
+                                    Err(e) => self.push_item(
+                                        TranscriptKind::System,
+                                        format!("Export write failed: {e}"),
+                                    ),
+                                }
+                            }
+                            Err(e) => self.push_item(
+                                TranscriptKind::System,
+                                format!("Export failed: {e}"),
+                            ),
+                        }
+                    }
+                }
+            }
+            KeyCode::Char('p') | KeyCode::Char('P') if is_plain_char(key) => {
                     self.trigger_endpoint_probes(None);
                 }
                 KeyCode::Char('y') | KeyCode::Char('c') if is_plain_char(key) => {
@@ -3036,6 +3100,30 @@ impl TuiState {
             }
             return;
         }
+        if trimmed == "/export" || trimmed.starts_with("/export ") {
+            let rest = trimmed.strip_prefix("/export").unwrap_or("").trim();
+            let (as_json, custom_path) = if rest == "json" {
+                (true, None)
+            } else if let Some(after) = rest.strip_prefix("json ") {
+                (true, Some(after.trim()))
+            } else if rest.is_empty() {
+                (false, None)
+            } else {
+                (false, Some(rest))
+            };
+            match self.export_transcript_to_file(as_json, custom_path) {
+                Ok(path) => self.push_item(
+                    TranscriptKind::System,
+                    format!(
+                        "Exported redacted session logs to {} ({} item(s)).",
+                        path.display(),
+                        self.transcript.len()
+                    ),
+                ),
+                Err(e) => self.push_item(TranscriptKind::System, format!("Export failed: {e}")),
+            }
+            return;
+        }
         if trimmed == "/clear" {
             if self.busy {
                 self.push_item(
@@ -3100,6 +3188,7 @@ impl TuiState {
                     | "/onboard"
                     | "/endpoints"
                     | "/providers"
+                    | "/export"
                     | "/clear"
                     | "/quit"
                     | "/exit"
