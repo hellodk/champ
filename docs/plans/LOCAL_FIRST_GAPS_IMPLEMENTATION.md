@@ -23,7 +23,7 @@
 | G3 | **Install docs mixed Node-first vs Rust-first** | Wrong prerequisites (`node` for headless users) | P0 | [INSTALL.md](../INSTALL.md), README, USER_GUIDE |
 | G4 | **Security story not collected in one place** | Hard to compare vs Crush permissions / Kilo sandbox | P1 | [SECURITY_POSITIONING.md](../SECURITY_POSITIONING.md) |
 | G5 | ~~Provider quick-setup on Rust~~ **Closed (setup --yes --ollama + TUI F1)** | Ink still has richer multi-step wizard for advanced providers | — | `setup_cmd.rs`, TUI onboarding |
-| G6 | ~~Rust TUI daily-driver parity~~ **Closed ([NATIVE_TERMINAL_AGENT_PLAN](NATIVE_TERMINAL_AGENT_PLAN.md))** | Native Ratatui default; Ink via `CHAMP_USE_INK_TUI` | — | `tui_app.rs`, `cli-rs/src/tui/*` |
+| G6 | ~~Rust TUI daily-driver parity~~ **Closed ([NATIVE_TERMINAL_AGENT_PLAN](NATIVE_TERMINAL_AGENT_PLAN.md))** | Native Ratatui TUI (legacy Ink TUI removed) | — | `tui_app.rs`, `cli-rs/src/tui/*` |
 | G7 | **Windows OS-level sandbox** | Linux bubblewrap documented; Windows uneven vs Kilo (no OS sandbox) | P2 | OPERATIONS + safety |
 | G8 | **Narrow provider SKU in product UI** | Advanced cloud kinds still prominent in settings | P2 | Onboarding + CONFIG |
 

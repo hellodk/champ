@@ -161,7 +161,6 @@ import {
 import { CorruptSessionLogError, SessionLog } from "./session/session-log";
 import { newSessionId } from "./session/ids";
 import type { ProviderRequestMeta, TokenUsage } from "./providers/types";
-import { runTui } from "./tui/app";
 import { toTuiReviewSummaries } from "./tui/review";
 import { resolveTuiSelection } from "./tui/endpoints";
 import type { TuiRuntime, TuiTurnEvents } from "./tui/runtime";
@@ -1494,8 +1493,7 @@ async function main(): Promise<number> {
     },
   });
   let headlessMcpRegistry:
-    | Awaited<ReturnType<typeof loadHeadlessMcpServers>>
-    | undefined;
+    Awaited<ReturnType<typeof loadHeadlessMcpServers>> | undefined;
   if (config.mcp?.servers?.length) {
     try {
       headlessMcpRegistry = await loadHeadlessMcpServers(
@@ -2944,8 +2942,11 @@ async function main(): Promise<number> {
         },
       };
 
-      await runTui(tuiRuntime);
-      code = EXIT_OK;
+      void tuiRuntime;
+      process.stderr.write(
+        "champ: the legacy Ink TUI has been removed. Use the native Rust `champ` binary for interactive TUI mode, or run with `--mode repl`.\n",
+      );
+      code = EXIT_FAILURE;
     } else if (mode === "repl") {
       code = await runRepl(
         controller,
