@@ -3,7 +3,7 @@
 use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use serde::Deserialize;
 use serde_json::Value;
@@ -58,13 +58,13 @@ pub(crate) struct LoadedVectorIndex {
 
 type VectorIndexCacheKey = (PathBuf, u64, u128);
 
-fn vector_index_cache() -> &'static Mutex<HashMap<VectorIndexCacheKey, LoadedVectorIndex>> {
-    static CACHE: OnceLock<Mutex<HashMap<VectorIndexCacheKey, LoadedVectorIndex>>> =
+fn vector_index_cache() -> &'static Mutex<HashMap<VectorIndexCacheKey, Arc<LoadedVectorIndex>>> {
+    static CACHE: OnceLock<Mutex<HashMap<VectorIndexCacheKey, Arc<LoadedVectorIndex>>>> =
         OnceLock::new();
     CACHE.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
-fn load_vector_index_with_meta_cached(path: &Path) -> Result<LoadedVectorIndex, String> {
+fn load_vector_index_with_meta_cached(path: &Path) -> Result<Arc<LoadedVectorIndex>, String> {
     let meta = fs::metadata(path).map_err(|e| format!("stat index: {e}"))?;
     let size = meta.len();
     let mtime_ns = meta
@@ -76,13 +76,13 @@ fn load_vector_index_with_meta_cached(path: &Path) -> Result<LoadedVectorIndex, 
     let key = (path.to_path_buf(), size, mtime_ns);
     if let Ok(cache) = vector_index_cache().lock() {
         if let Some(hit) = cache.get(&key) {
-            return Ok(hit.clone());
+            return Ok(Arc::clone(hit));
         }
     }
-    let loaded = load_vector_index_with_meta(path)?;
+    let loaded = Arc::new(load_vector_index_with_meta(path)?);
     if let Ok(mut cache) = vector_index_cache().lock() {
         cache.retain(|(p, _, _), _| p != path);
-        cache.insert(key, loaded.clone());
+        cache.insert(key, Arc::clone(&loaded));
     }
     Ok(loaded)
 }
@@ -608,7 +608,7 @@ where
                 let identity_ok = manifest
                     .as_ref()
                     .and_then(|m| m.embedding_identity.as_deref())
-                    .is_none_or(|id| id == current_identity);
+                    == Some(current_identity.as_str());
                 if model_ok && identity_ok {
                     if let Ok(query_emb) = embed_query(query).await {
                         let expected_dim = loaded
@@ -619,7 +619,7 @@ where
                         if expected_dim > 0 && query_emb.len() == expected_dim {
                             semantic_used = true;
                             let q_norm = vector_norm(&query_emb);
-                            for (idx, c) in loaded.chunks.into_iter().enumerate() {
+                            for (idx, c) in loaded.chunks.iter().enumerate() {
                                 if !allow_path(&c.file_path) {
                                     continue;
                                 }
@@ -645,11 +645,11 @@ where
                                     0.0
                                 };
                                 semantic_hits.push((
-                                    c.file_path,
+                                    c.file_path.clone(),
                                     c.start_line,
                                     c.end_line,
-                                    c.symbol_name,
-                                    c.chunk_text,
+                                    c.symbol_name.clone(),
+                                    c.chunk_text.clone(),
                                     sim + sym_boost + path_boost,
                                     sim,
                                     sym_boost,
@@ -1080,5 +1080,94 @@ mod tests {
         ];
         rerank_fused_hits(&mut hits, &["verify_token".into()]);
         assert_eq!(hits[0].path, "src/auth.rs");
+    }
+
+    #[test]
+    fn retrieval_benchmark_recall_at_3_and_mrr() {
+        let dir =
+            std::env::temp_dir().join(format!("champ-retrieval-bench-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("src")).unwrap();
+        fs::create_dir_all(dir.join("infra")).unwrap();
+
+        let files: &[(&str, &str)] = &[
+            (
+                "src/auth.rs",
+                "pub fn verifySessionToken(token: &str) -> bool { check_hmac_signature(token) }\n",
+            ),
+            (
+                "src/billing.rs",
+                "pub fn calculate_invoice_proration(days: u32, monthly_cents: u64) -> u64 { monthly_cents * days as u64 / 30 }\n",
+            ),
+            (
+                "src/retry.rs",
+                "pub fn exponential_backoff_delay_ms(attempt: u32) -> u64 { 100u64.saturating_mul(1 << attempt.min(6)) }\n",
+            ),
+            (
+                "src/audit.rs",
+                "pub fn write_audit_event(actor: &str, action: &str) { append_jsonl_record(actor, action); }\n",
+            ),
+            (
+                "src/compaction.rs",
+                "pub fn shrink_oversized_tool_outputs(target_tokens: usize) { slice_preserving_tail(target_tokens); }\n",
+            ),
+            (
+                "src/rate_limit.rs",
+                "pub struct TokenBucketLimiter { capacity: u32, refill_per_sec: u32 }\n",
+            ),
+            (
+                "infra/main.tf",
+                "resource \"aws_s3_bucket\" \"artifact_archive\" { bucket = \"champ-artifacts\" }\n",
+            ),
+            (
+                "infra/Dockerfile",
+                "FROM rust:1.85-slim AS builder\nRUN cargo build --release --locked\n",
+            ),
+            (
+                "src/config.rs",
+                "pub fn load_workspace_settings(path: &str) -> Result<(), String> { parse_yaml_config(path) }\n",
+            ),
+            (
+                "src/noise.md",
+                "General architecture notes about services, tokens, buckets, retries, and configuration.\n",
+            ),
+        ];
+        for (rel, body) in files {
+            fs::write(dir.join(rel), body).unwrap();
+        }
+
+        let cases: &[(&str, &str)] = &[
+            ("verifySessionToken", "src/auth.rs"),
+            ("hmac signature check", "src/auth.rs"),
+            ("invoice proration calculation", "src/billing.rs"),
+            ("exponential backoff delay", "src/retry.rs"),
+            ("append_jsonl_record audit event", "src/audit.rs"),
+            ("shrink_oversized_tool_outputs", "src/compaction.rs"),
+            ("TokenBucketLimiter refill", "src/rate_limit.rs"),
+            ("aws_s3_bucket artifact_archive", "infra/main.tf"),
+            ("cargo build release locked", "infra/Dockerfile"),
+            ("parse_yaml_config workspace settings", "src/config.rs"),
+        ];
+
+        let mut hits_at_3 = 0usize;
+        let mut reciprocal_rank_sum = 0.0f32;
+        for (query, expected_path) in cases {
+            let hits = keyword_hits(&dir, query, 5);
+            if let Some(pos) = hits.iter().position(|h| h.0 == *expected_path) {
+                if pos < 3 {
+                    hits_at_3 += 1;
+                }
+                reciprocal_rank_sum += 1.0 / ((pos + 1) as f32);
+            }
+        }
+        let recall_at_3 = hits_at_3 as f32 / cases.len() as f32;
+        let mrr = reciprocal_rank_sum / cases.len() as f32;
+        let _ = fs::remove_dir_all(&dir);
+
+        assert!(
+            recall_at_3 >= 0.9,
+            "expected recall@3 >= 0.9, got {recall_at_3:.2}"
+        );
+        assert!(mrr >= 0.8, "expected MRR >= 0.8, got {mrr:.2}");
     }
 }

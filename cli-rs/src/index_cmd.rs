@@ -535,16 +535,21 @@ fn check_manifest_freshness(
             ),
         };
     }
-    if let (Some(saved_id), Some(cur_id)) = (
-        manifest.embedding_identity.as_deref(),
-        expected_identity,
-    ) {
-        if saved_id != cur_id {
+    match (manifest.embedding_identity.as_deref(), expected_identity) {
+        (Some(saved_id), Some(cur_id)) if saved_id != cur_id => {
             return FreshnessResult {
                 fresh: false,
                 reason: format!("embedding endpoint identity changed ({saved_id} → {cur_id})"),
             };
         }
+        (None, Some(_)) => {
+            return FreshnessResult {
+                fresh: false,
+                reason: "index manifest is missing embedding endpoint identity; rebuild required"
+                    .to_string(),
+            };
+        }
+        _ => {}
     }
     if manifest.ignore_fingerprint != ignore_fp {
         return FreshnessResult {
@@ -735,10 +740,18 @@ fn scan_workspace_files(
     ignore_patterns: &[String],
 ) -> Result<HashMap<String, FileScanState>, String> {
     let entries = walk_indexable_entries(workspace, ignore_patterns)?;
+    let policy_layers = crate::policy_cmd::load_policy_layers_struct(workspace, None).ok();
     let mut out = HashMap::with_capacity(entries.len());
     for (rel, path, meta) in entries {
         if meta.len() > MAX_INDEX_FILE_BYTES {
             continue;
+        }
+        if let Some(ref layers) = policy_layers {
+            if !crate::policy_cmd::is_path_readable_under_policy(
+                layers, workspace, &rel, true, false,
+            ) {
+                continue;
+            }
         }
         let content = match fs::read(&path) {
             Ok(c) => c,
@@ -1432,10 +1445,7 @@ pub async fn run_index_rebuild(workspace: &Path) -> Result<String, String> {
         .filter(|&d| d > 0);
     let identity_matches = prev_manifest.as_ref().is_some_and(|pm| {
         pm.embedding_model_id == ep.model
-            && pm
-                .embedding_identity
-                .as_deref()
-                .is_none_or(|id| id == current_identity)
+            && pm.embedding_identity.as_deref() == Some(current_identity.as_str())
     });
     let mut cached_by_file: HashMap<String, Vec<crate::index_search::VectorChunk>> = HashMap::new();
     if identity_matches {
@@ -1554,9 +1564,11 @@ pub async fn run_index_rebuild(workspace: &Path) -> Result<String, String> {
         }
 
         let abs = workspace.join(rel);
-        let Ok(text) = fs::read_to_string(&abs) else {
+        let Ok(raw_text) = fs::read_to_string(&abs) else {
             continue;
         };
+        // Redact secret-looking values before chunking, embedding, or persisting.
+        let text = crate::security::scrub_secrets_unbounded(&raw_text);
         let chunks = chunk_file_lines(rel, &text);
         let c_count = chunks.len() as u64;
         for ch in chunks {
@@ -1575,6 +1587,7 @@ pub async fn run_index_rebuild(workspace: &Path) -> Result<String, String> {
         );
         embedded_files += 1;
     }
+    drop(cached_by_file);
     flush_batch(&ep, &mut batch, &mut all_chunks, &mut expected_batch_dim).await?;
 
     let dim = validate_chunk_embeddings(&all_chunks)?;
@@ -1635,14 +1648,15 @@ pub async fn run_index_rebuild(workspace: &Path) -> Result<String, String> {
     let manifest_bytes = serde_json::to_vec_pretty(&manifest).map_err(|e| e.to_string())?;
     write_atomic_bytes(&manifest_sidecar_path(&index_path), &manifest_bytes)?;
 
+    let chunk_count = all_chunks.len();
     let fts_entries: Vec<crate::index_fts::FtsChunkEntry> = all_chunks
-        .iter()
+        .into_iter()
         .map(|c| crate::index_fts::FtsChunkEntry {
-            path: c.file_path.clone(),
+            path: c.file_path,
             start_line: c.start_line,
             end_line: c.end_line,
-            symbol: c.symbol_name.clone().unwrap_or_default(),
-            content: c.chunk_text.clone(),
+            symbol: c.symbol_name.unwrap_or_default(),
+            content: c.chunk_text,
         })
         .collect();
     let fts_path = crate::index_fts::fts_db_path(&index_path);
@@ -1657,7 +1671,7 @@ pub async fn run_index_rebuild(workspace: &Path) -> Result<String, String> {
         rel_paths.len(),
         embedded_files,
         reused_files,
-        all_chunks.len(),
+        chunk_count,
         dim,
         index_path.display()
     ))
@@ -2199,6 +2213,49 @@ mod tests {
         assert!(decls
             .iter()
             .any(|(_, sym, kind)| sym == "Auth::verify" && *kind == "function"));
+    }
+
+    #[test]
+    fn check_manifest_freshness_rejects_missing_embedding_identity() {
+        let manifest = IndexManifest {
+            version: INDEX_MANIFEST_VERSION,
+            embedding_model_id: "nomic-embed-text".to_string(),
+            embedding_identity: None,
+            embedding_dimension: Some(4),
+            ignore_fingerprint: "fp".to_string(),
+            chunk_count: 1,
+            files: HashMap::new(),
+            created_at: "2026-01-01T00:00:00Z".to_string(),
+        };
+        let res = check_manifest_freshness(
+            &manifest,
+            "nomic-embed-text",
+            Some("http://localhost:11434/v1|nomic-embed-text"),
+            "fp",
+            &HashMap::new(),
+        );
+        assert!(!res.fresh);
+        assert!(res.reason.contains("missing embedding endpoint identity"));
+    }
+
+    #[test]
+    fn scan_workspace_files_respects_policy_deny_rules() {
+        let ws = tempfile_unique("champ-index-policy");
+        let _ = fs::remove_dir_all(&ws);
+        fs::create_dir_all(ws.join(".champ")).unwrap();
+        fs::create_dir_all(ws.join("secrets")).unwrap();
+        fs::write(ws.join("src_ok.rs"), "pub fn ok() {}\n").unwrap();
+        fs::write(ws.join("secrets/creds.yaml"), "token: supersecret\n").unwrap();
+        fs::write(
+            ws.join(".champ/policy.json"),
+            r#"{"rules":[{"scope":"project","kind":"path","target":"secrets/**","decision":"DENY"}]}"#,
+        )
+        .unwrap();
+
+        let scanned = scan_workspace_files(&ws, &[]).unwrap();
+        assert!(scanned.contains_key("src_ok.rs"));
+        assert!(!scanned.contains_key("secrets/creds.yaml"));
+        let _ = fs::remove_dir_all(&ws);
     }
 
     fn tempfile_unique(prefix: &str) -> PathBuf {

@@ -397,11 +397,29 @@ pub fn build_openai_request(
     payload
 }
 
-fn is_malformed_tool_json_error(status: StatusCode, body: &str) -> bool {
-    status == StatusCode::INTERNAL_SERVER_ERROR
-        && body
-            .to_ascii_lowercase()
-            .contains("failed to parse tool call arguments as json")
+fn should_fallback_to_xml_tools(status: StatusCode, body: &str) -> bool {
+    if !matches!(
+        status,
+        StatusCode::BAD_REQUEST
+            | StatusCode::UNPROCESSABLE_ENTITY
+            | StatusCode::INTERNAL_SERVER_ERROR
+            | StatusCode::NOT_IMPLEMENTED
+    ) {
+        return false;
+    }
+    let lower = body.to_ascii_lowercase();
+    lower.contains("failed to parse tool call arguments as json")
+        || lower.contains("failed to parse tool call")
+        || lower.contains("does not support tools")
+        || lower.contains("tools is not supported")
+        || lower.contains("tool_calls is not supported")
+        || lower.contains("tool calling is not supported")
+        || lower.contains("function calling is not supported")
+        || lower.contains("unrecognized request argument supplied: tools")
+        || lower.contains("unknown field `tools`")
+        || lower.contains("unknown field \"tools\"")
+        || lower.contains("invalid tool call")
+        || (lower.contains("tool") && lower.contains("not supported"))
 }
 
 async fn send_openai(
@@ -447,7 +465,7 @@ async fn send_openai(
             if !used_xml_fallback
                 && active_ep.capabilities.supports_tools
                 && !tools.is_empty()
-                && is_malformed_tool_json_error(status, &body)
+                && should_fallback_to_xml_tools(status, &body)
             {
                 fallback_ep.capabilities.supports_tools = false;
                 active_ep = &fallback_ep;
@@ -1884,17 +1902,29 @@ mod tests {
 
     #[test]
     fn detects_malformed_tool_json_http_500_for_xml_fallback() {
-        assert!(is_malformed_tool_json_error(
+        assert!(should_fallback_to_xml_tools(
             StatusCode::INTERNAL_SERVER_ERROR,
             r#"{"error":{"code":500,"message":"Failed to parse tool call arguments as JSON: unexpected end of input"}}"#
         ));
-        assert!(!is_malformed_tool_json_error(
+        assert!(should_fallback_to_xml_tools(
+            StatusCode::BAD_REQUEST,
+            r#"{"error":{"message":"registry.ollama.ai/library/model does not support tools"}}"#
+        ));
+        assert!(should_fallback_to_xml_tools(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            r#"{"error":"tool calling is not supported by this model"}"#
+        ));
+        assert!(should_fallback_to_xml_tools(
+            StatusCode::NOT_IMPLEMENTED,
+            r#"{"error":"function calling is not supported"}"#
+        ));
+        assert!(!should_fallback_to_xml_tools(
             StatusCode::INTERNAL_SERVER_ERROR,
             r#"{"error":{"message":"out of memory"}}"#
         ));
-        assert!(!is_malformed_tool_json_error(
+        assert!(!should_fallback_to_xml_tools(
             StatusCode::BAD_REQUEST,
-            "Failed to parse tool call arguments as JSON"
+            r#"{"error":{"message":"context length exceeded"}}"#
         ));
     }
 }
