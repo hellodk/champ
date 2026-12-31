@@ -212,7 +212,7 @@ pub fn tool_specs(read_only: bool, mcp: Option<&crate::mcp_client::McpHub>) -> V
                     "paths": {
                         "type": "array",
                         "items": { "type": "string" },
-                        "description": "List of relative file paths to read (max 12)"
+                        "description": "List of relative file paths to read (max 25)"
                     },
                     "max_chars_per_file": {
                         "type": "integer",
@@ -373,7 +373,11 @@ pub fn tool_specs(read_only: bool, mcp: Option<&crate::mcp_client::McpHub>) -> V
             "type": "object",
             "properties": {
                 "path": { "type": "string" },
-                "min_severity": { "type": "string" }
+                "min_severity": {
+                    "type": "string",
+                    "enum": ["LOW", "MEDIUM", "HIGH", "CRITICAL"],
+                    "description": "Minimum severity filter (default LOW)"
+                }
             },
             "required": ["path"]
         }),
@@ -398,7 +402,8 @@ pub fn tool_specs(read_only: bool, mcp: Option<&crate::mcp_client::McpHub>) -> V
                 },
                 "min_severity": {
                     "type": "string",
-                    "description": "Minimum severity filter (LOW, MEDIUM, HIGH, CRITICAL)"
+                    "enum": ["LOW", "MEDIUM", "HIGH", "CRITICAL"],
+                    "description": "Minimum severity filter (default LOW)"
                 }
             },
             "required": ["repository"]
@@ -1191,6 +1196,9 @@ pub(super) async fn execute_inner_with_context(
                             break;
                         }
                     }
+                }
+                if out.is_empty() && s > line_no {
+                    return Ok(format!("(start_line {s} exceeds file length {line_no})\n"));
                 }
                 let joined = out.join("\n") + "\n";
                 return Ok(if joined.len() > MAX_READ {
@@ -2151,7 +2159,9 @@ fn should_skip_dir(path: &Path, root: &Path) -> bool {
 
 fn glob_to_regex(glob: &str) -> Result<Regex, String> {
     let mut re = String::from("^");
-    let chars: Vec<char> = glob.trim().chars().collect();
+    let normalized = glob.trim();
+    let normalized = normalized.strip_prefix("./").unwrap_or(normalized);
+    let chars: Vec<char> = normalized.chars().collect();
     let mut i = 0;
     while i < chars.len() {
         match chars[i] {

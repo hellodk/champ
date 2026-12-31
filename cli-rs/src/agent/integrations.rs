@@ -318,6 +318,46 @@ pub fn validate_public_http_url(raw: &str) -> Result<reqwest::Url, String> {
     Ok(parsed)
 }
 
+fn percent_decode(raw: &str) -> String {
+    let bytes = raw.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            if let Ok(hex) = std::str::from_utf8(&bytes[i + 1..i + 3]) {
+                if let Ok(val) = u8::from_str_radix(hex, 16) {
+                    out.push(val);
+                    i += 3;
+                    continue;
+                }
+            }
+        }
+        out.push(if bytes[i] == b'+' { b' ' } else { bytes[i] });
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+fn normalize_ddg_href(raw: &str) -> String {
+    let trimmed = raw.trim().replace("&amp;", "&");
+    let normalized = if trimmed.starts_with("//") {
+        format!("https:{trimmed}")
+    } else {
+        trimmed
+    };
+    if normalized.contains("duckduckgo.com/l/?") {
+        if let Some(idx) = normalized.find("uddg=") {
+            let tail = &normalized[idx + 5..];
+            let encoded = tail.split('&').next().unwrap_or(tail);
+            let decoded = percent_decode(encoded);
+            if decoded.starts_with("http://") || decoded.starts_with("https://") {
+                return decoded;
+            }
+        }
+    }
+    normalized
+}
+
 fn parse_ddg_html_results(html: &str, max_results: usize) -> Vec<(String, String)> {
     let mut out = Vec::new();
     for marker in ["result__a", "result-link"] {
@@ -341,6 +381,14 @@ fn parse_ddg_html_results(html: &str, max_results: usize) -> Vec<(String, String
                     let end = s.find('"')?;
                     Some(s[..end].to_string())
                 })
+                .or_else(|| {
+                    open_tag.find("href='").and_then(|h| {
+                        let s = &open_tag[h + 6..];
+                        let end = s.find('\'')?;
+                        Some(s[..end].to_string())
+                    })
+                })
+                .map(|h| normalize_ddg_href(&h))
                 .unwrap_or_default();
             let after_gt = &rest[gt + 1..];
             let title = after_gt
