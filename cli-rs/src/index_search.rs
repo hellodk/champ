@@ -178,6 +178,7 @@ fn cosine_with_norms(a: &[f32], na: f32, b: &[f32], nb: f32) -> f32 {
     dot / (na * nb)
 }
 
+#[cfg(test)]
 fn cosine_similarity(a: &[f32], b: &[f32]) -> f32 {
     if a.len() != b.len() || a.is_empty() {
         return 0.0;
