@@ -12,7 +12,7 @@ use walkdir::WalkDir;
 
 use crate::config_cmd::{champ_home, config_path, read_providers_document};
 
-pub const INDEX_MANIFEST_VERSION: u32 = 2;
+pub const INDEX_MANIFEST_VERSION: u32 = 3;
 
 pub const DEFAULT_IGNORE_PATTERNS: &[&str] = &[
     "node_modules/**",
@@ -702,7 +702,9 @@ fn walk_indexable_entries(
         .filter_map(|e| e.ok())
     {
         let path = entry.path();
-        if !path.is_file() || !is_indexable_text_file(path) {
+        let file_type = entry.file_type();
+        // Use WalkDir's non-following file_type() so file symlinks cannot escape the workspace.
+        if file_type.is_symlink() || !file_type.is_file() || !is_indexable_text_file(path) {
             continue;
         }
         let rel = path
@@ -713,9 +715,12 @@ fn walk_indexable_entries(
         if compiled.file_res.iter().any(|re| re.is_match(&rel)) {
             continue;
         }
-        let Ok(meta) = entry.metadata() else {
+        let Ok(meta) = fs::symlink_metadata(path) else {
             continue;
         };
+        if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+            continue;
+        }
         entries.push((rel, path.to_path_buf(), meta));
     }
     Ok(entries)
@@ -740,20 +745,44 @@ fn scan_workspace_files(
     ignore_patterns: &[String],
 ) -> Result<HashMap<String, FileScanState>, String> {
     let entries = walk_indexable_entries(workspace, ignore_patterns)?;
-    let policy_layers = crate::policy_cmd::load_policy_layers_struct(workspace, None).ok();
+    let policy_layers = crate::policy_cmd::load_policy_layers_struct(workspace, None)?;
+    if policy_layers.invalid > 0 {
+        let detail = if policy_layers.warnings.is_empty() {
+            format!("{} invalid policy rule(s)", policy_layers.invalid)
+        } else {
+            policy_layers.warnings.join("; ")
+        };
+        return Err(format!("indexing aborted due to invalid policy: {detail}"));
+    }
+    let workspace_canon = fs::canonicalize(workspace)
+        .map_err(|e| format!("canonicalize workspace {}: {e}", workspace.display()))?;
     let mut out = HashMap::with_capacity(entries.len());
     for (rel, path, meta) in entries {
         if meta.len() > MAX_INDEX_FILE_BYTES {
             continue;
         }
-        if let Some(ref layers) = policy_layers {
-            if !crate::policy_cmd::is_path_readable_under_policy(
-                layers, workspace, &rel, true, false,
-            ) {
-                continue;
-            }
+        if !crate::policy_cmd::is_path_readable_under_policy(
+            &policy_layers,
+            workspace,
+            &rel,
+            true,
+            false,
+        ) {
+            continue;
         }
-        let content = match fs::read(&path) {
+        let Ok(link_meta) = fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if link_meta.file_type().is_symlink() || !link_meta.file_type().is_file() {
+            continue;
+        }
+        let Ok(canon) = fs::canonicalize(&path) else {
+            continue;
+        };
+        if !canon.starts_with(&workspace_canon) {
+            continue;
+        }
+        let content = match fs::read(&canon) {
             Ok(c) => c,
             Err(_) => continue,
         };
@@ -1482,8 +1511,8 @@ pub async fn run_index_rebuild(workspace: &Path) -> Result<String, String> {
         let inputs: Vec<String> = batch
             .iter()
             .map(|c| {
-                // Scrub secret-like tokens before transmitting text to any embedding endpoint.
-                let scrubbed = crate::security::scrub_secrets_in_text(&c.chunk_text);
+                // Scrub secret-like tokens without 600-char truncation before embedding.
+                let scrubbed = crate::security::scrub_secrets_unbounded(&c.chunk_text);
                 format!("{}\n{scrubbed}", c.file_path)
             })
             .collect();
@@ -1646,8 +1675,6 @@ pub async fn run_index_rebuild(workspace: &Path) -> Result<String, String> {
         "createdAt": now_utc_iso()
     });
     let manifest_bytes = serde_json::to_vec_pretty(&manifest).map_err(|e| e.to_string())?;
-    write_atomic_bytes(&manifest_sidecar_path(&index_path), &manifest_bytes)?;
-
     let chunk_count = all_chunks.len();
     let fts_entries: Vec<crate::index_fts::FtsChunkEntry> = all_chunks
         .into_iter()
@@ -1663,8 +1690,11 @@ pub async fn run_index_rebuild(workspace: &Path) -> Result<String, String> {
     if fts_entries.is_empty() {
         let _ = fs::remove_file(&fts_path);
     } else if let Err(e) = crate::index_fts::rebuild_fts_index(&fts_path, &fts_entries) {
-        eprintln!("warning: failed to build FTS5 lexical sidecar: {e}");
+        let _ = fs::remove_file(&fts_path);
+        return Err(format!("failed to build FTS5 lexical sidecar: {e}"));
     }
+    // Publish manifest last so readers only see it after vector + FTS artifacts succeed.
+    write_atomic_bytes(&manifest_sidecar_path(&index_path), &manifest_bytes)?;
 
     Ok(format!(
         "Indexed {} file(s) ({} embedded, {} reused), {} chunk(s), dim={} -> {}\n",
@@ -2006,7 +2036,7 @@ mod tests {
 
         let content_sha = sha256_hex(b"export const x = 1;\n");
         let manifest = serde_json::json!({
-            "version": 2,
+            "version": INDEX_MANIFEST_VERSION,
             "embeddingModelId": "embed-model",
             "ignoreFingerprint": ignore_fingerprint(
                 &DEFAULT_IGNORE_PATTERNS.iter().map(|s| s.to_string()).collect::<Vec<_>>()
@@ -2256,6 +2286,62 @@ mod tests {
         assert!(scanned.contains_key("src_ok.rs"));
         assert!(!scanned.contains_key("secrets/creds.yaml"));
         let _ = fs::remove_dir_all(&ws);
+    }
+
+    #[test]
+    fn scan_workspace_files_fails_closed_on_malformed_policy() {
+        let ws = tempfile_unique("champ-index-bad-policy");
+        let _ = fs::remove_dir_all(&ws);
+        fs::create_dir_all(ws.join(".champ")).unwrap();
+        fs::write(ws.join("src_ok.rs"), "pub fn ok() {}\n").unwrap();
+        fs::write(ws.join(".champ/policy.json"), "{ not valid json").unwrap();
+
+        let err = scan_workspace_files(&ws, &[]).expect_err("malformed policy must fail closed");
+        assert!(err.to_ascii_lowercase().contains("policy"), "unexpected err: {err}");
+        let _ = fs::remove_dir_all(&ws);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn scan_workspace_files_skips_symlinks_outside_workspace() {
+        let ws = tempfile_unique("champ-index-symlink-ws");
+        let outside = tempfile_unique("champ-index-symlink-outside");
+        let _ = fs::remove_dir_all(&ws);
+        let _ = fs::remove_dir_all(&outside);
+        fs::create_dir_all(&ws).unwrap();
+        fs::create_dir_all(&outside).unwrap();
+        fs::write(ws.join("local.rs"), "pub fn local() {}\n").unwrap();
+        let secret_file = outside.join("leaked.rs");
+        fs::write(&secret_file, "pub fn leaked_secret() {}\n").unwrap();
+        std::os::unix::fs::symlink(&secret_file, ws.join("escape.rs")).unwrap();
+
+        let scanned = scan_workspace_files(&ws, &[]).unwrap();
+        assert!(scanned.contains_key("local.rs"));
+        assert!(!scanned.contains_key("escape.rs"));
+        let _ = fs::remove_dir_all(&ws);
+        let _ = fs::remove_dir_all(&outside);
+    }
+
+    #[test]
+    fn read_index_manifest_rejects_legacy_v2_manifest() {
+        let dir = tempfile_unique("champ-index-v2-manifest");
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let index_path = dir.join("index.bin");
+        let manifest_path = manifest_sidecar_path(&index_path);
+        let legacy = serde_json::json!({
+            "version": 2,
+            "embeddingModelId": "nomic-embed-text",
+            "embeddingIdentity": "http://localhost:11434/v1|nomic-embed-text",
+            "embeddingDimension": 4,
+            "ignoreFingerprint": "fp",
+            "chunkCount": 0,
+            "files": {},
+            "createdAt": "2026-01-01T00:00:00Z"
+        });
+        fs::write(&manifest_path, serde_json::to_vec(&legacy).unwrap()).unwrap();
+        assert!(read_index_manifest(&index_path).is_none());
+        let _ = fs::remove_dir_all(&dir);
     }
 
     fn tempfile_unique(prefix: &str) -> PathBuf {
