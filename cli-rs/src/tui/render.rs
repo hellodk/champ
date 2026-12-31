@@ -937,7 +937,7 @@ fn draw_overlay_modal(f: &mut Frame, state: &mut TuiState, compact: bool, area: 
             let popup = centered_rect(if compact { 92 } else { 74 }, 62, area);
             f.render_widget(Clear, popup);
             let outer = Block::default()
-                .title(" Sessions (Enter=Resume, k/Del=Delete…, p=Prune stale, d=IDs, Esc=Close) ")
+                .title(" Sessions (Enter=Resume, e=Export, k/Del=Delete…, p=Prune stale, d=IDs, Esc=Close) ")
                 .borders(Borders::ALL)
                 .border_style(Style::default().fg(t.accent()))
                 .style(modal_surface_style(t));
