@@ -108,6 +108,25 @@ pub fn is_confluence_configured() -> bool {
     .is_ok()
 }
 
+async fn http_error_with_body(service: &str, resp: reqwest::Response) -> String {
+    let status = resp.status();
+    let raw = resp.text().await.unwrap_or_default();
+    let single: String = raw
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    if single.is_empty() {
+        return format!("{service} HTTP {status}");
+    }
+    let scrubbed = crate::security::scrub_secrets_unbounded(&single);
+    let snippet: String = scrubbed.chars().take(256).collect();
+    if scrubbed.chars().count() > 256 {
+        format!("{service} HTTP {status}: {snippet}…")
+    } else {
+        format!("{service} HTTP {status}: {snippet}")
+    }
+}
+
 pub async fn jira_search(jql: &str, max_results: u32) -> Result<String, String> {
     if jql.trim().is_empty() {
         return Err("jql query must not be empty".into());
@@ -132,21 +151,32 @@ pub async fn jira_search(jql: &str, max_results: u32) -> Result<String, String> 
         "set JIRA_API_TOKEN or ATLASSIAN_API_TOKEN",
     )?;
     let clamped = max_results.clamp(1, 50);
-    let url = format!(
-        "{}/rest/api/3/search?jql={}&maxResults={}&fields=summary,status,description",
-        base.trim_end_matches('/'),
-        urlencoding(jql),
-        clamped
-    );
+    let base_trimmed = base.trim_end_matches('/');
+    let encoded_jql = urlencoding(jql);
     let client = http_client()?;
-    let resp = client
-        .get(&url)
-        .basic_auth(email, Some(token))
-        .send()
-        .await
-        .map_err(|e| format!("Jira request failed: {e}"))?;
+    // Prefer Jira Cloud's current `/rest/api/3/search/jql`; fall back to legacy
+    // `/rest/api/3/search` for older Jira Data Center instances.
+    let urls = [
+        format!("{base_trimmed}/rest/api/3/search/jql?jql={encoded_jql}&maxResults={clamped}&fields=summary,status,description"),
+        format!("{base_trimmed}/rest/api/3/search?jql={encoded_jql}&maxResults={clamped}&fields=summary,status,description"),
+    ];
+    let mut final_resp = None;
+    for (idx, url) in urls.iter().enumerate() {
+        let resp = client
+            .get(url)
+            .basic_auth(&email, Some(&token))
+            .send()
+            .await
+            .map_err(|e| format!("Jira request failed: {e}"))?;
+        if idx == 0 && matches!(resp.status().as_u16(), 404 | 405) {
+            continue;
+        }
+        final_resp = Some(resp);
+        break;
+    }
+    let resp = final_resp.ok_or_else(|| "Jira search failed on all endpoints".to_string())?;
     if !resp.status().is_success() {
-        return Err(format!("Jira HTTP {}", resp.status()));
+        return Err(http_error_with_body("Jira", resp).await);
     }
     let body: Value = resp.json().await.map_err(|e| e.to_string())?;
     let issues = body
@@ -499,6 +529,32 @@ pub async fn web_search(query: &str, count: u32) -> Result<String, String> {
     Ok(lines.join("\n") + "\n")
 }
 
+async fn validate_resolved_dns_public(url: &reqwest::Url) -> Result<(), String> {
+    let Some(host) = url.host_str() else {
+        return Err("URL must include a hostname".into());
+    };
+    let clean_host = host
+        .strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+        .unwrap_or(host);
+    if clean_host.parse::<std::net::IpAddr>().is_ok() {
+        return Ok(());
+    }
+    let port = url.port_or_known_default().unwrap_or(80);
+    let addrs = tokio::net::lookup_host((clean_host, port))
+        .await
+        .map_err(|e| format!("web_fetch DNS lookup failed for {clean_host}: {e}"))?;
+    for addr in addrs {
+        if is_blocked_ip(addr.ip()) {
+            return Err(format!(
+                "web_fetch blocked host '{clean_host}' resolving to private/loopback IP {}",
+                addr.ip()
+            ));
+        }
+    }
+    Ok(())
+}
+
 pub async fn web_fetch(url: &str, max_bytes: usize) -> Result<String, String> {
     if !are_web_tools_enabled() {
         return Err("web_fetch is disabled via CHAMP_DISABLE_WEB_TOOLS".into());
@@ -508,6 +564,7 @@ pub async fn web_fetch(url: &str, max_bytes: usize) -> Result<String, String> {
     let client = http_client()?;
     let mut resp = None;
     for _ in 0..=5 {
+        validate_resolved_dns_public(&current).await?;
         let r = client
             .get(current.clone())
             .header("User-Agent", "Champ-CLI/1.0")
@@ -539,7 +596,7 @@ pub async fn web_fetch(url: &str, max_bytes: usize) -> Result<String, String> {
     let resp = resp.ok_or_else(|| "web_fetch exceeded maximum redirects (5)".to_string())?;
     let parsed = current;
     if !resp.status().is_success() {
-        return Err(format!("web_fetch HTTP {}", resp.status()));
+        return Err(http_error_with_body("web_fetch", resp).await);
     }
     let content_type = resp
         .headers()
@@ -798,7 +855,7 @@ async fn resolve_quay_tag_digest(
             .await
             .map_err(|e| format!("Quay tag lookup failed: {e}"))?;
         if !resp.status().is_success() {
-            return Err(format!("Quay tag lookup HTTP {}", resp.status()));
+            return Err(http_error_with_body("Quay tag lookup", resp).await);
         }
         let doc: Value = resp.json().await.map_err(|e| e.to_string())?;
         if let Some(digest) = doc
@@ -859,7 +916,7 @@ pub async fn quay_get_security_report_with_tag(
         .await
         .map_err(|e| format!("Quay request failed: {e}"))?;
     if !resp.status().is_success() {
-        return Err(format!("Quay HTTP {}", resp.status()));
+        return Err(http_error_with_body("Quay", resp).await);
     }
     let doc: Value = resp.json().await.map_err(|e| e.to_string())?;
     Ok(summarize_quay_security_json(&repo, &dig, &doc, min_severity))
