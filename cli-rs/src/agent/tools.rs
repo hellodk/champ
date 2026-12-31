@@ -230,7 +230,8 @@ pub fn tool_specs(read_only: bool, mcp: Option<&crate::mcp_client::McpHub>) -> V
                 "type": "object",
                 "properties": {
                     "path": { "type": "string", "description": "Optional subdirectory path (default '.')" },
-                    "max_files": { "type": "integer", "description": "Maximum files to list (default 200)" }
+                    "max_files": { "type": "integer", "description": "Maximum files to list (default 200, max 500)" },
+                    "offset": { "type": "integer", "description": "Optional start offset for paginating large repositories (default 0)" }
                 }
             }),
         ),
@@ -1345,6 +1346,11 @@ pub(super) async fn execute_inner_with_context(
                 .and_then(|v| v.as_u64())
                 .map(|n| (n as usize).clamp(1, 500))
                 .unwrap_or(200);
+            let offset = args
+                .get("offset")
+                .and_then(|v| v.as_u64())
+                .map(|n| n as usize)
+                .unwrap_or(0);
             let root = resolve_in_workspace(workspace, &sub)?;
             let layers = load_search_policy_layers(workspace, session_rules)?;
             let mut ext_counts: std::collections::BTreeMap<String, usize> =
@@ -1419,13 +1425,15 @@ pub(super) async fn execute_inner_with_context(
                 out.push_str(&format!("By extension: {ext_summary}\n"));
             }
             out.push_str("Files:\n");
-            for (rel_p, size) in files.iter().take(max_files) {
+            let page_start = offset.min(files.len());
+            let page_end = (page_start + max_files).min(files.len());
+            for (rel_p, size) in &files[page_start..page_end] {
                 out.push_str(&format!("  {rel_p} ({size}B)\n"));
             }
-            if files.len() > max_files {
+            if page_end < files.len() {
                 out.push_str(&format!(
-                    "  ... ({} more files omitted; pass path or higher max_files)\n",
-                    files.len() - max_files
+                    "  ... ({} more files omitted; pass offset={page_end}, path, or higher max_files)\n",
+                    files.len() - page_end
                 ));
             }
             Ok(out)
@@ -3209,6 +3217,88 @@ mod tests {
         assert!(out.contains("src/api.ts"));
         assert!(out.contains("[function] handleReq"));
         assert!(!out.contains("production.env"));
+        let _ = fs::remove_dir_all(&ws);
+    }
+
+    #[tokio::test]
+    async fn repo_inventory_supports_offset_pagination() {
+        let ws = std::env::temp_dir().join(format!("champ-inv-page-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&ws);
+        fs::create_dir_all(&ws).unwrap();
+        for name in ["a.rs", "b.rs", "c.rs"] {
+            fs::write(ws.join(name), "fn x() {}\n").unwrap();
+        }
+        let mut pending = Vec::new();
+        let page1 = execute_with_session_rules(
+            &ws,
+            "repo_inventory",
+            &json!({ "max_files": 2, "offset": 0 }),
+            true,
+            true,
+            &[],
+            None,
+            &mut pending,
+            None,
+        )
+        .await
+        .unwrap();
+        assert!(page1.contains("a.rs"));
+        assert!(page1.contains("b.rs"));
+        assert!(page1.contains("offset=2"));
+
+        let page2 = execute_with_session_rules(
+            &ws,
+            "repo_inventory",
+            &json!({ "max_files": 2, "offset": 2 }),
+            true,
+            true,
+            &[],
+            None,
+            &mut pending,
+            None,
+        )
+        .await
+        .unwrap();
+        assert!(page2.contains("c.rs"));
+        assert!(!page2.contains("a.rs"));
+        let _ = fs::remove_dir_all(&ws);
+    }
+
+    #[tokio::test]
+    async fn codebase_search_filters_out_policy_denied_paths() {
+        let ws = std::env::temp_dir().join(format!("champ-search-acl-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&ws);
+        fs::create_dir_all(ws.join("src")).unwrap();
+        fs::create_dir_all(ws.join("secrets")).unwrap();
+        fs::write(ws.join("src/ok.rs"), "pub fn unique_needle_token() {}\n").unwrap();
+        fs::write(
+            ws.join("secrets/hidden.rs"),
+            "pub fn unique_needle_token() {}\n",
+        )
+        .unwrap();
+        let rules = vec![crate::policy_cmd::PolicyRule {
+            scope: "session".into(),
+            kind: "path".into(),
+            target: "secrets/**".into(),
+            decision: "deny".into(),
+            reason: Some("test deny secrets".into()),
+        }];
+        let mut pending = Vec::new();
+        let out = execute_with_session_rules(
+            &ws,
+            "codebase_search",
+            &json!({ "query": "unique_needle_token" }),
+            true,
+            true,
+            &rules,
+            None,
+            &mut pending,
+            None,
+        )
+        .await
+        .unwrap();
+        assert!(out.contains("src/ok.rs"));
+        assert!(!out.contains("secrets/hidden.rs"));
         let _ = fs::remove_dir_all(&ws);
     }
 }

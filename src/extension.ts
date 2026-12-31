@@ -996,9 +996,9 @@ export async function activate(
     async getRepoMap(): Promise<string> {
       try {
         const uris = await vscode.workspace.findFiles(
-          "**/*.{ts,tsx,js,jsx,mjs,cjs}",
-          "**/{node_modules,dist,out,.git,test-reports}/**",
-          200,
+          "**/*.{ts,tsx,js,jsx,mjs,cjs,py,go,rs,java,kt,swift,rb,php,cs,cpp,c,h,tf,hcl}",
+          "**/{node_modules,dist,out,.git,target,test-reports}/**",
+          500,
         );
         const files = await Promise.all(
           uris.map(async (uri) => ({
@@ -1009,7 +1009,8 @@ export async function activate(
           })),
         );
         return repoMapBuilder.buildFromFiles(files);
-      } catch {
+      } catch (err) {
+        console.warn("Champ: failed to build repo map:", err);
         return "";
       }
     },

@@ -1,12 +1,14 @@
 //! Lexical + vector read path over persisted `.idx` caches (TS VectorStore format v1).
 
+use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::{Mutex, OnceLock};
 
 use serde::Deserialize;
 use serde_json::Value;
 
-use crate::index_cmd::{index_cache_path, read_index_manifest};
+use crate::index_cmd::{index_cache_path, read_index_manifest, IndexManifest};
 
 #[derive(Debug, Clone)]
 pub(crate) struct VectorChunk {
@@ -51,6 +53,59 @@ struct VectorChunkMeta {
 pub(crate) struct LoadedVectorIndex {
     pub(crate) embedding_model_id: Option<String>,
     pub(crate) chunks: Vec<VectorChunk>,
+}
+
+type VectorIndexCacheKey = (PathBuf, u64, u128);
+
+fn vector_index_cache() -> &'static Mutex<HashMap<VectorIndexCacheKey, LoadedVectorIndex>> {
+    static CACHE: OnceLock<Mutex<HashMap<VectorIndexCacheKey, LoadedVectorIndex>>> =
+        OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn load_vector_index_with_meta_cached(path: &Path) -> Result<LoadedVectorIndex, String> {
+    let meta = fs::metadata(path).map_err(|e| format!("stat index: {e}"))?;
+    let size = meta.len();
+    let mtime_ns = meta
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let key = (path.to_path_buf(), size, mtime_ns);
+    if let Ok(cache) = vector_index_cache().lock() {
+        if let Some(hit) = cache.get(&key) {
+            return Ok(hit.clone());
+        }
+    }
+    let loaded = load_vector_index_with_meta(path)?;
+    if let Ok(mut cache) = vector_index_cache().lock() {
+        cache.retain(|(p, _, _), _| p != path);
+        cache.insert(key, loaded.clone());
+    }
+    Ok(loaded)
+}
+
+fn detect_index_staleness(workspace: &Path, manifest: &IndexManifest) -> Option<String> {
+    let mut changed = 0usize;
+    let mut missing = 0usize;
+    for (rel, state) in &manifest.files {
+        match fs::metadata(workspace.join(rel)) {
+            Ok(meta) => {
+                if meta.len() != state.size {
+                    changed += 1;
+                }
+            }
+            Err(_) => missing += 1,
+        }
+    }
+    if changed == 0 && missing == 0 {
+        None
+    } else {
+        Some(format!(
+            "Note: index may be stale ({changed} resized, {missing} missing file(s)); run `champ index --rebuild` for fresh results.\n"
+        ))
+    }
 }
 
 pub(crate) fn load_vector_index(path: &Path) -> Result<Vec<VectorChunk>, String> {
@@ -480,7 +535,7 @@ where
         Vec::new();
 
     if index_path.is_file() {
-        if let Ok(loaded) = load_vector_index_with_meta(&index_path) {
+        if let Ok(loaded) = load_vector_index_with_meta_cached(&index_path) {
             if let Ok(ep) = resolve_embedding_endpoint() {
                 let current_identity =
                     format!("{}|{}", ep.base_url.trim_end_matches('/'), ep.model);
@@ -544,7 +599,16 @@ where
         }
     }
 
-    let kw: Vec<(String, u32, String, f32)> = keyword_hits(workspace, query, candidate_k)
+    let fts_path = crate::index_fts::fts_db_path(&index_path);
+    let raw_kw = if fts_path.is_file() {
+        match crate::index_fts::search_fts_index(&fts_path, &q_terms, candidate_k) {
+            Ok(hits) => hits,
+            Err(_) => keyword_hits(workspace, query, candidate_k),
+        }
+    } else {
+        keyword_hits(workspace, query, candidate_k)
+    };
+    let kw: Vec<(String, u32, String, f32)> = raw_kw
         .into_iter()
         .filter(|(rel, _, _, _)| allow_path(rel))
         .collect();
@@ -557,6 +621,13 @@ where
         keyword_used,
         best_kw,
     )];
+    if semantic_used {
+        if let Some(ref m) = manifest {
+            if let Some(stale_note) = detect_index_staleness(workspace, m) {
+                lines.push(stale_note);
+            }
+        }
+    }
 
     if !semantic_used && !keyword_used {
         lines.push(

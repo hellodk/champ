@@ -410,6 +410,7 @@ pub fn run_index_clear(workspace: &Path) -> Result<String, String> {
         index_path.clone(),
         manifest_sidecar_path(&index_path),
         generation_pointer_path(&index_path),
+        crate::index_fts::fts_db_path(&index_path),
     ] {
         if p.exists() {
             if p.is_dir() {
@@ -1010,6 +1011,7 @@ pub(crate) struct RawChunk {
 
 pub(crate) fn chunk_file_lines(rel_path: &str, content: &str) -> Vec<RawChunk> {
     const MAX_CHUNK_LINES: usize = 150;
+    const MAX_CHUNK_CHARS: usize = 6_000;
     const SLIDING_LINES: usize = 100;
     const SLIDING_OVERLAP: usize = 20;
 
@@ -1020,6 +1022,53 @@ pub(crate) fn chunk_file_lines(rel_path: &str, content: &str) -> Vec<RawChunk> {
     if lines.is_empty() {
         return Vec::new();
     }
+
+    let push_bounded = |out: &mut Vec<RawChunk>,
+                        snippet: &str,
+                        start_line: u32,
+                        end_line: u32,
+                        symbol_name: &Option<String>,
+                        chunk_type: &str| {
+        if snippet.trim().is_empty() {
+            return;
+        }
+        if snippet.chars().count() <= MAX_CHUNK_CHARS {
+            out.push(RawChunk {
+                file_path: rel_path.to_string(),
+                chunk_text: snippet.to_string(),
+                start_line,
+                end_line,
+                symbol_name: symbol_name.clone(),
+                chunk_type: chunk_type.to_string(),
+            });
+            return;
+        }
+        // Split oversized chunks by character ceiling (approx token budget) so embeddings don't fail.
+        let mut buf = String::new();
+        for ch in snippet.chars() {
+            buf.push(ch);
+            if buf.chars().count() >= MAX_CHUNK_CHARS {
+                out.push(RawChunk {
+                    file_path: rel_path.to_string(),
+                    chunk_text: std::mem::take(&mut buf),
+                    start_line,
+                    end_line,
+                    symbol_name: symbol_name.clone(),
+                    chunk_type: chunk_type.to_string(),
+                });
+            }
+        }
+        if !buf.trim().is_empty() {
+            out.push(RawChunk {
+                file_path: rel_path.to_string(),
+                chunk_text: buf,
+                start_line,
+                end_line,
+                symbol_name: symbol_name.clone(),
+                chunk_type: chunk_type.to_string(),
+            });
+        }
+    };
 
     let ext = Path::new(rel_path)
         .extension()
@@ -1047,16 +1096,14 @@ pub(crate) fn chunk_file_lines(rel_path: &str, content: &str) -> Vec<RawChunk> {
             while cur < end_bound {
                 let stop = (cur + MAX_CHUNK_LINES).min(end_bound);
                 let snippet = lines[cur..stop].join("\n");
-                if !snippet.trim().is_empty() {
-                    out.push(RawChunk {
-                        file_path: rel_path.to_string(),
-                        chunk_text: snippet,
-                        start_line: (cur + 1) as u32,
-                        end_line: stop as u32,
-                        symbol_name: Some(sym.clone()),
-                        chunk_type: kind.to_string(),
-                    });
-                }
+                push_bounded(
+                    &mut out,
+                    &snippet,
+                    (cur + 1) as u32,
+                    stop as u32,
+                    &Some(sym.clone()),
+                    kind,
+                );
                 if stop >= end_bound {
                     break;
                 }
@@ -1073,16 +1120,14 @@ pub(crate) fn chunk_file_lines(rel_path: &str, content: &str) -> Vec<RawChunk> {
     while start < lines.len() {
         let end = (start + SLIDING_LINES).min(lines.len());
         let snippet = lines[start..end].join("\n");
-        if !snippet.trim().is_empty() {
-            out.push(RawChunk {
-                file_path: rel_path.to_string(),
-                chunk_text: snippet,
-                start_line: (start + 1) as u32,
-                end_line: end as u32,
-                symbol_name: None,
-                chunk_type: "block".to_string(),
-            });
-        }
+        push_bounded(
+            &mut out,
+            &snippet,
+            (start + 1) as u32,
+            end as u32,
+            &None,
+            "block",
+        );
         if end >= lines.len() {
             break;
         }
@@ -1380,6 +1425,23 @@ pub async fn run_index_rebuild(workspace: &Path) -> Result<String, String> {
     });
     let manifest_bytes = serde_json::to_vec_pretty(&manifest).map_err(|e| e.to_string())?;
     write_atomic_bytes(&manifest_sidecar_path(&index_path), &manifest_bytes)?;
+
+    let fts_entries: Vec<crate::index_fts::FtsChunkEntry> = all_chunks
+        .iter()
+        .map(|c| crate::index_fts::FtsChunkEntry {
+            path: c.file_path.clone(),
+            start_line: c.start_line,
+            end_line: c.end_line,
+            symbol: c.symbol_name.clone().unwrap_or_default(),
+            content: c.chunk_text.clone(),
+        })
+        .collect();
+    let fts_path = crate::index_fts::fts_db_path(&index_path);
+    if fts_entries.is_empty() {
+        let _ = fs::remove_file(&fts_path);
+    } else if let Err(e) = crate::index_fts::rebuild_fts_index(&fts_path, &fts_entries) {
+        eprintln!("warning: failed to build FTS5 lexical sidecar: {e}");
+    }
 
     Ok(format!(
         "Indexed {} file(s) ({} embedded, {} reused), {} chunk(s), dim={} -> {}\n",
