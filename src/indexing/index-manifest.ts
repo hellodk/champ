@@ -12,7 +12,7 @@ import * as fsp from "fs/promises";
 import * as path from "path";
 import type { ChampConfig } from "../config/config-loader";
 
-export const INDEX_MANIFEST_VERSION = 2;
+export const INDEX_MANIFEST_VERSION = 3;
 
 export const DEFAULT_IGNORE_PATTERNS: readonly string[] = [
   "node_modules/**",
