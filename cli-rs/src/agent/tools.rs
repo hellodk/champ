@@ -2396,6 +2396,14 @@ impl ShellExecutionResult {
                 "Hint: shell sandbox has network disabled (set CHAMP_ISOLATION_ALLOW_NETWORK=1 to allow outbound access).\n",
             );
         }
+        if !self.succeeded() && text.contains("cannot skip downloading DB") {
+            if !text.is_empty() && !text.ends_with('\n') {
+                text.push('\n');
+            }
+            text.push_str(
+                "Hint: Trivy has no cached vulnerability DB here. For Quay images, call quay_get_security_report (accepts quay.io/ns/repo:tag and runs outside the sandbox), or drop --skip-db-update with network enabled.\n",
+            );
+        }
         let exit_label = match self.exit_code {
             Some(code) => code.to_string(),
             None if self.timed_out => "timeout".to_string(),

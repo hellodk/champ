@@ -43,11 +43,14 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v7
 
+      - name: Install cargo-audit
+        uses: taiki-e/install-action@cargo-audit
+
       - name: Audit cli-rs Cargo.lock
-        uses: rustsec/audit-check@v2
-        with:
-          token: ${{ secrets.GITHUB_TOKEN }}
-          working-directory: cli-rs
+        working-directory: cli-rs
+        # RUSTSEC-2023-0071 (rsa 0.9.x Marvin Attack) is non-exploitable here:
+        # release_signing.rs uses RsaPublicKey only for signature verification.
+        run: cargo audit --ignore RUSTSEC-2023-0071
 
   secret-scan:
     name: Secret Scan (Gitleaks)
