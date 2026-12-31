@@ -88,23 +88,32 @@ fn load_vector_index_with_meta_cached(path: &Path) -> Result<Arc<LoadedVectorInd
 }
 
 fn detect_index_staleness(workspace: &Path, manifest: &IndexManifest) -> Option<String> {
-    let mut changed = 0usize;
+    const MAX_HASH_BYTES: u64 = 512 * 1024;
+    let mut resized = 0usize;
+    let mut modified = 0usize;
     let mut missing = 0usize;
     for (rel, state) in &manifest.files {
-        match fs::metadata(workspace.join(rel)) {
+        let abs = workspace.join(rel);
+        match fs::metadata(&abs) {
             Ok(meta) => {
                 if meta.len() != state.size {
-                    changed += 1;
+                    resized += 1;
+                } else if meta.len() <= MAX_HASH_BYTES && !state.sha256.is_empty() {
+                    if let Ok(bytes) = fs::read(&abs) {
+                        if crate::index_cmd::sha256_hex(&bytes) != state.sha256 {
+                            modified += 1;
+                        }
+                    }
                 }
             }
             Err(_) => missing += 1,
         }
     }
-    if changed == 0 && missing == 0 {
+    if resized == 0 && modified == 0 && missing == 0 {
         None
     } else {
         Some(format!(
-            "Note: index may be stale ({changed} resized, {missing} missing file(s)); run `champ index --rebuild` for fresh results.\n"
+            "Note: index may be stale ({resized} resized, {modified} modified, {missing} missing file(s)); run `champ index --rebuild` for fresh results.\n"
         ))
     }
 }
@@ -1169,5 +1178,44 @@ mod tests {
             "expected recall@3 >= 0.9, got {recall_at_3:.2}"
         );
         assert!(mrr >= 0.8, "expected MRR >= 0.8, got {mrr:.2}");
+    }
+
+    #[test]
+    fn detect_index_staleness_catches_same_size_content_edit() {
+        let dir =
+            std::env::temp_dir().join(format!("champ-stale-hash-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let rel = "flag.rs";
+        let orig = "pub const ENABLED: bool = true; \n";
+        let edited = "pub const ENABLED: bool = false;\n";
+        assert_eq!(orig.len(), edited.len());
+        fs::write(dir.join(rel), orig).unwrap();
+
+        let mut files = HashMap::new();
+        files.insert(
+            rel.to_string(),
+            crate::index_cmd::IndexFileState {
+                sha256: crate::index_cmd::sha256_hex(orig.as_bytes()),
+                size: orig.len() as u64,
+                chunks: 1,
+            },
+        );
+        let manifest = IndexManifest {
+            version: crate::index_cmd::INDEX_MANIFEST_VERSION,
+            embedding_model_id: "m".into(),
+            embedding_identity: Some("http://localhost|m".into()),
+            embedding_dimension: Some(4),
+            ignore_fingerprint: "fp".into(),
+            chunk_count: 1,
+            files,
+            created_at: "2026-01-01T00:00:00Z".into(),
+        };
+
+        assert!(detect_index_staleness(&dir, &manifest).is_none());
+        fs::write(dir.join(rel), edited).unwrap();
+        let note = detect_index_staleness(&dir, &manifest).expect("should detect same-size edit");
+        assert!(note.contains("1 modified"), "unexpected note: {note}");
+        let _ = fs::remove_dir_all(&dir);
     }
 }

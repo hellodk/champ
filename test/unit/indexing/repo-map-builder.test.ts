@@ -135,6 +135,35 @@ export function helper(): string {
     expect(map).not.toContain("obscureFn");
   });
 
+  it("should ignore comments, test files, and docs when ranking symbol references", async () => {
+    const files = [
+      {
+        path: "src/real.ts",
+        content: "export function realCaller() {}",
+      },
+      {
+        path: "src/app.ts",
+        content:
+          "import { realCaller } from './real';\nexport function run() { realCaller(); }\n// noisyFn noisyFn noisyFn\n/* noisyFn noisyFn */",
+      },
+      {
+        path: "src/noisy.ts",
+        content: "export function noisyFn() {}",
+      },
+      {
+        path: "test/noisy.test.ts",
+        content: "noisyFn(); noisyFn(); noisyFn(); noisyFn();",
+      },
+      {
+        path: "docs/guide.md",
+        content: "Use noisyFn everywhere. noisyFn is great.",
+      },
+    ];
+    const map = await builder.buildFromFiles(files, { maxTokens: 80 });
+    expect(map).toContain("realCaller");
+    expect(map).not.toContain("noisyFn");
+  });
+
   it("should not include function bodies", async () => {
     const secret = "this_is_implementation_detail_should_not_be_in_map";
     const map = await builder.buildFromFiles([

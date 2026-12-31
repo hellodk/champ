@@ -15,16 +15,51 @@ function escapeRegExp(value: string): string {
   return value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 }
 
-/** Count word-boundary mentions; subtract one on the defining file for the definition line. */
+function normalizeIdentifier(raw: string): string {
+  return raw
+    .trim()
+    .replace(/^(?:export\s+|default\s+|async\s+|function\s+|class\s+)/, "")
+    .replace(/\s*\(.*$/, "")
+    .trim();
+}
+
+function isTestOrDocFile(filePath: string): boolean {
+  const norm = filePath.replace(/\\/g, "/").toLowerCase();
+  if (/\.(md|mdx|txt|rst|adoc)$/.test(norm)) return true;
+  if (/(^|\/)(docs|doc|__tests__|tests|test|spec|fixtures)\//.test(norm)) {
+    return true;
+  }
+  return /\.(test|spec)\.[^/]+$/.test(norm);
+}
+
+/** Strip line and block comments so commented mentions do not inflate rankings. */
+function stripComments(filePath: string, content: string): string {
+  const lower = filePath.toLowerCase();
+  let stripped = content
+    .replace(/\/\*[\s\S]*?\*\//g, " ")
+    .replace(/(^|[^:])\/\/[^\n]*/g, "$1 ");
+  if (/\.(py|sh|bash|ya?ml|tf|hcl|rb)$/.test(lower)) {
+    stripped = stripped.replace(/(^|\s)#[^\n]*/g, "$1 ");
+  }
+  return stripped;
+}
+
+/** Count word-boundary mentions in non-test, non-doc code with comments stripped; subtract one on the defining file for the definition line. */
 export function scoreSymbolReferences(
   name: string,
   definingPath: string,
   files: RepoMapFile[],
 ): number {
-  const pattern = new RegExp(`\\b${escapeRegExp(name)}\\b`, "g");
+  const normalized = normalizeIdentifier(name);
+  if (!normalized) return 0;
+  const pattern = new RegExp(`\\b${escapeRegExp(normalized)}\\b`, "g");
   let score = 0;
   for (const file of files) {
-    const matches = file.content.match(pattern);
+    if (file.path !== definingPath && isTestOrDocFile(file.path)) {
+      continue;
+    }
+    const code = stripComments(file.path, file.content);
+    const matches = code.match(pattern);
     if (!matches) continue;
     const count = matches.length;
     if (file.path === definingPath) {
