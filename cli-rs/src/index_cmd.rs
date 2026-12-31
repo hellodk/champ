@@ -1624,10 +1624,56 @@ where
     false
 }
 
+pub fn index_watch_marker_path(workspace: &Path) -> PathBuf {
+    workspace.join(".champ").join("index.watch")
+}
+
+/// Returns true when a `champ index --watch` process is actively running for `workspace`.
+pub fn is_index_watch_active(workspace: &Path) -> bool {
+    let marker = index_watch_marker_path(workspace);
+    let Ok(raw) = fs::read_to_string(&marker) else {
+        return false;
+    };
+    let Ok(pid) = raw.trim().parse::<u32>() else {
+        return false;
+    };
+    #[cfg(unix)]
+    {
+        // SAFETY: kill(pid, 0) sends no signal; it only probes whether the PID exists.
+        unsafe { libc::kill(pid as libc::pid_t, 0) == 0 }
+    }
+    #[cfg(not(unix))]
+    {
+        pid > 0
+    }
+}
+
+struct WatchMarkerGuard {
+    path: PathBuf,
+}
+
+impl WatchMarkerGuard {
+    fn create(workspace: &Path) -> Self {
+        let path = index_watch_marker_path(workspace);
+        if let Some(parent) = path.parent() {
+            let _ = fs::create_dir_all(parent);
+        }
+        let _ = fs::write(&path, std::process::id().to_string());
+        Self { path }
+    }
+}
+
+impl Drop for WatchMarkerGuard {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.path);
+    }
+}
+
 pub async fn run_index_watch(
     workspace: &Path,
     max_cycles: Option<usize>,
 ) -> Result<String, String> {
+    let _watch_guard = WatchMarkerGuard::create(workspace);
     let ignore_patterns = indexing_ignore_patterns(workspace)?;
     let initial = run_index_rebuild(workspace).await?;
     eprint!("{initial}");
