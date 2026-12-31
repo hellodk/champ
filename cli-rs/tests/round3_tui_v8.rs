@@ -704,6 +704,31 @@ fn truncation_finish_reason_length_does_not_mark_endpoint_down() {
 }
 
 #[test]
+fn index_status_label_reports_live_when_watch_marker_pid_is_alive() {
+    let ws = temp_ws("index-live-indicator");
+    assert_eq!(
+        champ_cli_rs::tui::state::index_status_label(&ws),
+        "none (champ index)"
+    );
+
+    let marker = champ_cli_rs::index_cmd::index_watch_marker_path(&ws);
+    std::fs::create_dir_all(marker.parent().unwrap()).unwrap();
+    std::fs::write(&marker, std::process::id().to_string()).unwrap();
+    assert_eq!(
+        champ_cli_rs::tui::state::index_status_label(&ws),
+        "index: live"
+    );
+
+    std::fs::write(&marker, "999999999").unwrap();
+    assert_eq!(
+        champ_cli_rs::tui::state::index_status_label(&ws),
+        "none (champ index)"
+    );
+
+    let _ = std::fs::remove_dir_all(&ws);
+}
+
+#[test]
 fn job_tray_shows_elapsed_no_timeout_and_stuck_attention_strip() {
     let _env_guard = champ_cli_rs::security::TEST_ENV_LOCK
         .lock()
