@@ -25,7 +25,7 @@
 | G5 | ~~Provider quick-setup on Rust~~ **Closed (setup --yes --ollama + TUI F1)** | Ink still has richer multi-step wizard for advanced providers | — | `setup_cmd.rs`, TUI onboarding |
 | G6 | ~~Rust TUI daily-driver parity~~ **Closed ([NATIVE_TERMINAL_AGENT_PLAN](NATIVE_TERMINAL_AGENT_PLAN.md))** | Native Ratatui TUI (legacy Ink TUI removed) | — | `tui_app.rs`, `cli-rs/src/tui/*` |
 | G7 | **Windows OS-level sandbox** | Linux bubblewrap documented; Windows uneven vs Kilo (no OS sandbox) | P2 | OPERATIONS + safety |
-| G8 | **Narrow provider SKU in product UI** | Advanced cloud kinds still prominent in settings | P2 | Onboarding + CONFIG |
+| G8 | ~~Narrow provider SKU in product UI~~ **Closed (Rust TUI onboarding + `/endpoints`)** | Local-first presets (Ollama + OpenAI-compatible) shown up front; cloud APIs under Advanced note | — | `cli-rs/src/tui/render.rs` |
 
 ---
 

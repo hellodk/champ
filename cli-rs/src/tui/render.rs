@@ -1351,7 +1351,7 @@ fn draw_overlay_modal(f: &mut Frame, state: &mut TuiState, compact: bool, area: 
                             Style::default().fg(t.accent()).add_modifier(Modifier::BOLD),
                         )),
                         Line::from(Span::styled(
-                            "Enter an Ollama or OpenAI-compatible URL (e.g. 127.0.0.1:11434, Enter=Probe, Esc=Close):",
+                            "Enter=Probe · Esc=Close",
                             Style::default().fg(t.muted()),
                         )),
                         Line::from(""),
@@ -1364,6 +1364,23 @@ fn draw_overlay_modal(f: &mut Frame, state: &mut TuiState, compact: bool, area: 
                             Span::styled(caret, Style::default().fg(t.accent())),
                             Span::styled(after.to_string(), Style::default().fg(t.fg())),
                         ]),
+                        Line::from(""),
+                        Line::from(Span::styled(
+                            "Recommended (local-first):",
+                            Style::default().fg(t.fg()).add_modifier(Modifier::BOLD),
+                        )),
+                        Line::from(Span::styled(
+                            "  • Ollama:              http://127.0.0.1:11434",
+                            Style::default().fg(t.muted()),
+                        )),
+                        Line::from(Span::styled(
+                            "  • OpenAI-compatible:   http://127.0.0.1:8080/v1 (llama.cpp, vLLM, LM Studio)",
+                            Style::default().fg(t.muted()),
+                        )),
+                        Line::from(Span::styled(
+                            "Advanced: paste any HTTPS cloud API URL (Anthropic, OpenAI, Gemini, etc.)",
+                            Style::default().fg(t.muted()),
+                        )),
                     ];
                     if let Some(banner) = &ob.error_banner {
                         lines.push(Line::from(""));
@@ -1633,7 +1650,7 @@ fn draw_overlay_modal(f: &mut Frame, state: &mut TuiState, compact: bool, area: 
 
                     let items: Vec<ListItem> = if state.available_endpoints.is_empty() {
                         vec![ListItem::new(
-                            "  No endpoints configured. Press n to onboard a new endpoint.",
+                            "  No endpoints configured. Press n to add Ollama or OpenAI-compatible (advanced cloud APIs also supported).",
                         )]
                     } else {
                         state
