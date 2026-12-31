@@ -397,6 +397,13 @@ pub fn build_openai_request(
     payload
 }
 
+fn is_malformed_tool_json_error(status: StatusCode, body: &str) -> bool {
+    status == StatusCode::INTERNAL_SERVER_ERROR
+        && body
+            .to_ascii_lowercase()
+            .contains("failed to parse tool call arguments as json")
+}
+
 async fn send_openai(
     client: &Client,
     ep: &LlmEndpoint,
@@ -405,63 +412,93 @@ async fn send_openai(
     on_delta: Option<&mut (dyn FnMut(&str) + Send)>,
     abort: Option<&AtomicBool>,
 ) -> Result<LlmTurnResponse, SendErr> {
-    let trimmed_base = ep.base_url.trim_end_matches('/');
-    let url = if trimmed_base.ends_with("/v1") {
-        format!("{trimmed_base}/chat/completions")
-    } else {
-        format!("{trimmed_base}/v1/chat/completions")
-    };
-    let stream = ep.capabilities.supports_streaming;
-    let payload = build_openai_request(ep, messages, tools, stream);
-    let mut req = client.post(&url).json(&payload);
-    if let Some(key) = &ep.api_key {
-        if !key.is_empty() {
-            req = req.bearer_auth(key);
-        }
-    }
-    let resp = send_with_abort(req, abort, timeout_duration()).await?;
-    let status = resp.status();
-    if !status.is_success() {
-        let retry_after = resp
-            .headers()
-            .get("retry-after")
-            .and_then(|v| v.to_str().ok())
-            .map(|s| s.to_string());
-        let body = tokio::time::timeout(timeout_duration(), resp.text())
-            .await
-            .ok()
-            .and_then(|r| r.ok())
-            .unwrap_or_default();
-        let msg = format!(
-            "LLM HTTP {status}: {}",
-            crate::security::scrub_secrets_in_text(&body)
-        );
-        return if is_retryable_status(status) {
-            Err(SendErr::Retryable { msg, retry_after })
+    let mut fallback_ep = ep.clone();
+    let mut active_ep = ep;
+    let mut used_xml_fallback = false;
+
+    loop {
+        let trimmed_base = active_ep.base_url.trim_end_matches('/');
+        let url = if trimmed_base.ends_with("/v1") {
+            format!("{trimmed_base}/chat/completions")
         } else {
-            Err(SendErr::Fatal(msg))
+            format!("{trimmed_base}/v1/chat/completions")
         };
-    }
-
-    let content_type = resp
-        .headers()
-        .get("content-type")
-        .and_then(|v| v.to_str().ok())
-        .unwrap_or("")
-        .to_ascii_lowercase();
-
-    if !stream || content_type.contains("application/json") {
-        let body: Value = tokio::select! {
-            biased;
-            _ = wait_for_abort(abort) => return Err(SendErr::Fatal("aborted".into())),
-            res = tokio::time::timeout(timeout_duration(), resp.json()) => match res {
-                Ok(Ok(v)) => v,
-                Ok(Err(e)) => return Err(SendErr::Fatal(e.to_string())),
-                Err(_) => return Err(SendErr::Fatal("LLM response body timed out".into())),
+        let stream = active_ep.capabilities.supports_streaming;
+        let payload = build_openai_request(active_ep, messages, tools, stream);
+        let mut req = client.post(&url).json(&payload);
+        if let Some(key) = &active_ep.api_key {
+            if !key.is_empty() {
+                req = req.bearer_auth(key);
             }
-        };
-        let mut turn = parse_openai_json(&body, on_delta).map_err(SendErr::Fatal)?;
-        if !ep.capabilities.supports_tools && !tools.is_empty() && turn.tool_calls.is_empty() {
+        }
+        let resp = send_with_abort(req, abort, timeout_duration()).await?;
+        let status = resp.status();
+        if !status.is_success() {
+            let retry_after = resp
+                .headers()
+                .get("retry-after")
+                .and_then(|v| v.to_str().ok())
+                .map(|s| s.to_string());
+            let body = tokio::time::timeout(timeout_duration(), resp.text())
+                .await
+                .ok()
+                .and_then(|r| r.ok())
+                .unwrap_or_default();
+            if !used_xml_fallback
+                && active_ep.capabilities.supports_tools
+                && !tools.is_empty()
+                && is_malformed_tool_json_error(status, &body)
+            {
+                fallback_ep.capabilities.supports_tools = false;
+                active_ep = &fallback_ep;
+                used_xml_fallback = true;
+                continue;
+            }
+            let msg = format!(
+                "LLM HTTP {status}: {}",
+                crate::security::scrub_secrets_in_text(&body)
+            );
+            return if is_retryable_status(status) {
+                Err(SendErr::Retryable { msg, retry_after })
+            } else {
+                Err(SendErr::Fatal(msg))
+            };
+        }
+
+        let content_type = resp
+            .headers()
+            .get("content-type")
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("")
+            .to_ascii_lowercase();
+
+        if !stream || content_type.contains("application/json") {
+            let body: Value = tokio::select! {
+                biased;
+                _ = wait_for_abort(abort) => return Err(SendErr::Fatal("aborted".into())),
+                res = tokio::time::timeout(timeout_duration(), resp.json()) => match res {
+                    Ok(Ok(v)) => v,
+                    Ok(Err(e)) => return Err(SendErr::Fatal(e.to_string())),
+                    Err(_) => return Err(SendErr::Fatal("LLM response body timed out".into())),
+                }
+            };
+            let mut turn = parse_openai_json(&body, on_delta).map_err(SendErr::Fatal)?;
+            if !active_ep.capabilities.supports_tools && !tools.is_empty() && turn.tool_calls.is_empty()
+            {
+                let (clean, parsed) = parse_xml_tool_calls(&turn.content);
+                if !parsed.is_empty() {
+                    turn.content = clean;
+                    turn.tool_calls = parsed;
+                }
+            }
+            return Ok(turn);
+        }
+
+        let mut turn = parse_openai_sse(resp, on_delta, abort)
+            .await
+            .map_err(SendErr::Fatal)?;
+        if !active_ep.capabilities.supports_tools && !tools.is_empty() && turn.tool_calls.is_empty()
+        {
             let (clean, parsed) = parse_xml_tool_calls(&turn.content);
             if !parsed.is_empty() {
                 turn.content = clean;
@@ -470,18 +507,6 @@ async fn send_openai(
         }
         return Ok(turn);
     }
-
-    let mut turn = parse_openai_sse(resp, on_delta, abort)
-        .await
-        .map_err(SendErr::Fatal)?;
-    if !ep.capabilities.supports_tools && !tools.is_empty() && turn.tool_calls.is_empty() {
-        let (clean, parsed) = parse_xml_tool_calls(&turn.content);
-        if !parsed.is_empty() {
-            turn.content = clean;
-            turn.tool_calls = parsed;
-        }
-    }
-    Ok(turn)
 }
 
 pub fn parse_openai_json(
@@ -1855,5 +1880,21 @@ mod tests {
         })]);
         assert!(prompt.contains("repo_map"));
         assert!(prompt.contains("<tool_call>"));
+    }
+
+    #[test]
+    fn detects_malformed_tool_json_http_500_for_xml_fallback() {
+        assert!(is_malformed_tool_json_error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            r#"{"error":{"code":500,"message":"Failed to parse tool call arguments as JSON: unexpected end of input"}}"#
+        ));
+        assert!(!is_malformed_tool_json_error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            r#"{"error":{"message":"out of memory"}}"#
+        ));
+        assert!(!is_malformed_tool_json_error(
+            StatusCode::BAD_REQUEST,
+            "Failed to parse tool call arguments as JSON"
+        ));
     }
 }
