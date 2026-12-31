@@ -25,6 +25,7 @@ pub fn is_read_only_tool(name: &str) -> bool {
         "read_file"
             | "read_files"
             | "repo_inventory"
+            | "repo_map"
             | "list_directory"
             | "file_search"
             | "grep_search"
@@ -133,7 +134,7 @@ pub fn budget_tool_output_with_spill(
             .is_ok()
         {
             return format!(
-                "{head}\n\n... [output truncated ({total_chars} chars, budget {budget}); full output saved to {spill_rel} — use read_file with start_line/end_line to inspect] ...\n\n{tail}"
+                "{head}\n\n... [output truncated ({total_chars} chars, budget {budget})] ...\n\n{tail}\n[full output saved to {spill_rel} — use read_file with start_line/end_line to inspect]"
             );
         }
     }
@@ -205,14 +206,14 @@ pub fn tool_specs(read_only: bool, mcp: Option<&crate::mcp_client::McpHub>) -> V
         ),
         tool(
             "read_files",
-            "Read multiple UTF-8 text files in a single bounded batch (up to 12 paths per call). Prefer this over repeated single read_file calls when scanning a repository.",
+            "Read multiple UTF-8 text files in a single bounded batch (up to 25 paths per call). Prefer this over repeated single read_file calls when scanning a repository.",
             json!({
                 "type": "object",
                 "properties": {
                     "paths": {
                         "type": "array",
                         "items": { "type": "string" },
-                        "description": "List of relative file paths to read (max 12)"
+                        "description": "List of relative file paths to read (max 25)"
                     },
                     "max_chars_per_file": {
                         "type": "integer",
@@ -230,6 +231,18 @@ pub fn tool_specs(read_only: bool, mcp: Option<&crate::mcp_client::McpHub>) -> V
                 "properties": {
                     "path": { "type": "string", "description": "Optional subdirectory path (default '.')" },
                     "max_files": { "type": "integer", "description": "Maximum files to list (default 200)" }
+                }
+            }),
+        ),
+        tool(
+            "repo_map",
+            "Return a compact symbol/signature map of the workspace or subdirectory (functions, classes, structs, enums, traits, interfaces, Terraform blocks grouped by file) to understand architecture before reading full files.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "path": { "type": "string", "description": "Optional subdirectory path (default '.')" },
+                    "max_files": { "type": "integer", "description": "Maximum source files to scan (default 300, max 1000)" },
+                    "max_chars": { "type": "integer", "description": "Maximum output characters (default 12000, max 32000)" }
                 }
             }),
         ),
@@ -1644,7 +1657,132 @@ pub(super) async fn execute_inner_with_context(
         "codebase_search" => {
             let query = arg_str(args, "query")?;
             let top_k = args.get("topK").and_then(|v| v.as_u64()).unwrap_or(8) as usize;
-            crate::index_search::codebase_search(workspace, &query, top_k).await
+            let layers = load_search_policy_layers(workspace, session_rules)?;
+            crate::index_search::codebase_search_filtered(workspace, &query, top_k, false, |rel| {
+                let Ok(resolved) = resolve_in_workspace(workspace, rel) else {
+                    return false;
+                };
+                entry_readable_under_policy(
+                    &layers,
+                    workspace,
+                    &resolved,
+                    false,
+                    headless,
+                    auto_approve,
+                )
+            })
+            .await
+        }
+        "repo_map" => {
+            let sub = arg_str(args, "path").unwrap_or_else(|_| ".".into());
+            let max_files = args
+                .get("max_files")
+                .and_then(|v| v.as_u64())
+                .map(|n| (n as usize).clamp(1, 1_000))
+                .unwrap_or(300);
+            let max_chars = args
+                .get("max_chars")
+                .and_then(|v| v.as_u64())
+                .map(|n| (n as usize).clamp(1_000, 32_000))
+                .unwrap_or(12_000);
+            let root = resolve_in_workspace(workspace, &sub)?;
+            let layers = load_search_policy_layers(workspace, session_rules)?;
+            let mut entries: Vec<(String, Vec<(usize, String, &'static str)>)> = Vec::new();
+            let mut scanned_files = 0usize;
+
+            for entry in WalkDir::new(&root)
+                .sort_by_file_name()
+                .into_iter()
+                .filter_entry(|e| {
+                    !should_skip_dir(e.path(), &root)
+                        && (!e.file_type().is_dir()
+                            || e.path() == root.as_path()
+                            || entry_readable_under_policy(
+                                &layers,
+                                workspace,
+                                e.path(),
+                                true,
+                                headless,
+                                auto_approve,
+                            ))
+                })
+                .filter_map(|e| e.ok())
+            {
+                if !entry.file_type().is_file() {
+                    continue;
+                }
+                if scanned_files >= max_files {
+                    break;
+                }
+                let path = entry.path();
+                if !crate::index_cmd::is_indexable_text_file(path) {
+                    continue;
+                }
+                if !entry_readable_under_policy(
+                    &layers,
+                    workspace,
+                    path,
+                    false,
+                    headless,
+                    auto_approve,
+                ) {
+                    continue;
+                }
+                let Ok(meta) = entry.metadata() else {
+                    continue;
+                };
+                if meta.len() == 0 || meta.len() > 256 * 1024 {
+                    continue;
+                }
+                let Ok(content) = fs::read_to_string(path) else {
+                    continue;
+                };
+                scanned_files += 1;
+                let ext = path
+                    .extension()
+                    .and_then(|e| e.to_str())
+                    .unwrap_or("")
+                    .to_ascii_lowercase();
+                let mut symbols: Vec<(usize, String, &'static str)> = Vec::new();
+                for (idx, line) in content.lines().enumerate() {
+                    if let Some((sym, kind)) = crate::index_cmd::detect_declaration(&ext, line) {
+                        symbols.push((idx + 1, sym, kind));
+                    }
+                }
+                if !symbols.is_empty() {
+                    let rel = path
+                        .strip_prefix(workspace)
+                        .map(|p| p.to_string_lossy().replace('\\', "/"))
+                        .unwrap_or_else(|_| path.display().to_string());
+                    entries.push((rel, symbols));
+                }
+            }
+
+            if entries.is_empty() {
+                return Ok(format!(
+                    "No indexed symbol declarations found under '{sub}' (scanned {scanned_files} file(s)).\n"
+                ));
+            }
+            let mut out = format!(
+                "Repository symbol map under '{sub}' ({} file(s) with declarations, {scanned_files} scanned):\n",
+                entries.len()
+            );
+            let mut truncated = false;
+            for (rel, symbols) in entries {
+                let mut block = format!("\n{rel}\n");
+                for (line_no, sym, kind) in symbols.into_iter().take(40) {
+                    block.push_str(&format!("  L{line_no}: [{kind}] {sym}\n"));
+                }
+                if out.len() + block.len() > max_chars {
+                    truncated = true;
+                    break;
+                }
+                out.push_str(&block);
+            }
+            if truncated {
+                out.push_str("\n... [repo_map truncated to max_chars; pass a subdirectory `path` to inspect further]\n");
+            }
+            Ok(out)
         }
         "search_docs" => {
             let query = arg_str(args, "query")?.to_lowercase();
@@ -3018,5 +3156,59 @@ mod tests {
         assert!(!online
             .format_output()
             .contains("CHAMP_ISOLATION_ALLOW_NETWORK=1"));
+    }
+
+    #[test]
+    fn budget_tool_output_with_spill_puts_spill_path_in_tail() {
+        let ws = std::env::temp_dir().join(format!("champ-spill-tail-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&ws);
+        fs::create_dir_all(&ws).unwrap();
+        let big = "line\n".repeat(2_000);
+        let out = budget_tool_output_with_spill(Some(&ws), "call-1", &big, 1_000);
+        let spill_pos = out.find(".champ/tool-outputs/").expect("spill path present");
+        assert!(spill_pos > out.len() / 2);
+        let _ = fs::remove_dir_all(&ws);
+    }
+
+    #[test]
+    fn read_files_schema_matches_executor_batch_limit() {
+        let specs = tool_specs(true, None);
+        let read_files = specs
+            .iter()
+            .find(|s| s["function"]["name"] == "read_files")
+            .expect("read_files spec");
+        let desc = read_files["function"]["description"].as_str().unwrap_or("");
+        assert!(desc.contains("25"), "expected schema to mention 25, got: {desc}");
+    }
+
+    #[tokio::test]
+    async fn repo_map_lists_declarations_and_skips_env() {
+        let ws = std::env::temp_dir().join(format!("champ-repo-map-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&ws);
+        fs::create_dir_all(ws.join("src")).unwrap();
+        fs::write(ws.join("src/auth.rs"), "pub fn verify_token() {}\n").unwrap();
+        fs::write(ws.join("src/api.ts"), "export const handleReq = () => {};\n").unwrap();
+        fs::write(ws.join("production.env"), "SECRET=123\n").unwrap();
+
+        let mut pending = Vec::new();
+        let out = execute_with_session_rules(
+            &ws,
+            "repo_map",
+            &json!({}),
+            true,
+            true,
+            &[],
+            None,
+            &mut pending,
+            None,
+        )
+        .await
+        .expect("repo_map succeeds");
+        assert!(out.contains("src/auth.rs"));
+        assert!(out.contains("[function] verify_token"));
+        assert!(out.contains("src/api.ts"));
+        assert!(out.contains("[function] handleReq"));
+        assert!(!out.contains("production.env"));
+        let _ = fs::remove_dir_all(&ws);
     }
 }

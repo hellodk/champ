@@ -188,17 +188,68 @@ fn is_keyword_stop_word(term: &str) -> bool {
     )
 }
 
-fn keyword_hits(workspace: &Path, query: &str, top_k: usize) -> Vec<(String, u32, String, f32)> {
-    let q = query.to_lowercase();
-    let mut terms: Vec<(&str, f32)> = Vec::new();
-    for raw in q.split_whitespace() {
-        if raw.len() <= 2 || is_keyword_stop_word(raw) {
-            continue;
+fn split_camel_case(token: &str) -> Vec<String> {
+    let mut parts = Vec::new();
+    let mut cur = String::new();
+    let chars: Vec<char> = token.chars().collect();
+    for i in 0..chars.len() {
+        let ch = chars[i];
+        let prev = i.checked_sub(1).map(|j| chars[j]);
+        let next = chars.get(i + 1).copied();
+        let boundary = if let Some(p) = prev {
+            (p.is_ascii_lowercase() && ch.is_ascii_uppercase())
+                || (p.is_ascii_uppercase()
+                    && ch.is_ascii_uppercase()
+                    && next.is_some_and(|n| n.is_ascii_lowercase()))
+        } else {
+            false
+        };
+        if boundary && !cur.is_empty() {
+            parts.push(cur.to_ascii_lowercase());
+            cur.clear();
         }
-        if !terms.iter().any(|(t, _)| *t == raw) {
-            terms.push((raw, keyword_term_weight(raw)));
+        cur.push(ch);
+    }
+    if !cur.is_empty() {
+        parts.push(cur.to_ascii_lowercase());
+    }
+    parts
+}
+
+fn expand_query_terms(query: &str) -> Vec<(String, f32)> {
+    let mut terms: Vec<(String, f32)> = Vec::new();
+    let push_unique = |list: &mut Vec<(String, f32)>, term: String, weight: f32| {
+        if term.len() <= 2 || is_keyword_stop_word(&term) {
+            return;
+        }
+        if !list.iter().any(|(t, _)| t == &term) {
+            list.push((term, weight));
+        }
+    };
+    for raw in query.split_whitespace() {
+        let lower = raw.to_ascii_lowercase();
+        let base_weight = keyword_term_weight(&lower);
+        push_unique(&mut terms, lower.clone(), base_weight);
+        for sub in raw.split(|c: char| !c.is_alphanumeric() && c != '_') {
+            if sub.len() <= 2 {
+                continue;
+            }
+            let sub_lower = sub.to_ascii_lowercase();
+            if sub_lower != lower {
+                push_unique(&mut terms, sub_lower, 0.75);
+            }
+            for part in split_camel_case(sub) {
+                if part.len() > 2 && part != raw.to_ascii_lowercase() {
+                    push_unique(&mut terms, part, 0.6);
+                }
+            }
         }
     }
+    terms
+}
+
+fn keyword_hits(workspace: &Path, query: &str, top_k: usize) -> Vec<(String, u32, String, f32)> {
+    let terms = expand_query_terms(query);
     if terms.is_empty() {
         return Vec::new();
     }
@@ -238,7 +289,7 @@ fn keyword_hits(workspace: &Path, query: &str, top_k: usize) -> Vec<(String, u32
             let lower = line.to_lowercase();
             let matched_weight: f32 = terms
                 .iter()
-                .filter(|(t, _)| lower.contains(*t))
+                .filter(|(t, _)| lower.contains(t.as_str()))
                 .map(|(_, w)| *w)
                 .sum();
             if matched_weight == 0.0 {
@@ -291,6 +342,100 @@ fn format_search_header(
     header
 }
 
+const RRF_K: f32 = 60.0;
+const SEMANTIC_SNIPPET_MAX_CHARS: usize = 1_200;
+
+#[derive(Debug, Clone)]
+struct FusedHit {
+    path: String,
+    start: u32,
+    end: u32,
+    symbol: Option<String>,
+    text: String,
+    rrf_score: f32,
+    semantic_detail: Option<(f32, f32, f32, f32)>,
+    keyword_score: Option<f32>,
+    sources: Vec<&'static str>,
+}
+
+fn ranges_overlap(a_start: u32, a_end: u32, b_start: u32, b_end: u32) -> bool {
+    a_start <= b_end && b_start <= a_end
+}
+
+fn fuse_rrf_hits(
+    semantic: Vec<(String, u32, u32, Option<String>, String, f32, f32, f32, f32)>,
+    keyword: Vec<(String, u32, String, f32)>,
+    top_k: usize,
+) -> Vec<FusedHit> {
+    let mut fused: Vec<FusedHit> = Vec::new();
+
+    for (rank, (path, start, end, symbol, text, total, sim, sym_boost, path_boost)) in
+        semantic.into_iter().enumerate()
+    {
+        let contrib = 1.0 / (RRF_K + (rank + 1) as f32);
+        if let Some(existing) = fused
+            .iter_mut()
+            .find(|h| h.path == path && ranges_overlap(h.start, h.end, start, end))
+        {
+            existing.rrf_score += contrib;
+            if existing.semantic_detail.is_none() {
+                existing.semantic_detail = Some((total, sim, sym_boost, path_boost));
+            }
+            if !existing.sources.contains(&"semantic") {
+                existing.sources.push("semantic");
+            }
+        } else {
+            fused.push(FusedHit {
+                path,
+                start,
+                end,
+                symbol,
+                text,
+                rrf_score: contrib,
+                semantic_detail: Some((total, sim, sym_boost, path_boost)),
+                keyword_score: None,
+                sources: vec!["semantic"],
+            });
+        }
+    }
+
+    for (rank, (path, line, text, kw_score)) in keyword.into_iter().enumerate() {
+        let contrib = 1.0 / (RRF_K + (rank + 1) as f32);
+        if let Some(existing) = fused
+            .iter_mut()
+            .find(|h| h.path == path && ranges_overlap(h.start, h.end, line, line))
+        {
+            existing.rrf_score += contrib;
+            existing.keyword_score = Some(existing.keyword_score.map_or(kw_score, |s| s.max(kw_score)));
+            if !existing.sources.contains(&"keyword") {
+                existing.sources.push("keyword");
+            }
+        } else {
+            fused.push(FusedHit {
+                path,
+                start: line,
+                end: line,
+                symbol: None,
+                text,
+                rrf_score: contrib,
+                semantic_detail: None,
+                keyword_score: Some(kw_score),
+                sources: vec!["keyword"],
+            });
+        }
+    }
+
+    fused.sort_by(|a, b| {
+        b.rrf_score
+            .partial_cmp(&a.rrf_score)
+            .unwrap_or(std::cmp::Ordering::Equal)
+            .then_with(|| a.path.cmp(&b.path))
+            .then_with(|| a.start.cmp(&b.start))
+    });
+    fused.truncate(top_k);
+    fused
+}
+
 pub async fn codebase_search(
     workspace: &Path,
     query: &str,
@@ -305,40 +450,49 @@ pub async fn codebase_search_with_explain(
     top_k: usize,
     explain: bool,
 ) -> Result<String, String> {
+    codebase_search_filtered(workspace, query, top_k, explain, |_| true).await
+}
+
+pub async fn codebase_search_filtered<F>(
+    workspace: &Path,
+    query: &str,
+    top_k: usize,
+    explain: bool,
+    allow_path: F,
+) -> Result<String, String>
+where
+    F: Fn(&str) -> bool,
+{
     let query = query.trim();
     if query.is_empty() {
         return Err("query is required".into());
     }
     let top_k = top_k.clamp(1, 20);
-    let q_terms: Vec<String> = query
-        .to_lowercase()
-        .split(|c: char| !c.is_alphanumeric() && c != '_')
-        .filter(|t| t.len() >= 2)
-        .map(str::to_string)
+    let candidate_k = (top_k * 2).clamp(top_k, 40);
+    let q_terms: Vec<String> = expand_query_terms(query)
+        .into_iter()
+        .map(|(t, _)| t)
         .collect();
     let index_path = index_cache_path(workspace);
+    let manifest = read_index_manifest(&index_path);
     let mut semantic_used = false;
-    struct RankedSem {
-        total: f32,
-        sim: f32,
-        sym_boost: f32,
-        path_boost: f32,
-        path: String,
-        start: u32,
-        end: u32,
-        symbol: Option<String>,
-        text: String,
-    }
-    let mut semantic_hits: Vec<RankedSem> = Vec::new();
+    let mut semantic_hits: Vec<(String, u32, u32, Option<String>, String, f32, f32, f32, f32)> =
+        Vec::new();
 
     if index_path.is_file() {
         if let Ok(loaded) = load_vector_index_with_meta(&index_path) {
             if let Ok(ep) = resolve_embedding_endpoint() {
+                let current_identity =
+                    format!("{}|{}", ep.base_url.trim_end_matches('/'), ep.model);
                 let model_ok = loaded
                     .embedding_model_id
                     .as_deref()
                     .is_none_or(|m| m == ep.model);
-                if model_ok {
+                let identity_ok = manifest
+                    .as_ref()
+                    .and_then(|m| m.embedding_identity.as_deref())
+                    .is_none_or(|id| id == current_identity);
+                if model_ok && identity_ok {
                     if let Ok(query_emb) = embed_query(query).await {
                         let expected_dim = loaded
                             .chunks
@@ -348,6 +502,9 @@ pub async fn codebase_search_with_explain(
                         if expected_dim > 0 && query_emb.len() == expected_dim {
                             semantic_used = true;
                             for c in loaded.chunks {
+                                if !allow_path(&c.file_path) {
+                                    continue;
+                                }
                                 let sim = cosine_similarity(&query_emb, &c.embedding);
                                 let sym_lower =
                                     c.symbol_name.as_deref().unwrap_or("").to_ascii_lowercase();
@@ -364,24 +521,22 @@ pub async fn codebase_search_with_explain(
                                 } else {
                                     0.0
                                 };
-                                semantic_hits.push(RankedSem {
-                                    total: sim + sym_boost + path_boost,
+                                semantic_hits.push((
+                                    c.file_path,
+                                    c.start_line,
+                                    c.end_line,
+                                    c.symbol_name,
+                                    c.chunk_text,
+                                    sim + sym_boost + path_boost,
                                     sim,
                                     sym_boost,
                                     path_boost,
-                                    path: c.file_path,
-                                    start: c.start_line,
-                                    end: c.end_line,
-                                    symbol: c.symbol_name,
-                                    text: c.chunk_text,
-                                });
+                                ));
                             }
                             semantic_hits.sort_by(|a, b| {
-                                b.total
-                                    .partial_cmp(&a.total)
-                                    .unwrap_or(std::cmp::Ordering::Equal)
+                                b.5.partial_cmp(&a.5).unwrap_or(std::cmp::Ordering::Equal)
                             });
-                            semantic_hits.truncate(top_k);
+                            semantic_hits.truncate(candidate_k);
                         }
                     }
                 }
@@ -389,7 +544,10 @@ pub async fn codebase_search_with_explain(
         }
     }
 
-    let kw = keyword_hits(workspace, query, top_k);
+    let kw: Vec<(String, u32, String, f32)> = keyword_hits(workspace, query, candidate_k)
+        .into_iter()
+        .filter(|(rel, _, _, _)| allow_path(rel))
+        .collect();
     let keyword_used = !kw.is_empty();
     let best_kw = kw.first().map(|h| h.3);
 
@@ -408,47 +566,51 @@ pub async fn codebase_search_with_explain(
         return Ok(lines.join("\n"));
     }
 
-    let mut n = 0usize;
-    for h in semantic_hits {
-        n += 1;
+    let fused = fuse_rrf_hits(semantic_hits, kw, top_k);
+    for (idx, h) in fused.into_iter().enumerate() {
+        let n = idx + 1;
         let sym_note = h
             .symbol
             .as_deref()
             .filter(|s| !s.is_empty())
             .map(|s| format!(" ({s})"))
             .unwrap_or_default();
+        let loc = if h.start == h.end {
+            format!("{}:{}", h.path, h.start)
+        } else {
+            format!("{}:{}-{}", h.path, h.start, h.end)
+        };
+        let sources = h.sources.join("+");
+        let display_score = if h.sources.len() == 1 && h.sources[0] == "keyword" {
+            h.keyword_score.unwrap_or(h.rrf_score)
+        } else if h.sources.len() == 1 && h.sources[0] == "semantic" {
+            h.semantic_detail.map(|d| d.0).unwrap_or(h.rrf_score)
+        } else {
+            h.rrf_score
+        };
         if explain {
+            let mut details = vec![format!("rrf={:.4}", h.rrf_score)];
+            if let Some((_, sim, sym_b, path_b)) = h.semantic_detail {
+                details.push(format!("sim={sim:.2} sym={sym_b:+.2} path={path_b:+.2}"));
+            }
+            if let Some(ks) = h.keyword_score {
+                details.push(format!("term_overlap={ks:.2}"));
+            }
             lines.push(format!(
-                "### [{n}] {}:{}-{}{} — sources: semantic; score: {:.2} (sim={:.2} sym={:+.2} path={:+.2})",
-                h.path, h.start, h.end, sym_note, h.total, h.sim, h.sym_boost, h.path_boost
+                "### [{n}] {loc}{sym_note} — sources: {sources}; score: {display_score:.2} ({})",
+                details.join("; ")
             ));
         } else {
             lines.push(format!(
-                "### [{n}] {}:{}-{}{} — sources: semantic; score: {:.2}",
-                h.path, h.start, h.end, sym_note, h.total
+                "### [{n}] {loc}{sym_note} — sources: {sources}; score: {display_score:.2}"
             ));
         }
         lines.push("```".into());
-        let snip: String = h.text.chars().take(400).collect();
+        let snip: String = h.text.chars().take(SEMANTIC_SNIPPET_MAX_CHARS).collect();
         lines.push(snip);
-        if h.text.chars().count() > 400 {
+        if h.text.chars().count() > SEMANTIC_SNIPPET_MAX_CHARS {
             lines.push("… (truncated)".into());
         }
-        lines.push("```\n".into());
-    }
-    for (path, line, text, score) in kw {
-        n += 1;
-        if explain {
-            lines.push(format!(
-                "### [{n}] {path}:{line} — sources: keyword; score: {score:.2} (term_overlap={score:.2})"
-            ));
-        } else {
-            lines.push(format!(
-                "### [{n}] {path}:{line} — sources: keyword; score: {score:.2}"
-            ));
-        }
-        lines.push("```".into());
-        lines.push(text);
         lines.push("```\n".into());
     }
     Ok(lines.join("\n"))
@@ -696,5 +858,54 @@ mod tests {
         let hybrid = format_search_header("auth", true, true, Some(0.2));
         assert!(hybrid.starts_with("Semantic search results for:"));
         assert!(hybrid.contains("hybrid: vector + keyword"));
+    }
+
+    #[test]
+    fn expand_query_terms_splits_camel_case_identifiers() {
+        let terms: Vec<String> = expand_query_terms("verifySessionToken")
+            .into_iter()
+            .map(|(t, _)| t)
+            .collect();
+        assert!(terms.contains(&"verifysessiontoken".to_string()));
+        assert!(terms.contains(&"verify".to_string()));
+        assert!(terms.contains(&"session".to_string()));
+        assert!(terms.contains(&"token".to_string()));
+    }
+
+    #[test]
+    fn fuse_rrf_hits_merges_overlapping_channels_and_ranks_dual_match_first() {
+        let sem = vec![
+            (
+                "src/other.rs".into(),
+                1,
+                10,
+                Some("other".into()),
+                "other".into(),
+                0.9,
+                0.9,
+                0.0,
+                0.0,
+            ),
+            (
+                "src/auth.rs".into(),
+                10,
+                30,
+                Some("verify".into()),
+                "fn verify() {}".into(),
+                0.85,
+                0.85,
+                0.0,
+                0.0,
+            ),
+        ];
+        let kw = vec![
+            ("src/auth.rs".into(), 15, "fn verify() {}".into(), 1.0),
+            ("src/noise.rs".into(), 5, "verify comment".into(), 0.5),
+        ];
+        let fused = fuse_rrf_hits(sem, kw, 10);
+        assert_eq!(fused.len(), 3);
+        assert_eq!(fused[0].path, "src/auth.rs");
+        assert!(fused[0].sources.contains(&"semantic"));
+        assert!(fused[0].sources.contains(&"keyword"));
     }
 }

@@ -491,9 +491,13 @@ fn index_status(workspace: &Path) -> Result<IndexStatusReport, String> {
     }
 
     let ignore_patterns = indexing_ignore_patterns(workspace)?;
+    let configured_identity = crate::index_search::resolve_embedding_endpoint()
+        .ok()
+        .map(|ep| format!("{}|{}", ep.base_url.trim_end_matches('/'), ep.model));
     let freshness = check_manifest_freshness(
         &manifest,
         &model_id,
+        configured_identity.as_deref(),
         &ignore_fingerprint(&ignore_patterns),
         &scan_workspace_files(workspace, &ignore_patterns)?,
     );
@@ -517,6 +521,7 @@ struct FreshnessResult {
 fn check_manifest_freshness(
     manifest: &IndexManifest,
     model_id: &str,
+    expected_identity: Option<&str>,
     ignore_fp: &str,
     files: &HashMap<String, FileScanState>,
 ) -> FreshnessResult {
@@ -528,6 +533,17 @@ fn check_manifest_freshness(
                 manifest.embedding_model_id, model_id
             ),
         };
+    }
+    if let (Some(saved_id), Some(cur_id)) = (
+        manifest.embedding_identity.as_deref(),
+        expected_identity,
+    ) {
+        if saved_id != cur_id {
+            return FreshnessResult {
+                fresh: false,
+                reason: format!("embedding endpoint identity changed ({saved_id} → {cur_id})"),
+            };
+        }
     }
     if manifest.ignore_fingerprint != ignore_fp {
         return FreshnessResult {
@@ -711,13 +727,18 @@ pub fn scan_workspace_metadata(
     Ok(out)
 }
 
+const MAX_INDEX_FILE_BYTES: u64 = 512 * 1024;
+
 fn scan_workspace_files(
     workspace: &Path,
     ignore_patterns: &[String],
 ) -> Result<HashMap<String, FileScanState>, String> {
     let entries = walk_indexable_entries(workspace, ignore_patterns)?;
     let mut out = HashMap::with_capacity(entries.len());
-    for (rel, path, _meta) in entries {
+    for (rel, path, meta) in entries {
+        if meta.len() > MAX_INDEX_FILE_BYTES {
+            continue;
+        }
         let content = match fs::read(&path) {
             Ok(c) => c,
             Err(_) => continue,
@@ -736,18 +757,25 @@ fn scan_workspace_files(
     Ok(out)
 }
 
-fn is_indexable_text_file(path: &Path) -> bool {
+pub(crate) fn is_indexable_text_file(path: &Path) -> bool {
     static EXTS: &[&str] = &[
         "ts", "tsx", "js", "jsx", "mjs", "cjs", "py", "go", "rs", "java", "kt", "swift", "rb",
-        "php", "cs", "cpp", "c", "h", "yaml", "yml", "json", "toml", "md", "sh", "bash", "env",
+        "php", "cs", "cpp", "c", "h", "yaml", "yml", "json", "toml", "md", "sh", "bash", "tf",
+        "hcl",
     ];
-    path.extension()
-        .and_then(|e| e.to_str())
-        .map(|e| {
-            let lower = e.to_ascii_lowercase();
-            EXTS.contains(&lower.as_str())
-        })
-        .unwrap_or(false)
+    if let Some(ext) = path.extension().and_then(|e| e.to_str()) {
+        let lower = ext.to_ascii_lowercase();
+        if EXTS.contains(&lower.as_str()) {
+            return true;
+        }
+    }
+    matches!(
+        path.file_name()
+            .and_then(|n| n.to_str())
+            .map(|s| s.to_ascii_lowercase())
+            .as_deref(),
+        Some("dockerfile" | "containerfile" | "makefile" | "jenkinsfile")
+    )
 }
 
 #[cfg(test)]
@@ -1063,7 +1091,7 @@ pub(crate) fn chunk_file_lines(rel_path: &str, content: &str) -> Vec<RawChunk> {
     out
 }
 
-fn detect_declaration(ext: &str, line: &str) -> Option<(String, &'static str)> {
+pub(crate) fn detect_declaration(ext: &str, line: &str) -> Option<(String, &'static str)> {
     let t = line.trim_start();
     let extract_ident = |s: &str| -> Option<String> {
         let ident: String = s
@@ -1089,6 +1117,7 @@ fn detect_declaration(ext: &str, line: &str) -> Option<(String, &'static str)> {
                 .strip_prefix("struct ")
                 .or_else(|| bare.strip_prefix("enum "))
                 .or_else(|| bare.strip_prefix("trait "))
+                .or_else(|| bare.strip_prefix("type "))
             {
                 return extract_ident(rest).map(|s| (s, "class"));
             }
@@ -1104,8 +1133,16 @@ fn detect_declaration(ext: &str, line: &str) -> Option<(String, &'static str)> {
             if let Some(rest) = bare
                 .strip_prefix("class ")
                 .or_else(|| bare.strip_prefix("interface "))
+                .or_else(|| bare.strip_prefix("type "))
+                .or_else(|| bare.strip_prefix("enum "))
             {
                 return extract_ident(rest).map(|s| (s, "class"));
+            }
+            if let Some(rest) = bare.strip_prefix("const ") {
+                if rest.contains("=>") || rest.contains("function(") || rest.contains("function (")
+                {
+                    return extract_ident(rest).map(|s| (s, "function"));
+                }
             }
         }
         "py" => {
@@ -1286,7 +1323,7 @@ pub async fn run_index_rebuild(workspace: &Path) -> Result<String, String> {
         }
     }
 
-    let dim = all_chunks.first().map(|c| c.embedding.len()).unwrap_or(0);
+    let dim = validate_chunk_embeddings(&all_chunks)?;
     if dim > 0 {
         let chunks_meta: Vec<serde_json::Value> = all_chunks
             .iter()
@@ -1318,8 +1355,7 @@ pub async fn run_index_rebuild(workspace: &Path) -> Result<String, String> {
         let mut buf = serde_json::to_vec(&header).map_err(|e| e.to_string())?;
         buf.push(b'\n');
         for ch in &all_chunks {
-            for i in 0..dim {
-                let val = ch.embedding.get(i).copied().unwrap_or(0.0);
+            for &val in &ch.embedding {
                 buf.extend_from_slice(&val.to_le_bytes());
             }
         }
@@ -1354,6 +1390,34 @@ pub async fn run_index_rebuild(workspace: &Path) -> Result<String, String> {
         dim,
         index_path.display()
     ))
+}
+
+fn validate_chunk_embeddings(chunks: &[crate::index_search::VectorChunk]) -> Result<usize, String> {
+    let Some(first) = chunks.first() else {
+        return Ok(0);
+    };
+    let dim = first.embedding.len();
+    if dim == 0 {
+        return Err(format!(
+            "embedding validation failed: chunk {}:{}-{} returned an empty vector",
+            first.file_path, first.start_line, first.end_line
+        ));
+    }
+    for (idx, ch) in chunks.iter().enumerate() {
+        if ch.embedding.len() != dim {
+            return Err(format!(
+                "embedding validation failed: chunk #{idx} ({}:{}-{}) has dimension {}, expected {dim}",
+                ch.file_path, ch.start_line, ch.end_line, ch.embedding.len()
+            ));
+        }
+        if let Some(bad_pos) = ch.embedding.iter().position(|v| !v.is_finite()) {
+            return Err(format!(
+                "embedding validation failed: chunk #{idx} ({}:{}-{}) contains non-finite value at index {bad_pos}",
+                ch.file_path, ch.start_line, ch.end_line
+            ));
+        }
+    }
+    Ok(dim)
 }
 
 fn m_model_ok(manifest: &Option<IndexManifest>, model: &str) -> bool {
@@ -1668,6 +1732,55 @@ mod tests {
             });
         assert!(changed_edit);
         let _ = fs::remove_dir_all(&ws);
+    }
+
+    #[test]
+    fn validate_chunk_embeddings_rejects_mismatch_empty_and_non_finite() {
+        let make = |emb: Vec<f32>| crate::index_search::VectorChunk {
+            file_path: "src/a.rs".into(),
+            chunk_text: "fn a() {}".into(),
+            start_line: 1,
+            end_line: 1,
+            symbol_name: Some("a".into()),
+            chunk_type: "function".into(),
+            embedding: emb,
+        };
+        assert_eq!(validate_chunk_embeddings(&[]).unwrap(), 0);
+        assert_eq!(
+            validate_chunk_embeddings(&[make(vec![1.0, 2.0]), make(vec![3.0, 4.0])]).unwrap(),
+            2
+        );
+        assert!(validate_chunk_embeddings(&[make(vec![])]).is_err());
+        assert!(validate_chunk_embeddings(&[make(vec![1.0, 2.0]), make(vec![1.0])]).is_err());
+        assert!(validate_chunk_embeddings(&[make(vec![1.0, f32::NAN])]).is_err());
+        assert!(validate_chunk_embeddings(&[make(vec![f32::INFINITY, 0.0])]).is_err());
+    }
+
+    #[test]
+    fn is_indexable_text_file_handles_tf_extensionless_and_excludes_env() {
+        assert!(is_indexable_text_file(Path::new("infra/main.tf")));
+        assert!(is_indexable_text_file(Path::new("infra/terragrunt.hcl")));
+        assert!(is_indexable_text_file(Path::new("Dockerfile")));
+        assert!(is_indexable_text_file(Path::new("Containerfile")));
+        assert!(is_indexable_text_file(Path::new("Makefile")));
+        assert!(!is_indexable_text_file(Path::new("production.env")));
+        assert!(!is_indexable_text_file(Path::new(".env")));
+    }
+
+    #[test]
+    fn detect_declaration_matches_ts_arrow_exports_and_types() {
+        assert_eq!(
+            detect_declaration("ts", "export const validateToken = (t: string) => !!t;"),
+            Some(("validateToken".into(), "function"))
+        );
+        assert_eq!(
+            detect_declaration("ts", "export type SessionId = string;"),
+            Some(("SessionId".into(), "class"))
+        );
+        assert_eq!(
+            detect_declaration("rs", "pub type Alias = usize;"),
+            Some(("Alias".into(), "class"))
+        );
     }
 
     fn tempfile_unique(prefix: &str) -> PathBuf {
