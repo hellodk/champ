@@ -1212,6 +1212,94 @@ pub(crate) fn detect_declaration(ext: &str, line: &str) -> Option<(String, &'sta
                 return extract_ident(rest).map(|s| (s, "class"));
             }
         }
+        "java" | "kt" | "cs" => {
+            let bare = t
+                .trim_start_matches("public ")
+                .trim_start_matches("private ")
+                .trim_start_matches("protected ")
+                .trim_start_matches("internal ")
+                .trim_start_matches("static ")
+                .trim_start_matches("final ")
+                .trim_start_matches("abstract ")
+                .trim_start_matches("data ")
+                .trim_start_matches("sealed ")
+                .trim_start_matches("async ")
+                .trim_start_matches("suspend ");
+            if let Some(rest) = bare
+                .strip_prefix("class ")
+                .or_else(|| bare.strip_prefix("interface "))
+                .or_else(|| bare.strip_prefix("enum "))
+                .or_else(|| bare.strip_prefix("record "))
+                .or_else(|| bare.strip_prefix("object "))
+                .or_else(|| bare.strip_prefix("struct "))
+            {
+                return extract_ident(rest).map(|s| (s, "class"));
+            }
+            if let Some(rest) = bare.strip_prefix("fun ") {
+                return extract_ident(rest).map(|s| (s, "function"));
+            }
+        }
+        "swift" => {
+            let bare = t
+                .trim_start_matches("public ")
+                .trim_start_matches("private ")
+                .trim_start_matches("internal ")
+                .trim_start_matches("fileprivate ")
+                .trim_start_matches("final ");
+            if let Some(rest) = bare.strip_prefix("func ") {
+                return extract_ident(rest).map(|s| (s, "function"));
+            }
+            if let Some(rest) = bare
+                .strip_prefix("class ")
+                .or_else(|| bare.strip_prefix("struct "))
+                .or_else(|| bare.strip_prefix("enum "))
+                .or_else(|| bare.strip_prefix("protocol "))
+                .or_else(|| bare.strip_prefix("actor "))
+            {
+                return extract_ident(rest).map(|s| (s, "class"));
+            }
+        }
+        "rb" => {
+            if let Some(rest) = t.strip_prefix("def ") {
+                return extract_ident(rest).map(|s| (s, "function"));
+            }
+            if let Some(rest) = t
+                .strip_prefix("class ")
+                .or_else(|| t.strip_prefix("module "))
+            {
+                return extract_ident(rest).map(|s| (s, "class"));
+            }
+        }
+        "php" => {
+            let bare = t
+                .trim_start_matches("public ")
+                .trim_start_matches("private ")
+                .trim_start_matches("protected ")
+                .trim_start_matches("static ")
+                .trim_start_matches("final ")
+                .trim_start_matches("abstract ");
+            if let Some(rest) = bare.strip_prefix("function ") {
+                return extract_ident(rest).map(|s| (s, "function"));
+            }
+            if let Some(rest) = bare
+                .strip_prefix("class ")
+                .or_else(|| bare.strip_prefix("interface "))
+                .or_else(|| bare.strip_prefix("trait "))
+                .or_else(|| bare.strip_prefix("enum "))
+            {
+                return extract_ident(rest).map(|s| (s, "class"));
+            }
+        }
+        "cpp" | "c" | "h" => {
+            if let Some(rest) = t
+                .strip_prefix("class ")
+                .or_else(|| t.strip_prefix("struct "))
+                .or_else(|| t.strip_prefix("enum class "))
+                .or_else(|| t.strip_prefix("enum "))
+            {
+                return extract_ident(rest).map(|s| (s, "class"));
+            }
+        }
         "tf" | "hcl" => {
             for kw in ["resource ", "module ", "data ", "variable ", "output "] {
                 if let Some(rest) = t.strip_prefix(kw) {
@@ -1547,6 +1635,8 @@ pub async fn run_index_watch(
     let mut prev_hashes = scan_workspace_files(workspace, &ignore_patterns)?;
     let mut cycles = 0usize;
     let mut updates = 0usize;
+    let mut poll_ms = 500u64;
+    const MAX_POLL_MS: u64 = 5_000;
 
     loop {
         if let Some(limit) = max_cycles {
@@ -1558,7 +1648,7 @@ pub async fn run_index_watch(
             _ = tokio::signal::ctrl_c() => {
                 break;
             }
-            _ = tokio::time::sleep(std::time::Duration::from_millis(500)) => {}
+            _ = tokio::time::sleep(std::time::Duration::from_millis(poll_ms)) => {}
         }
         cycles += 1;
         let current_meta = scan_workspace_metadata(workspace, &ignore_patterns)?;
@@ -1575,6 +1665,9 @@ pub async fn run_index_watch(
             prev_meta = scan_workspace_metadata(workspace, &ignore_patterns)?;
             prev_hashes = scan_workspace_files(workspace, &ignore_patterns)?;
             updates += 1;
+            poll_ms = 500;
+        } else {
+            poll_ms = (poll_ms * 2).min(MAX_POLL_MS);
         }
     }
     Ok(format!(
@@ -1842,6 +1935,30 @@ mod tests {
         assert_eq!(
             detect_declaration("rs", "pub type Alias = usize;"),
             Some(("Alias".into(), "class"))
+        );
+        assert_eq!(
+            detect_declaration("java", "public class AuthService {"),
+            Some(("AuthService".into(), "class"))
+        );
+        assert_eq!(
+            detect_declaration("kt", "suspend fun fetchUser() {"),
+            Some(("fetchUser".into(), "function"))
+        );
+        assert_eq!(
+            detect_declaration("swift", "public actor SessionStore {"),
+            Some(("SessionStore".into(), "class"))
+        );
+        assert_eq!(
+            detect_declaration("rb", "def authenticate(user)"),
+            Some(("authenticate".into(), "function"))
+        );
+        assert_eq!(
+            detect_declaration("php", "public function handle() {"),
+            Some(("handle".into(), "function"))
+        );
+        assert_eq!(
+            detect_declaration("cpp", "class Router {"),
+            Some(("Router".into(), "class"))
         );
     }
 

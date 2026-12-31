@@ -1010,8 +1010,7 @@ export async function activate(
         );
         return repoMapBuilder.buildFromFiles(files);
       } catch (err) {
-        console.warn("Champ: failed to build repo map:", err);
-        return "";
+        console.warn("Champ: failed to build repo map:", err); return "";
       }
     },
   });
