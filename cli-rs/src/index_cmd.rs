@@ -535,16 +535,21 @@ fn check_manifest_freshness(
             ),
         };
     }
-    if let (Some(saved_id), Some(cur_id)) = (
-        manifest.embedding_identity.as_deref(),
-        expected_identity,
-    ) {
-        if saved_id != cur_id {
+    match (manifest.embedding_identity.as_deref(), expected_identity) {
+        (Some(saved_id), Some(cur_id)) if saved_id != cur_id => {
             return FreshnessResult {
                 fresh: false,
                 reason: format!("embedding endpoint identity changed ({saved_id} → {cur_id})"),
             };
         }
+        (None, Some(_)) => {
+            return FreshnessResult {
+                fresh: false,
+                reason: "index manifest is missing embedding endpoint identity; rebuild required"
+                    .to_string(),
+            };
+        }
+        _ => {}
     }
     if manifest.ignore_fingerprint != ignore_fp {
         return FreshnessResult {
@@ -735,10 +740,18 @@ fn scan_workspace_files(
     ignore_patterns: &[String],
 ) -> Result<HashMap<String, FileScanState>, String> {
     let entries = walk_indexable_entries(workspace, ignore_patterns)?;
+    let policy_layers = crate::policy_cmd::load_policy_layers_struct(workspace, None).ok();
     let mut out = HashMap::with_capacity(entries.len());
     for (rel, path, meta) in entries {
         if meta.len() > MAX_INDEX_FILE_BYTES {
             continue;
+        }
+        if let Some(ref layers) = policy_layers {
+            if !crate::policy_cmd::is_path_readable_under_policy(
+                layers, workspace, &rel, true, false,
+            ) {
+                continue;
+            }
         }
         let content = match fs::read(&path) {
             Ok(c) => c,
@@ -758,7 +771,40 @@ fn scan_workspace_files(
     Ok(out)
 }
 
+pub(crate) fn is_secret_filename(path: &Path) -> bool {
+    let name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .map(|s| s.to_ascii_lowercase())
+        .unwrap_or_default();
+    if name == ".env"
+        || name.starts_with(".env.")
+        || name.ends_with(".env")
+        || name.ends_with(".pem")
+        || name.ends_with(".key")
+        || name.ends_with(".p12")
+        || name.ends_with(".pfx")
+    {
+        return true;
+    }
+    matches!(
+        name.as_str(),
+        "id_rsa"
+            | "id_ed25519"
+            | "id_ecdsa"
+            | "credentials.json"
+            | "secrets.yaml"
+            | "secrets.yml"
+            | "secrets.json"
+            | ".netrc"
+            | ".npmrc"
+    )
+}
+
 pub(crate) fn is_indexable_text_file(path: &Path) -> bool {
+    if is_secret_filename(path) {
+        return false;
+    }
     static EXTS: &[&str] = &[
         "ts", "tsx", "js", "jsx", "mjs", "cjs", "py", "go", "rs", "java", "kt", "swift", "rb",
         "php", "cs", "cpp", "c", "h", "yaml", "yml", "json", "toml", "md", "sh", "bash", "tf",
@@ -1076,12 +1122,7 @@ pub(crate) fn chunk_file_lines(rel_path: &str, content: &str) -> Vec<RawChunk> {
         .unwrap_or("")
         .to_ascii_lowercase();
 
-    let mut decls: Vec<(usize, String, &'static str)> = Vec::new();
-    for (idx, line) in lines.iter().enumerate() {
-        if let Some((sym, kind)) = detect_declaration(&ext, line) {
-            decls.push((idx, sym, kind));
-        }
-    }
+    let decls = extract_declarations(&ext, content);
 
     if !decls.is_empty() {
         let mut out = Vec::new();
@@ -1132,6 +1173,57 @@ pub(crate) fn chunk_file_lines(rel_path: &str, content: &str) -> Vec<RawChunk> {
             break;
         }
         start = end.saturating_sub(SLIDING_OVERLAP).max(start + 1);
+    }
+    out
+}
+
+/// Extract declarations with lightweight brace-scope tracking so methods inside
+/// `impl Type` / `class Foo` blocks are qualified as `Type::method`.
+pub(crate) fn extract_declarations(ext: &str, content: &str) -> Vec<(usize, String, &'static str)> {
+    let mut out = Vec::new();
+    let mut scope: Option<(String, i32)> = None;
+    let mut depth: i32 = 0;
+
+    for (idx, line) in content.lines().enumerate() {
+        let trimmed = line.trim_start();
+        if ext == "rs" {
+            if let Some(rest) = trimmed.strip_prefix("impl ") {
+                let target = rest
+                    .split(" for ")
+                    .last()
+                    .unwrap_or(rest)
+                    .trim_start_matches('<')
+                    .split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
+                    .find(|s| !s.is_empty());
+                if let Some(name) = target {
+                    scope = Some((name.to_string(), depth));
+                }
+            }
+        }
+        if let Some((sym, kind)) = detect_declaration(ext, line) {
+            let qualified = match (&scope, kind) {
+                (Some((owner, scope_depth)), "function") if depth > *scope_depth => {
+                    format!("{owner}::{sym}")
+                }
+                _ => sym.clone(),
+            };
+            if kind == "class" && matches!(ext, "ts" | "tsx" | "js" | "jsx" | "java" | "kt" | "cs" | "php" | "swift") {
+                scope = Some((sym, depth));
+            }
+            out.push((idx, qualified, kind));
+        }
+        for ch in line.chars() {
+            if ch == '{' {
+                depth += 1;
+            } else if ch == '}' {
+                depth = (depth - 1).max(0);
+                if let Some((_, scope_depth)) = &scope {
+                    if depth <= *scope_depth {
+                        scope = None;
+                    }
+                }
+            }
+        }
     }
     out
 }
@@ -1336,7 +1428,7 @@ fn write_atomic_bytes(dest: &Path, bytes: &[u8]) -> Result<(), String> {
 }
 
 pub async fn run_index_rebuild(workspace: &Path) -> Result<String, String> {
-    use crate::index_search::{embed_texts, load_vector_index, resolve_embedding_endpoint};
+    use crate::index_search::{load_vector_index, resolve_embedding_endpoint};
 
     let ep = resolve_embedding_endpoint()?;
     let current_identity = format!("{}|{}", ep.base_url.trim_end_matches('/'), ep.model);
@@ -1353,10 +1445,7 @@ pub async fn run_index_rebuild(workspace: &Path) -> Result<String, String> {
         .filter(|&d| d > 0);
     let identity_matches = prev_manifest.as_ref().is_some_and(|pm| {
         pm.embedding_model_id == ep.model
-            && pm
-                .embedding_identity
-                .as_deref()
-                .is_none_or(|id| id == current_identity)
+            && pm.embedding_identity.as_deref() == Some(current_identity.as_str())
     });
     let mut cached_by_file: HashMap<String, Vec<crate::index_search::VectorChunk>> = HashMap::new();
     if identity_matches {
@@ -1375,9 +1464,72 @@ pub async fn run_index_rebuild(workspace: &Path) -> Result<String, String> {
         }
     }
 
+    const BATCH: usize = 32;
     let mut all_chunks: Vec<crate::index_search::VectorChunk> = Vec::new();
-    let mut pending_embed: Vec<RawChunk> = Vec::new();
+    let mut batch: Vec<RawChunk> = Vec::with_capacity(BATCH);
     let mut manifest_files: HashMap<String, serde_json::Value> = HashMap::new();
+    let mut expected_batch_dim: Option<usize> = None;
+
+    async fn flush_batch(
+        ep: &crate::index_search::EmbeddingEndpoint,
+        batch: &mut Vec<RawChunk>,
+        all_chunks: &mut Vec<crate::index_search::VectorChunk>,
+        expected_batch_dim: &mut Option<usize>,
+    ) -> Result<(), String> {
+        if batch.is_empty() {
+            return Ok(());
+        }
+        let inputs: Vec<String> = batch
+            .iter()
+            .map(|c| {
+                // Scrub secret-like tokens before transmitting text to any embedding endpoint.
+                let scrubbed = crate::security::scrub_secrets_in_text(&c.chunk_text);
+                format!("{}\n{scrubbed}", c.file_path)
+            })
+            .collect();
+        let vectors = crate::index_search::embed_texts(ep, &inputs).await?;
+        if vectors.len() != batch.len() {
+            return Err(format!(
+                "embedding server returned {} vector(s) for {} chunk(s)",
+                vectors.len(),
+                batch.len()
+            ));
+        }
+        for (raw, emb) in batch.drain(..).zip(vectors) {
+            if emb.is_empty() {
+                return Err(format!(
+                    "embedding validation failed: chunk {}:{}-{} returned an empty vector",
+                    raw.file_path, raw.start_line, raw.end_line
+                ));
+            }
+            if let Some(dim) = *expected_batch_dim {
+                if emb.len() != dim {
+                    return Err(format!(
+                        "embedding validation failed: chunk ({}:{}-{}) has dimension {}, expected {dim}",
+                        raw.file_path, raw.start_line, raw.end_line, emb.len()
+                    ));
+                }
+            } else {
+                *expected_batch_dim = Some(emb.len());
+            }
+            if let Some(bad_pos) = emb.iter().position(|v| !v.is_finite()) {
+                return Err(format!(
+                    "embedding validation failed: chunk ({}:{}-{}) contains non-finite value at index {bad_pos}",
+                    raw.file_path, raw.start_line, raw.end_line
+                ));
+            }
+            all_chunks.push(crate::index_search::VectorChunk {
+                file_path: raw.file_path,
+                chunk_text: raw.chunk_text,
+                start_line: raw.start_line,
+                end_line: raw.end_line,
+                symbol_name: raw.symbol_name,
+                chunk_type: raw.chunk_type,
+                embedding: emb,
+            });
+        }
+        Ok(())
+    }
 
     let mut rel_paths: Vec<String> = scanned.keys().cloned().collect();
     rel_paths.sort();
@@ -1412,12 +1564,19 @@ pub async fn run_index_rebuild(workspace: &Path) -> Result<String, String> {
         }
 
         let abs = workspace.join(rel);
-        let Ok(text) = fs::read_to_string(&abs) else {
+        let Ok(raw_text) = fs::read_to_string(&abs) else {
             continue;
         };
+        // Redact secret-looking values before chunking, embedding, or persisting.
+        let text = crate::security::scrub_secrets_unbounded(&raw_text);
         let chunks = chunk_file_lines(rel, &text);
         let c_count = chunks.len() as u64;
-        pending_embed.extend(chunks);
+        for ch in chunks {
+            batch.push(ch);
+            if batch.len() >= BATCH {
+                flush_batch(&ep, &mut batch, &mut all_chunks, &mut expected_batch_dim).await?;
+            }
+        }
         manifest_files.insert(
             rel.clone(),
             serde_json::json!({
@@ -1428,33 +1587,8 @@ pub async fn run_index_rebuild(workspace: &Path) -> Result<String, String> {
         );
         embedded_files += 1;
     }
-
-    const BATCH: usize = 32;
-    for batch in pending_embed.chunks(BATCH) {
-        let inputs: Vec<String> = batch
-            .iter()
-            .map(|c| format!("{}\n{}", c.file_path, c.chunk_text))
-            .collect();
-        let vectors = embed_texts(&ep, &inputs).await?;
-        if vectors.len() != batch.len() {
-            return Err(format!(
-                "embedding server returned {} vector(s) for {} chunk(s)",
-                vectors.len(),
-                batch.len()
-            ));
-        }
-        for (raw, emb) in batch.iter().zip(vectors) {
-            all_chunks.push(crate::index_search::VectorChunk {
-                file_path: raw.file_path.clone(),
-                chunk_text: raw.chunk_text.clone(),
-                start_line: raw.start_line,
-                end_line: raw.end_line,
-                symbol_name: raw.symbol_name.clone(),
-                chunk_type: raw.chunk_type.clone(),
-                embedding: emb,
-            });
-        }
-    }
+    drop(cached_by_file);
+    flush_batch(&ep, &mut batch, &mut all_chunks, &mut expected_batch_dim).await?;
 
     let dim = validate_chunk_embeddings(&all_chunks)?;
     if dim > 0 {
@@ -1514,14 +1648,15 @@ pub async fn run_index_rebuild(workspace: &Path) -> Result<String, String> {
     let manifest_bytes = serde_json::to_vec_pretty(&manifest).map_err(|e| e.to_string())?;
     write_atomic_bytes(&manifest_sidecar_path(&index_path), &manifest_bytes)?;
 
+    let chunk_count = all_chunks.len();
     let fts_entries: Vec<crate::index_fts::FtsChunkEntry> = all_chunks
-        .iter()
+        .into_iter()
         .map(|c| crate::index_fts::FtsChunkEntry {
-            path: c.file_path.clone(),
+            path: c.file_path,
             start_line: c.start_line,
             end_line: c.end_line,
-            symbol: c.symbol_name.clone().unwrap_or_default(),
-            content: c.chunk_text.clone(),
+            symbol: c.symbol_name.unwrap_or_default(),
+            content: c.chunk_text,
         })
         .collect();
     let fts_path = crate::index_fts::fts_db_path(&index_path);
@@ -1536,7 +1671,7 @@ pub async fn run_index_rebuild(workspace: &Path) -> Result<String, String> {
         rel_paths.len(),
         embedded_files,
         reused_files,
-        all_chunks.len(),
+        chunk_count,
         dim,
         index_path.display()
     ))
@@ -2057,6 +2192,70 @@ mod tests {
             detect_declaration("cpp", "class Router {"),
             Some(("Router".into(), "class"))
         );
+    }
+
+    #[test]
+    fn is_secret_filename_excludes_credentials_and_keys() {
+        assert!(is_secret_filename(Path::new(".env")));
+        assert!(is_secret_filename(Path::new(".env.production")));
+        assert!(is_secret_filename(Path::new("certs/server.pem")));
+        assert!(is_secret_filename(Path::new("keys/id_ed25519")));
+        assert!(is_secret_filename(Path::new("config/secrets.yaml")));
+        assert!(is_secret_filename(Path::new("credentials.json")));
+        assert!(!is_secret_filename(Path::new("src/auth.rs")));
+    }
+
+    #[test]
+    fn extract_declarations_qualifies_impl_and_class_methods() {
+        let rs = "pub struct Auth {}\nimpl Auth {\n    pub fn verify(&self) {}\n}\n";
+        let decls = extract_declarations("rs", rs);
+        assert!(decls.iter().any(|(_, sym, kind)| sym == "Auth" && *kind == "class"));
+        assert!(decls
+            .iter()
+            .any(|(_, sym, kind)| sym == "Auth::verify" && *kind == "function"));
+    }
+
+    #[test]
+    fn check_manifest_freshness_rejects_missing_embedding_identity() {
+        let manifest = IndexManifest {
+            version: INDEX_MANIFEST_VERSION,
+            embedding_model_id: "nomic-embed-text".to_string(),
+            embedding_identity: None,
+            embedding_dimension: Some(4),
+            ignore_fingerprint: "fp".to_string(),
+            chunk_count: 1,
+            files: HashMap::new(),
+            created_at: "2026-01-01T00:00:00Z".to_string(),
+        };
+        let res = check_manifest_freshness(
+            &manifest,
+            "nomic-embed-text",
+            Some("http://localhost:11434/v1|nomic-embed-text"),
+            "fp",
+            &HashMap::new(),
+        );
+        assert!(!res.fresh);
+        assert!(res.reason.contains("missing embedding endpoint identity"));
+    }
+
+    #[test]
+    fn scan_workspace_files_respects_policy_deny_rules() {
+        let ws = tempfile_unique("champ-index-policy");
+        let _ = fs::remove_dir_all(&ws);
+        fs::create_dir_all(ws.join(".champ")).unwrap();
+        fs::create_dir_all(ws.join("secrets")).unwrap();
+        fs::write(ws.join("src_ok.rs"), "pub fn ok() {}\n").unwrap();
+        fs::write(ws.join("secrets/creds.yaml"), "token: supersecret\n").unwrap();
+        fs::write(
+            ws.join(".champ/policy.json"),
+            r#"{"rules":[{"scope":"project","kind":"path","target":"secrets/**","decision":"DENY"}]}"#,
+        )
+        .unwrap();
+
+        let scanned = scan_workspace_files(&ws, &[]).unwrap();
+        assert!(scanned.contains_key("src_ok.rs"));
+        assert!(!scanned.contains_key("secrets/creds.yaml"));
+        let _ = fs::remove_dir_all(&ws);
     }
 
     fn tempfile_unique(prefix: &str) -> PathBuf {

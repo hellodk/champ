@@ -1000,7 +1000,7 @@ async fn issue_433_team_flags_default_worktree_dirty_check_and_teardown_failure(
 
     std::env::set_var("CHAMP_HOME", &home);
     std::env::set_var("CHAMP_BASE_URL", format!("http://{addr}"));
-    std::env::set_var("CHAMP_MODEL", "team-model");
+    std::env::set_var("CHAMP_MODEL", "qwen2.5-coder:14b");
     std::env::set_var("CHAMP_TRUST_WORKSPACE", "1");
 
     // Team with 2 parallel mutators (agent-a, agent-b) and 1 downstream dependent (agent-c) + planning agent (todo_write only)
@@ -1291,7 +1291,7 @@ async fn issue_433_non_git_serializes_mutators_and_enforces_live_owns_plus_subag
 
     std::env::set_var("CHAMP_HOME", &home);
     std::env::set_var("CHAMP_BASE_URL", format!("http://{addr}"));
-    std::env::set_var("CHAMP_MODEL", "team-model");
+    std::env::set_var("CHAMP_MODEL", "qwen2.5-coder:14b");
     std::env::set_var("CHAMP_TRUST_WORKSPACE", "1");
 
     fs::write(

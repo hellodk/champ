@@ -3,7 +3,7 @@
 use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use serde::Deserialize;
 use serde_json::Value;
@@ -53,17 +53,18 @@ struct VectorChunkMeta {
 pub(crate) struct LoadedVectorIndex {
     pub(crate) embedding_model_id: Option<String>,
     pub(crate) chunks: Vec<VectorChunk>,
+    pub(crate) norms: Vec<f32>,
 }
 
 type VectorIndexCacheKey = (PathBuf, u64, u128);
 
-fn vector_index_cache() -> &'static Mutex<HashMap<VectorIndexCacheKey, LoadedVectorIndex>> {
-    static CACHE: OnceLock<Mutex<HashMap<VectorIndexCacheKey, LoadedVectorIndex>>> =
+fn vector_index_cache() -> &'static Mutex<HashMap<VectorIndexCacheKey, Arc<LoadedVectorIndex>>> {
+    static CACHE: OnceLock<Mutex<HashMap<VectorIndexCacheKey, Arc<LoadedVectorIndex>>>> =
         OnceLock::new();
     CACHE.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
-fn load_vector_index_with_meta_cached(path: &Path) -> Result<LoadedVectorIndex, String> {
+fn load_vector_index_with_meta_cached(path: &Path) -> Result<Arc<LoadedVectorIndex>, String> {
     let meta = fs::metadata(path).map_err(|e| format!("stat index: {e}"))?;
     let size = meta.len();
     let mtime_ns = meta
@@ -75,35 +76,44 @@ fn load_vector_index_with_meta_cached(path: &Path) -> Result<LoadedVectorIndex, 
     let key = (path.to_path_buf(), size, mtime_ns);
     if let Ok(cache) = vector_index_cache().lock() {
         if let Some(hit) = cache.get(&key) {
-            return Ok(hit.clone());
+            return Ok(Arc::clone(hit));
         }
     }
-    let loaded = load_vector_index_with_meta(path)?;
+    let loaded = Arc::new(load_vector_index_with_meta(path)?);
     if let Ok(mut cache) = vector_index_cache().lock() {
         cache.retain(|(p, _, _), _| p != path);
-        cache.insert(key, loaded.clone());
+        cache.insert(key, Arc::clone(&loaded));
     }
     Ok(loaded)
 }
 
 fn detect_index_staleness(workspace: &Path, manifest: &IndexManifest) -> Option<String> {
-    let mut changed = 0usize;
+    const MAX_HASH_BYTES: u64 = 512 * 1024;
+    let mut resized = 0usize;
+    let mut modified = 0usize;
     let mut missing = 0usize;
     for (rel, state) in &manifest.files {
-        match fs::metadata(workspace.join(rel)) {
+        let abs = workspace.join(rel);
+        match fs::metadata(&abs) {
             Ok(meta) => {
                 if meta.len() != state.size {
-                    changed += 1;
+                    resized += 1;
+                } else if meta.len() <= MAX_HASH_BYTES && !state.sha256.is_empty() {
+                    if let Ok(bytes) = fs::read(&abs) {
+                        if crate::index_cmd::sha256_hex(&bytes) != state.sha256 {
+                            modified += 1;
+                        }
+                    }
                 }
             }
             Err(_) => missing += 1,
         }
     }
-    if changed == 0 && missing == 0 {
+    if resized == 0 && modified == 0 && missing == 0 {
         None
     } else {
         Some(format!(
-            "Note: index may be stale ({changed} resized, {missing} missing file(s)); run `champ index --rebuild` for fresh results.\n"
+            "Note: index may be stale ({resized} resized, {modified} modified, {missing} missing file(s)); run `champ index --rebuild` for fresh results.\n"
         ))
     }
 }
@@ -130,19 +140,24 @@ pub(crate) fn load_vector_index_with_meta(path: &Path) -> Result<LoadedVectorInd
         return Err("index file truncated".into());
     }
     let mut out = Vec::with_capacity(meta.chunks.len());
+    let mut norms = Vec::with_capacity(meta.chunks.len());
     for (i, c) in meta.chunks.into_iter().enumerate() {
         let offset = emb_start + i * dim * 4;
         let bytes = &raw[offset..offset + dim * 4];
         let mut embedding = Vec::with_capacity(dim);
+        let mut norm_sq = 0f32;
         for j in 0..dim {
             let start = j * 4;
-            embedding.push(f32::from_le_bytes([
+            let v = f32::from_le_bytes([
                 bytes[start],
                 bytes[start + 1],
                 bytes[start + 2],
                 bytes[start + 3],
-            ]));
+            ]);
+            norm_sq += v * v;
+            embedding.push(v);
         }
+        norms.push(norm_sq.sqrt());
         out.push(VectorChunk {
             file_path: c.file_path,
             chunk_text: c.chunk_text,
@@ -156,9 +171,23 @@ pub(crate) fn load_vector_index_with_meta(path: &Path) -> Result<LoadedVectorInd
     Ok(LoadedVectorIndex {
         embedding_model_id: meta.embedding_model_id,
         chunks: out,
+        norms,
     })
 }
 
+fn vector_norm(v: &[f32]) -> f32 {
+    v.iter().map(|x| x * x).sum::<f32>().sqrt()
+}
+
+fn cosine_with_norms(a: &[f32], na: f32, b: &[f32], nb: f32) -> f32 {
+    if a.len() != b.len() || a.is_empty() || na == 0.0 || nb == 0.0 {
+        return 0.0;
+    }
+    let dot: f32 = a.iter().zip(b.iter()).map(|(x, y)| x * y).sum();
+    dot / (na * nb)
+}
+
+#[cfg(test)]
 fn cosine_similarity(a: &[f32], b: &[f32]) -> f32 {
     if a.len() != b.len() || a.is_empty() {
         return 0.0;
@@ -491,6 +520,48 @@ fn fuse_rrf_hits(
     fused
 }
 
+/// Lightweight deterministic multi-signal reranker applied after RRF fusion.
+/// Rewards exact symbol/path hits, multi-term coverage, and dual-channel agreement.
+fn rerank_fused_hits(hits: &mut [FusedHit], q_terms: &[String]) {
+    if q_terms.is_empty() || hits.len() <= 1 {
+        return;
+    }
+    for h in hits.iter_mut() {
+        let path_l = h.path.to_ascii_lowercase();
+        let sym_l = h.symbol.as_deref().unwrap_or("").to_ascii_lowercase();
+        let text_l = h.text.to_ascii_lowercase();
+        let mut bonus = 0.0f32;
+        let mut covered = 0usize;
+        for t in q_terms {
+            if !sym_l.is_empty() && sym_l == *t {
+                bonus += 0.025;
+            } else if !sym_l.is_empty() && sym_l.contains(t.as_str()) {
+                bonus += 0.012;
+            }
+            if path_l.contains(t.as_str()) {
+                bonus += 0.008;
+            }
+            if sym_l.contains(t.as_str()) || path_l.contains(t.as_str()) || text_l.contains(t.as_str())
+            {
+                covered += 1;
+            }
+        }
+        let coverage = covered as f32 / q_terms.len() as f32;
+        bonus += coverage * 0.01;
+        if h.sources.len() > 1 {
+            bonus += 0.015;
+        }
+        h.rrf_score += bonus;
+    }
+    hits.sort_by(|a, b| {
+        b.rrf_score
+            .partial_cmp(&a.rrf_score)
+            .unwrap_or(std::cmp::Ordering::Equal)
+            .then_with(|| a.path.cmp(&b.path))
+            .then_with(|| a.start.cmp(&b.start))
+    });
+}
+
 pub async fn codebase_search(
     workspace: &Path,
     query: &str,
@@ -546,7 +617,7 @@ where
                 let identity_ok = manifest
                     .as_ref()
                     .and_then(|m| m.embedding_identity.as_deref())
-                    .is_none_or(|id| id == current_identity);
+                    == Some(current_identity.as_str());
                 if model_ok && identity_ok {
                     if let Ok(query_emb) = embed_query(query).await {
                         let expected_dim = loaded
@@ -556,11 +627,17 @@ where
                             .unwrap_or(0);
                         if expected_dim > 0 && query_emb.len() == expected_dim {
                             semantic_used = true;
-                            for c in loaded.chunks {
+                            let q_norm = vector_norm(&query_emb);
+                            for (idx, c) in loaded.chunks.iter().enumerate() {
                                 if !allow_path(&c.file_path) {
                                     continue;
                                 }
-                                let sim = cosine_similarity(&query_emb, &c.embedding);
+                                let c_norm = loaded
+                                    .norms
+                                    .get(idx)
+                                    .copied()
+                                    .unwrap_or_else(|| vector_norm(&c.embedding));
+                                let sim = cosine_with_norms(&query_emb, q_norm, &c.embedding, c_norm);
                                 let sym_lower =
                                     c.symbol_name.as_deref().unwrap_or("").to_ascii_lowercase();
                                 let path_lower = c.file_path.to_ascii_lowercase();
@@ -577,11 +654,11 @@ where
                                     0.0
                                 };
                                 semantic_hits.push((
-                                    c.file_path,
+                                    c.file_path.clone(),
                                     c.start_line,
                                     c.end_line,
-                                    c.symbol_name,
-                                    c.chunk_text,
+                                    c.symbol_name.clone(),
+                                    c.chunk_text.clone(),
                                     sim + sym_boost + path_boost,
                                     sim,
                                     sym_boost,
@@ -637,7 +714,9 @@ where
         return Ok(lines.join("\n"));
     }
 
-    let fused = fuse_rrf_hits(semantic_hits, kw, top_k);
+    let mut fused = fuse_rrf_hits(semantic_hits, kw, candidate_k);
+    rerank_fused_hits(&mut fused, &q_terms);
+    fused.truncate(top_k);
     for (idx, h) in fused.into_iter().enumerate() {
         let n = idx + 1;
         let sym_note = h
@@ -980,5 +1059,163 @@ mod tests {
         assert_eq!(fused[0].path, "src/auth.rs");
         assert!(fused[0].sources.contains(&"semantic"));
         assert!(fused[0].sources.contains(&"keyword"));
+    }
+
+    #[test]
+    fn rerank_fused_hits_boosts_exact_symbol_and_coverage() {
+        let mut hits = vec![
+            FusedHit {
+                path: "src/misc.rs".into(),
+                start: 1,
+                end: 10,
+                symbol: Some("other".into()),
+                text: "unrelated".into(),
+                rrf_score: 0.016,
+                semantic_detail: None,
+                keyword_score: Some(0.5),
+                sources: vec!["keyword"],
+            },
+            FusedHit {
+                path: "src/auth.rs".into(),
+                start: 1,
+                end: 10,
+                symbol: Some("verify_token".into()),
+                text: "pub fn verify_token()".into(),
+                rrf_score: 0.015,
+                semantic_detail: None,
+                keyword_score: Some(0.5),
+                sources: vec!["semantic", "keyword"],
+            },
+        ];
+        rerank_fused_hits(&mut hits, &["verify_token".into()]);
+        assert_eq!(hits[0].path, "src/auth.rs");
+    }
+
+    #[test]
+    fn retrieval_benchmark_recall_at_3_and_mrr() {
+        let dir =
+            std::env::temp_dir().join(format!("champ-retrieval-bench-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("src")).unwrap();
+        fs::create_dir_all(dir.join("infra")).unwrap();
+
+        let files: &[(&str, &str)] = &[
+            (
+                "src/auth.rs",
+                "pub fn verifySessionToken(token: &str) -> bool { check_hmac_signature(token) }\n",
+            ),
+            (
+                "src/billing.rs",
+                "pub fn calculate_invoice_proration(days: u32, monthly_cents: u64) -> u64 { monthly_cents * days as u64 / 30 }\n",
+            ),
+            (
+                "src/retry.rs",
+                "pub fn exponential_backoff_delay_ms(attempt: u32) -> u64 { 100u64.saturating_mul(1 << attempt.min(6)) }\n",
+            ),
+            (
+                "src/audit.rs",
+                "pub fn write_audit_event(actor: &str, action: &str) { append_jsonl_record(actor, action); }\n",
+            ),
+            (
+                "src/compaction.rs",
+                "pub fn shrink_oversized_tool_outputs(target_tokens: usize) { slice_preserving_tail(target_tokens); }\n",
+            ),
+            (
+                "src/rate_limit.rs",
+                "pub struct TokenBucketLimiter { capacity: u32, refill_per_sec: u32 }\n",
+            ),
+            (
+                "infra/main.tf",
+                "resource \"aws_s3_bucket\" \"artifact_archive\" { bucket = \"champ-artifacts\" }\n",
+            ),
+            (
+                "infra/Dockerfile",
+                "FROM rust:1.85-slim AS builder\nRUN cargo build --release --locked\n",
+            ),
+            (
+                "src/config.rs",
+                "pub fn load_workspace_settings(path: &str) -> Result<(), String> { parse_yaml_config(path) }\n",
+            ),
+            (
+                "src/noise.md",
+                "General architecture notes about services, tokens, buckets, retries, and configuration.\n",
+            ),
+        ];
+        for (rel, body) in files {
+            fs::write(dir.join(rel), body).unwrap();
+        }
+
+        let cases: &[(&str, &str)] = &[
+            ("verifySessionToken", "src/auth.rs"),
+            ("hmac signature check", "src/auth.rs"),
+            ("invoice proration calculation", "src/billing.rs"),
+            ("exponential backoff delay", "src/retry.rs"),
+            ("append_jsonl_record audit event", "src/audit.rs"),
+            ("shrink_oversized_tool_outputs", "src/compaction.rs"),
+            ("TokenBucketLimiter refill", "src/rate_limit.rs"),
+            ("aws_s3_bucket artifact_archive", "infra/main.tf"),
+            ("cargo build release locked", "infra/Dockerfile"),
+            ("parse_yaml_config workspace settings", "src/config.rs"),
+        ];
+
+        let mut hits_at_3 = 0usize;
+        let mut reciprocal_rank_sum = 0.0f32;
+        for (query, expected_path) in cases {
+            let hits = keyword_hits(&dir, query, 5);
+            if let Some(pos) = hits.iter().position(|h| h.0 == *expected_path) {
+                if pos < 3 {
+                    hits_at_3 += 1;
+                }
+                reciprocal_rank_sum += 1.0 / ((pos + 1) as f32);
+            }
+        }
+        let recall_at_3 = hits_at_3 as f32 / cases.len() as f32;
+        let mrr = reciprocal_rank_sum / cases.len() as f32;
+        let _ = fs::remove_dir_all(&dir);
+
+        assert!(
+            recall_at_3 >= 0.9,
+            "expected recall@3 >= 0.9, got {recall_at_3:.2}"
+        );
+        assert!(mrr >= 0.8, "expected MRR >= 0.8, got {mrr:.2}");
+    }
+
+    #[test]
+    fn detect_index_staleness_catches_same_size_content_edit() {
+        let dir =
+            std::env::temp_dir().join(format!("champ-stale-hash-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let rel = "flag.rs";
+        let orig = "pub const ENABLED: bool = true; \n";
+        let edited = "pub const ENABLED: bool = false;\n";
+        assert_eq!(orig.len(), edited.len());
+        fs::write(dir.join(rel), orig).unwrap();
+
+        let mut files = HashMap::new();
+        files.insert(
+            rel.to_string(),
+            crate::index_cmd::IndexFileState {
+                sha256: crate::index_cmd::sha256_hex(orig.as_bytes()),
+                size: orig.len() as u64,
+                chunks: 1,
+            },
+        );
+        let manifest = IndexManifest {
+            version: crate::index_cmd::INDEX_MANIFEST_VERSION,
+            embedding_model_id: "m".into(),
+            embedding_identity: Some("http://localhost|m".into()),
+            embedding_dimension: Some(4),
+            ignore_fingerprint: "fp".into(),
+            chunk_count: 1,
+            files,
+            created_at: "2026-01-01T00:00:00Z".into(),
+        };
+
+        assert!(detect_index_staleness(&dir, &manifest).is_none());
+        fs::write(dir.join(rel), edited).unwrap();
+        let note = detect_index_staleness(&dir, &manifest).expect("should detect same-size edit");
+        assert!(note.contains("1 modified"), "unexpected note: {note}");
+        let _ = fs::remove_dir_all(&dir);
     }
 }

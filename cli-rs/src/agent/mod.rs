@@ -299,6 +299,14 @@ impl AgentRuntimeContext {
                 "\nMode: read-only. Do not call run_terminal_cmd or write/edit tools; use repo_map, repo_inventory, file_search, grep_search, codebase_search, and read_file(start_line/end_line) / read_files.",
             );
         }
+        if let Ok(repo_map) =
+            tools::build_repo_map(workspace, ".", 60, 1_500, &[], read_only, auto_approve)
+        {
+            if !repo_map.starts_with("No indexed symbol declarations found") {
+                sys_prompt.push_str("\n\n[Workspace repository map]\n");
+                sys_prompt.push_str(repo_map.trim());
+            }
+        }
         let messages = vec![json!({
             "role": "system",
             "content": sys_prompt
@@ -645,7 +653,6 @@ impl AgentRuntimeContext {
         let mut specs = tools::tool_specs(self.read_only, Some(&self.mcp));
         let has_jira = integrations::is_jira_configured();
         let has_confluence = integrations::is_confluence_configured();
-        let has_arch_doc = self.workspace.join("docs/ARCHITECTURE.md").is_file();
         specs.retain(|t| {
             let name = t
                 .get("function")
@@ -655,7 +662,6 @@ impl AgentRuntimeContext {
             match name {
                 "jira_search" => has_jira,
                 "confluence_search" => has_confluence,
-                "architecture_overview" => has_arch_doc,
                 _ => true,
             }
         });
@@ -3841,7 +3847,7 @@ while True:
         assert!(names.contains(&"read_files".to_string()));
         assert!(names.contains(&"codebase_search".to_string()));
         assert!(!names.contains(&"lsp_diagnostics".to_string()));
-        assert!(!names.contains(&"architecture_overview".to_string()));
+        assert!(names.contains(&"architecture_overview".to_string()));
         ctx.shutdown().await;
 
         // Adding a Rust source file makes LSP tools applicable.

@@ -130,13 +130,27 @@ async function main() {
   }
   await Promise.all(stage1);
 
-  await runCommand("Rust CLI Tests", "cargo", [
-    "test",
-    "--manifest-path",
-    "cli-rs/Cargo.toml",
-    "--",
-    "--test-threads=1",
-  ]);
+  try {
+    await runCommand("Rust CLI Tests", "cargo", [
+      "test",
+      "--manifest-path",
+      "cli-rs/Cargo.toml",
+      "--",
+      "--test-threads=1",
+    ]);
+  } finally {
+    if (process.env.CHAMP_SKIP_RUST_CLEAN !== "1") {
+      try {
+        await runCommand("Clean Rust Artifacts", "bash", [
+          "scripts/clean-rust-artifacts.sh",
+        ]);
+      } catch (err) {
+        console.warn(
+          `[local-ci] warning: Rust artifact cleanup failed: ${err instanceof Error ? err.message : String(err)}`,
+        );
+      }
+    }
+  }
 
   // Stage 2: Run Unit, Integration, and E2E suites
   await runCommand("Unit Tests", "npx", vitestArgs("vitest.config.ts", extraExcludes));
