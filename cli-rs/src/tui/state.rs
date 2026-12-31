@@ -3065,7 +3065,11 @@ impl TuiState {
                 if !cancelled {
                     self.pending_bell = Some(super::bell::BellCue::MutedWoodError);
                 }
-                if !ok && !cancelled {
+                let is_truncation = self
+                    .attention_reason
+                    .as_deref()
+                    .is_some_and(|r| r.contains("finish_reason: length") || r.contains("finish_reason: max_tokens"));
+                if !ok && !cancelled && !is_truncation {
                     self.doctor_dot = "down".into();
                     self.health_latency_ms = None;
                     if !self.active_endpoint_id.is_empty() {

@@ -667,6 +667,43 @@ fn export_transcript_writes_redacted_markdown_and_json_files() {
 }
 
 #[test]
+fn truncation_finish_reason_length_does_not_mark_endpoint_down() {
+    use champ_cli_rs::tui::state::WorkerEvent;
+
+    let ws = temp_ws("truncation-keeps-healthy-dot");
+    let mut st = build_state(&ws, TuiTheme::Light);
+    st.doctor_dot = "healthy".into();
+
+    st.apply_worker_event(WorkerEvent::TurnFinished {
+        ok: false,
+        cancelled: false,
+        message: "LLM response truncated before completion (finish_reason: length)".into(),
+        provider: "openai-compatible".into(),
+        model: "qwen-9b".into(),
+        context_window: 32_768,
+        tokens_est: 5_827,
+        mode_label: "supervised".into(),
+        route_label: "coding".into(),
+    });
+    assert_eq!(st.doctor_dot, "healthy");
+
+    st.apply_worker_event(WorkerEvent::TurnFinished {
+        ok: false,
+        cancelled: false,
+        message: "error sending request for url (http://127.0.0.1:11434/v1/chat/completions)".into(),
+        provider: "openai-compatible".into(),
+        model: "qwen-9b".into(),
+        context_window: 32_768,
+        tokens_est: 5_827,
+        mode_label: "supervised".into(),
+        route_label: "coding".into(),
+    });
+    assert_eq!(st.doctor_dot, "down");
+
+    let _ = std::fs::remove_dir_all(&ws);
+}
+
+#[test]
 fn job_tray_shows_elapsed_no_timeout_and_stuck_attention_strip() {
     let _env_guard = champ_cli_rs::security::TEST_ENV_LOCK
         .lock()

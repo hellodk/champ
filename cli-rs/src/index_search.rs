@@ -577,7 +577,9 @@ pub fn resolve_embedding_endpoint() -> Result<EmbeddingEndpoint, String> {
                 })
         })
         .filter(|s| !s.is_empty())
-        .ok_or_else(|| "no embedding model configured".to_string())?;
+        .ok_or_else(|| {
+            "no embedding model configured (run `champ provider list`, then `champ model assign embedding <endpoint-id>/<model>` or set indexing.embeddingModel in ~/.champ/config.yaml)".to_string()
+        })?;
 
     let endpoints = reg
         .get("endpoints")
