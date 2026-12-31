@@ -1587,6 +1587,7 @@ pub async fn run_index_rebuild(workspace: &Path) -> Result<String, String> {
         );
         embedded_files += 1;
     }
+    drop(cached_by_file);
     flush_batch(&ep, &mut batch, &mut all_chunks, &mut expected_batch_dim).await?;
 
     let dim = validate_chunk_embeddings(&all_chunks)?;
@@ -1647,14 +1648,15 @@ pub async fn run_index_rebuild(workspace: &Path) -> Result<String, String> {
     let manifest_bytes = serde_json::to_vec_pretty(&manifest).map_err(|e| e.to_string())?;
     write_atomic_bytes(&manifest_sidecar_path(&index_path), &manifest_bytes)?;
 
+    let chunk_count = all_chunks.len();
     let fts_entries: Vec<crate::index_fts::FtsChunkEntry> = all_chunks
-        .iter()
+        .into_iter()
         .map(|c| crate::index_fts::FtsChunkEntry {
-            path: c.file_path.clone(),
+            path: c.file_path,
             start_line: c.start_line,
             end_line: c.end_line,
-            symbol: c.symbol_name.clone().unwrap_or_default(),
-            content: c.chunk_text.clone(),
+            symbol: c.symbol_name.unwrap_or_default(),
+            content: c.chunk_text,
         })
         .collect();
     let fts_path = crate::index_fts::fts_db_path(&index_path);
@@ -1669,7 +1671,7 @@ pub async fn run_index_rebuild(workspace: &Path) -> Result<String, String> {
         rel_paths.len(),
         embedded_files,
         reused_files,
-        all_chunks.len(),
+        chunk_count,
         dim,
         index_path.display()
     ))

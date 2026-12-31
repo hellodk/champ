@@ -331,7 +331,7 @@ pub fn tool_specs(read_only: bool, mcp: Option<&crate::mcp_client::McpHub>) -> V
                 "required": ["query"]
             }),
         ),
-        tool("architecture_overview", "Load docs/ARCHITECTURE.md summary from the workspace", json!({
+        tool("architecture_overview", "Derive a code-based architecture overview (module layout, build manifests, symbol map, and optional docs/ARCHITECTURE.md)", json!({
             "type": "object",
             "properties": {},
         })),
@@ -1080,6 +1080,231 @@ pub async fn execute_inner(
     .await
 }
 
+pub(crate) fn build_repo_map(
+    workspace: &Path,
+    sub: &str,
+    max_files: usize,
+    max_chars: usize,
+    session_rules: &[crate::policy_cmd::PolicyRule],
+    headless: bool,
+    auto_approve: bool,
+) -> Result<String, String> {
+    let root = resolve_in_workspace(workspace, sub)?;
+    let layers = load_search_policy_layers(workspace, session_rules)?;
+    let mut entries: Vec<(String, Vec<(usize, String, &'static str)>)> = Vec::new();
+    let mut scanned_files = 0usize;
+
+    for entry in WalkDir::new(&root)
+        .sort_by_file_name()
+        .into_iter()
+        .filter_entry(|e| {
+            !should_skip_dir(e.path(), &root)
+                && (!e.file_type().is_dir()
+                    || e.path() == root.as_path()
+                    || entry_readable_under_policy(
+                        &layers,
+                        workspace,
+                        e.path(),
+                        true,
+                        headless,
+                        auto_approve,
+                    ))
+        })
+        .filter_map(|e| e.ok())
+    {
+        if !entry.file_type().is_file() {
+            continue;
+        }
+        if scanned_files >= max_files {
+            break;
+        }
+        let path = entry.path();
+        if !crate::index_cmd::is_indexable_text_file(path) {
+            continue;
+        }
+        if !entry_readable_under_policy(&layers, workspace, path, false, headless, auto_approve) {
+            continue;
+        }
+        let Ok(meta) = entry.metadata() else {
+            continue;
+        };
+        if meta.len() == 0 || meta.len() > 256 * 1024 {
+            continue;
+        }
+        let Ok(content) = fs::read_to_string(path) else {
+            continue;
+        };
+        scanned_files += 1;
+        let ext = path
+            .extension()
+            .and_then(|e| e.to_str())
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        let symbols = crate::index_cmd::extract_declarations(&ext, &content);
+        if !symbols.is_empty() {
+            let rel = path
+                .strip_prefix(workspace)
+                .map(|p| p.to_string_lossy().replace('\\', "/"))
+                .unwrap_or_else(|_| path.display().to_string());
+            entries.push((rel, symbols));
+        }
+    }
+
+    if entries.is_empty() {
+        return Ok(format!(
+            "No indexed symbol declarations found under '{sub}' (scanned {scanned_files} file(s)).\n"
+        ));
+    }
+    let mut dir_counts: std::collections::BTreeMap<String, usize> =
+        std::collections::BTreeMap::new();
+    for (rel, _) in &entries {
+        let top = match rel.split_once('/') {
+            Some((first, _)) => format!("{first}/"),
+            None => "(root)".to_string(),
+        };
+        *dir_counts.entry(top).or_insert(0) += 1;
+    }
+    let dir_summary = dir_counts
+        .iter()
+        .map(|(d, c)| format!("{d} ({c})"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let mut out = format!(
+        "Repository symbol map under '{sub}' ({} file(s) with declarations, {scanned_files} scanned):\nTop-level modules: {dir_summary}\n",
+        entries.len()
+    );
+    let mut truncated = false;
+    for (rel, symbols) in entries {
+        let mut block = format!("\n{rel}\n");
+        for (line_no, sym, kind) in symbols.into_iter().take(40) {
+            block.push_str(&format!("  L{line_no}: [{kind}] {sym}\n"));
+        }
+        if out.len() + block.len() > max_chars {
+            truncated = true;
+            break;
+        }
+        out.push_str(&block);
+    }
+    if truncated {
+        out.push_str(
+            "\n... [repo_map truncated to max_chars; pass a subdirectory `path` to inspect further]\n",
+        );
+    }
+    Ok(out)
+}
+
+fn build_architecture_overview(
+    workspace: &Path,
+    session_rules: &[crate::policy_cmd::PolicyRule],
+    headless: bool,
+    auto_approve: bool,
+) -> Result<String, String> {
+    let layers = load_search_policy_layers(workspace, session_rules)?;
+    let mut dir_counts: std::collections::BTreeMap<String, usize> =
+        std::collections::BTreeMap::new();
+    let mut manifests: Vec<String> = Vec::new();
+    let mut total_files = 0usize;
+
+    for entry in WalkDir::new(workspace)
+        .max_depth(3)
+        .sort_by_file_name()
+        .into_iter()
+        .filter_entry(|e| {
+            !should_skip_dir(e.path(), workspace)
+                && (!e.file_type().is_dir()
+                    || e.path() == workspace
+                    || entry_readable_under_policy(
+                        &layers,
+                        workspace,
+                        e.path(),
+                        true,
+                        headless,
+                        auto_approve,
+                    ))
+        })
+        .filter_map(|e| e.ok())
+    {
+        if !entry.file_type().is_file() {
+            continue;
+        }
+        if !entry_readable_under_policy(
+            &layers,
+            workspace,
+            entry.path(),
+            false,
+            headless,
+            auto_approve,
+        ) {
+            continue;
+        }
+        let Ok(rel_path) = entry.path().strip_prefix(workspace) else {
+            continue;
+        };
+        let rel = rel_path.to_string_lossy().replace('\\', "/");
+        total_files += 1;
+        let top = rel.split('/').next().unwrap_or(".").to_string();
+        if rel.contains('/') {
+            *dir_counts.entry(top).or_insert(0) += 1;
+        }
+        if let Some(name) = entry.file_name().to_str() {
+            let lower = name.to_ascii_lowercase();
+            let is_manifest = matches!(
+                lower.as_str(),
+                "cargo.toml"
+                    | "package.json"
+                    | "pyproject.toml"
+                    | "go.mod"
+                    | "makefile"
+                    | "dockerfile"
+                    | "containerfile"
+                    | "jenkinsfile"
+                    | "pom.xml"
+                    | "build.gradle"
+            ) || lower.ends_with(".tf");
+            if is_manifest && manifests.len() < 30 {
+                manifests.push(rel);
+            }
+        }
+    }
+
+    let mut out = format!(
+        "Code-derived architecture overview ({total_files} readable file(s) scanned up to depth 3):\n"
+    );
+    if !dir_counts.is_empty() {
+        out.push_str("\nTop-level modules/directories:\n");
+        for (dir, count) in dir_counts {
+            out.push_str(&format!("  {dir}/ ({count} file(s))\n"));
+        }
+    }
+    if !manifests.is_empty() {
+        out.push_str("\nDetected build/infra manifests:\n");
+        for m in manifests {
+            out.push_str(&format!("  {m}\n"));
+        }
+    }
+    if let Ok(symbol_map) =
+        build_repo_map(workspace, ".", 150, 4_000, session_rules, headless, auto_approve)
+    {
+        out.push('\n');
+        out.push_str(&symbol_map);
+    }
+    if let Ok(doc) = read_contained_text(workspace, "docs/ARCHITECTURE.md") {
+        let preview: String = doc.chars().take(4_000).collect();
+        out.push_str("\n--- Supplementary docs/ARCHITECTURE.md ---\n");
+        out.push_str(&preview);
+        if doc.chars().count() > 4_000 {
+            out.push_str("\n... [docs/ARCHITECTURE.md truncated at 4000 chars]");
+        }
+        out.push('\n');
+    }
+    if let Some(blurb) = crate::index_cmd::index_metadata_blurb(workspace) {
+        out.push('\n');
+        out.push_str(&blurb);
+        out.push('\n');
+    }
+    Ok(out)
+}
+
 fn load_search_policy_layers(
     workspace: &Path,
     session_rules: &[crate::policy_cmd::PolicyRule],
@@ -1701,113 +1926,15 @@ pub(super) async fn execute_inner_with_context(
                 .and_then(|v| v.as_u64())
                 .map(|n| (n as usize).clamp(1_000, 32_000))
                 .unwrap_or(12_000);
-            let root = resolve_in_workspace(workspace, &sub)?;
-            let layers = load_search_policy_layers(workspace, session_rules)?;
-            let mut entries: Vec<(String, Vec<(usize, String, &'static str)>)> = Vec::new();
-            let mut scanned_files = 0usize;
-
-            for entry in WalkDir::new(&root)
-                .sort_by_file_name()
-                .into_iter()
-                .filter_entry(|e| {
-                    !should_skip_dir(e.path(), &root)
-                        && (!e.file_type().is_dir()
-                            || e.path() == root.as_path()
-                            || entry_readable_under_policy(
-                                &layers,
-                                workspace,
-                                e.path(),
-                                true,
-                                headless,
-                                auto_approve,
-                            ))
-                })
-                .filter_map(|e| e.ok())
-            {
-                if !entry.file_type().is_file() {
-                    continue;
-                }
-                if scanned_files >= max_files {
-                    break;
-                }
-                let path = entry.path();
-                if !crate::index_cmd::is_indexable_text_file(path) {
-                    continue;
-                }
-                if !entry_readable_under_policy(
-                    &layers,
-                    workspace,
-                    path,
-                    false,
-                    headless,
-                    auto_approve,
-                ) {
-                    continue;
-                }
-                let Ok(meta) = entry.metadata() else {
-                    continue;
-                };
-                if meta.len() == 0 || meta.len() > 256 * 1024 {
-                    continue;
-                }
-                let Ok(content) = fs::read_to_string(path) else {
-                    continue;
-                };
-                scanned_files += 1;
-                let ext = path
-                    .extension()
-                    .and_then(|e| e.to_str())
-                    .unwrap_or("")
-                    .to_ascii_lowercase();
-                let symbols = crate::index_cmd::extract_declarations(&ext, &content);
-                if !symbols.is_empty() {
-                    let rel = path
-                        .strip_prefix(workspace)
-                        .map(|p| p.to_string_lossy().replace('\\', "/"))
-                        .unwrap_or_else(|_| path.display().to_string());
-                    entries.push((rel, symbols));
-                }
-            }
-
-            if entries.is_empty() {
-                return Ok(format!(
-                    "No indexed symbol declarations found under '{sub}' (scanned {scanned_files} file(s)).\n"
-                ));
-            }
-            let mut dir_counts: std::collections::BTreeMap<String, usize> =
-                std::collections::BTreeMap::new();
-            for (rel, _) in &entries {
-                let top = match rel.split_once('/') {
-                    Some((first, _)) => format!("{first}/"),
-                    None => "(root)".to_string(),
-                };
-                *dir_counts.entry(top).or_insert(0) += 1;
-            }
-            let dir_summary = dir_counts
-                .iter()
-                .map(|(d, c)| format!("{d} ({c})"))
-                .collect::<Vec<_>>()
-                .join(", ");
-            let mut out = format!(
-                "Repository symbol map under '{sub}' ({} file(s) with declarations, {scanned_files} scanned):\nTop-level modules: {dir_summary}\n",
-                entries.len()
-            );
-            let mut truncated = false;
-            for (rel, symbols) in entries {
-                let mut block = format!("\n{rel}\n");
-                for (line_no, sym, kind) in symbols.into_iter().take(40) {
-                    block.push_str(&format!("  L{line_no}: [{kind}] {sym}\n"));
-                }
-                if out.len() + block.len() > max_chars {
-                    truncated = true;
-                    break;
-                }
-                out.push_str(&block);
-            }
-            if truncated {
-                out.push_str("\n... [repo_map truncated to max_chars; pass a subdirectory `path` to inspect further]\n");
-            }
-            Ok(out)
+            build_repo_map(
+                workspace,
+                &sub,
+                max_files,
+                max_chars,
+                session_rules,
+                headless,
+                auto_approve,
+            )
         }
         "search_docs" => {
             let query = arg_str(args, "query")?.to_lowercase();
@@ -1831,16 +1958,7 @@ pub(super) async fn execute_inner_with_context(
             })
         }
         "architecture_overview" => {
-            let text = match read_contained_text(workspace, "docs/ARCHITECTURE.md") {
-                Ok(t) => t,
-                Err(_) => return Ok("docs/ARCHITECTURE.md not found in workspace\n".into()),
-            };
-            let mut preview: String = text.chars().take(12_000).collect();
-            if let Some(blurb) = crate::index_cmd::index_metadata_blurb(workspace) {
-                preview.push_str("\n\n");
-                preview.push_str(&blurb);
-            }
-            Ok(preview + "\n")
+            build_architecture_overview(workspace, session_rules, headless, auto_approve)
         }
         "jira_search" => {
             let jql = arg_str(args, "jql")?;
@@ -3244,6 +3362,36 @@ mod tests {
         assert!(out.contains("src/api.ts"));
         assert!(out.contains("[function] handleReq"));
         assert!(!out.contains("production.env"));
+        let _ = fs::remove_dir_all(&ws);
+    }
+
+    #[tokio::test]
+    async fn architecture_overview_derives_layout_manifests_and_symbols_without_doc() {
+        let ws = std::env::temp_dir().join(format!("champ-arch-overview-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&ws);
+        fs::create_dir_all(ws.join("src")).unwrap();
+        fs::write(ws.join("Cargo.toml"), "[package]\nname = \"demo\"\n").unwrap();
+        fs::write(ws.join("src/main.rs"), "pub fn start_server() {}\n").unwrap();
+
+        let mut pending = Vec::new();
+        let out = execute_with_session_rules(
+            &ws,
+            "architecture_overview",
+            &json!({}),
+            true,
+            true,
+            &[],
+            None,
+            &mut pending,
+            None,
+        )
+        .await
+        .expect("architecture_overview succeeds without docs/ARCHITECTURE.md");
+        assert!(out.contains("Code-derived architecture overview"));
+        assert!(out.contains("src/"));
+        assert!(out.contains("Cargo.toml"));
+        assert!(out.contains("start_server"));
+        assert!(!out.contains("Supplementary docs/ARCHITECTURE.md"));
         let _ = fs::remove_dir_all(&ws);
     }
 
