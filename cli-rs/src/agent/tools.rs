@@ -1759,12 +1759,7 @@ pub(super) async fn execute_inner_with_context(
                     .and_then(|e| e.to_str())
                     .unwrap_or("")
                     .to_ascii_lowercase();
-                let mut symbols: Vec<(usize, String, &'static str)> = Vec::new();
-                for (idx, line) in content.lines().enumerate() {
-                    if let Some((sym, kind)) = crate::index_cmd::detect_declaration(&ext, line) {
-                        symbols.push((idx + 1, sym, kind));
-                    }
-                }
+                let symbols = crate::index_cmd::extract_declarations(&ext, &content);
                 if !symbols.is_empty() {
                     let rel = path
                         .strip_prefix(workspace)
@@ -1779,8 +1774,22 @@ pub(super) async fn execute_inner_with_context(
                     "No indexed symbol declarations found under '{sub}' (scanned {scanned_files} file(s)).\n"
                 ));
             }
+            let mut dir_counts: std::collections::BTreeMap<String, usize> =
+                std::collections::BTreeMap::new();
+            for (rel, _) in &entries {
+                let top = match rel.split_once('/') {
+                    Some((first, _)) => format!("{first}/"),
+                    None => "(root)".to_string(),
+                };
+                *dir_counts.entry(top).or_insert(0) += 1;
+            }
+            let dir_summary = dir_counts
+                .iter()
+                .map(|(d, c)| format!("{d} ({c})"))
+                .collect::<Vec<_>>()
+                .join(", ");
             let mut out = format!(
-                "Repository symbol map under '{sub}' ({} file(s) with declarations, {scanned_files} scanned):\n",
+                "Repository symbol map under '{sub}' ({} file(s) with declarations, {scanned_files} scanned):\nTop-level modules: {dir_summary}\n",
                 entries.len()
             );
             let mut truncated = false;

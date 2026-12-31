@@ -4856,6 +4856,15 @@ def send_msg(obj):
 def delayed_pub(delay, uri, msg):
     time.sleep(delay)
     send_msg({"jsonrpc":"2.0","method":"textDocument/publishDiagnostics","params":{"uri":uri,"diagnostics":[{"range":{"start":{"line":0,"character":0}},"severity":1,"message":msg}]}})
+v2_sent = threading.Event()
+def after_v2_pub(uri, msg):
+    v2_sent.wait(timeout=2.0)
+    time.sleep(0.01)
+    send_msg({"jsonrpc":"2.0","method":"textDocument/publishDiagnostics","params":{"uri":uri,"diagnostics":[{"range":{"start":{"line":0,"character":0}},"severity":1,"message":msg}]}})
+def send_v2_pub(uri, msg):
+    time.sleep(0.02)
+    send_msg({"jsonrpc":"2.0","method":"textDocument/publishDiagnostics","params":{"uri":uri,"diagnostics":[{"range":{"start":{"line":0,"character":0}},"severity":1,"message":msg}]}})
+    v2_sent.set()
 while True:
     m = read_msg()
     if m is None: break
@@ -4866,10 +4875,10 @@ while True:
     elif method == "textDocument/didOpen":
         uri = m["params"]["textDocument"]["uri"]
         send_msg({"jsonrpc":"2.0","method":"textDocument/publishDiagnostics","params":{"uri":uri,"diagnostics":[{"range":{"start":{"line":0,"character":0}},"severity":1,"message":"v1-immediate"}]}})
-        threading.Thread(target=delayed_pub, args=(0.12, uri, "v1-late-stale"), daemon=True).start()
+        threading.Thread(target=after_v2_pub, args=(uri, "v1-late-stale"), daemon=True).start()
     elif method == "textDocument/didChange":
         uri = m["params"]["textDocument"]["uri"]
-        threading.Thread(target=delayed_pub, args=(0.08, uri, "v2-fresh-real"), daemon=True).start()
+        threading.Thread(target=send_v2_pub, args=(uri, "v2-fresh-real"), daemon=True).start()
     elif method == "shutdown":
         send_msg({"jsonrpc":"2.0","id":mid,"result":None})
 "#;

@@ -53,6 +53,7 @@ struct VectorChunkMeta {
 pub(crate) struct LoadedVectorIndex {
     pub(crate) embedding_model_id: Option<String>,
     pub(crate) chunks: Vec<VectorChunk>,
+    pub(crate) norms: Vec<f32>,
 }
 
 type VectorIndexCacheKey = (PathBuf, u64, u128);
@@ -130,19 +131,24 @@ pub(crate) fn load_vector_index_with_meta(path: &Path) -> Result<LoadedVectorInd
         return Err("index file truncated".into());
     }
     let mut out = Vec::with_capacity(meta.chunks.len());
+    let mut norms = Vec::with_capacity(meta.chunks.len());
     for (i, c) in meta.chunks.into_iter().enumerate() {
         let offset = emb_start + i * dim * 4;
         let bytes = &raw[offset..offset + dim * 4];
         let mut embedding = Vec::with_capacity(dim);
+        let mut norm_sq = 0f32;
         for j in 0..dim {
             let start = j * 4;
-            embedding.push(f32::from_le_bytes([
+            let v = f32::from_le_bytes([
                 bytes[start],
                 bytes[start + 1],
                 bytes[start + 2],
                 bytes[start + 3],
-            ]));
+            ]);
+            norm_sq += v * v;
+            embedding.push(v);
         }
+        norms.push(norm_sq.sqrt());
         out.push(VectorChunk {
             file_path: c.file_path,
             chunk_text: c.chunk_text,
@@ -156,9 +162,23 @@ pub(crate) fn load_vector_index_with_meta(path: &Path) -> Result<LoadedVectorInd
     Ok(LoadedVectorIndex {
         embedding_model_id: meta.embedding_model_id,
         chunks: out,
+        norms,
     })
 }
 
+fn vector_norm(v: &[f32]) -> f32 {
+    v.iter().map(|x| x * x).sum::<f32>().sqrt()
+}
+
+fn cosine_with_norms(a: &[f32], na: f32, b: &[f32], nb: f32) -> f32 {
+    if a.len() != b.len() || a.is_empty() || na == 0.0 || nb == 0.0 {
+        return 0.0;
+    }
+    let dot: f32 = a.iter().zip(b.iter()).map(|(x, y)| x * y).sum();
+    dot / (na * nb)
+}
+
+#[cfg(test)]
 fn cosine_similarity(a: &[f32], b: &[f32]) -> f32 {
     if a.len() != b.len() || a.is_empty() {
         return 0.0;
@@ -491,6 +511,48 @@ fn fuse_rrf_hits(
     fused
 }
 
+/// Lightweight deterministic multi-signal reranker applied after RRF fusion.
+/// Rewards exact symbol/path hits, multi-term coverage, and dual-channel agreement.
+fn rerank_fused_hits(hits: &mut [FusedHit], q_terms: &[String]) {
+    if q_terms.is_empty() || hits.len() <= 1 {
+        return;
+    }
+    for h in hits.iter_mut() {
+        let path_l = h.path.to_ascii_lowercase();
+        let sym_l = h.symbol.as_deref().unwrap_or("").to_ascii_lowercase();
+        let text_l = h.text.to_ascii_lowercase();
+        let mut bonus = 0.0f32;
+        let mut covered = 0usize;
+        for t in q_terms {
+            if !sym_l.is_empty() && sym_l == *t {
+                bonus += 0.025;
+            } else if !sym_l.is_empty() && sym_l.contains(t.as_str()) {
+                bonus += 0.012;
+            }
+            if path_l.contains(t.as_str()) {
+                bonus += 0.008;
+            }
+            if sym_l.contains(t.as_str()) || path_l.contains(t.as_str()) || text_l.contains(t.as_str())
+            {
+                covered += 1;
+            }
+        }
+        let coverage = covered as f32 / q_terms.len() as f32;
+        bonus += coverage * 0.01;
+        if h.sources.len() > 1 {
+            bonus += 0.015;
+        }
+        h.rrf_score += bonus;
+    }
+    hits.sort_by(|a, b| {
+        b.rrf_score
+            .partial_cmp(&a.rrf_score)
+            .unwrap_or(std::cmp::Ordering::Equal)
+            .then_with(|| a.path.cmp(&b.path))
+            .then_with(|| a.start.cmp(&b.start))
+    });
+}
+
 pub async fn codebase_search(
     workspace: &Path,
     query: &str,
@@ -556,11 +618,17 @@ where
                             .unwrap_or(0);
                         if expected_dim > 0 && query_emb.len() == expected_dim {
                             semantic_used = true;
-                            for c in loaded.chunks {
+                            let q_norm = vector_norm(&query_emb);
+                            for (idx, c) in loaded.chunks.into_iter().enumerate() {
                                 if !allow_path(&c.file_path) {
                                     continue;
                                 }
-                                let sim = cosine_similarity(&query_emb, &c.embedding);
+                                let c_norm = loaded
+                                    .norms
+                                    .get(idx)
+                                    .copied()
+                                    .unwrap_or_else(|| vector_norm(&c.embedding));
+                                let sim = cosine_with_norms(&query_emb, q_norm, &c.embedding, c_norm);
                                 let sym_lower =
                                     c.symbol_name.as_deref().unwrap_or("").to_ascii_lowercase();
                                 let path_lower = c.file_path.to_ascii_lowercase();
@@ -637,7 +705,9 @@ where
         return Ok(lines.join("\n"));
     }
 
-    let fused = fuse_rrf_hits(semantic_hits, kw, top_k);
+    let mut fused = fuse_rrf_hits(semantic_hits, kw, candidate_k);
+    rerank_fused_hits(&mut fused, &q_terms);
+    fused.truncate(top_k);
     for (idx, h) in fused.into_iter().enumerate() {
         let n = idx + 1;
         let sym_note = h
@@ -980,5 +1050,35 @@ mod tests {
         assert_eq!(fused[0].path, "src/auth.rs");
         assert!(fused[0].sources.contains(&"semantic"));
         assert!(fused[0].sources.contains(&"keyword"));
+    }
+
+    #[test]
+    fn rerank_fused_hits_boosts_exact_symbol_and_coverage() {
+        let mut hits = vec![
+            FusedHit {
+                path: "src/misc.rs".into(),
+                start: 1,
+                end: 10,
+                symbol: Some("other".into()),
+                text: "unrelated".into(),
+                rrf_score: 0.016,
+                semantic_detail: None,
+                keyword_score: Some(0.5),
+                sources: vec!["keyword"],
+            },
+            FusedHit {
+                path: "src/auth.rs".into(),
+                start: 1,
+                end: 10,
+                symbol: Some("verify_token".into()),
+                text: "pub fn verify_token()".into(),
+                rrf_score: 0.015,
+                semantic_detail: None,
+                keyword_score: Some(0.5),
+                sources: vec!["semantic", "keyword"],
+            },
+        ];
+        rerank_fused_hits(&mut hits, &["verify_token".into()]);
+        assert_eq!(hits[0].path, "src/auth.rs");
     }
 }
