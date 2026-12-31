@@ -271,10 +271,26 @@ fn slice_preserving_tail(text: &str, limit: usize) -> String {
     if text.chars().count() <= limit {
         return text.to_string();
     }
+    // Preserve tool-output spill pointers verbatim even under aggressive compaction.
+    if let Some(pos) = text.rfind("\n[full output saved to ") {
+        let footer = &text[pos..];
+        let body = &text[..pos];
+        let footer_chars = footer.chars().count();
+        let body_budget = limit.saturating_sub(footer_chars).max(48);
+        let head = slice_preserving_tail_raw(body, body_budget);
+        return format!("{head}{footer}");
+    }
+    slice_preserving_tail_raw(text, limit)
+}
+
+fn slice_preserving_tail_raw(text: &str, limit: usize) -> String {
+    let total = text.chars().count();
+    if total <= limit {
+        return text.to_string();
+    }
     let tail_len = (limit * 3) / 10;
     let head_len = limit.saturating_sub(tail_len + 32);
     let head: String = text.chars().take(head_len).collect();
-    let total = text.chars().count();
     let tail: String = text.chars().skip(total.saturating_sub(tail_len)).collect();
     let dropped = total.saturating_sub(limit);
     format!("{head} … [truncated {dropped} chars] … {tail}")
@@ -954,5 +970,17 @@ mod tests {
         assert_eq!(msgs[2]["content"], "small output");
         assert!(msgs[3]["content"].as_str().unwrap().len() < 3_000);
         assert!(msgs[3]["content"].as_str().unwrap().contains("truncated"));
+    }
+
+    #[test]
+    fn slice_preserving_tail_keeps_spill_pointer_intact_at_min_cap() {
+        let spill = "\n[full output saved to .champ/tool-outputs/read_file-abc123.log — use read_file with start_line/end_line to inspect]";
+        let body = "line of output\n".repeat(400);
+        let full = format!("{body}{spill}");
+        let compacted = slice_preserving_tail(&full, 320);
+        assert!(
+            compacted.ends_with(spill),
+            "expected spill pointer preserved verbatim, got: {compacted}"
+        );
     }
 }
