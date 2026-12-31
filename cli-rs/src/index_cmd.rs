@@ -1635,9 +1635,60 @@ pub async fn run_index_watch(
     let mut prev_hashes = scan_workspace_files(workspace, &ignore_patterns)?;
     let mut cycles = 0usize;
     let mut updates = 0usize;
+
+    // Event-driven filesystem watcher when running continuously (falls back to adaptive polling
+    // if OS watcher setup fails or when bounded `max_cycles` is requested for tests).
+    if max_cycles.is_none() {
+        use notify::{RecursiveMode, Watcher};
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<()>();
+        let watcher_res = notify::recommended_watcher(move |res: notify::Result<notify::Event>| {
+            if let Ok(ev) = res {
+                if !matches!(ev.kind, notify::EventKind::Access(_)) {
+                    let _ = tx.send(());
+                }
+            }
+        });
+        if let Ok(mut watcher) = watcher_res {
+            if watcher.watch(workspace, RecursiveMode::Recursive).is_ok() {
+                loop {
+                    tokio::select! {
+                        _ = tokio::signal::ctrl_c() => {
+                            break;
+                        }
+                        ev = rx.recv() => {
+                            if ev.is_none() {
+                                break;
+                            }
+                            // Coalesce rapid bursts of edits before scanning.
+                            tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+                            while rx.try_recv().is_ok() {}
+                        }
+                    }
+                    cycles += 1;
+                    let current_meta = scan_workspace_metadata(workspace, &ignore_patterns)?;
+                    if watch_detect_content_changes(
+                        workspace,
+                        &mut prev_meta,
+                        &prev_hashes,
+                        &current_meta,
+                        |p| fs::read(p),
+                    ) {
+                        let report = run_index_rebuild(workspace).await?;
+                        eprint!("watch: {report}");
+                        prev_meta = scan_workspace_metadata(workspace, &ignore_patterns)?;
+                        prev_hashes = scan_workspace_files(workspace, &ignore_patterns)?;
+                        updates += 1;
+                    }
+                }
+                return Ok(format!(
+                    "Index watch stopped after {cycles} event batch(es), {updates} rebuild(s).\n"
+                ));
+            }
+        }
+    }
+
     let mut poll_ms = 500u64;
     const MAX_POLL_MS: u64 = 5_000;
-
     loop {
         if let Some(limit) = max_cycles {
             if cycles >= limit {
