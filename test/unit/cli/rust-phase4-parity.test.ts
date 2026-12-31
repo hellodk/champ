@@ -21,6 +21,6 @@ describe("Rust CLI Phase 4 (ratatui TUI)", () => {
     expect(cargo).toMatch(/default = \["tui"\]/);
     expect(cargo).toMatch(/ratatui/);
     expect(tui).toMatch(/run_interactive/);
-    expect(tui).toMatch(/CHAMP_DISABLE_RUST_TUI/);
+    expect(tui).toMatch(/rust_tui_enabled/);
   });
 });

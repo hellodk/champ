@@ -13,16 +13,7 @@ pub use crate::tui::state::{
 pub use crate::tui::worker::{run_repl_sync, run_tui_sync};
 
 pub fn rust_tui_enabled() -> bool {
-    if std::env::var("CHAMP_USE_INK_TUI")
-        .ok()
-        .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"))
-    {
-        return false;
-    }
-    // Deprecated alias — prefer CHAMP_USE_INK_TUI=1
-    !std::env::var("CHAMP_DISABLE_RUST_TUI")
-        .ok()
-        .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+    true
 }
 
 pub async fn run_interactive(workspace: &Path, flags: &Flags) -> i32 {
@@ -55,19 +46,8 @@ mod tests {
     use crate::agent::AgentRuntimeContext;
 
     #[test]
-    fn rust_tui_respects_ink_escape_hatch() {
-        let _guard = crate::security::TEST_ENV_LOCK
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        std::env::remove_var("CHAMP_USE_INK_TUI");
-        std::env::remove_var("CHAMP_DISABLE_RUST_TUI");
+    fn rust_tui_is_always_enabled() {
         assert!(rust_tui_enabled());
-        std::env::set_var("CHAMP_USE_INK_TUI", "1");
-        assert!(!rust_tui_enabled());
-        std::env::remove_var("CHAMP_USE_INK_TUI");
-        std::env::set_var("CHAMP_DISABLE_RUST_TUI", "1");
-        assert!(!rust_tui_enabled());
-        std::env::remove_var("CHAMP_DISABLE_RUST_TUI");
     }
 
     #[tokio::test]

@@ -1285,6 +1285,9 @@ pub fn terminal_auto_diagnostics(workspace: &Path) -> bool {
 }
 
 pub fn index_status_label(workspace: &Path) -> String {
+    if crate::index_cmd::is_index_watch_active(workspace) {
+        return "index: live".into();
+    }
     let cache = crate::index_cmd::index_cache_path(workspace);
     if crate::index_cmd::read_index_manifest(&cache).is_some() {
         "index: ready".into()
