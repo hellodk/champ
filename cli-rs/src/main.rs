@@ -231,8 +231,7 @@ fn main() {
                         rt.block_on(champ_cli_rs::tui_app::run_interactive(&ws, &f))
                     } else {
                         eprintln!(
-                            "champ: native TUI unavailable (build with --features tui).\n\
-                             Set CHAMP_USE_INK_TUI=1 and use champ-ts for the legacy Ink UI."
+                            "champ: native TUI unavailable (build with --features tui)."
                         );
                         EXIT_FAILURE
                     }
@@ -240,8 +239,7 @@ fn main() {
                 #[cfg(not(feature = "tui"))]
                 {
                     eprintln!(
-                        "champ: native TUI unavailable (build with --features tui).\n\
-                         Set CHAMP_USE_INK_TUI=1 and use champ-ts for the legacy Ink UI."
+                        "champ: native TUI unavailable (build with --features tui)."
                     );
                     EXIT_FAILURE
                 }
