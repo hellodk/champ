@@ -42,20 +42,78 @@ pub fn resolve_verify_timeout() -> Duration {
 }
 
 pub fn resolve_verify_command(workspace: &Path) -> Option<String> {
+    resolve_verify_command_for_edits(workspace, &[])
+}
+
+pub fn resolve_verify_command_for_edits(
+    workspace: &Path,
+    changed_paths: &[String],
+) -> Option<String> {
     let raw = std::env::var("CHAMP_VERIFY_AFTER_EDIT").ok()?;
-    resolve_verify_command_from_value(workspace, &raw)
+    resolve_verify_command_from_value_for_edits(workspace, &raw, changed_paths)
 }
 
 pub fn resolve_verify_command_from_value(workspace: &Path, raw: &str) -> Option<String> {
+    resolve_verify_command_from_value_for_edits(workspace, raw, &[])
+}
+
+pub fn resolve_verify_command_from_value_for_edits(
+    workspace: &Path,
+    raw: &str,
+    changed_paths: &[String],
+) -> Option<String> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
         return None;
     }
     match trimmed.to_ascii_lowercase().as_str() {
         "0" | "false" | "off" | "no" => None,
-        "1" | "true" | "on" | "yes" => detect_default_verify_command(workspace),
+        "1" | "true" | "on" | "yes" | "auto" => {
+            if !changed_paths.is_empty() {
+                detect_task_aware_verify_command(workspace, changed_paths)
+                    .or_else(|| detect_default_verify_command(workspace))
+            } else {
+                detect_default_verify_command(workspace)
+            }
+        }
         _ => Some(trimmed.to_string()),
     }
+}
+
+/// Select the most relevant verification command for the edited file extensions.
+pub fn detect_task_aware_verify_command(
+    workspace: &Path,
+    changed_paths: &[String],
+) -> Option<String> {
+    let has_ext = |exts: &[&str]| {
+        changed_paths.iter().any(|p| {
+            Path::new(p)
+                .extension()
+                .and_then(|e| e.to_str())
+                .is_some_and(|e| exts.contains(&e.to_ascii_lowercase().as_str()))
+        })
+    };
+    if has_ext(&["rs"]) && workspace.join("Cargo.toml").exists() {
+        return Some("cargo check --tests".to_string());
+    }
+    if has_ext(&["ts", "tsx", "js", "jsx", "mjs", "cjs"]) && workspace.join("package.json").exists()
+    {
+        return Some("npm test".to_string());
+    }
+    if has_ext(&["go"]) && workspace.join("go.mod").exists() {
+        return Some("go test ./...".to_string());
+    }
+    if has_ext(&["py"])
+        && (workspace.join("pyproject.toml").exists()
+            || workspace.join("pytest.ini").exists()
+            || workspace.join("setup.cfg").exists())
+    {
+        return Some("pytest -q".to_string());
+    }
+    if has_ext(&["tf", "hcl"]) {
+        return Some("terraform validate".to_string());
+    }
+    None
 }
 
 pub fn detect_default_verify_command(workspace: &Path) -> Option<String> {
@@ -64,6 +122,9 @@ pub fn detect_default_verify_command(workspace: &Path) -> Option<String> {
     }
     if workspace.join("package.json").exists() {
         return Some("npm test".to_string());
+    }
+    if workspace.join("go.mod").exists() {
+        return Some("go test ./...".to_string());
     }
     if workspace.join("pyproject.toml").exists()
         || workspace.join("pytest.ini").exists()
@@ -562,6 +623,36 @@ mod tests {
         assert_eq!(res.exit_code, Some(0));
         assert!(res.output_tail.contains("[output truncated]"));
         assert!(res.output_tail.len() <= MAX_OUTPUT_CHARS + 128);
+        let _ = fs::remove_dir_all(&ws);
+    }
+
+    #[test]
+    fn task_aware_verify_selects_command_for_edited_extension() {
+        let ws = temp_ws("task_aware");
+        fs::write(ws.join("Cargo.toml"), "[package]\nname = \"demo\"\n").unwrap();
+        fs::write(ws.join("package.json"), "{}").unwrap();
+        fs::write(ws.join("go.mod"), "module demo").unwrap();
+
+        assert_eq!(
+            resolve_verify_command_from_value_for_edits(&ws, "auto", &["src/lib.rs".into()]),
+            Some("cargo check --tests".to_string())
+        );
+        assert_eq!(
+            resolve_verify_command_from_value_for_edits(&ws, "auto", &["src/app.ts".into()]),
+            Some("npm test".to_string())
+        );
+        assert_eq!(
+            resolve_verify_command_from_value_for_edits(&ws, "auto", &["cmd/main.go".into()]),
+            Some("go test ./...".to_string())
+        );
+        assert_eq!(
+            resolve_verify_command_from_value_for_edits(&ws, "auto", &["infra/main.tf".into()]),
+            Some("terraform validate".to_string())
+        );
+        assert_eq!(
+            resolve_verify_command_from_value_for_edits(&ws, "off", &["src/lib.rs".into()]),
+            None
+        );
         let _ = fs::remove_dir_all(&ws);
     }
 }

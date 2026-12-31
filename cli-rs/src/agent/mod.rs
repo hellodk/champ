@@ -32,7 +32,7 @@ use crate::hooks::{run_lifecycle_hooks, run_session_hooks, HookEvent};
 use crate::lsp_manager::LspManager;
 use crate::mcp_client::McpManager;
 
-pub const DEFAULT_SYSTEM_PROMPT: &str = "You are Champ, a security-conscious coding agent. For repository exploration, prefer repo_map (symbol/signature outline), repo_inventory, and read_files (batch reads, up to 25 files per call) rather than reading files one by one. Use codebase_search, grep_search, LSP, and MCP tools for code queries; use web_search and web_fetch for public web lookups (they run outside the OS shell sandbox); use run_terminal_cmd for builds, tests, git/runtime checks, and installed CLI tools. Make clean verified changes and do not exfiltrate secrets.";
+pub const DEFAULT_SYSTEM_PROMPT: &str = "You are Champ, a security-conscious coding agent. For repository exploration, prefer repo_map (symbol/signature outline), repo_inventory, and read_files (batch reads, up to 25 files per call) rather than reading files one by one. In large files, run grep_search to find exact line numbers before calling read_file with start_line/end_line rather than scanning sequentially. Use codebase_search, grep_search, LSP, and MCP tools for code queries; use web_search and web_fetch for public web lookups (they run outside the OS shell sandbox); use run_terminal_cmd for builds, tests, git/runtime checks, and installed CLI tools (not in read-only mode). Make clean verified changes and do not exfiltrate secrets.";
 const MAX_PARALLEL_READ_TOOLS: usize = 8;
 const MAX_AUTO_VERIFY_ATTEMPTS: u32 = 3;
 
@@ -293,7 +293,12 @@ impl AgentRuntimeContext {
         }
         let mcp = McpManager::connect_workspace_async(workspace).await;
         let lsp = LspManager::new(workspace);
-        let sys_prompt = build_system_prompt(workspace, None);
+        let mut sys_prompt = build_system_prompt(workspace, None);
+        if read_only {
+            sys_prompt.push_str(
+                "\nMode: read-only. Do not call run_terminal_cmd or write/edit tools; use repo_map, repo_inventory, file_search, grep_search, codebase_search, and read_file(start_line/end_line) / read_files.",
+            );
+        }
         let messages = vec![json!({
             "role": "system",
             "content": sys_prompt
@@ -1297,7 +1302,10 @@ pub async fn run_loop_with_ctx(
                 }
             }
             if !ctx.last_turn_edited_paths.is_empty() {
-                if let Some(verify_cmd) = verify::resolve_verify_command(&ctx.workspace) {
+                if let Some(verify_cmd) = verify::resolve_verify_command_for_edits(
+                    &ctx.workspace,
+                    &ctx.last_turn_edited_paths,
+                ) {
                     let cancel_handle = hooks.effective_cancel();
                     let vr = verify::run_verify_command_async(
                         &ctx.workspace,
