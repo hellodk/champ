@@ -179,6 +179,17 @@ impl TuiTheme {
         }
     }
 
+    pub fn tagline(&self) -> &'static str {
+        match self {
+            Self::Light => "crisp daylight",
+            Self::Dark => "cool slate night",
+            Self::MidnightIndigo => "deep navy · indigo",
+            Self::Aurora => "dark teal · cyan",
+            Self::WarmPaper => "editorial cream",
+            Self::AmberTerminal => "warm retro amber",
+        }
+    }
+
     pub fn cycle_all(self) -> Self {
         match self {
             Self::Light => Self::Dark,
@@ -769,6 +780,7 @@ pub enum OverlayModal {
     Onboarding(Box<OnboardingModalState>),
     Endpoints(Box<EndpointModalMode>),
     ActionPalette { cursor: usize, filter: String },
+    ThemePicker { cursor: usize, previous: TuiTheme },
     KeybindingsHelp,
 }
 
@@ -2042,7 +2054,7 @@ impl TuiState {
             ("/mode".into(), "Set permission profile".into()),
             (
                 "/theme".into(),
-                "Switch theme (/theme [light|dark|indigo|aurora|paper|amber])".into(),
+                "Open live theme picker (/theme [name])".into(),
             ),
             ("/settings".into(), "Open settings & theme".into()),
             ("/compact".into(), "Compact context window".into()),

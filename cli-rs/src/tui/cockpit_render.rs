@@ -147,18 +147,73 @@ mod transcript_virtualization_tests {
 }
 
 /// Build the Adaptive Cockpit Context Rail lines together with interactive row mappings.
-pub fn adaptive_context_rail_rows<'a>(
+fn context_rail_sections<'a>(
     state: &TuiState,
-) -> (Vec<Line<'a>>, Vec<(usize, ActiveInspector)>) {
+) -> (
+    Vec<Line<'a>>,
+    Vec<Line<'a>>,
+    Vec<(usize, ActiveInspector)>,
+    Vec<Line<'a>>,
+) {
     let t = state.theme;
-    let mut lines = vec![Line::from(vec![
-        Span::styled(
-            "CONTEXT ",
-            Style::default().fg(t.accent()).add_modifier(Modifier::BOLD),
-        ),
-        Span::styled("[^B]", Style::default().fg(t.muted())),
-    ])];
-    let mut row_map = Vec::new();
+    let tok = super::theme::ThemeTokens::for_theme(t);
+    let pct = state
+        .tokens_est
+        .saturating_mul(100)
+        .checked_div(state.context_window)
+        .unwrap_or(0)
+        .min(100);
+    let bar_w = 18usize;
+    let filled = (pct.saturating_mul(bar_w)) / 100;
+    let bar_filled = "█".repeat(filled);
+    let bar_empty = "░".repeat(bar_w.saturating_sub(filled));
+    let (ctx_color, ctx_state) = if pct >= 88 {
+        (tok.error, "Compact Soon")
+    } else if pct >= 70 {
+        (tok.warning, "Warm")
+    } else {
+        (tok.success, "Healthy")
+    };
+    let mode_color = match state.mode_label.to_ascii_lowercase().as_str() {
+        "read-only" => tok.sem_read,
+        "autonomous" => tok.error,
+        _ => tok.warning,
+    };
+
+    let ctx_lines = vec![
+        Line::from(vec![
+            Span::styled("Used   ", Style::default().fg(tok.fg_secondary)),
+            Span::styled(
+                format!("{pct}% ({}/{})", state.tokens_est, state.context_window),
+                Style::default()
+                    .fg(tok.fg_primary)
+                    .add_modifier(Modifier::BOLD),
+            ),
+        ]),
+        Line::from(vec![
+            Span::styled(bar_filled, Style::default().fg(ctx_color)),
+            Span::styled(bar_empty, Style::default().fg(tok.border)),
+        ]),
+        Line::from(vec![
+            Span::styled("State  ", Style::default().fg(tok.fg_secondary)),
+            Span::styled(
+                ctx_state,
+                Style::default().fg(ctx_color).add_modifier(Modifier::BOLD),
+            ),
+        ]),
+        Line::from(vec![
+            Span::styled("Mode   ", Style::default().fg(tok.fg_secondary)),
+            Span::styled(
+                state.mode_label.to_ascii_uppercase(),
+                Style::default()
+                    .fg(mode_color)
+                    .add_modifier(Modifier::BOLD),
+            ),
+        ]),
+    ];
+
+    let mut telemetry_lines = Vec::new();
+    let mut telemetry_rows = Vec::new();
 
     if let Some(ssh) = &state.ssh_info {
         let color = if ssh.connected { t.ok() } else { t.warn() };
@@ -167,8 +222,8 @@ pub fn adaptive_context_rail_rows<'a>(
         } else {
             "ssh"
         };
-        lines.push(Line::from(vec![
-            Span::styled("SSH    ", Style::default().fg(t.muted())),
+        telemetry_lines.push(Line::from(vec![
+            Span::styled("SSH    ", Style::default().fg(tok.fg_secondary)),
             Span::styled(
                 truncate_chars(
                     &format!(
@@ -176,91 +231,95 @@ pub fn adaptive_context_rail_rows<'a>(
                         ssh.target.ssh_destination(),
                         ssh.latency_ms
                     ),
-                    21,
+                    17,
                 ),
                 Style::default().fg(color),
             ),
         ]));
-        lines.push(Line::from(vec![
-            Span::styled("Client ", Style::default().fg(t.muted())),
+        telemetry_lines.push(Line::from(vec![
+            Span::styled("Client ", Style::default().fg(tok.fg_secondary)),
             Span::styled(
-                truncate_chars(&ssh.openssh_version, 21),
-                Style::default().fg(t.fg()),
+                truncate_chars(&ssh.openssh_version, 17),
+                Style::default().fg(tok.fg_primary),
             ),
         ]));
     }
 
-    lines.push(Line::from(vec![
-        Span::styled("Route  ", Style::default().fg(t.muted())),
+    telemetry_lines.push(Line::from(vec![
+        Span::styled("Route  ", Style::default().fg(tok.fg_secondary)),
         Span::styled(
-            truncate_chars(&state.route_label, 21),
-            Style::default().fg(t.fg()),
+            truncate_chars(&state.route_label, 17),
+            Style::default().fg(tok.fg_primary),
         ),
     ]));
 
-    row_map.push((lines.len(), ActiveInspector::Mcp));
-    lines.push(Line::from(vec![
-        Span::styled("MCP    ", Style::default().fg(t.muted())),
+    telemetry_rows.push((telemetry_lines.len(), ActiveInspector::Mcp));
+    telemetry_lines.push(Line::from(vec![
+        Span::styled("MCP    ", Style::default().fg(tok.fg_secondary)),
         Span::styled(
-            truncate_chars(&format!("{} ▸", state.mcp_summary), 21),
-            Style::default().fg(t.fg()),
+            truncate_chars(&format!("{} ▸", state.mcp_summary), 17),
+            Style::default().fg(tok.fg_primary),
         ),
     ]));
 
-    row_map.push((lines.len(), ActiveInspector::Lsp));
-    lines.push(Line::from(vec![
-        Span::styled("LSP    ", Style::default().fg(t.muted())),
+    telemetry_rows.push((telemetry_lines.len(), ActiveInspector::Lsp));
+    telemetry_lines.push(Line::from(vec![
+        Span::styled("LSP    ", Style::default().fg(tok.fg_secondary)),
         Span::styled(
-            truncate_chars(&format!("{} ▸", state.lsp_summary), 21),
+            truncate_chars(&format!("{} ▸", state.lsp_summary), 17),
             Style::default().fg(if state.lsp_summary.contains("err") {
-                t.err()
+                tok.error
             } else {
-                t.fg()
+                tok.fg_primary
             }),
         ),
     ]));
 
     let diag_label = format_lsp_rail_diag_label(&state.lsp_diagnostics);
     let diag_color = match &state.lsp_diagnostics.status {
-        LspDiagnosticsStatus::ServerError { .. } => t.err(),
-        LspDiagnosticsStatus::Stale => t.warn(),
-        LspDiagnosticsStatus::Ready if state.lsp_diagnostics.error_count() > 0 => t.err(),
-        LspDiagnosticsStatus::Ready if state.lsp_diagnostics.warning_count() > 0 => t.warn(),
-        LspDiagnosticsStatus::Loading => t.muted(),
-        LspDiagnosticsStatus::Empty | LspDiagnosticsStatus::Ready => t.ok(),
+        LspDiagnosticsStatus::ServerError { .. } => tok.error,
+        LspDiagnosticsStatus::Stale => tok.warning,
+        LspDiagnosticsStatus::Ready if state.lsp_diagnostics.error_count() > 0 => tok.error,
+        LspDiagnosticsStatus::Ready if state.lsp_diagnostics.warning_count() > 0 => tok.warning,
+        LspDiagnosticsStatus::Loading => tok.fg_tertiary,
+        LspDiagnosticsStatus::Empty | LspDiagnosticsStatus::Ready => tok.success,
     };
-    row_map.push((lines.len(), ActiveInspector::Lsp));
-    lines.push(Line::from(vec![
-        Span::styled("Diags  ", Style::default().fg(t.muted())),
+    telemetry_rows.push((telemetry_lines.len(), ActiveInspector::Lsp));
+    telemetry_lines.push(Line::from(vec![
+        Span::styled("Diags  ", Style::default().fg(tok.fg_secondary)),
         Span::styled(
-            truncate_chars(&format!("{diag_label} ▸"), 21),
+            truncate_chars(&format!("{diag_label} ▸"), 17),
             Style::default().fg(diag_color),
         ),
     ]));
 
-    lines.push(Line::from(vec![
-        Span::styled("Index  ", Style::default().fg(t.muted())),
+    telemetry_lines.push(Line::from(vec![
+        Span::styled("Index  ", Style::default().fg(tok.fg_secondary)),
         Span::styled(
-            truncate_chars(&state.index_label, 21),
-            Style::default().fg(t.fg()),
+            truncate_chars(&state.index_label, 17),
+            Style::default().fg(tok.fg_primary),
         ),
     ]));
 
-    lines.push(Line::from(vec![
-        Span::styled("Skills ", Style::default().fg(t.muted())),
+    telemetry_lines.push(Line::from(vec![
+        Span::styled("Skills ", Style::default().fg(tok.fg_secondary)),
         Span::styled(
             format!("{} loaded", state.available_skills.len()),
-            Style::default().fg(t.fg()),
+            Style::default().fg(tok.fg_primary),
         ),
     ]));
 
     let jobs = state.active_job_count();
-    row_map.push((lines.len(), ActiveInspector::Jobs));
-    lines.push(Line::from(vec![
-        Span::styled("Jobs   ", Style::default().fg(t.muted())),
+    telemetry_rows.push((telemetry_lines.len(), ActiveInspector::Jobs));
+    telemetry_lines.push(Line::from(vec![
+        Span::styled("Jobs   ", Style::default().fg(tok.fg_secondary)),
         Span::styled(
             format!("{jobs} running ▸"),
-            Style::default().fg(if jobs > 0 { t.accent() } else { t.fg() }),
+            Style::default().fg(if jobs > 0 {
+                tok.accent
+            } else {
+                tok.fg_primary
+            }),
         ),
     ]));
 
@@ -271,26 +330,147 @@ pub fn adaptive_context_rail_rows<'a>(
     } else {
         format!("{plan_done}/{plan_total} ▸")
     };
-    row_map.push((lines.len(), ActiveInspector::Plan));
-    lines.push(Line::from(vec![
-        Span::styled("Plan   ", Style::default().fg(t.muted())),
-        Span::styled(plan_label, Style::default().fg(t.fg())),
+    telemetry_rows.push((telemetry_lines.len(), ActiveInspector::Plan));
+    telemetry_lines.push(Line::from(vec![
+        Span::styled("Plan   ", Style::default().fg(tok.fg_secondary)),
+        Span::styled(plan_label, Style::default().fg(tok.fg_primary)),
     ]));
 
-    row_map.push((lines.len(), ActiveInspector::Diffs));
-    lines.push(Line::from(vec![
-        Span::styled("Diffs  ", Style::default().fg(t.muted())),
+    telemetry_rows.push((telemetry_lines.len(), ActiveInspector::Diffs));
+    telemetry_lines.push(Line::from(vec![
+        Span::styled("Diffs  ", Style::default().fg(tok.fg_secondary)),
         Span::styled(
             format!("{} ▸", state.changed_files.len()),
             Style::default().fg(if !state.changed_files.is_empty() {
-                t.warn()
+                tok.warning
             } else {
-                t.fg()
+                tok.fg_primary
             }),
         ),
     ]));
 
+    let legend_lines = vec![
+        Line::from(vec![
+            Span::styled("▎ ", Style::default().fg(tok.sem_read)),
+            Span::styled("read / search", Style::default().fg(tok.fg_secondary)),
+        ]),
+        Line::from(vec![
+            Span::styled("▎ ", Style::default().fg(tok.sem_write)),
+            Span::styled("write / edit", Style::default().fg(tok.fg_secondary)),
+        ]),
+        Line::from(vec![
+            Span::styled("▎ ", Style::default().fg(tok.sem_shell)),
+            Span::styled("shell / exec", Style::default().fg(tok.fg_secondary)),
+        ]),
+        Line::from(vec![
+            Span::styled("▎ ", Style::default().fg(tok.sem_mcp)),
+            Span::styled("mcp / plugin", Style::default().fg(tok.fg_secondary)),
+        ]),
+    ];
+
+    (ctx_lines, telemetry_lines, telemetry_rows, legend_lines)
+}
+
+pub fn adaptive_context_rail_rows<'a>(
+    state: &TuiState,
+) -> (Vec<Line<'a>>, Vec<(usize, ActiveInspector)>) {
+    let tok = super::theme::ThemeTokens::for_theme(state.theme);
+    let (ctx_lines, telemetry_lines, telemetry_rows, legend_lines) = context_rail_sections(state);
+
+    let mut lines = vec![Line::from(vec![
+        Span::styled(
+            "CONTEXT WINDOW ",
+            Style::default().fg(tok.accent).add_modifier(Modifier::BOLD),
+        ),
+        Span::styled("[^B]", Style::default().fg(tok.fg_tertiary)),
+    ])];
+    lines.extend(ctx_lines);
+    lines.push(Line::from(""));
+    lines.push(Line::from(Span::styled(
+        "SESSION & TELEMETRY",
+        Style::default().fg(tok.accent).add_modifier(Modifier::BOLD),
+    )));
+    let telemetry_offset = lines.len();
+    let row_map = telemetry_rows
+        .into_iter()
+        .map(|(i, inspector)| (telemetry_offset + i, inspector))
+        .collect();
+    lines.extend(telemetry_lines);
+    lines.push(Line::from(""));
+    lines.push(Line::from(Span::styled(
+        "SEMANTIC COLORS",
+        Style::default().fg(tok.accent).add_modifier(Modifier::BOLD),
+    )));
+    lines.extend(legend_lines);
+
     (lines, row_map)
+}
+
+fn render_context_rail(
+    f: &mut Frame,
+    state: &mut TuiState,
+    rail_rect: Rect,
+    bg: ratatui::style::Color,
+) {
+    let tok = super::theme::ThemeTokens::for_theme(state.theme);
+    f.render_widget(
+        Block::default()
+            .borders(Borders::LEFT)
+            .border_style(Style::default().fg(tok.border))
+            .style(Style::default().bg(bg).fg(tok.fg_primary)),
+        rail_rect,
+    );
+
+    if rail_rect.width < 12 || rail_rect.height < 6 {
+        return;
+    }
+
+    let inner_x = rail_rect.x.saturating_add(2);
+    let inner_w = rail_rect.width.saturating_sub(3);
+    let mut y = rail_rect.y;
+    let bottom = rail_rect.bottom();
+
+    let (ctx_lines, telemetry_lines, telemetry_rows, legend_lines) = context_rail_sections(state);
+
+    let draw_card = |f: &mut Frame, title: &str, lines: Vec<Line<'static>>, y: u16, bottom: u16| -> Option<Rect> {
+        let avail = bottom.saturating_sub(y);
+        if avail < 3 {
+            return None;
+        }
+        let h = (lines.len() as u16 + 2).min(avail);
+        let card_rect = Rect::new(inner_x, y, inner_w, h);
+        let block = Block::default()
+            .title(Line::from(Span::styled(
+                format!(" {title} "),
+                Style::default()
+                    .fg(tok.fg_secondary)
+                    .add_modifier(Modifier::BOLD),
+            )))
+            .borders(Borders::ALL)
+            .border_type(ratatui::widgets::BorderType::Rounded)
+            .border_style(Style::default().fg(tok.border))
+            .style(Style::default().bg(tok.elevated_bg).fg(tok.fg_primary));
+        let content_rect = block.inner(card_rect);
+        f.render_widget(
+            Paragraph::new(lines)
+                .wrap(Wrap { trim: false })
+                .block(block)
+                .style(Style::default().bg(tok.elevated_bg).fg(tok.fg_primary)),
+            card_rect,
+        );
+        Some(content_rect)
+    };
+
+    if let Some(ctx_inner) = draw_card(f, "CONTEXT WINDOW [^B]", ctx_lines, y, bottom) {
+        y = ctx_inner.bottom().saturating_add(2);
+    }
+
+    if let Some(tel_inner) = draw_card(f, "SESSION & TELEMETRY", telemetry_lines, y, bottom) {
+        record_rail_click_regions(state, tel_inner, &telemetry_rows);
+        y = tel_inner.bottom().saturating_add(2);
+    }
+
+    let _ = draw_card(f, "SEMANTIC COLORS", legend_lines, y, bottom);
 }
 
 pub fn adaptive_context_rail_lines<'a>(state: &TuiState) -> Vec<Line<'a>> {
@@ -1117,7 +1297,7 @@ pub fn draw_v8_layout(f: &mut Frame, state: &mut TuiState) {
     let visual_rows = super::state::wrap_input_rows(&state.input, area.width as usize);
     let max_input_rows = 6usize.min(area.height.saturating_sub(8).max(1) as usize);
     let input_rows = visual_rows.len().clamp(1, max_input_rows) as u16;
-    // Composer = 1 top hairline + 1 composer-top + input_rows + 1 bottom hairline = input_rows + 3
+    // Composer = 1 composer-top + (top border + input_rows + bottom border) = input_rows + 3
     let composer_height = input_rows + 3;
 
     let mut constraints = vec![Constraint::Min(4)];
@@ -1440,18 +1620,7 @@ pub fn draw_v8_layout(f: &mut Frame, state: &mut TuiState) {
     }
 
     if let Some(ra) = rail_area {
-        let (rail_lines, row_map) = adaptive_context_rail_rows(state);
-        record_rail_click_regions(state, ra, &row_map);
-        let rail = Paragraph::new(rail_lines)
-            .wrap(Wrap { trim: false })
-            .block(
-                Block::default()
-                    .borders(Borders::LEFT)
-                    .border_style(Style::default().fg(tok.border))
-                    .style(Style::default().bg(tok.card_bg).fg(tok.fg_primary)),
-            )
-            .style(Style::default().bg(tok.card_bg).fg(tok.fg_primary));
-        f.render_widget(rail, ra);
+        render_context_rail(f, state, ra, tok.card_bg);
     } else if show_overlay_drawer {
         let w = area.width.min(34);
         let drawer = Rect {
@@ -1461,18 +1630,7 @@ pub fn draw_v8_layout(f: &mut Frame, state: &mut TuiState) {
             height: main_area.height,
         };
         f.render_widget(Clear, drawer);
-        let (rail_lines, row_map) = adaptive_context_rail_rows(state);
-        record_rail_click_regions(state, drawer, &row_map);
-        let rail = Paragraph::new(rail_lines)
-            .wrap(Wrap { trim: false })
-            .block(
-                Block::default()
-                    .borders(Borders::LEFT)
-                    .border_style(Style::default().fg(tok.border))
-                    .style(Style::default().bg(tok.elevated_bg).fg(tok.fg_primary)),
-            )
-            .style(Style::default().bg(tok.elevated_bg).fg(tok.fg_primary));
-        f.render_widget(rail, drawer);
+        render_context_rail(f, state, drawer, tok.elevated_bg);
     }
 
     if let Some(att) = attention_area {
@@ -1558,11 +1716,11 @@ pub fn draw_v8_layout(f: &mut Frame, state: &mut TuiState) {
 
     let comp_chunks = Layout::default()
         .direction(Direction::Vertical)
-        .constraints([Constraint::Length(2), Constraint::Length(input_rows + 1)])
+        .constraints([Constraint::Length(1), Constraint::Length(input_rows + 2)])
         .split(composer_area);
 
     let top = composer_top_render(state, compact);
-    let top_text_y = comp_chunks[0].y.saturating_add(1);
+    let top_text_y = comp_chunks[0].y;
     state.click_regions.composer_model = Some(Rect::new(
         comp_chunks[0].x.saturating_add(top.model_span.0),
         top_text_y,
@@ -1589,12 +1747,7 @@ pub fn draw_v8_layout(f: &mut Frame, state: &mut TuiState) {
     ));
 
     f.render_widget(
-        Paragraph::new(top.line).block(
-            Block::default()
-                .borders(Borders::TOP)
-                .border_style(Style::default().fg(tok.border))
-                .style(Style::default().bg(tok.card_bg).fg(tok.fg_primary)),
-        ),
+        Paragraph::new(top.line).style(Style::default().bg(tok.card_bg).fg(tok.fg_primary)),
         comp_chunks[0],
     );
 
@@ -1620,10 +1773,25 @@ pub fn draw_v8_layout(f: &mut Frame, state: &mut TuiState) {
     } else {
         t.accent()
     };
+    f.render_widget(
+        Block::default().style(Style::default().bg(tok.card_bg).fg(tok.fg_primary)),
+        comp_chunks[1],
+    );
+    let input_box_rect = if comp_chunks[1].width > 4 {
+        Rect::new(
+            comp_chunks[1].x.saturating_add(1),
+            comp_chunks[1].y,
+            comp_chunks[1].width.saturating_sub(2),
+            comp_chunks[1].height,
+        )
+    } else {
+        comp_chunks[1]
+    };
     let mut input_block = Block::default()
-        .borders(Borders::BOTTOM)
+        .borders(Borders::ALL)
+        .border_type(ratatui::widgets::BorderType::Rounded)
         .border_style(Style::default().fg(composer_border_color))
-        .style(Style::default().bg(tok.card_bg).fg(tok.fg_primary));
+        .style(Style::default().bg(tok.bg).fg(tok.fg_primary));
     if visual_rows.len() > visible {
         input_block = input_block.title_bottom(
             Line::from(format!(" {}/{} ", cur_row + 1, visual_rows.len()))
@@ -1631,7 +1799,7 @@ pub fn draw_v8_layout(f: &mut Frame, state: &mut TuiState) {
                 .right_aligned(),
         );
     }
-    state.input_inner_rect = Some(input_block.inner(comp_chunks[1]));
+    state.input_inner_rect = Some(input_block.inner(input_box_rect));
 
     let end_row = (scroll + visible).min(visual_rows.len());
     let input_lines: Vec<Line<'static>> = visual_rows[scroll..end_row]
@@ -1650,7 +1818,7 @@ pub fn draw_v8_layout(f: &mut Frame, state: &mut TuiState) {
         })
         .collect();
     let input = Paragraph::new(input_lines).block(input_block);
-    f.render_widget(input, comp_chunks[1]);
+    f.render_widget(input, input_box_rect);
 
     let tok = super::theme::ThemeTokens::for_theme(t);
     let keycap = |label: &'static str| {

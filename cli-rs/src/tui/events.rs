@@ -52,7 +52,7 @@ pub const ACTION_PALETTE_ITEMS: &[(&str, &str)] = &[
     ("routing", "Routing Explain (/routing)"),
     ("settings", "Settings (/settings)"),
     ("doctor", "Run /doctor"),
-    ("theme", "Cycle Theme (^T)"),
+    ("theme", "Theme Picker (^T)"),
     ("sessions", "Sessions (/sessions)"),
     ("help", "Shortcuts Help (/help)"),
 ];
@@ -441,6 +441,11 @@ impl TuiState {
                 step_cursor(cursor, 5);
                 true
             }
+            OverlayModal::ThemePicker { cursor, .. } => {
+                step_cursor(cursor, TuiTheme::ALL.len());
+                self.theme = TuiTheme::ALL[*cursor];
+                true
+            }
             OverlayModal::ActionPalette { cursor, .. } => {
                 step_cursor(cursor, palette_len);
                 true
@@ -502,6 +507,12 @@ impl TuiState {
             }
             OverlayModal::Sessions { cursor } => *cursor = idx,
             OverlayModal::Settings { cursor } => *cursor = idx,
+            OverlayModal::ThemePicker { cursor, .. } => {
+                let n = TuiTheme::ALL.len();
+                let next = idx.min(n.saturating_sub(1));
+                *cursor = next;
+                self.theme = TuiTheme::ALL[next];
+            }
             OverlayModal::ActionPalette { cursor, .. } => *cursor = idx,
             OverlayModal::Jobs { cursor } => *cursor = idx,
             OverlayModal::Endpoints(mode) => {
@@ -555,6 +566,13 @@ impl TuiState {
                     cmd_tx,
                 );
             }
+            OverlayModal::ThemePicker { cursor, .. } => {
+                let n = TuiTheme::ALL.len();
+                let next = idx.min(n.saturating_sub(1));
+                *cursor = next;
+                self.theme = TuiTheme::ALL[next];
+                self.handle_theme_picker_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+            }
             OverlayModal::Jobs { cursor } => {
                 *cursor = idx;
             }
@@ -605,6 +623,9 @@ impl TuiState {
                         self.show_keybindings = false;
                         self.modal_scroll = 0;
                     } else if self.modal_dismissible_on_outside_click() {
+                        if let OverlayModal::ThemePicker { previous, .. } = self.modal {
+                            self.theme = previous;
+                        }
                         self.modal = OverlayModal::None;
                         self.modal_scroll = 0;
                     }
@@ -1185,11 +1206,7 @@ impl TuiState {
                     return;
                 }
                 KeyCode::Char('t') | KeyCode::Char('T') => {
-                    self.theme = self.theme.cycle_all();
-                    self.push_item(
-                        TranscriptKind::System,
-                        format!("Theme: {}", self.theme.label()),
-                    );
+                    self.open_theme_picker();
                     return;
                 }
                 KeyCode::Char('j') | KeyCode::Char('J') => {
@@ -1537,6 +1554,10 @@ impl TuiState {
             self.handle_action_palette_key(key, cmd_tx);
             return;
         }
+        if matches!(self.modal, OverlayModal::ThemePicker { .. }) {
+            self.handle_theme_picker_key(key);
+            return;
+        }
         match key.code {
             KeyCode::Esc => {
                 self.modal = OverlayModal::None;
@@ -1712,11 +1733,7 @@ impl TuiState {
                             let _ = cmd_tx.send(WorkerCmd::Slash(format!("/mode {mode}")));
                         }
                         3 => {
-                            self.theme = self.theme.cycle_all();
-                            self.push_item(
-                                TranscriptKind::System,
-                                format!("Theme: {}", self.theme.label()),
-                            );
+                            self.open_theme_picker();
                         }
                         4 => {
                             self.open_endpoints_modal();
@@ -1850,11 +1867,7 @@ impl TuiState {
                     }
                     Some("doctor") => self.open_doctor_modal(),
                     Some("theme") => {
-                        self.theme = self.theme.cycle_all();
-                        self.push_item(
-                            TranscriptKind::System,
-                            format!("Theme: {}", self.theme.label()),
-                        );
+                        self.open_theme_picker();
                     }
                     Some("sessions") => {
                         self.refresh_sessions();
@@ -3088,11 +3101,7 @@ impl TuiState {
             return;
         }
         if trimmed == "/theme" {
-            self.theme = self.theme.cycle_all();
-            self.push_item(
-                TranscriptKind::System,
-                format!("Theme: {}", self.theme.label()),
-            );
+            self.open_theme_picker();
             return;
         }
         if let Some(arg) = trimmed.strip_prefix("/theme ") {
@@ -3345,5 +3354,106 @@ mod permission_mode_lock_tests {
             .transcript
             .last()
             .is_some_and(|item| item.text.contains("Mode locked by --yes: autonomous.")));
+    }
+
+    #[tokio::test]
+    async fn theme_picker_live_previews_commits_and_cancels() {
+        let workspace =
+            std::env::temp_dir().join(format!("champ-tui-theme-picker-{}", std::process::id()));
+        let endpoint = crate::agent::llm::LlmEndpoint {
+            id: "theme-picker-test".into(),
+            name: "theme-picker-test".into(),
+            kind: crate::agent::providers::ProviderKind::Ollama,
+            base_url: "http://127.0.0.1:9".into(),
+            model: "test".into(),
+            api_key: None,
+            capabilities: crate::agent::providers::detect_capabilities(
+                crate::agent::providers::ProviderKind::Ollama,
+                "test",
+                None,
+            ),
+        };
+        let ctx = crate::agent::AgentRuntimeContext::new(&workspace, endpoint, false, true).await;
+        let mut state = TuiState::new(&workspace, &ctx, TuiTheme::Light);
+
+        state.open_theme_picker();
+        assert_eq!(state.theme, TuiTheme::Light);
+        // Down previews immediately
+        state.handle_theme_picker_key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE));
+        assert_eq!(state.theme, TuiTheme::Dark);
+        state.handle_theme_picker_key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE));
+        assert_eq!(state.theme, TuiTheme::MidnightIndigo);
+        // Esc restores previous theme
+        state.handle_theme_picker_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+        assert_eq!(state.theme, TuiTheme::Light);
+        assert_eq!(state.modal, OverlayModal::None);
+
+        // Number jump + Enter commits
+        state.open_theme_picker();
+        state.handle_theme_picker_key(KeyEvent::new(KeyCode::Char('4'), KeyModifiers::NONE));
+        assert_eq!(state.theme, TuiTheme::Aurora);
+        state.handle_theme_picker_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        assert_eq!(state.theme, TuiTheme::Aurora);
+        assert_eq!(state.modal, OverlayModal::None);
+    }
+}
+
+impl TuiState {
+    pub fn open_theme_picker(&mut self) {
+        let cursor = TuiTheme::ALL
+            .iter()
+            .position(|&p| p == self.theme)
+            .unwrap_or(0);
+        self.modal = OverlayModal::ThemePicker {
+            cursor,
+            previous: self.theme,
+        };
+    }
+
+    pub(crate) fn handle_theme_picker_key(&mut self, key: KeyEvent) {
+        let OverlayModal::ThemePicker { cursor, previous } = self.modal else {
+            return;
+        };
+        let n = TuiTheme::ALL.len();
+        match key.code {
+            KeyCode::Up | KeyCode::Char('k') | KeyCode::Char('K') => {
+                let next = if cursor == 0 { n - 1 } else { cursor - 1 };
+                self.theme = TuiTheme::ALL[next];
+                self.modal = OverlayModal::ThemePicker {
+                    cursor: next,
+                    previous,
+                };
+            }
+            KeyCode::Down | KeyCode::Char('j') | KeyCode::Char('J') => {
+                let next = (cursor + 1) % n;
+                self.theme = TuiTheme::ALL[next];
+                self.modal = OverlayModal::ThemePicker {
+                    cursor: next,
+                    previous,
+                };
+            }
+            KeyCode::Char(c) if ('1'..='6').contains(&c) => {
+                let idx = (c as usize) - ('1' as usize);
+                if idx < n {
+                    self.theme = TuiTheme::ALL[idx];
+                    self.modal = OverlayModal::ThemePicker {
+                        cursor: idx,
+                        previous,
+                    };
+                }
+            }
+            KeyCode::Enter => {
+                self.modal = OverlayModal::None;
+                self.push_item(
+                    TranscriptKind::System,
+                    format!("Theme: {}", self.theme.label()),
+                );
+            }
+            KeyCode::Esc | KeyCode::Char('q') | KeyCode::Char('Q') => {
+                self.theme = previous;
+                self.modal = OverlayModal::None;
+            }
+            _ => {}
+        }
     }
 }
