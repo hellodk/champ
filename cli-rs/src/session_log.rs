@@ -16,6 +16,18 @@ pub fn append_agent_turn(
     user: &str,
     assistant: &str,
 ) -> Result<(), String> {
+    append_agent_turn_with_tools(workspace, session_id, model, user, assistant, &[])
+}
+
+/// Append a completed agent turn while preserving tool-call trace entries for debugging.
+pub fn append_agent_turn_with_tools(
+    workspace: &Path,
+    session_id: Option<&str>,
+    model: &str,
+    user: &str,
+    assistant: &str,
+    tool_trace: &[serde_json::Value],
+) -> Result<(), String> {
     let id = session_id
         .filter(|s| is_valid_session_id(s))
         .map(str::to_string)
@@ -37,15 +49,17 @@ pub fn append_agent_turn(
         crate::security::append_line_no_symlink(&path, &header.to_string())?;
     }
     let seq = count_records(&path).unwrap_or(0) + 1;
+    let mut messages = vec![serde_json::json!({"role": "user", "content": user})];
+    for entry in tool_trace {
+        messages.push(entry.clone());
+    }
+    messages.push(serde_json::json!({"role": "assistant", "content": assistant}));
     let record = serde_json::json!({
         "v": 1,
         "kind": "messages",
         "seq": seq,
         "at": now_ms(),
-        "messages": [
-            {"role": "user", "content": user},
-            {"role": "assistant", "content": assistant}
-        ]
+        "messages": messages
     });
     crate::security::append_line_no_symlink(&path, &record.to_string())?;
     Ok(())
@@ -517,6 +531,23 @@ mod tests {
         let p = sessions_dir(&ws).join("s1.jsonl");
         assert!(p.exists());
         let _ = std::fs::remove_dir_all(ws);
+    }
+
+    #[test]
+    fn append_agent_turn_with_tools_persists_tool_traces() {
+        let ws = std::env::temp_dir().join(format!("champ-slog-tools-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&ws);
+        std::fs::create_dir_all(&ws).unwrap();
+        let trace = vec![
+            serde_json::json!({"role": "assistant", "content": "", "tool_calls": [{"id": "c1", "function": {"name": "read_file"}}]}),
+            serde_json::json!({"role": "tool", "tool_call_id": "c1", "content": "1: fn main() {}"}),
+        ];
+        append_agent_turn_with_tools(&ws, Some("s2"), "m", "inspect", "done", &trace).unwrap();
+        let raw = std::fs::read_to_string(sessions_dir(&ws).join("s2.jsonl")).unwrap();
+        assert!(raw.contains("\"tool_calls\""));
+        assert!(raw.contains("read_file"));
+        assert!(raw.contains("\"role\":\"tool\""));
+        let _ = std::fs::remove_dir_all(&ws);
     }
 
     #[test]

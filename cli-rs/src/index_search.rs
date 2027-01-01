@@ -98,10 +98,21 @@ fn detect_index_staleness(workspace: &Path, manifest: &IndexManifest) -> Option<
             Ok(meta) => {
                 if meta.len() != state.size {
                     resized += 1;
-                } else if meta.len() <= MAX_HASH_BYTES && !state.sha256.is_empty() {
-                    if let Ok(bytes) = fs::read(&abs) {
-                        if crate::index_cmd::sha256_hex(&bytes) != state.sha256 {
-                            modified += 1;
+                } else {
+                    let cur_mtime_ns = meta
+                        .modified()
+                        .ok()
+                        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                        .map(|d| d.as_nanos());
+                    // Metadata-first fast path: skip SHA-256 when size and mtime both match.
+                    if state.mtime_ns.is_some() && cur_mtime_ns == state.mtime_ns {
+                        continue;
+                    }
+                    if meta.len() <= MAX_HASH_BYTES && !state.sha256.is_empty() {
+                        if let Ok(bytes) = fs::read(&abs) {
+                            if crate::index_cmd::sha256_hex(&bytes) != state.sha256 {
+                                modified += 1;
+                            }
                         }
                     }
                 }
@@ -478,7 +489,9 @@ fn format_search_header(
     if semantic_used {
         return format!("Semantic search results for: \"{query}\" (vector)\n");
     }
-    let mut header = format!("Keyword fallback search for: \"{query}\" (no vector index used)\n");
+    let mut header = format!(
+        "Keyword fallback search for: \"{query}\" (no vector index used — run `champ index --rebuild` for semantic + FTS5 search)\n"
+    );
     if let Some(best) = best_keyword_score {
         if best < LOW_CONFIDENCE_KEYWORD_THRESHOLD {
             header.push_str(&format!(
@@ -1334,6 +1347,7 @@ mod tests {
             crate::index_cmd::IndexFileState {
                 sha256: crate::index_cmd::sha256_hex(orig.as_bytes()),
                 size: orig.len() as u64,
+                mtime_ns: None,
                 chunks: 1,
             },
         );
@@ -1380,6 +1394,48 @@ mod tests {
         let hits = keyword_hits(&dir, "calculate_tax", 3);
         assert_eq!(hits[0].0, "src/real.rs");
         assert!(hits[0].3 > hits[1].3);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn detect_index_staleness_skips_hashing_when_size_and_mtime_match() {
+        let dir = std::env::temp_dir().join(format!("champ-stale-mtime-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let rel = "fast.rs";
+        let content = "pub fn fast() {}\n";
+        let path = dir.join(rel);
+        fs::write(&path, content).unwrap();
+        let mtime_ns = fs::metadata(&path)
+            .unwrap()
+            .modified()
+            .unwrap()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+
+        // Intentionally store a bogus sha256: matching size + mtime must short-circuit without hashing.
+        let mut files = HashMap::new();
+        files.insert(
+            rel.to_string(),
+            crate::index_cmd::IndexFileState {
+                sha256: "0000".into(),
+                size: content.len() as u64,
+                mtime_ns: Some(mtime_ns),
+                chunks: 1,
+            },
+        );
+        let manifest = IndexManifest {
+            version: crate::index_cmd::INDEX_MANIFEST_VERSION,
+            embedding_model_id: "m".into(),
+            embedding_identity: Some("http://localhost|m".into()),
+            embedding_dimension: Some(4),
+            ignore_fingerprint: "fp".into(),
+            chunk_count: 1,
+            files,
+            created_at: "2026-01-01T00:00:00Z".into(),
+        };
+        assert!(detect_index_staleness(&dir, &manifest).is_none());
         let _ = fs::remove_dir_all(&dir);
     }
 }
