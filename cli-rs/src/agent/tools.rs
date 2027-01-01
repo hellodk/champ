@@ -1414,6 +1414,62 @@ fn try_ripgrep_search(
     }
 }
 
+fn try_ripgrep_file_search(
+    workspace: &Path,
+    root: &Path,
+    pattern: &str,
+    limit: usize,
+    layers: &crate::policy_cmd::PolicyLayers,
+    headless: bool,
+    auto_approve: bool,
+) -> Option<String> {
+    use std::io::BufRead;
+
+    let mut child = std::process::Command::new("rg")
+        .arg("--files")
+        .arg("--null")
+        .arg("--glob")
+        .arg(pattern)
+        .arg("--")
+        .arg(root)
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .ok()?;
+    let stdout = child.stdout.take()?;
+    let mut reader = std::io::BufReader::new(stdout);
+    let mut buf = Vec::new();
+    let mut matches = Vec::new();
+    while reader.read_until(0, &mut buf).ok()? > 0 {
+        if buf.last() == Some(&0) {
+            buf.pop();
+        }
+        let raw = String::from_utf8_lossy(&buf).into_owned();
+        buf.clear();
+        let p = Path::new(&raw);
+        if !entry_readable_under_policy(layers, workspace, p, false, headless, auto_approve) {
+            continue;
+        }
+        let rel_p = strip_prefix(workspace, p).replace('\\', "/");
+        matches.push(rel_p);
+        if matches.len() >= limit {
+            let _ = child.kill();
+            break;
+        }
+    }
+    let status = child.wait().ok()?;
+    // If killed early at limit, we already have bounded results.
+    if matches.len() < limit && !matches!(status.code(), Some(0 | 1)) {
+        return None;
+    }
+    if matches.is_empty() {
+        Some("no matching files\n".into())
+    } else {
+        matches.sort();
+        Some(matches.join("\n") + "\n")
+    }
+}
+
 fn load_search_policy_layers(
     workspace: &Path,
     session_rules: &[crate::policy_cmd::PolicyRule],
@@ -1825,6 +1881,18 @@ pub(super) async fn execute_inner_with_context(
                 .unwrap_or(MAX_FILE_SEARCH);
             let root = resolve_in_workspace(workspace, &sub)?;
             let layers = load_search_policy_layers(workspace, session_rules)?;
+            // Fast path: stream file list from ripgrep (`rg --files --null`) when available.
+            if let Some(rg_out) = try_ripgrep_file_search(
+                workspace,
+                &root,
+                &pattern,
+                limit,
+                &layers,
+                headless,
+                auto_approve,
+            ) {
+                return Ok(rg_out);
+            }
             let glob_re = glob_to_regex(&pattern)?;
             let mut matches = Vec::new();
             for entry in WalkDir::new(&root)
