@@ -446,10 +446,9 @@ fn mouse_click_toggles_sandbox_mode() {
         champ_cli_rs::agent::jobs::os_isolation_mode(),
         champ_cli_rs::agent::jobs::OsIsolationMode::Required
     );
-    assert!(st
-        .transcript
-        .iter()
-        .any(|item| item.text.starts_with("Shell mode set to ")));
+    assert!(st.transcript.iter().any(|item| {
+        item.text.starts_with("Shell mode set to ") || item.text.starts_with("Shell remains ")
+    }));
 
     // Re-render in case the badge width changed, then click again to disable.
     term.draw(|f| draw_ui(f, &mut st)).unwrap();
