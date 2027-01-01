@@ -783,7 +783,7 @@ pub async fn run_from_flags(workspace: &Path, flags: &Flags, task: &str) -> i32 
         None
     };
     let headless = flags.json || flags.rpc || !stdin_is_tty();
-    let res = run_turn(
+    let res = run_turn_with_trace(
         workspace,
         flags,
         task,
@@ -795,7 +795,7 @@ pub async fn run_from_flags(workspace: &Path, flags: &Flags, task: &str) -> i32 
     )
     .await;
     let code = match res {
-        Ok((reply, status)) => {
+        Ok((reply, status, tool_trace)) => {
             let terminal =
                 runtime_lifecycle::TerminalStatus::from_loop_status(status, turn.is_cancelled());
             let _ = turn.finish(terminal);
@@ -803,12 +803,13 @@ pub async fn run_from_flags(workspace: &Path, flags: &Flags, task: &str) -> i32 
                 let model = resolve_flags_endpoint_in_workspace(workspace, flags)
                     .map(|e| e.model)
                     .unwrap_or_else(|_| "unknown".into());
-                let _ = crate::session_log::append_agent_turn(
+                let _ = crate::session_log::append_agent_turn_with_tools(
                     workspace,
                     flags.session.as_deref(),
                     &model,
                     task,
                     &reply,
+                    &tool_trace,
                 );
             }
             0
@@ -827,6 +828,40 @@ pub async fn run_from_flags(workspace: &Path, flags: &Flags, task: &str) -> i32 
     code
 }
 
+fn extract_turn_tool_trace(messages: &[Value]) -> Vec<Value> {
+    const MAX_TRACE_CONTENT_CHARS: usize = 4_000;
+    let mut out = Vec::new();
+    for msg in messages {
+        let role = msg.get("role").and_then(|v| v.as_str()).unwrap_or("");
+        if role == "assistant" {
+            if let Some(tcs) = msg.get("tool_calls").and_then(|v| v.as_array()) {
+                if !tcs.is_empty() {
+                    out.push(json!({
+                        "role": "assistant",
+                        "content": msg.get("content").and_then(|v| v.as_str()).unwrap_or(""),
+                        "tool_calls": tcs,
+                    }));
+                }
+            }
+        } else if role == "tool" {
+            let raw = msg.get("content").and_then(|v| v.as_str()).unwrap_or("");
+            let scrubbed = crate::security::scrub_secrets_unbounded(raw);
+            let content = if scrubbed.chars().count() > MAX_TRACE_CONTENT_CHARS {
+                let head: String = scrubbed.chars().take(MAX_TRACE_CONTENT_CHARS).collect();
+                format!("{head}\n… [truncated in session log]")
+            } else {
+                scrubbed
+            };
+            out.push(json!({
+                "role": "tool",
+                "tool_call_id": msg.get("tool_call_id").and_then(|v| v.as_str()).unwrap_or(""),
+                "content": content,
+            }));
+        }
+    }
+    out
+}
+
 #[allow(clippy::too_many_arguments)]
 pub async fn run_turn(
     workspace: &Path,
@@ -836,8 +871,24 @@ pub async fn run_turn(
     hooks: &mut TurnHooks,
     jsonl: &mut Option<jsonl::JsonlEventSink>,
     endpoint: Option<&llm::LlmEndpoint>,
-    _mcp: Option<&crate::mcp_client::McpHub>,
+    mcp: Option<&crate::mcp_client::McpHub>,
 ) -> Result<(String, &'static str), String> {
+    run_turn_with_trace(workspace, flags, task, headless, hooks, jsonl, endpoint, mcp)
+        .await
+        .map(|(reply, status, _)| (reply, status))
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn run_turn_with_trace(
+    workspace: &Path,
+    flags: &Flags,
+    task: &str,
+    headless: bool,
+    hooks: &mut TurnHooks,
+    jsonl: &mut Option<jsonl::JsonlEventSink>,
+    endpoint: Option<&llm::LlmEndpoint>,
+    _mcp: Option<&crate::mcp_client::McpHub>,
+) -> Result<(String, &'static str, Vec<Value>), String> {
     let profile = crate::policy_cmd::resolve_permission_profile_for_flags(flags)?;
     let read_only = profile.read_only();
     if flags.commit && read_only {
@@ -925,6 +976,7 @@ pub async fn run_turn(
         workspace,
     )
     .await;
+    let msg_start = ctx.messages.len();
     let result = run_loop_with_ctx(
         &mut ctx,
         task,
@@ -936,6 +988,11 @@ pub async fn run_turn(
         None,
     )
     .await;
+    let tool_trace = ctx
+        .messages
+        .get(msg_start..)
+        .map(extract_turn_tool_trace)
+        .unwrap_or_default();
     if flags.commit {
         if let Ok((_, "success")) = &result {
             let paths: Vec<String> = ctx.last_turn_edited_paths.clone();
@@ -978,7 +1035,7 @@ pub async fn run_turn(
             }
         }
     }
-    result
+    result.map(|(reply, status)| (reply, status, tool_trace))
 }
 
 pub fn permission_read_only(flags: &Flags) -> bool {
@@ -4302,5 +4359,22 @@ while True:
         assert!(is_workspace_mutating_shell_args(
             &json!({"command": "sed -i 's/a/b/' Dockerfile"})
         ));
+    }
+
+    #[test]
+    fn extract_turn_tool_trace_keeps_calls_scrubs_secrets_and_truncates() {
+        let msgs = vec![
+            json!({"role": "user", "content": "scan repo"}),
+            json!({"role": "assistant", "content": "", "tool_calls": [{"id": "c1", "function": {"name": "read_file"}}]}),
+            json!({"role": "tool", "tool_call_id": "c1", "content": format!("api_key=sk-1234567890abcdef1234567890 {}", "x".repeat(5_000))}),
+            json!({"role": "assistant", "content": "final answer"}),
+        ];
+        let trace = extract_turn_tool_trace(&msgs);
+        assert_eq!(trace.len(), 2);
+        assert_eq!(trace[0]["role"], "assistant");
+        assert!(trace[0]["tool_calls"].is_array());
+        let tool_content = trace[1]["content"].as_str().unwrap();
+        assert!(!tool_content.contains("sk-1234567890abcdef1234567890"));
+        assert!(tool_content.contains("[truncated in session log]"));
     }
 }
