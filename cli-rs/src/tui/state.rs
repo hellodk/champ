@@ -143,6 +143,15 @@ pub enum TuiTheme {
 }
 
 impl TuiTheme {
+    pub const ALL: [TuiTheme; 6] = [
+        Self::Light,
+        Self::Dark,
+        Self::MidnightIndigo,
+        Self::Aurora,
+        Self::WarmPaper,
+        Self::AmberTerminal,
+    ];
+
     pub fn parse_name(s: &str) -> Option<Self> {
         match s.trim().to_ascii_lowercase().as_str() {
             "dark" => Some(Self::Dark),
@@ -170,14 +179,21 @@ impl TuiTheme {
         }
     }
 
-    pub fn toggle(&self) -> Self {
+    pub fn cycle_all(self) -> Self {
         match self {
-            Self::Dark => Self::Light,
             Self::Light => Self::Dark,
+            Self::Dark => Self::MidnightIndigo,
             Self::MidnightIndigo => Self::Aurora,
             Self::Aurora => Self::WarmPaper,
             Self::WarmPaper => Self::AmberTerminal,
-            Self::AmberTerminal => Self::Dark,
+            Self::AmberTerminal => Self::Light,
+        }
+    }
+
+    pub fn toggle(&self) -> Self {
+        match self {
+            Self::Light => Self::Dark,
+            _ => Self::Light,
         }
     }
 
@@ -2024,7 +2040,10 @@ impl TuiState {
                 "Run connectivity & dependency diagnostics".into(),
             ),
             ("/mode".into(), "Set permission profile".into()),
-            ("/theme".into(), "Switch theme (/theme light|dark)".into()),
+            (
+                "/theme".into(),
+                "Switch theme (/theme [light|dark|indigo|aurora|paper|amber])".into(),
+            ),
             ("/settings".into(), "Open settings & theme".into()),
             ("/compact".into(), "Compact context window".into()),
             (

@@ -903,7 +903,14 @@ fn run_provider_remove(argv: &[String]) -> (i32, String, String) {
         }
     };
 
-    let removed = doc["endpoints"].as_array_mut().unwrap().remove(idx);
+    let Some(endpoints) = doc.get_mut("endpoints").and_then(|v| v.as_array_mut()) else {
+        return (
+            1,
+            String::new(),
+            "champ: invalid providers.json: missing endpoints array\n".into(),
+        );
+    };
+    let removed = endpoints.remove(idx);
     let removed_id = removed
         .get("id")
         .and_then(|v| v.as_str())
@@ -2609,7 +2616,14 @@ pub fn run_model(workspace: &Path, argv: &[String]) -> (i32, String, String) {
                     if doc.get("pools").and_then(|v| v.as_array()).is_none() {
                         doc["pools"] = json!([]);
                     }
-                    doc["pools"].as_array_mut().unwrap().push(pool_obj);
+                    let Some(pools) = doc.get_mut("pools").and_then(|v| v.as_array_mut()) else {
+                        return (
+                            1,
+                            String::new(),
+                            "champ: invalid providers.json: pools is not an array\n".into(),
+                        );
+                    };
+                    pools.push(pool_obj);
                     let count = ep_ids.len();
                     match write_providers_document(&doc) {
                         Ok(()) => (

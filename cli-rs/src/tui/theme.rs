@@ -331,6 +331,15 @@ mod tests {
         assert_eq!(TuiTheme::from_flag(None), TuiTheme::Light);
         assert_eq!(TuiTheme::Light.toggle(), TuiTheme::Dark);
         assert_eq!(TuiTheme::Dark.toggle(), TuiTheme::Light);
+        assert_eq!(TuiTheme::ALL.len(), 6);
+        let mut cur = TuiTheme::Light;
+        let mut seen = Vec::new();
+        for _ in 0..TuiTheme::ALL.len() {
+            seen.push(cur);
+            cur = cur.cycle_all();
+        }
+        assert_eq!(seen.as_slice(), &TuiTheme::ALL);
+        assert_eq!(cur, TuiTheme::Light);
         assert_eq!(TuiTheme::parse_name("light"), Some(TuiTheme::Light));
         assert_eq!(TuiTheme::parse_name("dark"), Some(TuiTheme::Dark));
         assert_eq!(TuiTheme::parse_name("indigo"), Some(TuiTheme::MidnightIndigo));

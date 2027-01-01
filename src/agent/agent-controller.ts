@@ -330,8 +330,7 @@ export class AgentController {
   // Inline import type avoids a top-level circular-dependency risk; analytics
   // is optional infrastructure and should not be in the core import chain.
   private analyticsInstance:
-    | import("../observability/agent-analytics").AgentAnalytics
-    | null = null;
+    import("../observability/agent-analytics").AgentAnalytics | null = null;
   private analyticsAgentName = "champ";
   /**
    * Files the model has read in this session. Used to enforce the
@@ -496,8 +495,7 @@ export class AgentController {
   }
 
   getAnalytics():
-    | import("../observability/agent-analytics").AgentAnalytics
-    | null {
+    import("../observability/agent-analytics").AgentAnalytics | null {
     return this.analyticsInstance;
   }
 
@@ -509,8 +507,7 @@ export class AgentController {
   }
 
   getMetrics():
-    | import("../observability/metrics-collector").MetricsCollector
-    | undefined {
+    import("../observability/metrics-collector").MetricsCollector | undefined {
     return this.metrics;
   }
 
@@ -956,8 +953,9 @@ export class AgentController {
       if (activeProvider.ready) {
         try {
           await activeProvider.ready();
-        } catch {
+        } catch (err) {
           // A readiness probe must never block a turn; providers fall back.
+          console.debug("[Champ] provider readiness probe failed:", err);
         }
       }
 
@@ -1091,8 +1089,9 @@ export class AgentController {
         try {
           this.analyticsInstance.startTask(this.analyticsAgentName);
           analyticsActive = true;
-        } catch {
-          // ignore — analytics failure must not break the message path
+        } catch (err) {
+          // Analytics failure must not break the message path.
+          console.debug("[Champ] analytics startTask failed:", err);
         }
       }
 
@@ -1768,8 +1767,12 @@ export class AgentController {
                 false,
                 "stream error",
               );
-            } catch {
-              // ignore — analytics failure must not break the message path
+            } catch (err) {
+              // Analytics failure must not break the message path.
+              console.debug(
+                "[Champ] analytics stream error recording failed:",
+                err,
+              );
             }
           }
           const text = collectedText.join("");
@@ -2206,8 +2209,8 @@ export class AgentController {
                 turnId: correlation.turnId,
                 toolCallId: call.id,
               });
-            } catch {
-              // Ignore metrics errors
+            } catch (err) {
+              console.debug("[Champ] tool metrics recording failed:", err);
             }
           }
 
@@ -2366,8 +2369,9 @@ export class AgentController {
             iterationRan && !hadError,
             iterationRan ? undefined : "aborted before first iteration",
           );
-        } catch {
-          // ignore — analytics failure must not break the message path
+        } catch (err) {
+          // Analytics failure must not break the message path.
+          console.debug("[Champ] analytics endTask failed:", err);
         }
       }
 
@@ -2389,8 +2393,9 @@ export class AgentController {
             sessionId: correlation.sessionId,
             turnId: correlation.turnId,
           });
-        } catch {
-          // ignore — metrics failure must not break the message path
+        } catch (err) {
+          // Metrics failure must not break the message path.
+          console.debug("[Champ] turn metrics recording failed:", err);
         }
       }
 
@@ -2484,9 +2489,10 @@ ${truncateToolOutput(result.output)}
     for (const listener of this.streamListeners) {
       try {
         listener(delta);
-      } catch {
+      } catch (err) {
         // Swallow listener errors to prevent one bad consumer from
         // breaking the stream.
+        console.debug("[Champ] stream listener error:", err);
       }
     }
   }
@@ -2495,8 +2501,9 @@ ${truncateToolOutput(result.output)}
     for (const listener of this.iterationStartListeners) {
       try {
         listener(iteration, totalTokens);
-      } catch {
+      } catch (err) {
         // Swallow listener errors — analytics/UI consumers must not break the loop.
+        console.debug("[Champ] iteration listener error:", err);
       }
     }
   }
@@ -2505,8 +2512,9 @@ ${truncateToolOutput(result.output)}
     for (const listener of this.statusListeners) {
       try {
         listener(event);
-      } catch {
+      } catch (err) {
         // Swallow listener errors — UI status must never break the loop.
+        console.debug("[Champ] status listener error:", err);
       }
     }
   }

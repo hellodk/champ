@@ -533,32 +533,38 @@ fn transcript_prefix_lines(state: &TuiState, width: u16) -> TranscriptRenderResu
     for item in &state.transcript {
         let item_start = lines.len();
         let card_bg = match item.kind {
-            TranscriptKind::User => t.user_card_bg(),
-            _ => t.llm_card_bg(),
+            TranscriptKind::User => tok.user_card_bg,
+            _ => tok.card_bg,
         };
         let bar_color = match item.kind {
-            TranscriptKind::Error => t.err(),
-            TranscriptKind::User if item.inline_error.is_some() => t.err(),
-            TranscriptKind::User => t.accent(),
+            TranscriptKind::Error => tok.error,
+            TranscriptKind::User if item.inline_error.is_some() => tok.error,
+            TranscriptKind::User => tok.accent,
+            TranscriptKind::Assistant => tok.success,
             TranscriptKind::Tool => {
                 let lower = item.text.to_ascii_lowercase();
                 if lower.contains("shell") || lower.contains("terminal") || lower.contains("test") {
                     tok.sem_shell
-                } else if lower.contains("mcp") || lower.contains("web") || lower.contains("delegate") {
+                } else if lower.contains("mcp")
+                    || lower.contains("web")
+                    || lower.contains("delegate")
+                {
                     tok.sem_mcp
-                } else if lower.contains("write") || lower.contains("edit") || lower.contains("delete") {
+                } else if lower.contains("write")
+                    || lower.contains("edit")
+                    || lower.contains("delete")
+                {
                     tok.sem_write
                 } else {
                     tok.sem_read
                 }
             }
             TranscriptKind::System => tok.fg_tertiary,
-            _ => t.hairline(),
         };
         let text_fg = match item.kind {
-            TranscriptKind::Error => t.err(),
+            TranscriptKind::Error => tok.error,
             TranscriptKind::System => tok.fg_tertiary,
-            _ => t.fg(),
+            _ => tok.fg_primary,
         };
         let row_style = Style::default().bg(card_bg);
 
@@ -590,6 +596,7 @@ fn transcript_prefix_lines(state: &TuiState, width: u16) -> TranscriptRenderResu
             .bg(t.user_card_bg());
         let mut in_fence = false;
         let fence_border_w = content_w.clamp(12, 80);
+        let mut role_glyph_pending = meta_left.is_empty() && meta_right.is_empty();
         for raw_l in item.text.split('\n') {
             let l = raw_l.strip_suffix('\r').unwrap_or(raw_l);
             if item.kind == TranscriptKind::Assistant {
@@ -600,6 +607,7 @@ fn transcript_prefix_lines(state: &TuiState, width: u16) -> TranscriptRenderResu
             }
             if item.kind == TranscriptKind::Assistant && l.trim_start().starts_with("```") {
                 in_fence = !in_fence;
+                role_glyph_pending = false;
                 let lang = l.trim_start().trim_start_matches('`').trim();
                 let label = if in_fence {
                     let prefix = if lang.is_empty() {
@@ -630,10 +638,40 @@ fn transcript_prefix_lines(state: &TuiState, width: u16) -> TranscriptRenderResu
                 vec![l.to_string()]
             };
             for row_text in wrapped_rows {
-                let mut spans = vec![Span::styled(
-                    "▎ ",
-                    Style::default().fg(bar_color).bg(card_bg),
-                )];
+                let mut spans = if role_glyph_pending {
+                    role_glyph_pending = false;
+                    match item.kind {
+                        TranscriptKind::User => vec![
+                            Span::styled("▎ ", Style::default().fg(bar_color).bg(card_bg)),
+                            Span::styled(
+                                "› ",
+                                Style::default()
+                                    .fg(tok.accent)
+                                    .bg(card_bg)
+                                    .add_modifier(Modifier::BOLD),
+                            ),
+                        ],
+                        TranscriptKind::Assistant => vec![
+                            Span::styled("▎ ", Style::default().fg(bar_color).bg(card_bg)),
+                            Span::styled(
+                                "✦ ",
+                                Style::default()
+                                    .fg(tok.success)
+                                    .bg(card_bg)
+                                    .add_modifier(Modifier::BOLD),
+                            ),
+                        ],
+                        _ => vec![Span::styled(
+                            "▎ ",
+                            Style::default().fg(bar_color).bg(card_bg),
+                        )],
+                    }
+                } else {
+                    vec![Span::styled(
+                        "▎ ",
+                        Style::default().fg(bar_color).bg(card_bg),
+                    )]
+                };
                 if item.kind == TranscriptKind::Assistant && in_fence {
                     spans.push(Span::styled(
                         row_text,
@@ -1036,9 +1074,10 @@ fn record_rail_click_regions(
 
 pub fn draw_v8_layout(f: &mut Frame, state: &mut TuiState) {
     let t = state.theme;
+    let tok = super::theme::ThemeTokens::for_theme(t);
     let area = f.area();
     f.render_widget(
-        Block::default().style(Style::default().bg(t.bg()).fg(t.fg())),
+        Block::default().style(Style::default().bg(tok.bg).fg(tok.fg_primary)),
         area,
     );
 
@@ -1316,7 +1355,7 @@ pub fn draw_v8_layout(f: &mut Frame, state: &mut TuiState) {
         let transcript = Paragraph::new(visible_slice)
             .wrap(Wrap { trim: false })
             .scroll((window_scroll, 0))
-            .style(Style::default().bg(t.bg()).fg(t.fg()));
+            .style(Style::default().bg(tok.bg).fg(tok.fg_primary));
         f.render_widget(transcript, chat_area);
 
         if let Some(child) = state
@@ -1408,10 +1447,10 @@ pub fn draw_v8_layout(f: &mut Frame, state: &mut TuiState) {
             .block(
                 Block::default()
                     .borders(Borders::LEFT)
-                    .border_style(Style::default().fg(t.hairline()))
-                    .style(Style::default().bg(t.bg()).fg(t.fg())),
+                    .border_style(Style::default().fg(tok.border))
+                    .style(Style::default().bg(tok.card_bg).fg(tok.fg_primary)),
             )
-            .style(Style::default().bg(t.bg()).fg(t.fg()));
+            .style(Style::default().bg(tok.card_bg).fg(tok.fg_primary));
         f.render_widget(rail, ra);
     } else if show_overlay_drawer {
         let w = area.width.min(34);
@@ -1429,10 +1468,10 @@ pub fn draw_v8_layout(f: &mut Frame, state: &mut TuiState) {
             .block(
                 Block::default()
                     .borders(Borders::LEFT)
-                    .border_style(Style::default().fg(t.hairline()))
-                    .style(Style::default().bg(t.elevated_bg()).fg(t.fg())),
+                    .border_style(Style::default().fg(tok.border))
+                    .style(Style::default().bg(tok.elevated_bg).fg(tok.fg_primary)),
             )
-            .style(Style::default().bg(t.elevated_bg()).fg(t.fg()));
+            .style(Style::default().bg(tok.elevated_bg).fg(tok.fg_primary));
         f.render_widget(rail, drawer);
     }
 
@@ -1470,8 +1509,8 @@ pub fn draw_v8_layout(f: &mut Frame, state: &mut TuiState) {
                 Paragraph::new(att_line).block(
                     Block::default()
                         .borders(Borders::TOP)
-                        .border_style(Style::default().fg(t.hairline()))
-                        .style(Style::default().bg(t.composer_bg()).fg(t.fg())),
+                        .border_style(Style::default().fg(tok.border))
+                        .style(Style::default().bg(tok.card_bg).fg(tok.fg_primary)),
                 ),
                 att,
             );
@@ -1510,8 +1549,8 @@ pub fn draw_v8_layout(f: &mut Frame, state: &mut TuiState) {
             Paragraph::new(tray_lines).block(
                 Block::default()
                     .borders(Borders::TOP)
-                    .border_style(Style::default().fg(t.hairline()))
-                    .style(Style::default().bg(t.composer_bg()).fg(t.fg())),
+                    .border_style(Style::default().fg(tok.border))
+                    .style(Style::default().bg(tok.card_bg).fg(tok.fg_primary)),
             ),
             tray,
         );
@@ -1553,8 +1592,8 @@ pub fn draw_v8_layout(f: &mut Frame, state: &mut TuiState) {
         Paragraph::new(top.line).block(
             Block::default()
                 .borders(Borders::TOP)
-                .border_style(Style::default().fg(t.hairline()))
-                .style(Style::default().bg(t.composer_bg()).fg(t.fg())),
+                .border_style(Style::default().fg(tok.border))
+                .style(Style::default().bg(tok.card_bg).fg(tok.fg_primary)),
         ),
         comp_chunks[0],
     );
@@ -1584,7 +1623,7 @@ pub fn draw_v8_layout(f: &mut Frame, state: &mut TuiState) {
     let mut input_block = Block::default()
         .borders(Borders::BOTTOM)
         .border_style(Style::default().fg(composer_border_color))
-        .style(Style::default().bg(t.composer_bg()).fg(t.fg()));
+        .style(Style::default().bg(tok.card_bg).fg(tok.fg_primary));
     if visual_rows.len() > visible {
         input_block = input_block.title_bottom(
             Line::from(format!(" {}/{} ", cur_row + 1, visual_rows.len()))
@@ -1677,7 +1716,7 @@ pub fn draw_v8_layout(f: &mut Frame, state: &mut TuiState) {
             "  ^P        Actions & command palette (primary navigation)",
             "  ^B        Toggle Context Rail / overlay drawer",
             "  Shift+Tab Cycle mode (supervised → read-only → autonomous)",
-            "  ^T        Toggle Light / Dark theme",
+            "  ^T        Cycle theme (Light, Dark, Indigo, Aurora, Paper, Amber)",
             "  ^J        Inspect background jobs",
             "  ^E        Expand / browse tool execution cards",
             "  ^L        Clear conversation",
