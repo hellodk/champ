@@ -30,8 +30,63 @@ use super::render::draw_ui;
 use super::state::{
     format_lsp_details, format_lsp_summary, format_mcp_details, format_mcp_summary,
     route_label_from_state, transcript_items_from_messages, OnboardModelRow, OnboardProbeSnapshot,
-    OnboardSavedInfo, TuiState, TuiTheme, WorkerCmd, WorkerEvent,
+    OnboardSavedInfo, SharedPendingModelSwitch, TuiState, TuiTheme, WorkerCmd, WorkerEvent,
 };
+
+fn emit_model_switch_success(
+    ep: &crate::agent::llm::LlmEndpoint,
+    tokens_est: usize,
+    mode_label: String,
+    ev_tx: &mpsc::Sender<WorkerEvent>,
+    mid_turn: bool,
+) {
+    let clean_model = super::state::format_model_display_name(&ep.model);
+    let _ = ev_tx.send(WorkerEvent::ActiveEndpointChanged {
+        endpoint_id: ep.id.clone(),
+    });
+    spawn_probe_single_endpoint(ep.clone(), ev_tx.clone());
+    let suffix = if mid_turn { " (mid-turn)" } else { "" };
+    let _ = ev_tx.send(WorkerEvent::Info(format!(
+        "Switched to {}/{} (ctx={} tokens){suffix}",
+        ep.kind.as_str(),
+        clean_model,
+        ep.capabilities.context_window
+    )));
+    let _ = ev_tx.send(WorkerEvent::SlashFinished {
+        provider: ep.kind.as_str().to_string(),
+        model: ep.model.clone(),
+        context_window: ep.capabilities.context_window,
+        tokens_est,
+        mode_label,
+        route_label: route_label_from_state(),
+    });
+}
+
+fn apply_live_model_switch(
+    ctx: &mut AgentRuntimeContext,
+    ev_tx: &mpsc::Sender<WorkerEvent>,
+    target: &str,
+    seq: Option<u64>,
+) {
+    match ctx.switch_model(target) {
+        Ok(ep) => {
+            emit_model_switch_success(
+                &ep,
+                ctx.token_calibration
+                    .estimate_messages_tokens(&ctx.messages),
+                current_mode_label(ctx),
+                ev_tx,
+                false,
+            );
+        }
+        Err(e) => {
+            let _ = ev_tx.send(WorkerEvent::Info(format!("model switch failed: {e}")));
+        }
+    }
+    if let Some(seq) = seq {
+        let _ = ev_tx.send(WorkerEvent::ModelSwitchAck { seq });
+    }
+}
 
 pub fn parse_bang_shell_command(raw: &str) -> Option<Result<&str, &'static str>> {
     let trimmed = raw.trim();
@@ -840,9 +895,12 @@ pub fn run_tui_sync(workspace: &Path, flags: &Flags) -> i32 {
             }
         }
     }
-    state.worker_tx = None;
     let (cmd_tx, cmd_rx) = mpsc::channel::<WorkerCmd>();
     let (ev_tx, ev_rx) = mpsc::channel::<WorkerEvent>();
+    let live_model_switch: SharedPendingModelSwitch = Arc::new(Mutex::new(None));
+    state.worker_tx = Some(cmd_tx.clone());
+    state.live_model_switch = Some(Arc::clone(&live_model_switch));
+    let live_model_switch_worker = Arc::clone(&live_model_switch);
     let abort_flag = Arc::new(AtomicBool::new(false));
     let lifecycle = RuntimeLifecycle::with_legacy_abort(
         InterfaceKind::Tui,
@@ -984,6 +1042,11 @@ pub fn run_tui_sync(workspace: &Path, flags: &Flags) -> i32 {
                     let Ok(turn_guard) = lifecycle_worker.begin_turn() else {
                         continue;
                     };
+                    let active_switch_seq: Arc<Mutex<Option<u64>>> = Arc::new(Mutex::new(None));
+                    let mode_for_switch = current_mode_label(&ctx);
+                    let tokens_for_switch = ctx
+                        .token_calibration
+                        .estimate_messages_tokens(&ctx.messages);
                     let mut hooks = TurnHooks {
                         on_text: Some(Box::new({
                             let tx = ev_tx.clone();
@@ -1093,6 +1156,47 @@ pub fn run_tui_sync(workspace: &Path, flags: &Flags) -> i32 {
                                 }
                             }
                         })),
+                        take_pending_model_switch: Some(Box::new({
+                            let slot = Arc::clone(&live_model_switch_worker);
+                            let seq_slot = Arc::clone(&active_switch_seq);
+                            move || {
+                                let mut guard = slot.lock().unwrap_or_else(|e| e.into_inner());
+                                let (seq, target) = guard.take()?;
+                                let mut sguard =
+                                    seq_slot.lock().unwrap_or_else(|e| e.into_inner());
+                                *sguard = Some(seq);
+                                Some(target)
+                            }
+                        })),
+                        on_model_switched: Some(Box::new({
+                            let tx = ev_tx.clone();
+                            let seq_slot = Arc::clone(&active_switch_seq);
+                            let mode_label = mode_for_switch.clone();
+                            move |res| {
+                                let seq = {
+                                    let mut sguard =
+                                        seq_slot.lock().unwrap_or_else(|e| e.into_inner());
+                                    sguard.take()
+                                };
+                                match res {
+                                    Ok(ep) => emit_model_switch_success(
+                                        ep,
+                                        tokens_for_switch,
+                                        mode_label.clone(),
+                                        &tx,
+                                        true,
+                                    ),
+                                    Err(err) => {
+                                        let _ = tx.send(WorkerEvent::Info(format!(
+                                            "model switch failed: {err}"
+                                        )));
+                                    }
+                                }
+                                if let Some(seq) = seq {
+                                    let _ = tx.send(WorkerEvent::ModelSwitchAck { seq });
+                                }
+                            }
+                        })),
                         abort: Some(turn_guard.abort_flag()),
                         cancel: Some(turn_guard.cancel_handle()),
                     };
@@ -1163,6 +1267,18 @@ pub fn run_tui_sync(workspace: &Path, flags: &Flags) -> i32 {
                                 route_label: route_label_from_state(),
                             });
                         }
+                    }
+                    // Apply any model switch queued during the final step of this turn
+                    // right after TurnFinished so failed/cancelled turns don't taint the
+                    // newly selected endpoint's health status.
+                    let deferred_switch = {
+                        let mut guard = live_model_switch_worker
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner());
+                        guard.take()
+                    };
+                    if let Some((seq, target)) = deferred_switch {
+                        apply_live_model_switch(&mut ctx, &ev_tx, &target, Some(seq));
                     }
                     emit_integrations_sync(&ctx, &rt_w, &ev_tx);
                 }
@@ -1247,7 +1363,7 @@ pub fn run_tui_sync(workspace: &Path, flags: &Flags) -> i32 {
                 }
                 WorkerCmd::SwitchModel { provider, model } => {
                     let target = format!("{provider}/{model}");
-                    let _ = ctx.switch_model(&target);
+                    apply_live_model_switch(&mut ctx, &ev_tx, &target, None);
                 }
                 WorkerCmd::ProbeAllEndpoints => {
                     spawn_probe_all_endpoints(ev_tx.clone());

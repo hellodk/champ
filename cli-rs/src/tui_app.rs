@@ -640,4 +640,173 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(&ws);
     }
+
+    #[tokio::test]
+    async fn mid_conversation_model_switch_queues_while_busy_and_applies_before_next_prompt() {
+        use std::sync::{Arc, Mutex};
+
+        let ws = std::env::temp_dir().join(format!(
+            "champ-tui-model-switch-busy-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&ws);
+        std::fs::create_dir_all(&ws).unwrap();
+        let ep = crate::agent::llm::LlmEndpoint {
+            id: "ep_local".into(),
+            name: "Local Ollama".into(),
+            kind: ProviderKind::Ollama,
+            base_url: "http://127.0.0.1:11434".into(),
+            model: "llama3.2".into(),
+            api_key: None,
+            capabilities: detect_capabilities(ProviderKind::Ollama, "llama3.2", None),
+        };
+        let ctx = AgentRuntimeContext::new(&ws, ep, false, false).await;
+        let mut st = TuiState::new(&ws, &ctx, TuiTheme::Dark);
+        let live_slot: crate::tui::state::SharedPendingModelSwitch = Arc::new(Mutex::new(None));
+        st.live_model_switch = Some(Arc::clone(&live_slot));
+        st.model_infos = vec![
+            ModelChoiceInfo {
+                display: "ollama · llama3.2".into(),
+                provider: "ollama".into(),
+                model: "llama3.2".into(),
+                detail_id: "ep_local".into(),
+                endpoint_name: "Local Ollama".into(),
+                base_url: "http://127.0.0.1:11434".into(),
+                capabilities: vec!["tools".into()],
+            },
+            ModelChoiceInfo {
+                display: "anthropic · claude-3-7-sonnet-latest".into(),
+                provider: "anthropic".into(),
+                model: "claude-3-7-sonnet-latest".into(),
+                detail_id: "ep_anth".into(),
+                endpoint_name: "Anthropic".into(),
+                base_url: "https://api.anthropic.com".into(),
+                capabilities: vec!["tools".into()],
+            },
+        ];
+
+        let (tx, rx) = mpsc::channel();
+        let abort = Arc::new(AtomicBool::new(false));
+
+        // 1. Start an active turn.
+        st.submit_text("explain architecture", &tx, &abort);
+        assert!(st.busy);
+        assert!(matches!(rx.try_recv().unwrap(), WorkerCmd::Prompt(_)));
+
+        // 2. Switch model via ModelPicker while busy — must NOT block or corrupt active_endpoint_id.
+        st.modal = OverlayModal::ModelPicker {
+            cursor: 1,
+            filter: String::new(),
+        };
+        st.handle_key(KeyEvent::from(KeyCode::Enter), &tx, &abort);
+        assert_eq!(st.modal, OverlayModal::None);
+        assert_eq!(
+            st.active_endpoint_id, "ep_local",
+            "must not overwrite active_endpoint_id before worker confirms switch"
+        );
+        assert!(
+            !st.transcript
+                .iter()
+                .any(|item| item.text.contains("Cannot switch model")),
+            "must queue instead of rejecting mid-turn switch"
+        );
+        assert_eq!(
+            st.pending_model_switch.as_ref().map(|(_, t)| t.as_str()),
+            Some("ep_anth/claude-3-7-sonnet-latest")
+        );
+        assert_eq!(
+            live_slot
+                .lock()
+                .unwrap()
+                .as_ref()
+                .map(|(_, t)| t.as_str()),
+            Some("ep_anth/claude-3-7-sonnet-latest")
+        );
+
+        // 3. Switching again via `/model <target>` while still busy updates to the latest target.
+        st.submit_text("/model openai/gpt-4o", &tx, &abort);
+        assert_eq!(
+            st.pending_model_switch.as_ref().map(|(_, t)| t.as_str()),
+            Some("openai/gpt-4o")
+        );
+        assert!(
+            !st.transcript
+                .iter()
+                .any(|item| item.text.contains("Cannot run /model")),
+            "direct /model <arg> must queue instead of blocking while busy"
+        );
+
+        // 4. Queue a follow-up prompt while busy.
+        st.submit_text("follow up question", &tx, &abort);
+        assert_eq!(st.queued_prompts.len(), 1);
+        assert!(rx.try_recv().is_err(), "nothing sent while turn is still busy");
+
+        // 5. Turn finishes -> dispatch_queued_if_ready sends /model BEFORE the queued prompt!
+        st.apply_worker_event(WorkerEvent::TurnFinished {
+            ok: true,
+            cancelled: false,
+            message: "done".into(),
+            provider: "ollama".into(),
+            model: "llama3.2".into(),
+            context_window: 128_000,
+            tokens_est: 200,
+            mode_label: "supervised".into(),
+            route_label: String::new(),
+        });
+        assert!(st.dispatch_queued_if_ready(&tx, &abort));
+        assert!(
+            matches!(rx.try_recv().unwrap(), WorkerCmd::Slash(s) if s == "/model openai/gpt-4o"),
+            "queued model switch must be dispatched before queued prompt"
+        );
+        assert!(
+            matches!(rx.try_recv().unwrap(), WorkerCmd::Prompt(p) if p == "follow up question"),
+            "queued prompt must follow model switch"
+        );
+
+        // 6. If worker already applied the switch mid-turn and sent ModelSwitchAck, do not re-send.
+        st.submit_text("/model ep_anth/claude-3-7-sonnet-latest", &tx, &abort);
+        let seq = st.pending_model_switch.as_ref().unwrap().0;
+        st.apply_worker_event(WorkerEvent::ModelSwitchAck { seq });
+        assert!(st.pending_model_switch.is_none());
+        st.apply_worker_event(WorkerEvent::TurnFinished {
+            ok: true,
+            cancelled: false,
+            message: "done 2".into(),
+            provider: "anthropic".into(),
+            model: "claude-3-7-sonnet-latest".into(),
+            context_window: 200_000,
+            tokens_est: 300,
+            mode_label: "supervised".into(),
+            route_label: String::new(),
+        });
+        assert!(!st.dispatch_queued_if_ready(&tx, &abort));
+        assert!(rx.try_recv().is_err());
+
+        // 7. Cancelling an active turn with Ctrl+C still applies a queued model switch!
+        st.submit_text("slow prompt", &tx, &abort);
+        assert!(matches!(rx.try_recv().unwrap(), WorkerCmd::Prompt(_)));
+        st.submit_text("/model ep_anth/claude-3-7-sonnet-latest", &tx, &abort);
+        st.handle_key(
+            KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL),
+            &tx,
+            &abort,
+        );
+        st.apply_worker_event(WorkerEvent::TurnFinished {
+            ok: false,
+            cancelled: true,
+            message: "Turn cancelled.".into(),
+            provider: "ollama".into(),
+            model: "llama3.2".into(),
+            context_window: 128_000,
+            tokens_est: 300,
+            mode_label: "supervised".into(),
+            route_label: String::new(),
+        });
+        assert!(st.dispatch_queued_if_ready(&tx, &abort));
+        assert!(
+            matches!(rx.try_recv().unwrap(), WorkerCmd::Slash(s) if s == "/model ep_anth/claude-3-7-sonnet-latest")
+        );
+
+        let _ = std::fs::remove_dir_all(&ws);
+    }
 }

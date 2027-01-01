@@ -579,7 +579,10 @@ impl TuiState {
             OverlayModal::Endpoints(mode) => {
                 if let EndpointModalMode::List { cursor } = mode.as_mut() {
                     *cursor = idx;
-                    self.handle_endpoints_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+                    self.handle_endpoints_key(
+                        KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+                        cmd_tx,
+                    );
                 }
             }
             _ => {}
@@ -1547,7 +1550,7 @@ impl TuiState {
             return;
         }
         if matches!(self.modal, OverlayModal::Endpoints(_)) {
-            self.handle_endpoints_key(key);
+            self.handle_endpoints_key(key, cmd_tx);
             return;
         }
         if matches!(self.modal, OverlayModal::ActionPalette { .. }) {
@@ -1917,7 +1920,7 @@ impl TuiState {
         }
     }
 
-    fn handle_endpoints_key(&mut self, key: KeyEvent) {
+    fn handle_endpoints_key(&mut self, key: KeyEvent, cmd_tx: &mpsc::Sender<WorkerCmd>) {
         let OverlayModal::Endpoints(mut mode) = self.modal.clone() else {
             return;
         };
@@ -2362,13 +2365,10 @@ impl TuiState {
                         }
                         KeyCode::Char('s') | KeyCode::Char('S') if is_plain_char(key) => {
                             if let Some(m) = selected_entry.clone() {
+                                let target = format!("{endpoint_id}/{}", m.id);
                                 let (code, _, err) = crate::provider_cmd::run_model(
                                     &self.workspace,
-                                    &[
-                                        "model".into(),
-                                        "use".into(),
-                                        format!("{endpoint_id}/{}", m.id),
-                                    ],
+                                    &["model".into(), "use".into(), target.clone()],
                                 );
                                 if code == 0 {
                                     self.refresh_models();
@@ -2376,10 +2376,8 @@ impl TuiState {
                                         crate::provider_cmd::list_endpoint_models(&endpoint_id)
                                             .unwrap_or_default();
                                     error = None;
-                                    self.push_item(
-                                        TranscriptKind::System,
-                                        format!("Selected active model {endpoint_id}/{}.", m.id),
-                                    );
+                                    let display = super::state::format_model_display_name(&m.id);
+                                    self.request_model_switch(&target, Some(&display), cmd_tx);
                                 } else {
                                     error =
                                         Some(crate::security::scrub_secrets_in_text(err.trim()));
@@ -2873,18 +2871,9 @@ impl TuiState {
                         } else {
                             info.model.clone()
                         };
-                        self.active_endpoint_id = info.detail_id.clone();
-                        self.doctor_dot = "checking".into();
-                        self.health_latency_ms = None;
+                        let display = super::state::format_model_display_name(&info.model);
                         self.modal = OverlayModal::None;
-                        if self.busy {
-                            self.push_item(
-                                TranscriptKind::System,
-                                "Cannot switch model while a turn is active — press Ctrl+C to abort first.",
-                            );
-                            return;
-                        }
-                        let _ = cmd_tx.send(WorkerCmd::Slash(format!("/model {target}")));
+                        self.request_model_switch(&target, Some(&display), cmd_tx);
                     }
                     _ => {
                         self.modal = OverlayModal::Onboarding(TuiState::fresh_onboarding_state());
@@ -2917,6 +2906,14 @@ impl TuiState {
         }
         if trimmed == "/model" {
             self.open_model_picker(Some(cmd_tx));
+            return;
+        }
+        if let Some(arg) = trimmed.strip_prefix("/model ").map(str::trim) {
+            if arg.is_empty() {
+                self.open_model_picker(Some(cmd_tx));
+            } else {
+                self.request_model_switch(arg, None, cmd_tx);
+            }
             return;
         }
         if trimmed == "/onboard" {
@@ -3222,7 +3219,6 @@ impl TuiState {
                 "/compact"
                     | "/rewind"
                     | "/session"
-                    | "/model"
                     | "/mode"
                     | "/skill"
                     | "/allow-session"

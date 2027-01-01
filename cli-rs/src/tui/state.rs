@@ -1248,6 +1248,9 @@ pub enum WorkerEvent {
     ActiveEndpointChanged {
         endpoint_id: String,
     },
+    ModelSwitchAck {
+        seq: u64,
+    },
     DoctorReport {
         ok: bool,
         llm_ok: bool,
@@ -1639,6 +1642,8 @@ pub fn format_lsp_details(statuses: &[crate::lsp_manager::LspServerStatus]) -> V
         .collect()
 }
 
+pub type SharedPendingModelSwitch = std::sync::Arc<std::sync::Mutex<Option<(u64, String)>>>;
+
 pub struct TuiState {
     pub workspace: PathBuf,
     pub workspace_label: String,
@@ -1686,6 +1691,9 @@ pub struct TuiState {
     pub busy: bool,
     pub queued_prompts: VecDeque<String>,
     pub dispatch_next_queued: bool,
+    pub pending_model_switch: Option<(u64, String)>,
+    next_model_switch_seq: u64,
+    pub live_model_switch: Option<SharedPendingModelSwitch>,
     pub tick: usize,
     pub modal: OverlayModal,
     pub show_technical_details: bool,
@@ -1871,6 +1879,9 @@ impl TuiState {
             busy: false,
             queued_prompts: VecDeque::new(),
             dispatch_next_queued: false,
+            pending_model_switch: None,
+            next_model_switch_seq: 0,
+            live_model_switch: None,
             tick: 0,
             modal: if needs_onboarding {
                 OverlayModal::Onboarding(Self::fresh_onboarding_state())
@@ -2858,17 +2869,68 @@ impl TuiState {
         *self.transcript_layout_cache.borrow_mut() = None;
     }
 
+    pub fn request_model_switch(
+        &mut self,
+        target: &str,
+        display_label: Option<&str>,
+        cmd_tx: &mpsc::Sender<WorkerCmd>,
+    ) {
+        let trimmed = target.trim();
+        if trimmed.is_empty() {
+            return;
+        }
+        if self.busy {
+            self.next_model_switch_seq = self.next_model_switch_seq.wrapping_add(1).max(1);
+            let seq = self.next_model_switch_seq;
+            self.pending_model_switch = Some((seq, trimmed.to_string()));
+            if let Some(slot) = &self.live_model_switch {
+                let mut guard = slot.lock().unwrap_or_else(|e| e.into_inner());
+                *guard = Some((seq, trimmed.to_string()));
+            }
+            let shown = display_label
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+                .unwrap_or_else(|| format_model_display_name(trimmed));
+            self.push_item(
+                TranscriptKind::System,
+                format!("Queued model switch to {shown} — will apply on the next step/turn."),
+            );
+            return;
+        }
+        self.pending_model_switch = None;
+        if let Some(slot) = &self.live_model_switch {
+            let mut guard = slot.lock().unwrap_or_else(|e| e.into_inner());
+            *guard = None;
+        }
+        let _ = cmd_tx.send(WorkerCmd::Slash(format!("/model {trimmed}")));
+    }
+
     pub fn dispatch_queued_if_ready(
         &mut self,
         cmd_tx: &mpsc::Sender<WorkerCmd>,
         abort_flag: &std::sync::atomic::AtomicBool,
     ) -> bool {
-        if self.busy || !self.dispatch_next_queued {
+        if self.busy {
             return false;
+        }
+        let mut dispatched_any = false;
+        if let Some((seq, target)) = self.pending_model_switch.take() {
+            if let Some(slot) = &self.live_model_switch {
+                let mut guard = slot.lock().unwrap_or_else(|e| e.into_inner());
+                if guard.as_ref().is_some_and(|(s, _)| *s == seq) {
+                    *guard = None;
+                }
+            }
+            let _ = cmd_tx.send(WorkerCmd::Slash(format!("/model {target}")));
+            dispatched_any = true;
+        }
+        if !self.dispatch_next_queued {
+            return dispatched_any;
         }
         self.dispatch_next_queued = false;
         let Some(next) = self.queued_prompts.pop_front() else {
-            return false;
+            return dispatched_any;
         };
         let remaining = self.queued_prompts.len();
         let note = if remaining > 0 {
@@ -3422,6 +3484,15 @@ impl TuiState {
                 if !endpoint_id.is_empty() {
                     self.endpoint_health
                         .insert(endpoint_id, EndpointHealthStatus::Checking);
+                }
+            }
+            WorkerEvent::ModelSwitchAck { seq } => {
+                if self
+                    .pending_model_switch
+                    .as_ref()
+                    .is_some_and(|(s, _)| *s == seq)
+                {
+                    self.pending_model_switch = None;
                 }
             }
             WorkerEvent::DoctorReport {

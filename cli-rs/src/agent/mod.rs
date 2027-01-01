@@ -197,6 +197,8 @@ pub struct TurnHooks {
     pub on_plan: Option<Box<dyn FnMut(&[tools::TodoItem]) + Send>>,
     pub on_ask_user: Option<Box<dyn FnMut(&str, &[String]) -> Option<String> + Send>>,
     pub approve: Option<Box<dyn FnMut(&tool_preview::ApprovalRequest) -> bool + Send>>,
+    pub take_pending_model_switch: Option<Box<dyn FnMut() -> Option<String> + Send>>,
+    pub on_model_switched: Option<Box<dyn FnMut(Result<&llm::LlmEndpoint, &str>) + Send>>,
     pub abort: Option<Arc<AtomicBool>>,
     pub cancel: Option<crate::cancel::CancelHandle>,
 }
@@ -520,6 +522,17 @@ impl AgentRuntimeContext {
     pub fn switch_model(&mut self, target: &str) -> Result<llm::LlmEndpoint, String> {
         let next = llm::switch_endpoint_model(&self.endpoint, target)?;
         self.endpoint = next.clone();
+        self.token_calibration = compaction::TokenCalibration::default();
+        let repair_report = recovery::repair_interrupted_tool_calls(&mut self.messages);
+        if repair_report.synthesized_tool_results > 0 {
+            crate::diag_log::log_warn(
+                "transcript_recovery",
+                &format!(
+                    "repaired {} interrupted tool call(s) on model switch",
+                    repair_report.synthesized_tool_results
+                ),
+            );
+        }
         let norm_report = recovery::normalize_transcript_messages_in_place(&mut self.messages);
         if norm_report.modified() {
             crate::diag_log::log_warn(
@@ -1117,7 +1130,7 @@ pub async fn run_loop_with_ctx(
     };
     ctx.messages
         .push(json!({ "role": "user", "content": effective_task }));
-    let tools = ctx.tool_specs();
+    let mut tools = ctx.tool_specs();
     let stream_to_stdout =
         print_stdout_deltas.unwrap_or_else(|| jsonl.is_none() && hooks.on_text.is_none());
 
@@ -1152,6 +1165,25 @@ pub async fn run_loop_with_ctx(
             ctx.last_budget_usage = Some(budget_tracker.usage());
             advance_turn_phase(&mut turn_sm, turn_state::TurnPhase::Cancelled)?;
             return Ok(("".into(), "cancelled"));
+        }
+        if let Some(target) = hooks
+            .take_pending_model_switch
+            .as_mut()
+            .and_then(|take| take())
+        {
+            match ctx.switch_model(&target) {
+                Ok(ep) => {
+                    tools = ctx.tool_specs();
+                    if let Some(cb) = hooks.on_model_switched.as_mut() {
+                        cb(Ok(&ep));
+                    }
+                }
+                Err(err) => {
+                    if let Some(cb) = hooks.on_model_switched.as_mut() {
+                        cb(Err(&err));
+                    }
+                }
+            }
         }
         if turn_started.elapsed() >= turn_budget {
             let reason = budget::StopReason::Timeout {
@@ -4435,6 +4467,51 @@ while True:
         assert!(ctx.files_read.contains_key("a.rs"));
         assert!(ctx.files_read.contains_key("b.rs"));
         assert!(read_before_edit_warning(&ctx, "a.rs").is_none());
+        ctx.shutdown().await;
+        let _ = std::fs::remove_dir_all(&ws);
+    }
+
+    #[tokio::test]
+    async fn switch_model_repairs_dangling_tool_calls_and_resets_calibration() {
+        let ws = std::env::temp_dir().join(format!(
+            "champ-switch-repair-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&ws);
+        std::fs::create_dir_all(&ws).unwrap();
+
+        let mut ctx =
+            AgentRuntimeContext::new(&ws, mock_endpoint("http://127.0.0.1:1".into()), false, true)
+                .await;
+        ctx.token_calibration.chars_per_token = 1.25;
+        ctx.messages.push(json!({"role": "user", "content": "read file"}));
+        ctx.messages.push(json!({
+            "role": "assistant",
+            "content": Value::Null,
+            "tool_calls": [{
+                "id": "call_interrupted_1",
+                "type": "function",
+                "function": { "name": "read_file", "arguments": "{\"path\":\"Cargo.toml\"}" }
+            }]
+        }));
+
+        let next = ctx.switch_model("gemma-12b").unwrap();
+        assert_eq!(next.model, "gemma-12b");
+        assert!(
+            (ctx.token_calibration.chars_per_token
+                - compaction::TokenCalibration::default().chars_per_token)
+                .abs()
+                < f64::EPSILON,
+            "token calibration should reset on model switch"
+        );
+        assert!(
+            ctx.messages.iter().any(|m| {
+                m.get("role").and_then(|v| v.as_str()) == Some("tool")
+                    && m.get("tool_call_id").and_then(|v| v.as_str()) == Some("call_interrupted_1")
+            }),
+            "dangling tool_call must receive synthesized tool response on model switch"
+        );
+
         ctx.shutdown().await;
         let _ = std::fs::remove_dir_all(&ws);
     }
