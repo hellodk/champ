@@ -1733,6 +1733,18 @@ fn composer_top_render(
             Style::default().fg(t.warn()).add_modifier(Modifier::BOLD),
         ));
     }
+    if let Some((_, ref next_target)) = state.pending_model_switch {
+        let next_name = super::state::format_model_display_name(
+            next_target
+                .split_once('/')
+                .map(|(_, rest)| rest)
+                .unwrap_or(next_target),
+        );
+        spans.push(Span::styled(
+            format!(" | → {}", truncate_chars(&next_name, 18)),
+            Style::default().fg(t.accent()).add_modifier(Modifier::BOLD),
+        ));
+    }
     let line = Line::from(spans);
 
     ComposerTopRender {

@@ -356,6 +356,69 @@ fn extract_xml_tag<'a>(block: &'a str, tag: &str) -> Option<&'a str> {
     Some(&block[start..end])
 }
 
+fn flatten_tool_history_for_text_model(messages: Vec<Value>) -> Vec<Value> {
+    let mut out: Vec<Value> = Vec::with_capacity(messages.len());
+    for msg in messages {
+        let role = msg.get("role").and_then(|v| v.as_str()).unwrap_or("");
+        let (norm_role, text) = match role {
+            "assistant" if msg.get("tool_calls").and_then(|v| v.as_array()).is_some() => {
+                let mut parts = Vec::new();
+                if let Some(c) = msg.get("content").and_then(|v| v.as_str()) {
+                    if !c.trim().is_empty() {
+                        parts.push(c.to_string());
+                    }
+                }
+                if let Some(tcs) = msg.get("tool_calls").and_then(|v| v.as_array()) {
+                    for tc in tcs {
+                        let func = tc.get("function").unwrap_or(&Value::Null);
+                        let name = func.get("name").and_then(|v| v.as_str()).unwrap_or("tool");
+                        let args = func
+                            .get("arguments")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("{}");
+                        parts.push(format!("<tool_call><name>{name}</name><arguments>{args}</arguments></tool_call>"));
+                    }
+                }
+                ("assistant", parts.join("\n"))
+            }
+            "tool" => {
+                let call_id = msg
+                    .get("tool_call_id")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("tool");
+                let content = msg.get("content").and_then(|v| v.as_str()).unwrap_or("");
+                ("user", format!("[Tool result ({call_id})]\n{content}"))
+            }
+            "user" | "assistant" => {
+                let content = msg.get("content").and_then(|v| v.as_str()).unwrap_or("");
+                (role, content.to_string())
+            }
+            _ => {
+                out.push(msg);
+                continue;
+            }
+        };
+
+        if let Some(last) = out.last_mut() {
+            if last.get("role").and_then(|v| v.as_str()) == Some(norm_role) {
+                if let Some(prev) = last.get("content").and_then(|v| v.as_str()) {
+                    let merged = if prev.is_empty() {
+                        text
+                    } else if text.is_empty() {
+                        prev.to_string()
+                    } else {
+                        format!("{prev}\n\n{text}")
+                    };
+                    last["content"] = Value::String(merged);
+                    continue;
+                }
+            }
+        }
+        out.push(json!({ "role": norm_role, "content": text }));
+    }
+    out
+}
+
 pub fn build_openai_request(
     ep: &LlmEndpoint,
     messages: &[Value],
@@ -363,14 +426,37 @@ pub fn build_openai_request(
     stream: bool,
 ) -> Value {
     let (mut normalized_messages, _) = super::recovery::normalize_transcript_messages(messages);
-    if !ep.capabilities.supports_tools && !tools.is_empty() {
-        normalized_messages.insert(
-            0,
-            json!({
-                "role": "system",
-                "content": render_xml_tools_prompt(tools)
-            }),
-        );
+    if !ep.capabilities.supports_tools {
+        normalized_messages = flatten_tool_history_for_text_model(normalized_messages);
+        if !tools.is_empty() {
+            let xml_prompt = render_xml_tools_prompt(tools);
+            if normalized_messages
+                .first()
+                .and_then(|m| m.get("role"))
+                .and_then(|r| r.as_str())
+                == Some("system")
+            {
+                let existing = normalized_messages[0]
+                    .get("content")
+                    .and_then(|c| c.as_str())
+                    .unwrap_or("")
+                    .trim();
+                let merged = if existing.is_empty() {
+                    xml_prompt
+                } else {
+                    format!("{xml_prompt}\n\n{existing}")
+                };
+                normalized_messages[0]["content"] = Value::String(merged);
+            } else {
+                normalized_messages.insert(
+                    0,
+                    json!({
+                        "role": "system",
+                        "content": xml_prompt
+                    }),
+                );
+            }
+        }
     }
     let mut payload = json!({
         "model": ep.model,
@@ -810,6 +896,38 @@ async fn parse_openai_sse(
 }
 
 /// Convert OpenAI-normalized conversation messages and tools into Anthropic `/v1/messages` body.
+fn sanitize_anthropic_tool_id(raw: &str, id_map: &mut BTreeMap<String, String>) -> String {
+    if !raw.is_empty()
+        && raw
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+    {
+        return raw.to_string();
+    }
+    if let Some(existing) = id_map.get(raw) {
+        return existing.clone();
+    }
+    let cleaned: String = raw
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '_' || c == '-' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .take(40)
+        .collect();
+    let idx = id_map.len() + 1;
+    let mapped = if cleaned.is_empty() {
+        format!("toolu_{idx}")
+    } else {
+        format!("toolu_{idx}_{cleaned}")
+    };
+    id_map.insert(raw.to_string(), mapped.clone());
+    mapped
+}
+
 pub fn build_anthropic_request(
     ep: &LlmEndpoint,
     messages: &[Value],
@@ -819,6 +937,7 @@ pub fn build_anthropic_request(
     let (normalized_messages, _) = super::recovery::normalize_transcript_messages(messages);
     let mut system_parts = Vec::new();
     let mut out_msgs: Vec<Value> = Vec::new();
+    let mut tool_id_map: BTreeMap<String, String> = BTreeMap::new();
 
     for m in &normalized_messages {
         let role = m.get("role").and_then(|v| v.as_str()).unwrap_or("");
@@ -864,7 +983,8 @@ pub fn build_anthropic_request(
                 }
                 if let Some(tcs) = m.get("tool_calls").and_then(|v| v.as_array()) {
                     for tc in tcs {
-                        let id = tc.get("id").and_then(|v| v.as_str()).unwrap_or("call");
+                        let raw_id = tc.get("id").and_then(|v| v.as_str()).unwrap_or("call");
+                        let id = sanitize_anthropic_tool_id(raw_id, &mut tool_id_map);
                         let func = tc.get("function").unwrap_or(&Value::Null);
                         let name = func.get("name").and_then(|v| v.as_str()).unwrap_or("");
                         let args_raw = func
@@ -883,13 +1003,22 @@ pub fn build_anthropic_request(
                 if blocks.is_empty() {
                     blocks.push(json!({ "type": "text", "text": "" }));
                 }
+                if let Some(last) = out_msgs.last_mut() {
+                    if last.get("role").and_then(|v| v.as_str()) == Some("assistant") {
+                        if let Some(arr) = last.get_mut("content").and_then(|v| v.as_array_mut()) {
+                            arr.extend(blocks);
+                            continue;
+                        }
+                    }
+                }
                 out_msgs.push(json!({ "role": "assistant", "content": blocks }));
             }
             "tool" => {
-                let id = m
+                let raw_id = m
                     .get("tool_call_id")
                     .and_then(|v| v.as_str())
                     .unwrap_or("call");
+                let id = sanitize_anthropic_tool_id(raw_id, &mut tool_id_map);
                 let text = m.get("content").and_then(|v| v.as_str()).unwrap_or("");
                 let block = json!({
                     "type": "tool_result",
@@ -1302,6 +1431,14 @@ pub fn build_gemini_request(ep: &LlmEndpoint, messages: &[Value], tools: &[Value
                     }
                 }
                 if !parts.is_empty() {
+                    if let Some(last) = contents.last_mut() {
+                        if last.get("role").and_then(|v| v.as_str()) == Some("model") {
+                            if let Some(arr) = last.get_mut("parts").and_then(|v| v.as_array_mut()) {
+                                arr.extend(parts);
+                                continue;
+                            }
+                        }
+                    }
                     contents.push(json!({ "role": "model", "parts": parts }));
                 }
             }
@@ -1926,5 +2063,130 @@ mod tests {
             StatusCode::BAD_REQUEST,
             r#"{"error":{"message":"context length exceeded"}}"#
         ));
+    }
+
+    #[test]
+    fn build_openai_request_flattens_tool_history_and_keeps_single_system_for_non_tool_model() {
+        let mut caps = detect_capabilities(ProviderKind::OpenAiCompatible, "gemma-12b", None);
+        caps.supports_tools = false;
+        let ep = LlmEndpoint {
+            id: "ep_gemma".into(),
+            name: "Gemma".into(),
+            kind: ProviderKind::OpenAiCompatible,
+            base_url: "http://127.0.0.1:8000".into(),
+            model: "gemma-12b".into(),
+            api_key: None,
+            capabilities: caps,
+        };
+        let msgs = vec![
+            json!({ "role": "system", "content": "You are Champ." }),
+            json!({ "role": "user", "content": "check cargo" }),
+            json!({
+                "role": "assistant",
+                "content": Value::Null,
+                "tool_calls": [{
+                    "id": "call_1",
+                    "type": "function",
+                    "function": { "name": "read_file", "arguments": "{\"path\":\"Cargo.toml\"}" }
+                }]
+            }),
+            json!({ "role": "tool", "tool_call_id": "call_1", "content": "[package]\nname=\"app\"" }),
+            json!({ "role": "user", "content": "now summarize" }),
+        ];
+        let tools = vec![json!({
+            "type": "function",
+            "function": { "name": "read_file", "description": "Read a file", "parameters": { "type": "object" } }
+        })];
+
+        let payload = build_openai_request(&ep, &msgs, &tools, true);
+        assert!(payload.get("tools").is_none());
+        let wire = payload["messages"].as_array().unwrap();
+        let system_count = wire.iter().filter(|m| m["role"] == "system").count();
+        assert_eq!(system_count, 1, "must keep a single leading system message");
+        assert_eq!(wire[0]["role"], "system");
+        let sys_text = wire[0]["content"].as_str().unwrap();
+        assert!(sys_text.contains("read_file"));
+        assert!(sys_text.contains("You are Champ."));
+        assert!(
+            wire.iter().all(|m| m["role"] != "tool" && m.get("tool_calls").is_none()),
+            "non-tool model must not receive tool roles or tool_calls: {wire:?}"
+        );
+        // Tool result + next user message should coalesce into a single user message.
+        assert_eq!(wire.last().unwrap()["role"], "user");
+        let last_user = wire.last().unwrap()["content"].as_str().unwrap();
+        assert!(last_user.contains("[Tool result (call_1)]"));
+        assert!(last_user.contains("now summarize"));
+    }
+
+    #[test]
+    fn build_anthropic_request_sanitizes_tool_ids_and_coalesces_assistant_turns() {
+        let ep = LlmEndpoint {
+            id: "anth".into(),
+            name: "Anthropic".into(),
+            kind: ProviderKind::Anthropic,
+            base_url: "https://api.anthropic.com".into(),
+            model: "claude-3-7-sonnet-latest".into(),
+            api_key: None,
+            capabilities: detect_capabilities(
+                ProviderKind::Anthropic,
+                "claude-3-7-sonnet-latest",
+                None,
+            ),
+        };
+        let msgs = vec![
+            json!({ "role": "user", "content": "check" }),
+            json!({
+                "role": "assistant",
+                "content": "reading",
+                "tool_calls": [{
+                    "id": "functions.read_file:0",
+                    "type": "function",
+                    "function": { "name": "read_file", "arguments": "{\"path\":\"a.rs\"}" }
+                }]
+            }),
+            json!({ "role": "tool", "tool_call_id": "functions.read_file:0", "content": "fn main() {}" }),
+            json!({ "role": "assistant", "content": "part 1" }),
+            json!({ "role": "assistant", "content": "part 2" }),
+        ];
+
+        let payload = build_anthropic_request(&ep, &msgs, &[], true);
+        let wire = payload["messages"].as_array().unwrap();
+        let tool_use_id = wire[1]["content"][1]["id"].as_str().unwrap();
+        let tool_res_id = wire[2]["content"][0]["tool_use_id"].as_str().unwrap();
+        assert_eq!(tool_use_id, tool_res_id);
+        assert!(
+            tool_use_id
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-'),
+            "Anthropic tool id must be sanitized: {tool_use_id}"
+        );
+        // Consecutive assistant turns must coalesce into one assistant message.
+        assert_eq!(wire.len(), 4, "wire={wire:?}");
+        assert_eq!(wire[3]["role"], "assistant");
+        assert_eq!(wire[3]["content"].as_array().unwrap().len(), 2);
+    }
+
+    #[test]
+    fn build_gemini_request_coalesces_consecutive_model_turns() {
+        let ep = LlmEndpoint {
+            id: "gem".into(),
+            name: "Gemini".into(),
+            kind: ProviderKind::Gemini,
+            base_url: "https://generativelanguage.googleapis.com".into(),
+            model: "gemini-2.5-pro".into(),
+            api_key: None,
+            capabilities: detect_capabilities(ProviderKind::Gemini, "gemini-2.5-pro", None),
+        };
+        let msgs = vec![
+            json!({ "role": "user", "content": "hi" }),
+            json!({ "role": "assistant", "content": "first" }),
+            json!({ "role": "assistant", "content": "second" }),
+            json!({ "role": "user", "content": "next" }),
+        ];
+        let payload = build_gemini_request(&ep, &msgs, &[]);
+        let contents = payload["contents"].as_array().unwrap();
+        assert_eq!(contents.len(), 3, "contents={contents:?}");
+        assert_eq!(contents[1]["role"], "model");
+        assert_eq!(contents[1]["parts"].as_array().unwrap().len(), 2);
     }
 }
