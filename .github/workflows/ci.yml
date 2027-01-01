@@ -32,6 +32,13 @@ concurrency:
 jobs:
   changes:
     name: Detect changes
+    # Release PRs already passed all required checks before squash-merge into master.
+    if: >-
+      ${{
+        !(github.event_name == 'push' &&
+          github.ref == 'refs/heads/master' &&
+          startsWith(github.event.head_commit.message, 'chore(release):'))
+      }}
     runs-on: ubuntu-latest
     timeout-minutes: 5
     outputs:
@@ -43,7 +50,7 @@ jobs:
     steps:
       - uses: actions/checkout@v7
         with:
-          fetch-depth: 0
+          fetch-depth: ${{ github.event_name == 'pull_request' && 0 || 1 }}
       - name: Filter changed paths
         id: filter
         if: github.event_name == 'pull_request'
@@ -87,12 +94,7 @@ jobs:
           TS_PKG: ${{ github.event_name == 'pull_request' && steps.filter.outputs.ts_pkg || '' }}
           BASE_SHA: ${{ github.event_name == 'pull_request' && github.event.pull_request.base.sha || '' }}
         run: |
-          if [[ "${{ github.event_name }}" == "push" && "${{ github.ref }}" == "refs/heads/master" && "${{ startsWith(github.event.head_commit.message, 'chore(release):') }}" == "true" ]]; then
-            # Release PRs already passed all required checks before squash-merge into master.
-            echo "ts_light=false" >> "$GITHUB_OUTPUT"
-            echo "ts_matrix=false" >> "$GITHUB_OUTPUT"
-            echo "rust=false" >> "$GITHUB_OUTPUT"
-          elif [[ "${{ github.event_name }}" == "push" || "${{ github.event_name }}" == "workflow_dispatch" ]]; then
+          if [[ "${{ github.event_name }}" == "push" || "${{ github.event_name }}" == "workflow_dispatch" ]]; then
             echo "ts_light=true" >> "$GITHUB_OUTPUT"
             echo "ts_matrix=true" >> "$GITHUB_OUTPUT"
             echo "rust=true" >> "$GITHUB_OUTPUT"
@@ -175,7 +177,7 @@ jobs:
   integration-status:
     name: Integration Tests
     needs: [changes, integration-tests]
-    if: always() && !cancelled()
+    if: always() && !cancelled() && needs.changes.result == 'success'
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
@@ -203,7 +205,7 @@ jobs:
   e2e-status:
     name: E2E Tests
     needs: [changes, e2e-tests]
-    if: always() && !cancelled()
+    if: always() && !cancelled() && needs.changes.result == 'success'
     runs-on: ubuntu-latest
     timeout-minutes: 35
     steps:
@@ -276,7 +278,7 @@ jobs:
   rust-cli-status:
     name: Rust CLI
     needs: [changes, rust-cli-tests]
-    if: always() && !cancelled()
+    if: always() && !cancelled() && needs.changes.result == 'success'
     runs-on: ubuntu-latest
     timeout-minutes: 35
     steps:
@@ -330,7 +332,7 @@ jobs:
   unit-tests-status:
     name: Unit Tests
     needs: [changes, unit-tests]
-    if: always() && !cancelled()
+    if: always() && !cancelled() && needs.changes.result == 'success'
     runs-on: ubuntu-latest
     timeout-minutes: 35
     steps:

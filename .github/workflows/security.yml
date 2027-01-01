@@ -37,6 +37,13 @@ jobs:
 
   cargo-audit:
     name: Cargo Audit (Rust SCA)
+    # Release PRs already ran cargo-audit before squash-merge into master.
+    if: >-
+      ${{
+        !(github.event_name == 'push' &&
+          github.ref == 'refs/heads/master' &&
+          startsWith(github.event.head_commit.message, 'chore(release):'))
+      }}
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
@@ -54,6 +61,13 @@ jobs:
 
   secret-scan:
     name: Secret Scan (Gitleaks)
+    # Release PRs already ran Gitleaks before squash-merge into master.
+    if: >-
+      ${{
+        !(github.event_name == 'push' &&
+          github.ref == 'refs/heads/master' &&
+          startsWith(github.event.head_commit.message, 'chore(release):'))
+      }}
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:

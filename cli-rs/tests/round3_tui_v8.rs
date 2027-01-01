@@ -76,7 +76,27 @@ fn default_theme_is_light_and_toggleable() {
         &tx,
         &abort,
     );
+    assert_eq!(st.theme, TuiTheme::Light);
+    assert!(matches!(
+        st.modal,
+        champ_cli_rs::tui::state::OverlayModal::ThemePicker {
+            cursor: 0,
+            previous: TuiTheme::Light
+        }
+    ));
+    st.handle_key(
+        KeyEvent::new(KeyCode::Down, KeyModifiers::NONE),
+        &tx,
+        &abort,
+    );
     assert_eq!(st.theme, TuiTheme::Dark);
+    st.handle_key(
+        KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+        &tx,
+        &abort,
+    );
+    assert_eq!(st.theme, TuiTheme::Dark);
+    assert_eq!(st.modal, champ_cli_rs::tui::state::OverlayModal::None);
     st.submit_text("/theme light", &tx, &abort);
     assert_eq!(st.theme, TuiTheme::Light);
     st.submit_text("/theme dark", &tx, &abort);
