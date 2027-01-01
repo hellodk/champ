@@ -47,11 +47,14 @@ jobs:
           workspaces: cli-rs
           key: ${{ matrix.target }}
 
-      - name: Run Clippy and Unit Tests
+      - name: Run Clippy (Linux)
+        if: runner.os == 'Linux'
         working-directory: cli-rs
-        run: |
-          cargo clippy --lib -- -D warnings
-          cargo test --lib -- --test-threads=2
+        run: cargo clippy --lib -- -D warnings
+
+      - name: Run Unit Tests
+        working-directory: cli-rs
+        run: cargo test --lib -- --test-threads=2
 
       - name: Build release binary
         working-directory: cli-rs

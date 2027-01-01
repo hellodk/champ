@@ -10,7 +10,7 @@ run-name: >-
 
 on:
   push:
-    branches: [develop, master]
+    branches: [master]
   pull_request:
     branches: [develop, master]
   workflow_dispatch:
@@ -170,6 +170,11 @@ jobs:
         with:
           workspaces: cli-rs
       - name: Build champ release binary once
+        env:
+          # Disable full LTO in CI integration/smoke builds to cut compile time;
+          # release workflows keep full LTO enabled.
+          CARGO_PROFILE_RELEASE_LTO: "false"
+          CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "16"
         run: cargo build --release --manifest-path cli-rs/Cargo.toml --features tui
       - uses: actions/upload-artifact@v7
         with:
@@ -230,6 +235,7 @@ jobs:
     timeout-minutes: 35
     steps:
       - uses: actions/checkout@v7
+        if: needs.changes.outputs.full_platform == 'true'
       - name: Check E2E results (skip queued devices > 3m)
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -311,6 +317,7 @@ jobs:
     timeout-minutes: 35
     steps:
       - uses: actions/checkout@v7
+        if: needs.changes.outputs.full_platform == 'true'
       - name: Check Rust CLI results (skip queued devices > 3m)
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -365,6 +372,7 @@ jobs:
     timeout-minutes: 35
     steps:
       - uses: actions/checkout@v7
+        if: needs.changes.outputs.full_platform == 'true'
       - name: Check Unit Tests results (skip queued devices > 3m)
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
