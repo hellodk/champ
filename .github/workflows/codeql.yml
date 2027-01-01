@@ -31,12 +31,15 @@ concurrency:
 jobs:
   analyze:
     name: CodeQL (${{ matrix.language }})
-    # Release PRs already ran CodeQL before squash-merge; weekly cron covers master baseline.
+    # Skip automated release version-bump PRs and master release pushes;
+    # promotion PRs and weekly cron already cover SAST.
     if: >-
       ${{
         !(github.event_name == 'push' &&
           github.ref == 'refs/heads/master' &&
-          startsWith(github.event.head_commit.message, 'chore(release):'))
+          startsWith(github.event.head_commit.message, 'chore(release):')) &&
+        !(github.event_name == 'pull_request' &&
+          startsWith(github.head_ref, 'release/v'))
       }}
     runs-on: ubuntu-latest
     timeout-minutes: 30
