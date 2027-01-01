@@ -1497,10 +1497,52 @@ fn write_atomic_bytes(dest: &Path, bytes: &[u8]) -> Result<(), String> {
     crate::security::write_atomic_secure(dest, bytes, false)
 }
 
+/// Build the SQLite FTS5/BM25 lexical index without requiring an embedding endpoint.
+pub fn rebuild_fts_only(workspace: &Path) -> Result<String, String> {
+    let ignore_patterns = indexing_ignore_patterns(workspace)?;
+    let scanned = scan_workspace_files(workspace, &ignore_patterns)?;
+    let index_path = index_cache_path(workspace);
+    let mut rel_paths: Vec<String> = scanned.keys().cloned().collect();
+    rel_paths.sort();
+
+    let mut fts_entries: Vec<crate::index_fts::FtsChunkEntry> = Vec::new();
+    for rel in &rel_paths {
+        let abs = workspace.join(rel);
+        let Ok(raw_text) = fs::read_to_string(&abs) else {
+            continue;
+        };
+        let text = crate::security::scrub_secrets_unbounded(&raw_text);
+        for chunk in chunk_file_lines(rel, &text) {
+            fts_entries.push(crate::index_fts::FtsChunkEntry {
+                path: chunk.file_path,
+                start_line: chunk.start_line,
+                end_line: chunk.end_line,
+                symbol: chunk.symbol_name.unwrap_or_default(),
+                content: chunk.chunk_text,
+            });
+        }
+    }
+    let fts_path = crate::index_fts::fts_db_path(&index_path);
+    if fts_entries.is_empty() {
+        let _ = fs::remove_file(&fts_path);
+    } else {
+        crate::index_fts::rebuild_fts_index(&fts_path, &fts_entries)?;
+    }
+    Ok(format!(
+        "Indexed {} file(s), {} chunk(s) (FTS5 lexical-only; no embedding endpoint configured) -> {}\n",
+        rel_paths.len(),
+        fts_entries.len(),
+        fts_path.display()
+    ))
+}
+
 pub async fn run_index_rebuild(workspace: &Path) -> Result<String, String> {
     use crate::index_search::{load_vector_index, resolve_embedding_endpoint};
 
-    let ep = resolve_embedding_endpoint()?;
+    let ep = match resolve_embedding_endpoint() {
+        Ok(ep) => ep,
+        Err(_) => return rebuild_fts_only(workspace),
+    };
     let current_identity = format!("{}|{}", ep.base_url.trim_end_matches('/'), ep.model);
     let ignore_patterns = indexing_ignore_patterns(workspace)?;
     let ignore_fp = ignore_fingerprint(&ignore_patterns);
@@ -2402,6 +2444,20 @@ mod tests {
         assert!(chunks.len() >= 2, "expected multiple bounded chunks");
         assert!(chunks.iter().all(|c| !c.chunk_text.starts_with("yload_")));
         assert!(chunks[1].start_line < chunks[0].end_line, "expected line overlap");
+    }
+
+    #[test]
+    fn rebuild_fts_only_builds_lexical_index_without_embedding_endpoint() {
+        let ws = tempfile_unique("champ-fts-only");
+        let _ = fs::remove_dir_all(&ws);
+        fs::create_dir_all(ws.join("src")).unwrap();
+        fs::write(ws.join("src/auth.rs"), "pub fn verify_session_token() {}\n").unwrap();
+
+        let msg = rebuild_fts_only(&ws).expect("fts-only rebuild succeeds without embeddings");
+        assert!(msg.contains("FTS5 lexical-only"));
+        let fts_path = crate::index_fts::fts_db_path(&index_cache_path(&ws));
+        assert!(fts_path.is_file());
+        let _ = fs::remove_dir_all(&ws);
     }
 
     fn tempfile_unique(prefix: &str) -> PathBuf {

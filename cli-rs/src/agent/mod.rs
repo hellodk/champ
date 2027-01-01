@@ -675,6 +675,28 @@ impl AgentRuntimeContext {
         if self.subagent_depth < subagents::MAX_SUBAGENT_DEPTH {
             specs.push(subagents::subagent_tool_spec());
         }
+        // Keep the tool palette compact for smaller-context local models (<= 32k tokens)
+        // unless explicitly overridden by `allowed_tools`.
+        if self.allowed_tools.is_none() && self.endpoint.capabilities.context_window <= 32_768 {
+            specs.retain(|t| {
+                let name = t
+                    .get("function")
+                    .and_then(|f| f.get("name"))
+                    .and_then(|n| n.as_str())
+                    .unwrap_or("");
+                !matches!(
+                    name,
+                    "architecture_overview"
+                        | "trivy_summarize"
+                        | "lsp_completion"
+                        | "lsp_code_actions"
+                        | "lsp_formatting"
+                        | "lsp_hover"
+                        | "lsp_rename_preview"
+                        | "lsp_workspace_symbols"
+                )
+            });
+        }
         if let Some(ref allowed) = self.allowed_tools {
             if !allowed.is_empty() {
                 specs.retain(|t| {
@@ -2380,7 +2402,7 @@ async fn execute_tool_batch(
                     })
                 });
                 for (idx, name_c, args_c, pair) in futures_util::future::join_all(futs).await {
-                    if pair.0 && name_c == "read_file" {
+                    if pair.0 && matches!(name_c.as_str(), "read_file" | "read_files") {
                         record_file_read(ctx, &args_c);
                     }
                     out[idx] = Some(pair);
@@ -2461,6 +2483,14 @@ fn record_file_read(ctx: &mut AgentRuntimeContext, args: &Value) {
     if let Some(rel) = args.get("path").and_then(|v| v.as_str()) {
         let mtime = file_mtime_for_rel(&ctx.workspace, rel);
         ctx.files_read.insert(rel.to_string(), mtime);
+    }
+    if let Some(paths) = args.get("paths").and_then(|v| v.as_array()) {
+        for item in paths {
+            if let Some(rel) = item.as_str().map(str::trim).filter(|s| !s.is_empty()) {
+                let mtime = file_mtime_for_rel(&ctx.workspace, rel);
+                ctx.files_read.insert(rel.to_string(), mtime);
+            }
+        }
     }
 }
 
@@ -2888,7 +2918,12 @@ async fn execute_one_tool_lifecycle(
         if outcome.ok()
             && matches!(
                 name,
-                "read_file" | "write_file" | "create_file" | "edit_file" | "apply_hunks"
+                "read_file"
+                    | "read_files"
+                    | "write_file"
+                    | "create_file"
+                    | "edit_file"
+                    | "apply_hunks"
             )
         {
             record_file_read(ctx, &outcome.effective_args);
@@ -3904,7 +3939,14 @@ while True:
         assert!(names.contains(&"read_files".to_string()));
         assert!(names.contains(&"codebase_search".to_string()));
         assert!(!names.contains(&"lsp_diagnostics".to_string()));
-        assert!(names.contains(&"architecture_overview".to_string()));
+        assert!(!names.contains(&"architecture_overview".to_string()));
+        ctx.endpoint.capabilities.context_window = 64_000;
+        let full_names: Vec<String> = ctx
+            .tool_specs()
+            .iter()
+            .filter_map(|t| t["function"]["name"].as_str().map(str::to_string))
+            .collect();
+        assert!(full_names.contains(&"architecture_overview".to_string()));
         ctx.shutdown().await;
 
         // Adding a Rust source file makes LSP tools applicable.
@@ -4376,5 +4418,24 @@ while True:
         let tool_content = trace[1]["content"].as_str().unwrap();
         assert!(!tool_content.contains("sk-1234567890abcdef1234567890"));
         assert!(tool_content.contains("[truncated in session log]"));
+    }
+
+    #[tokio::test]
+    async fn record_file_read_tracks_batch_read_files_paths() {
+        let ws = std::env::temp_dir().join(format!("champ-batch-track-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&ws);
+        std::fs::create_dir_all(&ws).unwrap();
+        std::fs::write(ws.join("a.rs"), "pub fn a() {}\n").unwrap();
+        std::fs::write(ws.join("b.rs"), "pub fn b() {}\n").unwrap();
+
+        let mut ctx =
+            AgentRuntimeContext::new(&ws, mock_endpoint("http://127.0.0.1:1".into()), false, true)
+                .await;
+        record_file_read(&mut ctx, &json!({"paths": ["a.rs", "b.rs"]}));
+        assert!(ctx.files_read.contains_key("a.rs"));
+        assert!(ctx.files_read.contains_key("b.rs"));
+        assert!(read_before_edit_warning(&ctx, "a.rs").is_none());
+        ctx.shutdown().await;
+        let _ = std::fs::remove_dir_all(&ws);
     }
 }
