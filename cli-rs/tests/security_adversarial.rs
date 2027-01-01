@@ -358,6 +358,8 @@ async fn runtime_enforces_read_only_allowed_tools_and_delegate_task_policy_end_t
         }
     });
 
+    let mut mock_caps = detect_capabilities(ProviderKind::OpenAiCompatible, "m", None);
+    mock_caps.supports_tools = true;
     let ep = LlmEndpoint {
         id: "mock".into(),
         name: "Mock".into(),
@@ -365,7 +367,7 @@ async fn runtime_enforces_read_only_allowed_tools_and_delegate_task_policy_end_t
         base_url: format!("http://{addr}"),
         model: "m".into(),
         api_key: None,
-        capabilities: detect_capabilities(ProviderKind::OpenAiCompatible, "m", None),
+        capabilities: mock_caps,
     };
 
     // 1. read_only + --yes must still block write_file at execution time.
