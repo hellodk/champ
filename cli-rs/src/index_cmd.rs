@@ -1084,9 +1084,31 @@ pub(crate) struct RawChunk {
     pub(crate) chunk_type: String,
 }
 
+/// Estimate code token count from identifiers, numbers, operators, and line breaks.
+pub(crate) fn estimate_code_tokens(text: &str) -> usize {
+    let mut tokens = 0usize;
+    let mut in_word = false;
+    for ch in text.chars() {
+        if ch.is_alphanumeric() || ch == '_' {
+            if !in_word {
+                tokens += 1;
+                in_word = true;
+            }
+        } else {
+            in_word = false;
+            if !ch.is_whitespace() || ch == '\n' {
+                tokens += 1;
+            }
+        }
+    }
+    tokens.max(1)
+}
+
 pub(crate) fn chunk_file_lines(rel_path: &str, content: &str) -> Vec<RawChunk> {
     const MAX_CHUNK_LINES: usize = 150;
     const MAX_CHUNK_CHARS: usize = 6_000;
+    const MAX_CHUNK_TOKENS: usize = 1_500;
+    const SUB_CHUNK_OVERLAP_LINES: usize = 4;
     const SLIDING_LINES: usize = 100;
     const SLIDING_OVERLAP: usize = 20;
 
@@ -1107,7 +1129,9 @@ pub(crate) fn chunk_file_lines(rel_path: &str, content: &str) -> Vec<RawChunk> {
         if snippet.trim().is_empty() {
             return;
         }
-        if snippet.chars().count() <= MAX_CHUNK_CHARS {
+        if snippet.chars().count() <= MAX_CHUNK_CHARS
+            && estimate_code_tokens(snippet) <= MAX_CHUNK_TOKENS
+        {
             out.push(RawChunk {
                 file_path: rel_path.to_string(),
                 chunk_text: snippet.to_string(),
@@ -1118,30 +1142,45 @@ pub(crate) fn chunk_file_lines(rel_path: &str, content: &str) -> Vec<RawChunk> {
             });
             return;
         }
-        // Split oversized chunks by character ceiling (approx token budget) so embeddings don't fail.
-        let mut buf = String::new();
-        for ch in snippet.chars() {
-            buf.push(ch);
-            if buf.chars().count() >= MAX_CHUNK_CHARS {
+        // Split oversized chunks on line boundaries with overlap so embeddings keep context.
+        let snip_lines: Vec<&str> = snippet.lines().collect();
+        let mut idx = 0usize;
+        while idx < snip_lines.len() {
+            let chunk_start = idx;
+            let mut chars = 0usize;
+            let mut toks = 0usize;
+            while idx < snip_lines.len() {
+                let l = snip_lines[idx];
+                let l_chars = l.chars().count() + 1;
+                let l_toks = estimate_code_tokens(l);
+                if idx > chunk_start
+                    && (chars + l_chars > MAX_CHUNK_CHARS || toks + l_toks > MAX_CHUNK_TOKENS)
+                {
+                    break;
+                }
+                chars += l_chars;
+                toks += l_toks;
+                idx += 1;
+            }
+            let text = snip_lines[chunk_start..idx].join("\n");
+            let s_line = start_line.saturating_add(chunk_start as u32);
+            let e_line = start_line
+                .saturating_add(idx.saturating_sub(1) as u32)
+                .min(end_line.max(s_line));
+            if !text.trim().is_empty() {
                 out.push(RawChunk {
                     file_path: rel_path.to_string(),
-                    chunk_text: std::mem::take(&mut buf),
-                    start_line,
-                    end_line,
+                    chunk_text: text,
+                    start_line: s_line,
+                    end_line: e_line,
                     symbol_name: symbol_name.clone(),
                     chunk_type: chunk_type.to_string(),
                 });
             }
-        }
-        if !buf.trim().is_empty() {
-            out.push(RawChunk {
-                file_path: rel_path.to_string(),
-                chunk_text: buf,
-                start_line,
-                end_line,
-                symbol_name: symbol_name.clone(),
-                chunk_type: chunk_type.to_string(),
-            });
+            if idx >= snip_lines.len() {
+                break;
+            }
+            idx = idx.saturating_sub(SUB_CHUNK_OVERLAP_LINES).max(chunk_start + 1);
         }
     };
 
@@ -2342,6 +2381,19 @@ mod tests {
         fs::write(&manifest_path, serde_json::to_vec(&legacy).unwrap()).unwrap();
         assert!(read_index_manifest(&index_path).is_none());
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn chunk_file_lines_splits_oversized_function_on_line_boundaries_with_overlap() {
+        let mut body = String::from("pub fn huge_fn() {\n");
+        for i in 0..220 {
+            body.push_str(&format!("    let val_{i} = \"payload_{i}_abcdef0123456789\";\n"));
+        }
+        body.push_str("}\n");
+        let chunks = chunk_file_lines("src/huge.rs", &body);
+        assert!(chunks.len() >= 2, "expected multiple bounded chunks");
+        assert!(chunks.iter().all(|c| !c.chunk_text.starts_with("yload_")));
+        assert!(chunks[1].start_line < chunks[0].end_line, "expected line overlap");
     }
 
     fn tempfile_unique(prefix: &str) -> PathBuf {
