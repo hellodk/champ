@@ -675,6 +675,28 @@ impl AgentRuntimeContext {
         if self.subagent_depth < subagents::MAX_SUBAGENT_DEPTH {
             specs.push(subagents::subagent_tool_spec());
         }
+        // Keep the tool palette compact for smaller-context local models (<= 32k tokens)
+        // unless explicitly overridden by `allowed_tools`.
+        if self.allowed_tools.is_none() && self.endpoint.capabilities.context_window <= 32_768 {
+            specs.retain(|t| {
+                let name = t
+                    .get("function")
+                    .and_then(|f| f.get("name"))
+                    .and_then(|n| n.as_str())
+                    .unwrap_or("");
+                !matches!(
+                    name,
+                    "architecture_overview"
+                        | "trivy_summarize"
+                        | "lsp_completion"
+                        | "lsp_code_actions"
+                        | "lsp_formatting"
+                        | "lsp_hover"
+                        | "lsp_rename_preview"
+                        | "lsp_workspace_symbols"
+                )
+            });
+        }
         if let Some(ref allowed) = self.allowed_tools {
             if !allowed.is_empty() {
                 specs.retain(|t| {
@@ -783,7 +805,7 @@ pub async fn run_from_flags(workspace: &Path, flags: &Flags, task: &str) -> i32 
         None
     };
     let headless = flags.json || flags.rpc || !stdin_is_tty();
-    let res = run_turn(
+    let res = run_turn_with_trace(
         workspace,
         flags,
         task,
@@ -795,7 +817,7 @@ pub async fn run_from_flags(workspace: &Path, flags: &Flags, task: &str) -> i32 
     )
     .await;
     let code = match res {
-        Ok((reply, status)) => {
+        Ok((reply, status, tool_trace)) => {
             let terminal =
                 runtime_lifecycle::TerminalStatus::from_loop_status(status, turn.is_cancelled());
             let _ = turn.finish(terminal);
@@ -803,12 +825,13 @@ pub async fn run_from_flags(workspace: &Path, flags: &Flags, task: &str) -> i32 
                 let model = resolve_flags_endpoint_in_workspace(workspace, flags)
                     .map(|e| e.model)
                     .unwrap_or_else(|_| "unknown".into());
-                let _ = crate::session_log::append_agent_turn(
+                let _ = crate::session_log::append_agent_turn_with_tools(
                     workspace,
                     flags.session.as_deref(),
                     &model,
                     task,
                     &reply,
+                    &tool_trace,
                 );
             }
             0
@@ -827,6 +850,40 @@ pub async fn run_from_flags(workspace: &Path, flags: &Flags, task: &str) -> i32 
     code
 }
 
+fn extract_turn_tool_trace(messages: &[Value]) -> Vec<Value> {
+    const MAX_TRACE_CONTENT_CHARS: usize = 4_000;
+    let mut out = Vec::new();
+    for msg in messages {
+        let role = msg.get("role").and_then(|v| v.as_str()).unwrap_or("");
+        if role == "assistant" {
+            if let Some(tcs) = msg.get("tool_calls").and_then(|v| v.as_array()) {
+                if !tcs.is_empty() {
+                    out.push(json!({
+                        "role": "assistant",
+                        "content": msg.get("content").and_then(|v| v.as_str()).unwrap_or(""),
+                        "tool_calls": tcs,
+                    }));
+                }
+            }
+        } else if role == "tool" {
+            let raw = msg.get("content").and_then(|v| v.as_str()).unwrap_or("");
+            let scrubbed = crate::security::scrub_secrets_unbounded(raw);
+            let content = if scrubbed.chars().count() > MAX_TRACE_CONTENT_CHARS {
+                let head: String = scrubbed.chars().take(MAX_TRACE_CONTENT_CHARS).collect();
+                format!("{head}\n… [truncated in session log]")
+            } else {
+                scrubbed
+            };
+            out.push(json!({
+                "role": "tool",
+                "tool_call_id": msg.get("tool_call_id").and_then(|v| v.as_str()).unwrap_or(""),
+                "content": content,
+            }));
+        }
+    }
+    out
+}
+
 #[allow(clippy::too_many_arguments)]
 pub async fn run_turn(
     workspace: &Path,
@@ -836,8 +893,24 @@ pub async fn run_turn(
     hooks: &mut TurnHooks,
     jsonl: &mut Option<jsonl::JsonlEventSink>,
     endpoint: Option<&llm::LlmEndpoint>,
-    _mcp: Option<&crate::mcp_client::McpHub>,
+    mcp: Option<&crate::mcp_client::McpHub>,
 ) -> Result<(String, &'static str), String> {
+    run_turn_with_trace(workspace, flags, task, headless, hooks, jsonl, endpoint, mcp)
+        .await
+        .map(|(reply, status, _)| (reply, status))
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn run_turn_with_trace(
+    workspace: &Path,
+    flags: &Flags,
+    task: &str,
+    headless: bool,
+    hooks: &mut TurnHooks,
+    jsonl: &mut Option<jsonl::JsonlEventSink>,
+    endpoint: Option<&llm::LlmEndpoint>,
+    _mcp: Option<&crate::mcp_client::McpHub>,
+) -> Result<(String, &'static str, Vec<Value>), String> {
     let profile = crate::policy_cmd::resolve_permission_profile_for_flags(flags)?;
     let read_only = profile.read_only();
     if flags.commit && read_only {
@@ -925,6 +998,7 @@ pub async fn run_turn(
         workspace,
     )
     .await;
+    let msg_start = ctx.messages.len();
     let result = run_loop_with_ctx(
         &mut ctx,
         task,
@@ -936,6 +1010,11 @@ pub async fn run_turn(
         None,
     )
     .await;
+    let tool_trace = ctx
+        .messages
+        .get(msg_start..)
+        .map(extract_turn_tool_trace)
+        .unwrap_or_default();
     if flags.commit {
         if let Ok((_, "success")) = &result {
             let paths: Vec<String> = ctx.last_turn_edited_paths.clone();
@@ -978,7 +1057,7 @@ pub async fn run_turn(
             }
         }
     }
-    result
+    result.map(|(reply, status)| (reply, status, tool_trace))
 }
 
 pub fn permission_read_only(flags: &Flags) -> bool {
@@ -2323,7 +2402,7 @@ async fn execute_tool_batch(
                     })
                 });
                 for (idx, name_c, args_c, pair) in futures_util::future::join_all(futs).await {
-                    if pair.0 && name_c == "read_file" {
+                    if pair.0 && matches!(name_c.as_str(), "read_file" | "read_files") {
                         record_file_read(ctx, &args_c);
                     }
                     out[idx] = Some(pair);
@@ -2404,6 +2483,14 @@ fn record_file_read(ctx: &mut AgentRuntimeContext, args: &Value) {
     if let Some(rel) = args.get("path").and_then(|v| v.as_str()) {
         let mtime = file_mtime_for_rel(&ctx.workspace, rel);
         ctx.files_read.insert(rel.to_string(), mtime);
+    }
+    if let Some(paths) = args.get("paths").and_then(|v| v.as_array()) {
+        for item in paths {
+            if let Some(rel) = item.as_str().map(str::trim).filter(|s| !s.is_empty()) {
+                let mtime = file_mtime_for_rel(&ctx.workspace, rel);
+                ctx.files_read.insert(rel.to_string(), mtime);
+            }
+        }
     }
 }
 
@@ -2831,7 +2918,12 @@ async fn execute_one_tool_lifecycle(
         if outcome.ok()
             && matches!(
                 name,
-                "read_file" | "write_file" | "create_file" | "edit_file" | "apply_hunks"
+                "read_file"
+                    | "read_files"
+                    | "write_file"
+                    | "create_file"
+                    | "edit_file"
+                    | "apply_hunks"
             )
         {
             record_file_read(ctx, &outcome.effective_args);
@@ -3847,7 +3939,14 @@ while True:
         assert!(names.contains(&"read_files".to_string()));
         assert!(names.contains(&"codebase_search".to_string()));
         assert!(!names.contains(&"lsp_diagnostics".to_string()));
-        assert!(names.contains(&"architecture_overview".to_string()));
+        assert!(!names.contains(&"architecture_overview".to_string()));
+        ctx.endpoint.capabilities.context_window = 64_000;
+        let full_names: Vec<String> = ctx
+            .tool_specs()
+            .iter()
+            .filter_map(|t| t["function"]["name"].as_str().map(str::to_string))
+            .collect();
+        assert!(full_names.contains(&"architecture_overview".to_string()));
         ctx.shutdown().await;
 
         // Adding a Rust source file makes LSP tools applicable.
@@ -4302,5 +4401,41 @@ while True:
         assert!(is_workspace_mutating_shell_args(
             &json!({"command": "sed -i 's/a/b/' Dockerfile"})
         ));
+    }
+
+    #[test]
+    fn extract_turn_tool_trace_keeps_calls_scrubs_secrets_and_truncates() {
+        let msgs = vec![
+            json!({"role": "user", "content": "scan repo"}),
+            json!({"role": "assistant", "content": "", "tool_calls": [{"id": "c1", "function": {"name": "read_file"}}]}),
+            json!({"role": "tool", "tool_call_id": "c1", "content": format!("api_key=sk-1234567890abcdef1234567890 {}", "x".repeat(5_000))}),
+            json!({"role": "assistant", "content": "final answer"}),
+        ];
+        let trace = extract_turn_tool_trace(&msgs);
+        assert_eq!(trace.len(), 2);
+        assert_eq!(trace[0]["role"], "assistant");
+        assert!(trace[0]["tool_calls"].is_array());
+        let tool_content = trace[1]["content"].as_str().unwrap();
+        assert!(!tool_content.contains("sk-1234567890abcdef1234567890"));
+        assert!(tool_content.contains("[truncated in session log]"));
+    }
+
+    #[tokio::test]
+    async fn record_file_read_tracks_batch_read_files_paths() {
+        let ws = std::env::temp_dir().join(format!("champ-batch-track-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&ws);
+        std::fs::create_dir_all(&ws).unwrap();
+        std::fs::write(ws.join("a.rs"), "pub fn a() {}\n").unwrap();
+        std::fs::write(ws.join("b.rs"), "pub fn b() {}\n").unwrap();
+
+        let mut ctx =
+            AgentRuntimeContext::new(&ws, mock_endpoint("http://127.0.0.1:1".into()), false, true)
+                .await;
+        record_file_read(&mut ctx, &json!({"paths": ["a.rs", "b.rs"]}));
+        assert!(ctx.files_read.contains_key("a.rs"));
+        assert!(ctx.files_read.contains_key("b.rs"));
+        assert!(read_before_edit_warning(&ctx, "a.rs").is_none());
+        ctx.shutdown().await;
+        let _ = std::fs::remove_dir_all(&ws);
     }
 }
