@@ -160,7 +160,11 @@ pub fn detect_capabilities(
                     || m.contains("tool")
                     || m.contains("granite")
                     || m.contains("nemotron")
-                    || m.contains("gpt-oss"));
+                    || m.contains("gpt-oss")
+                    || m.contains("gpt-4")
+                    || m.contains("gpt-5")
+                    || m.contains("claude")
+                    || m.contains("gemini"));
             ModelCapabilities {
                 context_window,
                 max_output_tokens: 4_096,
