@@ -211,8 +211,17 @@ pub fn context_rail_lines<'a>(state: &TuiState) -> Vec<Line<'a>> {
         Line::from(vec![
             Span::styled("Context: ", Style::default().fg(t.muted())),
             Span::styled(
-                format!("{pct}% ({}t)", state.tokens_est),
-                Style::default().fg(t.fg()),
+                format!(
+                    "{pct}% ({}/{}t)",
+                    state.tokens_est, state.context_window
+                ),
+                Style::default().fg(if pct >= 88 {
+                    t.err()
+                } else if pct >= 70 {
+                    t.warn()
+                } else {
+                    t.ok()
+                }),
             ),
         ]),
         Line::from(vec![
