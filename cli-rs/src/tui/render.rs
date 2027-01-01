@@ -185,7 +185,24 @@ fn context_percent(tokens_est: usize, context_window: usize) -> usize {
 
 pub fn context_rail_lines<'a>(state: &TuiState) -> Vec<Line<'a>> {
     let t = state.theme;
+    let tokens = crate::tui::theme::ThemeTokens::for_theme(t);
     let pct = context_percent(state.tokens_est, state.context_window);
+    let mode_color = match state.mode_label.as_str() {
+        "read-only" => tokens.sem_read,
+        "autonomous" => tokens.error,
+        _ => tokens.warning,
+    };
+    let bar_width = 12usize;
+    let filled = (pct.saturating_mul(bar_width)) / 100;
+    let bar_filled = "█".repeat(filled);
+    let bar_empty = "░".repeat(bar_width.saturating_sub(filled));
+    let ctx_color = if pct >= 88 {
+        tokens.error
+    } else if pct >= 70 {
+        tokens.warning
+    } else {
+        tokens.success
+    };
     let mut lines = vec![
         Line::from(vec![
             Span::styled("Workspace: ", Style::default().fg(t.muted())),
@@ -206,7 +223,10 @@ pub fn context_rail_lines<'a>(state: &TuiState) -> Vec<Line<'a>> {
         ]),
         Line::from(vec![
             Span::styled("Mode: ", Style::default().fg(t.muted())),
-            Span::styled(state.mode_label.clone(), Style::default().fg(t.warn())),
+            Span::styled(
+                state.mode_label.clone(),
+                Style::default().fg(mode_color).add_modifier(Modifier::BOLD),
+            ),
         ]),
         Line::from(vec![
             Span::styled("Context: ", Style::default().fg(t.muted())),
@@ -223,6 +243,11 @@ pub fn context_rail_lines<'a>(state: &TuiState) -> Vec<Line<'a>> {
                     t.ok()
                 }),
             ),
+        ]),
+        Line::from(vec![
+            Span::styled("  ", Style::default()),
+            Span::styled(bar_filled, Style::default().fg(ctx_color)),
+            Span::styled(bar_empty, Style::default().fg(tokens.border)),
         ]),
         Line::from(vec![
             Span::styled("MCP: ", Style::default().fg(t.muted())),

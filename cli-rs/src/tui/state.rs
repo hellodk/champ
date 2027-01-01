@@ -136,14 +136,37 @@ mod delegated_agent_progress_tests {
 pub enum TuiTheme {
     Dark,
     Light,
+    MidnightIndigo,
+    Aurora,
+    WarmPaper,
+    AmberTerminal,
 }
 
 impl TuiTheme {
+    pub fn parse_name(s: &str) -> Option<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "dark" => Some(Self::Dark),
+            "light" => Some(Self::Light),
+            "indigo" | "midnight" | "midnight-indigo" => Some(Self::MidnightIndigo),
+            "aurora" => Some(Self::Aurora),
+            "paper" | "warm-paper" => Some(Self::WarmPaper),
+            "amber" | "amber-terminal" => Some(Self::AmberTerminal),
+            _ => None,
+        }
+    }
+
     pub fn from_flag(s: Option<&str>) -> Self {
-        match s.map(|x| x.to_ascii_lowercase()).as_deref() {
-            Some("dark") => Self::Dark,
-            Some("light") => Self::Light,
-            _ => Self::Light,
+        s.and_then(Self::parse_name).unwrap_or(Self::Light)
+    }
+
+    pub fn label(&self) -> &'static str {
+        match self {
+            Self::Dark => "Dark",
+            Self::Light => "Light",
+            Self::MidnightIndigo => "Midnight Indigo",
+            Self::Aurora => "Aurora",
+            Self::WarmPaper => "Warm Paper",
+            Self::AmberTerminal => "Amber Terminal",
         }
     }
 
@@ -151,6 +174,10 @@ impl TuiTheme {
         match self {
             Self::Dark => Self::Light,
             Self::Light => Self::Dark,
+            Self::MidnightIndigo => Self::Aurora,
+            Self::Aurora => Self::WarmPaper,
+            Self::WarmPaper => Self::AmberTerminal,
+            Self::AmberTerminal => Self::Dark,
         }
     }
 
@@ -158,6 +185,10 @@ impl TuiTheme {
         match self {
             Self::Dark => Color::Rgb(11, 15, 25),
             Self::Light => Color::Rgb(249, 250, 251),
+            Self::MidnightIndigo => Color::Rgb(13, 16, 32),
+            Self::Aurora => Color::Rgb(10, 20, 24),
+            Self::WarmPaper => Color::Rgb(250, 248, 245),
+            Self::AmberTerminal => Color::Rgb(15, 15, 15),
         }
     }
 
@@ -165,6 +196,10 @@ impl TuiTheme {
         match self {
             Self::Dark => Color::Rgb(249, 250, 251),
             Self::Light => Color::Rgb(17, 24, 39),
+            Self::MidnightIndigo => Color::Rgb(241, 245, 249),
+            Self::Aurora => Color::Rgb(240, 249, 255),
+            Self::WarmPaper => Color::Rgb(28, 25, 23),
+            Self::AmberTerminal => Color::Rgb(250, 247, 242),
         }
     }
 
@@ -172,6 +207,10 @@ impl TuiTheme {
         match self {
             Self::Dark => Color::Rgb(203, 213, 225),
             Self::Light => Color::Rgb(75, 85, 99),
+            Self::MidnightIndigo => Color::Rgb(203, 213, 225),
+            Self::Aurora => Color::Rgb(203, 213, 225),
+            Self::WarmPaper => Color::Rgb(68, 64, 60),
+            Self::AmberTerminal => Color::Rgb(214, 211, 209),
         }
     }
 
@@ -179,6 +218,10 @@ impl TuiTheme {
         match self {
             Self::Dark => Color::Rgb(96, 165, 250),
             Self::Light => Color::Rgb(29, 78, 216),
+            Self::MidnightIndigo => Color::Rgb(165, 180, 252),
+            Self::Aurora => Color::Rgb(56, 189, 248),
+            Self::WarmPaper => Color::Rgb(29, 78, 216),
+            Self::AmberTerminal => Color::Rgb(245, 158, 11),
         }
     }
 
@@ -186,6 +229,10 @@ impl TuiTheme {
         match self {
             Self::Dark => Color::Rgb(74, 222, 128),
             Self::Light => Color::Rgb(22, 101, 52),
+            Self::MidnightIndigo => Color::Rgb(52, 211, 153),
+            Self::Aurora => Color::Rgb(74, 222, 128),
+            Self::WarmPaper => Color::Rgb(21, 128, 61),
+            Self::AmberTerminal => Color::Rgb(74, 222, 128),
         }
     }
 
@@ -193,6 +240,10 @@ impl TuiTheme {
         match self {
             Self::Dark => Color::Rgb(251, 191, 36),
             Self::Light => Color::Rgb(180, 83, 9),
+            Self::MidnightIndigo => Color::Rgb(251, 191, 36),
+            Self::Aurora => Color::Rgb(250, 204, 21),
+            Self::WarmPaper => Color::Rgb(180, 83, 9),
+            Self::AmberTerminal => Color::Rgb(251, 191, 36),
         }
     }
 
@@ -200,6 +251,10 @@ impl TuiTheme {
         match self {
             Self::Dark => Color::Rgb(248, 113, 113),
             Self::Light => Color::Rgb(185, 28, 28),
+            Self::MidnightIndigo => Color::Rgb(251, 113, 133),
+            Self::Aurora => Color::Rgb(251, 113, 133),
+            Self::WarmPaper => Color::Rgb(185, 28, 28),
+            Self::AmberTerminal => Color::Rgb(248, 113, 113),
         }
     }
 
@@ -207,6 +262,10 @@ impl TuiTheme {
         match self {
             Self::Dark => Color::Rgb(23, 37, 84),
             Self::Light => Color::Rgb(239, 246, 255),
+            Self::MidnightIndigo => Color::Rgb(30, 41, 82),
+            Self::Aurora => Color::Rgb(19, 50, 64),
+            Self::WarmPaper => Color::Rgb(238, 242, 255),
+            Self::AmberTerminal => Color::Rgb(43, 33, 18),
         }
     }
 
@@ -214,6 +273,10 @@ impl TuiTheme {
         match self {
             Self::Dark => Color::Rgb(17, 24, 39),
             Self::Light => Color::Rgb(255, 255, 255),
+            Self::MidnightIndigo => Color::Rgb(21, 26, 48),
+            Self::Aurora => Color::Rgb(17, 32, 38),
+            Self::WarmPaper => Color::Rgb(255, 255, 255),
+            Self::AmberTerminal => Color::Rgb(23, 23, 23),
         }
     }
 
@@ -221,6 +284,10 @@ impl TuiTheme {
         match self {
             Self::Dark => Color::Rgb(23, 32, 51),
             Self::Light => Color::Rgb(243, 244, 246),
+            Self::MidnightIndigo => Color::Rgb(30, 37, 66),
+            Self::Aurora => Color::Rgb(23, 45, 54),
+            Self::WarmPaper => Color::Rgb(243, 239, 234),
+            Self::AmberTerminal => Color::Rgb(34, 34, 34),
         }
     }
 
@@ -232,6 +299,10 @@ impl TuiTheme {
         match self {
             Self::Dark => Color::Rgb(55, 65, 81),
             Self::Light => Color::Rgb(209, 213, 219),
+            Self::MidnightIndigo => Color::Rgb(45, 54, 92),
+            Self::Aurora => Color::Rgb(35, 66, 78),
+            Self::WarmPaper => Color::Rgb(214, 211, 209),
+            Self::AmberTerminal => Color::Rgb(63, 58, 50),
         }
     }
 

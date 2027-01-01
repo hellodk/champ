@@ -3085,17 +3085,16 @@ impl TuiState {
             return;
         }
         if let Some(arg) = trimmed.strip_prefix("/theme ") {
-            match arg.trim().to_ascii_lowercase().as_str() {
-                "dark" => {
-                    self.theme = TuiTheme::Dark;
-                    self.push_item(TranscriptKind::System, "Theme: Dark");
+            match TuiTheme::parse_name(arg) {
+                Some(next) => {
+                    self.theme = next;
+                    self.push_item(TranscriptKind::System, format!("Theme: {}", next.label()));
                 }
-                "light" => {
-                    self.theme = TuiTheme::Light;
-                    self.push_item(TranscriptKind::System, "Theme: Light");
-                }
-                _ => {
-                    self.push_item(TranscriptKind::System, "Usage: /theme [light|dark]");
+                None => {
+                    self.push_item(
+                        TranscriptKind::System,
+                        "Usage: /theme [light|dark|indigo|aurora|paper|amber]",
+                    );
                 }
             }
             return;

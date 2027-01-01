@@ -44,6 +44,10 @@ impl ThemeTokens {
         match theme {
             TuiTheme::Light => Self::light(),
             TuiTheme::Dark => Self::dark(),
+            TuiTheme::MidnightIndigo => Self::midnight_indigo(),
+            TuiTheme::Aurora => Self::aurora(),
+            TuiTheme::WarmPaper => Self::warm_paper(),
+            TuiTheme::AmberTerminal => Self::amber_terminal(),
         }
     }
 
@@ -99,6 +103,110 @@ impl ThemeTokens {
         }
     }
 
+    pub const fn midnight_indigo() -> Self {
+        Self {
+            bg: Color::Rgb(13, 16, 32),
+            card_bg: Color::Rgb(21, 26, 48),
+            elevated_bg: Color::Rgb(30, 37, 66),
+            user_card_bg: Color::Rgb(30, 41, 82),
+            selected_bg: Color::Rgb(39, 49, 89),
+            keycap_bg: Color::Rgb(30, 37, 66),
+            keycap_fg: Color::Rgb(226, 232, 240),
+            fg_primary: Color::Rgb(241, 245, 249),
+            fg_secondary: Color::Rgb(203, 213, 225),
+            fg_tertiary: Color::Rgb(148, 163, 184),
+            border: Color::Rgb(45, 54, 92),
+            accent: Color::Rgb(165, 180, 252),
+            success: Color::Rgb(52, 211, 153),
+            warning: Color::Rgb(251, 191, 36),
+            error: Color::Rgb(251, 113, 133),
+            sem_read: Color::Rgb(103, 232, 249),
+            sem_write: Color::Rgb(251, 191, 36),
+            sem_shell: Color::Rgb(244, 114, 182),
+            sem_mcp: Color::Rgb(196, 181, 253),
+            diff_add_bg: Color::Rgb(0x08, 0x36, 0x28),
+            diff_del_bg: Color::Rgb(0x48, 0x14, 0x22),
+        }
+    }
+
+    pub const fn aurora() -> Self {
+        Self {
+            bg: Color::Rgb(10, 20, 24),
+            card_bg: Color::Rgb(17, 32, 38),
+            elevated_bg: Color::Rgb(23, 45, 54),
+            user_card_bg: Color::Rgb(19, 50, 64),
+            selected_bg: Color::Rgb(28, 59, 72),
+            keycap_bg: Color::Rgb(23, 45, 54),
+            keycap_fg: Color::Rgb(224, 242, 254),
+            fg_primary: Color::Rgb(240, 249, 255),
+            fg_secondary: Color::Rgb(203, 213, 225),
+            fg_tertiary: Color::Rgb(148, 163, 184),
+            border: Color::Rgb(35, 66, 78),
+            accent: Color::Rgb(56, 189, 248),
+            success: Color::Rgb(74, 222, 128),
+            warning: Color::Rgb(250, 204, 21),
+            error: Color::Rgb(251, 113, 133),
+            sem_read: Color::Rgb(94, 234, 212),
+            sem_write: Color::Rgb(250, 204, 21),
+            sem_shell: Color::Rgb(244, 114, 182),
+            sem_mcp: Color::Rgb(192, 132, 252),
+            diff_add_bg: Color::Rgb(0x07, 0x3A, 0x24),
+            diff_del_bg: Color::Rgb(0x46, 0x14, 0x20),
+        }
+    }
+
+    pub const fn warm_paper() -> Self {
+        Self {
+            bg: Color::Rgb(250, 248, 245),
+            card_bg: Color::Rgb(255, 255, 255),
+            elevated_bg: Color::Rgb(243, 239, 234),
+            user_card_bg: Color::Rgb(238, 242, 255),
+            selected_bg: Color::Rgb(224, 231, 255),
+            keycap_bg: Color::Rgb(231, 229, 228),
+            keycap_fg: Color::Rgb(28, 25, 23),
+            fg_primary: Color::Rgb(28, 25, 23),
+            fg_secondary: Color::Rgb(68, 64, 60),
+            fg_tertiary: Color::Rgb(87, 83, 78),
+            border: Color::Rgb(214, 211, 209),
+            accent: Color::Rgb(29, 78, 216),
+            success: Color::Rgb(21, 128, 61),
+            warning: Color::Rgb(180, 83, 9),
+            error: Color::Rgb(185, 28, 28),
+            sem_read: Color::Rgb(14, 116, 144),
+            sem_write: Color::Rgb(180, 83, 9),
+            sem_shell: Color::Rgb(190, 24, 93),
+            sem_mcp: Color::Rgb(109, 40, 217),
+            diff_add_bg: Color::Rgb(0xEC, 0xFD, 0xF5),
+            diff_del_bg: Color::Rgb(0xFE, 0xF2, 0xF2),
+        }
+    }
+
+    pub const fn amber_terminal() -> Self {
+        Self {
+            bg: Color::Rgb(15, 15, 15),
+            card_bg: Color::Rgb(23, 23, 23),
+            elevated_bg: Color::Rgb(34, 34, 34),
+            user_card_bg: Color::Rgb(43, 33, 18),
+            selected_bg: Color::Rgb(56, 44, 24),
+            keycap_bg: Color::Rgb(38, 38, 38),
+            keycap_fg: Color::Rgb(250, 247, 242),
+            fg_primary: Color::Rgb(250, 247, 242),
+            fg_secondary: Color::Rgb(214, 211, 209),
+            fg_tertiary: Color::Rgb(168, 162, 158),
+            border: Color::Rgb(63, 58, 50),
+            accent: Color::Rgb(245, 158, 11),
+            success: Color::Rgb(74, 222, 128),
+            warning: Color::Rgb(251, 191, 36),
+            error: Color::Rgb(248, 113, 113),
+            sem_read: Color::Rgb(103, 232, 249),
+            sem_write: Color::Rgb(245, 158, 11),
+            sem_shell: Color::Rgb(251, 146, 60),
+            sem_mcp: Color::Rgb(196, 181, 253),
+            diff_add_bg: Color::Rgb(0x0A, 0x35, 0x1E),
+            diff_del_bg: Color::Rgb(0x45, 0x14, 0x14),
+        }
+    }
+
     pub const fn monochrome() -> Self {
         Self {
             bg: Color::Reset,
@@ -129,10 +237,7 @@ impl ThemeTokens {
         if super::animations::no_color_enabled() {
             return Self::monochrome();
         }
-        match theme {
-            TuiTheme::Light => Self::light(),
-            TuiTheme::Dark => Self::dark(),
-        }
+        Self::from_tui_theme(theme)
     }
 }
 
@@ -163,31 +268,38 @@ mod tests {
     }
 
     #[test]
-    fn light_and_dark_tokens_are_distinct_and_high_contrast() {
-        let light = ThemeTokens::light();
-        let dark = ThemeTokens::dark();
-        assert_ne!(light.bg, light.fg_primary);
-        assert_ne!(dark.bg, dark.fg_primary);
-        assert_ne!(light.bg, dark.bg);
+    fn all_theme_presets_are_distinct_and_wcag_aa_compliant() {
+        let presets = [
+            ("light", TuiTheme::Light, ThemeTokens::light()),
+            ("dark", TuiTheme::Dark, ThemeTokens::dark()),
+            (
+                "indigo",
+                TuiTheme::MidnightIndigo,
+                ThemeTokens::midnight_indigo(),
+            ),
+            ("aurora", TuiTheme::Aurora, ThemeTokens::aurora()),
+            ("paper", TuiTheme::WarmPaper, ThemeTokens::warm_paper()),
+            (
+                "amber",
+                TuiTheme::AmberTerminal,
+                ThemeTokens::amber_terminal(),
+            ),
+        ];
 
-        // Single source of truth alignment with TuiTheme
-        assert_eq!(light.bg, TuiTheme::Light.bg());
-        assert_eq!(light.fg_primary, TuiTheme::Light.fg());
-        assert_eq!(light.fg_secondary, TuiTheme::Light.muted());
-        assert_eq!(light.accent, TuiTheme::Light.accent());
-        assert_eq!(light.success, TuiTheme::Light.ok());
-        assert_eq!(light.warning, TuiTheme::Light.warn());
-        assert_eq!(light.error, TuiTheme::Light.err());
-        assert_eq!(dark.bg, TuiTheme::Dark.bg());
-        assert_eq!(dark.fg_primary, TuiTheme::Dark.fg());
-        assert_eq!(dark.fg_secondary, TuiTheme::Dark.muted());
-        assert_eq!(dark.accent, TuiTheme::Dark.accent());
-        assert_eq!(dark.success, TuiTheme::Dark.ok());
-        assert_eq!(dark.warning, TuiTheme::Dark.warn());
-        assert_eq!(dark.error, TuiTheme::Dark.err());
+        assert_ne!(presets[0].2.bg, presets[1].2.bg);
+        for (name, theme, tok) in presets {
+            assert_ne!(tok.bg, tok.fg_primary, "{name} bg equals fg_primary");
+            // Single source of truth alignment with TuiTheme
+            assert_eq!(tok.bg, theme.bg(), "{name} bg mismatch");
+            assert_eq!(tok.fg_primary, theme.fg(), "{name} fg mismatch");
+            assert_eq!(tok.fg_secondary, theme.muted(), "{name} muted mismatch");
+            assert_eq!(tok.accent, theme.accent(), "{name} accent mismatch");
+            assert_eq!(tok.success, theme.ok(), "{name} ok mismatch");
+            assert_eq!(tok.warning, theme.warn(), "{name} warn mismatch");
+            assert_eq!(tok.error, theme.err(), "{name} err mismatch");
+            assert_eq!(ThemeTokens::from_tui_theme(theme), tok);
 
-        // WCAG AA >= 4.5:1 across card, selected, user, and keycap surfaces
-        for (name, tok) in [("light", light), ("dark", dark)] {
+            // WCAG AA >= 4.5:1 across card, selected, user, and keycap surfaces
             for (label, fg, bg) in [
                 ("fg_primary/card_bg", tok.fg_primary, tok.card_bg),
                 ("fg_secondary/card_bg", tok.fg_secondary, tok.card_bg),
@@ -212,5 +324,19 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn theme_name_parsing_and_toggle_preserve_compatibility() {
+        assert_eq!(TuiTheme::from_flag(None), TuiTheme::Light);
+        assert_eq!(TuiTheme::Light.toggle(), TuiTheme::Dark);
+        assert_eq!(TuiTheme::Dark.toggle(), TuiTheme::Light);
+        assert_eq!(TuiTheme::parse_name("light"), Some(TuiTheme::Light));
+        assert_eq!(TuiTheme::parse_name("dark"), Some(TuiTheme::Dark));
+        assert_eq!(TuiTheme::parse_name("indigo"), Some(TuiTheme::MidnightIndigo));
+        assert_eq!(TuiTheme::parse_name("aurora"), Some(TuiTheme::Aurora));
+        assert_eq!(TuiTheme::parse_name("paper"), Some(TuiTheme::WarmPaper));
+        assert_eq!(TuiTheme::parse_name("amber"), Some(TuiTheme::AmberTerminal));
+        assert_eq!(TuiTheme::parse_name("unknown"), None);
     }
 }
