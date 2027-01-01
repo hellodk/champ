@@ -1289,10 +1289,13 @@ pub fn index_status_label(workspace: &Path) -> String {
         return "index: live".into();
     }
     let cache = crate::index_cmd::index_cache_path(workspace);
-    if crate::index_cmd::read_index_manifest(&cache).is_some() {
-        "index: ready".into()
-    } else {
-        "none (champ index)".into()
+    let has_vector = crate::index_cmd::read_index_manifest(&cache).is_some();
+    let has_fts = crate::index_fts::fts_db_path(&cache).is_file();
+    match (has_vector, has_fts) {
+        (true, true) => "index: vector + FTS5".into(),
+        (true, false) => "index: vector".into(),
+        (false, true) => "index: FTS5 only".into(),
+        (false, false) => "none (champ index)".into(),
     }
 }
 
