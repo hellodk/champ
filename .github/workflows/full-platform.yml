@@ -1,6 +1,6 @@
 name: Full platform validation
 
-# Informational nightly gate — not listed in master branch protection.
+# Informational nightly macOS gate — Ubuntu is already gated on every PR in ci.yml.
 on:
   schedule:
     - cron: "0 4 * * *"
@@ -14,75 +14,6 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
-  unit-tests:
-    name: Unit Tests (${{ matrix.os }})
-    runs-on: ${{ matrix.os }}
-    timeout-minutes: 20
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [ubuntu-latest]
-    steps:
-      - uses: actions/checkout@v7
-      - uses: ./.github/actions/setup-node-pnpm
-      - run: pnpm run build:webview
-      - run: pnpm run test:unit
-
-  integration-tests:
-    name: Integration Tests (${{ matrix.os }})
-    runs-on: ${{ matrix.os }}
-    timeout-minutes: 20
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [ubuntu-latest]
-    steps:
-      - uses: actions/checkout@v7
-      - uses: ./.github/actions/setup-node-pnpm
-      - run: pnpm run test:integration
-
-  e2e-tests:
-    name: E2E Tests (${{ matrix.os }})
-    runs-on: ${{ matrix.os }}
-    timeout-minutes: 25
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [ubuntu-latest]
-    steps:
-      - uses: actions/checkout@v7
-      - uses: ./.github/actions/setup-node-pnpm
-      - run: pnpm run test:e2e
-
-  rust-cli-tests:
-    name: Rust CLI (${{ matrix.os }})
-    runs-on: ${{ matrix.os }}
-    timeout-minutes: 30
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [ubuntu-latest]
-    steps:
-      - uses: actions/checkout@v7
-      - uses: dtolnay/rust-toolchain@stable
-        with:
-          components: clippy
-      - uses: Swatinem/rust-cache@v2
-        with:
-          workspaces: cli-rs
-      - name: Run cli-rs unit tests
-        env:
-          RUSTFLAGS: "-D warnings"
-        run: cargo test --manifest-path cli-rs/Cargo.toml -- --test-threads=1
-      - name: Run cli-rs unit tests (--no-default-features)
-        if: runner.os == 'Linux'
-        env:
-          RUSTFLAGS: "-D warnings"
-        run: cargo test --manifest-path cli-rs/Cargo.toml --no-default-features -- --test-threads=1
-      - name: Run cli-rs clippy lints
-        if: runner.os == 'Linux'
-        run: cargo clippy --manifest-path cli-rs/Cargo.toml --all-targets
-
   macos-validation:
     name: macOS validation
     runs-on: [self-hosted, macOS, ARM64, mac-mini]
@@ -111,26 +42,16 @@ jobs:
   full-platform-status:
     name: Full platform validation
     needs:
-      - unit-tests
-      - integration-tests
-      - e2e-tests
-      - rust-cli-tests
       - macos-validation
     if: always() && !cancelled()
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
-      - name: Summarise matrix results
+      - name: Summarise nightly results
         run: |
-          check() {
-            echo "$2: $1"
-            if [[ "$1" != "success" ]]; then
-              echo "Full platform validation failed ($2=$1)"
-              exit 1
-            fi
-          }
-          check "${{ needs.unit-tests.result }}" unit-tests
-          check "${{ needs.integration-tests.result }}" integration-tests
-          check "${{ needs.e2e-tests.result }}" e2e-tests
-          check "${{ needs.rust-cli-tests.result }}" rust-cli-tests
-          check "${{ needs.macos-validation.result }}" macos-validation
+          result="${{ needs.macos-validation.result }}"
+          echo "macos-validation: ${result}"
+          if [[ "$result" != "success" ]]; then
+            echo "Full platform validation failed (macos-validation=${result})"
+            exit 1
+          fi

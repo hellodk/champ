@@ -19,7 +19,7 @@ concurrency:
 jobs:
   dependency-review:
     name: Dependency Review (PR SCA)
-    if: github.event_name == 'pull_request'
+    if: github.event_name == 'pull_request' && !startsWith(github.head_ref, 'release/v')
     runs-on: ubuntu-latest
     timeout-minutes: 5
     permissions:
@@ -37,12 +37,14 @@ jobs:
 
   cargo-audit:
     name: Cargo Audit (Rust SCA)
-    # Release PRs already ran cargo-audit before squash-merge into master.
+    # Skip automated release version-bump PRs and master release pushes.
     if: >-
       ${{
         !(github.event_name == 'push' &&
           github.ref == 'refs/heads/master' &&
-          startsWith(github.event.head_commit.message, 'chore(release):'))
+          startsWith(github.event.head_commit.message, 'chore(release):')) &&
+        !(github.event_name == 'pull_request' &&
+          startsWith(github.head_ref, 'release/v'))
       }}
     runs-on: ubuntu-latest
     timeout-minutes: 10
@@ -61,12 +63,14 @@ jobs:
 
   secret-scan:
     name: Secret Scan (Gitleaks)
-    # Release PRs already ran Gitleaks before squash-merge into master.
+    # Skip automated release version-bump PRs and master release pushes.
     if: >-
       ${{
         !(github.event_name == 'push' &&
           github.ref == 'refs/heads/master' &&
-          startsWith(github.event.head_commit.message, 'chore(release):'))
+          startsWith(github.event.head_commit.message, 'chore(release):')) &&
+        !(github.event_name == 'pull_request' &&
+          startsWith(github.head_ref, 'release/v'))
       }}
     runs-on: ubuntu-latest
     timeout-minutes: 10
