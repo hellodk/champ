@@ -85,8 +85,8 @@ jobs:
 
   macos-validation:
     name: macOS validation
-    runs-on: macos-latest
-    timeout-minutes: 90
+    runs-on: [self-hosted, macOS, ARM64, mac-mini]
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@v7
       - uses: ./.github/actions/setup-node-pnpm
@@ -104,6 +104,9 @@ jobs:
         env:
           RUSTFLAGS: "-D warnings"
         run: cargo test --manifest-path cli-rs/Cargo.toml -- --test-threads=1
+      - name: Clean Rust build artifacts (macOS)
+        if: always()
+        run: bash scripts/clean-rust-artifacts.sh
 
   full-platform-status:
     name: Full platform validation

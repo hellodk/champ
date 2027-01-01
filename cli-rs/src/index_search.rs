@@ -332,6 +332,34 @@ fn expand_query_terms(query: &str) -> Vec<(String, f32)> {
     terms
 }
 
+fn is_comment_line(trimmed: &str) -> bool {
+    trimmed.starts_with("//")
+        || trimmed.starts_with("/*")
+        || trimmed.starts_with('*')
+        || trimmed.starts_with("# ")
+        || trimmed == "#"
+        || trimmed.starts_with("-- ")
+}
+
+fn is_test_or_doc_relpath(rel: &str) -> bool {
+    let lower = rel.to_ascii_lowercase();
+    lower.ends_with(".md")
+        || lower.ends_with(".mdx")
+        || lower.ends_with(".rst")
+        || lower.contains("/tests/")
+        || lower.contains("/__tests__/")
+        || lower.starts_with("tests/")
+        || lower.contains(".test.")
+        || lower.contains(".spec.")
+}
+
+fn line_tokens(line: &str) -> Vec<String> {
+    line.split(|c: char| !c.is_alphanumeric() && c != '_' && c != '-' && c != '.')
+        .filter(|s| !s.is_empty())
+        .map(|s| s.to_ascii_lowercase())
+        .collect()
+}
+
 fn keyword_hits(workspace: &Path, query: &str, top_k: usize) -> Vec<(String, u32, String, f32)> {
     let terms = expand_query_terms(query);
     if terms.is_empty() {
@@ -369,17 +397,52 @@ fn keyword_hits(workspace: &Path, query: &str, top_k: usize) -> Vec<(String, u32
             .strip_prefix(workspace)
             .map(|p| p.to_string_lossy().replace('\\', "/"))
             .unwrap_or_else(|_| path.display().to_string());
+        let ext = path
+            .extension()
+            .and_then(|e| e.to_str())
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        let is_low_priority_file = is_test_or_doc_relpath(&rel);
         for (i, line) in text.lines().enumerate() {
+            let trimmed = line.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
             let lower = line.to_lowercase();
+            let tokens = line_tokens(line);
             let matched_weight: f32 = terms
                 .iter()
-                .filter(|(t, _)| lower.contains(t.as_str()))
-                .map(|(_, w)| *w)
+                .filter(|(t, _)| tokens.iter().any(|tok| tok == t) || lower.contains(t.as_str()))
+                .map(|(t, w)| {
+                    if tokens.iter().any(|tok| {
+                        tok == t
+                            || tok
+                                .split(|c: char| !c.is_alphanumeric() && c != '_')
+                                .any(|p| p == t)
+                    }) || t.contains('/')
+                        || t.contains(':')
+                        || t.contains('.')
+                    {
+                        *w
+                    } else {
+                        *w * 0.75
+                    }
+                })
                 .sum();
             if matched_weight == 0.0 {
                 continue;
             }
-            let score = matched_weight / total_weight;
+            let mut score = matched_weight / total_weight;
+            // Language-aware adjustments: boost declarations, down-weight comments/tests/docs.
+            if crate::index_cmd::detect_declaration(&ext, line).is_some() {
+                score *= 1.25;
+            }
+            if is_comment_line(trimmed) {
+                score *= 0.6;
+            }
+            if is_low_priority_file {
+                score *= 0.85;
+            }
             hits.push((rel.clone(), (i + 1) as u32, line.to_string(), score));
             if hits.len() > retain_cap.saturating_mul(2) {
                 sort_keyword_hits(&mut hits);
@@ -427,7 +490,36 @@ fn format_search_header(
 }
 
 const RRF_K: f32 = 60.0;
-const SEMANTIC_SNIPPET_MAX_CHARS: usize = 1_200;
+const SEMANTIC_SNIPPET_DEFAULT_MAX_CHARS: usize = 2_400;
+const ANN_PREFILTER_THRESHOLD: usize = 2_000;
+
+fn snippet_max_chars() -> usize {
+    std::env::var("CHAMP_SEARCH_SNIPPET_CHARS")
+        .ok()
+        .and_then(|s| s.trim().parse::<usize>().ok())
+        .map(|n| n.clamp(400, 8_000))
+        .unwrap_or(SEMANTIC_SNIPPET_DEFAULT_MAX_CHARS)
+}
+
+/// 64-bit sign-projection SimHash for fast approximate pre-filtering on large corpora.
+fn compute_simhash64(vec: &[f32]) -> u64 {
+    if vec.is_empty() {
+        return 0;
+    }
+    let mut sig = 0u64;
+    for bit in 0..64u32 {
+        let mut acc = 0.0f32;
+        let mut i = bit as usize;
+        while i < vec.len() {
+            acc += vec[i];
+            i += 64;
+        }
+        if acc >= 0.0 {
+            sig |= 1u64 << bit;
+        }
+    }
+    sig
+}
 
 #[derive(Debug, Clone)]
 struct FusedHit {
@@ -520,12 +612,21 @@ fn fuse_rrf_hits(
     fused
 }
 
-/// Lightweight deterministic multi-signal reranker applied after RRF fusion.
-/// Rewards exact symbol/path hits, multi-term coverage, and dual-channel agreement.
+/// Deterministic multi-signal reranker applied after RRF fusion.
+/// Rewards exact symbol/path hits, phrase proximity, multi-term coverage, and
+/// dual-channel agreement while gently down-weighting test/doc noise.
 fn rerank_fused_hits(hits: &mut [FusedHit], q_terms: &[String]) {
     if q_terms.is_empty() || hits.len() <= 1 {
         return;
     }
+    let wants_tests_or_docs = q_terms
+        .iter()
+        .any(|t| matches!(t.as_str(), "test" | "tests" | "spec" | "doc" | "docs" | "readme"));
+    let joined_phrase = if q_terms.len() >= 2 {
+        Some(q_terms.join(" "))
+    } else {
+        None
+    };
     for h in hits.iter_mut() {
         let path_l = h.path.to_ascii_lowercase();
         let sym_l = h.symbol.as_deref().unwrap_or("").to_ascii_lowercase();
@@ -534,9 +635,9 @@ fn rerank_fused_hits(hits: &mut [FusedHit], q_terms: &[String]) {
         let mut covered = 0usize;
         for t in q_terms {
             if !sym_l.is_empty() && sym_l == *t {
-                bonus += 0.025;
+                bonus += 0.03;
             } else if !sym_l.is_empty() && sym_l.contains(t.as_str()) {
-                bonus += 0.012;
+                bonus += 0.015;
             }
             if path_l.contains(t.as_str()) {
                 bonus += 0.008;
@@ -547,9 +648,17 @@ fn rerank_fused_hits(hits: &mut [FusedHit], q_terms: &[String]) {
             }
         }
         let coverage = covered as f32 / q_terms.len() as f32;
-        bonus += coverage * 0.01;
+        bonus += coverage * 0.012;
+        if let Some(ref phrase) = joined_phrase {
+            if text_l.contains(phrase.as_str()) {
+                bonus += 0.01;
+            }
+        }
         if h.sources.len() > 1 {
             bonus += 0.015;
+        }
+        if !wants_tests_or_docs && is_test_or_doc_relpath(&h.path) {
+            bonus -= 0.008;
         }
         h.rrf_score += bonus;
     }
@@ -628,7 +737,33 @@ where
                         if expected_dim > 0 && query_emb.len() == expected_dim {
                             semantic_used = true;
                             let q_norm = vector_norm(&query_emb);
-                            for (idx, c) in loaded.chunks.iter().enumerate() {
+                            let candidate_indices: Vec<usize> =
+                                if loaded.chunks.len() > ANN_PREFILTER_THRESHOLD {
+                                    let q_sig = compute_simhash64(&query_emb);
+                                    let mut scored: Vec<(u32, usize)> = loaded
+                                        .chunks
+                                        .iter()
+                                        .enumerate()
+                                        .filter(|(_, c)| allow_path(&c.file_path))
+                                        .map(|(idx, c)| {
+                                            (
+                                                (q_sig ^ compute_simhash64(&c.embedding))
+                                                    .count_ones(),
+                                                idx,
+                                            )
+                                        })
+                                        .collect();
+                                    let keep = (candidate_k * 16).max(512);
+                                    if scored.len() > keep {
+                                        scored.select_nth_unstable_by_key(keep, |&(d, _)| d);
+                                        scored.truncate(keep);
+                                    }
+                                    scored.into_iter().map(|(_, idx)| idx).collect()
+                                } else {
+                                    (0..loaded.chunks.len()).collect()
+                                };
+                            for idx in candidate_indices {
+                                let c = &loaded.chunks[idx];
                                 if !allow_path(&c.file_path) {
                                     continue;
                                 }
@@ -756,9 +891,10 @@ where
             ));
         }
         lines.push("```".into());
-        let snip: String = h.text.chars().take(SEMANTIC_SNIPPET_MAX_CHARS).collect();
+        let snip_limit = snippet_max_chars();
+        let snip: String = h.text.chars().take(snip_limit).collect();
         lines.push(snip);
-        if h.text.chars().count() > SEMANTIC_SNIPPET_MAX_CHARS {
+        if h.text.chars().count() > snip_limit {
             lines.push("… (truncated)".into());
         }
         lines.push("```\n".into());
@@ -1216,6 +1352,34 @@ mod tests {
         fs::write(dir.join(rel), edited).unwrap();
         let note = detect_index_staleness(&dir, &manifest).expect("should detect same-size edit");
         assert!(note.contains("1 modified"), "unexpected note: {note}");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn simhash64_groups_similar_vectors_closer_than_opposite() {
+        let a: Vec<f32> = (0..128).map(|i| if i % 2 == 0 { 1.0 } else { -1.0 }).collect();
+        let mut similar = a.clone();
+        similar[0] = -1.0;
+        let opposite: Vec<f32> = a.iter().map(|v| -v).collect();
+        let sa = compute_simhash64(&a);
+        let ss = compute_simhash64(&similar);
+        let so = compute_simhash64(&opposite);
+        assert!((sa ^ ss).count_ones() < (sa ^ so).count_ones());
+    }
+
+    #[test]
+    fn keyword_hits_boosts_declarations_over_comments_and_tests() {
+        let dir = std::env::temp_dir().join(format!("champ-kw-lang-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("src")).unwrap();
+        fs::create_dir_all(dir.join("tests")).unwrap();
+        fs::write(dir.join("src/comment.rs"), "// calculate_tax helper\n").unwrap();
+        fs::write(dir.join("tests/tax.test.rs"), "pub fn calculate_tax() {}\n").unwrap();
+        fs::write(dir.join("src/real.rs"), "pub fn calculate_tax() {}\n").unwrap();
+
+        let hits = keyword_hits(&dir, "calculate_tax", 3);
+        assert_eq!(hits[0].0, "src/real.rs");
+        assert!(hits[0].3 > hits[1].3);
         let _ = fs::remove_dir_all(&dir);
     }
 }

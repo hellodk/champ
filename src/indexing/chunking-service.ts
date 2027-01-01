@@ -61,8 +61,11 @@ export const SLIDING_WINDOW_LINES = 100;
 export const SLIDING_WINDOW_OVERLAP = 20;
 
 /** Heuristic token estimation (average 4 chars per token). */
+/** Estimate token count for source code by counting identifiers, numbers, punctuation/operators, and line breaks. */
 export function estimateTokens(text: string): number {
-  return Math.max(1, Math.ceil(text.length / 4));
+  if (!text) return 1;
+  const matches = text.match(/[A-Za-z0-9_]+|[^\sA-Za-z0-9_]|\n/g);
+  return Math.max(1, matches ? matches.length : Math.ceil(text.length / 4));
 }
 
 export interface DeclarationPattern {
