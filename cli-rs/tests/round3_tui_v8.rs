@@ -131,16 +131,24 @@ fn v8_layout_no_champ_header_two_card_bgs_and_composer_top() {
     assert!(!text.contains("Champ:"));
     assert!(!text.contains("Tool:"));
 
-    // Composer-top displays workspace (branch) | provider/model and health | mode | ctx %
+    // Composer-top displays workspace (branch) | provider/model and health | mode
+    // When the split Context Rail is visible, context usage is shown once in CONTEXT WINDOW.
     assert!(text.contains("main"));
     assert!(text.contains("ollama/qwen3-coder:30b"));
     assert!(text.contains("supervised"));
-    assert!(text.contains("ctx "));
+    assert!(text.contains("CONTEXT WINDOW"));
+    assert!(!text.contains("ctx "));
 
     // Verify strictly 2 card backgrounds on transcript cells
     let buf = term.backend().buffer();
     assert_eq!(buf[(2, 0)].bg, TuiTheme::Light.user_card_bg());
     assert_eq!(buf[(2, 2)].bg, TuiTheme::Light.llm_card_bg());
+
+    // When the split rail is hidden, composer-top surfaces compact `ctx ` usage.
+    st.rail_pinned_override = Some(false);
+    term.draw(|f| draw_ui(f, &mut st)).unwrap();
+    let hidden_rail_text = buffer_text(&term);
+    assert!(hidden_rail_text.contains("ctx "));
 
     // Terminal title uses package version
     let title = format_terminal_title();
