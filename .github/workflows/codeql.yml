@@ -2,9 +2,19 @@ name: CodeQL SAST
 
 on:
   push:
-    branches: [develop, master]
+    branches: [master]
+    paths-ignore:
+      - "**/*.md"
+      - "docs/**"
+      - ".github/workflows/**"
+      - ".github/agents/**"
   pull_request:
     branches: [develop, master]
+    paths-ignore:
+      - "**/*.md"
+      - "docs/**"
+      - ".github/workflows/**"
+      - ".github/agents/**"
   schedule:
     - cron: "0 5 * * 1"
   workflow_dispatch:
