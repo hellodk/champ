@@ -77,21 +77,32 @@ pub fn is_builtin_tool(name: &str) -> bool {
 }
 
 pub const DEFAULT_TOOL_OUTPUT_BUDGET_CHARS: usize = 4_000;
-pub const MAX_TOOL_OUTPUT_BUDGET_CHARS: usize = 24_000;
+pub const MAX_TOOL_OUTPUT_BUDGET_CHARS: usize = 48_000;
+
+fn format_with_line_numbers(text: &str, start_line: usize) -> String {
+    if text.is_empty() {
+        return String::new();
+    }
+    text.lines()
+        .enumerate()
+        .map(|(i, line)| format!("{}: {line}", start_line + i))
+        .collect::<Vec<_>>()
+        .join("\n")
+        + if text.ends_with('\n') { "\n" } else { "" }
+}
 
 pub fn tool_output_budget_for_context(context_window: Option<usize>) -> usize {
     let Some(w) = context_window else {
-        return DEFAULT_TOOL_OUTPUT_BUDGET_CHARS;
+        return DEFAULT_TOOL_OUTPUT_BUDGET_CHARS.max(8_000);
     };
     if w <= 16_000 {
-        return DEFAULT_TOOL_OUTPUT_BUDGET_CHARS;
+        return DEFAULT_TOOL_OUTPUT_BUDGET_CHARS.max(8_000);
     }
     if w >= 128_000 {
         return MAX_TOOL_OUTPUT_BUDGET_CHARS;
     }
-    DEFAULT_TOOL_OUTPUT_BUDGET_CHARS
-        + ((w - 16_000) * (MAX_TOOL_OUTPUT_BUDGET_CHARS - DEFAULT_TOOL_OUTPUT_BUDGET_CHARS))
-            / (128_000 - 16_000)
+    let floor = DEFAULT_TOOL_OUTPUT_BUDGET_CHARS.max(8_000);
+    floor + ((w - 16_000) * (MAX_TOOL_OUTPUT_BUDGET_CHARS - floor)) / (128_000 - 16_000)
 }
 
 pub fn budget_tool_output_with_spill(
@@ -1305,6 +1316,78 @@ fn build_architecture_overview(
     Ok(out)
 }
 
+#[allow(clippy::too_many_arguments)]
+fn try_ripgrep_search(
+    workspace: &Path,
+    root: &Path,
+    pattern: &str,
+    case_insensitive: bool,
+    context_lines: usize,
+    glob: Option<&str>,
+    layers: &crate::policy_cmd::PolicyLayers,
+    headless: bool,
+    auto_approve: bool,
+) -> Option<String> {
+    let mut cmd = std::process::Command::new("rg");
+    cmd.arg("--no-heading")
+        .arg("--line-number")
+        .arg("--color=never")
+        .arg("--max-count")
+        .arg("50");
+    if case_insensitive {
+        cmd.arg("-i");
+    }
+    if context_lines > 0 {
+        cmd.arg("-C").arg(context_lines.to_string());
+    }
+    if let Some(g) = glob.map(str::trim).filter(|s| !s.is_empty()) {
+        cmd.arg("--glob").arg(g);
+    }
+    cmd.arg("--")
+        .arg(pattern)
+        .arg(root)
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null());
+    let output = cmd.output().ok()?;
+    // Exit code 0 = matches found, 1 = no matches, anything else = fallback to WalkDir.
+    if !matches!(output.status.code(), Some(0 | 1)) {
+        return None;
+    }
+    let text = String::from_utf8_lossy(&output.stdout);
+    let mut kept = Vec::new();
+    for line in text.lines() {
+        if line == "--" {
+            kept.push(line.to_string());
+            continue;
+        }
+        let Some((raw_path, rest)) = line.split_once(':') else {
+            continue;
+        };
+        let p = Path::new(raw_path);
+        if is_binary_name(p)
+            || p.file_name()
+                .and_then(|s| s.to_str())
+                .is_some_and(is_ignored_artifact_file_name)
+        {
+            continue;
+        }
+        if !entry_readable_under_policy(layers, workspace, p, false, headless, auto_approve) {
+            continue;
+        }
+        let rel_p = strip_prefix(workspace, p).replace('\\', "/");
+        kept.push(format!("{rel_p}:{rest}"));
+        if kept.len() >= MAX_GREP_MATCHES {
+            kept.push("… (truncated)".into());
+            break;
+        }
+    }
+    if kept.is_empty() {
+        Some("no matches\n".into())
+    } else {
+        Some(kept.join("\n") + "\n")
+    }
+}
+
 fn load_search_policy_layers(
     workspace: &Path,
     session_rules: &[crate::policy_cmd::PolicyRule],
@@ -1463,13 +1546,23 @@ pub(super) async fn execute_inner_with_context(
                 if end == 0 {
                     end = MAX_READ;
                 }
+                let numbered = format_with_line_numbers(&String::from_utf8_lossy(&buf[..end]), 1);
                 return Ok(format!(
                     "(truncated {} bytes)\n{}",
                     MAX_READ,
-                    String::from_utf8_lossy(&buf[..end])
+                    if numbered.len() > MAX_READ {
+                        truncate_utf8(&numbered, MAX_READ)
+                    } else {
+                        numbered
+                    }
                 ));
             }
-            Ok(String::from_utf8_lossy(&buf).into_owned())
+            let numbered = format_with_line_numbers(&String::from_utf8_lossy(&buf), 1);
+            Ok(if numbered.len() > MAX_READ {
+                truncate_utf8(&numbered, MAX_READ)
+            } else {
+                numbered
+            })
         }
         "read_files" => {
             use std::io::Read;
@@ -1556,7 +1649,7 @@ pub(super) async fn execute_inner_with_context(
                     }
                     buf.truncate(end);
                 }
-                let body = String::from_utf8_lossy(&buf);
+                let body = format_with_line_numbers(&String::from_utf8_lossy(&buf), 1);
                 let section = if truncated {
                     format!("=== {rel} (truncated to {read_cap} bytes) ===\n{body}")
                 } else {
@@ -1791,6 +1884,20 @@ pub(super) async fn execute_inner_with_context(
                 .case_insensitive(case_insensitive)
                 .build()
                 .map_err(|e| format!("bad regex: {e}"))?;
+            // Fast path: use ripgrep (`rg`) when available, filtering every match through path policy.
+            if let Some(rg_out) = try_ripgrep_search(
+                workspace,
+                &root,
+                &pattern,
+                case_insensitive,
+                context_lines,
+                args.get("glob").and_then(|v| v.as_str()),
+                &layers,
+                headless,
+                auto_approve,
+            ) {
+                return Ok(rg_out);
+            }
             let mut out = Vec::new();
             for entry in WalkDir::new(&root)
                 .into_iter()
@@ -3093,13 +3200,13 @@ mod tests {
 
     #[tokio::test]
     async fn output_budget_spills_oversized_and_new_tools_work() {
-        assert_eq!(tool_output_budget_for_context(None), 4_000);
-        assert_eq!(tool_output_budget_for_context(Some(8_000)), 4_000);
-        assert_eq!(tool_output_budget_for_context(Some(16_000)), 4_000);
-        assert_eq!(tool_output_budget_for_context(Some(128_000)), 24_000);
-        assert_eq!(tool_output_budget_for_context(Some(200_000)), 24_000);
+        assert_eq!(tool_output_budget_for_context(None), 8_000);
+        assert_eq!(tool_output_budget_for_context(Some(8_000)), 8_000);
+        assert_eq!(tool_output_budget_for_context(Some(16_000)), 8_000);
+        assert_eq!(tool_output_budget_for_context(Some(128_000)), 48_000);
+        assert_eq!(tool_output_budget_for_context(Some(200_000)), 48_000);
         let mid = tool_output_budget_for_context(Some(72_000));
-        assert!(mid > 4_000 && mid < 24_000);
+        assert!(mid > 8_000 && mid < 48_000);
 
         let ws = std::env::temp_dir().join(format!("champ-tools-ext-{}", std::process::id()));
         let _ = fs::remove_dir_all(&ws);

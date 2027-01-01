@@ -47,7 +47,7 @@ describe("vendor-neutral browser packaging", () => {
       ".github/workflows/full-platform.yml",
       "utf8",
     );
-    expect(nightly).toContain("macos-latest");
+    expect(nightly).toContain("mac-mini");
   });
 
   it("keeps the required E2E check name and skips devices queued over 3 minutes", () => {
