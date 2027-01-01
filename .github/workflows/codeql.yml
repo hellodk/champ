@@ -2,7 +2,7 @@ name: CodeQL SAST
 
 on:
   push:
-    branches: [develop, master]
+    branches: [master]
   pull_request:
     branches: [develop, master]
   schedule:
