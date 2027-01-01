@@ -46,6 +46,8 @@ pub const DEFAULT_IGNORE_PATTERNS: &[&str] = &[
 pub struct IndexFileState {
     pub sha256: String,
     pub size: u64,
+    #[serde(default)]
+    pub mtime_ns: Option<u128>,
     pub chunks: u64,
 }
 
@@ -1645,11 +1647,17 @@ pub async fn run_index_rebuild(workspace: &Path) -> Result<String, String> {
                 flush_batch(&ep, &mut batch, &mut all_chunks, &mut expected_batch_dim).await?;
             }
         }
+        let mtime_ns = fs::metadata(workspace.join(rel))
+            .ok()
+            .and_then(|m| m.modified().ok())
+            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+            .map(|d| d.as_nanos());
         manifest_files.insert(
             rel.clone(),
             serde_json::json!({
                 "sha256": state.sha256,
                 "size": state.size,
+                "mtimeNs": mtime_ns,
                 "chunks": c_count
             }),
         );
