@@ -214,12 +214,55 @@ pub fn probe_llm_health(ep: &LlmEndpoint) -> Result<(u64, String), String> {
         return Err(format!("HTTP {status}"));
     }
     let body: serde_json::Value = resp.json().unwrap_or(serde_json::Value::Null);
-    let count = body
+    let model_names: Vec<String> = body
         .get("models")
         .and_then(|v| v.as_array())
-        .or_else(|| body.get("data").and_then(|v| v.as_array()))
-        .map(|a| a.len());
-    let detail = count.map(|n| format!("{n} model(s)")).unwrap_or_default();
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|m| {
+                    m.get("name")
+                        .or_else(|| m.get("model"))
+                        .and_then(|v| v.as_str())
+                        .map(str::to_string)
+                })
+                .collect()
+        })
+        .or_else(|| {
+            body.get("data").and_then(|v| v.as_array()).map(|arr| {
+                arr.iter()
+                    .filter_map(|m| m.get("id").and_then(|v| v.as_str()).map(str::to_string))
+                    .collect()
+            })
+        })
+        .unwrap_or_default();
+    let count = if model_names.is_empty() {
+        body.get("models")
+            .and_then(|v| v.as_array())
+            .or_else(|| body.get("data").and_then(|v| v.as_array()))
+            .map(|a| a.len())
+    } else {
+        Some(model_names.len())
+    };
+    let mut detail = count.map(|n| format!("{n} model(s)")).unwrap_or_default();
+    if !model_names.is_empty()
+        && !ep.model.trim().is_empty()
+        && !model_names.iter().any(|m| {
+            m == &ep.model
+                || m.strip_suffix(":latest") == Some(ep.model.as_str())
+                || ep.model.strip_suffix(":latest") == Some(m.as_str())
+        })
+    {
+        let preview = model_names
+            .iter()
+            .take(5)
+            .cloned()
+            .collect::<Vec<_>>()
+            .join(", ");
+        detail = format!(
+            "{detail}; WARNING: assigned model '{}' not served (serving: {preview})",
+            ep.model
+        );
+    }
     Ok((ms, detail))
 }
 

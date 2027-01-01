@@ -115,13 +115,39 @@ pub fn budget_tool_output_with_spill(
     if total_chars <= budget {
         return output.to_string();
     }
-    let head_len = (budget * 2) / 3;
-    let tail_len = budget.saturating_sub(head_len + 160).min(1_200);
-    let head: String = output.chars().take(head_len).collect();
-    let tail: String = output
-        .chars()
-        .skip(total_chars.saturating_sub(tail_len))
-        .collect();
+    // Preserve every per-file `=== ` header in batch read_files output instead of dropping middle files.
+    let rendered = if output.starts_with("=== ") && output.contains("\n=== ") {
+        let sections: Vec<&str> = output.split("\n=== ").collect();
+        let per_section = (budget.saturating_sub(240) / sections.len().max(1)).max(120);
+        let mut kept: Vec<String> = Vec::with_capacity(sections.len());
+        for (i, raw) in sections.iter().enumerate() {
+            let full = if i == 0 {
+                (*raw).to_string()
+            } else {
+                format!("=== {raw}")
+            };
+            if full.chars().count() <= per_section {
+                kept.push(full);
+            } else {
+                let slice: String = full.chars().take(per_section).collect();
+                kept.push(format!("{slice}\n... [section truncated]"));
+            }
+        }
+        format!(
+            "{}\n\n... [output truncated ({total_chars} chars, budget {budget}); all {} sections preserved] ...",
+            kept.join("\n"),
+            sections.len()
+        )
+    } else {
+        let head_len = (budget * 2) / 3;
+        let tail_len = budget.saturating_sub(head_len + 160).min(1_200);
+        let head: String = output.chars().take(head_len).collect();
+        let tail: String = output
+            .chars()
+            .skip(total_chars.saturating_sub(tail_len))
+            .collect();
+        format!("{head}\n\n... [output truncated ({total_chars} chars, budget {budget})] ...\n\n{tail}")
+    };
     if let Some(ws) = workspace {
         let safe_id: String = call_id
             .chars()
@@ -145,11 +171,11 @@ pub fn budget_tool_output_with_spill(
             .is_ok()
         {
             return format!(
-                "{head}\n\n... [output truncated ({total_chars} chars, budget {budget})] ...\n\n{tail}\n[full output saved to {spill_rel} — use read_file with start_line/end_line to inspect]"
+                "{rendered}\n[full output saved to {spill_rel} — use read_file with start_line/end_line to inspect]"
             );
         }
     }
-    format!("{head}\n\n... [output truncated ({total_chars} chars, budget {budget})] ...\n\n{tail}")
+    rendered
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -3427,6 +3453,26 @@ mod tests {
         let out = budget_tool_output_with_spill(Some(&ws), "call-1", &big, 1_000);
         let spill_pos = out.find(".champ/tool-outputs/").expect("spill path present");
         assert!(spill_pos > out.len() / 2);
+        let _ = fs::remove_dir_all(&ws);
+    }
+
+    #[test]
+    fn budget_tool_output_preserves_all_batch_file_headers_on_spill() {
+        let ws = std::env::temp_dir().join(format!("champ-batch-spill-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&ws);
+        fs::create_dir_all(&ws).unwrap();
+        let big = format!(
+            "=== src/a.rs ===\n{}\n=== src/b.rs ===\n{}\n=== src/c.rs ===\n{}",
+            "a".repeat(800),
+            "b".repeat(800),
+            "c".repeat(800)
+        );
+        let out = budget_tool_output_with_spill(Some(&ws), "batch-1", &big, 1_000);
+        assert!(out.contains("=== src/a.rs ==="));
+        assert!(out.contains("=== src/b.rs ==="));
+        assert!(out.contains("=== src/c.rs ==="));
+        assert!(out.contains("all 3 sections preserved"));
+        assert!(out.contains(".champ/tool-outputs/"));
         let _ = fs::remove_dir_all(&ws);
     }
 
