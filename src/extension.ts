@@ -1010,7 +1010,8 @@ export async function activate(
         );
         return repoMapBuilder.buildFromFiles(files);
       } catch (err) {
-        console.warn("Champ: failed to build repo map:", err); return "";
+        console.warn("Champ: failed to build repo map:", err);
+        return "";
       }
     },
   });
@@ -4304,8 +4305,8 @@ export async function activate(
               ? acProvider.withModel(acModel)
               : acProvider,
           );
-        } catch {
-          // Autocomplete provider unavailable — keep main provider.
+        } catch (err) {
+          console.debug("[Champ] autocomplete provider unavailable:", err);
         }
       } else if (
         yamlConfig?.autocomplete?.model &&
@@ -4332,8 +4333,8 @@ export async function activate(
             },
           );
           inlineProvider.setProvider(acProvider);
-        } catch {
-          // Autocomplete endpoint unavailable — keep main provider.
+        } catch (err) {
+          console.debug("[Champ] autocomplete endpoint unavailable:", err);
         }
       } else if (!yamlConfig) {
         // No YAML config: apply the VS Code setting champ.autocomplete.model
@@ -4421,8 +4422,8 @@ export async function activate(
               name: ep.name,
               type: ep.provider,
             });
-          } catch {
-            // Endpoint construction failed — skip.
+          } catch (err) {
+            console.debug(`[Champ] endpoint failed (${ep.name}):`, err);
           }
         }
         if (yamlConfig?.providers) {
@@ -4444,8 +4445,8 @@ export async function activate(
                 pName,
                 pConf.baseUrl,
               );
-            } catch {
-              // Provider creation failed — skip (will show as offline).
+            } catch (err) {
+              console.debug(`[Champ] provider failed (${pName}):`, err);
             }
           }
         }
@@ -4895,9 +4896,8 @@ export async function activate(
       }
       const serialized = agentManager.exportSession(id);
       await sessionStore.save(serialized);
-    } catch {
-      // Non-fatal — session will be lost on restart but the user
-      // can keep working.
+    } catch (err) {
+      console.debug(`[Champ] persist session failed (${id}):`, err);
     }
   }
 
@@ -5052,8 +5052,8 @@ export async function activate(
           );
           agentManager.setActive(sorted[0].metadata.id);
         }
-      } catch {
-        /* non-fatal */
+      } catch (err) {
+        console.debug("[Champ] failed to restore persisted sessions:", err);
       }
       if (agentManager.listSessions(true).length === 0) {
         const initSession = agentManager.createSession();

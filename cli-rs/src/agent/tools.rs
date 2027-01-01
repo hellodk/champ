@@ -56,6 +56,7 @@ pub fn is_read_only_tool(name: &str) -> bool {
             | "lsp_workspace_symbols"
             | "lsp_completion"
             | "lsp_code_actions"
+            // Preview-only: lsp_format and lsp_rename return LSP edits without modifying workspace files.
             | "lsp_format"
             | "lsp_rename"
     )
@@ -2146,7 +2147,11 @@ pub(super) async fn execute_inner_with_context(
                 };
                 if root.is_file() {
                     let parent = root.parent().unwrap_or(workspace).to_path_buf();
-                    let name = root.file_name().unwrap().to_string_lossy().into_owned();
+                    let name = root
+                        .file_name()
+                        .unwrap_or_default()
+                        .to_string_lossy()
+                        .into_owned();
                     grep_name_under(&parent, &name, &query, workspace, &mut hits)?;
                 } else {
                     grep_tree(&root, &query, workspace, &mut hits)?;

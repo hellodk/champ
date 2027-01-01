@@ -3,6 +3,12 @@
 //! Provides a clean `SessionStore` trait backed by WAL-mode SQLite (`SqliteSessionStore`)
 //! with versioned schema migrations, FTS5 full-text search, tool-execution journaling,
 //! and lossless import from legacy `.champ/sessions/*.jsonl` files.
+//!
+//! **Status:** Candidate persistence abstraction, currently **not wired into
+//! `crate::session` (`session.rs`)**. JSONL (`.champ/sessions/*.jsonl`) remains the
+//! active persistence backend for live CLI sessions; this module is only invoked
+//! standalone via `champ session-db`. Do not treat it as live session state or
+//! duplicate its schema/migration logic.
 
 pub mod migrations;
 pub mod sqlite;

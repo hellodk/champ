@@ -72,7 +72,9 @@ pub fn ensure_local_defaults() -> Result<(), String> {
     fs::write(&path, body).map_err(|e| e.to_string())?;
     let providers = champ_home().join(".champ").join("providers.json");
     if !providers.exists() {
-        let _ = fs::create_dir_all(providers.parent().unwrap());
+        if let Some(parent) = providers.parent() {
+            let _ = fs::create_dir_all(parent);
+        }
         let seed = format!(
             r#"{{
   "version": 1,
