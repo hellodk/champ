@@ -395,7 +395,7 @@ pub fn tool_specs(read_only: bool, mcp: Option<&crate::mcp_client::McpHub>) -> V
     if super::integrations::are_web_tools_enabled() {
         tools.push(tool(
             "web_search",
-            "Search the public web for up-to-date information (runs outside shell sandbox; uses Brave API if BRAVE_API_KEY is set, otherwise DuckDuckGo HTML)",
+            "Search the public web for up-to-date information (runs outside shell sandbox; uses Brave API if BRAVE_API_KEY is set, otherwise DuckDuckGo HTML). If snippets omit live values (weather, prices, versions), follow up with web_fetch on a result URL or public API instead of saying you lack internet access.",
             json!({
                 "type": "object",
                 "properties": {
