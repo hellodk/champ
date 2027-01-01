@@ -104,6 +104,14 @@ impl JobManager {
         }
     }
 
+    fn lock_jobs(&self) -> std::sync::MutexGuard<'_, HashMap<String, JobEntry>> {
+        self.jobs.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn lock_seq(&self) -> std::sync::MutexGuard<'_, u64> {
+        self.seq.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
     pub fn global() -> &'static Arc<JobManager> {
         static GLOBAL: OnceLock<Arc<JobManager>> = OnceLock::new();
         GLOBAL.get_or_init(|| Arc::new(JobManager::new()))
@@ -124,7 +132,7 @@ impl JobManager {
         command: &str,
     ) -> Result<JobSnapshot, String> {
         let mut spawn_guard = {
-            let map = self.jobs.lock().expect("jobs lock");
+            let map = self.lock_jobs();
             let active = count_active_locked(&map)
                 + self
                     .active_spawning
@@ -151,7 +159,7 @@ impl JobManager {
         let pid = child.id();
 
         let seq_num = {
-            let mut s = self.seq.lock().expect("seq lock");
+            let mut s = self.lock_seq();
             *s += 1;
             *s
         };
@@ -178,7 +186,7 @@ impl JobManager {
         };
         let snap = entry.snapshot();
         {
-            let mut map = self.jobs.lock().expect("jobs lock");
+            let mut map = self.lock_jobs();
             map.insert(id.clone(), entry);
             // Slot is now tracked inside `map` as an active job.
             self.active_spawning
@@ -198,7 +206,7 @@ impl JobManager {
                     if n == 0 {
                         break;
                     }
-                    let mut map = mgr_out.jobs.lock().expect("jobs lock");
+                    let mut map = mgr_out.lock_jobs();
                     if let Some(j) = map.get_mut(&id_out) {
                         j.append_bytes(&buf[..n]);
                     }
@@ -214,7 +222,7 @@ impl JobManager {
                     if n == 0 {
                         break;
                     }
-                    let mut map = mgr_err.jobs.lock().expect("jobs lock");
+                    let mut map = mgr_err.lock_jobs();
                     if let Some(j) = map.get_mut(&id_err) {
                         j.append_bytes(&buf[..n]);
                     }
@@ -241,9 +249,7 @@ impl JobManager {
             };
             let exit_status = |code: Option<i32>| -> &'static str {
                 let kill_requested = mgr_wait
-                    .jobs
-                    .lock()
-                    .expect("jobs lock")
+                    .lock_jobs()
                     .get(&id_wait)
                     .is_some_and(|j| j.kill_requested);
                 if kill_requested {
@@ -267,7 +273,7 @@ impl JobManager {
                         let _ = child.kill().await;
                         let code = child.wait().await.ok().and_then(|s| s.code());
                         {
-                            let mut map = mgr_wait.jobs.lock().expect("jobs lock");
+                            let mut map = mgr_wait.lock_jobs();
                             if let Some(j) = map.get_mut(&id_wait) {
                                 j.kill_requested = true;
                             }
@@ -302,7 +308,7 @@ impl JobManager {
 
     pub fn list(&self, workspace: Option<&Path>) -> Vec<JobSnapshot> {
         let canon = workspace.map(canonical_workspace);
-        let map = self.jobs.lock().expect("jobs lock");
+        let map = self.lock_jobs();
         let mut out: Vec<JobSnapshot> = map
             .values()
             .filter(|j| canon.as_ref().is_none_or(|ws| j.workspace == *ws))
@@ -339,7 +345,7 @@ impl JobManager {
         tail_lines: Option<usize>,
         offset_bytes: Option<usize>,
     ) -> Result<(JobSnapshot, String), String> {
-        let map = self.jobs.lock().expect("jobs lock");
+        let map = self.lock_jobs();
         let entry = map
             .get(id)
             .filter(|e| workspace.is_none_or(|ws| e.workspace == ws))
@@ -371,7 +377,7 @@ impl JobManager {
     }
 
     fn kill_scoped(&self, workspace: Option<&Path>, id: &str) -> Result<JobSnapshot, String> {
-        let mut map = self.jobs.lock().expect("jobs lock");
+        let mut map = self.lock_jobs();
         let entry = map
             .get_mut(id)
             .filter(|e| workspace.is_none_or(|ws| e.workspace == ws))
@@ -383,7 +389,7 @@ impl JobManager {
     }
 
     pub fn kill_owner(&self, owner_id: &str) -> usize {
-        let mut map = self.jobs.lock().expect("jobs lock");
+        let mut map = self.lock_jobs();
         let mut count = 0usize;
         for entry in map.values_mut() {
             if entry.owner_id.as_deref() == Some(owner_id) && request_kill_entry(entry) {
@@ -396,7 +402,7 @@ impl JobManager {
 
     pub fn kill_workspace(&self, workspace: &Path) -> usize {
         let canon = canonical_workspace(workspace);
-        let mut map = self.jobs.lock().expect("jobs lock");
+        let mut map = self.lock_jobs();
         let mut count = 0usize;
         for entry in map.values_mut() {
             if entry.workspace == canon && request_kill_entry(entry) {
@@ -408,7 +414,7 @@ impl JobManager {
     }
 
     pub fn kill_all(&self) -> usize {
-        let mut map = self.jobs.lock().expect("jobs lock");
+        let mut map = self.lock_jobs();
         let mut count = 0usize;
         for entry in map.values_mut() {
             if request_kill_entry(entry) {
@@ -501,7 +507,7 @@ fn count_active_locked(map: &HashMap<String, JobEntry>) -> usize {
 }
 
 fn mark_job_done(mgr: &JobManager, id: &str, code: Option<i32>, status: &str) {
-    let mut map = mgr.jobs.lock().expect("jobs lock");
+    let mut map = mgr.lock_jobs();
     if let Some(j) = map.get_mut(id) {
         j.exit_code = code;
         j.status = status.into();

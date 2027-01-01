@@ -52,7 +52,7 @@ pub const ACTION_PALETTE_ITEMS: &[(&str, &str)] = &[
     ("routing", "Routing Explain (/routing)"),
     ("settings", "Settings (/settings)"),
     ("doctor", "Run /doctor"),
-    ("theme", "Toggle Theme (^T)"),
+    ("theme", "Cycle Theme (^T)"),
     ("sessions", "Sessions (/sessions)"),
     ("help", "Shortcuts Help (/help)"),
 ];
@@ -1185,7 +1185,11 @@ impl TuiState {
                     return;
                 }
                 KeyCode::Char('t') | KeyCode::Char('T') => {
-                    self.theme = self.theme.toggle();
+                    self.theme = self.theme.cycle_all();
+                    self.push_item(
+                        TranscriptKind::System,
+                        format!("Theme: {}", self.theme.label()),
+                    );
                     return;
                 }
                 KeyCode::Char('j') | KeyCode::Char('J') => {
@@ -1708,10 +1712,10 @@ impl TuiState {
                             let _ = cmd_tx.send(WorkerCmd::Slash(format!("/mode {mode}")));
                         }
                         3 => {
-                            self.theme = self.theme.toggle();
+                            self.theme = self.theme.cycle_all();
                             self.push_item(
                                 TranscriptKind::System,
-                                format!("Switched theme to {:?}", self.theme),
+                                format!("Theme: {}", self.theme.label()),
                             );
                         }
                         4 => {
@@ -1846,7 +1850,11 @@ impl TuiState {
                     }
                     Some("doctor") => self.open_doctor_modal(),
                     Some("theme") => {
-                        self.theme = self.theme.toggle();
+                        self.theme = self.theme.cycle_all();
+                        self.push_item(
+                            TranscriptKind::System,
+                            format!("Theme: {}", self.theme.label()),
+                        );
                     }
                     Some("sessions") => {
                         self.refresh_sessions();
@@ -3080,8 +3088,11 @@ impl TuiState {
             return;
         }
         if trimmed == "/theme" {
-            self.theme = self.theme.toggle();
-            self.push_item(TranscriptKind::System, format!("Theme: {:?}", self.theme));
+            self.theme = self.theme.cycle_all();
+            self.push_item(
+                TranscriptKind::System,
+                format!("Theme: {}", self.theme.label()),
+            );
             return;
         }
         if let Some(arg) = trimmed.strip_prefix("/theme ") {

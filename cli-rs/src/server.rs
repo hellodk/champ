@@ -373,16 +373,25 @@ fn json_response(status: StatusCode, body: Value) -> Response<BoxBody> {
     Response::builder()
         .status(status)
         .header("Content-Type", "application/json")
-        .body(Full::new(bytes).boxed())
-        .unwrap()
+        .body(Full::new(bytes.clone()).boxed())
+        .unwrap_or_else(|_| {
+            let mut res = Response::new(Full::new(bytes).boxed());
+            *res.status_mut() = status;
+            res
+        })
 }
 
 fn text_response(status: StatusCode, content_type: &str, body: String) -> Response<BoxBody> {
+    let bytes = Bytes::from(body);
     Response::builder()
         .status(status)
         .header("Content-Type", content_type)
-        .body(Full::new(Bytes::from(body)).boxed())
-        .unwrap()
+        .body(Full::new(bytes.clone()).boxed())
+        .unwrap_or_else(|_| {
+            let mut res = Response::new(Full::new(bytes).boxed());
+            *res.status_mut() = status;
+            res
+        })
 }
 
 async fn read_json_body(req: Request<Incoming>) -> Result<Value, BodyReadErr> {
@@ -543,7 +552,12 @@ pub async fn handle_http_request(
             .header("content-type", "text/event-stream")
             .header("cache-control", "no-cache")
             .body(Full::new(Bytes::from(frames)).boxed())
-            .unwrap());
+            .unwrap_or_else(|e| {
+                json_response(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    json!({ "error": format!("failed to build SSE response: {e}") }),
+                )
+            }));
     }
 
     if method == Method::GET && path == "/v1/audit" {
@@ -767,7 +781,12 @@ pub async fn handle_http_request(
                 .header("Content-Type", "text/event-stream")
                 .header("Cache-Control", "no-cache")
                 .body(stream)
-                .unwrap());
+                .unwrap_or_else(|e| {
+                    json_response(
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        json!({ "error": format!("failed to build SSE response: {e}") }),
+                    )
+                }));
         }
         let runs = state.runs.lock().await;
         if let Some(rec) = runs.get(rest) {

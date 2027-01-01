@@ -940,7 +940,7 @@ fn draw_overlay_modal(f: &mut Frame, state: &mut TuiState, compact: bool, area: 
                 "Permission Mode: read-only",
                 "Permission Mode: supervised",
                 "Permission Mode: autonomous",
-                "Toggle Theme (Dark / Light)",
+                "Cycle Theme (^T)",
                 "Manage Endpoints (/endpoints)",
             ];
             let items: Vec<ListItem> = opts
