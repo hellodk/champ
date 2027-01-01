@@ -72,6 +72,19 @@ pub(super) fn modal_popup_rect(modal: &OverlayModal, compact: bool, area: Rect) 
         OverlayModal::Onboarding(_) => (if compact { 92 } else { 74 }, 64),
         OverlayModal::Endpoints(_) => (if compact { 94 } else { 82 }, 64),
         OverlayModal::ActionPalette { .. } => (if compact { 92 } else { 70 }, 60),
+        OverlayModal::ThemePicker { .. } => {
+            let desired_w: u16 = if compact {
+                area.width.saturating_sub(2).max(24)
+            } else {
+                56.min(area.width.saturating_sub(4)).max(24)
+            };
+            let desired_h: u16 = (TuiTheme::ALL.len() as u16 + 2).min(area.height.saturating_sub(2));
+            let x = area.x.saturating_add(if compact { 1 } else { 2 });
+            let y = area
+                .y
+                .saturating_add(area.height.saturating_sub(desired_h + 5).max(1));
+            return Some(Rect::new(x, y, desired_w, desired_h.min(area.height)));
+        }
     };
     Some(centered_rect(px, py, area))
 }
@@ -146,7 +159,9 @@ pub(super) fn centered_rect(percent_x: u16, percent_y: u16, r: Rect) -> Rect {
 pub(crate) fn draw_overlay_modal(f: &mut Frame, state: &mut TuiState, compact: bool, area: Rect) {
     let t = state.theme;
     state.click_regions.modal_list_rows.clear();
-    if state.modal != OverlayModal::None {
+    if state.modal != OverlayModal::None
+        && !matches!(state.modal, OverlayModal::ThemePicker { .. })
+    {
         dim_buffer_scrim(f.buffer_mut());
     }
     let area = state.modal_transition.interpolate_rect(area);
@@ -217,6 +232,11 @@ pub(crate) fn draw_overlay_modal(f: &mut Frame, state: &mut TuiState, compact: b
             let cursor = *cursor;
             let filter = filter.clone();
             pickers::draw_action_palette(f, state, t, compact, area, cursor, &filter);
+        }
+        OverlayModal::ThemePicker { cursor, previous } => {
+            let cursor = *cursor;
+            let previous = *previous;
+            pickers::draw_theme_picker(f, state, t, compact, area, cursor, previous);
         }
         OverlayModal::KeybindingsHelp => {}
     }
@@ -304,5 +324,27 @@ mod tests {
                 "missing keybindings help content for {theme:?}"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn theme_picker_modal_lists_all_presets_with_live_preview_hint() {
+        let mut state = test_state(TuiTheme::MidnightIndigo).await;
+        state.modal = OverlayModal::ThemePicker {
+            cursor: 2,
+            previous: TuiTheme::MidnightIndigo,
+        };
+        let mut terminal = Terminal::new(TestBackend::new(100, 30)).unwrap();
+        terminal
+            .draw(|f| draw_overlay_modal(f, &mut state, false, f.area()))
+            .unwrap();
+        let text = buffer_text(&terminal, 100, 30);
+        for preset in TuiTheme::ALL {
+            assert!(
+                text.contains(preset.label()),
+                "theme picker missing preset {}",
+                preset.label()
+            );
+        }
+        assert!(text.contains("Live Preview"));
     }
 }

@@ -263,7 +263,7 @@ pub(super) fn draw_settings(
         "Permission Mode: read-only",
         "Permission Mode: supervised",
         "Permission Mode: autonomous",
-        "Cycle Theme (^T)",
+        "Theme Picker (^T)",
         "Manage Endpoints (/endpoints)",
     ];
     let items: Vec<ListItem> = opts
@@ -369,4 +369,80 @@ pub(super) fn draw_action_palette(
     if total_ap > 0 {
         record_list_rows(state, ap_chunks[1], total_ap, ap_offset);
     }
+}
+
+pub(super) fn draw_theme_picker(
+    f: &mut Frame,
+    state: &mut TuiState,
+    t: TuiTheme,
+    compact: bool,
+    area: Rect,
+    cursor: usize,
+    previous: TuiTheme,
+) {
+    let tok = super::super::theme::ThemeTokens::for_theme(t);
+    let desired_w: u16 = if compact {
+        area.width.saturating_sub(2).max(24)
+    } else {
+        56.min(area.width.saturating_sub(4)).max(24)
+    };
+    let desired_h: u16 = (TuiTheme::ALL.len() as u16 + 2).min(area.height.saturating_sub(2));
+    // Anchor near bottom-left so live transcript cards and context rail remain visible while previewing.
+    let x = area.x.saturating_add(if compact { 1 } else { 2 });
+    let y = area
+        .y
+        .saturating_add(area.height.saturating_sub(desired_h + 5).max(1));
+    let popup = Rect::new(x, y, desired_w, desired_h.min(area.height));
+    f.render_widget(Clear, popup);
+
+    let outer = Block::default()
+        .title(" Select Theme · Live Preview ")
+        .title_bottom(
+            Line::from(" ↑/↓ Preview · Enter Apply · Esc Cancel · 1–6 ")
+                .style(Style::default().fg(tok.fg_secondary)),
+        )
+        .borders(Borders::ALL)
+        .border_type(ratatui::widgets::BorderType::Rounded)
+        .border_style(Style::default().fg(tok.accent))
+        .style(modal_surface_style(t));
+    let inner = outer.inner(popup);
+    f.render_widget(outer, popup);
+
+    let items: Vec<ListItem> = TuiTheme::ALL
+        .iter()
+        .enumerate()
+        .map(|(i, &preset)| {
+            let ptok = super::super::theme::ThemeTokens::for_theme(preset);
+            let is_sel = i == cursor;
+            let row_bg = if is_sel { tok.selected_bg } else { tok.card_bg };
+            let prefix = if is_sel { "▸ " } else { "  " };
+            let active_mark = if preset == previous { " ✓" } else { "" };
+            let name_style = Style::default()
+                .fg(if is_sel { tok.accent } else { tok.fg_primary })
+                .bg(row_bg)
+                .add_modifier(if is_sel {
+                    Modifier::BOLD
+                } else {
+                    Modifier::empty()
+                });
+            let tag_style = Style::default().fg(tok.fg_secondary).bg(row_bg);
+            ListItem::new(Line::from(vec![
+                Span::styled(prefix, name_style),
+                Span::styled(format!("{} ", i + 1), tag_style),
+                Span::styled("●", Style::default().fg(ptok.accent).bg(row_bg)),
+                Span::styled("●", Style::default().fg(ptok.success).bg(row_bg)),
+                Span::styled("●", Style::default().fg(ptok.sem_read).bg(row_bg)),
+                Span::styled("●", Style::default().fg(ptok.sem_write).bg(row_bg)),
+                Span::styled("● ", Style::default().fg(ptok.sem_shell).bg(row_bg)),
+                Span::styled(format!("{:<16}", preset.label()), name_style),
+                Span::styled(format!("{}{active_mark}", preset.tagline()), tag_style),
+            ]))
+            .style(Style::default().bg(row_bg))
+        })
+        .collect();
+
+    let list = List::new(items).style(modal_surface_style(t));
+    let mut list_state = ListState::default().with_selected(Some(cursor));
+    f.render_stateful_widget(list, inner, &mut list_state);
+    record_list_rows(state, inner, TuiTheme::ALL.len(), 0);
 }
