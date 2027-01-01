@@ -1355,6 +1355,8 @@ fn try_ripgrep_search(
     headless: bool,
     auto_approve: bool,
 ) -> Option<String> {
+    use std::io::BufRead;
+
     let mut cmd = std::process::Command::new("rg");
     cmd.arg("--no-heading")
         .arg("--line-number")
@@ -1375,16 +1377,18 @@ fn try_ripgrep_search(
         .arg(root)
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::null());
-    let output = cmd.output().ok()?;
-    // Exit code 0 = matches found, 1 = no matches, anything else = fallback to WalkDir.
-    if !matches!(output.status.code(), Some(0 | 1)) {
-        return None;
-    }
-    let text = String::from_utf8_lossy(&output.stdout);
+    let mut child = cmd.spawn().ok()?;
+    let stdout = child.stdout.take()?;
     let mut kept = Vec::new();
-    for line in text.lines() {
+    let mut truncated = false;
+    for line_res in std::io::BufReader::new(stdout).lines() {
+        let line = match line_res {
+            Ok(line) => line,
+            Err(err) if err.kind() == std::io::ErrorKind::InvalidData => continue,
+            Err(_) => break,
+        };
         if line == "--" {
-            kept.push(line.to_string());
+            kept.push(line);
             continue;
         }
         let Some((raw_path, rest)) = line.split_once(':') else {
@@ -1405,8 +1409,16 @@ fn try_ripgrep_search(
         kept.push(format!("{rel_p}:{rest}"));
         if kept.len() >= MAX_GREP_MATCHES {
             kept.push("… (truncated)".into());
+            truncated = true;
+            let _ = child.kill();
             break;
         }
+    }
+    let status = child.wait().ok();
+    // Exit code 0 = matches found, 1 = no matches, anything else = fallback to WalkDir.
+    // If killed early after hitting MAX_GREP_MATCHES, return the truncated results.
+    if !truncated && !matches!(status.and_then(|s| s.code()), Some(0 | 1)) {
+        return None;
     }
     if kept.is_empty() {
         Some("no matches\n".into())
@@ -1520,6 +1532,16 @@ fn entry_readable_under_policy(
     true
 }
 
+struct ToolExecContext<'a> {
+    workspace: &'a Path,
+    auto_approve: bool,
+    headless: bool,
+    session_rules: &'a [crate::policy_cmd::PolicyRule],
+    pending_edits: &'a mut Vec<crate::review_cmd::PendingEdit>,
+    mcp: Option<&'a crate::mcp_client::McpHub>,
+    allowed_write_paths: Option<&'a [String]>,
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn execute_inner_with_context(
     workspace: &Path,
@@ -1532,195 +1554,379 @@ pub(super) async fn execute_inner_with_context(
     mcp: Option<&crate::mcp_client::McpHub>,
     allowed_write_paths: Option<&[String]>,
 ) -> Result<String, String> {
+    let mut ctx = ToolExecContext {
+        workspace,
+        auto_approve,
+        headless,
+        session_rules,
+        pending_edits,
+        mcp,
+        allowed_write_paths,
+    };
+    dispatch_tool(&mut ctx, name, args).await
+}
+
+async fn dispatch_tool(
+    ctx: &mut ToolExecContext<'_>,
+    name: &str,
+    args: &Value,
+) -> Result<String, String> {
     if name.starts_with("mcp_") {
-        let hub = mcp.ok_or_else(|| "MCP tools are not configured".to_string())?;
+        let hub = ctx
+            .mcp
+            .ok_or_else(|| "MCP tools are not configured".to_string())?;
         return hub.call_tool(name, args).await;
     }
-    match name {
-        "read_file" => {
-            use std::io::Read;
+    if let Some(output) = exec_fs_read_tool(ctx, name, args)? {
+        return Ok(output);
+    }
+    if let Some(output) = exec_fs_write_tool(ctx, name, args)? {
+        return Ok(output);
+    }
+    if let Some(output) = exec_search_tool(ctx, name, args).await? {
+        return Ok(output);
+    }
+    if let Some(output) = exec_integration_tool(ctx, name, args).await? {
+        return Ok(output);
+    }
+    if let Some(output) = exec_runtime_tool(ctx, name, args).await? {
+        return Ok(output);
+    }
+    Err(format!("unknown tool: {name}"))
+}
 
-            let rel = arg_str(args, "path")?;
-            let contained = super::contained_fs::ContainedPath::open_read(workspace, &rel)?;
-            let start_line = args
-                .get("start_line")
-                .or_else(|| args.get("startLine"))
-                .and_then(|v| v.as_u64())
-                .map(|n| n.max(1) as usize);
-            let end_line = args
-                .get("end_line")
-                .or_else(|| args.get("endLine"))
-                .and_then(|v| v.as_u64())
-                .map(|n| n.max(1) as usize);
-            if start_line.is_some() || end_line.is_some() {
-                let s = start_line.unwrap_or(1);
-                let e = end_line.unwrap_or(usize::MAX);
-                if e < s {
-                    return Err("end_line must be >= start_line".into());
+fn exec_fs_read_tool(
+    ctx: &ToolExecContext<'_>,
+    name: &str,
+    args: &Value,
+) -> Result<Option<String>, String> {
+    let result: Result<String, String> = match name {
+        "read_file" => exec_read_file(ctx, args),
+        "read_files" => exec_read_files(ctx, args),
+        "repo_inventory" => exec_repo_inventory(ctx, args),
+        "list_directory" => {
+            let rel = arg_str(args, "path").unwrap_or_else(|_| ".".into());
+            let path = resolve_in_workspace(ctx.workspace, &rel)?;
+            let layers = load_search_policy_layers(ctx.workspace, ctx.session_rules)?;
+            let mut names = Vec::new();
+            for entry in fs::read_dir(&path).map_err(|e| e.to_string())? {
+                let entry = entry.map_err(|e| e.to_string())?;
+                let is_dir = entry.file_type().is_ok_and(|t| t.is_dir())
+                    || (entry.file_type().is_ok_and(|t| t.is_symlink()) && entry.path().is_dir());
+                if !entry_readable_under_policy(
+                    &layers,
+                    ctx.workspace,
+                    &entry.path(),
+                    is_dir,
+                    ctx.headless,
+                    ctx.auto_approve,
+                ) {
+                    continue;
                 }
-                let file = contained.open_read_file()?;
-                let mut reader = std::io::BufReader::with_capacity(8192, file);
-                let mut out = Vec::new();
-                let mut out_bytes = 0usize;
-                let mut line_no = 0usize;
-                let mut checked_bytes = 0usize;
-                let mut line_buf = Vec::new();
-                loop {
-                    line_buf.clear();
-                    let read_n = read_line_bounded(
-                        &mut reader,
-                        &mut line_buf,
-                        MAX_READ + 1,
-                        line_no + 1 >= s,
-                    )
-                    .map_err(|err| err.to_string())?;
-                    if read_n == 0 {
-                        break;
-                    }
-                    if checked_bytes < 512 {
-                        let check_len = (512 - checked_bytes).min(line_buf.len());
-                        if line_buf[..check_len].contains(&0) {
-                            return Err("binary file cannot be read as UTF-8 text".into());
-                        }
-                        checked_bytes += check_len;
-                    }
-                    line_no += 1;
-                    if line_no > e {
-                        break;
-                    }
-                    if line_no >= s {
-                        while matches!(line_buf.last(), Some(b'\n' | b'\r')) {
-                            line_buf.pop();
-                        }
-                        let capped_len = line_buf.len().min(MAX_READ);
-                        let line_text = String::from_utf8_lossy(&line_buf[..capped_len]);
-                        let formatted = format!("{line_no}: {line_text}");
-                        out_bytes += formatted.len() + 1;
-                        out.push(formatted);
-                        if out_bytes >= MAX_READ {
-                            break;
-                        }
-                    }
-                }
-                if out.is_empty() && s > line_no {
-                    return Ok(format!("(start_line {s} exceeds file length {line_no})\n"));
-                }
-                let joined = out.join("\n") + "\n";
-                return Ok(if joined.len() > MAX_READ {
-                    truncate_utf8(&joined, MAX_READ)
-                } else {
-                    joined
-                });
+                let suffix = if is_dir { "/" } else { "" };
+                names.push(format!("{}{}", entry.file_name().to_string_lossy(), suffix));
             }
+            names.sort();
+            Ok(names.join("\n") + "\n")
+        }
+        "repo_map" => {
+            let sub = arg_str(args, "path").unwrap_or_else(|_| ".".into());
+            let max_files = args
+                .get("max_files")
+                .and_then(|v| v.as_u64())
+                .map(|n| (n as usize).clamp(1, 1_000))
+                .unwrap_or(300);
+            let max_chars = args
+                .get("max_chars")
+                .and_then(|v| v.as_u64())
+                .map(|n| (n as usize).clamp(1_000, 32_000))
+                .unwrap_or(12_000);
+            build_repo_map(
+                ctx.workspace,
+                &sub,
+                max_files,
+                max_chars,
+                ctx.session_rules,
+                ctx.headless,
+                ctx.auto_approve,
+            )
+        }
+        "architecture_overview" => {
+            build_architecture_overview(ctx.workspace, ctx.session_rules, ctx.headless, ctx.auto_approve)
+        }
+        "fetch_rules" => exec_fetch_rules(ctx, args),
+        _ => return Ok(None),
+    };
+    result.map(Some)
+}
 
-            let file = contained.open_read_file()?;
-            let mut buf = Vec::with_capacity(8192);
-            file.take((MAX_READ + 1) as u64)
-                .read_to_end(&mut buf)
-                .map_err(|e| e.to_string())?;
-            if buf.iter().take(512).any(|&b| b == 0) {
-                return Err("binary file cannot be read as UTF-8 text".into());
+fn exec_read_file(ctx: &ToolExecContext<'_>, args: &Value) -> Result<String, String> {
+    use std::io::Read;
+
+    let rel = arg_str(args, "path")?;
+    let contained = super::contained_fs::ContainedPath::open_read(ctx.workspace, &rel)?;
+    let start_line = args
+        .get("start_line")
+        .or_else(|| args.get("startLine"))
+        .and_then(|v| v.as_u64())
+        .map(|n| n.max(1) as usize);
+    let end_line = args
+        .get("end_line")
+        .or_else(|| args.get("endLine"))
+        .and_then(|v| v.as_u64())
+        .map(|n| n.max(1) as usize);
+    if start_line.is_some() || end_line.is_some() {
+        let s = start_line.unwrap_or(1);
+        let e = end_line.unwrap_or(usize::MAX);
+        if e < s {
+            return Err("end_line must be >= start_line".into());
+        }
+        let file = contained.open_read_file()?;
+        let mut reader = std::io::BufReader::with_capacity(8192, file);
+        let mut out = Vec::new();
+        let mut out_bytes = 0usize;
+        let mut line_no = 0usize;
+        let mut checked_bytes = 0usize;
+        let mut line_buf = Vec::new();
+        loop {
+            line_buf.clear();
+            let read_n = read_line_bounded(
+                &mut reader,
+                &mut line_buf,
+                MAX_READ + 1,
+                line_no + 1 >= s,
+            )
+            .map_err(|err| err.to_string())?;
+            if read_n == 0 {
+                break;
             }
-            if buf.len() > MAX_READ {
-                let mut end = MAX_READ;
-                while end > 0 && (buf[end] & 0b1100_0000) == 0b1000_0000 {
-                    end -= 1;
+            if checked_bytes < 512 {
+                let check_len = (512 - checked_bytes).min(line_buf.len());
+                if line_buf[..check_len].contains(&0) {
+                    return Err("binary file cannot be read as UTF-8 text".into());
                 }
-                if end == 0 {
-                    end = MAX_READ;
-                }
-                let numbered = format_with_line_numbers(&String::from_utf8_lossy(&buf[..end]), 1);
-                return Ok(format!(
-                    "(truncated {} bytes)\n{}",
-                    MAX_READ,
-                    if numbered.len() > MAX_READ {
-                        truncate_utf8(&numbered, MAX_READ)
-                    } else {
-                        numbered
-                    }
-                ));
+                checked_bytes += check_len;
             }
-            let numbered = format_with_line_numbers(&String::from_utf8_lossy(&buf), 1);
-            Ok(if numbered.len() > MAX_READ {
+            line_no += 1;
+            if line_no > e {
+                break;
+            }
+            if line_no >= s {
+                while matches!(line_buf.last(), Some(b'\n' | b'\r')) {
+                    line_buf.pop();
+                }
+                let capped_len = line_buf.len().min(MAX_READ);
+                let line_text = String::from_utf8_lossy(&line_buf[..capped_len]);
+                let formatted = format!("{line_no}: {line_text}");
+                out_bytes += formatted.len() + 1;
+                out.push(formatted);
+                if out_bytes >= MAX_READ {
+                    break;
+                }
+            }
+        }
+        if out.is_empty() && s > line_no {
+            return Ok(format!("(start_line {s} exceeds file length {line_no})\n"));
+        }
+        let joined = out.join("\n") + "\n";
+        return Ok(if joined.len() > MAX_READ {
+            truncate_utf8(&joined, MAX_READ)
+        } else {
+            joined
+        });
+    }
+
+    let file = contained.open_read_file()?;
+    let mut buf = Vec::with_capacity(8192);
+    file.take((MAX_READ + 1) as u64)
+        .read_to_end(&mut buf)
+        .map_err(|e| e.to_string())?;
+    if buf.iter().take(512).any(|&b| b == 0) {
+        return Err("binary file cannot be read as UTF-8 text".into());
+    }
+    if buf.len() > MAX_READ {
+        let mut end = MAX_READ;
+        while end > 0 && (buf[end] & 0b1100_0000) == 0b1000_0000 {
+            end -= 1;
+        }
+        if end == 0 {
+            end = MAX_READ;
+        }
+        let numbered = format_with_line_numbers(&String::from_utf8_lossy(&buf[..end]), 1);
+        return Ok(format!(
+            "(truncated {} bytes)\n{}",
+            MAX_READ,
+            if numbered.len() > MAX_READ {
                 truncate_utf8(&numbered, MAX_READ)
             } else {
                 numbered
-            })
-        }
-        "read_files" => {
-            use std::io::Read;
-
-            let paths_arr = args
-                .get("paths")
-                .and_then(|v| v.as_array())
-                .ok_or_else(|| "missing arg paths array".to_string())?;
-            if paths_arr.is_empty() {
-                return Err("paths array must not be empty".into());
             }
-            const MAX_BATCH_FILES: usize = 25;
-            let per_file_cap = args
-                .get("max_chars_per_file")
-                .and_then(|v| v.as_u64())
-                .map(|n| (n as usize).clamp(500, 32_000))
-                .unwrap_or(8_000);
-            let layers = load_search_policy_layers(workspace, session_rules)?;
-            let mut sections: Vec<String> = Vec::new();
-            let mut total_bytes = 0usize;
-            let mut omitted_files = 0usize;
+        ));
+    }
+    let numbered = format_with_line_numbers(&String::from_utf8_lossy(&buf), 1);
+    Ok(if numbered.len() > MAX_READ {
+        truncate_utf8(&numbered, MAX_READ)
+    } else {
+        numbered
+    })
+}
 
-            for (idx, item) in paths_arr.iter().enumerate() {
-                if idx >= MAX_BATCH_FILES {
-                    omitted_files = paths_arr.len() - MAX_BATCH_FILES;
-                    break;
+enum ReadFileAttempt {
+    Data(Vec<u8>),
+    OpenError,
+    ReadError(String),
+    Binary,
+}
+
+fn read_single_file_raw(workspace: &Path, rel: &str, per_file_cap: usize) -> ReadFileAttempt {
+    use std::io::Read;
+
+    let Ok(contained) = super::contained_fs::ContainedPath::open_read(workspace, rel) else {
+        return ReadFileAttempt::OpenError;
+    };
+    let Ok(file) = contained.open_read_file() else {
+        return ReadFileAttempt::OpenError;
+    };
+    let mut buf = Vec::with_capacity(per_file_cap.min(8192));
+    if let Err(e) = file.take((per_file_cap + 1) as u64).read_to_end(&mut buf) {
+        return ReadFileAttempt::ReadError(e.to_string());
+    }
+    if buf.iter().take(512).any(|&b| b == 0) {
+        return ReadFileAttempt::Binary;
+    }
+    ReadFileAttempt::Data(buf)
+}
+
+enum PreparedReadSlot<'a> {
+    InvalidPath,
+    ResolveError(&'a str, String),
+    PolicyDenied(&'a str),
+    Ready(&'a str, Option<ReadFileAttempt>),
+}
+
+fn exec_read_files(ctx: &ToolExecContext<'_>, args: &Value) -> Result<String, String> {
+    let paths_arr = args
+        .get("paths")
+        .and_then(|v| v.as_array())
+        .ok_or_else(|| "missing arg paths array".to_string())?;
+    if paths_arr.is_empty() {
+        return Err("paths array must not be empty".into());
+    }
+    const MAX_BATCH_FILES: usize = 25;
+    const MAX_CONCURRENT_READS: usize = 8;
+    let per_file_cap = args
+        .get("max_chars_per_file")
+        .and_then(|v| v.as_u64())
+        .map(|n| (n as usize).clamp(500, 32_000))
+        .unwrap_or(8_000);
+    let layers = load_search_policy_layers(ctx.workspace, ctx.session_rules)?;
+    let batch_len = paths_arr.len().min(MAX_BATCH_FILES);
+    let mut slots: Vec<PreparedReadSlot<'_>> = Vec::with_capacity(batch_len);
+    let mut readable: Vec<(usize, &str)> = Vec::new();
+
+    for (idx, item) in paths_arr.iter().take(batch_len).enumerate() {
+        let Some(rel) = item.as_str().map(str::trim).filter(|s| !s.is_empty()) else {
+            slots.push(PreparedReadSlot::InvalidPath);
+            continue;
+        };
+        let resolved = match resolve_in_workspace(ctx.workspace, rel) {
+            Ok(p) => p,
+            Err(e) => {
+                slots.push(PreparedReadSlot::ResolveError(rel, e));
+                continue;
+            }
+        };
+        if !entry_readable_under_policy(
+            &layers,
+            ctx.workspace,
+            &resolved,
+            false,
+            ctx.headless,
+            ctx.auto_approve,
+        ) {
+            slots.push(PreparedReadSlot::PolicyDenied(rel));
+            continue;
+        }
+        readable.push((idx, rel));
+        slots.push(PreparedReadSlot::Ready(rel, None));
+    }
+
+    if readable.len() == 1 {
+        let (slot_idx, rel) = readable[0];
+        let attempt = read_single_file_raw(ctx.workspace, rel, per_file_cap);
+        if let PreparedReadSlot::Ready(_, ref mut slot) = slots[slot_idx] {
+            *slot = Some(attempt);
+        }
+    } else {
+        for chunk in readable.chunks(MAX_CONCURRENT_READS) {
+            let chunk_results: Vec<(usize, ReadFileAttempt)> = std::thread::scope(|scope| {
+                let handles: Vec<_> = chunk
+                    .iter()
+                    .map(|&(slot_idx, rel)| {
+                        let ws = ctx.workspace;
+                        scope.spawn(move || (slot_idx, read_single_file_raw(ws, rel, per_file_cap)))
+                    })
+                    .collect();
+                handles
+                    .into_iter()
+                    .map(|h| h.join().expect("read_files worker thread panicked"))
+                    .collect()
+            });
+            for (slot_idx, attempt) in chunk_results {
+                if let PreparedReadSlot::Ready(_, ref mut slot) = slots[slot_idx] {
+                    *slot = Some(attempt);
                 }
-                let Some(rel) = item.as_str().map(str::trim).filter(|s| !s.is_empty()) else {
-                    sections.push(format!("=== paths[{idx}] ===\n[error: invalid path]"));
-                    continue;
-                };
+            }
+        }
+    }
+
+    let mut sections: Vec<String> = Vec::with_capacity(batch_len);
+    let mut total_bytes = 0usize;
+    let mut omitted_files = paths_arr.len().saturating_sub(MAX_BATCH_FILES);
+
+    for (idx, slot) in slots.into_iter().enumerate() {
+        match slot {
+            PreparedReadSlot::InvalidPath => {
+                sections.push(format!("=== paths[{idx}] ===\n[error: invalid path]"));
+            }
+            PreparedReadSlot::ResolveError(rel, e) => {
                 if total_bytes >= MAX_READ {
                     omitted_files = paths_arr.len() - idx;
                     break;
                 }
-                let resolved = match resolve_in_workspace(workspace, rel) {
-                    Ok(p) => p,
-                    Err(e) => {
-                        sections.push(format!("=== {rel} ===\n[error: {e}]"));
-                        continue;
-                    }
-                };
-                if !entry_readable_under_policy(
-                    &layers,
-                    workspace,
-                    &resolved,
-                    false,
-                    headless,
-                    auto_approve,
-                ) {
-                    sections.push(format!("=== {rel} ===\n[error: denied by policy]"));
-                    continue;
+                sections.push(format!("=== {rel} ===\n[error: {e}]"));
+            }
+            PreparedReadSlot::PolicyDenied(rel) => {
+                if total_bytes >= MAX_READ {
+                    omitted_files = paths_arr.len() - idx;
+                    break;
+                }
+                sections.push(format!("=== {rel} ===\n[error: denied by policy]"));
+            }
+            PreparedReadSlot::Ready(rel, attempt) => {
+                if total_bytes >= MAX_READ {
+                    omitted_files = paths_arr.len() - idx;
+                    break;
                 }
                 let remaining = MAX_READ.saturating_sub(total_bytes);
                 let read_cap = remaining.min(per_file_cap);
-                let Ok(contained) = super::contained_fs::ContainedPath::open_read(workspace, rel)
-                else {
-                    sections.push(format!("=== {rel} ===\n[error: unable to open file]"));
-                    continue;
+                let mut buf = match attempt {
+                    Some(ReadFileAttempt::Data(buf)) => buf,
+                    Some(ReadFileAttempt::OpenError) | None => {
+                        sections.push(format!("=== {rel} ===\n[error: unable to open file]"));
+                        continue;
+                    }
+                    Some(ReadFileAttempt::ReadError(e)) => {
+                        sections.push(format!("=== {rel} ===\n[error: {e}]"));
+                        continue;
+                    }
+                    Some(ReadFileAttempt::Binary) => {
+                        sections.push(format!(
+                            "=== {rel} ===\n[skipped: binary file cannot be read as UTF-8 text]"
+                        ));
+                        continue;
+                    }
                 };
-                let Ok(file) = contained.open_read_file() else {
-                    sections.push(format!("=== {rel} ===\n[error: unable to open file]"));
-                    continue;
-                };
-                let mut buf = Vec::with_capacity(read_cap.min(8192));
-                if let Err(e) = file.take((read_cap + 1) as u64).read_to_end(&mut buf) {
-                    sections.push(format!("=== {rel} ===\n[error: {e}]"));
-                    continue;
-                }
-                if buf.iter().take(512).any(|&b| b == 0) {
-                    sections.push(format!(
-                        "=== {rel} ===\n[skipped: binary file cannot be read as UTF-8 text]"
-                    ));
-                    continue;
-                }
                 let truncated = buf.len() > read_cap;
                 if truncated {
                     let mut end = read_cap;
@@ -1741,420 +1947,347 @@ pub(super) async fn execute_inner_with_context(
                 total_bytes += section.len();
                 sections.push(section);
             }
-            if omitted_files > 0 {
-                sections.push(format!(
-                    "... [{omitted_files} additional file(s) omitted due to batch/size cap; call read_files again for the remaining paths]"
-                ));
-            }
-            Ok(sections.join("\n\n") + "\n")
         }
-        "repo_inventory" => {
-            let sub = arg_str(args, "path").unwrap_or_else(|_| ".".into());
-            let max_files = args
-                .get("max_files")
-                .and_then(|v| v.as_u64())
-                .map(|n| (n as usize).clamp(1, 500))
-                .unwrap_or(200);
-            let offset = args
-                .get("offset")
-                .and_then(|v| v.as_u64())
-                .map(|n| n as usize)
-                .unwrap_or(0);
-            let root = resolve_in_workspace(workspace, &sub)?;
-            let layers = load_search_policy_layers(workspace, session_rules)?;
-            let mut ext_counts: std::collections::BTreeMap<String, usize> =
-                std::collections::BTreeMap::new();
-            let mut files: Vec<(String, u64)> = Vec::new();
-            let mut total_files = 0usize;
+    }
+    if omitted_files > 0 {
+        sections.push(format!(
+            "... [{omitted_files} additional file(s) omitted due to batch/size cap; call read_files again for the remaining paths]"
+        ));
+    }
+    Ok(sections.join("\n\n") + "\n")
+}
 
-            for entry in WalkDir::new(&root)
-                .into_iter()
-                .filter_entry(|e| {
-                    !should_skip_dir(e.path(), &root)
-                        && (!e.file_type().is_dir()
-                            || e.path() == root.as_path()
-                            || entry_readable_under_policy(
-                                &layers,
-                                workspace,
-                                e.path(),
-                                true,
-                                headless,
-                                auto_approve,
-                            ))
-                })
-                .filter_map(|e| e.ok())
+fn exec_repo_inventory(ctx: &ToolExecContext<'_>, args: &Value) -> Result<String, String> {
+    let sub = arg_str(args, "path").unwrap_or_else(|_| ".".into());
+    let max_files = args
+        .get("max_files")
+        .and_then(|v| v.as_u64())
+        .map(|n| (n as usize).clamp(1, 500))
+        .unwrap_or(200);
+    let offset = args
+        .get("offset")
+        .and_then(|v| v.as_u64())
+        .map(|n| n as usize)
+        .unwrap_or(0);
+    let root = resolve_in_workspace(ctx.workspace, &sub)?;
+    let layers = load_search_policy_layers(ctx.workspace, ctx.session_rules)?;
+    let mut ext_counts: std::collections::BTreeMap<String, usize> =
+        std::collections::BTreeMap::new();
+    let mut files: Vec<(String, u64)> = Vec::new();
+    let mut total_files = 0usize;
+
+    for entry in WalkDir::new(&root)
+        .into_iter()
+        .filter_entry(|e| {
+            !should_skip_dir(e.path(), &root)
+                && (!e.file_type().is_dir()
+                    || e.path() == root.as_path()
+                    || entry_readable_under_policy(
+                        &layers,
+                        ctx.workspace,
+                        e.path(),
+                        true,
+                        ctx.headless,
+                        ctx.auto_approve,
+                    ))
+        })
+        .filter_map(|e| e.ok())
+    {
+        if !entry.file_type().is_file() {
+            continue;
+        }
+        let fname = entry
+            .path()
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("");
+        if is_ignored_artifact_file_name(fname) {
+            continue;
+        }
+        if !entry_readable_under_policy(
+            &layers,
+            ctx.workspace,
+            entry.path(),
+            false,
+            ctx.headless,
+            ctx.auto_approve,
+        ) {
+            continue;
+        }
+        total_files += 1;
+        let ext = entry
+            .path()
+            .extension()
+            .and_then(|s| s.to_str())
+            .map(|s| format!(".{}", s.to_ascii_lowercase()))
+            .unwrap_or_else(|| "(no-ext)".into());
+        *ext_counts.entry(ext).or_insert(0) += 1;
+        let rel_p = strip_prefix(ctx.workspace, entry.path()).replace('\\', "/");
+        let size = entry.metadata().map(|m| m.len()).unwrap_or(0);
+        files.push((rel_p, size));
+    }
+    files.sort_by(|a, b| a.0.cmp(&b.0));
+
+    let mut ext_vec: Vec<(String, usize)> = ext_counts.into_iter().collect();
+    ext_vec.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+    let ext_summary = ext_vec
+        .iter()
+        .take(12)
+        .map(|(ext, count)| format!("{ext}: {count}"))
+        .collect::<Vec<_>>()
+        .join(", ");
+
+    let mut out = String::new();
+    out.push_str(&format!("Total files: {total_files}\n"));
+    if !ext_summary.is_empty() {
+        out.push_str(&format!("By extension: {ext_summary}\n"));
+    }
+    out.push_str("Files:\n");
+    let page_start = offset.min(files.len());
+    let page_end = (page_start + max_files).min(files.len());
+    for (rel_p, size) in &files[page_start..page_end] {
+        out.push_str(&format!("  {rel_p} ({size}B)\n"));
+    }
+    if page_end < files.len() {
+        out.push_str(&format!(
+            "  ... ({} more files omitted; pass offset={page_end}, path, or higher max_files)\n",
+            files.len() - page_end
+        ));
+    }
+    Ok(out)
+}
+
+fn exec_fetch_rules(ctx: &ToolExecContext<'_>, args: &Value) -> Result<String, String> {
+    let name_filter = args
+        .get("name")
+        .and_then(|v| v.as_str())
+        .map(|s| s.to_ascii_lowercase());
+    let query_filter = args
+        .get("query")
+        .and_then(|v| v.as_str())
+        .map(|s| s.to_ascii_lowercase());
+    let mut candidates: Vec<(String, PathBuf)> = vec![
+        ("AGENTS.md".into(), ctx.workspace.join("AGENTS.md")),
+        ("CLAUDE.md".into(), ctx.workspace.join("CLAUDE.md")),
+        (".cursorrules".into(), ctx.workspace.join(".cursorrules")),
+    ];
+    let rules_dir = ctx.workspace.join(".champ").join("rules");
+    if let Ok(entries) = fs::read_dir(&rules_dir) {
+        let mut rule_paths: Vec<PathBuf> = entries
+            .filter_map(|e| e.ok().map(|x| x.path()))
+            .filter(|p| p.extension().and_then(|s| s.to_str()) == Some("md"))
+            .collect();
+        rule_paths.sort();
+        for p in rule_paths {
+            let label = format!(
+                ".champ/rules/{}",
+                p.file_name().and_then(|s| s.to_str()).unwrap_or("rule.md")
+            );
+            candidates.push((label, p));
+        }
+    }
+    let mut sections = Vec::new();
+    for (label, path) in candidates {
+        if fs::symlink_metadata(&path).is_ok_and(|m| m.file_type().is_symlink()) {
+            continue;
+        }
+        let Ok(canon) = resolve_in_workspace(ctx.workspace, &path.to_string_lossy()) else {
+            continue;
+        };
+        let Ok(text) = fs::read_to_string(&canon) else {
+            continue;
+        };
+        if text.trim().is_empty() {
+            continue;
+        }
+        if let Some(ref nf) = name_filter {
+            if !label.to_ascii_lowercase().contains(nf) {
+                continue;
+            }
+        }
+        if let Some(ref qf) = query_filter {
+            if !label.to_ascii_lowercase().contains(qf)
+                && !text.to_ascii_lowercase().contains(qf)
             {
-                if !entry.file_type().is_file() {
-                    continue;
-                }
-                let fname = entry
-                    .path()
-                    .file_name()
-                    .and_then(|s| s.to_str())
-                    .unwrap_or("");
-                if is_ignored_artifact_file_name(fname) {
-                    continue;
-                }
-                if !entry_readable_under_policy(
-                    &layers,
-                    workspace,
-                    entry.path(),
-                    false,
-                    headless,
-                    auto_approve,
-                ) {
-                    continue;
-                }
-                total_files += 1;
-                let ext = entry
-                    .path()
-                    .extension()
-                    .and_then(|s| s.to_str())
-                    .map(|s| format!(".{}", s.to_ascii_lowercase()))
-                    .unwrap_or_else(|| "(no-ext)".into());
-                *ext_counts.entry(ext).or_insert(0) += 1;
-                let rel_p = strip_prefix(workspace, entry.path()).replace('\\', "/");
-                let size = entry.metadata().map(|m| m.len()).unwrap_or(0);
-                files.push((rel_p, size));
+                continue;
             }
-            files.sort_by(|a, b| a.0.cmp(&b.0));
+        }
+        let capped: String = text.trim().chars().take(4_000).collect();
+        sections.push(format!("=== {label} ===\n{capped}"));
+    }
+    Ok(if sections.is_empty() {
+        "no matching rules found\n".into()
+    } else {
+        sections.join("\n\n") + "\n"
+    })
+}
 
-            let mut ext_vec: Vec<(String, usize)> = ext_counts.into_iter().collect();
-            ext_vec.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
-            let ext_summary = ext_vec
-                .iter()
-                .take(12)
-                .map(|(ext, count)| format!("{ext}: {count}"))
-                .collect::<Vec<_>>()
-                .join(", ");
-
-            let mut out = String::new();
-            out.push_str(&format!("Total files: {total_files}\n"));
-            if !ext_summary.is_empty() {
-                out.push_str(&format!("By extension: {ext_summary}\n"));
-            }
-            out.push_str("Files:\n");
-            let page_start = offset.min(files.len());
-            let page_end = (page_start + max_files).min(files.len());
-            for (rel_p, size) in &files[page_start..page_end] {
-                out.push_str(&format!("  {rel_p} ({size}B)\n"));
-            }
-            if page_end < files.len() {
-                out.push_str(&format!(
-                    "  ... ({} more files omitted; pass offset={page_end}, path, or higher max_files)\n",
-                    files.len() - page_end
-                ));
-            }
-            Ok(out)
+fn exec_fs_write_tool(
+    ctx: &mut ToolExecContext<'_>,
+    name: &str,
+    args: &Value,
+) -> Result<Option<String>, String> {
+    let result: Result<String, String> = match name {
+        "write_file" => {
+            let rel = arg_str(args, "path")?;
+            let content = arg_str(args, "content")?;
+            let path = resolve_in_workspace_for_write(ctx.workspace, &rel)?;
+            check_protected_write_path(ctx.workspace, &path)?;
+            check_allowed_write_path(ctx.workspace, &path, ctx.allowed_write_paths)?;
+            let contained = super::contained_fs::ContainedPath::open_write(ctx.workspace, &rel)?;
+            let old_content = match contained.read_existing_to_string() {
+                Ok(text) => text,
+                Err(error) if error.contains("No such file or directory") => String::new(),
+                Err(error) => return Err(error),
+            };
+            contained.write_bytes(content.as_bytes())?;
+            let rel_stored = strip_prefix(ctx.workspace, &path);
+            ctx.pending_edits.push(crate::review_cmd::PendingEdit {
+                path: rel_stored.clone(),
+                old_content,
+                new_content: content,
+            });
+            Ok(format!("wrote {}\n", rel_stored))
         }
-        "list_directory" => {
-            let rel = arg_str(args, "path").unwrap_or_else(|_| ".".into());
-            let path = resolve_in_workspace(workspace, &rel)?;
-            let layers = load_search_policy_layers(workspace, session_rules)?;
-            let mut names = Vec::new();
-            for entry in fs::read_dir(&path).map_err(|e| e.to_string())? {
-                let entry = entry.map_err(|e| e.to_string())?;
-                let is_dir = entry.file_type().is_ok_and(|t| t.is_dir())
-                    || (entry.file_type().is_ok_and(|t| t.is_symlink()) && entry.path().is_dir());
-                if !entry_readable_under_policy(
-                    &layers,
-                    workspace,
-                    &entry.path(),
-                    is_dir,
-                    headless,
-                    auto_approve,
-                ) {
-                    continue;
-                }
-                let suffix = if is_dir { "/" } else { "" };
-                names.push(format!("{}{}", entry.file_name().to_string_lossy(), suffix));
+        "edit_file" => {
+            let rel = arg_str(args, "path")?;
+            let old = arg_str(args, "old_string")?;
+            if old.is_empty() {
+                return Err("old_string cannot be empty".into());
             }
-            names.sort();
-            Ok(names.join("\n") + "\n")
-        }
-        "file_search" => {
-            let pattern = arg_str(args, "pattern")?;
-            let sub = arg_str(args, "path").unwrap_or_else(|_| ".".into());
-            let limit = args
-                .get("limit")
-                .and_then(|v| v.as_u64())
-                .map(|n| (n as usize).clamp(1, MAX_FILE_SEARCH))
-                .unwrap_or(MAX_FILE_SEARCH);
-            let root = resolve_in_workspace(workspace, &sub)?;
-            let layers = load_search_policy_layers(workspace, session_rules)?;
-            // Fast path: stream file list from ripgrep (`rg --files --null`) when available.
-            if let Some(rg_out) = try_ripgrep_file_search(
-                workspace,
-                &root,
-                &pattern,
-                limit,
-                &layers,
-                headless,
-                auto_approve,
-            ) {
-                return Ok(rg_out);
-            }
-            let glob_re = glob_to_regex(&pattern)?;
-            let mut matches = Vec::new();
-            for entry in WalkDir::new(&root)
-                .into_iter()
-                .filter_entry(|e| {
-                    !should_skip_dir(e.path(), &root)
-                        && (!e.file_type().is_dir()
-                            || e.path() == root.as_path()
-                            || entry_readable_under_policy(
-                                &layers,
-                                workspace,
-                                e.path(),
-                                true,
-                                headless,
-                                auto_approve,
-                            ))
-                })
-                .filter_map(|e| e.ok())
-            {
-                if !entry.file_type().is_file() {
-                    continue;
-                }
-                if !entry_readable_under_policy(
-                    &layers,
-                    workspace,
-                    entry.path(),
-                    false,
-                    headless,
-                    auto_approve,
-                ) {
-                    continue;
-                }
-                let rel_p = strip_prefix(workspace, entry.path()).replace('\\', "/");
-                let fname = entry
-                    .path()
-                    .file_name()
-                    .and_then(|s| s.to_str())
-                    .unwrap_or("");
-                if is_ignored_artifact_file_name(fname) {
-                    continue;
-                }
-                if glob_re.is_match(&rel_p) || glob_re.is_match(fname) {
-                    matches.push(rel_p);
-                    if matches.len() >= limit {
-                        matches.push("… (truncated)".into());
-                        break;
-                    }
-                }
-            }
-            Ok(if matches.is_empty() {
-                "no files matched\n".into()
-            } else {
-                matches.join("\n") + "\n"
-            })
-        }
-        "grep_search" => {
-            let pattern = arg_str(args, "pattern")?;
-            let sub = arg_str(args, "path").unwrap_or_else(|_| ".".into());
-            let root = resolve_in_workspace(workspace, &sub)?;
-            let layers = load_search_policy_layers(workspace, session_rules)?;
-            let case_insensitive = args
-                .get("case_insensitive")
+            let new = arg_str(args, "new_string")?;
+            let replace_all = args
+                .get("replace_all")
                 .and_then(|v| v.as_bool())
-                .or_else(|| {
-                    args.get("caseSensitive")
-                        .and_then(|v| v.as_bool())
-                        .map(|cs| !cs)
-                })
                 .unwrap_or(false);
-            let context_lines = args
-                .get("context_lines")
-                .or_else(|| args.get("contextLines"))
-                .and_then(|v| v.as_u64())
-                .unwrap_or(0)
-                .min(5) as usize;
-            let glob_re = args
-                .get("glob")
-                .and_then(|v| v.as_str())
-                .filter(|s| !s.trim().is_empty())
-                .map(glob_to_regex)
-                .transpose()?;
-            let re = RegexBuilder::new(&pattern)
-                .case_insensitive(case_insensitive)
-                .build()
-                .map_err(|e| format!("bad regex: {e}"))?;
-            // Fast path: use ripgrep (`rg`) when available, filtering every match through path policy.
-            if let Some(rg_out) = try_ripgrep_search(
-                workspace,
-                &root,
-                &pattern,
-                case_insensitive,
-                context_lines,
-                args.get("glob").and_then(|v| v.as_str()),
-                &layers,
-                headless,
-                auto_approve,
-            ) {
-                return Ok(rg_out);
+            let path = resolve_in_workspace_for_write(ctx.workspace, &rel)?;
+            check_protected_write_path(ctx.workspace, &path)?;
+            check_allowed_write_path(ctx.workspace, &path, ctx.allowed_write_paths)?;
+            let contained = super::contained_fs::ContainedPath::open_write(ctx.workspace, &rel)?;
+            let text = contained.read_existing_to_string()?;
+            let match_count = text.matches(&old).count();
+            if match_count == 0 {
+                return Err("old_string not found".into());
             }
-            let mut out = Vec::new();
-            for entry in WalkDir::new(&root)
-                .into_iter()
-                .filter_entry(|e| {
-                    !should_skip_dir(e.path(), &root)
-                        && (!e.file_type().is_dir()
-                            || e.path() == root.as_path()
-                            || entry_readable_under_policy(
-                                &layers,
-                                workspace,
-                                e.path(),
-                                true,
-                                headless,
-                                auto_approve,
-                            ))
-                })
-                .filter_map(|e| e.ok())
-            {
-                if !entry.file_type().is_file() {
-                    continue;
-                }
-                let p = entry.path();
-                if is_binary_name(p)
-                    || p.file_name()
-                        .and_then(|s| s.to_str())
-                        .is_some_and(is_ignored_artifact_file_name)
-                {
-                    continue;
-                }
-                if !entry_readable_under_policy(
-                    &layers,
-                    workspace,
-                    p,
-                    false,
-                    headless,
-                    auto_approve,
-                ) {
-                    continue;
-                }
-                let rel_p = strip_prefix(workspace, p).replace('\\', "/");
-                if let Some(ref gre) = glob_re {
-                    let fname = p.file_name().and_then(|s| s.to_str()).unwrap_or("");
-                    if !gre.is_match(&rel_p) && !gre.is_match(fname) {
-                        continue;
-                    }
-                }
-                let Ok(text) = fs::read_to_string(p) else {
-                    continue;
-                };
-                let lines: Vec<&str> = text.lines().collect();
-                if context_lines == 0 {
-                    for (i, line) in lines.iter().enumerate() {
-                        if re.is_match(line) {
-                            out.push(format!("{rel_p}:{}:{}", i + 1, line));
-                            if out.len() >= MAX_GREP_MATCHES {
-                                out.push("… (truncated)".into());
-                                return Ok(out.join("\n") + "\n");
-                            }
-                        }
-                    }
-                } else {
-                    let mut matched_indices = Vec::new();
-                    for (i, line) in lines.iter().enumerate() {
-                        if re.is_match(line) {
-                            matched_indices.push(i);
-                        }
-                    }
-                    if !matched_indices.is_empty() {
-                        let matched_set: std::collections::HashSet<usize> =
-                            matched_indices.iter().copied().collect();
-                        let mut windows: Vec<(usize, usize)> = Vec::new();
-                        for &i in &matched_indices {
-                            let lo = i.saturating_sub(context_lines);
-                            let hi = (i + context_lines).min(lines.len().saturating_sub(1));
-                            if let Some(last) = windows.last_mut() {
-                                if lo <= last.1 + 1 {
-                                    last.1 = last.1.max(hi);
-                                    continue;
-                                }
-                            }
-                            windows.push((lo, hi));
-                        }
-                        for (w_idx, (lo, hi)) in windows.into_iter().enumerate() {
-                            if w_idx > 0 {
-                                out.push("--".into());
-                            }
-                            for (idx, line_text) in lines.iter().enumerate().take(hi + 1).skip(lo) {
-                                let sep = if matched_set.contains(&idx) { ':' } else { '-' };
-                                out.push(format!("{rel_p}{sep}{}{sep}{line_text}", idx + 1));
-                                if out.len() >= MAX_GREP_MATCHES {
-                                    out.push("… (truncated)".into());
-                                    return Ok(out.join("\n") + "\n");
-                                }
-                            }
-                        }
-                    }
-                }
+            if !replace_all && match_count > 1 {
+                return Err(format!(
+                    "old_string is ambiguous ({match_count} matches); provide more context or set replace_all: true"
+                ));
             }
-            Ok(if out.is_empty() {
-                "no matches\n".into()
+            let updated = if replace_all {
+                text.replace(&old, &new)
             } else {
-                out.join("\n") + "\n"
-            })
+                text.replacen(&old, &new, 1)
+            };
+            contained.write_bytes(updated.as_bytes())?;
+            let rel_stored = strip_prefix(ctx.workspace, &path);
+            ctx.pending_edits.push(crate::review_cmd::PendingEdit {
+                path: rel_stored.clone(),
+                old_content: text,
+                new_content: updated,
+            });
+            Ok(format!("edited {}\n", rel_stored))
         }
+        "apply_hunks" => {
+            let rel = arg_str(args, "path")?;
+            let hunks = args
+                .get("hunks")
+                .and_then(|v| v.as_array())
+                .ok_or_else(|| "missing arg hunks".to_string())?;
+            if hunks.is_empty() {
+                return Err("hunks array cannot be empty".into());
+            }
+            let path = resolve_in_workspace_for_write(ctx.workspace, &rel)?;
+            check_protected_write_path(ctx.workspace, &path)?;
+            check_allowed_write_path(ctx.workspace, &path, ctx.allowed_write_paths)?;
+            let contained = super::contained_fs::ContainedPath::open_write(ctx.workspace, &rel)?;
+            let orig = contained.read_existing_to_string()?;
+            let updated = super::tool_preview::plan_hunks(&orig, hunks)?;
+            contained.write_bytes(updated.as_bytes())?;
+            let rel_stored = strip_prefix(ctx.workspace, &path);
+            let old_lines = orig.lines().count();
+            let new_lines = updated.lines().count();
+            let added = new_lines.saturating_sub(old_lines).max(1);
+            let removed = old_lines.saturating_sub(new_lines);
+            ctx.pending_edits.push(crate::review_cmd::PendingEdit {
+                path: rel_stored.clone(),
+                old_content: orig,
+                new_content: updated,
+            });
+            Ok(format!(
+                "applied {} hunk(s) to {}\n[fileEditDiff: path={} -{} +{} lines]\n",
+                hunks.len(),
+                rel_stored,
+                rel_stored,
+                removed,
+                added
+            ))
+        }
+        "delete_file" => {
+            let rel = arg_str(args, "path")?;
+            let path = resolve_in_workspace_for_write(ctx.workspace, &rel)?;
+            check_protected_write_path(ctx.workspace, &path)?;
+            check_allowed_write_path(ctx.workspace, &path, ctx.allowed_write_paths)?;
+            let contained = super::contained_fs::ContainedPath::open_unlink(ctx.workspace, &rel)?;
+            let old_content = contained.read_existing_to_string().unwrap_or_default();
+            contained.unlink_file()?;
+            let rel_stored = strip_prefix(ctx.workspace, &path);
+            ctx.pending_edits.push(crate::review_cmd::PendingEdit {
+                path: rel_stored.clone(),
+                old_content,
+                new_content: String::new(),
+            });
+            Ok(format!("deleted {}\n", rel_stored))
+        }
+        _ => return Ok(None),
+    };
+    result.map(Some)
+}
+
+async fn exec_search_tool(
+    ctx: &ToolExecContext<'_>,
+    name: &str,
+    args: &Value,
+) -> Result<Option<String>, String> {
+    let result: Result<String, String> = match name {
+        "file_search" => exec_file_search(ctx, args),
+        "grep_search" => exec_grep_search(ctx, args),
         "codebase_search" => {
             let query = arg_str(args, "query")?;
             let top_k = args.get("topK").and_then(|v| v.as_u64()).unwrap_or(8) as usize;
-            let layers = load_search_policy_layers(workspace, session_rules)?;
-            crate::index_search::codebase_search_filtered(workspace, &query, top_k, false, |rel| {
-                let Ok(resolved) = resolve_in_workspace(workspace, rel) else {
+            let layers = load_search_policy_layers(ctx.workspace, ctx.session_rules)?;
+            crate::index_search::codebase_search_filtered(ctx.workspace, &query, top_k, false, |rel| {
+                let Ok(resolved) = resolve_in_workspace(ctx.workspace, rel) else {
                     return false;
                 };
                 entry_readable_under_policy(
                     &layers,
-                    workspace,
+                    ctx.workspace,
                     &resolved,
                     false,
-                    headless,
-                    auto_approve,
+                    ctx.headless,
+                    ctx.auto_approve,
                 )
             })
             .await
-        }
-        "repo_map" => {
-            let sub = arg_str(args, "path").unwrap_or_else(|_| ".".into());
-            let max_files = args
-                .get("max_files")
-                .and_then(|v| v.as_u64())
-                .map(|n| (n as usize).clamp(1, 1_000))
-                .unwrap_or(300);
-            let max_chars = args
-                .get("max_chars")
-                .and_then(|v| v.as_u64())
-                .map(|n| (n as usize).clamp(1_000, 32_000))
-                .unwrap_or(12_000);
-            build_repo_map(
-                workspace,
-                &sub,
-                max_files,
-                max_chars,
-                session_rules,
-                headless,
-                auto_approve,
-            )
         }
         "search_docs" => {
             let query = arg_str(args, "query")?.to_lowercase();
             let mut hits = Vec::new();
             for rel in ["docs", ".champ/rules", ".champ/skills", "ARCHITECTURE.md"] {
-                let Ok(root) = resolve_in_workspace(workspace, rel) else {
+                let Ok(root) = resolve_in_workspace(ctx.workspace, rel) else {
                     continue;
                 };
                 if root.is_file() {
-                    let parent = root.parent().unwrap_or(workspace).to_path_buf();
+                    let parent = root.parent().unwrap_or(ctx.workspace).to_path_buf();
                     let name = root
                         .file_name()
                         .unwrap_or_default()
                         .to_string_lossy()
                         .into_owned();
-                    grep_name_under(&parent, &name, &query, workspace, &mut hits)?;
+                    grep_name_under(&parent, &name, &query, ctx.workspace, &mut hits)?;
                 } else {
-                    grep_tree(&root, &query, workspace, &mut hits)?;
+                    grep_tree(&root, &query, ctx.workspace, &mut hits)?;
                 }
             }
             Ok(if hits.is_empty() {
@@ -2163,9 +2296,244 @@ pub(super) async fn execute_inner_with_context(
                 hits.join("\n") + "\n"
             })
         }
-        "architecture_overview" => {
-            build_architecture_overview(workspace, session_rules, headless, auto_approve)
+        _ => return Ok(None),
+    };
+    result.map(Some)
+}
+
+fn exec_file_search(ctx: &ToolExecContext<'_>, args: &Value) -> Result<String, String> {
+    let pattern = arg_str(args, "pattern")?;
+    let sub = arg_str(args, "path").unwrap_or_else(|_| ".".into());
+    let limit = args
+        .get("limit")
+        .and_then(|v| v.as_u64())
+        .map(|n| (n as usize).clamp(1, MAX_FILE_SEARCH))
+        .unwrap_or(MAX_FILE_SEARCH);
+    let root = resolve_in_workspace(ctx.workspace, &sub)?;
+    let layers = load_search_policy_layers(ctx.workspace, ctx.session_rules)?;
+    // Fast path: stream file list from ripgrep (`rg --files --null`) when available.
+    if let Some(rg_out) = try_ripgrep_file_search(
+        ctx.workspace,
+        &root,
+        &pattern,
+        limit,
+        &layers,
+        ctx.headless,
+        ctx.auto_approve,
+    ) {
+        return Ok(rg_out);
+    }
+    let glob_re = glob_to_regex(&pattern)?;
+    let mut matches = Vec::new();
+    for entry in WalkDir::new(&root)
+        .into_iter()
+        .filter_entry(|e| {
+            !should_skip_dir(e.path(), &root)
+                && (!e.file_type().is_dir()
+                    || e.path() == root.as_path()
+                    || entry_readable_under_policy(
+                        &layers,
+                        ctx.workspace,
+                        e.path(),
+                        true,
+                        ctx.headless,
+                        ctx.auto_approve,
+                    ))
+        })
+        .filter_map(|e| e.ok())
+    {
+        if !entry.file_type().is_file() {
+            continue;
         }
+        if !entry_readable_under_policy(
+            &layers,
+            ctx.workspace,
+            entry.path(),
+            false,
+            ctx.headless,
+            ctx.auto_approve,
+        ) {
+            continue;
+        }
+        let rel_p = strip_prefix(ctx.workspace, entry.path()).replace('\\', "/");
+        let fname = entry
+            .path()
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("");
+        if is_ignored_artifact_file_name(fname) {
+            continue;
+        }
+        if glob_re.is_match(&rel_p) || glob_re.is_match(fname) {
+            matches.push(rel_p);
+            if matches.len() >= limit {
+                matches.push("… (truncated)".into());
+                break;
+            }
+        }
+    }
+    Ok(if matches.is_empty() {
+        "no files matched\n".into()
+    } else {
+        matches.join("\n") + "\n"
+    })
+}
+
+fn exec_grep_search(ctx: &ToolExecContext<'_>, args: &Value) -> Result<String, String> {
+    let pattern = arg_str(args, "pattern")?;
+    let sub = arg_str(args, "path").unwrap_or_else(|_| ".".into());
+    let root = resolve_in_workspace(ctx.workspace, &sub)?;
+    let layers = load_search_policy_layers(ctx.workspace, ctx.session_rules)?;
+    let case_insensitive = args
+        .get("case_insensitive")
+        .and_then(|v| v.as_bool())
+        .or_else(|| {
+            args.get("caseSensitive")
+                .and_then(|v| v.as_bool())
+                .map(|cs| !cs)
+        })
+        .unwrap_or(false);
+    let context_lines = args
+        .get("context_lines")
+        .or_else(|| args.get("contextLines"))
+        .and_then(|v| v.as_u64())
+        .unwrap_or(0)
+        .min(5) as usize;
+    let glob_re = args
+        .get("glob")
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.trim().is_empty())
+        .map(glob_to_regex)
+        .transpose()?;
+    let re = RegexBuilder::new(&pattern)
+        .case_insensitive(case_insensitive)
+        .build()
+        .map_err(|e| format!("bad regex: {e}"))?;
+    // Fast path: use ripgrep (`rg`) when available, filtering every match through path policy.
+    if let Some(rg_out) = try_ripgrep_search(
+        ctx.workspace,
+        &root,
+        &pattern,
+        case_insensitive,
+        context_lines,
+        args.get("glob").and_then(|v| v.as_str()),
+        &layers,
+        ctx.headless,
+        ctx.auto_approve,
+    ) {
+        return Ok(rg_out);
+    }
+    let mut out = Vec::new();
+    for entry in WalkDir::new(&root)
+        .into_iter()
+        .filter_entry(|e| {
+            !should_skip_dir(e.path(), &root)
+                && (!e.file_type().is_dir()
+                    || e.path() == root.as_path()
+                    || entry_readable_under_policy(
+                        &layers,
+                        ctx.workspace,
+                        e.path(),
+                        true,
+                        ctx.headless,
+                        ctx.auto_approve,
+                    ))
+        })
+        .filter_map(|e| e.ok())
+    {
+        if !entry.file_type().is_file() {
+            continue;
+        }
+        let p = entry.path();
+        if is_binary_name(p)
+            || p.file_name()
+                .and_then(|s| s.to_str())
+                .is_some_and(is_ignored_artifact_file_name)
+        {
+            continue;
+        }
+        if !entry_readable_under_policy(
+            &layers,
+            ctx.workspace,
+            p,
+            false,
+            ctx.headless,
+            ctx.auto_approve,
+        ) {
+            continue;
+        }
+        let rel_p = strip_prefix(ctx.workspace, p).replace('\\', "/");
+        if let Some(ref gre) = glob_re {
+            let fname = p.file_name().and_then(|s| s.to_str()).unwrap_or("");
+            if !gre.is_match(&rel_p) && !gre.is_match(fname) {
+                continue;
+            }
+        }
+        let Ok(text) = fs::read_to_string(p) else {
+            continue;
+        };
+        let lines: Vec<&str> = text.lines().collect();
+        if context_lines == 0 {
+            for (i, line) in lines.iter().enumerate() {
+                if re.is_match(line) {
+                    out.push(format!("{rel_p}:{}:{}", i + 1, line));
+                    if out.len() >= MAX_GREP_MATCHES {
+                        out.push("… (truncated)".into());
+                        return Ok(out.join("\n") + "\n");
+                    }
+                }
+            }
+        } else {
+            let mut matched_indices = Vec::new();
+            for (i, line) in lines.iter().enumerate() {
+                if re.is_match(line) {
+                    matched_indices.push(i);
+                }
+            }
+            if !matched_indices.is_empty() {
+                let matched_set: std::collections::HashSet<usize> =
+                    matched_indices.iter().copied().collect();
+                let mut windows: Vec<(usize, usize)> = Vec::new();
+                for &i in &matched_indices {
+                    let lo = i.saturating_sub(context_lines);
+                    let hi = (i + context_lines).min(lines.len().saturating_sub(1));
+                    if let Some(last) = windows.last_mut() {
+                        if lo <= last.1 + 1 {
+                            last.1 = last.1.max(hi);
+                            continue;
+                        }
+                    }
+                    windows.push((lo, hi));
+                }
+                for (w_idx, (lo, hi)) in windows.into_iter().enumerate() {
+                    if w_idx > 0 {
+                        out.push("--".into());
+                    }
+                    for (idx, line_text) in lines.iter().enumerate().take(hi + 1).skip(lo) {
+                        let sep = if matched_set.contains(&idx) { ':' } else { '-' };
+                        out.push(format!("{rel_p}{sep}{}{sep}{line_text}", idx + 1));
+                        if out.len() >= MAX_GREP_MATCHES {
+                            out.push("… (truncated)".into());
+                            return Ok(out.join("\n") + "\n");
+                        }
+                    }
+                }
+            }
+        }
+    }
+    Ok(if out.is_empty() {
+        "no matches\n".into()
+    } else {
+        out.join("\n") + "\n"
+    })
+}
+
+async fn exec_integration_tool(
+    ctx: &ToolExecContext<'_>,
+    name: &str,
+    args: &Value,
+) -> Result<Option<String>, String> {
+    let result: Result<String, String> = match name {
         "jira_search" => {
             let jql = arg_str(args, "jql")?;
             let max = args
@@ -2198,7 +2566,7 @@ pub(super) async fn execute_inner_with_context(
                 .get("min_severity")
                 .and_then(|v| v.as_str())
                 .unwrap_or("LOW");
-            let contained = super::contained_fs::ContainedPath::open_read(workspace, &rel)?;
+            let contained = super::contained_fs::ContainedPath::open_read(ctx.workspace, &rel)?;
             let raw = contained.read_to_string()?;
             summarize_trivy_json(&raw, min_sev)
         }
@@ -2264,6 +2632,17 @@ pub(super) async fn execute_inner_with_context(
             let body = arg_str(args, "body")?;
             jira_add_comment(&issue_key, &body).await
         }
+        _ => return Ok(None),
+    };
+    result.map(Some)
+}
+
+async fn exec_runtime_tool(
+    ctx: &ToolExecContext<'_>,
+    name: &str,
+    args: &Value,
+) -> Result<Option<String>, String> {
+    let result: Result<String, String> = match name {
         "save_note" => {
             let key = arg_str(args, "key")?;
             let content = arg_str(args, "content")?;
@@ -2276,106 +2655,11 @@ pub(super) async fn execute_inner_with_context(
                         .collect()
                 })
                 .unwrap_or_default();
-            save_note(workspace, &key, &content, &tags)
+            save_note(ctx.workspace, &key, &content, &tags)
         }
         "recall_note" => {
             let query = args.get("query").and_then(|v| v.as_str()).unwrap_or("");
-            recall_note(workspace, query)
-        }
-        "write_file" => {
-            let rel = arg_str(args, "path")?;
-            let content = arg_str(args, "content")?;
-            let path = resolve_in_workspace_for_write(workspace, &rel)?;
-            check_protected_write_path(workspace, &path)?;
-            check_allowed_write_path(workspace, &path, allowed_write_paths)?;
-            let contained = super::contained_fs::ContainedPath::open_write(workspace, &rel)?;
-            let old_content = match contained.read_existing_to_string() {
-                Ok(text) => text,
-                Err(error) if error.contains("No such file or directory") => String::new(),
-                Err(error) => return Err(error),
-            };
-            contained.write_bytes(content.as_bytes())?;
-            let rel_stored = strip_prefix(workspace, &path);
-            pending_edits.push(crate::review_cmd::PendingEdit {
-                path: rel_stored.clone(),
-                old_content,
-                new_content: content,
-            });
-            Ok(format!("wrote {}\n", rel_stored))
-        }
-        "edit_file" => {
-            let rel = arg_str(args, "path")?;
-            let old = arg_str(args, "old_string")?;
-            if old.is_empty() {
-                return Err("old_string cannot be empty".into());
-            }
-            let new = arg_str(args, "new_string")?;
-            let replace_all = args
-                .get("replace_all")
-                .and_then(|v| v.as_bool())
-                .unwrap_or(false);
-            let path = resolve_in_workspace_for_write(workspace, &rel)?;
-            check_protected_write_path(workspace, &path)?;
-            check_allowed_write_path(workspace, &path, allowed_write_paths)?;
-            let contained = super::contained_fs::ContainedPath::open_write(workspace, &rel)?;
-            let text = contained.read_existing_to_string()?;
-            let match_count = text.matches(&old).count();
-            if match_count == 0 {
-                return Err("old_string not found".into());
-            }
-            if !replace_all && match_count > 1 {
-                return Err(format!(
-                    "old_string is ambiguous ({match_count} matches); provide more context or set replace_all: true"
-                ));
-            }
-            let updated = if replace_all {
-                text.replace(&old, &new)
-            } else {
-                text.replacen(&old, &new, 1)
-            };
-            contained.write_bytes(updated.as_bytes())?;
-            let rel_stored = strip_prefix(workspace, &path);
-            pending_edits.push(crate::review_cmd::PendingEdit {
-                path: rel_stored.clone(),
-                old_content: text,
-                new_content: updated,
-            });
-            Ok(format!("edited {}\n", rel_stored))
-        }
-        "apply_hunks" => {
-            let rel = arg_str(args, "path")?;
-            let hunks = args
-                .get("hunks")
-                .and_then(|v| v.as_array())
-                .ok_or_else(|| "missing arg hunks".to_string())?;
-            if hunks.is_empty() {
-                return Err("hunks array cannot be empty".into());
-            }
-            let path = resolve_in_workspace_for_write(workspace, &rel)?;
-            check_protected_write_path(workspace, &path)?;
-            check_allowed_write_path(workspace, &path, allowed_write_paths)?;
-            let contained = super::contained_fs::ContainedPath::open_write(workspace, &rel)?;
-            let orig = contained.read_existing_to_string()?;
-            let updated = super::tool_preview::plan_hunks(&orig, hunks)?;
-            contained.write_bytes(updated.as_bytes())?;
-            let rel_stored = strip_prefix(workspace, &path);
-            let old_lines = orig.lines().count();
-            let new_lines = updated.lines().count();
-            let added = new_lines.saturating_sub(old_lines).max(1);
-            let removed = old_lines.saturating_sub(new_lines);
-            pending_edits.push(crate::review_cmd::PendingEdit {
-                path: rel_stored.clone(),
-                old_content: orig,
-                new_content: updated,
-            });
-            Ok(format!(
-                "applied {} hunk(s) to {}\n[fileEditDiff: path={} -{} +{} lines]\n",
-                hunks.len(),
-                rel_stored,
-                rel_stored,
-                removed,
-                added
-            ))
+            recall_note(ctx.workspace, query)
         }
         "todo_write" => {
             let items = parse_todo_items(args)?;
@@ -2404,7 +2688,7 @@ pub(super) async fn execute_inner_with_context(
                 })
                 .unwrap_or_default();
             Ok(format!(
-                "[ask_user: headless fallback] Interactive prompt unavailable for \"{question}\"{}. Proceed using repository conventions and state assumptions clearly.\n",
+                "[ask_user: ctx.headless fallback] Interactive prompt unavailable for \"{question}\"{}. Proceed using repository conventions and state assumptions clearly.\n",
                 if options.is_empty() {
                     String::new()
                 } else {
@@ -2412,98 +2696,18 @@ pub(super) async fn execute_inner_with_context(
                 }
             ))
         }
-        "fetch_rules" => {
-            let name_filter = args
-                .get("name")
-                .and_then(|v| v.as_str())
-                .map(|s| s.to_ascii_lowercase());
-            let query_filter = args
-                .get("query")
-                .and_then(|v| v.as_str())
-                .map(|s| s.to_ascii_lowercase());
-            let mut candidates: Vec<(String, PathBuf)> = vec![
-                ("AGENTS.md".into(), workspace.join("AGENTS.md")),
-                ("CLAUDE.md".into(), workspace.join("CLAUDE.md")),
-                (".cursorrules".into(), workspace.join(".cursorrules")),
-            ];
-            let rules_dir = workspace.join(".champ").join("rules");
-            if let Ok(entries) = fs::read_dir(&rules_dir) {
-                let mut rule_paths: Vec<PathBuf> = entries
-                    .filter_map(|e| e.ok().map(|x| x.path()))
-                    .filter(|p| p.extension().and_then(|s| s.to_str()) == Some("md"))
-                    .collect();
-                rule_paths.sort();
-                for p in rule_paths {
-                    let label = format!(
-                        ".champ/rules/{}",
-                        p.file_name().and_then(|s| s.to_str()).unwrap_or("rule.md")
-                    );
-                    candidates.push((label, p));
-                }
-            }
-            let mut sections = Vec::new();
-            for (label, path) in candidates {
-                if fs::symlink_metadata(&path).is_ok_and(|m| m.file_type().is_symlink()) {
-                    continue;
-                }
-                let Ok(canon) = resolve_in_workspace(workspace, &path.to_string_lossy()) else {
-                    continue;
-                };
-                let Ok(text) = fs::read_to_string(&canon) else {
-                    continue;
-                };
-                if text.trim().is_empty() {
-                    continue;
-                }
-                if let Some(ref nf) = name_filter {
-                    if !label.to_ascii_lowercase().contains(nf) {
-                        continue;
-                    }
-                }
-                if let Some(ref qf) = query_filter {
-                    if !label.to_ascii_lowercase().contains(qf)
-                        && !text.to_ascii_lowercase().contains(qf)
-                    {
-                        continue;
-                    }
-                }
-                let capped: String = text.trim().chars().take(4_000).collect();
-                sections.push(format!("=== {label} ===\n{capped}"));
-            }
-            Ok(if sections.is_empty() {
-                "no matching rules found\n".into()
-            } else {
-                sections.join("\n\n") + "\n"
-            })
-        }
-        "delete_file" => {
-            let rel = arg_str(args, "path")?;
-            let path = resolve_in_workspace_for_write(workspace, &rel)?;
-            check_protected_write_path(workspace, &path)?;
-            check_allowed_write_path(workspace, &path, allowed_write_paths)?;
-            let contained = super::contained_fs::ContainedPath::open_unlink(workspace, &rel)?;
-            let old_content = contained.read_existing_to_string().unwrap_or_default();
-            contained.unlink_file()?;
-            let rel_stored = strip_prefix(workspace, &path);
-            pending_edits.push(crate::review_cmd::PendingEdit {
-                path: rel_stored.clone(),
-                old_content,
-                new_content: String::new(),
-            });
-            Ok(format!("deleted {}\n", rel_stored))
-        }
-        "git_status" => run_git_args(workspace, &["status", "--short"]).await,
+        "git_status" => run_git_args(ctx.workspace, &["status", "--short"]).await,
         "git_diff" => {
             let rel = arg_str(args, "path").unwrap_or_else(|_| ".".into());
-            let path = resolve_in_workspace(workspace, &rel)?;
-            let rel_path = strip_prefix(workspace, &path);
+            let path = resolve_in_workspace(ctx.workspace, &rel)?;
+            let rel_path = strip_prefix(ctx.workspace, &path);
             let target_arg = if rel_path.is_empty() {
                 "."
             } else {
                 rel_path.as_str()
             };
-            let stat = run_git_args(workspace, &["diff", "--stat"]).await?;
-            let diff = run_git_args(workspace, &["diff", "--", target_arg]).await?;
+            let stat = run_git_args(ctx.workspace, &["diff", "--stat"]).await?;
+            let diff = run_git_args(ctx.workspace, &["diff", "--", target_arg]).await?;
             let mut combined =
                 format!("=== diff --stat ===\n{stat}=== diff {rel_path} ===\n{diff}");
             if combined.len() > MAX_GIT_DIFF {
@@ -2518,10 +2722,10 @@ pub(super) async fn execute_inner_with_context(
                 .unwrap_or(20)
                 .min(500);
             let n_str = n.to_string();
-            run_git_args(workspace, &["log", "--oneline", "-n", &n_str]).await
+            run_git_args(ctx.workspace, &["log", "--oneline", "-n", &n_str]).await
         }
         "run_terminal_cmd" => {
-            let _ = auto_approve;
+            let _ = ctx.auto_approve;
             let command = arg_str(args, "command")?;
             let SandboxCheck { allowed, reason } = check_command(&command);
             if !allowed {
@@ -2532,18 +2736,18 @@ pub(super) async fn execute_inner_with_context(
                 .and_then(|v| v.as_bool())
                 .unwrap_or(false);
             if background {
-                let snap = JobManager::global().start(workspace, &command).await?;
-                return Ok(format!(
+                let snap = JobManager::global().start(ctx.workspace, &command).await?;
+                return Ok(Some(format!(
                     "Started background job {} (pid={:?}): {}\nUse read_terminal_job or kill_terminal_job with jobId=\"{}\".\n",
                     snap.id, snap.pid, snap.command, snap.id
-                ));
+                )));
             }
-            run_shell(workspace, &command).await
+            run_shell(ctx.workspace, &command).await
         }
         "list_terminal_jobs" => {
-            let jobs = JobManager::global().list(Some(workspace));
+            let jobs = JobManager::global().list(Some(ctx.workspace));
             if jobs.is_empty() {
-                return Ok("No background terminal jobs.\n".into());
+                return Ok(Some("No background terminal jobs.\n".into()));
             }
             let lines: Vec<String> = jobs
                 .iter()
@@ -2567,7 +2771,7 @@ pub(super) async fn execute_inner_with_context(
                 .and_then(|v| v.as_u64())
                 .map(|n| n as usize);
             let (snap, out) = JobManager::global().read_in_workspace(
-                workspace,
+                ctx.workspace,
                 &job_id,
                 tail_lines,
                 offset_bytes,
@@ -2587,11 +2791,12 @@ pub(super) async fn execute_inner_with_context(
         }
         "kill_terminal_job" => {
             let job_id = arg_str(args, "jobId")?;
-            let snap = JobManager::global().kill_in_workspace(workspace, &job_id)?;
+            let snap = JobManager::global().kill_in_workspace(ctx.workspace, &job_id)?;
             Ok(format!("Job {} [{}]\n", snap.id, snap.status))
         }
-        other => Err(format!("unknown tool: {other}")),
-    }
+        _ => return Ok(None),
+    };
+    result.map(Some)
 }
 
 /// Central directory exclusion list shared by file_search, grep_search,
@@ -3700,6 +3905,76 @@ mod tests {
         .unwrap();
         assert!(out.contains("src/ok.rs"));
         assert!(!out.contains("secrets/hidden.rs"));
+        let _ = fs::remove_dir_all(&ws);
+    }
+
+    #[tokio::test]
+    async fn read_files_preserves_input_order_across_concurrent_batch() {
+        let ws = std::env::temp_dir().join(format!("champ-read-files-order-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&ws);
+        fs::create_dir_all(&ws).unwrap();
+        let names: Vec<String> = (0..12).map(|i| format!("file_{i:02}.txt")).collect();
+        for (i, name) in names.iter().enumerate() {
+            fs::write(ws.join(name), format!("line-{i}\n")).unwrap();
+        }
+        let ordered: Vec<String> = names.iter().rev().cloned().collect();
+        let mut pending = Vec::new();
+        let out = execute_with_session_rules(
+            &ws,
+            "read_files",
+            &json!({ "paths": ordered }),
+            true,
+            true,
+            &[],
+            None,
+            &mut pending,
+            None,
+        )
+        .await
+        .unwrap();
+        let mut last_pos = 0usize;
+        for name in &ordered {
+            let header = format!("=== {name} ===");
+            let pos = out
+                .find(&header)
+                .unwrap_or_else(|| panic!("missing header {header} in:\n{out}"));
+            assert!(
+                pos >= last_pos,
+                "expected {name} after byte offset {last_pos}, got {pos}"
+            );
+            last_pos = pos + header.len();
+        }
+        let _ = fs::remove_dir_all(&ws);
+    }
+
+    #[test]
+    fn try_ripgrep_search_respects_max_grep_matches_cap() {
+        let ws = std::env::temp_dir().join(format!("champ-rg-cap-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&ws);
+        fs::create_dir_all(&ws).unwrap();
+        for i in 0..5 {
+            let body = "NEEDLE_CAP_TOKEN\n".repeat(30);
+            fs::write(ws.join(format!("f{i}.txt")), body).unwrap();
+        }
+        let layers = crate::policy_cmd::PolicyLayers::default();
+        let Some(out) = try_ripgrep_search(
+            &ws,
+            &ws,
+            "NEEDLE_CAP_TOKEN",
+            false,
+            0,
+            None,
+            &layers,
+            true,
+            true,
+        ) else {
+            // `rg` not installed in environment; skip cleanly.
+            let _ = fs::remove_dir_all(&ws);
+            return;
+        };
+        let lines: Vec<&str> = out.lines().collect();
+        assert_eq!(lines.last().copied(), Some("… (truncated)"));
+        assert_eq!(lines.len(), MAX_GREP_MATCHES + 1);
         let _ = fs::remove_dir_all(&ws);
     }
 }
