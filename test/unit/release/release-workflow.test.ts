@@ -36,12 +36,10 @@ describe("release automation", () => {
   });
 
   it("skips publishing only when a non-draft release has every required asset", () => {
-    expect(workflow).toContain(
-      "name: Skip if this release is already published",
-    );
+    expect(workflow).toContain("name: Check if release already published");
     expect(workflow).toContain("gh release view");
     expect(workflow).toContain("isDraft,assets");
-    expect(workflow).toContain("steps.publish_skip.outputs.skip != 'true'");
+    expect(workflow).toContain("needs.check-published.outputs.skip != 'true'");
   });
 
   it("merges the version commit through an auto-merge PR with isolated concurrency groups", () => {
@@ -170,11 +168,11 @@ describe("release automation", () => {
   });
 
   it("checks Rust target tarballs, checksums, and signatures before skipping publish (#438)", () => {
-    const skipStart = workflow.indexOf(
-      "name: Skip if this release is already published",
+    const checkStart = workflow.indexOf(
+      "name: Check existing GitHub release assets",
     );
-    const downloadStart = workflow.indexOf("name: Download Rust CLI artifacts");
-    const skipSection = workflow.slice(skipStart, downloadStart);
+    const rustStart = workflow.indexOf("\n  rust-binaries:");
+    const skipSection = workflow.slice(checkStart, rustStart);
     for (const triple of [
       "x86_64-unknown-linux-gnu",
       "aarch64-apple-darwin",
