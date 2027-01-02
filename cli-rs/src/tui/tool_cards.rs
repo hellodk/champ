@@ -231,6 +231,172 @@ impl ToolRecord {
             duration_label,
         }
     }
+
+    /// Format duration compactly like the mockup (`184ms` under 1s, `4.2s` at >= 1s).
+    pub fn compact_duration_label(&self) -> Option<String> {
+        self.duration.map(format_compact_duration)
+    }
+
+    /// Extract exit code from shell/test output when present (or infer 0 on success).
+    pub fn exit_code(&self) -> Option<i32> {
+        extract_exit_code(&self.output_tail).or(match self.status {
+            ToolCardStatus::Succeeded => Some(0),
+            ToolCardStatus::Failed => Some(1),
+            _ => None,
+        })
+    }
+
+    /// Extract bounded redacted lines suitable for an inline shell/test card preview.
+    pub fn inline_output_preview(&self, max_lines: usize) -> Vec<String> {
+        if max_lines == 0 {
+            return Vec::new();
+        }
+        let safe = redact_bounded(&self.output_tail);
+        let filtered: Vec<String> = safe
+            .lines()
+            .filter(|line| !is_untrusted_boundary_line(line))
+            .map(|line| line.trim_end().to_string())
+            .filter(|line| {
+                let lower = line.trim().to_ascii_lowercase();
+                !lower.is_empty()
+                    && !lower.starts_with("exit code:")
+                    && !lower.starts_with("exit status:")
+            })
+            .collect();
+        if filtered.len() <= max_lines {
+            return filtered;
+        }
+        let head = max_lines / 2;
+        let tail = max_lines.saturating_sub(head);
+        let mut out = Vec::with_capacity(max_lines);
+        out.extend_from_slice(&filtered[..head]);
+        out.extend_from_slice(&filtered[filtered.len() - tail..]);
+        out
+    }
+
+    /// Extract inline diff lines and (+added, -deleted) counts for file edit/write cards.
+    /// Prefers unified diff lines in `output_tail`, falling back to `old_string`/`new_string`
+    /// fields in `args_summary` JSON when available.
+    pub fn inline_diff_preview(&self, max_lines: usize) -> Option<(usize, usize, Vec<String>)> {
+        if max_lines == 0 {
+            return None;
+        }
+        let safe_out = redact_bounded(&self.output_tail);
+        let mut added = 0usize;
+        let mut deleted = 0usize;
+        let mut diff_lines: Vec<String> = Vec::new();
+        let mut saw_diff_marker = false;
+        for line in safe_out.lines() {
+            if line.starts_with("+++") || line.starts_with("---") || line.starts_with("@@ ") {
+                saw_diff_marker = true;
+                continue;
+            }
+            if line.starts_with('+') {
+                saw_diff_marker = true;
+                added += 1;
+                if diff_lines.len() < max_lines {
+                    diff_lines.push(line.to_string());
+                }
+            } else if line.starts_with('-') {
+                saw_diff_marker = true;
+                deleted += 1;
+                if diff_lines.len() < max_lines {
+                    diff_lines.push(line.to_string());
+                }
+            } else if saw_diff_marker && line.starts_with(' ') && diff_lines.len() < max_lines {
+                diff_lines.push(line.to_string());
+            }
+        }
+        if added > 0 || deleted > 0 {
+            return Some((added, deleted, diff_lines));
+        }
+
+        // Fallback: synthesize diff preview from edit_file / write_file JSON arguments.
+        let v: serde_json::Value = serde_json::from_str(&self.args_summary).ok()?;
+        let old_str = v
+            .get("old_string")
+            .or_else(|| v.get("oldText"))
+            .or_else(|| v.get("old_str"))
+            .and_then(|x| x.as_str());
+        let new_str = v
+            .get("new_string")
+            .or_else(|| v.get("newText"))
+            .or_else(|| v.get("new_str"))
+            .or_else(|| v.get("content"))
+            .and_then(|x| x.as_str());
+
+        let old_lines: Vec<String> = old_str
+            .map(|s| {
+                crate::security::scrub_secrets_unbounded(s)
+                    .lines()
+                    .map(str::to_string)
+                    .collect()
+            })
+            .unwrap_or_default();
+        let new_lines: Vec<String> = new_str
+            .map(|s| {
+                crate::security::scrub_secrets_unbounded(s)
+                    .lines()
+                    .map(str::to_string)
+                    .collect()
+            })
+            .unwrap_or_default();
+
+        if old_lines.is_empty() && new_lines.is_empty() {
+            return None;
+        }
+
+        let mut common_prefix = 0usize;
+        while common_prefix < old_lines.len()
+            && common_prefix < new_lines.len()
+            && old_lines[common_prefix] == new_lines[common_prefix]
+        {
+            common_prefix += 1;
+        }
+        let mut old_end = old_lines.len();
+        let mut new_end = new_lines.len();
+        while old_end > common_prefix
+            && new_end > common_prefix
+            && old_lines[old_end - 1] == new_lines[new_end - 1]
+        {
+            old_end -= 1;
+            new_end -= 1;
+        }
+
+        let del_slice = &old_lines[common_prefix..old_end];
+        let add_slice = &new_lines[common_prefix..new_end];
+        deleted = del_slice.len();
+        added = add_slice.len();
+
+        let mut preview = Vec::new();
+        for line in del_slice.iter().take(max_lines / 2 + 1) {
+            preview.push(format!("- {line}"));
+        }
+        for line in add_slice
+            .iter()
+            .take(max_lines.saturating_sub(preview.len()))
+        {
+            preview.push(format!("+ {line}"));
+        }
+        if preview.len() < max_lines && new_end < new_lines.len() {
+            for line in new_lines[new_end..]
+                .iter()
+                .take(max_lines.saturating_sub(preview.len()).min(2))
+            {
+                preview.push(format!("  {line}"));
+            }
+        }
+        Some((added, deleted, preview))
+    }
+}
+
+pub fn format_compact_duration(d: Duration) -> String {
+    let ms = d.as_millis();
+    if ms < 1_000 {
+        format!("{ms}ms")
+    } else {
+        format!("{:.1}s", d.as_secs_f32())
+    }
 }
 
 struct BoundedText {
@@ -797,5 +963,29 @@ mod tests {
         assert!(!one_line.contains("[untrusted web content"));
         assert!(one_line.contains("api.open-meteo.com"));
         assert!(one_line.contains("temperature"));
+    }
+
+    #[test]
+    fn inline_diff_and_shell_previews_parse_args_and_durations() {
+        let mut edit = ToolRecord::start(
+            24,
+            "edit_file",
+            r#"{"path":"src/mod.rs","old_string":"let a = 1;\nlet b = 2;","new_string":"let a = 1;\nlet b = 3;\nlet c = 4;"}"#,
+        );
+        edit.finish(true, "Edited src/mod.rs");
+        let (added, deleted, lines) = edit.inline_diff_preview(8).expect("diff preview");
+        assert_eq!(added, 2);
+        assert_eq!(deleted, 1);
+        assert!(lines.iter().any(|l| l.starts_with("- let b = 2;")));
+        assert!(lines.iter().any(|l| l.starts_with("+ let b = 3;")));
+
+        let mut shell = ToolRecord::start(25, "run_terminal_cmd", r#"{"command":"cargo test"}"#);
+        shell.finish(true, "test demo ... ok (0.01s)\nexit code: 0");
+        assert_eq!(shell.exit_code(), Some(0));
+        let preview = shell.inline_output_preview(4);
+        assert!(preview.iter().any(|l| l.contains("test demo ... ok")));
+
+        assert_eq!(format_compact_duration(Duration::from_millis(184)), "184ms");
+        assert_eq!(format_compact_duration(Duration::from_millis(4200)), "4.2s");
     }
 }

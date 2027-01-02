@@ -120,31 +120,52 @@ fn v8_layout_no_champ_header_two_card_bgs_and_composer_top() {
     let text = buffer_text(&term);
     let first_line = text.lines().next().unwrap_or("");
 
-    // Row 0 has no CHAMP header box and no [1]Chat..[5] nav bar; transcript starts at row 0.
-    assert!(!text.contains(" CHAMP "));
+    // Row 0 displays the compact header bar (`champ · workspace · branch`),
+    // and never the legacy [1]Chat..[5] nav bar or F2 tabs.
     assert!(!text.contains("[1]Chat"));
     assert!(!text.contains("F2 "));
-    assert!(first_line.contains("hello world"));
+    assert!(first_line.contains("champ"));
+    assert!(first_line.contains("main"));
+    // Model sits in the bottom composer status bar; mode & index live in the right panel.
+    assert!(text.contains("ollama/qwen3-coder:30b"));
+    assert!(text.contains("SUPERVISED"));
+    assert!(!text.contains("/theme to switch palette"));
 
-    // No You:/Champ:/Tool: prefixes
+    // Transcript cards render cleanly without You:/Champ:/Tool: prefixes
+    assert!(text.contains("hello world"));
+    assert!(text.contains("response body"));
     assert!(!text.contains("You:"));
     assert!(!text.contains("Champ:"));
     assert!(!text.contains("Tool:"));
 
-    // Composer-top displays workspace (branch) | provider/model and health | mode
     // When the split Context Rail is visible, context usage is shown once in CONTEXT WINDOW.
-    assert!(text.contains("main"));
-    assert!(text.contains("ollama/qwen3-coder:30b"));
-    assert!(text.contains("supervised"));
     assert!(text.contains("CONTEXT WINDOW"));
+    assert!(text.contains("SESSION TELEMETRY"));
+    assert!(text.contains("ACTIVE SEMANTIC COLORS"));
     assert!(!text.contains("ctx "));
 
-    // Verify strictly 2 card backgrounds on transcript cells
+    // Verify user and assistant card backgrounds on their content rows
     let buf = term.backend().buffer();
-    assert_eq!(buf[(2, 0)].bg, TuiTheme::Light.user_card_bg());
-    assert_eq!(buf[(2, 2)].bg, TuiTheme::Light.llm_card_bg());
+    let user_row = (0..36)
+        .find(|&y| {
+            (0..120)
+                .map(|x| buf[(x, y)].symbol())
+                .collect::<String>()
+                .contains("hello world")
+        })
+        .expect("user card row");
+    let asst_row = (0..36)
+        .find(|&y| {
+            (0..120)
+                .map(|x| buf[(x, y)].symbol())
+                .collect::<String>()
+                .contains("response body")
+        })
+        .expect("assistant card row");
+    assert_eq!(buf[(3, user_row)].bg, TuiTheme::Light.user_card_bg());
+    assert_eq!(buf[(3, asst_row)].bg, TuiTheme::Light.llm_card_bg());
 
-    // When the split rail is hidden, composer-top surfaces compact `ctx ` usage.
+    // When the split rail is hidden, composer status strip surfaces compact `ctx ` usage.
     st.rail_pinned_override = Some(false);
     term.draw(|f| draw_ui(f, &mut st)).unwrap();
     let hidden_rail_text = buffer_text(&term);
