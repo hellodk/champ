@@ -304,7 +304,9 @@ pub fn discover_sessions_bounded(
         }
 
         let metadata = match fs::symlink_metadata(&path) {
-            Ok(metadata) if metadata.file_type().is_file() && !metadata.file_type().is_symlink() => {
+            Ok(metadata)
+                if metadata.file_type().is_file() && !metadata.file_type().is_symlink() =>
+            {
                 metadata
             }
             _ => {
@@ -467,6 +469,18 @@ pub struct SessionReplay {
 /// `resumedHistory()` (checkpoint bounding + optional summary/elided context).
 pub fn load_session_replay(workspace: &Path, session_id: &str) -> Result<SessionReplay, String> {
     let Some(path) = resolve_session_path(workspace, session_id)? else {
+        // Fallback to live SQLite session store (e.g. sessions forked via `/fork` or `session-db`).
+        if let Ok(store) = crate::storage::open_workspace_store(workspace) {
+            use crate::storage::SessionStore as _;
+            if let Ok(Some(_)) = store.get_session(session_id) {
+                if let Ok(messages) = store.load_messages(session_id, None) {
+                    return Ok(SessionReplay {
+                        messages,
+                        resume_system: None,
+                    });
+                }
+            }
+        }
         return Ok(SessionReplay {
             messages: Vec::new(),
             resume_system: None,
@@ -690,8 +704,12 @@ fn ensure_session_path_contained(
     }
     let parent_canon = fs::canonicalize(parent)
         .map_err(|e| format!("failed to resolve session parent {}: {e}", parent.display()))?;
-    let sessions_canon = fs::canonicalize(&dir)
-        .map_err(|e| format!("failed to resolve sessions directory {}: {e}", dir.display()))?;
+    let sessions_canon = fs::canonicalize(&dir).map_err(|e| {
+        format!(
+            "failed to resolve sessions directory {}: {e}",
+            dir.display()
+        )
+    })?;
     if parent_canon != sessions_canon {
         return Err(format!(
             "session path does not match session id: {}",
@@ -908,7 +926,10 @@ fn message_to_openai(msg: &Value) -> Option<Value> {
 
 pub fn sessions_report(workspace: &Path) -> Result<String, String> {
     let Some(dir) = validated_sessions_dir(workspace)? else {
-        return Ok(format!("no sessions in {}\n", sessions_dir(workspace).display()));
+        return Ok(format!(
+            "no sessions in {}\n",
+            sessions_dir(workspace).display()
+        ));
     };
     let sessions = list_sessions(workspace)?;
     let sessions: Vec<SessionSummary> = sessions
@@ -1198,7 +1219,11 @@ mod tests {
             "{\"v\":1,\"kind\":\"header\",\"id\":\"outside-1\",\"createdAt\":1000,\"workspace\":\"/outside\",\"model\":\"m1\"}\n",
             "{\"v\":1,\"kind\":\"messages\",\"seq\":1,\"at\":2000,\"messages\":[{\"role\":\"user\",\"content\":\"EXTERNAL_SESSION_SENTINEL\"}]}\n"
         );
-        fs::write(sessions_dir(&external).join("outside-1.jsonl"), external_log).unwrap();
+        fs::write(
+            sessions_dir(&external).join("outside-1.jsonl"),
+            external_log,
+        )
+        .unwrap();
         fs::remove_dir_all(sessions_dir(&ws)).unwrap();
         symlink(sessions_dir(&external), sessions_dir(&ws)).unwrap();
 
@@ -1206,9 +1231,11 @@ mod tests {
         assert!(load_session_messages(&ws, "outside-1").is_err());
         assert!(export_session(&ws, "outside-1", false).is_err());
         assert!(delete_session(&ws, "outside-1").is_err());
-        assert!(fs::read_to_string(sessions_dir(&external).join("outside-1.jsonl"))
-            .unwrap()
-            .contains("EXTERNAL_SESSION_SENTINEL"));
+        assert!(
+            fs::read_to_string(sessions_dir(&external).join("outside-1.jsonl"))
+                .unwrap()
+                .contains("EXTERNAL_SESSION_SENTINEL")
+        );
 
         let _ = fs::remove_dir_all(&ws);
         let _ = fs::remove_dir_all(&external);

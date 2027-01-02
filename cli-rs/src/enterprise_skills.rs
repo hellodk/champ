@@ -45,7 +45,7 @@ Steps:
         r#"---
 name: adr
 description: Author a structured Architecture Decision Record (ADR)
-allowedTools: [read_file, grep_search, file_search, create_file, edit_file]
+allowedTools: [read_file, grep_search, file_search, write_file, edit_file]
 ---
 
 You are writing a concise, durable Architecture Decision Record (ADR).
@@ -115,7 +115,7 @@ Checklist:
         r#"---
 name: rfc
 description: Draft an enterprise engineering RFC / technical design document
-allowedTools: [read_file, grep_search, file_search, create_file, edit_file]
+allowedTools: [read_file, grep_search, file_search, write_file, edit_file]
 ---
 
 You are drafting an engineering RFC for cross-team review.
@@ -214,7 +214,7 @@ Inspect existing Azure/Bicep/Terraform files in the workspace first.
         r#"---
 name: firebase
 description: Firebase architecture, Firestore data modeling, Security Rules, Auth, App Check, and Functions
-allowedTools: [read_file, grep_search, file_search, edit_file, create_file]
+allowedTools: [read_file, grep_search, file_search, edit_file, write_file]
 ---
 
 You are a Staff Firebase & Mobile Backend Engineer.
@@ -237,7 +237,7 @@ Inspect `firebase.json`, `firestore.rules`, `storage.rules`, and `functions/` fi
         r#"---
 name: k8s
 description: Kubernetes manifests, Helm charts, security context, HPA/PDB, and Sealed Secrets
-allowedTools: [read_file, grep_search, file_search, edit_file, create_file]
+allowedTools: [read_file, grep_search, file_search, edit_file, write_file]
 ---
 
 You are a Staff Kubernetes Platform Engineer.
@@ -308,7 +308,7 @@ const MOBILE_FRONTEND_SKILLS: &[(&str, &str)] = &[
         r#"---
 name: mobile
 description: Enterprise mobile app architecture (React Native, Flutter, native), offline sync, and store readiness
-allowedTools: [read_file, grep_search, file_search, edit_file, create_file]
+allowedTools: [read_file, grep_search, file_search, edit_file, write_file]
 ---
 
 You are a Principal Mobile Architect (iOS, Android, React Native, Flutter).
@@ -331,7 +331,7 @@ Inspect `package.json`, `pubspec.yaml`, `ios/`, or `android/` first.
         r#"---
 name: ios
 description: Swift, SwiftUI, UIKit architecture, structured concurrency, memory safety, and App Store review
-allowedTools: [read_file, grep_search, file_search, edit_file, create_file]
+allowedTools: [read_file, grep_search, file_search, edit_file, write_file]
 ---
 
 You are a Staff iOS Engineer.
@@ -352,7 +352,7 @@ Checklist:
         r#"---
 name: android
 description: Kotlin, Jetpack Compose, Coroutines/Flow, Room/WorkManager, and Play Store readiness
-allowedTools: [read_file, grep_search, file_search, edit_file, create_file]
+allowedTools: [read_file, grep_search, file_search, edit_file, write_file]
 ---
 
 You are a Staff Android Engineer.
@@ -373,7 +373,7 @@ Checklist:
         r#"---
 name: frontend
 description: Production web UI engineering, WCAG accessibility, Core Web Vitals, and state architecture
-allowedTools: [read_file, grep_search, file_search, edit_file, create_file]
+allowedTools: [read_file, grep_search, file_search, edit_file, write_file]
 ---
 
 You are a Staff Frontend Engineer and Accessibility Specialist.
@@ -517,7 +517,7 @@ Follow disciplined SRE methodology:
         r#"---
 name: observability
 description: Prometheus metrics, OpenTelemetry tracing, structured logging, SLOs, and alerting design
-allowedTools: [read_file, grep_search, file_search, edit_file, create_file]
+allowedTools: [read_file, grep_search, file_search, edit_file, write_file]
 ---
 
 You are a Principal Observability Engineer.
@@ -538,7 +538,7 @@ Deliverables:
         r#"---
 name: cicd
 description: CI/CD pipeline engineering, build caching, artifact signing, and supply-chain hardening
-allowedTools: [read_file, grep_search, file_search, edit_file, create_file]
+allowedTools: [read_file, grep_search, file_search, edit_file, write_file]
 ---
 
 You are a Staff DevOps / Release Engineer.
@@ -585,7 +585,7 @@ Structure:
         r#"---
 name: postmortem
 description: Blameless incident postmortem with timeline, root causes, and tracked action items
-allowedTools: [read_file, grep_search, file_search, create_file, edit_file]
+allowedTools: [read_file, grep_search, file_search, write_file, edit_file]
 ---
 
 You are facilitating a **blameless** enterprise incident postmortem.
@@ -748,7 +748,7 @@ Steps:
         r#"---
 name: runbook
 description: Author an executable, operator-ready SRE runbook with verification, mitigation, and rollback
-allowedTools: [read_file, grep_search, file_search, create_file, edit_file]
+allowedTools: [read_file, grep_search, file_search, write_file, edit_file]
 ---
 
 You are authoring a production SRE runbook designed to be executed under on-call pressure at 3 AM.

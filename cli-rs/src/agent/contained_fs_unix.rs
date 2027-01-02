@@ -1,7 +1,7 @@
 use std::ffi::{CString, OsString};
 use std::fs;
-use std::path::{Component, Path, PathBuf};
 use std::os::fd::FromRawFd;
+use std::path::{Component, Path, PathBuf};
 
 /// Result of resolving a workspace-relative path against a pinned workspace directory handle.
 /// Holds fd-relative state so the final operation does not reopen a pathname.
@@ -76,7 +76,10 @@ impl ContainedPath {
             )
         };
         if fd < 0 {
-            return Err(format!("openat read failed: {}", std::io::Error::last_os_error()));
+            return Err(format!(
+                "openat read failed: {}",
+                std::io::Error::last_os_error()
+            ));
         }
         let owned = OwnedFd(fd);
         let meta = fstat_fd(&owned)?;
@@ -246,7 +249,9 @@ impl ContainedPath {
         Err("contained path has no parent dir handle".into())
     }
 
-    /// Write bytes atomically with respect to path swaps: openat(parent, leaf, O_NOFOLLOW|O_CREAT|O_TRUNC|O_WRONLY).
+    /// Write bytes crash-atomically and symlink-safely inside the pinned parent directory FD:
+    /// creates an exclusive sibling temp file (`O_CREAT | O_EXCL | O_NOFOLLOW`), syncs it,
+    /// verifies the target leaf is not a symlink, and atomically replaces it via `renameat`.
     pub fn write_bytes(&self, content: &[u8]) -> Result<(), String> {
         let parent = self
             .parent_dir
@@ -256,22 +261,115 @@ impl ContainedPath {
             .leaf
             .as_ref()
             .ok_or_else(|| "contained path missing leaf".to_string())?;
-        let c = cstring_os(leaf)?;
-        let fd = unsafe {
-            libc::openat(
+        let c_leaf = cstring_os(leaf)?;
+
+        // Check existing target via fstatat(AT_SYMLINK_NOFOLLOW): refuse symlinks and preserve mode.
+        let mut st: libc::stat = unsafe { std::mem::zeroed() };
+        let stat_rc = unsafe {
+            libc::fstatat(
                 parent.raw(),
-                c.as_ptr(),
-                libc::O_WRONLY | libc::O_CREAT | libc::O_TRUNC | libc::O_CLOEXEC | libc::O_NOFOLLOW,
-                0o666,
+                c_leaf.as_ptr(),
+                &mut st,
+                libc::AT_SYMLINK_NOFOLLOW,
             )
         };
-        if fd < 0 {
-            return Err(format!("openat write failed: {}", std::io::Error::last_os_error()));
+        let mode: libc::mode_t = if stat_rc == 0 {
+            let ftype = st.st_mode & libc::S_IFMT;
+            if ftype == libc::S_IFLNK {
+                return Err("Refusing to write through symbolic link".into());
+            }
+            if ftype == libc::S_IFDIR {
+                return Err("Cannot write file: target path is a directory".into());
+            }
+            (st.st_mode & 0o777) as libc::mode_t
+        } else {
+            let err = std::io::Error::last_os_error();
+            if err.raw_os_error() != Some(libc::ENOENT) {
+                return Err(format!("fstatat write target failed: {err}"));
+            }
+            0o666
+        };
+
+        // Create unique sibling temp file inside the pinned parent directory FD.
+        let mut tmp_name = None;
+        let mut tmp_fd: libc::c_int = -1;
+        for attempt in 0..16u32 {
+            let suffix = crate::security::random_hex(6);
+            let candidate = format!(".champ-tmp-{}-{attempt}-{suffix}", std::process::id());
+            let c_tmp = std::ffi::CString::new(candidate.as_bytes())
+                .map_err(|_| "invalid temp filename".to_string())?;
+            let fd = unsafe {
+                libc::openat(
+                    parent.raw(),
+                    c_tmp.as_ptr(),
+                    libc::O_WRONLY
+                        | libc::O_CREAT
+                        | libc::O_EXCL
+                        | libc::O_CLOEXEC
+                        | libc::O_NOFOLLOW,
+                    mode,
+                )
+            };
+            if fd >= 0 {
+                tmp_fd = fd;
+                tmp_name = Some(c_tmp);
+                break;
+            }
+            let err = std::io::Error::last_os_error();
+            if err.raw_os_error() != Some(libc::EEXIST) {
+                return Err(format!("openat temp write failed: {err}"));
+            }
         }
-        let mut file = unsafe { fs::File::from_raw_fd(fd) };
-        use std::io::Write as _;
-        file.write_all(content).map_err(|e| e.to_string())?;
-        file.sync_all().ok(); // best effort; durability not required but harmless
+        let c_tmp = tmp_name.ok_or_else(|| "failed to create unique temp file".to_string())?;
+
+        let write_res: Result<(), String> = (|| {
+            let mut file = unsafe { fs::File::from_raw_fd(tmp_fd) };
+            use std::io::Write as _;
+            use std::os::unix::io::AsRawFd as _;
+            file.write_all(content).map_err(|e| e.to_string())?;
+            file.sync_all().ok();
+            // Preserve exact existing permissions even under restrictive umask when overwriting.
+            if stat_rc == 0 {
+                unsafe {
+                    libc::fchmod(file.as_raw_fd(), mode);
+                }
+            }
+            Ok(())
+        })();
+
+        if let Err(e) = write_res {
+            unsafe {
+                libc::unlinkat(parent.raw(), c_tmp.as_ptr(), 0);
+            }
+            return Err(e);
+        }
+
+        // Re-verify leaf is not a symlink immediately before renameat.
+        let mut st2: libc::stat = unsafe { std::mem::zeroed() };
+        let stat2_rc = unsafe {
+            libc::fstatat(
+                parent.raw(),
+                c_leaf.as_ptr(),
+                &mut st2,
+                libc::AT_SYMLINK_NOFOLLOW,
+            )
+        };
+        if stat2_rc == 0 && (st2.st_mode & libc::S_IFMT) == libc::S_IFLNK {
+            unsafe {
+                libc::unlinkat(parent.raw(), c_tmp.as_ptr(), 0);
+            }
+            return Err("Refusing to write through symbolic link".into());
+        }
+
+        let rename_rc =
+            unsafe { libc::renameat(parent.raw(), c_tmp.as_ptr(), parent.raw(), c_leaf.as_ptr()) };
+        if rename_rc != 0 {
+            let err = std::io::Error::last_os_error();
+            unsafe {
+                libc::unlinkat(parent.raw(), c_tmp.as_ptr(), 0);
+            }
+            return Err(format!("renameat atomic write failed: {err}"));
+        }
         Ok(())
     }
 
@@ -297,7 +395,10 @@ impl ContainedPath {
         let c = cstring_os(leaf)?;
         let rc = unsafe { libc::unlinkat(parent.raw(), c.as_ptr(), 0) };
         if rc != 0 {
-            return Err(format!("unlinkat failed: {}", std::io::Error::last_os_error()));
+            return Err(format!(
+                "unlinkat failed: {}",
+                std::io::Error::last_os_error()
+            ));
         }
         Ok(())
     }
@@ -344,9 +445,7 @@ fn validate_rel(
     // For absolute paths, make sure they are inside workspace.
     if rel_p.is_absolute() {
         // normalize lexical check via components; actual containment checked by walk/open and display_path checks
-        let canon_or_abs = abs
-            .canonicalize()
-            .unwrap_or_else(|_| abs.clone());
+        let canon_or_abs = abs.canonicalize().unwrap_or_else(|_| abs.clone());
         if !canon_or_abs.starts_with(&workspace_canon) && !abs.starts_with(&workspace_canon) {
             // may not exist yet for write; check lexical prefix
             // fall through to component walk which will fail if escaping
@@ -449,10 +548,19 @@ fn cstring_os(s: &OsString) -> Result<CString, String> {
 }
 
 fn open_dir_fd(path: &Path) -> Result<OwnedFd, String> {
-    let c = CString::new(path.as_os_str().as_encoded_bytes()).map_err(|_| "invalid path".to_string())?;
-    let fd = unsafe { libc::open(c.as_ptr(), libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC | libc::O_NOFOLLOW) };
+    let c = CString::new(path.as_os_str().as_encoded_bytes())
+        .map_err(|_| "invalid path".to_string())?;
+    let fd = unsafe {
+        libc::open(
+            c.as_ptr(),
+            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC | libc::O_NOFOLLOW,
+        )
+    };
     if fd < 0 {
-        return Err(format!("open workspace dir failed: {}", std::io::Error::last_os_error()));
+        return Err(format!(
+            "open workspace dir failed: {}",
+            std::io::Error::last_os_error()
+        ));
     }
     Ok(OwnedFd(fd))
 }
@@ -467,12 +575,19 @@ fn open_dir_fd_at(parent: &OwnedFd, name: &OsString) -> Result<OwnedFd, String> 
         )
     };
     if fd < 0 {
-        return Err(format!("openat dir failed: {}", std::io::Error::last_os_error()));
+        return Err(format!(
+            "openat dir failed: {}",
+            std::io::Error::last_os_error()
+        ));
     }
     Ok(OwnedFd(fd))
 }
 
-fn walk_open_file(ws_fd: &OwnedFd, workspace_canon: &Path, components: &[OsString]) -> Result<OwnedFd, String> {
+fn walk_open_file(
+    ws_fd: &OwnedFd,
+    workspace_canon: &Path,
+    components: &[OsString],
+) -> Result<OwnedFd, String> {
     if components.is_empty() {
         return Err("empty path".into());
     }
@@ -490,7 +605,10 @@ fn walk_open_file(ws_fd: &OwnedFd, workspace_canon: &Path, components: &[OsStrin
                 )
             };
             if fd < 0 {
-                return Err(format!("openat failed: {}", std::io::Error::last_os_error()));
+                return Err(format!(
+                    "openat failed: {}",
+                    std::io::Error::last_os_error()
+                ));
             }
             let owned = OwnedFd(fd);
             // Ensure regular file/dir? read_file should be regular file; but existing code allows reading files.
@@ -572,7 +690,10 @@ fn walk_to_parent(
             return Err("path escapes workspace".into());
         }
     }
-    let leaf = components.last().cloned().ok_or_else(|| "empty path".to_string())?;
+    let leaf = components
+        .last()
+        .cloned()
+        .ok_or_else(|| "empty path".to_string())?;
     Ok((cur, leaf))
 }
 
@@ -610,7 +731,10 @@ fn fstatat_lstat(parent: &OwnedFd, leaf: &OsString) -> Result<libc::stat, String
     let mut st: libc::stat = unsafe { std::mem::zeroed() };
     let rc = unsafe { libc::fstatat(parent.raw(), c.as_ptr(), &mut st, libc::AT_SYMLINK_NOFOLLOW) };
     if rc != 0 {
-        return Err(format!("fstatat failed: {}", std::io::Error::last_os_error()));
+        return Err(format!(
+            "fstatat failed: {}",
+            std::io::Error::last_os_error()
+        ));
     }
     Ok(st)
 }
@@ -672,7 +796,12 @@ mod tests {
         fs::write(outside.join("sentinel.txt"), "SECRET").unwrap();
         unix_fs::symlink(&outside, ws.join("linkdir")).unwrap();
         let err = ContainedPath::open_read(&ws, "linkdir/sentinel.txt").unwrap_err();
-        assert!(err.contains("openat") || err.contains("symlink") || err.contains("escapes") || err.contains("No such"));
+        assert!(
+            err.contains("openat")
+                || err.contains("symlink")
+                || err.contains("escapes")
+                || err.contains("No such")
+        );
         let _ = fs::remove_dir_all(ws);
         let _ = fs::remove_dir_all(outside);
     }

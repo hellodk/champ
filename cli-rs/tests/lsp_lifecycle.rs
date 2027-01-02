@@ -1130,8 +1130,13 @@ fn lsp_benchmark_workspace_discovery_scales() {
             "lsp_bench size={count} groups={groups} discovered={discovered} truncated={truncated} elapsed_ms={:.2}",
             elapsed.as_secs_f64() * 1000.0
         );
-        assert_eq!(discovered, count, "expected all {count} files discovered");
-        assert_eq!(truncated, 0);
+        // Default discovery cap is 500 files (CHAMP_LSP_MAX_DISCOVER_FILES); overflow is reported.
+        let expected_discovered = count.min(500);
+        assert_eq!(
+            discovered, expected_discovered,
+            "expected {expected_discovered} files discovered"
+        );
+        assert_eq!(truncated, count - expected_discovered);
     }
 }
 

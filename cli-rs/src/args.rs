@@ -952,12 +952,25 @@ pub fn parse_args(argv: &[String], stdin_is_tty: bool, cwd: &str) -> ParseResult
                     Ok(v) => v,
                     Err(e) => return ParseResult::Error(e),
                 };
-                if v != "dark" && v != "light" {
+                let norm = v.trim().to_ascii_lowercase();
+                if !matches!(
+                    norm.as_str(),
+                    "dark"
+                        | "light"
+                        | "indigo"
+                        | "midnight"
+                        | "midnight-indigo"
+                        | "aurora"
+                        | "paper"
+                        | "warm-paper"
+                        | "amber"
+                        | "amber-terminal"
+                ) {
                     return ParseResult::Error(format!(
-                        "--theme must be dark or light, got \"{v}\""
+                        "--theme must be one of dark, light, indigo, aurora, paper, amber, got \"{v}\""
                     ));
                 }
-                flags.theme = Some(v);
+                flags.theme = Some(norm);
             }
             "--skill" => {
                 let v = match take_value(argv, &mut i, &name, inline) {
@@ -1720,6 +1733,32 @@ mod tests {
             match r {
                 ParseResult::Error(_) => {}
                 _ => panic!("expected error for {flag}"),
+            }
+        }
+    }
+
+    #[test]
+    fn accepts_all_six_theme_presets_case_insensitively() {
+        for preset in [
+            "dark",
+            "light",
+            "indigo",
+            "Midnight-Indigo",
+            "aurora",
+            "paper",
+            "Warm-Paper",
+            "amber",
+            "AMBER-TERMINAL",
+        ] {
+            let r = parse_args(&args(&["--theme", preset]), true, "/ws");
+            match r {
+                ParseResult::Run(f) => {
+                    assert_eq!(
+                        f.theme.as_deref(),
+                        Some(preset.to_ascii_lowercase().as_str())
+                    );
+                }
+                other => panic!("expected Run for --theme {preset}, got {other:?}"),
             }
         }
     }

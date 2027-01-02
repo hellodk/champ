@@ -107,7 +107,7 @@ Options:
       --json              Emit structured JSONL events on stdout (one-shot runs)
       --rpc               Newline-delimited JSON RPC on stdin/stdout
       --tui               Force the full-screen TUI
-      --theme <dark|light>  Force TUI palette
+      --theme <preset>      Force TUI palette (dark|light|indigo|aurora|paper|amber)
   -r, --repl              Force the line REPL instead of the TUI
       --cwd <dir>         Workspace root (default: current directory)
       --session <id>      Resume (or create) a named session in the workspace

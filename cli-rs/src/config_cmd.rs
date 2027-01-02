@@ -155,6 +155,13 @@ const CONFIG_KEYS: &[ConfigKeyDef] = &[
         allowed: None,
         yaml_only: true,
     },
+    ConfigKeyDef {
+        key: "userRules",
+        description: "global user rules always injected into the agent system prompt",
+        value_type: KeyType::String,
+        allowed: None,
+        yaml_only: true,
+    },
 ];
 
 const PROVIDER_KINDS: &[&str] = &[
@@ -198,6 +205,29 @@ pub fn champ_home() -> PathBuf {
         .or_else(|| std::env::var_os("USERPROFILE"))
         .map(PathBuf::from)
         .unwrap_or_else(|| PathBuf::from("."))
+}
+
+/// Read global `userRules` string from `~/.champ/config.yaml` (if configured and non-empty).
+pub fn read_user_rules() -> Option<String> {
+    let path = if let Ok(p) = std::env::var("CHAMP_CONFIG") {
+        let trimmed = p.trim();
+        if !trimmed.is_empty() {
+            PathBuf::from(trimmed)
+        } else {
+            champ_home().join(".champ").join("config.yaml")
+        }
+    } else {
+        champ_home().join(".champ").join("config.yaml")
+    };
+    let raw = std::fs::read_to_string(&path).ok()?;
+    let doc: YamlValue = serde_yaml::from_str(&raw).ok()?;
+    let text = doc
+        .get("userRules")
+        .or_else(|| doc.get("user_rules"))
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())?;
+    Some(text.to_string())
 }
 
 pub fn config_path() -> PathBuf {
@@ -391,7 +421,7 @@ fn read_registry(diagnostics: &mut Vec<Diagnostic>) -> Value {
     }
 }
 
-fn read_workspace_ref(workspace: &Path) -> Option<Value> {
+pub(crate) fn read_workspace_ref(workspace: &Path) -> Option<Value> {
     let path = workspace.join(".champ").join("provider.json");
     let text = fs::read_to_string(&path).ok()?;
     serde_json::from_str(&text).ok()

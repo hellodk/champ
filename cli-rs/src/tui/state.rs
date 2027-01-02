@@ -1373,17 +1373,22 @@ pub fn transcript_items_from_messages(messages: &[serde_json::Value]) -> Vec<Tra
 }
 
 pub fn terminal_auto_diagnostics(workspace: &Path) -> bool {
-    if std::env::var("CHAMP_AUTO_DIAGNOSTICS")
-        .ok()
-        .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"))
-    {
-        return true;
+    if let Ok(v) = std::env::var("CHAMP_AUTO_DIAGNOSTICS") {
+        let trimmed = v.trim();
+        if trimmed == "0"
+            || trimmed.eq_ignore_ascii_case("false")
+            || trimmed.eq_ignore_ascii_case("off")
+        {
+            return false;
+        }
+        if trimmed == "1"
+            || trimmed.eq_ignore_ascii_case("true")
+            || trimmed.eq_ignore_ascii_case("on")
+        {
+            return true;
+        }
     }
-    let path = workspace.join("config.yaml");
-    let Ok(text) = std::fs::read_to_string(&path) else {
-        return false;
-    };
-    text.contains("autoDiagnostics: true") || text.contains("auto_diagnostics: true")
+    crate::lsp_manager::resolve_lsp_config(workspace).auto_diagnostics
 }
 
 pub fn index_status_label(workspace: &Path) -> String {
@@ -2089,7 +2094,10 @@ impl TuiState {
             ("/logs".into(), "View recent diagnostic log entries".into()),
             ("/audit".into(), "Inspect hash-chained audit log".into()),
             ("/policy".into(), "Inspect layered tool policy".into()),
-            ("/routing".into(), "Explain last SmartRouter decision".into()),
+            (
+                "/routing".into(),
+                "Explain last SmartRouter decision".into(),
+            ),
             (
                 "/copy".into(),
                 "Copy last assistant response via OSC 52".into(),
@@ -2111,11 +2119,20 @@ impl TuiState {
                 "Inspect or clear queued prompts (/queue clear)".into(),
             ),
             ("/providers".into(), "Alias for /endpoints".into()),
-            ("/integrations".into(), "Inspect configured integrations".into()),
+            (
+                "/integrations".into(),
+                "Inspect configured integrations".into(),
+            ),
             ("/ssh".into(), "Show or manage remote SSH workspace".into()),
             ("/kill-job".into(), "Stop a running background job".into()),
-            ("/allow-session".into(), "Allow a tool for this session".into()),
-            ("/export".into(), "Export session logs to a file (/export [json] [path])".into()),
+            (
+                "/allow-session".into(),
+                "Allow a tool for this session".into(),
+            ),
+            (
+                "/export".into(),
+                "Export session logs to a file (/export [json] [path])".into(),
+            ),
             ("/clear".into(), "Clear conversation".into()),
             ("/quit".into(), "Exit Champ".into()),
         ];
@@ -3235,10 +3252,9 @@ impl TuiState {
                 if !cancelled {
                     self.pending_bell = Some(super::bell::BellCue::MutedWoodError);
                 }
-                let is_truncation = self
-                    .attention_reason
-                    .as_deref()
-                    .is_some_and(|r| r.contains("finish_reason: length") || r.contains("finish_reason: max_tokens"));
+                let is_truncation = self.attention_reason.as_deref().is_some_and(|r| {
+                    r.contains("finish_reason: length") || r.contains("finish_reason: max_tokens")
+                });
                 if !ok && !cancelled && !is_truncation {
                     self.doctor_dot = "down".into();
                     self.health_latency_ms = None;

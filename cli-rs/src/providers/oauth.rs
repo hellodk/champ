@@ -173,6 +173,151 @@ pub async fn await_loopback_callback(
     result
 }
 
+/// OAuth 2.0 client configuration for authorization code exchange and token refresh.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OAuthClientConfig {
+    pub token_endpoint: String,
+    pub client_id: String,
+    pub redirect_uri: String,
+    #[serde(default)]
+    pub client_secret: Option<String>,
+}
+
+fn now_unix_secs() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+fn parse_oauth_token_response(body: &serde_json::Value) -> ChampResult<OAuthTokenSet> {
+    let access_token = body
+        .get("access_token")
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.trim().is_empty())
+        .ok_or_else(|| {
+            ChampError::provider("oauth", "token response missing access_token", false, None)
+        })?
+        .to_string();
+    let refresh_token = body
+        .get("refresh_token")
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.trim().is_empty())
+        .map(str::to_string);
+    let expires_in = body
+        .get("expires_in")
+        .and_then(|v| v.as_u64())
+        .unwrap_or(3600);
+    let scope = body
+        .get("scope")
+        .and_then(|v| v.as_str())
+        .map(str::to_string);
+    Ok(OAuthTokenSet {
+        access_token,
+        refresh_token,
+        expires_at_secs: now_unix_secs().saturating_add(expires_in),
+        scope,
+    })
+}
+
+/// Exchange an OAuth 2.0 authorization code + PKCE verifier for an `OAuthTokenSet`.
+pub async fn exchange_authorization_code(
+    cfg: &OAuthClientConfig,
+    code: &str,
+    verifier: &str,
+) -> ChampResult<OAuthTokenSet> {
+    let client = reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(30))
+        .build()
+        .map_err(|e| ChampError::provider("oauth", e.to_string(), false, None))?;
+    let mut form = vec![
+        ("grant_type", "authorization_code"),
+        ("code", code),
+        ("redirect_uri", cfg.redirect_uri.as_str()),
+        ("client_id", cfg.client_id.as_str()),
+        ("code_verifier", verifier),
+    ];
+    if let Some(ref secret) = cfg.client_secret {
+        if !secret.is_empty() {
+            form.push(("client_secret", secret.as_str()));
+        }
+    }
+    let resp = client
+        .post(&cfg.token_endpoint)
+        .header("Accept", "application/json")
+        .form(&form)
+        .send()
+        .await
+        .map_err(|e| ChampError::provider("oauth", e.to_string(), true, None))?;
+    let status = resp.status();
+    let text = resp.text().await.unwrap_or_default();
+    if !status.is_success() {
+        return Err(ChampError::provider(
+            "oauth",
+            format!(
+                "token exchange failed (HTTP {status}): {}",
+                crate::security::scrub_secrets_in_text(&text)
+            ),
+            status.is_server_error() || status.as_u16() == 429,
+            Some(status.as_u16()),
+        ));
+    }
+    let json: serde_json::Value = serde_json::from_str(&text).map_err(|e| {
+        ChampError::provider("oauth", format!("invalid token JSON: {e}"), false, None)
+    })?;
+    parse_oauth_token_response(&json)
+}
+
+/// Refresh an expired or expiring `OAuthTokenSet` using its refresh token.
+pub async fn refresh_access_token(
+    cfg: &OAuthClientConfig,
+    refresh_token: &str,
+) -> ChampResult<OAuthTokenSet> {
+    let client = reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(30))
+        .build()
+        .map_err(|e| ChampError::provider("oauth", e.to_string(), false, None))?;
+    let mut form = vec![
+        ("grant_type", "refresh_token"),
+        ("refresh_token", refresh_token),
+        ("client_id", cfg.client_id.as_str()),
+    ];
+    if let Some(ref secret) = cfg.client_secret {
+        if !secret.is_empty() {
+            form.push(("client_secret", secret.as_str()));
+        }
+    }
+    let resp = client
+        .post(&cfg.token_endpoint)
+        .header("Accept", "application/json")
+        .form(&form)
+        .send()
+        .await
+        .map_err(|e| ChampError::provider("oauth", e.to_string(), true, None))?;
+    let status = resp.status();
+    let text = resp.text().await.unwrap_or_default();
+    if !status.is_success() {
+        return Err(ChampError::provider(
+            "oauth",
+            format!(
+                "token refresh failed (HTTP {status}): {}",
+                crate::security::scrub_secrets_in_text(&text)
+            ),
+            status.is_server_error() || status.as_u16() == 429,
+            Some(status.as_u16()),
+        ));
+    }
+    let json: serde_json::Value = serde_json::from_str(&text).map_err(|e| {
+        ChampError::provider("oauth", format!("invalid token JSON: {e}"), false, None)
+    })?;
+    let mut tok = parse_oauth_token_response(&json)?;
+    if tok.refresh_token.is_none() {
+        tok.refresh_token = Some(refresh_token.to_string());
+    }
+    Ok(tok)
+}
+
 fn url_encode_param(raw: &str) -> String {
     let mut out = String::with_capacity(raw.len());
     for b in raw.bytes() {

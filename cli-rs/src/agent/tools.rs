@@ -33,6 +33,7 @@ pub fn is_read_only_tool(name: &str) -> bool {
             | "codebase_search"
             | "architecture_overview"
             | "fetch_rules"
+            | "load_skill"
             | "jira_search"
             | "confluence_search"
             | "web_search"
@@ -69,11 +70,16 @@ pub fn is_builtin_tool(name: &str) -> bool {
             "write_file"
                 | "edit_file"
                 | "apply_hunks"
+                | "apply_patch"
                 | "delete_file"
                 | "run_terminal_cmd"
                 | "kill_terminal_job"
                 | "todo_write"
                 | "ask_user"
+                | "save_note"
+                | "jira_create_issue"
+                | "jira_update_issue"
+                | "jira_add_comment"
         )
 }
 
@@ -147,7 +153,9 @@ pub fn budget_tool_output_with_spill(
             .chars()
             .skip(total_chars.saturating_sub(tail_len))
             .collect();
-        format!("{head}\n\n... [output truncated ({total_chars} chars, budget {budget})] ...\n\n{tail}")
+        format!(
+            "{head}\n\n... [output truncated ({total_chars} chars, budget {budget})] ...\n\n{tail}"
+        )
     };
     if let Some(ws) = workspace {
         let safe_id: String = call_id
@@ -372,6 +380,14 @@ pub fn tool_specs(read_only: bool, mcp: Option<&crate::mcp_client::McpHub>) -> V
         tool("architecture_overview", "Derive a code-based architecture overview (module layout, build manifests, symbol map, and optional docs/ARCHITECTURE.md)", json!({
             "type": "object",
             "properties": {},
+        })),
+        tool("load_skill", "Load a specialized skill's full instructions on demand by name (progressive skill discovery).", json!({
+            "type": "object",
+            "properties": {
+                "name": { "type": "string", "description": "Skill name from the Available Skills catalog (e.g. 'review', 'test', 'explore')" },
+                "input": { "type": "string", "description": "Optional user task or scope to substitute into the skill" }
+            },
+            "required": ["name"]
         })),
         tool(
             "list_terminal_jobs",
@@ -609,7 +625,7 @@ pub fn tool_specs(read_only: bool, mcp: Option<&crate::mcp_client::McpHub>) -> V
         ));
         tools.push(tool(
             "apply_hunks",
-            "Apply multiple exact search/replace hunks atomically to a file.",
+            "Apply multiple exact or indentation-flexible search/replace hunks atomically to a file.",
             json!({
                 "type": "object",
                 "properties": {
@@ -627,6 +643,17 @@ pub fn tool_specs(read_only: bool, mcp: Option<&crate::mcp_client::McpHub>) -> V
                     }
                 },
                 "required": ["path", "hunks"]
+            }),
+        ));
+        tools.push(tool(
+            "apply_patch",
+            "Apply a unified diff patch (single- or multi-file add, update, delete) validated atomically in memory before writing.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "patch": { "type": "string", "description": "Standard unified diff (--- a/path, +++ b/path, @@ hunks)" }
+                },
+                "required": ["patch"]
             }),
         ));
         tools.push(tool(
@@ -1320,9 +1347,15 @@ fn build_architecture_overview(
             out.push_str(&format!("  {m}\n"));
         }
     }
-    if let Ok(symbol_map) =
-        build_repo_map(workspace, ".", 150, 4_000, session_rules, headless, auto_approve)
-    {
+    if let Ok(symbol_map) = build_repo_map(
+        workspace,
+        ".",
+        150,
+        4_000,
+        session_rules,
+        headless,
+        auto_approve,
+    ) {
         out.push('\n');
         out.push_str(&symbol_map);
     }
@@ -1651,9 +1684,12 @@ fn exec_fs_read_tool(
                 ctx.auto_approve,
             )
         }
-        "architecture_overview" => {
-            build_architecture_overview(ctx.workspace, ctx.session_rules, ctx.headless, ctx.auto_approve)
-        }
+        "architecture_overview" => build_architecture_overview(
+            ctx.workspace,
+            ctx.session_rules,
+            ctx.headless,
+            ctx.auto_approve,
+        ),
         "fetch_rules" => exec_fetch_rules(ctx, args),
         _ => return Ok(None),
     };
@@ -1690,13 +1726,9 @@ fn exec_read_file(ctx: &ToolExecContext<'_>, args: &Value) -> Result<String, Str
         let mut line_buf = Vec::new();
         loop {
             line_buf.clear();
-            let read_n = read_line_bounded(
-                &mut reader,
-                &mut line_buf,
-                MAX_READ + 1,
-                line_no + 1 >= s,
-            )
-            .map_err(|err| err.to_string())?;
+            let read_n =
+                read_line_bounded(&mut reader, &mut line_buf, MAX_READ + 1, line_no + 1 >= s)
+                    .map_err(|err| err.to_string())?;
             if read_n == 0 {
                 break;
             }
@@ -2106,9 +2138,7 @@ fn exec_fetch_rules(ctx: &ToolExecContext<'_>, args: &Value) -> Result<String, S
             }
         }
         if let Some(ref qf) = query_filter {
-            if !label.to_ascii_lowercase().contains(qf)
-                && !text.to_ascii_lowercase().contains(qf)
-            {
+            if !label.to_ascii_lowercase().contains(qf) && !text.to_ascii_lowercase().contains(qf) {
                 continue;
             }
         }
@@ -2165,20 +2195,8 @@ fn exec_fs_write_tool(
             check_allowed_write_path(ctx.workspace, &path, ctx.allowed_write_paths)?;
             let contained = super::contained_fs::ContainedPath::open_write(ctx.workspace, &rel)?;
             let text = contained.read_existing_to_string()?;
-            let match_count = text.matches(&old).count();
-            if match_count == 0 {
-                return Err("old_string not found".into());
-            }
-            if !replace_all && match_count > 1 {
-                return Err(format!(
-                    "old_string is ambiguous ({match_count} matches); provide more context or set replace_all: true"
-                ));
-            }
-            let updated = if replace_all {
-                text.replace(&old, &new)
-            } else {
-                text.replacen(&old, &new, 1)
-            };
+            let (updated, match_tier) =
+                super::tool_preview::plan_edit(&text, &old, &new, replace_all)?;
             contained.write_bytes(updated.as_bytes())?;
             let rel_stored = strip_prefix(ctx.workspace, &path);
             ctx.pending_edits.push(crate::review_cmd::PendingEdit {
@@ -2186,7 +2204,127 @@ fn exec_fs_write_tool(
                 old_content: text,
                 new_content: updated,
             });
-            Ok(format!("edited {}\n", rel_stored))
+            if match_tier == "exact" {
+                Ok(format!("edited {}\n", rel_stored))
+            } else {
+                Ok(format!(
+                    "edited {} (matched via {match_tier})\n",
+                    rel_stored
+                ))
+            }
+        }
+        "apply_patch" => {
+            let patch_text = arg_str(args, "patch")?;
+            let parsed = super::tool_preview::parse_unified_patch(&patch_text)?;
+            // Phase 1: Validate all paths and compute all new contents in memory before touching disk.
+            enum PlannedWrite {
+                Write {
+                    rel: String,
+                    rel_stored: String,
+                    old_content: String,
+                    new_content: String,
+                },
+                Delete {
+                    rel: String,
+                    rel_stored: String,
+                    old_content: String,
+                },
+            }
+            let mut plan = Vec::with_capacity(parsed.len());
+            for fp in parsed {
+                let path = resolve_in_workspace_for_write(ctx.workspace, &fp.path)?;
+                check_protected_write_path(ctx.workspace, &path)?;
+                check_allowed_write_path(ctx.workspace, &path, ctx.allowed_write_paths)?;
+                let rel_stored = strip_prefix(ctx.workspace, &path);
+                match fp.op {
+                    super::tool_preview::PatchOp::Add(content) => {
+                        let contained = super::contained_fs::ContainedPath::open_write(
+                            ctx.workspace,
+                            &fp.path,
+                        )?;
+                        let old_content = match contained.read_existing_to_string() {
+                            Ok(t) => t,
+                            Err(e) if e.contains("No such file or directory") => String::new(),
+                            Err(e) => return Err(e),
+                        };
+                        plan.push(PlannedWrite::Write {
+                            rel: fp.path,
+                            rel_stored,
+                            old_content,
+                            new_content: content,
+                        });
+                    }
+                    super::tool_preview::PatchOp::Update(hunks) => {
+                        let contained = super::contained_fs::ContainedPath::open_write(
+                            ctx.workspace,
+                            &fp.path,
+                        )?;
+                        let orig = contained.read_existing_to_string()?;
+                        let updated = super::tool_preview::apply_unified_hunks(&orig, &hunks)
+                            .map_err(|e| format!("{}: {e}", fp.path))?;
+                        plan.push(PlannedWrite::Write {
+                            rel: fp.path,
+                            rel_stored,
+                            old_content: orig,
+                            new_content: updated,
+                        });
+                    }
+                    super::tool_preview::PatchOp::Delete => {
+                        let contained = super::contained_fs::ContainedPath::open_unlink(
+                            ctx.workspace,
+                            &fp.path,
+                        )?;
+                        let old_content = contained.read_existing_to_string().unwrap_or_default();
+                        plan.push(PlannedWrite::Delete {
+                            rel: fp.path,
+                            rel_stored,
+                            old_content,
+                        });
+                    }
+                }
+            }
+            // Phase 2: Commit validated changes atomically per file.
+            let mut summary = Vec::with_capacity(plan.len());
+            for item in plan {
+                match item {
+                    PlannedWrite::Write {
+                        rel,
+                        rel_stored,
+                        old_content,
+                        new_content,
+                    } => {
+                        let contained =
+                            super::contained_fs::ContainedPath::open_write(ctx.workspace, &rel)?;
+                        contained.write_bytes(new_content.as_bytes())?;
+                        ctx.pending_edits.push(crate::review_cmd::PendingEdit {
+                            path: rel_stored.clone(),
+                            old_content,
+                            new_content,
+                        });
+                        summary.push(format!("patched {rel_stored}"));
+                    }
+                    PlannedWrite::Delete {
+                        rel,
+                        rel_stored,
+                        old_content,
+                    } => {
+                        let contained =
+                            super::contained_fs::ContainedPath::open_unlink(ctx.workspace, &rel)?;
+                        contained.unlink_file()?;
+                        ctx.pending_edits.push(crate::review_cmd::PendingEdit {
+                            path: rel_stored.clone(),
+                            old_content,
+                            new_content: String::new(),
+                        });
+                        summary.push(format!("deleted {rel_stored}"));
+                    }
+                }
+            }
+            Ok(format!(
+                "applied patch ({} file(s)):\n{}\n",
+                summary.len(),
+                summary.join("\n")
+            ))
         }
         "apply_hunks" => {
             let rel = arg_str(args, "path")?;
@@ -2256,19 +2394,25 @@ async fn exec_search_tool(
             let query = arg_str(args, "query")?;
             let top_k = args.get("topK").and_then(|v| v.as_u64()).unwrap_or(8) as usize;
             let layers = load_search_policy_layers(ctx.workspace, ctx.session_rules)?;
-            crate::index_search::codebase_search_filtered(ctx.workspace, &query, top_k, false, |rel| {
-                let Ok(resolved) = resolve_in_workspace(ctx.workspace, rel) else {
-                    return false;
-                };
-                entry_readable_under_policy(
-                    &layers,
-                    ctx.workspace,
-                    &resolved,
-                    false,
-                    ctx.headless,
-                    ctx.auto_approve,
-                )
-            })
+            crate::index_search::codebase_search_filtered(
+                ctx.workspace,
+                &query,
+                top_k,
+                false,
+                |rel| {
+                    let Ok(resolved) = resolve_in_workspace(ctx.workspace, rel) else {
+                        return false;
+                    };
+                    entry_readable_under_policy(
+                        &layers,
+                        ctx.workspace,
+                        &resolved,
+                        false,
+                        ctx.headless,
+                        ctx.auto_approve,
+                    )
+                },
+            )
             .await
         }
         "search_docs" => {
@@ -3729,7 +3873,9 @@ mod tests {
         fs::create_dir_all(&ws).unwrap();
         let big = "line\n".repeat(2_000);
         let out = budget_tool_output_with_spill(Some(&ws), "call-1", &big, 1_000);
-        let spill_pos = out.find(".champ/tool-outputs/").expect("spill path present");
+        let spill_pos = out
+            .find(".champ/tool-outputs/")
+            .expect("spill path present");
         assert!(spill_pos > out.len() / 2);
         let _ = fs::remove_dir_all(&ws);
     }
@@ -3762,7 +3908,10 @@ mod tests {
             .find(|s| s["function"]["name"] == "read_files")
             .expect("read_files spec");
         let desc = read_files["function"]["description"].as_str().unwrap_or("");
-        assert!(desc.contains("25"), "expected schema to mention 25, got: {desc}");
+        assert!(
+            desc.contains("25"),
+            "expected schema to mention 25, got: {desc}"
+        );
     }
 
     #[tokio::test]
@@ -3771,7 +3920,11 @@ mod tests {
         let _ = fs::remove_dir_all(&ws);
         fs::create_dir_all(ws.join("src")).unwrap();
         fs::write(ws.join("src/auth.rs"), "pub fn verify_token() {}\n").unwrap();
-        fs::write(ws.join("src/api.ts"), "export const handleReq = () => {};\n").unwrap();
+        fs::write(
+            ws.join("src/api.ts"),
+            "export const handleReq = () => {};\n",
+        )
+        .unwrap();
         fs::write(ws.join("production.env"), "SECRET=123\n").unwrap();
 
         let mut pending = Vec::new();
@@ -3910,7 +4063,8 @@ mod tests {
 
     #[tokio::test]
     async fn read_files_preserves_input_order_across_concurrent_batch() {
-        let ws = std::env::temp_dir().join(format!("champ-read-files-order-{}", std::process::id()));
+        let ws =
+            std::env::temp_dir().join(format!("champ-read-files-order-{}", std::process::id()));
         let _ = fs::remove_dir_all(&ws);
         fs::create_dir_all(&ws).unwrap();
         let names: Vec<String> = (0..12).map(|i| format!("file_{i:02}.txt")).collect();
