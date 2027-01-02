@@ -3636,6 +3636,7 @@ impl TuiState {
                     | "/rewind"
                     | "/plan"
                     | "/details"
+                    | "/memory"
                     | "/skill"
                     | "/skills"
                     | "/mcp"

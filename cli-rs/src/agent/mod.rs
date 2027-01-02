@@ -219,6 +219,9 @@ pub fn build_system_prompt(workspace: &Path, base: Option<&str>) -> String {
             "User global rules (~/.champ/config.yaml):\n{capped}"
         ));
     }
+    if let Some(memory_idx) = crate::memory_bank::format_prompt_index(workspace) {
+        parts.push(memory_idx);
+    }
     let agents_md = workspace.join("AGENTS.md");
     if let Some(trimmed) = read_workspace_rule_file(workspace, &agents_md) {
         let capped: String = trimmed.chars().take(6_000).collect();
@@ -2652,6 +2655,8 @@ fn is_protected_checkpoint_path(rel_norm: &str) -> bool {
     matches!(
         lower.as_str(),
         ".champ/audit.jsonl"
+            | ".champ/config.yaml"
+            | ".champ/config.yml"
             | ".champ/policy.json"
             | ".champ/hooks.json"
             | ".champ/plugins.json"

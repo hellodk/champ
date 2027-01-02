@@ -87,6 +87,15 @@ fn main() {
             std::process::exit(EXIT_OK);
         }
         ParseResult::Config { cwd, command } => handle_config(&argv, &cwd, command),
+        ParseResult::Memory {
+            cwd,
+            scope,
+            command,
+        } => {
+            let (code, out, err) =
+                champ_cli_rs::memory_bank::run_memory_cli(&PathBuf::from(&cwd), scope, command);
+            emit_and_exit(code, out, err);
+        }
         ParseResult::Policy { cwd, command } => {
             let (code, out, err) = match command {
                 champ_cli_rs::args::PolicyCommand::Show => {

@@ -2262,6 +2262,10 @@ impl TuiState {
                 "Restore last file + message checkpoint".into(),
             ),
             ("/plan".into(), "Inspect current task plan".into()),
+            (
+                "/memory".into(),
+                "Inspect or save cross-session memory entries".into(),
+            ),
             ("/details".into(), "Show workspace runtime context".into()),
             ("/skill".into(), "Activate a skill".into()),
             ("/skills".into(), "List available skills".into()),
