@@ -307,7 +307,8 @@ impl ContainedPath {
                         | libc::O_EXCL
                         | libc::O_CLOEXEC
                         | libc::O_NOFOLLOW,
-                    mode,
+                    // openat is variadic; mode_t is u16 on macOS, so widen explicitly.
+                    libc::c_uint::from(mode),
                 )
             };
             if fd >= 0 {
