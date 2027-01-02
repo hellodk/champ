@@ -1105,10 +1105,21 @@ async fn test_endpoint(
         .and_then(|v| v.as_str())
         .filter(|s| !s.trim().is_empty())
         .unwrap_or_else(|| default_base_url(norm_prov));
-    let client = Client::builder()
-        .timeout(std::time::Duration::from_millis(REQUEST_TIMEOUT_MS))
-        .build()
-        .unwrap_or_else(|_| Client::new());
+    let client = match crate::tls::apply_tls_and_proxy(
+        Client::builder().timeout(std::time::Duration::from_millis(REQUEST_TIMEOUT_MS)),
+    )
+    .and_then(|b| b.build().map_err(|e| e.to_string()))
+    {
+        Ok(c) => c,
+        Err(e) => {
+            return TestOutcome {
+                ok: false,
+                latency_ms: None,
+                detail: None,
+                error: Some(format!("TLS/proxy client error: {e}")),
+            };
+        }
+    };
     let headers = auth_headers_for_provider(norm_prov, secret);
     let started = Instant::now();
 
@@ -1293,10 +1304,10 @@ fn discover_models_for_endpoint(ep: &Value) -> Result<Vec<Value>, String> {
         .and_then(resolve_credential_secret);
     let headers = auth_headers_for_provider(norm_prov, secret.as_deref());
     let url = build_probe_url(base_url, norm_prov);
-    let client = Client::builder()
-        .timeout(std::time::Duration::from_millis(REQUEST_TIMEOUT_MS))
-        .build()
-        .unwrap_or_else(|_| Client::new());
+    let client = crate::tls::apply_tls_and_proxy(
+        Client::builder().timeout(std::time::Duration::from_millis(REQUEST_TIMEOUT_MS)),
+    )
+    .and_then(|b| b.build().map_err(|e| e.to_string()))?;
     let (_, payload) =
         block_on(http_get_json_status(&client, &url, &headers)).map_err(|(_, e)| e)?;
     let ids = match norm_prov {
@@ -1404,10 +1415,14 @@ fn run_provider_discover() -> (i32, String, String) {
 }
 
 async fn probe_discover_targets(targets: Vec<DiscoveredTarget>) -> Vec<String> {
-    let client = Client::builder()
-        .timeout(std::time::Duration::from_millis(REQUEST_TIMEOUT_MS))
-        .build()
-        .unwrap_or_else(|_| Client::new());
+    let client = match crate::tls::apply_tls_and_proxy(
+        Client::builder().timeout(std::time::Duration::from_millis(REQUEST_TIMEOUT_MS)),
+    )
+    .and_then(|b| b.build().map_err(|e| e.to_string()))
+    {
+        Ok(c) => c,
+        Err(e) => return vec![format!("TLS/proxy client error: {e}")],
+    };
     let mut rows = Vec::new();
     for t in targets {
         let url = build_probe_url(&t.base_url, t.provider);
@@ -1584,11 +1599,22 @@ pub fn probe_endpoint_smart(
     explicit_provider: Option<&str>,
     secret: Option<&str>,
 ) -> ProbeCandidateResult {
-    let client = Client::builder()
-        .timeout(std::time::Duration::from_millis(REQUEST_TIMEOUT_MS))
-        .build()
-        .unwrap_or_else(|_| Client::new());
     let order = probe_order_for_url(base_url, explicit_provider);
+    let client = match crate::tls::apply_tls_and_proxy(
+        Client::builder().timeout(std::time::Duration::from_millis(REQUEST_TIMEOUT_MS)),
+    )
+    .and_then(|b| b.build().map_err(|e| e.to_string()))
+    {
+        Ok(c) => c,
+        Err(e) => {
+            return ProbeCandidateResult {
+                protocol: order[0],
+                models: Vec::new(),
+                auth_required: false,
+                error: Some(format!("TLS/proxy client error: {e}")),
+            };
+        }
+    };
     let mut saw_auth = false;
     let mut auth_proto = order[0];
     let mut errors = Vec::new();

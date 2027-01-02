@@ -273,22 +273,25 @@ fn connect_timeout_duration() -> Duration {
 }
 
 fn shared_http_client() -> Result<Client, String> {
-    static SHARED: OnceLock<Client> = OnceLock::new();
+    type CacheSlot = Option<(crate::tls::TlsProxyFingerprint, Duration, Client)>;
+    static SHARED: OnceLock<std::sync::Mutex<CacheSlot>> = OnceLock::new();
+
     let ct = connect_timeout_duration();
-    if ct == Duration::from_secs(30) {
-        if let Some(c) = SHARED.get() {
-            return Ok(c.clone());
+    let fp = crate::tls::current_fingerprint();
+    let cache = SHARED.get_or_init(|| std::sync::Mutex::new(None));
+    if let Ok(guard) = cache.lock() {
+        if let Some((ref cached_fp, cached_ct, ref client)) = *guard {
+            if *cached_fp == fp && cached_ct == ct {
+                return Ok(client.clone());
+            }
         }
-        let built = Client::builder()
-            .connect_timeout(ct)
-            .build()
-            .map_err(|e| e.to_string())?;
-        return Ok(SHARED.get_or_init(|| built).clone());
     }
-    Client::builder()
-        .connect_timeout(ct)
-        .build()
-        .map_err(|e| e.to_string())
+    let builder = crate::tls::apply_tls_and_proxy(Client::builder().connect_timeout(ct))?;
+    let built = builder.build().map_err(|e| e.to_string())?;
+    if let Ok(mut guard) = cache.lock() {
+        *guard = Some((fp, ct, built.clone()));
+    }
+    Ok(built)
 }
 
 async fn wait_for_abort(abort: Option<&AtomicBool>) {

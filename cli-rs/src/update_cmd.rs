@@ -113,11 +113,13 @@ fn github_api_bearer_token(url: &str) -> Option<String> {
 impl UpdateTransport for RealUpdateTransport {
     fn get_bytes(&self, url: &str) -> Result<HttpResponseData, String> {
         let allow_local_http = is_local_http_url(url);
-        let mut builder = Client::builder()
-            .connect_timeout(std::time::Duration::from_secs(15))
-            .timeout(std::time::Duration::from_secs(120))
-            .user_agent("champ-cli")
-            .https_only(!allow_local_http);
+        let mut builder = crate::tls::apply_tls_and_proxy_blocking(
+            Client::builder()
+                .connect_timeout(std::time::Duration::from_secs(15))
+                .timeout(std::time::Duration::from_secs(120))
+                .user_agent("champ-cli")
+                .https_only(!allow_local_http),
+        )?;
         if allow_local_http {
             builder = builder.redirect(reqwest::redirect::Policy::none());
         }

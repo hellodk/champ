@@ -84,11 +84,7 @@ pub fn generate_doctor_bundle(workspace: &Path, output_path: &Path) -> Result<St
             "status": sandbox_label,
             "mode": format!("{:?}", os_isolation_mode()).to_ascii_lowercase(),
         },
-        "tls": {
-            "sslCertFileConfigured": std::env::var("SSL_CERT_FILE").is_ok(),
-            "sslCertDirConfigured": std::env::var("SSL_CERT_DIR").is_ok(),
-            "httpsProxyConfigured": std::env::var("HTTPS_PROXY").is_ok() || std::env::var("https_proxy").is_ok(),
-        },
+        "tls": crate::tls::diagnostic_summary(),
         "mcpServers": mcp_names,
         "redactedConfigSummary": scrubbed_cfg,
         "doctorReport": scrubbed_doctor,
@@ -334,6 +330,7 @@ pub fn run_doctor_for_endpoint(
     check_ssh_dependency(&mut out);
     check_lsp_dependencies(&mut out);
     check_keyring_availability(&mut out);
+    check_tls_and_proxy(&mut out, &mut ok);
 
     if std::env::var("JIRA_API_TOKEN").is_ok() || std::env::var("ATLASSIAN_API_TOKEN").is_ok() {
         out.push_str("ok\tintegrations\tJira credentials present\n");
@@ -347,11 +344,57 @@ pub fn run_doctor_for_endpoint(
     )
 }
 
+fn check_tls_and_proxy(out: &mut String, ok: &mut bool) {
+    let report = crate::tls::diagnostic_summary();
+    out.push_str(&format!("ok\ttls\troot store: {}\n", report.root_store));
+    if let Some(ref err) = report.ca_bundle_error {
+        *ok = false;
+        out.push_str(&format!(
+            "fail\ttls\tcustom CA bundle invalid ({err}) — verify PEM format and file permissions for CHAMP_CA_BUNDLE / SSL_CERT_FILE / tls.caBundle\n"
+        ));
+    } else if let Some(ref path) = report.ca_bundle_path {
+        let count = report.ca_bundle_cert_count.unwrap_or(0);
+        let src = report.ca_bundle_source.as_deref().unwrap_or("config");
+        out.push_str(&format!(
+            "ok\ttls\tcustom CA bundle loaded ({count} cert(s) from {src}: {path})\n"
+        ));
+    }
+    if let Some(ref err) = report.mtls_error {
+        *ok = false;
+        out.push_str(&format!(
+            "fail\ttls\tmTLS config invalid ({err}) — configure both CHAMP_CLIENT_CERT/tls.clientCert and CHAMP_CLIENT_KEY/tls.clientKey\n"
+        ));
+    } else if report.mtls_configured {
+        out.push_str("ok\ttls\tmTLS client identity loaded\n");
+    }
+    let active_proxies: Vec<String> = [
+        ("HTTPS_PROXY", report.https_proxy.as_deref()),
+        ("HTTP_PROXY", report.http_proxy.as_deref()),
+        ("ALL_PROXY", report.all_proxy.as_deref()),
+    ]
+    .into_iter()
+    .filter_map(|(k, v)| v.map(|url| format!("{k}={url}")))
+    .collect();
+    if active_proxies.is_empty() {
+        out.push_str(&format!(
+            "ok\tproxy\tdirect (no proxy configured; NO_PROXY={})\n",
+            report.effective_no_proxy
+        ));
+    } else {
+        out.push_str(&format!(
+            "ok\tproxy\t{} (NO_PROXY={})\n",
+            active_proxies.join(", "),
+            report.effective_no_proxy
+        ));
+    }
+}
+
 pub fn probe_llm_health(ep: &LlmEndpoint) -> Result<(u64, String), String> {
-    let client = reqwest::blocking::Client::builder()
-        .timeout(Duration::from_secs(3))
-        .build()
-        .map_err(|e| e.to_string())?;
+    let client = crate::tls::apply_tls_and_proxy_blocking(
+        reqwest::blocking::Client::builder().timeout(Duration::from_secs(3)),
+    )?
+    .build()
+    .map_err(|e| e.to_string())?;
     let trimmed = ep.base_url.trim().trim_end_matches('/');
     let started = Instant::now();
     let req = match ep.kind {
@@ -656,10 +699,11 @@ fn probe_embedding_health(
     api_key: Option<&str>,
 ) -> Result<usize, String> {
     let url = embeddings_url(base_url);
-    let client = reqwest::blocking::Client::builder()
-        .timeout(Duration::from_secs(3))
-        .build()
-        .map_err(|e| e.to_string())?;
+    let client = crate::tls::apply_tls_and_proxy_blocking(
+        reqwest::blocking::Client::builder().timeout(Duration::from_secs(3)),
+    )?
+    .build()
+    .map_err(|e| e.to_string())?;
     let mut req = client.post(url).json(&serde_json::json!({
         "model": model,
         "input": "champ doctor probe"

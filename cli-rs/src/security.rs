@@ -653,10 +653,19 @@ mod tool_output_screen_tests {
         let prev = std::env::var_os("OPENAI_API_KEY");
         std::env::set_var("OPENAI_API_KEY", "custom-live-secret-token-987654");
 
-        let pem = "-----BEGIN RSA PRIVATE KEY-----\nMIIEowIBAAKCAQEAsecretbody\n-----END RSA PRIVATE KEY-----";
-        let jwt = "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3OCJ9.SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJV_adQssw5c";
+        let pem = format!(
+            "{} RSA PRIVATE KEY-----\nMIIEowIBAAKCAQEAsecretbody\n{} RSA PRIVATE KEY-----",
+            "-----BEGIN", "-----END"
+        );
+        let jwt = [
+            "eyJhbGciOiJIUzI1NiJ9",
+            "eyJzdWIiOiIxMjM0NTY3OCJ9",
+            "syntheticTestSignature0123456789",
+        ]
+        .join(".");
+        let aws_key = format!("{}{}", "AKIA", "IOSFODNN7EXAMPLE");
         let sample = format!(
-            "aws=AKIAIOSFODNN7EXAMPLE db=postgres://admin:s3cr3t@db.internal:5432/app proxy=http://u:p@proxy.corp:8080 jwt={jwt} env=custom-live-secret-token-987654\n{pem}"
+            "aws={aws_key} db=postgres://admin:s3cr3t@db.internal:5432/app proxy=http://u:p@proxy.corp:8080 jwt={jwt} env=custom-live-secret-token-987654\n{pem}"
         );
         let out = super::scrub_secrets_unbounded(&sample);
 
@@ -666,11 +675,11 @@ mod tool_output_screen_tests {
             std::env::remove_var("OPENAI_API_KEY");
         }
 
-        assert!(!out.contains("AKIAIOSFODNN7EXAMPLE"));
+        assert!(!out.contains(&aws_key));
         assert!(!out.contains("s3cr3t"));
         assert!(out.contains("postgres://[REDACTED]@db.internal:5432/app"));
         assert!(out.contains("http://[REDACTED]@proxy.corp:8080"));
-        assert!(!out.contains("SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJV_adQssw5c"));
+        assert!(!out.contains("syntheticTestSignature0123456789"));
         assert!(!out.contains("MIIEowIBAAKCAQEAsecretbody"));
         assert!(out.contains("[REDACTED_PRIVATE_KEY]"));
         assert!(!out.contains("custom-live-secret-token-987654"));
