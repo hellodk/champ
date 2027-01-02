@@ -19,7 +19,7 @@ use crate::config_cmd::champ_home;
 use crate::file_lock::AdvisoryFileLock;
 use crate::remote_ssh::effective_local_state_dir;
 use crate::security::{
-    is_workspace_trusted, scrub_secrets_unbounded, write_atomic_secure_bytes_under,
+    is_workspace_trusted, redact_unbounded, write_atomic_secure_bytes_under,
 };
 
 pub const MAX_ENTRY_BYTES: usize = 4 * 1024;
@@ -170,7 +170,7 @@ fn read_markdown_no_symlink(path: &Path) -> Result<Option<String>, String> {
         ));
     }
     let raw = fs::read_to_string(path).map_err(|e| format!("failed to read memory entry: {e}"))?;
-    let scrubbed = scrub_secrets_unbounded(&raw);
+    let scrubbed = redact_unbounded(&raw);
     let capped: String = if scrubbed.len() > MAX_ENTRY_BYTES {
         let mut end = MAX_ENTRY_BYTES;
         while end > 0 && !scrubbed.is_char_boundary(end) {
@@ -343,7 +343,7 @@ pub fn save_entry(
     scope: MemoryScope,
 ) -> Result<MemoryEntry, String> {
     let valid = validate_slug(slug)?;
-    let scrubbed = scrub_secrets_unbounded(content).trim().to_string();
+    let scrubbed = redact_unbounded(content).trim().to_string();
     if scrubbed.is_empty() {
         return Err("memory content cannot be empty".to_string());
     }

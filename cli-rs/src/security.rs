@@ -475,7 +475,8 @@ fn libc_o_nofollow() -> i32 {
     }
 }
 
-pub fn scrub_secrets_unbounded(input: &str) -> String {
+/// Redact credentials, tokens, private keys, and sensitive env values without truncating.
+pub fn redact_unbounded(input: &str) -> String {
     use regex::Regex;
 
     static PATTERNS: OnceLock<Vec<(Regex, &'static str)>> = OnceLock::new();
@@ -541,7 +542,7 @@ pub fn scrub_secrets_unbounded(input: &str) -> String {
 
     // Dynamically redact live values of known & configured sensitive environment variables
     // (never cached in OnceLock so runtime/test env updates take effect immediately).
-    let mut env_secrets: Vec<String> = Vec::new();
+    let mut env_values: Vec<String> = Vec::new();
     for name in SENSITIVE_ENV_VARS
         .iter()
         .copied()
@@ -550,18 +551,22 @@ pub fn scrub_secrets_unbounded(input: &str) -> String {
     {
         if let Ok(val) = std::env::var(&name) {
             let trimmed = val.trim();
-            if trimmed.len() >= 12 && !env_secrets.iter().any(|s| s == trimmed) {
-                env_secrets.push(trimmed.to_string());
+            if trimmed.len() >= 12 && !env_values.iter().any(|s| s == trimmed) {
+                env_values.push(trimmed.to_string());
             }
         }
     }
-    env_secrets.sort_by_key(|s| std::cmp::Reverse(s.len()));
-    for secret in env_secrets {
-        if out.contains(&secret) {
-            out = out.replace(&secret, "[REDACTED]");
+    env_values.sort_by_key(|s| std::cmp::Reverse(s.len()));
+    for needle in env_values {
+        if out.contains(&needle) {
+            out = out.replace(&needle, "[REDACTED]");
         }
     }
     out
+}
+
+pub fn scrub_secrets_unbounded(input: &str) -> String {
+    redact_unbounded(input)
 }
 
 pub fn scrub_secrets_in_text(input: &str) -> String {
