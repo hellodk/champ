@@ -392,11 +392,32 @@ pub fn load_file_checkpoints(
     serde_json::from_str(&raw).map_err(|e| format!("corrupt checkpoint store: {e}"))
 }
 
+fn checkpoints_lock_file(workspace: &Path, session_id: &str) -> Result<std::path::PathBuf, String> {
+    if !is_valid_session_id(session_id) {
+        return Err(format!("invalid session id: {session_id}"));
+    }
+    Ok(checkpoint_state_root(workspace)?
+        .join(".champ")
+        .join("checkpoints")
+        .join(format!(".{session_id}.lock")))
+}
+
+fn acquire_checkpoint_lock(
+    workspace: &Path,
+    session_id: &str,
+    exclusive: bool,
+) -> Result<crate::file_lock::AdvisoryFileLock, String> {
+    let root = checkpoint_state_root(workspace)?;
+    let lock_path = checkpoints_lock_file(workspace, session_id)?;
+    crate::file_lock::AdvisoryFileLock::acquire_under(&root, &lock_path, exclusive)
+}
+
 pub fn create_file_checkpoint(
     workspace: &Path,
     session_id: &str,
     rel_paths: &[String],
 ) -> Result<String, String> {
+    let _lock = acquire_checkpoint_lock(workspace, session_id, true)?;
     let mut records = load_file_checkpoints(workspace, session_id)?;
     let id = format!("fcp-{}-{}", now_ms(), crate::security::random_hex(4));
     let mut entries = Vec::new();
@@ -441,6 +462,7 @@ pub fn record_post_checkpoint_hashes(
     session_id: &str,
     cp_id: &str,
 ) -> Result<(), String> {
+    let _lock = acquire_checkpoint_lock(workspace, session_id, true)?;
     let mut records = load_file_checkpoints(workspace, session_id)?;
     let Some(rec) = records.iter_mut().find(|r| r.id == cp_id) else {
         return Ok(());

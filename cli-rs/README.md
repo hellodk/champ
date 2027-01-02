@@ -28,7 +28,7 @@ Requires a running **OpenAI-compatible** local server (default Ollama `http://12
 | Config / policy | `config *`, `policy show\|validate` |
 | Workspace | `sessions`, `--list-skills`, `review *` |
 | Providers | `setup`, `doctor`, `provider list\|add\|test\|discover` |
-| Index | `index` / `index --status` (read-only; rebuild via `champ-ts`) |
+| Index | `index --status\|--rebuild\|--watch\|--clear`, `index search <query>` (hybrid vector + SQLite FTS5) |
 | Agent tools | read/search/docs, Jira/Confluence, `git_status` / `git_diff` / `git_log` |
 
 ## Tests

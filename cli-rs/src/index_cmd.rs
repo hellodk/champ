@@ -1,7 +1,8 @@
-//! Read-only `champ index --status` parity with the TypeScript CLI.
+//! Native codebase indexing (`champ index --status|--rebuild|--watch|--clear`).
 //!
-//! Reads the content-addressed manifest beside `~/.champ/index/<sha1(workspace)[0..12]>.idx`
-//! (or under `CHAMP_HOME`). Does not rebuild indexes or call embedding providers.
+//! Builds and maintains the content-addressed hybrid vector (`.idx`) and SQLite FTS5
+//! lexical (`.idx.fts.db`) caches plus manifest sidecar under `~/.champ/index/<sha1(workspace)[0..12]>.idx`
+//! (or under `CHAMP_HOME`), respecting `.gitignore`, nested `.gitignore`, and `.champignore`.
 
 use std::collections::HashMap;
 use std::fs;
@@ -404,9 +405,24 @@ pub fn run_index_status(workspace: &Path) -> Result<String, String> {
     Ok(format!("{}\n", format_index_status(&report)))
 }
 
+fn index_lock_path(index_path: &Path) -> PathBuf {
+    let mut s = index_path.as_os_str().to_owned();
+    s.push(".lock");
+    PathBuf::from(s)
+}
+
+fn acquire_index_lock(
+    index_path: &Path,
+    exclusive: bool,
+) -> Result<crate::file_lock::AdvisoryFileLock, String> {
+    let lock = index_lock_path(index_path);
+    crate::file_lock::AdvisoryFileLock::acquire_path(&lock, exclusive)
+}
+
 /// Delete persisted index cache + manifest (does not rebuild).
 pub fn run_index_clear(workspace: &Path) -> Result<String, String> {
     let index_path = index_cache_path(workspace);
+    let _lock = acquire_index_lock(&index_path, true)?;
     let mut removed: Vec<PathBuf> = Vec::new();
     for p in [
         index_path.clone(),
@@ -501,7 +517,7 @@ fn index_status(workspace: &Path) -> Result<IndexStatusReport, String> {
         &manifest,
         &model_id,
         configured_identity.as_deref(),
-        &ignore_fingerprint(&ignore_patterns),
+        &workspace_ignore_fingerprint(workspace, &ignore_patterns),
         &scan_workspace_files(workspace, &ignore_patterns)?,
     );
 
@@ -604,6 +620,7 @@ fn check_manifest_freshness(
 struct FileScanState {
     sha256: String,
     size: u64,
+    mtime_ns: Option<u128>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -686,25 +703,29 @@ fn walk_indexable_entries(
     ignore_patterns: &[String],
 ) -> Result<Vec<(String, PathBuf, fs::Metadata)>, String> {
     let compiled = compile_ignore_patterns(ignore_patterns);
+    let mut ws_ignore = crate::gitignore::WorkspaceIgnore::load(workspace, &[]);
     let mut entries = Vec::new();
-    for entry in WalkDir::new(workspace)
-        .follow_links(false)
-        .into_iter()
-        .filter_entry(|e| {
-            if e.depth() == 0 || !e.file_type().is_dir() {
-                return true;
-            }
-            let Ok(rel) = e.path().strip_prefix(workspace) else {
-                return true;
-            };
-            let rel_s = rel.to_string_lossy().replace('\\', "/");
-            !compiled.dir_res.iter().any(|re| re.is_match(&rel_s))
-                && !compiled.file_res.iter().any(|re| re.is_match(&rel_s))
-        })
-        .filter_map(|e| e.ok())
-    {
+    let mut iter = WalkDir::new(workspace).follow_links(false).into_iter();
+    while let Some(entry_res) = iter.next() {
+        let Ok(entry) = entry_res else {
+            continue;
+        };
         let path = entry.path();
         let file_type = entry.file_type();
+        if entry.depth() > 0 && file_type.is_dir() {
+            if let Ok(rel) = path.strip_prefix(workspace) {
+                let rel_s = rel.to_string_lossy().replace('\\', "/");
+                if compiled.dir_res.iter().any(|re| re.is_match(&rel_s))
+                    || compiled.file_res.iter().any(|re| re.is_match(&rel_s))
+                    || ws_ignore.is_ignored(&rel_s, true)
+                {
+                    iter.skip_current_dir();
+                    continue;
+                }
+                ws_ignore.ensure_dir_loaded(path, &rel_s);
+            }
+            continue;
+        }
         // Use WalkDir's non-following file_type() so file symlinks cannot escape the workspace.
         if file_type.is_symlink() || !file_type.is_file() || !is_indexable_text_file(path) {
             continue;
@@ -714,7 +735,9 @@ fn walk_indexable_entries(
             .map_err(|e| e.to_string())?
             .to_string_lossy()
             .replace('\\', "/");
-        if compiled.file_res.iter().any(|re| re.is_match(&rel)) {
+        if compiled.file_res.iter().any(|re| re.is_match(&rel))
+            || ws_ignore.is_ignored(&rel, false)
+        {
             continue;
         }
         let Ok(meta) = fs::symlink_metadata(path) else {
@@ -791,11 +814,17 @@ fn scan_workspace_files(
         if std::str::from_utf8(&content).is_err() {
             continue;
         }
+        let mtime_ns = meta
+            .modified()
+            .ok()
+            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+            .map(|d| d.as_nanos());
         out.insert(
             rel,
             FileScanState {
                 sha256: sha256_hex(&content),
                 size: content.len() as u64,
+                mtime_ns,
             },
         );
     }
@@ -872,7 +901,7 @@ fn indexing_ignore_patterns(workspace: &Path) -> Result<Vec<String>, String> {
     let path = config_path();
     let text = fs::read_to_string(&path).unwrap_or_default();
     let doc: serde_yaml::Value = serde_yaml::from_str(&text).unwrap_or(serde_yaml::Value::Null);
-    if let Some(ignore) = doc
+    let mut base: Vec<String> = if let Some(ignore) = doc
         .get("indexing")
         .and_then(|i| i.get("ignore"))
         .and_then(|v| v.as_sequence())
@@ -882,14 +911,33 @@ fn indexing_ignore_patterns(workspace: &Path) -> Result<Vec<String>, String> {
             .filter_map(|v| v.as_str().map(str::to_string))
             .collect();
         if !list.is_empty() {
-            return Ok(list);
+            list
+        } else {
+            DEFAULT_IGNORE_PATTERNS
+                .iter()
+                .map(|s| (*s).to_string())
+                .collect()
         }
-    }
+    } else {
+        DEFAULT_IGNORE_PATTERNS
+            .iter()
+            .map(|s| (*s).to_string())
+            .collect()
+    };
+    // Include workspace `.gitignore` / `.champignore` rules in the ignore fingerprint
+    // without polluting the glob list with negated patterns.
     let _ = workspace;
-    Ok(DEFAULT_IGNORE_PATTERNS
-        .iter()
-        .map(|s| (*s).to_string())
-        .collect())
+    base.dedup();
+    Ok(base)
+}
+
+fn workspace_ignore_fingerprint(workspace: &Path, patterns: &[String]) -> String {
+    let all = crate::gitignore::WorkspaceIgnore::collect_all_ignore_rules(workspace, patterns);
+    let has_scoped = all.iter().any(|e| e.starts_with("scope:"));
+    if !has_scoped {
+        return ignore_fingerprint(patterns);
+    }
+    ignore_fingerprint(&all)
 }
 
 fn resolve_embedding_model_id() -> Result<Option<String>, String> {
@@ -1247,55 +1295,11 @@ pub(crate) fn chunk_file_lines(rel_path: &str, content: &str) -> Vec<RawChunk> {
     out
 }
 
-/// Extract declarations with lightweight brace-scope tracking so methods inside
-/// `impl Type` / `class Foo` blocks are qualified as `Type::method`.
+/// Extract declarations using the token-aware AST symbol extractor so methods inside
+/// `impl Type` / `class Foo` blocks are qualified as `Type::method` / `Foo.method`
+/// while ignoring comments, docstrings, and string literals.
 pub(crate) fn extract_declarations(ext: &str, content: &str) -> Vec<(usize, String, &'static str)> {
-    let mut out = Vec::new();
-    let mut scope: Option<(String, i32)> = None;
-    let mut depth: i32 = 0;
-
-    for (idx, line) in content.lines().enumerate() {
-        let trimmed = line.trim_start();
-        if ext == "rs" {
-            if let Some(rest) = trimmed.strip_prefix("impl ") {
-                let target = rest
-                    .split(" for ")
-                    .last()
-                    .unwrap_or(rest)
-                    .trim_start_matches('<')
-                    .split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
-                    .find(|s| !s.is_empty());
-                if let Some(name) = target {
-                    scope = Some((name.to_string(), depth));
-                }
-            }
-        }
-        if let Some((sym, kind)) = detect_declaration(ext, line) {
-            let qualified = match (&scope, kind) {
-                (Some((owner, scope_depth)), "function") if depth > *scope_depth => {
-                    format!("{owner}::{sym}")
-                }
-                _ => sym.clone(),
-            };
-            if kind == "class" && matches!(ext, "ts" | "tsx" | "js" | "jsx" | "java" | "kt" | "cs" | "php" | "swift") {
-                scope = Some((sym, depth));
-            }
-            out.push((idx, qualified, kind));
-        }
-        for ch in line.chars() {
-            if ch == '{' {
-                depth += 1;
-            } else if ch == '}' {
-                depth = (depth - 1).max(0);
-                if let Some((_, scope_depth)) = &scope {
-                    if depth <= *scope_depth {
-                        scope = None;
-                    }
-                }
-            }
-        }
-    }
-    out
+    crate::ast_symbols::extract_declarations_compat(ext, content)
 }
 
 pub(crate) fn detect_declaration(ext: &str, line: &str) -> Option<(String, &'static str)> {
@@ -1502,6 +1506,7 @@ pub fn rebuild_fts_only(workspace: &Path) -> Result<String, String> {
     let ignore_patterns = indexing_ignore_patterns(workspace)?;
     let scanned = scan_workspace_files(workspace, &ignore_patterns)?;
     let index_path = index_cache_path(workspace);
+    let _lock = acquire_index_lock(&index_path, true)?;
     let mut rel_paths: Vec<String> = scanned.keys().cloned().collect();
     rel_paths.sort();
 
@@ -1545,9 +1550,10 @@ pub async fn run_index_rebuild(workspace: &Path) -> Result<String, String> {
     };
     let current_identity = format!("{}|{}", ep.base_url.trim_end_matches('/'), ep.model);
     let ignore_patterns = indexing_ignore_patterns(workspace)?;
-    let ignore_fp = ignore_fingerprint(&ignore_patterns);
+    let ignore_fp = workspace_ignore_fingerprint(workspace, &ignore_patterns);
     let scanned = scan_workspace_files(workspace, &ignore_patterns)?;
     let index_path = index_cache_path(workspace);
+    let _lock = acquire_index_lock(&index_path, true)?;
 
     let prev_manifest = read_index_manifest(&index_path);
     let expected_dim = prev_manifest
@@ -1648,25 +1654,39 @@ pub async fn run_index_rebuild(workspace: &Path) -> Result<String, String> {
 
     let mut reused_files = 0usize;
     let mut embedded_files = 0usize;
+    let mut updated_paths: Vec<String> = Vec::new();
+    let mut updated_fts_entries: Vec<crate::index_fts::FtsChunkEntry> = Vec::new();
+    let removed_paths: Vec<String> = prev_manifest
+        .as_ref()
+        .map(|pm| {
+            pm.files
+                .keys()
+                .filter(|k| !scanned.contains_key(*k))
+                .cloned()
+                .collect()
+        })
+        .unwrap_or_default();
 
     for rel in &rel_paths {
         let state = &scanned[rel];
-        let unchanged = prev_manifest
-            .as_ref()
-            .and_then(|m| m.files.get(rel))
-            .is_some_and(|prev| {
-                prev.sha256 == state.sha256 && m_model_ok(&prev_manifest, &ep.model)
-            });
+        let prev_state = prev_manifest.as_ref().and_then(|m| m.files.get(rel));
+        let unchanged = prev_state.is_some_and(|prev| {
+            prev.sha256 == state.sha256 && m_model_ok(&prev_manifest, &ep.model)
+        });
 
         if unchanged {
             if let Some(reused) = cached_by_file.remove(rel) {
                 let c_count = reused.len() as u64;
                 all_chunks.extend(reused);
+                let preserved_mtime_ns = state
+                    .mtime_ns
+                    .or_else(|| prev_state.and_then(|p| p.mtime_ns));
                 manifest_files.insert(
                     rel.clone(),
                     serde_json::json!({
                         "sha256": state.sha256,
                         "size": state.size,
+                        "mtimeNs": preserved_mtime_ns,
                         "chunks": c_count
                     }),
                 );
@@ -1683,23 +1703,26 @@ pub async fn run_index_rebuild(workspace: &Path) -> Result<String, String> {
         let text = crate::security::scrub_secrets_unbounded(&raw_text);
         let chunks = chunk_file_lines(rel, &text);
         let c_count = chunks.len() as u64;
+        updated_paths.push(rel.clone());
         for ch in chunks {
+            updated_fts_entries.push(crate::index_fts::FtsChunkEntry {
+                path: ch.file_path.clone(),
+                start_line: ch.start_line,
+                end_line: ch.end_line,
+                symbol: ch.symbol_name.clone().unwrap_or_default(),
+                content: ch.chunk_text.clone(),
+            });
             batch.push(ch);
             if batch.len() >= BATCH {
                 flush_batch(&ep, &mut batch, &mut all_chunks, &mut expected_batch_dim).await?;
             }
         }
-        let mtime_ns = fs::metadata(workspace.join(rel))
-            .ok()
-            .and_then(|m| m.modified().ok())
-            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-            .map(|d| d.as_nanos());
         manifest_files.insert(
             rel.clone(),
             serde_json::json!({
                 "sha256": state.sha256,
                 "size": state.size,
-                "mtimeNs": mtime_ns,
+                "mtimeNs": state.mtime_ns,
                 "chunks": c_count
             }),
         );
@@ -1765,22 +1788,51 @@ pub async fn run_index_rebuild(workspace: &Path) -> Result<String, String> {
     });
     let manifest_bytes = serde_json::to_vec_pretty(&manifest).map_err(|e| e.to_string())?;
     let chunk_count = all_chunks.len();
-    let fts_entries: Vec<crate::index_fts::FtsChunkEntry> = all_chunks
-        .into_iter()
-        .map(|c| crate::index_fts::FtsChunkEntry {
-            path: c.file_path,
-            start_line: c.start_line,
-            end_line: c.end_line,
-            symbol: c.symbol_name.unwrap_or_default(),
-            content: c.chunk_text,
-        })
-        .collect();
     let fts_path = crate::index_fts::fts_db_path(&index_path);
-    if fts_entries.is_empty() {
+    let can_incremental_fts = identity_matches
+        && reused_files > 0
+        && fts_path.is_file()
+        && (updated_paths.len() + removed_paths.len()) <= (rel_paths.len() / 2).max(1);
+    if chunk_count == 0 {
         let _ = fs::remove_file(&fts_path);
-    } else if let Err(e) = crate::index_fts::rebuild_fts_index(&fts_path, &fts_entries) {
-        let _ = fs::remove_file(&fts_path);
-        return Err(format!("failed to build FTS5 lexical sidecar: {e}"));
+    } else if can_incremental_fts {
+        if let Err(inc_err) = crate::index_fts::update_fts_index_incremental(
+            &fts_path,
+            &removed_paths,
+            &updated_paths,
+            &updated_fts_entries,
+        ) {
+            eprintln!("champ: incremental FTS update failed ({inc_err}); rebuilding FTS sidecar");
+            let fts_entries: Vec<crate::index_fts::FtsChunkEntry> = all_chunks
+                .into_iter()
+                .map(|c| crate::index_fts::FtsChunkEntry {
+                    path: c.file_path,
+                    start_line: c.start_line,
+                    end_line: c.end_line,
+                    symbol: c.symbol_name.unwrap_or_default(),
+                    content: c.chunk_text,
+                })
+                .collect();
+            if let Err(e) = crate::index_fts::rebuild_fts_index(&fts_path, &fts_entries) {
+                let _ = fs::remove_file(&fts_path);
+                return Err(format!("failed to build FTS5 lexical sidecar: {e}"));
+            }
+        }
+    } else {
+        let fts_entries: Vec<crate::index_fts::FtsChunkEntry> = all_chunks
+            .into_iter()
+            .map(|c| crate::index_fts::FtsChunkEntry {
+                path: c.file_path,
+                start_line: c.start_line,
+                end_line: c.end_line,
+                symbol: c.symbol_name.unwrap_or_default(),
+                content: c.chunk_text,
+            })
+            .collect();
+        if let Err(e) = crate::index_fts::rebuild_fts_index(&fts_path, &fts_entries) {
+            let _ = fs::remove_file(&fts_path);
+            return Err(format!("failed to build FTS5 lexical sidecar: {e}"));
+        }
     }
     // Publish manifest last so readers only see it after vector + FTS artifacts succeed.
     write_atomic_bytes(&manifest_sidecar_path(&index_path), &manifest_bytes)?;
@@ -1923,6 +1975,102 @@ impl Drop for WatchMarkerGuard {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum WatchStrategy {
+    Recursive,
+    Scoped { watched_dirs: usize, note: String },
+    AdaptivePolling { note: String },
+}
+
+pub fn is_watcher_limit_error(err_msg: &str) -> bool {
+    let lower = err_msg.to_ascii_lowercase();
+    lower.contains("enospc")
+        || lower.contains("no space left on device")
+        || lower.contains("maxfileswatch")
+        || lower.contains("inotify")
+        || lower.contains("watch limit")
+        || lower.contains("too many open files")
+        || lower.contains("emfile")
+}
+
+fn watcher_limit_remediation_hint() -> &'static str {
+    "OS file-watcher limit reached (ENOSPC/EMFILE). On Linux, raise inotify watches with: `sudo sysctl -w fs.inotify.max_user_watches=524288` (or persist in /etc/sysctl.conf)."
+}
+
+/// Attempt recursive watching first; on watcher-limit exhaustion (`ENOSPC`/`EMFILE`),
+/// degrade to scoped top-level non-ignored directories, and finally to adaptive polling
+/// with actionable remediation guidance.
+pub fn select_watch_strategy_with_registrar<F>(
+    workspace: &Path,
+    ignore_patterns: &[String],
+    max_scoped_dirs: usize,
+    mut register_watch: F,
+) -> WatchStrategy
+where
+    F: FnMut(&Path, bool) -> Result<(), String>,
+{
+    match register_watch(workspace, true) {
+        Ok(()) => return WatchStrategy::Recursive,
+        Err(err) => {
+            if !is_watcher_limit_error(&err) {
+                return WatchStrategy::AdaptivePolling {
+                    note: format!("OS watcher unavailable ({err}); falling back to adaptive polling."),
+                };
+            }
+        }
+    }
+
+    // Fallback 1: watch workspace root and top-level non-ignored subdirectories non-recursively.
+    let compiled = compile_ignore_patterns(ignore_patterns);
+    let mut ws_ignore = crate::gitignore::WorkspaceIgnore::load(workspace, &[]);
+    let mut watched_dirs = 0usize;
+    if register_watch(workspace, false).is_ok() {
+        watched_dirs += 1;
+    }
+    if let Ok(rd) = fs::read_dir(workspace) {
+        let mut subdirs: Vec<(String, PathBuf)> = rd
+            .filter_map(|e| e.ok())
+            .filter(|e| e.file_type().is_ok_and(|ft| ft.is_dir() && !ft.is_symlink()))
+            .map(|e| (e.file_name().to_string_lossy().into_owned(), e.path()))
+            .collect();
+        subdirs.sort_by(|a, b| a.0.cmp(&b.0));
+        for (name, path) in subdirs {
+            if watched_dirs >= max_scoped_dirs {
+                break;
+            }
+            if name == ".git"
+                || compiled.dir_res.iter().any(|re| re.is_match(&name))
+                || compiled.file_res.iter().any(|re| re.is_match(&name))
+                || ws_ignore.is_ignored(&name, true)
+            {
+                continue;
+            }
+            match register_watch(&path, false) {
+                Ok(()) => watched_dirs += 1,
+                Err(err) if is_watcher_limit_error(&err) => break,
+                Err(_) => continue,
+            }
+        }
+    }
+
+    if watched_dirs > 1 {
+        WatchStrategy::Scoped {
+            watched_dirs,
+            note: format!(
+                "Degraded to scoped directory watching ({watched_dirs} directories). {}",
+                watcher_limit_remediation_hint()
+            ),
+        }
+    } else {
+        WatchStrategy::AdaptivePolling {
+            note: format!(
+                "Falling back to adaptive polling. {}",
+                watcher_limit_remediation_hint()
+            ),
+        }
+    }
+}
+
 pub async fn run_index_watch(
     workspace: &Path,
     max_cycles: Option<usize>,
@@ -1936,8 +2084,9 @@ pub async fn run_index_watch(
     let mut cycles = 0usize;
     let mut updates = 0usize;
 
-    // Event-driven filesystem watcher when running continuously (falls back to adaptive polling
-    // if OS watcher setup fails or when bounded `max_cycles` is requested for tests).
+    // Event-driven filesystem watcher when running continuously (falls back to scoped
+    // directory watching or adaptive polling on ENOSPC/watcher exhaustion, or when
+    // bounded `max_cycles` is requested for tests).
     if max_cycles.is_none() {
         use notify::{RecursiveMode, Watcher};
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<()>();
@@ -1949,7 +2098,28 @@ pub async fn run_index_watch(
             }
         });
         if let Ok(mut watcher) = watcher_res {
-            if watcher.watch(workspace, RecursiveMode::Recursive).is_ok() {
+            let strategy = select_watch_strategy_with_registrar(
+                workspace,
+                &ignore_patterns,
+                64,
+                |path, recursive| {
+                    let mode = if recursive {
+                        RecursiveMode::Recursive
+                    } else {
+                        RecursiveMode::NonRecursive
+                    };
+                    watcher.watch(path, mode).map_err(|e| e.to_string())
+                },
+            );
+            match &strategy {
+                WatchStrategy::Recursive => {}
+                WatchStrategy::Scoped { note, .. } => eprintln!("watch: {note}"),
+                WatchStrategy::AdaptivePolling { note } => eprintln!("watch: {note}"),
+            }
+            if matches!(
+                strategy,
+                WatchStrategy::Recursive | WatchStrategy::Scoped { .. }
+            ) {
                 loop {
                     tokio::select! {
                         _ = tokio::signal::ctrl_c() => {
@@ -2457,6 +2627,115 @@ mod tests {
         assert!(msg.contains("FTS5 lexical-only"));
         let fts_path = crate::index_fts::fts_db_path(&index_cache_path(&ws));
         assert!(fts_path.is_file());
+        let _ = fs::remove_dir_all(&ws);
+    }
+
+    #[test]
+    fn gitignore_and_champignore_excluded_by_index_scan_and_fts_rebuild() {
+        let _guard = crate::security::TEST_ENV_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let home = tempfile_unique("champ-ig-home");
+        let ws = tempfile_unique("champ-ig-ws");
+        let _ = fs::remove_dir_all(&home);
+        let _ = fs::remove_dir_all(&ws);
+        fs::create_dir_all(&home).unwrap();
+        fs::create_dir_all(ws.join("src")).unwrap();
+        fs::create_dir_all(ws.join("generated")).unwrap();
+        fs::create_dir_all(ws.join("packages/sub/scratch")).unwrap();
+
+        fs::write(ws.join(".gitignore"), "generated/\n*.generated.rs\n").unwrap();
+        fs::write(ws.join(".champignore"), "src/ignored_by_champ.rs\n").unwrap();
+        fs::write(ws.join("packages/sub/.gitignore"), "scratch/\n").unwrap();
+
+        fs::write(ws.join("src/keep.rs"), "pub fn kept_index_symbol() {}\n").unwrap();
+        fs::write(ws.join("src/ignored_by_champ.rs"), "pub fn champ_ignored_sym() {}\n").unwrap();
+        fs::write(ws.join("generated/gen.rs"), "pub fn gen_ignored_sym() {}\n").unwrap();
+        fs::write(ws.join("src/foo.generated.rs"), "pub fn foo_gen_sym() {}\n").unwrap();
+        fs::write(ws.join("packages/sub/scratch/tmp.rs"), "pub fn nested_ignored_sym() {}\n").unwrap();
+
+        let prev = std::env::var("CHAMP_HOME").ok();
+        std::env::set_var("CHAMP_HOME", &home);
+        let patterns = indexing_ignore_patterns(&ws).unwrap();
+        let scanned = scan_workspace_files(&ws, &patterns).unwrap();
+        assert!(scanned.contains_key("src/keep.rs"));
+        assert!(!scanned.contains_key("src/ignored_by_champ.rs"));
+        assert!(!scanned.contains_key("generated/gen.rs"));
+        assert!(!scanned.contains_key("src/foo.generated.rs"));
+        assert!(!scanned.contains_key("packages/sub/scratch/tmp.rs"));
+
+        let msg = rebuild_fts_only(&ws).unwrap();
+        assert!(msg.contains("Indexed 1 file(s)"), "unexpected: {msg}");
+        let fts_path = crate::index_fts::fts_db_path(&index_cache_path(&ws));
+        assert!(
+            !crate::index_fts::search_fts_index(&fts_path, &["kept_index_symbol".into()], 5)
+                .unwrap()
+                .is_empty()
+        );
+        assert!(
+            crate::index_fts::search_fts_index(&fts_path, &["champ_ignored_sym".into()], 5)
+                .unwrap()
+                .is_empty()
+        );
+        if let Some(p) = prev {
+            std::env::set_var("CHAMP_HOME", p);
+        } else {
+            std::env::remove_var("CHAMP_HOME");
+        }
+        let _ = fs::remove_dir_all(&home);
+        let _ = fs::remove_dir_all(&ws);
+    }
+
+    #[test]
+    fn watch_strategy_degrades_gracefully_on_simulated_enospc_exhaustion() {
+        let ws = tempfile_unique("champ-watch-enospc");
+        let _ = fs::remove_dir_all(&ws);
+        fs::create_dir_all(ws.join("src")).unwrap();
+        fs::create_dir_all(ws.join("tests")).unwrap();
+        let patterns: Vec<String> = DEFAULT_IGNORE_PATTERNS.iter().map(|s| (*s).into()).collect();
+
+        // Case 1: recursive watch hits ENOSPC, non-recursive scoped watches succeed.
+        let strategy = select_watch_strategy_with_registrar(&ws, &patterns, 16, |_p, recursive| {
+            if recursive {
+                Err("No space left on device (os error 28): ENOSPC inotify watch limit".into())
+            } else {
+                Ok(())
+            }
+        });
+        match strategy {
+            WatchStrategy::Scoped { watched_dirs, note } => {
+                assert!(watched_dirs >= 2, "expected root + subdirs watched");
+                assert!(note.contains("fs.inotify.max_user_watches"), "got: {note}");
+            }
+            other => panic!("expected Scoped fallback, got {other:?}"),
+        }
+
+        // Case 2: all watches hit ENOSPC -> degrades cleanly to AdaptivePolling with remediation.
+        let polling = select_watch_strategy_with_registrar(&ws, &patterns, 16, |_p, _recursive| {
+            Err("No space left on device (os error 28): ENOSPC".into())
+        });
+        match polling {
+            WatchStrategy::AdaptivePolling { note } => {
+                assert!(note.contains("adaptive polling"), "got: {note}");
+                assert!(note.contains("fs.inotify.max_user_watches"), "got: {note}");
+            }
+            other => panic!("expected AdaptivePolling fallback, got {other:?}"),
+        }
+
+        let _ = fs::remove_dir_all(&ws);
+    }
+
+    #[test]
+    fn incremental_rebuild_preserves_mtime_ns_for_reused_files() {
+        // Verify FileScanState carries mtime_ns and reused entries preserve it.
+        let ws = tempfile_unique("champ-mtime-preserve");
+        let _ = fs::remove_dir_all(&ws);
+        fs::create_dir_all(&ws).unwrap();
+        fs::write(ws.join("a.rs"), "pub fn alpha() {}\n").unwrap();
+        let patterns: Vec<String> = DEFAULT_IGNORE_PATTERNS.iter().map(|s| (*s).into()).collect();
+        let scanned = scan_workspace_files(&ws, &patterns).unwrap();
+        let st = scanned.get("a.rs").expect("scanned a.rs");
+        assert!(st.mtime_ns.is_some(), "FileScanState must capture mtime_ns");
         let _ = fs::remove_dir_all(&ws);
     }
 

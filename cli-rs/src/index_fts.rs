@@ -75,6 +75,68 @@ pub fn rebuild_fts_index(db_path: &Path, entries: &[FtsChunkEntry]) -> Result<()
     Ok(())
 }
 
+/// Incrementally update an existing SQLite FTS5 index sidecar by deleting rows
+/// for removed/modified files and inserting updated chunk entries in a single
+/// transaction. Falls back to full atomic rebuild if the DB is missing or invalid.
+pub fn update_fts_index_incremental(
+    db_path: &Path,
+    removed_paths: &[String],
+    updated_paths: &[String],
+    updated_entries: &[FtsChunkEntry],
+) -> Result<(), String> {
+    if !db_path.is_file() {
+        return rebuild_fts_index(db_path, updated_entries);
+    }
+    if removed_paths.is_empty() && updated_paths.is_empty() && updated_entries.is_empty() {
+        return Ok(());
+    }
+    let mut conn = Connection::open(db_path).map_err(|e| format!("open fts db: {e}"))?;
+    let has_table: bool = conn
+        .query_row(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='chunks'",
+            [],
+            |_| Ok(true),
+        )
+        .unwrap_or(false);
+    if !has_table {
+        drop(conn);
+        return Err("existing fts db missing chunks table".into());
+    }
+    let tx = conn
+        .transaction()
+        .map_err(|e| format!("begin incremental fts transaction: {e}"))?;
+    {
+        let mut del_stmt = tx
+            .prepare("DELETE FROM chunks WHERE path = ?1")
+            .map_err(|e| format!("prepare fts delete: {e}"))?;
+        for path in removed_paths.iter().chain(updated_paths.iter()) {
+            del_stmt
+                .execute(params![path])
+                .map_err(|e| format!("delete fts chunks for {path}: {e}"))?;
+        }
+        let mut ins_stmt = tx
+            .prepare(
+                "INSERT INTO chunks (path, start_line, end_line, symbol, content)
+                 VALUES (?1, ?2, ?3, ?4, ?5)",
+            )
+            .map_err(|e| format!("prepare fts insert: {e}"))?;
+        for e in updated_entries {
+            ins_stmt
+                .execute(params![
+                    e.path,
+                    e.start_line as i64,
+                    e.end_line as i64,
+                    e.symbol,
+                    e.content
+                ])
+                .map_err(|err| format!("insert fts chunk: {err}"))?;
+        }
+    }
+    tx.commit()
+        .map_err(|e| format!("commit incremental fts transaction: {e}"))?;
+    Ok(())
+}
+
 /// Build a safe FTS5 MATCH expression from normalized search terms.
 fn build_fts_query(terms: &[String]) -> Option<String> {
     let mut clauses = Vec::new();
@@ -184,6 +246,79 @@ mod tests {
         assert!(!hits.is_empty());
         assert_eq!(hits[0].0, "src/auth.rs");
         assert!(hits[0].3 > 0.0 && hits[0].3 <= 1.0);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn incremental_fts_update_replaces_only_changed_and_removed_files() {
+        let dir = std::env::temp_dir().join(format!("champ-fts-inc-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let db = dir.join("test.idx.fts.db");
+
+        let initial = vec![
+            FtsChunkEntry {
+                path: "src/keep.rs".into(),
+                start_line: 1,
+                end_line: 10,
+                symbol: "unchanged_anchor".into(),
+                content: "pub fn unchanged_anchor() {}".into(),
+            },
+            FtsChunkEntry {
+                path: "src/edit.rs".into(),
+                start_line: 1,
+                end_line: 10,
+                symbol: "old_symbol_alpha".into(),
+                content: "pub fn old_symbol_alpha() {}".into(),
+            },
+            FtsChunkEntry {
+                path: "src/remove.rs".into(),
+                start_line: 1,
+                end_line: 10,
+                symbol: "deleted_symbol_beta".into(),
+                content: "pub fn deleted_symbol_beta() {}".into(),
+            },
+        ];
+        rebuild_fts_index(&db, &initial).expect("initial fts");
+
+        update_fts_index_incremental(
+            &db,
+            &["src/remove.rs".into()],
+            &["src/edit.rs".into()],
+            &[FtsChunkEntry {
+                path: "src/edit.rs".into(),
+                start_line: 1,
+                end_line: 12,
+                symbol: "new_symbol_gamma".into(),
+                content: "pub fn new_symbol_gamma() {}".into(),
+            }],
+        )
+        .expect("incremental update");
+
+        assert!(
+            !search_fts_index(&db, &["unchanged_anchor".into()], 5)
+                .unwrap()
+                .is_empty(),
+            "unchanged file should remain indexed"
+        );
+        assert!(
+            search_fts_index(&db, &["old_symbol_alpha".into()], 5)
+                .unwrap()
+                .is_empty(),
+            "old edited symbol should be removed"
+        );
+        assert!(
+            !search_fts_index(&db, &["new_symbol_gamma".into()], 5)
+                .unwrap()
+                .is_empty(),
+            "new edited symbol should be indexed"
+        );
+        assert!(
+            search_fts_index(&db, &["deleted_symbol_beta".into()], 5)
+                .unwrap()
+                .is_empty(),
+            "removed file should be deleted"
+        );
 
         let _ = fs::remove_dir_all(&dir);
     }

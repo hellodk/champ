@@ -462,9 +462,16 @@ impl AgentRuntimeContext {
                 "\nMode: read-only. Do not call run_terminal_cmd or write/edit tools; use repo_map, repo_inventory, file_search, grep_search, codebase_search, and read_file(start_line/end_line) / read_files.",
             );
         }
-        if let Ok(repo_map) =
-            tools::build_repo_map(workspace, ".", 60, 1_500, &[], read_only, auto_approve)
-        {
+        if let Ok(repo_map) = tools::build_repo_map_with_budget(
+            workspace,
+            ".",
+            60,
+            1_500,
+            &[],
+            read_only,
+            auto_approve,
+            tools::TraversalBudget::startup_repo_map(),
+        ) {
             if !repo_map.starts_with("No indexed symbol declarations found") {
                 sys_prompt.push_str("\n\n[Workspace repository map]\n");
                 sys_prompt.push_str(repo_map.trim());

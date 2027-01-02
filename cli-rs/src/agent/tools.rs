@@ -283,12 +283,13 @@ pub fn tool_specs(read_only: bool, mcp: Option<&crate::mcp_client::McpHub>) -> V
         ),
         tool(
             "repo_map",
-            "Return a compact symbol/signature map of the workspace or subdirectory (functions, classes, structs, enums, traits, interfaces, Terraform blocks grouped by file) to understand architecture before reading full files.",
+            "Return a compact AST-extracted, cross-file reference-ranked symbol/signature map of the workspace or subdirectory tailored to a configurable token/char budget.",
             json!({
                 "type": "object",
                 "properties": {
                     "path": { "type": "string", "description": "Optional subdirectory path (default '.')" },
                     "max_files": { "type": "integer", "description": "Maximum source files to scan (default 300, max 1000)" },
+                    "max_tokens": { "type": "integer", "description": "Optional token budget for the symbol map (1 token ~= 4 chars, overrides max_chars when set)" },
                     "max_chars": { "type": "integer", "description": "Maximum output characters (default 12000, max 32000)" }
                 }
             }),
@@ -299,26 +300,31 @@ pub fn tool_specs(read_only: bool, mcp: Option<&crate::mcp_client::McpHub>) -> V
         })),
         tool(
             "file_search",
-            "Find files matching a glob pattern (e.g. '**/*.rs' or 'src/*.ts') in the workspace.",
+            "Find files matching a glob pattern (e.g. '**/*.rs' or 'src/*.ts') in the workspace, respecting .gitignore/.champignore and sorted by most recently modified first.",
             json!({
                 "type": "object",
                 "properties": {
                     "pattern": { "type": "string" },
                     "path": { "type": "string" },
-                    "limit": { "type": "integer", "description": "Maximum number of results to return" }
+                    "limit": { "type": "integer", "description": "Maximum number of results to return" },
+                    "offset": { "type": "integer", "description": "Optional start offset for pagination (default 0)" }
                 },
                 "required": ["pattern"]
             }),
         ),
         tool(
             "grep_search",
-            "Regex search in workspace text files (supports glob filter, caseSensitive/case_insensitive, contextLines/context_lines).",
+            "Regex search in workspace text files (supports output_mode: content|files_with_matches|count, offset/limit pagination, glob filter, caseSensitive/case_insensitive, contextLines/context_lines).",
             json!({
                 "type": "object",
                 "properties": {
                     "pattern": { "type": "string" },
                     "path": { "type": "string" },
                     "glob": { "type": "string" },
+                    "output_mode": { "type": "string", "enum": ["content", "files_with_matches", "count"], "description": "Output format: matching lines ('content', default), file paths ('files_with_matches'), or per-file match counts ('count')" },
+                    "offset": { "type": "integer", "description": "Skip first N results for pagination (default 0)" },
+                    "limit": { "type": "integer", "description": "Maximum number of results to return (default 100, max 500)" },
+                    "head_limit": { "type": "integer", "description": "Alias for limit" },
                     "caseSensitive": { "type": "boolean" },
                     "case_insensitive": { "type": "boolean" },
                     "contextLines": { "type": "integer" },
@@ -1145,7 +1151,73 @@ pub async fn execute_inner(
     .await
 }
 
-pub(crate) fn build_repo_map(
+/// Wall-clock and entry-count budget bounding directory traversals on large monorepos.
+#[derive(Debug, Clone)]
+pub struct TraversalBudget {
+    deadline: std::time::Instant,
+    max_entries: usize,
+    visited: usize,
+    pub truncated: bool,
+}
+
+impl TraversalBudget {
+    pub fn new(max_ms: u64, max_entries: usize) -> Self {
+        Self {
+            deadline: std::time::Instant::now() + std::time::Duration::from_millis(max_ms),
+            max_entries: max_entries.max(1),
+            visited: 0,
+            truncated: false,
+        }
+    }
+
+    /// Strict sub-second budget for automatic startup `repo_map` generation.
+    pub fn startup_repo_map() -> Self {
+        let ms = std::env::var("CHAMP_REPO_MAP_BUDGET_MS")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .map(|n| n.clamp(50, 5_000))
+            .unwrap_or(450);
+        let max_entries = std::env::var("CHAMP_REPO_MAP_MAX_ENTRIES")
+            .ok()
+            .and_then(|v| v.trim().parse::<usize>().ok())
+            .map(|n| n.clamp(100, 100_000))
+            .unwrap_or(4_000);
+        Self::new(ms, max_entries)
+    }
+
+    /// Bounded budget for interactive/tool fallback walks (`file_search`, `grep_search`, `repo_inventory`).
+    pub fn default_walk() -> Self {
+        let ms = std::env::var("CHAMP_WALK_BUDGET_MS")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .map(|n| n.clamp(100, 30_000))
+            .unwrap_or(3_000);
+        let max_entries = std::env::var("CHAMP_WALK_MAX_ENTRIES")
+            .ok()
+            .and_then(|v| v.trim().parse::<usize>().ok())
+            .map(|n| n.clamp(500, 500_000))
+            .unwrap_or(50_000);
+        Self::new(ms, max_entries)
+    }
+
+    /// Record one visited entry and return `false` when the budget is exhausted.
+    #[inline]
+    pub fn step(&mut self) -> bool {
+        self.visited += 1;
+        if self.visited > self.max_entries {
+            self.truncated = true;
+            return false;
+        }
+        // Check wall-clock every 64 entries to avoid syscall overhead in tight loops.
+        if (self.visited & 63) == 0 && std::time::Instant::now() >= self.deadline {
+            self.truncated = true;
+            return false;
+        }
+        true
+    }
+}
+
+pub fn build_repo_map(
     workspace: &Path,
     sub: &str,
     max_files: usize,
@@ -1154,37 +1226,76 @@ pub(crate) fn build_repo_map(
     headless: bool,
     auto_approve: bool,
 ) -> Result<String, String> {
+    build_repo_map_with_budget(
+        workspace,
+        sub,
+        max_files,
+        max_chars,
+        session_rules,
+        headless,
+        auto_approve,
+        TraversalBudget::default_walk(),
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn build_repo_map_with_budget(
+    workspace: &Path,
+    sub: &str,
+    max_files: usize,
+    max_chars: usize,
+    session_rules: &[crate::policy_cmd::PolicyRule],
+    headless: bool,
+    auto_approve: bool,
+    mut budget: TraversalBudget,
+) -> Result<String, String> {
     let root = resolve_in_workspace(workspace, sub)?;
     let layers = load_search_policy_layers(workspace, session_rules)?;
-    let mut entries: Vec<(String, Vec<(usize, String, &'static str)>)> = Vec::new();
+    let mut ws_ignore = crate::gitignore::WorkspaceIgnore::load(workspace, &[]);
+    let mut entries: Vec<crate::ast_symbols::FileSymbolEntry> = Vec::new();
     let mut scanned_files = 0usize;
 
-    for entry in WalkDir::new(&root)
-        .sort_by_file_name()
-        .into_iter()
-        .filter_entry(|e| {
-            !should_skip_dir(e.path(), &root)
-                && (!e.file_type().is_dir()
-                    || e.path() == root.as_path()
-                    || entry_readable_under_policy(
+    let mut iter = WalkDir::new(&root).sort_by_file_name().into_iter();
+    while let Some(entry_res) = iter.next() {
+        if !budget.step() || scanned_files >= max_files {
+            break;
+        }
+        let Ok(entry) = entry_res else {
+            continue;
+        };
+        let path = entry.path();
+        if entry.file_type().is_dir() {
+            if path != root.as_path() {
+                let rel_d = strip_prefix(workspace, path).replace('\\', "/");
+                if should_skip_dir(path, &root)
+                    || ws_ignore.is_ignored(&rel_d, true)
+                    || !entry_readable_under_policy(
                         &layers,
                         workspace,
-                        e.path(),
+                        path,
                         true,
                         headless,
                         auto_approve,
-                    ))
-        })
-        .filter_map(|e| e.ok())
-    {
+                    )
+                {
+                    iter.skip_current_dir();
+                    continue;
+                }
+                ws_ignore.ensure_dir_loaded(path, &rel_d);
+            }
+            continue;
+        }
         if !entry.file_type().is_file() {
             continue;
         }
-        if scanned_files >= max_files {
-            break;
-        }
-        let path = entry.path();
         if !crate::index_cmd::is_indexable_text_file(path) {
+            continue;
+        }
+        let rel = path
+            .strip_prefix(workspace)
+            .map(|p| p.to_string_lossy().replace('\\', "/"))
+            .unwrap_or_else(|_| path.display().to_string());
+        if ws_ignore.is_ignored(&rel, false) {
             continue;
         }
         if !entry_readable_under_policy(&layers, workspace, path, false, headless, auto_approve) {
@@ -1205,54 +1316,22 @@ pub(crate) fn build_repo_map(
             .and_then(|e| e.to_str())
             .unwrap_or("")
             .to_ascii_lowercase();
-        let symbols = crate::index_cmd::extract_declarations(&ext, &content);
+        let symbols = crate::ast_symbols::extract_ast_symbols(&ext, &content);
         if !symbols.is_empty() {
-            let rel = path
-                .strip_prefix(workspace)
-                .map(|p| p.to_string_lossy().replace('\\', "/"))
-                .unwrap_or_else(|_| path.display().to_string());
-            entries.push((rel, symbols));
+            let referenced_idents = crate::ast_symbols::extract_referenced_identifiers(&ext, &content);
+            entries.push(crate::ast_symbols::FileSymbolEntry {
+                rel_path: rel,
+                symbols,
+                referenced_idents,
+            });
         }
     }
 
-    if entries.is_empty() {
-        return Ok(format!(
-            "No indexed symbol declarations found under '{sub}' (scanned {scanned_files} file(s)).\n"
-        ));
-    }
-    let mut dir_counts: std::collections::BTreeMap<String, usize> =
-        std::collections::BTreeMap::new();
-    for (rel, _) in &entries {
-        let top = match rel.split_once('/') {
-            Some((first, _)) => format!("{first}/"),
-            None => "(root)".to_string(),
-        };
-        *dir_counts.entry(top).or_insert(0) += 1;
-    }
-    let dir_summary = dir_counts
-        .iter()
-        .map(|(d, c)| format!("{d} ({c})"))
-        .collect::<Vec<_>>()
-        .join(", ");
-    let mut out = format!(
-        "Repository symbol map under '{sub}' ({} file(s) with declarations, {scanned_files} scanned):\nTop-level modules: {dir_summary}\n",
-        entries.len()
-    );
-    let mut truncated = false;
-    for (rel, symbols) in entries {
-        let mut block = format!("\n{rel}\n");
-        for (line_no, sym, kind) in symbols.into_iter().take(40) {
-            block.push_str(&format!("  L{line_no}: [{kind}] {sym}\n"));
-        }
-        if out.len() + block.len() > max_chars {
-            truncated = true;
-            break;
-        }
-        out.push_str(&block);
-    }
-    if truncated {
+    let mut out =
+        crate::ast_symbols::rank_and_format_repo_map(sub, scanned_files, entries, max_chars);
+    if budget.truncated {
         out.push_str(
-            "\n... [repo_map truncated to max_chars; pass a subdirectory `path` to inspect further]\n",
+            "\n... [directory traversal capped by monorepo budget; pass a narrower `path` for deeper symbol maps]\n",
         );
     }
     Ok(out)
@@ -1376,6 +1455,27 @@ fn build_architecture_overview(
     Ok(out)
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum GrepOutputMode {
+    Content,
+    FilesWithMatches,
+    Count,
+}
+
+impl GrepOutputMode {
+    fn parse(raw: Option<&str>) -> Result<Self, String> {
+        match raw.map(str::trim).filter(|s| !s.is_empty()) {
+            None | Some("content") => Ok(Self::Content),
+            Some("files_with_matches") | Some("files") => Ok(Self::FilesWithMatches),
+            Some("count") => Ok(Self::Count),
+            Some(other) => Err(format!(
+                "invalid grep_search output_mode '{other}' (expected content|files_with_matches|count)"
+            )),
+        }
+    }
+}
+
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 fn try_ripgrep_search(
     workspace: &Path,
@@ -1388,19 +1488,61 @@ fn try_ripgrep_search(
     headless: bool,
     auto_approve: bool,
 ) -> Option<String> {
+    try_ripgrep_search_with_options(
+        workspace,
+        root,
+        pattern,
+        case_insensitive,
+        context_lines,
+        glob,
+        GrepOutputMode::Content,
+        0,
+        MAX_GREP_MATCHES,
+        layers,
+        headless,
+        auto_approve,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn try_ripgrep_search_with_options(
+    workspace: &Path,
+    root: &Path,
+    pattern: &str,
+    case_insensitive: bool,
+    context_lines: usize,
+    glob: Option<&str>,
+    output_mode: GrepOutputMode,
+    offset: usize,
+    limit: usize,
+    layers: &crate::policy_cmd::PolicyLayers,
+    headless: bool,
+    auto_approve: bool,
+) -> Option<String> {
     use std::io::BufRead;
 
+    let mut ws_ignore = crate::gitignore::WorkspaceIgnore::load(workspace, &[]);
     let mut cmd = std::process::Command::new("rg");
-    cmd.arg("--no-heading")
-        .arg("--line-number")
-        .arg("--color=never")
-        .arg("--max-count")
-        .arg("50");
+    cmd.arg("--color=never");
+    match output_mode {
+        GrepOutputMode::Content => {
+            cmd.arg("--no-heading")
+                .arg("--line-number")
+                .arg("--max-count")
+                .arg("50");
+            if context_lines > 0 {
+                cmd.arg("-C").arg(context_lines.to_string());
+            }
+        }
+        GrepOutputMode::FilesWithMatches => {
+            cmd.arg("--files-with-matches");
+        }
+        GrepOutputMode::Count => {
+            cmd.arg("--count");
+        }
+    }
     if case_insensitive {
         cmd.arg("-i");
-    }
-    if context_lines > 0 {
-        cmd.arg("-C").arg(context_lines.to_string());
     }
     if let Some(g) = glob.map(str::trim).filter(|s| !s.is_empty()) {
         cmd.arg("--glob").arg(g);
@@ -1413,6 +1555,7 @@ fn try_ripgrep_search(
     let mut child = cmd.spawn().ok()?;
     let stdout = child.stdout.take()?;
     let mut kept = Vec::new();
+    let mut seen = 0usize;
     let mut truncated = false;
     for line_res in std::io::BufReader::new(stdout).lines() {
         let line = match line_res {
@@ -1420,12 +1563,20 @@ fn try_ripgrep_search(
             Err(err) if err.kind() == std::io::ErrorKind::InvalidData => continue,
             Err(_) => break,
         };
-        if line == "--" {
-            kept.push(line);
+        if output_mode == GrepOutputMode::Content && line == "--" {
+            if seen >= offset {
+                kept.push(line);
+            }
             continue;
         }
-        let Some((raw_path, rest)) = line.split_once(':') else {
-            continue;
+        let (raw_path, rest_opt) = match output_mode {
+            GrepOutputMode::FilesWithMatches => (line.as_str(), None),
+            GrepOutputMode::Content | GrepOutputMode::Count => {
+                let Some((p, r)) = line.split_once(':') else {
+                    continue;
+                };
+                (p, Some(r))
+            }
         };
         let p = Path::new(raw_path);
         if is_binary_name(p)
@@ -1435,12 +1586,24 @@ fn try_ripgrep_search(
         {
             continue;
         }
+        let rel_p = strip_prefix(workspace, p).replace('\\', "/");
+        if ws_ignore.is_ignored(&rel_p, false) {
+            continue;
+        }
         if !entry_readable_under_policy(layers, workspace, p, false, headless, auto_approve) {
             continue;
         }
-        let rel_p = strip_prefix(workspace, p).replace('\\', "/");
-        kept.push(format!("{rel_p}:{rest}"));
-        if kept.len() >= MAX_GREP_MATCHES {
+        if seen < offset {
+            seen += 1;
+            continue;
+        }
+        seen += 1;
+        let formatted = match rest_opt {
+            Some(rest) => format!("{rel_p}:{rest}"),
+            None => rel_p,
+        };
+        kept.push(formatted);
+        if kept.len() >= limit {
             kept.push("… (truncated)".into());
             truncated = true;
             let _ = child.kill();
@@ -1449,7 +1612,7 @@ fn try_ripgrep_search(
     }
     let status = child.wait().ok();
     // Exit code 0 = matches found, 1 = no matches, anything else = fallback to WalkDir.
-    // If killed early after hitting MAX_GREP_MATCHES, return the truncated results.
+    // If killed early after hitting limit, return the truncated results.
     if !truncated && !matches!(status.and_then(|s| s.code()), Some(0 | 1)) {
         return None;
     }
@@ -1460,10 +1623,21 @@ fn try_ripgrep_search(
     }
 }
 
+fn file_mtime_ns(path: &Path) -> u128 {
+    fs::metadata(path)
+        .ok()
+        .and_then(|m| m.modified().ok())
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|d| d.as_nanos())
+        .unwrap_or(0)
+}
+
+#[allow(clippy::too_many_arguments)]
 fn try_ripgrep_file_search(
     workspace: &Path,
     root: &Path,
     pattern: &str,
+    offset: usize,
     limit: usize,
     layers: &crate::policy_cmd::PolicyLayers,
     headless: bool,
@@ -1471,6 +1645,7 @@ fn try_ripgrep_file_search(
 ) -> Option<String> {
     use std::io::BufRead;
 
+    let mut ws_ignore = crate::gitignore::WorkspaceIgnore::load(workspace, &[]);
     let mut child = std::process::Command::new("rg")
         .arg("--files")
         .arg("--null")
@@ -1485,34 +1660,54 @@ fn try_ripgrep_file_search(
     let stdout = child.stdout.take()?;
     let mut reader = std::io::BufReader::new(stdout);
     let mut buf = Vec::new();
-    let mut matches = Vec::new();
+    let mut matches: Vec<(u128, String)> = Vec::new();
+    let collect_cap = (offset.saturating_add(limit).saturating_mul(4)).clamp(limit, 4_000);
+    let mut budget = TraversalBudget::default_walk();
     while reader.read_until(0, &mut buf).ok()? > 0 {
+        if !budget.step() {
+            let _ = child.kill();
+            break;
+        }
         if buf.last() == Some(&0) {
             buf.pop();
         }
         let raw = String::from_utf8_lossy(&buf).into_owned();
         buf.clear();
         let p = Path::new(&raw);
+        let rel_p = strip_prefix(workspace, p).replace('\\', "/");
+        if ws_ignore.is_ignored(&rel_p, false) {
+            continue;
+        }
         if !entry_readable_under_policy(layers, workspace, p, false, headless, auto_approve) {
             continue;
         }
-        let rel_p = strip_prefix(workspace, p).replace('\\', "/");
-        matches.push(rel_p);
-        if matches.len() >= limit {
+        matches.push((file_mtime_ns(p), rel_p));
+        if matches.len() >= collect_cap {
             let _ = child.kill();
             break;
         }
     }
     let status = child.wait().ok()?;
-    // If killed early at limit, we already have bounded results.
-    if matches.len() < limit && !matches!(status.code(), Some(0 | 1)) {
+    // If killed early at cap/budget, we already have bounded results.
+    if !budget.truncated && matches.len() < collect_cap && !matches!(status.code(), Some(0 | 1)) {
         return None;
     }
     if matches.is_empty() {
+        return Some("no matching files\n".into());
+    }
+    // Sort by descending mtime (most recently modified first), tie-breaking alphabetically.
+    matches.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+    let total = matches.len();
+    let start = offset.min(total);
+    let end = (start + limit).min(total);
+    let mut out: Vec<String> = matches[start..end].iter().map(|(_, p)| p.clone()).collect();
+    if end < total || budget.truncated {
+        out.push("… (truncated)".into());
+    }
+    if out.is_empty() {
         Some("no matching files\n".into())
     } else {
-        matches.sort();
-        Some(matches.join("\n") + "\n")
+        Some(out.join("\n") + "\n")
     }
 }
 
@@ -1670,10 +1865,15 @@ fn exec_fs_read_tool(
                 .map(|n| (n as usize).clamp(1, 1_000))
                 .unwrap_or(300);
             let max_chars = args
-                .get("max_chars")
+                .get("max_tokens")
                 .and_then(|v| v.as_u64())
-                .map(|n| (n as usize).clamp(1_000, 32_000))
-                .unwrap_or(12_000);
+                .map(|t| (t.saturating_mul(4) as usize).clamp(1_000, 32_000))
+                .unwrap_or_else(|| {
+                    args.get("max_chars")
+                        .and_then(|v| v.as_u64())
+                        .map(|n| (n as usize).clamp(1_000, 32_000))
+                        .unwrap_or(12_000)
+                });
             build_repo_map(
                 ctx.workspace,
                 &sub,
@@ -2003,28 +2203,42 @@ fn exec_repo_inventory(ctx: &ToolExecContext<'_>, args: &Value) -> Result<String
         .unwrap_or(0);
     let root = resolve_in_workspace(ctx.workspace, &sub)?;
     let layers = load_search_policy_layers(ctx.workspace, ctx.session_rules)?;
+    let mut ws_ignore = crate::gitignore::WorkspaceIgnore::load(ctx.workspace, &[]);
+    let mut budget = TraversalBudget::default_walk();
     let mut ext_counts: std::collections::BTreeMap<String, usize> =
         std::collections::BTreeMap::new();
     let mut files: Vec<(String, u64)> = Vec::new();
     let mut total_files = 0usize;
 
-    for entry in WalkDir::new(&root)
-        .into_iter()
-        .filter_entry(|e| {
-            !should_skip_dir(e.path(), &root)
-                && (!e.file_type().is_dir()
-                    || e.path() == root.as_path()
-                    || entry_readable_under_policy(
+    let mut iter = WalkDir::new(&root).into_iter();
+    while let Some(entry_res) = iter.next() {
+        if !budget.step() {
+            break;
+        }
+        let Ok(entry) = entry_res else {
+            continue;
+        };
+        if entry.file_type().is_dir() {
+            if entry.path() != root.as_path() {
+                let rel_d = strip_prefix(ctx.workspace, entry.path()).replace('\\', "/");
+                if should_skip_dir(entry.path(), &root)
+                    || ws_ignore.is_ignored(&rel_d, true)
+                    || !entry_readable_under_policy(
                         &layers,
                         ctx.workspace,
-                        e.path(),
+                        entry.path(),
                         true,
                         ctx.headless,
                         ctx.auto_approve,
-                    ))
-        })
-        .filter_map(|e| e.ok())
-    {
+                    )
+                {
+                    iter.skip_current_dir();
+                    continue;
+                }
+                ws_ignore.ensure_dir_loaded(entry.path(), &rel_d);
+            }
+            continue;
+        }
         if !entry.file_type().is_file() {
             continue;
         }
@@ -2034,6 +2248,10 @@ fn exec_repo_inventory(ctx: &ToolExecContext<'_>, args: &Value) -> Result<String
             .and_then(|s| s.to_str())
             .unwrap_or("");
         if is_ignored_artifact_file_name(fname) {
+            continue;
+        }
+        let rel_p = strip_prefix(ctx.workspace, entry.path()).replace('\\', "/");
+        if ws_ignore.is_ignored(&rel_p, false) {
             continue;
         }
         if !entry_readable_under_policy(
@@ -2054,7 +2272,6 @@ fn exec_repo_inventory(ctx: &ToolExecContext<'_>, args: &Value) -> Result<String
             .map(|s| format!(".{}", s.to_ascii_lowercase()))
             .unwrap_or_else(|| "(no-ext)".into());
         *ext_counts.entry(ext).or_insert(0) += 1;
-        let rel_p = strip_prefix(ctx.workspace, entry.path()).replace('\\', "/");
         let size = entry.metadata().map(|m| m.len()).unwrap_or(0);
         files.push((rel_p, size));
     }
@@ -2453,6 +2670,11 @@ fn exec_file_search(ctx: &ToolExecContext<'_>, args: &Value) -> Result<String, S
         .and_then(|v| v.as_u64())
         .map(|n| (n as usize).clamp(1, MAX_FILE_SEARCH))
         .unwrap_or(MAX_FILE_SEARCH);
+    let offset = args
+        .get("offset")
+        .and_then(|v| v.as_u64())
+        .map(|n| n as usize)
+        .unwrap_or(0);
     let root = resolve_in_workspace(ctx.workspace, &sub)?;
     let layers = load_search_policy_layers(ctx.workspace, ctx.session_rules)?;
     // Fast path: stream file list from ripgrep (`rg --files --null`) when available.
@@ -2460,6 +2682,7 @@ fn exec_file_search(ctx: &ToolExecContext<'_>, args: &Value) -> Result<String, S
         ctx.workspace,
         &root,
         &pattern,
+        offset,
         limit,
         &layers,
         ctx.headless,
@@ -2468,25 +2691,44 @@ fn exec_file_search(ctx: &ToolExecContext<'_>, args: &Value) -> Result<String, S
         return Ok(rg_out);
     }
     let glob_re = glob_to_regex(&pattern)?;
-    let mut matches = Vec::new();
-    for entry in WalkDir::new(&root)
-        .into_iter()
-        .filter_entry(|e| {
-            !should_skip_dir(e.path(), &root)
-                && (!e.file_type().is_dir()
-                    || e.path() == root.as_path()
-                    || entry_readable_under_policy(
+    let mut ws_ignore = crate::gitignore::WorkspaceIgnore::load(ctx.workspace, &[]);
+    let mut budget = TraversalBudget::default_walk();
+    let collect_cap = (offset.saturating_add(limit).saturating_mul(4)).clamp(limit, 4_000);
+    let mut matches: Vec<(u128, String)> = Vec::new();
+    let mut iter = WalkDir::new(&root).into_iter();
+    while let Some(entry_res) = iter.next() {
+        if !budget.step() {
+            break;
+        }
+        let Ok(entry) = entry_res else {
+            continue;
+        };
+        if entry.file_type().is_dir() {
+            if entry.path() != root.as_path() {
+                let rel_d = strip_prefix(ctx.workspace, entry.path()).replace('\\', "/");
+                if should_skip_dir(entry.path(), &root)
+                    || ws_ignore.is_ignored(&rel_d, true)
+                    || !entry_readable_under_policy(
                         &layers,
                         ctx.workspace,
-                        e.path(),
+                        entry.path(),
                         true,
                         ctx.headless,
                         ctx.auto_approve,
-                    ))
-        })
-        .filter_map(|e| e.ok())
-    {
+                    )
+                {
+                    iter.skip_current_dir();
+                    continue;
+                }
+                ws_ignore.ensure_dir_loaded(entry.path(), &rel_d);
+            }
+            continue;
+        }
         if !entry.file_type().is_file() {
+            continue;
+        }
+        let rel_p = strip_prefix(ctx.workspace, entry.path()).replace('\\', "/");
+        if ws_ignore.is_ignored(&rel_p, false) {
             continue;
         }
         if !entry_readable_under_policy(
@@ -2499,7 +2741,6 @@ fn exec_file_search(ctx: &ToolExecContext<'_>, args: &Value) -> Result<String, S
         ) {
             continue;
         }
-        let rel_p = strip_prefix(ctx.workspace, entry.path()).replace('\\', "/");
         let fname = entry
             .path()
             .file_name()
@@ -2509,17 +2750,28 @@ fn exec_file_search(ctx: &ToolExecContext<'_>, args: &Value) -> Result<String, S
             continue;
         }
         if glob_re.is_match(&rel_p) || glob_re.is_match(fname) {
-            matches.push(rel_p);
-            if matches.len() >= limit {
-                matches.push("… (truncated)".into());
+            matches.push((file_mtime_ns(entry.path()), rel_p));
+            if matches.len() >= collect_cap {
+                budget.truncated = true;
                 break;
             }
         }
     }
-    Ok(if matches.is_empty() {
+    if matches.is_empty() {
+        return Ok("no files matched\n".into());
+    }
+    matches.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+    let total = matches.len();
+    let start = offset.min(total);
+    let end = (start + limit).min(total);
+    let mut out: Vec<String> = matches[start..end].iter().map(|(_, p)| p.clone()).collect();
+    if end < total || budget.truncated {
+        out.push("… (truncated)".into());
+    }
+    Ok(if out.is_empty() {
         "no files matched\n".into()
     } else {
-        matches.join("\n") + "\n"
+        out.join("\n") + "\n"
     })
 }
 
@@ -2528,6 +2780,18 @@ fn exec_grep_search(ctx: &ToolExecContext<'_>, args: &Value) -> Result<String, S
     let sub = arg_str(args, "path").unwrap_or_else(|_| ".".into());
     let root = resolve_in_workspace(ctx.workspace, &sub)?;
     let layers = load_search_policy_layers(ctx.workspace, ctx.session_rules)?;
+    let output_mode = GrepOutputMode::parse(args.get("output_mode").and_then(|v| v.as_str()))?;
+    let offset = args
+        .get("offset")
+        .and_then(|v| v.as_u64())
+        .map(|n| n as usize)
+        .unwrap_or(0);
+    let limit = args
+        .get("limit")
+        .or_else(|| args.get("head_limit"))
+        .and_then(|v| v.as_u64())
+        .map(|n| (n as usize).clamp(1, 500))
+        .unwrap_or(MAX_GREP_MATCHES);
     let case_insensitive = args
         .get("case_insensitive")
         .and_then(|v| v.as_bool())
@@ -2553,38 +2817,58 @@ fn exec_grep_search(ctx: &ToolExecContext<'_>, args: &Value) -> Result<String, S
         .case_insensitive(case_insensitive)
         .build()
         .map_err(|e| format!("bad regex: {e}"))?;
-    // Fast path: use ripgrep (`rg`) when available, filtering every match through path policy.
-    if let Some(rg_out) = try_ripgrep_search(
+    // Fast path: use ripgrep (`rg`) when available, filtering every match through path policy + ignore.
+    if let Some(rg_out) = try_ripgrep_search_with_options(
         ctx.workspace,
         &root,
         &pattern,
         case_insensitive,
         context_lines,
         args.get("glob").and_then(|v| v.as_str()),
+        output_mode,
+        offset,
+        limit,
         &layers,
         ctx.headless,
         ctx.auto_approve,
     ) {
         return Ok(rg_out);
     }
+    let mut ws_ignore = crate::gitignore::WorkspaceIgnore::load(ctx.workspace, &[]);
+    let mut budget = TraversalBudget::default_walk();
     let mut out = Vec::new();
-    for entry in WalkDir::new(&root)
-        .into_iter()
-        .filter_entry(|e| {
-            !should_skip_dir(e.path(), &root)
-                && (!e.file_type().is_dir()
-                    || e.path() == root.as_path()
-                    || entry_readable_under_policy(
+    let mut seen = 0usize;
+    let mut truncated = false;
+    let mut iter = WalkDir::new(&root).into_iter();
+    while let Some(entry_res) = iter.next() {
+        if !budget.step() {
+            truncated = true;
+            break;
+        }
+        let Ok(entry) = entry_res else {
+            continue;
+        };
+        if entry.file_type().is_dir() {
+            if entry.path() != root.as_path() {
+                let rel_d = strip_prefix(ctx.workspace, entry.path()).replace('\\', "/");
+                if should_skip_dir(entry.path(), &root)
+                    || ws_ignore.is_ignored(&rel_d, true)
+                    || !entry_readable_under_policy(
                         &layers,
                         ctx.workspace,
-                        e.path(),
+                        entry.path(),
                         true,
                         ctx.headless,
                         ctx.auto_approve,
-                    ))
-        })
-        .filter_map(|e| e.ok())
-    {
+                    )
+                {
+                    iter.skip_current_dir();
+                    continue;
+                }
+                ws_ignore.ensure_dir_loaded(entry.path(), &rel_d);
+            }
+            continue;
+        }
         if !entry.file_type().is_file() {
             continue;
         }
@@ -2594,6 +2878,10 @@ fn exec_grep_search(ctx: &ToolExecContext<'_>, args: &Value) -> Result<String, S
                 .and_then(|s| s.to_str())
                 .is_some_and(is_ignored_artifact_file_name)
         {
+            continue;
+        }
+        let rel_p = strip_prefix(ctx.workspace, p).replace('\\', "/");
+        if ws_ignore.is_ignored(&rel_p, false) {
             continue;
         }
         if !entry_readable_under_policy(
@@ -2606,7 +2894,6 @@ fn exec_grep_search(ctx: &ToolExecContext<'_>, args: &Value) -> Result<String, S
         ) {
             continue;
         }
-        let rel_p = strip_prefix(ctx.workspace, p).replace('\\', "/");
         if let Some(ref gre) = glob_re {
             let fname = p.file_name().and_then(|s| s.to_str()).unwrap_or("");
             if !gre.is_match(&rel_p) && !gre.is_match(fname) {
@@ -2616,54 +2903,101 @@ fn exec_grep_search(ctx: &ToolExecContext<'_>, args: &Value) -> Result<String, S
         let Ok(text) = fs::read_to_string(p) else {
             continue;
         };
-        let lines: Vec<&str> = text.lines().collect();
-        if context_lines == 0 {
-            for (i, line) in lines.iter().enumerate() {
-                if re.is_match(line) {
-                    out.push(format!("{rel_p}:{}:{}", i + 1, line));
-                    if out.len() >= MAX_GREP_MATCHES {
-                        out.push("… (truncated)".into());
-                        return Ok(out.join("\n") + "\n");
-                    }
-                }
-            }
-        } else {
-            let mut matched_indices = Vec::new();
-            for (i, line) in lines.iter().enumerate() {
-                if re.is_match(line) {
-                    matched_indices.push(i);
-                }
-            }
-            if !matched_indices.is_empty() {
-                let matched_set: std::collections::HashSet<usize> =
-                    matched_indices.iter().copied().collect();
-                let mut windows: Vec<(usize, usize)> = Vec::new();
-                for &i in &matched_indices {
-                    let lo = i.saturating_sub(context_lines);
-                    let hi = (i + context_lines).min(lines.len().saturating_sub(1));
-                    if let Some(last) = windows.last_mut() {
-                        if lo <= last.1 + 1 {
-                            last.1 = last.1.max(hi);
-                            continue;
+        match output_mode {
+            GrepOutputMode::FilesWithMatches => {
+                if text.lines().any(|line| re.is_match(line)) {
+                    if seen >= offset {
+                        out.push(rel_p);
+                        if out.len() >= limit {
+                            truncated = true;
+                            break;
                         }
                     }
-                    windows.push((lo, hi));
+                    seen += 1;
                 }
-                for (w_idx, (lo, hi)) in windows.into_iter().enumerate() {
-                    if w_idx > 0 {
-                        out.push("--".into());
+            }
+            GrepOutputMode::Count => {
+                let count = text.lines().filter(|line| re.is_match(line)).count();
+                if count > 0 {
+                    if seen >= offset {
+                        out.push(format!("{rel_p}:{count}"));
+                        if out.len() >= limit {
+                            truncated = true;
+                            break;
+                        }
                     }
-                    for (idx, line_text) in lines.iter().enumerate().take(hi + 1).skip(lo) {
-                        let sep = if matched_set.contains(&idx) { ':' } else { '-' };
-                        out.push(format!("{rel_p}{sep}{}{sep}{line_text}", idx + 1));
-                        if out.len() >= MAX_GREP_MATCHES {
-                            out.push("… (truncated)".into());
-                            return Ok(out.join("\n") + "\n");
+                    seen += 1;
+                }
+            }
+            GrepOutputMode::Content => {
+                let lines: Vec<&str> = text.lines().collect();
+                if context_lines == 0 {
+                    for (i, line) in lines.iter().enumerate() {
+                        if re.is_match(line) {
+                            if seen >= offset {
+                                out.push(format!("{rel_p}:{}:{}", i + 1, line));
+                                if out.len() >= limit {
+                                    truncated = true;
+                                    break;
+                                }
+                            }
+                            seen += 1;
+                        }
+                    }
+                    if truncated {
+                        break;
+                    }
+                } else {
+                    let mut matched_indices = Vec::new();
+                    for (i, line) in lines.iter().enumerate() {
+                        if re.is_match(line) {
+                            matched_indices.push(i);
+                        }
+                    }
+                    if !matched_indices.is_empty() {
+                        let matched_set: std::collections::HashSet<usize> =
+                            matched_indices.iter().copied().collect();
+                        let mut windows: Vec<(usize, usize)> = Vec::new();
+                        for &i in &matched_indices {
+                            let lo = i.saturating_sub(context_lines);
+                            let hi = (i + context_lines).min(lines.len().saturating_sub(1));
+                            if let Some(last) = windows.last_mut() {
+                                if lo <= last.1 + 1 {
+                                    last.1 = last.1.max(hi);
+                                    continue;
+                                }
+                            }
+                            windows.push((lo, hi));
+                        }
+                        for (w_idx, (lo, hi)) in windows.into_iter().enumerate() {
+                            if w_idx > 0 && seen >= offset {
+                                out.push("--".into());
+                            }
+                            for (idx, line_text) in lines.iter().enumerate().take(hi + 1).skip(lo) {
+                                let sep = if matched_set.contains(&idx) { ':' } else { '-' };
+                                if seen >= offset {
+                                    out.push(format!("{rel_p}{sep}{}{sep}{line_text}", idx + 1));
+                                    if out.len() >= limit {
+                                        truncated = true;
+                                        break;
+                                    }
+                                }
+                                seen += 1;
+                            }
+                            if truncated {
+                                break;
+                            }
+                        }
+                        if truncated {
+                            break;
                         }
                     }
                 }
             }
         }
+    }
+    if truncated {
+        out.push("… (truncated)".into());
     }
     Ok(if out.is_empty() {
         "no matches\n".into()
@@ -4129,6 +4463,93 @@ mod tests {
         let lines: Vec<&str> = out.lines().collect();
         assert_eq!(lines.last().copied(), Some("… (truncated)"));
         assert_eq!(lines.len(), MAX_GREP_MATCHES + 1);
+        let _ = fs::remove_dir_all(&ws);
+    }
+
+    #[tokio::test]
+    async fn file_search_respects_gitignore_champignore_and_sorts_by_mtime() {
+        let ws = std::env::temp_dir().join(format!("champ-filesearch-ig-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&ws);
+        fs::create_dir_all(ws.join("src")).unwrap();
+        fs::create_dir_all(ws.join("gen")).unwrap();
+        fs::write(ws.join(".gitignore"), "gen/\n").unwrap();
+        fs::write(ws.join(".champignore"), "src/excluded.rs\n").unwrap();
+        fs::write(ws.join("gen/ignored.rs"), "fn g() {}\n").unwrap();
+        fs::write(ws.join("src/excluded.rs"), "fn e() {}\n").unwrap();
+        fs::write(ws.join("src/older.rs"), "fn old() {}\n").unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(30));
+        fs::write(ws.join("src/newer.rs"), "fn newer() {}\n").unwrap();
+
+        let mut pending = Vec::new();
+        let out = execute_inner(
+            &ws,
+            "file_search",
+            &json!({ "pattern": "*.rs" }),
+            true,
+            &mut pending,
+            None,
+        )
+        .await
+        .expect("file_search");
+        assert!(!out.contains("gen/ignored.rs"), "got:\n{out}");
+        assert!(!out.contains("src/excluded.rs"), "got:\n{out}");
+        let lines: Vec<&str> = out.lines().collect();
+        assert_eq!(lines, vec!["src/newer.rs", "src/older.rs"]);
+        let _ = fs::remove_dir_all(&ws);
+    }
+
+    #[tokio::test]
+    async fn grep_search_supports_files_with_matches_count_and_offset() {
+        let ws = std::env::temp_dir().join(format!("champ-grep-modes-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&ws);
+        fs::create_dir_all(ws.join("src")).unwrap();
+        fs::write(ws.join("src/a.rs"), "needle\nother\nneedle\n").unwrap();
+        fs::write(ws.join("src/b.rs"), "needle\n").unwrap();
+
+        let mut pending = Vec::new();
+        let files_out = execute_inner(
+            &ws,
+            "grep_search",
+            &json!({ "pattern": "needle", "output_mode": "files_with_matches" }),
+            true,
+            &mut pending,
+            None,
+        )
+        .await
+        .expect("files_with_matches");
+        assert!(files_out.contains("src/a.rs"), "got:\n{files_out}");
+        assert!(files_out.contains("src/b.rs"), "got:\n{files_out}");
+        assert!(!files_out.contains(":1:"), "files_with_matches should omit line numbers");
+
+        let count_out = execute_inner(
+            &ws,
+            "grep_search",
+            &json!({ "pattern": "needle", "output_mode": "count" }),
+            true,
+            &mut pending,
+            None,
+        )
+        .await
+        .expect("count mode");
+        assert!(count_out.contains("src/a.rs:2"), "got:\n{count_out}");
+        assert!(count_out.contains("src/b.rs:1"), "got:\n{count_out}");
+
+        let paged = execute_inner(
+            &ws,
+            "grep_search",
+            &json!({ "pattern": "needle", "output_mode": "content", "offset": 1, "limit": 1 }),
+            true,
+            &mut pending,
+            None,
+        )
+        .await
+        .expect("paged grep");
+        let non_trunc: Vec<&str> = paged
+            .lines()
+            .filter(|l| !l.contains("truncated"))
+            .collect();
+        assert_eq!(non_trunc.len(), 1, "got:\n{paged}");
+
         let _ = fs::remove_dir_all(&ws);
     }
 }

@@ -44,6 +44,15 @@ fn store_path(cwd: &Path) -> PathBuf {
     cwd.join(".champ").join("reviews.json")
 }
 
+fn review_lock_path(cwd: &Path) -> PathBuf {
+    cwd.join(".champ").join(".reviews.lock")
+}
+
+fn acquire_review_lock(cwd: &Path, exclusive: bool) -> Result<crate::file_lock::AdvisoryFileLock, String> {
+    let lock_path = review_lock_path(cwd);
+    crate::file_lock::AdvisoryFileLock::acquire_under(cwd, &lock_path, exclusive)
+}
+
 fn read_doc(cwd: &Path) -> ReviewDocument {
     let path = store_path(cwd);
     let text = match fs::read_to_string(&path) {
@@ -275,8 +284,14 @@ pub fn record_agent_edits(cwd: &Path, edits: &[PendingEdit]) -> Result<Option<St
     if edits.is_empty() {
         return Ok(None);
     }
+    let _lock = acquire_review_lock(cwd, true)?;
     let mut doc = read_doc(cwd);
-    let id = format!("rev_{:x}_{}", now_ms(), std::process::id());
+    let id = format!(
+        "rev_{:x}_{}_{}",
+        now_ms(),
+        std::process::id(),
+        crate::security::random_hex(3)
+    );
     let created = iso_now();
     let mut base_hashes = std::collections::BTreeMap::new();
     let mut file_statuses = std::collections::BTreeMap::new();
@@ -358,6 +373,16 @@ fn civil_from_days(z: i64) -> (i32, i32, i32) {
 }
 
 pub fn run_review(cwd: &Path, cmd: ReviewCommand) -> (i32, String, String) {
+    let needs_exclusive = !matches!(cmd, ReviewCommand::Diff { .. });
+    let _lock = match acquire_review_lock(cwd, needs_exclusive) {
+        Ok(lock) => Some(lock),
+        Err(e) => {
+            if needs_exclusive {
+                return (1, String::new(), format!("champ: review lock failed: {e}\n"));
+            }
+            None
+        }
+    };
     let mut doc = read_doc(cwd);
     match cmd {
         ReviewCommand::List { id: _ } => {
