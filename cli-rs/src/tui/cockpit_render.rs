@@ -337,14 +337,18 @@ mod transcript_virtualization_tests {
 
         assert!(rendered.contains("champ"));
         assert!(rendered.contains("develop"));
-        assert!(rendered.contains("index: FTS5 + live"));
+        assert!(rendered.contains("FTS5 + live"));
         assert!(rendered.contains("SUPERVISED"));
+        assert!(rendered.contains("qwen2.5-coder:14b"));
+        assert!(!rendered.contains("/theme to switch palette"));
         assert!(rendered.contains("edit_file · cli-rs/src/agent/mod.rs"));
         assert!(rendered.contains("+1 / -1 · checkpoint #1"));
         assert!(rendered.contains("run_terminal_cmd · cargo test --lib"));
         assert!(rendered.contains("exit 0"));
         assert!(rendered.contains("Shift+Enter newline"));
         assert!(rendered.contains("ACTIVE SEMANTIC COLORS"));
+        assert!(state.click_regions.composer_model.is_some());
+        assert!(state.click_regions.composer_mode.is_some());
         assert!(
             state.click_regions.tool_card_rows.len() >= 2,
             "expected clickable tool card rows for edit and shell cards"
@@ -624,6 +628,25 @@ fn context_rail_sections<'a>(state: &TuiState, card_inner_w: usize) -> ContextRa
         format_compact_tokens(state.tokens_est),
         format_compact_tokens(state.context_window)
     );
+    let mode_upper = match state.effective_permission_profile.as_str() {
+        "read-only" => "READ-ONLY",
+        "autonomous" => "AUTONOMOUS",
+        _ => match state.mode_label.to_ascii_lowercase().as_str() {
+            "read-only" => "READ-ONLY",
+            "autonomous" => "AUTONOMOUS",
+            _ => "SUPERVISED",
+        },
+    };
+    let mode_val = match state.mode_locked_reason.as_deref() {
+        Some("--yes") => format!("{mode_upper} (--yes)"),
+        Some(_) => format!("{mode_upper} (locked)"),
+        None => mode_upper.to_string(),
+    };
+    let mode_color = match mode_upper {
+        "READ-ONLY" => tok.sem_read,
+        "AUTONOMOUS" => tok.error,
+        _ => tok.warning,
+    };
     let ctx_lines = vec![
         rail_card_title_line("CONTEXT WINDOW", None, w, &tok),
         rail_kv_line("Used", &used_label, key_style, val_bold, w),
@@ -636,6 +659,15 @@ fn context_rail_sections<'a>(state: &TuiState, card_inner_w: usize) -> ContextRa
             ctx_state,
             key_style,
             Style::default().fg(ctx_color).add_modifier(Modifier::BOLD),
+            w,
+        ),
+        rail_kv_line(
+            "Mode",
+            &mode_val,
+            key_style,
+            Style::default()
+                .fg(mode_color)
+                .add_modifier(Modifier::BOLD),
             w,
         ),
     ];
@@ -708,6 +740,16 @@ fn context_rail_sections<'a>(state: &TuiState, card_inner_w: usize) -> ContextRa
         ));
     }
 
+    let idx_short = compact_rail_index(&state.index_label);
+    let idx_indexed = !idx_short.starts_with("none");
+    let idx_style = if idx_indexed {
+        Style::default()
+            .fg(tok.success)
+            .add_modifier(Modifier::BOLD)
+    } else {
+        Style::default().fg(tok.fg_secondary)
+    };
+    telemetry_lines.push(rail_kv_line("Index", idx_short, key_style, idx_style, w));
     telemetry_lines.push(rail_kv_line("Turns", &turns.to_string(), key_style, val_bold, w));
     telemetry_lines.push(rail_kv_line("Tool calls", &tool_calls_val, key_style, val_bold, w));
     telemetry_lines.push(rail_kv_line("Files read", &files_read_val, key_style, val_bold, w));
@@ -771,10 +813,12 @@ fn context_rail_sections<'a>(state: &TuiState, card_inner_w: usize) -> ContextRa
     }
 
     if show_diags {
+        let diag_shown = format_lsp_cockpit_badge(&state.lsp_diagnostics)
+            .unwrap_or_else(|| diag_label.clone());
         telemetry_rows.push((telemetry_lines.len(), ActiveInspector::Lsp));
         telemetry_lines.push(rail_kv_line(
             "Diags",
-            &format!("{diag_label} ▸"),
+            &format!("{diag_shown} ▸"),
             key_style,
             Style::default().fg(diag_color),
             w,
@@ -916,6 +960,16 @@ fn render_context_rail(
         };
 
     if let Some(ctx_inner) = draw_card(f, ctx_lines, y, bottom) {
+        // Row index 4 inside CONTEXT WINDOW is the Mode row — keep it clickable.
+        let mode_y = ctx_inner.y.saturating_add(4);
+        if mode_y < ctx_inner.bottom() {
+            state.click_regions.composer_mode = Some(Rect {
+                x: ctx_inner.x,
+                y: mode_y,
+                width: ctx_inner.width,
+                height: 1,
+            });
+        }
         y = ctx_inner.bottom().saturating_add(2);
     }
 
@@ -2440,145 +2494,91 @@ fn live_tail_lines(state: &TuiState, width: u16) -> Vec<Line<'static>> {
 
 struct HeaderBarRender {
     line: Line<'static>,
-    model_span: (u16, u16),
-    mode_span: (u16, u16),
+    mode_span: Option<(u16, u16)>,
 }
 
-fn build_top_header_bar(state: &TuiState, width: u16, compact: bool) -> HeaderBarRender {
+fn build_top_header_bar(
+    state: &TuiState,
+    width: u16,
+    compact: bool,
+    show_split_rail: bool,
+) -> HeaderBarRender {
     let tok = super::theme::ThemeTokens::for_theme(state.theme);
     let total_w = width as usize;
 
-    let clean_model = super::state::format_model_display_name(&state.model_label);
-    let model_text = if (state.provider_label == "openai-compatible" && clean_model.contains('/'))
-        || state.provider_label.is_empty()
-    {
-        clean_model
-    } else {
-        format!("{}/{clean_model}", state.provider_label)
-    };
-    let model_shown = truncate_chars(&model_text, if compact { 16 } else { 38 });
-    let model_pill = format!(" {model_shown} ");
-
-    let mode_upper = match state.effective_permission_profile.as_str() {
-        "read-only" => "READ-ONLY",
-        "autonomous" => "AUTONOMOUS",
-        _ => match state.mode_label.to_ascii_lowercase().as_str() {
-            "read-only" => "READ-ONLY",
-            "autonomous" => "AUTONOMOUS",
-            _ => "SUPERVISED",
-        },
-    };
-    let mode_pill = match state.mode_locked_reason.as_deref() {
-        Some("--yes") => format!(" {mode_upper} (--yes) "),
-        Some(_) => format!(" {mode_upper} (locked) "),
-        None => format!(" {mode_upper} "),
-    };
-    let mode_color = match mode_upper {
-        "READ-ONLY" => tok.sem_read,
-        "AUTONOMOUS" => tok.error,
-        _ => tok.warning,
-    };
-
-    let idx_short = compact_rail_index(&state.index_label);
-    let idx_indexed = !idx_short.starts_with("none");
-    let index_pill = if compact {
-        None
-    } else {
-        Some(format!(" index: {} ", truncate_chars(idx_short, 18)))
-    };
-
-    let diag_badge = format_lsp_cockpit_badge(&state.lsp_diagnostics);
-    let pending_switch = state.pending_model_switch.as_ref().map(|(_, next)| {
-        let next_name = super::state::format_model_display_name(
-            next.split_once('/').map(|(_, r)| r).unwrap_or(next),
-        );
-        format!(" → {} ", truncate_chars(&next_name, 14))
-    });
-
-    // Build right-side pills and track relative offsets inside right block.
+    // When the right side panel is visible, Mode / Index / LSP live in the right panel
+    // and Model lives in the bottom status bar, keeping the top bar clean.
+    // When the right panel is hidden (narrow terminals or ^B), surface compact LSP + Mode here.
     let mut right_spans: Vec<Span<'static>> = Vec::new();
     let mut right_w = 0usize;
+    let mut mode_rel: Option<(usize, usize)> = None;
 
-    if let Some(diag) = &diag_badge {
-        let diag_color = match &state.lsp_diagnostics.status {
-            LspDiagnosticsStatus::ServerError { .. } => tok.error,
-            LspDiagnosticsStatus::Stale => tok.warning,
-            _ if state.lsp_diagnostics.error_count() > 0 => tok.error,
-            _ if state.lsp_diagnostics.warning_count() > 0 => tok.warning,
-            _ => tok.accent,
-        };
-        let label = format!(" {diag} ");
-        right_w += Span::raw(&label).width() + 1;
-        right_spans.push(Span::styled(
-            label,
-            Style::default()
-                .fg(diag_color)
-                .bg(tok.elevated_bg)
-                .add_modifier(Modifier::BOLD),
-        ));
-        right_spans.push(Span::styled(" ", Style::default().bg(tok.card_bg)));
-    }
-
-    if let Some(idx_pill) = index_pill {
-        let (fg, bg) = if idx_indexed {
-            (tok.success, tok.diff_add_bg)
-        } else {
-            (tok.fg_secondary, tok.elevated_bg)
-        };
-        right_w += Span::raw(&idx_pill).width() + 1;
-        right_spans.push(Span::styled(
-            idx_pill,
-            Style::default().fg(fg).bg(bg).add_modifier(Modifier::BOLD),
-        ));
-        right_spans.push(Span::styled(" ", Style::default().bg(tok.card_bg)));
-    }
-
-    let model_rel_x = right_w;
-    let model_w = Span::raw(&model_pill).width();
-    right_w += model_w;
-    right_spans.push(Span::styled(
-        model_pill,
-        Style::default()
-            .fg(tok.fg_primary)
-            .bg(tok.elevated_bg)
-            .add_modifier(Modifier::BOLD),
-    ));
-
-    if let Some(sw) = pending_switch {
-        right_w += Span::raw(&sw).width();
-        right_spans.push(Span::styled(
-            sw,
-            Style::default()
-                .fg(tok.accent)
-                .bg(tok.card_bg)
-                .add_modifier(Modifier::BOLD),
-        ));
-    }
-
-    right_spans.push(Span::styled(" ", Style::default().bg(tok.card_bg)));
-    right_w += 1;
-
-    let mode_rel_x = right_w;
-    let mode_w = Span::raw(&mode_pill).width();
-    right_w += mode_w;
-    let mode_pill_bg = if matches!(state.theme, super::state::TuiTheme::Light | super::state::TuiTheme::WarmPaper) {
-        match mode_upper {
-            "READ-ONLY" => ratatui::style::Color::Rgb(236, 254, 255),
-            "AUTONOMOUS" => tok.diff_del_bg,
-            _ => ratatui::style::Color::Rgb(255, 247, 237),
+    if !show_split_rail {
+        if let Some(diag) = format_lsp_cockpit_badge(&state.lsp_diagnostics) {
+            let diag_color = match &state.lsp_diagnostics.status {
+                LspDiagnosticsStatus::ServerError { .. } => tok.error,
+                LspDiagnosticsStatus::Stale => tok.warning,
+                _ if state.lsp_diagnostics.error_count() > 0 => tok.error,
+                _ if state.lsp_diagnostics.warning_count() > 0 => tok.warning,
+                _ => tok.accent,
+            };
+            let label = format!(" {diag} ");
+            right_w += Span::raw(&label).width() + 1;
+            right_spans.push(Span::styled(
+                label,
+                Style::default()
+                    .fg(diag_color)
+                    .bg(tok.elevated_bg)
+                    .add_modifier(Modifier::BOLD),
+            ));
+            right_spans.push(Span::styled(" ", Style::default().bg(tok.card_bg)));
         }
-    } else {
-        tok.elevated_bg
-    };
-    right_spans.push(Span::styled(
-        mode_pill,
-        Style::default()
-            .fg(mode_color)
-            .bg(mode_pill_bg)
-            .add_modifier(Modifier::BOLD),
-    ));
-    right_spans.push(Span::styled(" ", Style::default().bg(tok.card_bg)));
-    right_w += 1;
+
+        let mode_upper = match state.effective_permission_profile.as_str() {
+            "read-only" => "READ-ONLY",
+            "autonomous" => "AUTONOMOUS",
+            _ => match state.mode_label.to_ascii_lowercase().as_str() {
+                "read-only" => "READ-ONLY",
+                "autonomous" => "AUTONOMOUS",
+                _ => "SUPERVISED",
+            },
+        };
+        let mode_pill = match state.mode_locked_reason.as_deref() {
+            Some("--yes") => format!(" {mode_upper} (--yes) "),
+            Some(_) => format!(" {mode_upper} (locked) "),
+            None => format!(" {mode_upper} "),
+        };
+        let mode_color = match mode_upper {
+            "READ-ONLY" => tok.sem_read,
+            "AUTONOMOUS" => tok.error,
+            _ => tok.warning,
+        };
+        let mode_pill_bg = if matches!(
+            state.theme,
+            super::state::TuiTheme::Light | super::state::TuiTheme::WarmPaper
+        ) {
+            match mode_upper {
+                "READ-ONLY" => ratatui::style::Color::Rgb(236, 254, 255),
+                "AUTONOMOUS" => tok.diff_del_bg,
+                _ => ratatui::style::Color::Rgb(255, 247, 237),
+            }
+        } else {
+            tok.elevated_bg
+        };
+        let mode_rel_x = right_w;
+        let mode_w = Span::raw(&mode_pill).width();
+        right_w += mode_w;
+        mode_rel = Some((mode_rel_x, mode_w));
+        right_spans.push(Span::styled(
+            mode_pill,
+            Style::default()
+                .fg(mode_color)
+                .bg(mode_pill_bg)
+                .add_modifier(Modifier::BOLD),
+        ));
+        right_spans.push(Span::styled(" ", Style::default().bg(tok.card_bg)));
+        right_w += 1;
+    }
 
     // Build left-side brand · workspace · branch within remaining budget.
     let branch = state
@@ -2654,13 +2654,13 @@ fn build_top_header_bar(state: &TuiState, width: u16, compact: bool) -> HeaderBa
 
     HeaderBarRender {
         line: Line::from(spans).style(Style::default().bg(tok.card_bg)),
-        model_span: ((right_start + model_rel_x) as u16, model_w as u16),
-        mode_span: ((right_start + mode_rel_x) as u16, mode_w as u16),
+        mode_span: mode_rel.map(|(rx, rw)| ((right_start + rx) as u16, rw as u16)),
     }
 }
 
 struct ComposerTopRender {
     line: Line<'static>,
+    model_span: (u16, u16),
     health_span: (u16, u16),
     sandbox_span: (u16, u16),
 }
@@ -2695,7 +2695,7 @@ fn composer_top_render(
             keycap("^P"),
             hint_text(" actions "),
         ]
-    } else if width >= 100 {
+    } else if width >= 120 {
         vec![
             keycap("Enter"),
             hint_text(" send · "),
@@ -2755,6 +2755,15 @@ fn composer_top_render(
         tok.fg_secondary
     } else {
         tok.warning
+    };
+
+    let clean_model = super::state::format_model_display_name(&state.model_label);
+    let model_text = if (state.provider_label == "openai-compatible" && clean_model.contains('/'))
+        || state.provider_label.is_empty()
+    {
+        clean_model
+    } else {
+        format!("{}/{clean_model}", state.provider_label)
     };
 
     let mut left_spans: Vec<Span<'static>> = vec![Span::styled(" ", Style::default().bg(tok.card_bg))];
@@ -2832,6 +2841,49 @@ fn composer_top_render(
         ));
     }
 
+    // Render active model pill right where the old /theme hint lived (clickable to switch models).
+    let remaining_for_model = total_w.saturating_sub(left_w + right_w + 6);
+    let max_model_w = if compact {
+        16.min(remaining_for_model.max(10))
+    } else {
+        38.min(remaining_for_model.max(16))
+    };
+    let model_shown = truncate_chars(&model_text, max_model_w);
+    let model_pill = format!(" {model_shown} ");
+    left_spans.push(Span::styled(
+        " · ",
+        Style::default().fg(tok.fg_tertiary).bg(tok.card_bg),
+    ));
+    left_w += 3;
+    let model_start = left_w as u16;
+    let model_w = Span::raw(&model_pill).width() as u16;
+    left_w += model_w as usize;
+    left_spans.push(Span::styled(
+        model_pill,
+        Style::default()
+            .fg(tok.fg_primary)
+            .bg(tok.elevated_bg)
+            .add_modifier(Modifier::BOLD),
+    ));
+
+    if let Some((_, ref next_target)) = state.pending_model_switch {
+        let next_name = super::state::format_model_display_name(
+            next_target
+                .split_once('/')
+                .map(|(_, r)| r)
+                .unwrap_or(next_target),
+        );
+        let sw = format!(" → {}", truncate_chars(&next_name, 16));
+        left_w += Span::raw(&sw).width();
+        left_spans.push(Span::styled(
+            sw,
+            Style::default()
+                .fg(tok.accent)
+                .bg(tok.card_bg)
+                .add_modifier(Modifier::BOLD),
+        ));
+    }
+
     if !state.queued_prompts.is_empty() {
         let q = format!(" · queued: {}", state.queued_prompts.len());
         left_w += Span::raw(&q).width();
@@ -2842,24 +2894,6 @@ fn composer_top_render(
                 .bg(tok.card_bg)
                 .add_modifier(Modifier::BOLD),
         ));
-    }
-
-    let theme_hint = " · /theme to switch palette";
-    let theme_hint_w = Span::raw(theme_hint).width();
-    if left_w + theme_hint_w + right_w + 2 <= total_w {
-        left_spans.push(Span::styled(
-            " · ",
-            Style::default().fg(tok.fg_tertiary).bg(tok.card_bg),
-        ));
-        left_spans.push(Span::styled(
-            "/theme",
-            Style::default().fg(tok.accent).bg(tok.card_bg),
-        ));
-        left_spans.push(Span::styled(
-            " to switch palette",
-            Style::default().fg(tok.fg_tertiary).bg(tok.card_bg),
-        ));
-        left_w += theme_hint_w;
     }
 
     let gap = total_w.saturating_sub(left_w + right_w);
@@ -2873,6 +2907,7 @@ fn composer_top_render(
 
     ComposerTopRender {
         line: Line::from(left_spans).style(Style::default().bg(tok.card_bg)),
+        model_span: (model_start, model_w),
         health_span: (health_start, health_w),
         sandbox_span: (sandbox_start, sandbox_w),
     }
@@ -2984,21 +3019,17 @@ pub fn draw_v8_layout(f: &mut Frame, state: &mut TuiState) {
     };
     let composer_area = chunks[idx];
 
-    // Render top header bar (row 0 = brand · workspace · branch + right pills, row 1 = hairline).
-    let header = build_top_header_bar(state, header_area.width, compact);
+    // Render top header bar (row 0 = brand · workspace · branch, row 1 = hairline).
+    let header = build_top_header_bar(state, header_area.width, compact, show_split_rail);
     let header_row = Rect::new(header_area.x, header_area.y, header_area.width, 1);
-    state.click_regions.composer_model = Some(Rect::new(
-        header_row.x.saturating_add(header.model_span.0),
-        header_row.y,
-        header.model_span.1,
-        1,
-    ));
-    state.click_regions.composer_mode = Some(Rect::new(
-        header_row.x.saturating_add(header.mode_span.0),
-        header_row.y,
-        header.mode_span.1,
-        1,
-    ));
+    if let Some((mode_x, mode_w)) = header.mode_span {
+        state.click_regions.composer_mode = Some(Rect::new(
+            header_row.x.saturating_add(mode_x),
+            header_row.y,
+            mode_w,
+            1,
+        ));
+    }
     f.render_widget(
         Paragraph::new(header.line).style(Style::default().bg(tok.card_bg).fg(tok.fg_primary)),
         header_row,
@@ -3465,6 +3496,12 @@ pub fn draw_v8_layout(f: &mut Frame, state: &mut TuiState) {
 
     let top = composer_top_render(state, comp_chunks[1].width, compact, show_split_rail);
     let top_text_y = comp_chunks[1].y;
+    state.click_regions.composer_model = Some(Rect::new(
+        comp_chunks[1].x.saturating_add(top.model_span.0),
+        top_text_y,
+        top.model_span.1,
+        1,
+    ));
     state.click_regions.composer_health = Some(Rect::new(
         comp_chunks[1].x.saturating_add(top.health_span.0),
         top_text_y,

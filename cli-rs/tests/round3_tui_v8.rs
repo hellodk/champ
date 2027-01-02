@@ -120,14 +120,16 @@ fn v8_layout_no_champ_header_two_card_bgs_and_composer_top() {
     let text = buffer_text(&term);
     let first_line = text.lines().next().unwrap_or("");
 
-    // Row 0 displays the compact mockup header bar (`champ · workspace · branch` + pills),
+    // Row 0 displays the compact header bar (`champ · workspace · branch`),
     // and never the legacy [1]Chat..[5] nav bar or F2 tabs.
     assert!(!text.contains("[1]Chat"));
     assert!(!text.contains("F2 "));
     assert!(first_line.contains("champ"));
     assert!(first_line.contains("main"));
-    assert!(first_line.contains("ollama/qwen3-coder:30b"));
-    assert!(first_line.contains("SUPERVISED"));
+    // Model sits in the bottom composer status bar; mode & index live in the right panel.
+    assert!(text.contains("ollama/qwen3-coder:30b"));
+    assert!(text.contains("SUPERVISED"));
+    assert!(!text.contains("/theme to switch palette"));
 
     // Transcript cards render cleanly without You:/Champ:/Tool: prefixes
     assert!(text.contains("hello world"));
