@@ -408,9 +408,8 @@ pub fn is_safe_read_only_diagnostic_cmd(command: &str) -> bool {
             "ps" | "df" | "du" | "free" | "uptime" | "uname" | "hostname" | "whoami" | "id"
             | "date" | "ls" | "stat" | "file" | "cat" | "head" | "wc" | "sort" | "uniq" | "cut"
             | "tr" | "grep" | "egrep" | "fgrep" | "rg" | "zgrep" | "zcat" | "dmesg" | "ss"
-            | "netstat" | "lsof" | "lsblk" | "lscpu" | "lsmod" | "env" | "printenv" | "ulimit" => {
-                true
-            }
+            | "netstat" | "lsof" | "lsblk" | "lscpu" | "lsmod" | "ulimit" => true,
+            "env" | "printenv" => false,
             "tail" => !args
                 .iter()
                 .any(|a| *a == "-f" || *a == "-F" || a.starts_with("--follow")),

@@ -59,6 +59,19 @@ impl Drop for EnvRestore {
     }
 }
 
+fn is_models_probe(req: &Request<hyper::body::Incoming>) -> bool {
+    req.method() == hyper::Method::GET && req.uri().path().contains("/models")
+}
+
+fn models_probe_response() -> Response<Full<Bytes>> {
+    let body = r#"{"data":[{"id":"llama3.2","max_model_len":16384}]}"#;
+    Response::builder()
+        .status(StatusCode::OK)
+        .header("Content-Type", "application/json")
+        .body(Full::new(Bytes::from(body)))
+        .unwrap()
+}
+
 fn temp_ws(tag: &str) -> PathBuf {
     static SEQ: AtomicUsize = AtomicUsize::new(1);
     let n = SEQ.fetch_add(1, Ordering::Relaxed);
@@ -151,10 +164,13 @@ async fn server_unknown_run_returns_404_and_lagged_sse_emits_resync() {
             let rel = Arc::clone(&release_bg);
             let started = Arc::clone(&llm_started_bg);
             tokio::spawn(async move {
-                let svc = service_fn(move |_req: Request<hyper::body::Incoming>| {
+                let svc = service_fn(move |req: Request<hyper::body::Incoming>| {
                     let rel = Arc::clone(&rel);
                     let started = Arc::clone(&started);
                     async move {
+                        if is_models_probe(&req) {
+                            return Ok(models_probe_response());
+                        }
                         started.notify_one();
                         rel.notified().await;
                         let body = json!({
@@ -303,9 +319,12 @@ async fn server_run_aborts_registered_before_run_started_and_bounds_active_runs(
             let io = TokioIo::new(stream);
             let rel = Arc::clone(&release_bg);
             tokio::spawn(async move {
-                let svc = service_fn(move |_req: Request<hyper::body::Incoming>| {
+                let svc = service_fn(move |req: Request<hyper::body::Incoming>| {
                     let rel = Arc::clone(&rel);
                     async move {
+                        if is_models_probe(&req) {
+                            return Ok(models_probe_response());
+                        }
                         rel.notified().await;
                         let body = json!({
                             "choices": [{
@@ -528,9 +547,12 @@ async fn server_cancelled_turn_is_not_persisted_to_session_log() {
             let io = TokioIo::new(stream);
             let hit = Arc::clone(&llm_hit_bg);
             tokio::spawn(async move {
-                let svc = service_fn(move |_req: Request<hyper::body::Incoming>| {
+                let svc = service_fn(move |req: Request<hyper::body::Incoming>| {
                     let hit = Arc::clone(&hit);
                     async move {
+                        if is_models_probe(&req) {
+                            return Ok(models_probe_response());
+                        }
                         hit.notify_one();
                         tokio::time::sleep(Duration::from_secs(10)).await;
                         Ok::<_, std::convert::Infallible>(
@@ -992,10 +1014,13 @@ fn rpc_busy_reset_guard_clears_abort_and_eof_joins_worker() {
                 let hold = Arc::clone(&hold_bg);
                 let hit = Arc::clone(&hit_bg);
                 tokio::spawn(async move {
-                    let svc = service_fn(move |_req: Request<hyper::body::Incoming>| {
+                    let svc = service_fn(move |req: Request<hyper::body::Incoming>| {
                         let hold = Arc::clone(&hold);
                         let hit = Arc::clone(&hit);
                         async move {
+                            if is_models_probe(&req) {
+                                return Ok(models_probe_response());
+                            }
                             hit.notify_one();
                             if hold.load(Ordering::SeqCst) {
                                 tokio::time::sleep(Duration::from_secs(5)).await;

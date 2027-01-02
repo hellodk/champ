@@ -202,6 +202,11 @@ mod transcript_virtualization_tests {
             .expect("diff addition line");
         assert_eq!(diff_add.style.bg, Some(tok.diff_add_bg));
 
+        let _guard = crate::security::TEST_ENV_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let saved_no_color = std::env::var_os("NO_COLOR");
+        std::env::remove_var("NO_COLOR");
         let code_spans = highlight_code_line("fn demo() { let s = \"hi\"; }", &tok);
         assert!(code_spans
             .iter()
@@ -209,6 +214,9 @@ mod transcript_virtualization_tests {
         assert!(code_spans
             .iter()
             .any(|s| s.content == "\"hi\"" && s.style.fg == Some(tok.success)));
+        if let Some(v) = saved_no_color {
+            std::env::set_var("NO_COLOR", v);
+        }
     }
 
     #[tokio::test]

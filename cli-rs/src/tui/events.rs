@@ -1395,7 +1395,7 @@ impl TuiState {
                         .get_mut(idx)
                         .map(|rec| rec.expanded_output());
                     if let Some(text) = text {
-                        let _ = super::clipboard::copy_osc52(&text);
+                        let _ = super::clipboard::copy_to_clipboard(&text);
                         self.push_item(
                             TranscriptKind::System,
                             format!("Copied {} bytes of tool output via OSC 52.", text.len()),
@@ -1941,7 +1941,7 @@ impl TuiState {
             {
                 let lines = crate::diag_log::tail_lines(120);
                 let text = lines.join("\n");
-                let _ = super::clipboard::copy_osc52(&text);
+                let _ = super::clipboard::copy_to_clipboard(&text);
                 self.push_item(
                     TranscriptKind::System,
                     format!("Copied {} diagnostic log line(s) via OSC 52.", lines.len()),
@@ -2348,7 +2348,7 @@ impl TuiState {
                 }
                 KeyCode::Char('y') | KeyCode::Char('c') if is_plain_char(key) => {
                     if let Some(ep) = self.available_endpoints.get(cursor) {
-                        let _ = super::clipboard::copy_osc52(&ep.base_url);
+                        let _ = super::clipboard::copy_to_clipboard(&ep.base_url);
                         self.copy_toast = Some((format!("Copied {}", ep.base_url), self.tick));
                     }
                 }
@@ -3124,7 +3124,7 @@ impl TuiState {
                 }
                 KeyCode::Char('y') | KeyCode::Char('c') if is_plain_char(key) => {
                     if let Some(row) = models.get(*cursor) {
-                        let _ = super::clipboard::copy_osc52(&row.id);
+                        let _ = super::clipboard::copy_to_clipboard(&row.id);
                         self.copy_toast = Some((format!("Copied {}", row.id), self.tick));
                     }
                 }
@@ -3369,7 +3369,7 @@ impl TuiState {
             if let Some(text) =
                 super::clipboard::last_assistant_text(&self.transcript).map(str::to_string)
             {
-                let _ = super::clipboard::copy_osc52(&text);
+                let _ = super::clipboard::copy_to_clipboard(&text);
                 self.push_item(
                     TranscriptKind::System,
                     format!(
@@ -3386,7 +3386,7 @@ impl TuiState {
             let found = super::clipboard::last_assistant_text(&self.transcript)
                 .and_then(super::clipboard::extract_last_fenced_code_block);
             if let Some(code) = found {
-                let _ = super::clipboard::copy_osc52(&code);
+                let _ = super::clipboard::copy_to_clipboard(&code);
                 self.push_item(
                     TranscriptKind::System,
                     format!("Copied last code block ({} bytes) via OSC 52.", code.len()),

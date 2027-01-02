@@ -158,6 +158,9 @@ pub struct FileCheckpointRecord {
     pub id: String,
     pub created_at: i64,
     pub entries: Vec<FileSnapshotEntry>,
+    /// 1-based index of the user turn when this checkpoint was taken (for `/rewind`).
+    #[serde(default)]
+    pub user_turn_index: usize,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub git_shadow_tree: Option<String>,
 }
@@ -448,6 +451,7 @@ pub fn create_file_checkpoint(
         id: id.clone(),
         created_at: now_ms(),
         entries,
+        user_turn_index: 0,
         git_shadow_tree: create_git_shadow_snapshot(workspace),
     });
     let path = checkpoints_file(workspace, session_id)?;

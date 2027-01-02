@@ -160,6 +160,7 @@ pub fn copy_osc52(text: &str) -> io::Result<()> {
 
 /// Copies `text` using a native OS clipboard helper when local, falling back to OSC 52.
 pub fn copy_to_clipboard(text: &str) -> io::Result<ClipboardMethod> {
+    let text = crate::security::scrub_secrets_unbounded(text);
     let (tmux, screen) = current_mux_flags();
     let wayland = std::env::var("WAYLAND_DISPLAY").ok();
     let display = std::env::var("DISPLAY").ok();
@@ -172,11 +173,11 @@ pub fn copy_to_clipboard(text: &str) -> io::Result<ClipboardMethod> {
         x11_display: display.as_deref(),
     });
     if let ClipboardTarget::Native(candidates) = target {
-        if try_native_clipboard(&candidates, text) {
+        if try_native_clipboard(&candidates, &text) {
             return Ok(ClipboardMethod::Native);
         }
     }
-    copy_osc52(text)?;
+    copy_osc52(&text)?;
     Ok(ClipboardMethod::Osc52)
 }
 

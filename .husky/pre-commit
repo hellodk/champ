@@ -1,2 +1,7 @@
 pnpm exec lint-staged
-pnpm run check-types
+SCOPE="$(node scripts/hooks/commit-path-scope.mjs staged)"
+if [ "$SCOPE" = "rust-cli-only" ]; then
+  echo "pre-commit: cli-rs only — skipping extension typecheck (run cargo test in cli-rs/)"
+else
+  pnpm run check-types
+fi

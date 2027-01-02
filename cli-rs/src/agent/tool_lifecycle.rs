@@ -437,10 +437,13 @@ pub fn process_tool_output(
         }
         combined.push_str(&format!("[hook context]\n{hook_context}\n"));
     }
+    let scrubbed = crate::security::scrub_secrets_unbounded(&combined);
     if let Some(budget) = output_budget {
-        tools::budget_tool_output_with_spill(Some(workspace), call_id, &combined, budget)
+        let budgeted =
+            tools::budget_tool_output_with_spill(Some(workspace), call_id, &scrubbed, budget);
+        crate::security::screen_untrusted_tool_output(&budgeted)
     } else {
-        combined
+        crate::security::screen_untrusted_tool_output(&scrubbed)
     }
 }
 

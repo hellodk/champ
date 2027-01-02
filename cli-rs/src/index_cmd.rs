@@ -321,13 +321,24 @@ fn index_status(workspace: &Path) -> Result<IndexStatusReport, String> {
     let configured_identity = crate::index_search::resolve_embedding_endpoint()
         .ok()
         .map(|ep| format!("{}|{}", ep.base_url.trim_end_matches('/'), ep.model));
-    let freshness = check_manifest_freshness(
+    let meta = scan_workspace_metadata(workspace, &ignore_patterns)?;
+    let ignore_fp = workspace_ignore_fingerprint(workspace, &ignore_patterns);
+    let freshness = match try_check_manifest_freshness_metadata(
         &manifest,
         &model_id,
         configured_identity.as_deref(),
-        &workspace_ignore_fingerprint(workspace, &ignore_patterns),
-        &scan_workspace_files(workspace, &ignore_patterns)?,
-    );
+        &ignore_fp,
+        &meta,
+    ) {
+        Some(result) => result,
+        None => check_manifest_freshness(
+            &manifest,
+            &model_id,
+            configured_identity.as_deref(),
+            &ignore_fp,
+            &scan_workspace_files(workspace, &ignore_patterns)?,
+        ),
+    };
 
     Ok(IndexStatusReport {
         index_path,
@@ -345,6 +356,88 @@ struct FreshnessResult {
     reason: String,
 }
 
+fn try_check_manifest_freshness_metadata(
+    manifest: &IndexManifest,
+    model_id: &str,
+    expected_identity: Option<&str>,
+    ignore_fp: &str,
+    meta: &HashMap<String, WatchFileMeta>,
+) -> Option<FreshnessResult> {
+    if !manifest.files.values().all(|f| f.mtime_ns.is_some()) {
+        return None;
+    }
+    let names: Vec<&str> = meta.keys().map(String::as_str).collect();
+    if let Some(Err(reason)) =
+        check_manifest_file_set_and_policy(manifest, model_id, expected_identity, ignore_fp, &names)
+    {
+        return Some(FreshnessResult {
+            fresh: false,
+            reason,
+        });
+    }
+    for (name, now) in meta {
+        let prev = &manifest.files[name];
+        if prev.size != now.size {
+            return Some(FreshnessResult {
+                fresh: false,
+                reason: format!("file size changed: {name}"),
+            });
+        }
+        if prev.mtime_ns != Some(now.mtime_ns) {
+            return None;
+        }
+    }
+    Some(FreshnessResult {
+        fresh: true,
+        reason: "index is current".to_string(),
+    })
+}
+
+fn check_manifest_file_set_and_policy(
+    manifest: &IndexManifest,
+    model_id: &str,
+    expected_identity: Option<&str>,
+    ignore_fp: &str,
+    current_names: &[&str],
+) -> Option<Result<(), String>> {
+    if manifest.embedding_model_id != model_id {
+        return Some(Err(format!(
+            "embedding model changed ({} → {})",
+            manifest.embedding_model_id, model_id
+        )));
+    }
+    match (manifest.embedding_identity.as_deref(), expected_identity) {
+        (Some(saved_id), Some(cur_id)) if saved_id != cur_id => {
+            return Some(Err(format!(
+                "embedding endpoint identity changed ({saved_id} → {cur_id})"
+            )));
+        }
+        (None, Some(_)) => {
+            return Some(Err(
+                "index manifest is missing embedding endpoint identity; rebuild required"
+                    .to_string(),
+            ));
+        }
+        _ => {}
+    }
+    if manifest.ignore_fingerprint != ignore_fp {
+        return Some(Err("index ignore patterns changed".to_string()));
+    }
+    let mut saved_names: Vec<_> = manifest.files.keys().map(String::as_str).collect();
+    saved_names.sort_unstable();
+    let mut names: Vec<_> = current_names.to_vec();
+    names.sort_unstable();
+    if saved_names.len() != names.len() {
+        return Some(Err("set of indexable files changed".to_string()));
+    }
+    for (a, b) in saved_names.iter().zip(names.iter()) {
+        if a != b {
+            return Some(Err("set of indexable files changed".to_string()));
+        }
+    }
+    Some(Ok(()))
+}
+
 fn check_manifest_freshness(
     manifest: &IndexManifest,
     model_id: &str,
@@ -352,56 +445,20 @@ fn check_manifest_freshness(
     ignore_fp: &str,
     files: &HashMap<String, FileScanState>,
 ) -> FreshnessResult {
-    if manifest.embedding_model_id != model_id {
+    let mut current_names: Vec<&str> = files.keys().map(String::as_str).collect();
+    if let Some(Err(reason)) = check_manifest_file_set_and_policy(
+        manifest,
+        model_id,
+        expected_identity,
+        ignore_fp,
+        &current_names,
+    ) {
         return FreshnessResult {
             fresh: false,
-            reason: format!(
-                "embedding model changed ({} → {})",
-                manifest.embedding_model_id, model_id
-            ),
+            reason,
         };
     }
-    match (manifest.embedding_identity.as_deref(), expected_identity) {
-        (Some(saved_id), Some(cur_id)) if saved_id != cur_id => {
-            return FreshnessResult {
-                fresh: false,
-                reason: format!("embedding endpoint identity changed ({saved_id} → {cur_id})"),
-            };
-        }
-        (None, Some(_)) => {
-            return FreshnessResult {
-                fresh: false,
-                reason: "index manifest is missing embedding endpoint identity; rebuild required"
-                    .to_string(),
-            };
-        }
-        _ => {}
-    }
-    if manifest.ignore_fingerprint != ignore_fp {
-        return FreshnessResult {
-            fresh: false,
-            reason: "index ignore patterns changed".to_string(),
-        };
-    }
-
-    let mut saved_names: Vec<_> = manifest.files.keys().map(String::as_str).collect();
-    saved_names.sort_unstable();
-    let mut current_names: Vec<_> = files.keys().map(String::as_str).collect();
     current_names.sort_unstable();
-    if saved_names.len() != current_names.len() {
-        return FreshnessResult {
-            fresh: false,
-            reason: "set of indexable files changed".to_string(),
-        };
-    }
-    for (a, b) in saved_names.iter().zip(current_names.iter()) {
-        if a != b {
-            return FreshnessResult {
-                fresh: false,
-                reason: "set of indexable files changed".to_string(),
-            };
-        }
-    }
     for name in current_names {
         let prev = &manifest.files[name];
         let now = &files[name];
@@ -2128,6 +2185,57 @@ mod tests {
             });
         assert!(changed_edit);
         let _ = fs::remove_dir_all(&ws);
+    }
+
+    #[test]
+    fn try_manifest_freshness_metadata_skips_content_hash_when_mtime_matches() {
+        let mut files = HashMap::new();
+        files.insert(
+            "main.rs".into(),
+            IndexFileState {
+                sha256: "deadbeef".into(),
+                size: 15,
+                mtime_ns: Some(42),
+                chunks: 1,
+            },
+        );
+        let manifest = IndexManifest {
+            version: INDEX_MANIFEST_VERSION,
+            embedding_model_id: "m".into(),
+            embedding_identity: Some("http://x|m".into()),
+            embedding_dimension: Some(2),
+            ignore_fingerprint: "fp".into(),
+            chunk_count: 1,
+            files,
+            created_at: "t".into(),
+        };
+        let mut meta = HashMap::new();
+        meta.insert(
+            "main.rs".into(),
+            WatchFileMeta {
+                size: 15,
+                mtime_ns: 42,
+            },
+        );
+        let ok = try_check_manifest_freshness_metadata(
+            &manifest,
+            "m",
+            Some("http://x|m"),
+            "fp",
+            &meta,
+        )
+        .expect("fast path");
+        assert!(ok.fresh);
+
+        meta.get_mut("main.rs").unwrap().mtime_ns = 99;
+        assert!(try_check_manifest_freshness_metadata(
+            &manifest,
+            "m",
+            Some("http://x|m"),
+            "fp",
+            &meta,
+        )
+        .is_none());
     }
 
     #[test]

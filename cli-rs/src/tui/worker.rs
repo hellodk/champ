@@ -901,6 +901,8 @@ pub fn run_tui_sync(workspace: &Path, flags: &Flags) -> i32 {
         profile.read_only(),
         profile.auto_approve(),
     ));
+    ctx.mode_lock_reason =
+        crate::policy_cmd::permission_profile_lock_reason(flags, profile);
     if let Some(ref ssh_spec) = flags.ssh_workspace {
         if let Ok(mut target) = crate::remote_ssh::parse_ssh_workspace_spec(ssh_spec) {
             target.control_path = flags.ssh_control_path.as_ref().map(PathBuf::from);
@@ -1740,6 +1742,8 @@ pub fn run_repl_sync(workspace: &Path, flags: &Flags) -> i32 {
         profile.read_only(),
         profile.auto_approve(),
     ));
+    ctx.mode_lock_reason =
+        crate::policy_cmd::permission_profile_lock_reason(flags, profile);
     if let Some(ref ssh_spec) = flags.ssh_workspace {
         if let Ok(mut target) = crate::remote_ssh::parse_ssh_workspace_spec(ssh_spec) {
             target.control_path = flags.ssh_control_path.as_ref().map(PathBuf::from);
