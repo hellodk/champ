@@ -718,7 +718,7 @@ fn auto_bwrap_available() -> bool {
     *AUTO_AVAILABLE.get_or_init(|| probe_bwrap_runtime_sandbox().is_ok())
 }
 
-#[cfg(not(target_os = "linux"))]
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
 fn auto_bwrap_available() -> bool {
     false
 }
