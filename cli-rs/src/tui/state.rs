@@ -361,6 +361,7 @@ pub struct TranscriptItem {
     pub meta_right: Option<String>,
     pub text: String,
     pub inline_error: Option<InlineFailureAction>,
+    pub tool_record_idx: Option<usize>,
 }
 
 impl TranscriptItem {
@@ -371,8 +372,33 @@ impl TranscriptItem {
             meta_right: None,
             text: text.into(),
             inline_error: None,
+            tool_record_idx: None,
         }
     }
+}
+
+pub(crate) fn current_hh_mm() -> String {
+    #[cfg(unix)]
+    {
+        let secs = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs() as libc::time_t)
+            .unwrap_or(0);
+        let mut tm = std::mem::MaybeUninit::<libc::tm>::zeroed();
+        // SAFETY: `secs` and `tm` are valid pointers for `localtime_r`.
+        let ptr = unsafe { libc::localtime_r(&secs, tm.as_mut_ptr()) };
+        if !ptr.is_null() {
+            // SAFETY: `localtime_r` initialized `tm` on non-null return.
+            let local = unsafe { tm.assume_init() };
+            return format!("{:02}:{:02}", local.tm_hour.clamp(0, 23), local.tm_min.clamp(0, 59));
+        }
+    }
+    let secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let mins_of_day = (secs / 60) % (24 * 60);
+    format!("{:02}:{:02}", mins_of_day / 60, mins_of_day % 60)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -1689,6 +1715,8 @@ pub struct TuiState {
     pub streaming_buf: String,
     pub reasoning_buf: String,
     pub busy: bool,
+    pub turn_started_at: Option<std::time::Instant>,
+    pub checkpoint_count: usize,
     pub queued_prompts: VecDeque<String>,
     pub dispatch_next_queued: bool,
     pub pending_model_switch: Option<(u64, String)>,
@@ -1877,6 +1905,8 @@ impl TuiState {
             streaming_buf: String::new(),
             reasoning_buf: String::new(),
             busy: false,
+            turn_started_at: None,
+            checkpoint_count: 0,
             queued_prompts: VecDeque::new(),
             dispatch_next_queued: false,
             pending_model_switch: None,
@@ -2856,10 +2886,12 @@ impl TuiState {
             } else {
                 Some(meta_left)
             },
-            meta_right: None,
+            meta_right: Some(current_hh_mm()),
             text,
             inline_error,
+            tool_record_idx: None,
         });
+        self.turn_started_at = Some(std::time::Instant::now());
         self.invalidate_transcript_layout();
         self.jump_to_bottom();
     }
@@ -2999,6 +3031,9 @@ impl TuiState {
                 let t_idx = self.transcript.len();
                 self.tool_transcript_idx.insert(id, t_idx);
                 self.push_item(TranscriptKind::Tool, line);
+                if let Some(item) = self.transcript.get_mut(t_idx) {
+                    item.tool_record_idx = Some(idx);
+                }
             }
             WorkerEvent::ToolResult {
                 id,
@@ -3011,6 +3046,16 @@ impl TuiState {
                         self.changed_files.push(p);
                     }
                 }
+                let is_file_mutation = matches!(
+                    name.as_str(),
+                    "edit_file" | "write_file" | "apply_hunks" | "create_file" | "delete_file"
+                );
+                let checkpoint_tag = if ok && is_file_mutation {
+                    self.checkpoint_count = self.checkpoint_count.saturating_add(1);
+                    Some(format!("checkpoint #{}", self.checkpoint_count))
+                } else {
+                    None
+                };
                 if let Some(&idx) = self.tool_id_map.get(&id) {
                     if let Some(rec) = self.tool_records.get_mut(idx) {
                         rec.finish(ok, &summary);
@@ -3025,6 +3070,10 @@ impl TuiState {
                             if let Some(item) = self.transcript.get_mut(t_idx) {
                                 item.kind = kind;
                                 item.text = line;
+                                item.tool_record_idx = Some(idx);
+                                if let Some(cp) = checkpoint_tag {
+                                    item.meta_right = Some(cp);
+                                }
                                 self.invalidate_transcript_layout();
                                 if was_following {
                                     self.jump_to_bottom();
@@ -3214,6 +3263,34 @@ impl TuiState {
                         }
                     } else if !had_streamed {
                         self.push_item(TranscriptKind::Assistant, message);
+                    }
+                }
+                let turn_elapsed = self.turn_started_at.take().map(|t0| t0.elapsed());
+                if ok && !cancelled {
+                    if let Some(last_asst) = self
+                        .transcript
+                        .iter_mut()
+                        .rev()
+                        .find(|it| it.kind == TranscriptKind::Assistant)
+                    {
+                        if last_asst.meta_right.is_none() {
+                            let mut parts = Vec::new();
+                            if let Some(d) = turn_elapsed {
+                                parts.push(super::tool_cards::format_compact_duration(d));
+                            }
+                            if tokens_est > 0 {
+                                let tok_label = if tokens_est >= 1_000 {
+                                    format!("{:.1}k tok", tokens_est as f64 / 1_000.0)
+                                } else {
+                                    format!("{tokens_est} tok")
+                                };
+                                parts.push(tok_label);
+                            }
+                            if !parts.is_empty() {
+                                last_asst.meta_right = Some(parts.join(" · "));
+                                self.invalidate_transcript_layout();
+                            }
+                        }
                     }
                 }
                 self.reasoning_buf.clear();
