@@ -179,18 +179,15 @@ pub fn current_fingerprint() -> TlsProxyFingerprint {
 }
 
 fn load_custom_ca_certs(path: &Path) -> Result<Vec<reqwest::Certificate>, String> {
-    let bytes = fs::read(path)
-        .map_err(|e| format!("failed to read custom CA bundle {}: {e}", path.display()))?;
+    let bytes =
+        fs::read(path).map_err(|e| format!("failed to read custom CA bundle ({})", e.kind()))?;
     if bytes.is_empty() {
-        return Err(format!("custom CA bundle {} is empty", path.display()));
+        return Err("custom CA bundle is empty".to_string());
     }
     let certs = reqwest::Certificate::from_pem_bundle(&bytes)
-        .map_err(|e| format!("invalid PEM in custom CA bundle {}: {e}", path.display()))?;
+        .map_err(|_| "invalid PEM in custom CA bundle".to_string())?;
     if certs.is_empty() {
-        return Err(format!(
-            "custom CA bundle {} contains no valid PEM certificates",
-            path.display()
-        ));
+        return Err("custom CA bundle contains no valid PEM certificates".to_string());
     }
     Ok(certs)
 }
@@ -201,35 +198,28 @@ fn load_mtls_identity(
 ) -> Result<Option<reqwest::Identity>, String> {
     match (cert_path, key_path) {
         (None, None) => Ok(None),
-        (Some(cert), None) => Err(format!(
-            "mTLS client certificate configured ({}) without matching client key (set CHAMP_CLIENT_KEY or tls.clientKey)",
-            cert.display()
-        )),
-        (None, Some(key)) => Err(format!(
-            "mTLS client key configured ({}) without matching client certificate (set CHAMP_CLIENT_CERT or tls.clientCert)",
-            key.display()
-        )),
-        (Some(cert), Some(key)) => {
-            let cert_bytes = fs::read(cert).map_err(|e| {
-                format!(
-                    "failed to read mTLS client certificate {}: {e}",
-                    cert.display()
-                )
-            })?;
-            let key_bytes = fs::read(key)
-                .map_err(|e| format!("failed to read mTLS client key {}: {e}", key.display()))?;
+        (Some(_), None) => Err(
+            "mTLS client certificate configured without matching client key (set CHAMP_CLIENT_KEY or tls.clientKey)"
+                .to_string(),
+        ),
+        (None, Some(_)) => Err(
+            "mTLS client key configured without matching client certificate (set CHAMP_CLIENT_CERT or tls.clientCert)"
+                .to_string(),
+        ),
+        (Some(cert_file), Some(key_file)) => {
+            let cert_bytes = fs::read(cert_file)
+                .map_err(|e| format!("failed to read mTLS client certificate ({})", e.kind()))?;
+            let key_bytes = fs::read(key_file)
+                .map_err(|e| format!("failed to read mTLS client key ({})", e.kind()))?;
             let mut combined = Vec::with_capacity(cert_bytes.len() + key_bytes.len() + 2);
             combined.extend_from_slice(&cert_bytes);
             if !combined.ends_with(b"\n") {
                 combined.push(b'\n');
             }
             combined.extend_from_slice(&key_bytes);
-            let identity = reqwest::Identity::from_pem(&combined).map_err(|e| {
-                format!(
-                    "invalid mTLS PEM identity ({} + {}): {e}",
-                    cert.display(),
-                    key.display()
-                )
+            let identity = reqwest::Identity::from_pem(&combined).map_err(|_| {
+                "invalid mTLS PEM identity (verify certificate and private key PEM format)"
+                    .to_string()
             })?;
             Ok(Some(identity))
         }
@@ -241,19 +231,19 @@ fn build_proxies(cfg: &ProxyConfig) -> Result<Vec<reqwest::Proxy>, String> {
     let no_proxy = reqwest::NoProxy::from_string(&cfg.effective_no_proxy);
     if let Some(ref url) = cfg.https_proxy {
         let p = reqwest::Proxy::https(url)
-            .map_err(|e| format!("invalid HTTPS_PROXY URL: {e}"))?
+            .map_err(|_| "invalid HTTPS_PROXY URL".to_string())?
             .no_proxy(no_proxy.clone());
         proxies.push(p);
     }
     if let Some(ref url) = cfg.http_proxy {
         let p = reqwest::Proxy::http(url)
-            .map_err(|e| format!("invalid HTTP_PROXY URL: {e}"))?
+            .map_err(|_| "invalid HTTP_PROXY URL".to_string())?
             .no_proxy(no_proxy.clone());
         proxies.push(p);
     }
     if let Some(ref url) = cfg.all_proxy {
         let p = reqwest::Proxy::all(url)
-            .map_err(|e| format!("invalid ALL_PROXY URL: {e}"))?
+            .map_err(|_| "invalid ALL_PROXY URL".to_string())?
             .no_proxy(no_proxy);
         proxies.push(p);
     }
