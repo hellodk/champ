@@ -294,10 +294,12 @@ fn auth_headers_for_provider(provider: &str, secret: Option<&str>) -> Vec<(Strin
     }
 }
 
-fn block_on<F: std::future::Future>(fut: F) -> F::Output {
-    tokio::runtime::Runtime::new()
-        .expect("tokio runtime")
-        .block_on(fut)
+fn block_on<F>(fut: F) -> F::Output
+where
+    F: std::future::Future + Send,
+    F::Output: Send,
+{
+    crate::runtime::block_on(fut)
 }
 
 async fn http_get_json_status(

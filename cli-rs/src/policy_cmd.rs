@@ -420,6 +420,18 @@ pub fn pattern_matches(pattern: &str, value: &str) -> bool {
     if pattern == value {
         return true;
     }
+    // `secrets_dir/` is a directory prefix: it must cover the directory itself
+    // and every nested path, including when grep_search uses ripgrep and only
+    // sees file paths such as `secrets_dir/nested.key`.
+    if let Some(dir) = pattern.strip_suffix('/') {
+        if !dir.is_empty()
+            && !dir.contains('*')
+            && !dir.contains('?')
+            && (value == dir || value.starts_with(&format!("{dir}/")))
+        {
+            return true;
+        }
+    }
     if !pattern.contains('*') && !pattern.contains('?') {
         return false;
     }
@@ -427,6 +439,21 @@ pub fn pattern_matches(pattern: &str, value: &str) -> bool {
     regex::Regex::new(&re)
         .map(|r| r.is_match(value))
         .unwrap_or(false)
+}
+
+/// Match shell policy rules, allowing prefix patterns like `"cargo test *"` to also match
+/// the exact argument-less command `"cargo test"` (while never matching `"cargo test2"`).
+pub fn shell_pattern_matches(pattern: &str, command: &str) -> bool {
+    let trimmed = command.trim();
+    if pattern_matches(pattern, trimmed) {
+        return true;
+    }
+    if let Some(exact_prefix) = pattern.strip_suffix(" *") {
+        if trimmed == exact_prefix {
+            return true;
+        }
+    }
+    false
 }
 
 fn glob_to_regex(pattern: &str) -> String {
@@ -459,6 +486,8 @@ pub fn evaluate_one(
         for rule in rules {
             let matched = if kind == "network" {
                 pattern_matches(&rule.target, id) || pattern_matches(&rule.target, extract_host(id))
+            } else if kind == "shell" {
+                shell_pattern_matches(&rule.target, id)
             } else {
                 pattern_matches(&rule.target, id)
             };
@@ -471,8 +500,13 @@ pub fn evaluate_one(
                 && layers.session.iter().any(|sr| {
                     sr.kind == kind
                         && sr.decision == "ALLOW"
-                        && (pattern_matches(&sr.target, id)
-                            || (kind == "network" && pattern_matches(&sr.target, extract_host(id))))
+                        && (if kind == "shell" {
+                            shell_pattern_matches(&sr.target, id)
+                        } else {
+                            pattern_matches(&sr.target, id)
+                                || (kind == "network"
+                                    && pattern_matches(&sr.target, extract_host(id)))
+                        })
                 })
             {
                 return PolicyEvaluation {
@@ -619,7 +653,15 @@ pub fn evaluate_tool_call_in_workspace(
     }
     if tool_name == "run_terminal_cmd" {
         if let Some(cmd) = args.get("command").and_then(|v| v.as_str()) {
-            evals.push(evaluate_one(layers, "shell", cmd, false, headless));
+            let shell_eval = evaluate_one(layers, "shell", cmd, false, headless);
+            if shell_eval.decision == "ALLOW"
+                && shell_eval.source != "default"
+                && evals[0].decision == "ASK"
+                && evals[0].source == "default"
+            {
+                evals[0] = shell_eval.clone();
+            }
+            evals.push(shell_eval);
         }
     }
     if let Some(path) = args.get("path").and_then(|v| v.as_str()) {
@@ -966,6 +1008,10 @@ mod tests {
     fn pattern_glob_matches() {
         assert!(pattern_matches("read_*", "read_file"));
         assert!(!pattern_matches("read_*", "write_file"));
+        assert!(pattern_matches("secrets_dir/", "secrets_dir"));
+        assert!(pattern_matches("secrets_dir/", "secrets_dir/"));
+        assert!(pattern_matches("secrets_dir/", "secrets_dir/nested.key"));
+        assert!(!pattern_matches("secrets_dir/", "secrets_dir_other/nested.key"));
     }
 
     #[test]

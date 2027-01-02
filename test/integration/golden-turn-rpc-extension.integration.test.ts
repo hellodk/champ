@@ -10,6 +10,7 @@ import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { RpcAgentAdapter } from "@/agent/rpc-agent-adapter";
 import { ChampRpcProcess } from "@/extension/champ-rpc-process";
 import { resolveChampBinary } from "@/extension/resolve-champ-binary";
+import { isModelsProbe, writeMockModelsResponse } from "../helpers/cli-harness";
 
 const ROOT = join(__dirname, "../..");
 const GOLDEN = JSON.parse(
@@ -55,6 +56,16 @@ describeIfChamp("golden-turn-v1 extension RPC (P.4 / MR-2)", () => {
       const chunks: Buffer[] = [];
       req.on("data", (c) => chunks.push(c));
       req.on("end", () => {
+        const url = req.url ?? "";
+        if (isModelsProbe(url)) {
+          writeMockModelsResponse(res, "llama3.2");
+          return;
+        }
+        if (!url.includes("/chat/completions")) {
+          res.writeHead(404, { "Content-Type": "application/json" });
+          res.end(JSON.stringify({ error: "not found" }));
+          return;
+        }
         const body = Buffer.concat(chunks).toString("utf8");
         let hasTool = false;
         try {

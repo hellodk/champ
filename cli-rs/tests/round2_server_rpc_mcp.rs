@@ -59,6 +59,19 @@ impl Drop for EnvRestore {
     }
 }
 
+fn is_models_probe(req: &Request<hyper::body::Incoming>) -> bool {
+    req.method() == hyper::Method::GET && req.uri().path().contains("/models")
+}
+
+fn models_probe_response() -> Response<Full<Bytes>> {
+    let body = r#"{"data":[{"id":"llama3.2","max_model_len":16384}]}"#;
+    Response::builder()
+        .status(StatusCode::OK)
+        .header("Content-Type", "application/json")
+        .body(Full::new(Bytes::from(body)))
+        .unwrap()
+}
+
 fn temp_ws(tag: &str) -> PathBuf {
     static SEQ: AtomicUsize = AtomicUsize::new(1);
     let n = SEQ.fetch_add(1, Ordering::Relaxed);
@@ -151,10 +164,13 @@ async fn server_unknown_run_returns_404_and_lagged_sse_emits_resync() {
             let rel = Arc::clone(&release_bg);
             let started = Arc::clone(&llm_started_bg);
             tokio::spawn(async move {
-                let svc = service_fn(move |_req: Request<hyper::body::Incoming>| {
+                let svc = service_fn(move |req: Request<hyper::body::Incoming>| {
                     let rel = Arc::clone(&rel);
                     let started = Arc::clone(&started);
                     async move {
+                        if is_models_probe(&req) {
+                            return Ok(models_probe_response());
+                        }
                         started.notify_one();
                         rel.notified().await;
                         let body = json!({
@@ -303,9 +319,12 @@ async fn server_run_aborts_registered_before_run_started_and_bounds_active_runs(
             let io = TokioIo::new(stream);
             let rel = Arc::clone(&release_bg);
             tokio::spawn(async move {
-                let svc = service_fn(move |_req: Request<hyper::body::Incoming>| {
+                let svc = service_fn(move |req: Request<hyper::body::Incoming>| {
                     let rel = Arc::clone(&rel);
                     async move {
+                        if is_models_probe(&req) {
+                            return Ok(models_probe_response());
+                        }
                         rel.notified().await;
                         let body = json!({
                             "choices": [{
@@ -528,9 +547,12 @@ async fn server_cancelled_turn_is_not_persisted_to_session_log() {
             let io = TokioIo::new(stream);
             let hit = Arc::clone(&llm_hit_bg);
             tokio::spawn(async move {
-                let svc = service_fn(move |_req: Request<hyper::body::Incoming>| {
+                let svc = service_fn(move |req: Request<hyper::body::Incoming>| {
                     let hit = Arc::clone(&hit);
                     async move {
+                        if is_models_probe(&req) {
+                            return Ok(models_probe_response());
+                        }
                         hit.notify_one();
                         tokio::time::sleep(Duration::from_secs(10)).await;
                         Ok::<_, std::convert::Infallible>(
@@ -992,10 +1014,13 @@ fn rpc_busy_reset_guard_clears_abort_and_eof_joins_worker() {
                 let hold = Arc::clone(&hold_bg);
                 let hit = Arc::clone(&hit_bg);
                 tokio::spawn(async move {
-                    let svc = service_fn(move |_req: Request<hyper::body::Incoming>| {
+                    let svc = service_fn(move |req: Request<hyper::body::Incoming>| {
                         let hold = Arc::clone(&hold);
                         let hit = Arc::clone(&hit);
                         async move {
+                            if is_models_probe(&req) {
+                                return Ok(models_probe_response());
+                            }
                             hit.notify_one();
                             if hold.load(Ordering::SeqCst) {
                                 tokio::time::sleep(Duration::from_secs(5)).await;
@@ -1479,6 +1504,7 @@ async fn mcp_sse_shared_post_url_multiline_data_and_fast_fail_on_dead_stream() {
         bearer_token: None,
         headers: HashMap::new(),
         allow_channel_events: false,
+        oauth: None,
     };
     let mut mgr = McpManager::connect_configs(vec![cfg]).await;
     assert!(mgr.has_tool("mcp_sse__ping"));
@@ -1487,11 +1513,20 @@ async fn mcp_sse_shared_post_url_multiline_data_and_fast_fail_on_dead_stream() {
         "updated endpoint event must propagate to shared SseConn.post_url"
     );
 
-    // Close the SSE stream by dropping the sole sender, wait briefly for reader_task to notice EOF.
+    // Close the SSE stream while server is still alive -> bounded auto-reconnect recovers cleanly (#797).
+    drop(sse_tx_slot.lock().await.take());
+    tokio::time::sleep(Duration::from_millis(80)).await;
+    let reconnected = mgr.call_tool("mcp_sse__ping", &json!({})).await;
+    assert!(
+        reconnected.is_ok(),
+        "dropped SSE stream should auto-reconnect cleanly when server is up: {reconnected:?}"
+    );
+
+    // Now stop the server completely and drop the SSE stream -> must fail fast (<2s), NOT hang 30s!
+    srv.abort();
     drop(sse_tx_slot.lock().await.take());
     tokio::time::sleep(Duration::from_millis(80)).await;
 
-    // Subsequent request on dead SSE stream must fail fast (<2s), NOT hang 30s!
     let t0 = Instant::now();
     let res = mgr.call_tool("mcp_sse__ping", &json!({})).await;
     assert!(res.is_err());
@@ -1502,7 +1537,6 @@ async fn mcp_sse_shared_post_url_multiline_data_and_fast_fail_on_dead_stream() {
     );
 
     mgr.shutdown().await;
-    srv.abort();
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -1580,6 +1614,7 @@ async fn mcp_http_multiline_sse_response_parsing() {
         bearer_token: None,
         headers: HashMap::new(),
         allow_channel_events: false,
+        oauth: None,
     };
     let mut mgr = McpManager::connect_configs(vec![cfg]).await;
     assert!(mgr.has_tool("mcp_hsse__multi"));
@@ -1673,6 +1708,7 @@ printf '{"jsonrpc":"2.0","id":4,"result":{"prompts":[]}}\n'
             bearer_token: None,
             headers: HashMap::new(),
             allow_channel_events: false,
+            oauth: None,
         };
         let mut mgr = McpManager::connect_configs(vec![cfg]).await;
         assert!(
@@ -1847,6 +1883,7 @@ async fn mcp_tool_schema_and_description_bounds() {
         bearer_token: None,
         headers: HashMap::new(),
         allow_channel_events: false,
+        oauth: None,
     };
     let mut mgr = McpManager::connect_configs(vec![cfg]).await;
     assert!(mgr.has_tool("mcp_b__safe"));

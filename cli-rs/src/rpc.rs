@@ -103,6 +103,12 @@ pub const RPC_EXTENSION_METHODS: &[&str] = &[
     "list_lsp",
     "load_session",
     "hydrate_transcript",
+    "get_capabilities",
+    "set_plan_mode",
+    "rewind",
+    "search_sessions",
+    "fork_session",
+    "steer",
 ];
 
 /// Notifications in the public SDK contract.
@@ -150,11 +156,12 @@ struct RpcSnapshot {
 }
 
 struct RpcRuntime {
-    rt: Arc<tokio::runtime::Runtime>,
+    rt: tokio::runtime::Handle,
     ctx: Arc<tokio::sync::Mutex<AgentRuntimeContext>>,
     snapshot: Mutex<RpcSnapshot>,
     lifecycle: Arc<RuntimeLifecycle>,
     mode: Mutex<String>,
+    pending_steering: Arc<Mutex<Vec<String>>>,
     worker: Mutex<Option<JoinHandle<()>>>,
     writer: Mutex<Box<dyn Write + Send>>,
 }
@@ -182,6 +189,11 @@ impl RpcRuntime {
         }));
     }
 
+    #[allow(dead_code)]
+    fn reply_champ_error(&self, id: Option<Value>, err: &crate::error::ChampError) {
+        self.reply_error(id, err.error_code(), &err.user_message());
+    }
+
     async fn refresh_snapshot_from_ctx(&self, g: &AgentRuntimeContext) {
         let tools = g
             .tool_specs()
@@ -205,6 +217,32 @@ impl RpcRuntime {
         snap.lsp_servers = lsp_servers;
     }
 
+    fn get_capabilities(&self) -> Value {
+        json!({
+            "protocol": RPC_PROTOCOL_VERSION,
+            "capabilitiesVersion": 2,
+            "methods": RPC_SDK_METHODS
+                .iter()
+                .chain(RPC_EXTENSION_METHODS.iter())
+                .copied()
+                .collect::<Vec<_>>(),
+            "notifications": RPC_SDK_NOTIFICATIONS
+                .iter()
+                .chain(RPC_EXTENSION_NOTIFICATIONS.iter())
+                .copied()
+                .collect::<Vec<_>>(),
+            "features": {
+                "planMode": true,
+                "rewind": true,
+                "sessionSearch": true,
+                "sessionFork": true,
+                "midTurnSteering": true,
+                "usdCostUsage": true,
+                "atContextMentions": true,
+            }
+        })
+    }
+
     fn get_state(&self, workspace: &Path) -> Value {
         let snap = self
             .snapshot
@@ -217,7 +255,9 @@ impl RpcRuntime {
             "aborting": lc.aborting,
             "busy": lc.busy,
             "protocol": RPC_PROTOCOL_VERSION,
+            "capabilitiesVersion": 2,
             "mode": mode,
+            "planMode": mode == "plan",
             "provider": snap.provider,
             "model": snap.model,
             "sessionId": lc.session_id,
@@ -267,10 +307,7 @@ pub fn run_rpc_with_io<R: BufRead, W: Write + Send + 'static>(
     reader: R,
     writer: W,
 ) -> i32 {
-    let Ok(rt) = tokio::runtime::Runtime::new() else {
-        return 1;
-    };
-    let rt = Arc::new(rt);
+    let rt = crate::runtime::shared_handle();
     let initial_ep = agent::resolve_flags_endpoint(flags).unwrap_or_else(|_| llm::LlmEndpoint {
         id: "default".into(),
         name: "default".into(),
@@ -330,11 +367,12 @@ pub fn run_rpc_with_io<R: BufRead, W: Write + Send + 'static>(
     };
 
     let runtime = Arc::new(RpcRuntime {
-        rt: Arc::clone(&rt),
+        rt: rt.clone(),
         ctx: Arc::new(tokio::sync::Mutex::new(ctx)),
         snapshot: Mutex::new(init_snap),
         lifecycle: RuntimeLifecycle::new(InterfaceKind::Rpc, session_id),
         mode: Mutex::new(initial_mode),
+        pending_steering: Arc::new(Mutex::new(Vec::new())),
         worker: Mutex::new(None),
         writer: Mutex::new(Box::new(writer)),
     });
@@ -403,6 +441,12 @@ pub fn run_rpc_with_io<R: BufRead, W: Write + Send + 'static>(
             }
             "load_session" => handle_load_session(workspace, Arc::clone(&runtime), id, &params),
             "hydrate_transcript" => handle_hydrate_transcript(Arc::clone(&runtime), id, &params),
+            "get_capabilities" => runtime.reply_ok(id, runtime.get_capabilities()),
+            "set_plan_mode" => handle_set_plan_mode(Arc::clone(&runtime), id, &params),
+            "rewind" => handle_rewind(workspace, Arc::clone(&runtime), id, &params),
+            "search_sessions" => handle_search_sessions(workspace, Arc::clone(&runtime), id, &params),
+            "fork_session" => handle_fork_session(workspace, Arc::clone(&runtime), id, &params),
+            "steer" => handle_steer(Arc::clone(&runtime), id, &params),
             "list_tools" => {
                 let tools = runtime
                     .snapshot
@@ -1033,11 +1077,7 @@ fn handle_approve_tool(runtime: Arc<RpcRuntime>, id: Option<Value>, params: &Val
     let token = match params.get("token").and_then(|v| v.as_str()) {
         Some(t) if !t.trim().is_empty() => Some(t),
         _ => {
-            runtime.reply_error(
-                id,
-                "invalid_params",
-                "approve_tool requires token",
-            );
+            runtime.reply_error(id, "invalid_params", "approve_tool requires token");
             return;
         }
     };
@@ -1144,6 +1184,13 @@ fn handle_prompt(flags: &Flags, runtime: Arc<RpcRuntime>, id: Option<Value>, par
                     st.notify("plan.updated", json!({ "todos": items }));
                 }
             })),
+            take_steering_messages: Some(Box::new({
+                let q = Arc::clone(&st.pending_steering);
+                move || {
+                    let mut guard = q.lock().unwrap_or_else(|e| e.into_inner());
+                    std::mem::take(&mut *guard)
+                }
+            })),
             abort: Some(abort_flag),
             cancel: Some(cancel_handle),
             ..TurnHooks::default()
@@ -1174,6 +1221,20 @@ fn handle_prompt(flags: &Flags, runtime: Arc<RpcRuntime>, id: Option<Value>, par
                         reply,
                     );
                 }
+            }
+            if let Some(ref u) = guard.last_usage {
+                st.notify(
+                    "usage",
+                    json!({
+                        "promptTokens": u.prompt_tokens,
+                        "completionTokens": u.completion_tokens,
+                        "totalTokens": u.total_tokens,
+                        "cacheReadTokens": u.cache_read_tokens,
+                        "cacheCreationTokens": u.cache_creation_tokens,
+                        "estimatedCostUsd": u.estimated_cost_usd,
+                        "cumulativeCostUsd": guard.cumulative_usage.estimated_cost_usd,
+                    }),
+                );
             }
             st.refresh_snapshot_from_ctx(&guard).await;
             res
@@ -1228,6 +1289,205 @@ fn notify_turn_done(st: &RpcRuntime, id: Option<&Value>, status: &str, error: Op
     st.notify("turn.done", turn_done_params(id, status, error));
 }
 
+fn handle_set_plan_mode(runtime: Arc<RpcRuntime>, id: Option<Value>, params: &Value) {
+    let enabled = params
+        .get("enabled")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(true);
+    let target_mode = if enabled {
+        "plan"
+    } else {
+        params
+            .get("exitMode")
+            .and_then(|v| v.as_str())
+            .filter(|m| MODES.contains(m) && *m != "plan")
+            .unwrap_or("supervised")
+    };
+    handle_set_mode(runtime, id, &json!({ "mode": target_mode }));
+}
+
+fn handle_rewind(workspace: &Path, runtime: Arc<RpcRuntime>, id: Option<Value>, params: &Value) {
+    if runtime.lifecycle.is_busy() {
+        runtime.reply_error(id, "busy", "cannot rewind while a prompt is running");
+        return;
+    }
+    let cp_id = params.get("checkpointId").and_then(|v| v.as_str());
+    let turns = params
+        .get("turns")
+        .and_then(|v| v.as_u64())
+        .map(|n| n as usize);
+    let sid = runtime
+        .lifecycle
+        .session_id()
+        .unwrap_or_else(|| "default".to_string());
+
+    let restored = match crate::session_log::restore_file_checkpoint(workspace, &sid, cp_id) {
+        Ok(paths) => paths,
+        Err(e) => {
+            runtime.reply_error(id, "invalid_params", &e);
+            return;
+        }
+    };
+    if let Some(keep_turns) = turns {
+        let _ = crate::session_log::truncate_session_to_turn_count(workspace, &sid, keep_turns);
+    }
+    runtime.rt.block_on(async {
+        let mut g = runtime.ctx.lock().await;
+        if let Some(keep_turns) = turns {
+            let mut seen_users = 0usize;
+            let mut cut = g.messages.len();
+            for (idx, msg) in g.messages.iter().enumerate() {
+                if msg.get("role").and_then(|r| r.as_str()) == Some("user") {
+                    if seen_users == keep_turns {
+                        cut = idx;
+                        break;
+                    }
+                    seen_users += 1;
+                }
+            }
+            g.messages.truncate(cut);
+        }
+    });
+    runtime.reply_ok(
+        id,
+        json!({
+            "sessionId": sid,
+            "restoredFiles": restored,
+        }),
+    );
+}
+
+fn handle_search_sessions(
+    workspace: &Path,
+    runtime: Arc<RpcRuntime>,
+    id: Option<Value>,
+    params: &Value,
+) {
+    let query = params
+        .get("query")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase();
+    let limit = params
+        .get("limit")
+        .and_then(|v| v.as_u64())
+        .map(|n| (n as usize).clamp(1, 100))
+        .unwrap_or(20);
+    match session::list_sessions(workspace) {
+        Ok(sessions) => {
+            let matches: Vec<Value> = sessions
+                .into_iter()
+                .filter(|s| {
+                    if query.is_empty() {
+                        return true;
+                    }
+                    if s.id.to_ascii_lowercase().contains(&query)
+                        || s.model
+                            .as_deref()
+                            .unwrap_or("")
+                            .to_ascii_lowercase()
+                            .contains(&query)
+                    {
+                        return true;
+                    }
+                    let path = session::sessions_dir(workspace).join(format!("{}.jsonl", s.id));
+                    std::fs::read_to_string(path)
+                        .ok()
+                        .is_some_and(|raw| raw.to_ascii_lowercase().contains(&query))
+                })
+                .take(limit)
+                .map(|s| {
+                    json!({
+                        "sessionId": s.id,
+                        "messages": s.messages,
+                        "checkpoints": s.checkpoints,
+                        "lastActivityAt": s.last_activity_at,
+                        "model": s.model,
+                    })
+                })
+                .collect();
+            runtime.reply_ok(id, json!({ "sessions": matches }));
+        }
+        Err(e) => runtime.reply_error(id, "internal_error", &e),
+    }
+}
+
+fn handle_fork_session(
+    workspace: &Path,
+    runtime: Arc<RpcRuntime>,
+    id: Option<Value>,
+    params: &Value,
+) {
+    if runtime.lifecycle.is_busy() {
+        runtime.reply_error(id, "busy", "cannot fork session while a prompt is running");
+        return;
+    }
+    let source_id = params
+        .get("sessionId")
+        .and_then(|v| v.as_str())
+        .map(str::to_string)
+        .or_else(|| runtime.lifecycle.session_id())
+        .unwrap_or_default();
+    let new_id = params
+        .get("newSessionId")
+        .and_then(|v| v.as_str())
+        .map(str::to_string)
+        .unwrap_or_else(default_session_id);
+    if !session::is_valid_session_id(&new_id) {
+        runtime.reply_error(id, "invalid_params", "invalid newSessionId");
+        return;
+    }
+
+    let dir = session::sessions_dir(workspace);
+    let _ = std::fs::create_dir_all(&dir);
+    let src_path = dir.join(format!("{source_id}.jsonl"));
+    let dst_path = dir.join(format!("{new_id}.jsonl"));
+    if !source_id.is_empty() && src_path.is_file() {
+        if let Err(e) = std::fs::copy(&src_path, &dst_path) {
+            runtime.reply_error(id, "internal_error", &format!("failed to copy session: {e}"));
+            return;
+        }
+    }
+    let msg_count = runtime.rt.block_on(async {
+        let mut g = runtime.ctx.lock().await;
+        g.session_id = Some(new_id.clone());
+        runtime.lifecycle.set_session_id(Some(new_id.clone()));
+        g.messages.len().saturating_sub(1)
+    });
+    runtime.reply_ok(
+        id,
+        json!({
+            "sourceSessionId": source_id,
+            "sessionId": new_id,
+            "messageCount": msg_count,
+        }),
+    );
+}
+
+fn handle_steer(runtime: Arc<RpcRuntime>, id: Option<Value>, params: &Value) {
+    let text = params
+        .get("text")
+        .or_else(|| params.get("message"))
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .trim()
+        .to_string();
+    if text.is_empty() {
+        runtime.reply_error(id, "invalid_params", "steer requires non-empty text");
+        return;
+    }
+    let queued = {
+        let mut q = runtime
+            .pending_steering
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        q.push(text);
+        q.len()
+    };
+    runtime.reply_ok(id, json!({ "queued": queued }));
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1251,7 +1511,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&ws);
         std::fs::create_dir_all(&ws).unwrap();
 
-        let rt = Arc::new(tokio::runtime::Runtime::new().unwrap());
+        let rt = crate::runtime::shared_handle();
         let ep = llm::LlmEndpoint {
             id: "test".into(),
             name: "test".into(),
@@ -1266,7 +1526,7 @@ mod tests {
         let active_turn = lifecycle.begin_turn().unwrap();
         let _ = lifecycle.cancel();
         let runtime = Arc::new(RpcRuntime {
-            rt: Arc::clone(&rt),
+            rt: rt.clone(),
             ctx: Arc::new(tokio::sync::Mutex::new(ctx)),
             snapshot: Mutex::new(RpcSnapshot {
                 model: "llama3.2".into(),
@@ -1277,6 +1537,7 @@ mod tests {
             }),
             lifecycle: Arc::clone(&lifecycle),
             mode: Mutex::new("agent".into()),
+            pending_steering: Arc::new(Mutex::new(Vec::new())),
             worker: Mutex::new(None),
             writer: Mutex::new(Box::new(Vec::<u8>::new())),
         });
@@ -1350,7 +1611,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&ws);
         std::fs::create_dir_all(&ws).unwrap();
 
-        let rt = Arc::new(tokio::runtime::Runtime::new().unwrap());
+        let rt = crate::runtime::shared_handle();
         let ep = llm::LlmEndpoint {
             id: "test".into(),
             name: "test".into(),
@@ -1362,7 +1623,7 @@ mod tests {
         };
         let ctx = rt.block_on(AgentRuntimeContext::new(&ws, ep, false, false));
         let runtime = Arc::new(RpcRuntime {
-            rt: Arc::clone(&rt),
+            rt: rt.clone(),
             ctx: Arc::new(tokio::sync::Mutex::new(ctx)),
             snapshot: Mutex::new(RpcSnapshot {
                 model: "llama3.2".into(),
@@ -1373,6 +1634,7 @@ mod tests {
             }),
             lifecycle: RuntimeLifecycle::new(InterfaceKind::Rpc, Some("rpc-contract".into())),
             mode: Mutex::new("agent".into()),
+            pending_steering: Arc::new(Mutex::new(Vec::new())),
             worker: Mutex::new(None),
             writer: Mutex::new(Box::new(Vec::<u8>::new())),
         });
@@ -1474,7 +1736,7 @@ mod tests {
 
     fn test_approval_runtime(ws: &std::path::Path) -> (Arc<RpcRuntime>, Arc<Mutex<Vec<u8>>>) {
         let buf = Arc::new(Mutex::new(Vec::<u8>::new()));
-        let rt = Arc::new(tokio::runtime::Runtime::new().unwrap());
+        let rt = crate::runtime::shared_handle();
         let ep = llm::LlmEndpoint {
             id: "test".into(),
             name: "test".into(),
@@ -1498,6 +1760,7 @@ mod tests {
                 }),
                 lifecycle: RuntimeLifecycle::new(InterfaceKind::Rpc, Some("rpc-tokens".into())),
                 mode: Mutex::new("agent".into()),
+                pending_steering: Arc::new(Mutex::new(Vec::new())),
                 worker: Mutex::new(None),
                 writer: Mutex::new(Box::new(SharedBuf(Arc::clone(&buf)))),
             }),
@@ -1519,7 +1782,11 @@ mod tests {
             .unwrap();
         let token = ticket.token.clone();
 
-        handle_approve_tool(Arc::clone(&runtime), Some(json!(1)), &json!({"approved": true}));
+        handle_approve_tool(
+            Arc::clone(&runtime),
+            Some(json!(1)),
+            &json!({"approved": true}),
+        );
         assert_eq!(
             String::from_utf8(buf.lock().unwrap().clone()).unwrap(),
             "{\"error\":{\"code\":\"invalid_params\",\"message\":\"approve_tool requires token\"},\"id\":1,\"ok\":false}\n"
@@ -1640,5 +1907,104 @@ mod tests {
             Some(BoundedLine::Line("{\"id\":1}".into()))
         );
         assert_eq!(read_bounded_rpc_line(&mut reader, 16).unwrap(), None);
+    }
+
+    #[test]
+    fn rpc_v2_parity_methods_capabilities_plan_steer_fork_search_and_rewind_work() {
+        let ws = std::env::temp_dir().join(format!("champ-rpc-p2-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&ws);
+        std::fs::create_dir_all(&ws).unwrap();
+        std::fs::write(ws.join("note.txt"), "before\n").unwrap();
+
+        let cp_id = crate::session_log::create_file_checkpoint(
+            &ws,
+            "rpc-p2-sess",
+            &["note.txt".to_string()],
+        )
+        .expect("checkpoint");
+        std::fs::write(ws.join("note.txt"), "after\n").unwrap();
+        let _ = crate::session_log::append_agent_turn(
+            &ws,
+            Some("rpc-p2-sess"),
+            "gpt-4.1",
+            "find authentication handler",
+            "found auth",
+        );
+
+        let flags = Flags {
+            cwd: ws.display().to_string(),
+            session: Some("rpc-p2-sess".into()),
+            base_url: Some("http://127.0.0.1:9".into()),
+            model: Some("gpt-4.1".into()),
+            ..Flags::default()
+        };
+
+        let requests = [
+            json!({"id": 1, "method": "get_capabilities"}),
+            json!({"id": 2, "method": "set_plan_mode", "params": {"enabled": true}}),
+            json!({"id": 3, "method": "get_state"}),
+            json!({"id": 4, "method": "steer", "params": {"text": "focus on tests"}}),
+            json!({"id": 5, "method": "search_sessions", "params": {"query": "authentication"}}),
+            json!({"id": 6, "method": "rewind", "params": {"checkpointId": cp_id}}),
+            json!({"id": 7, "method": "fork_session", "params": {"newSessionId": "rpc-p2-fork"}}),
+        ]
+        .iter()
+        .map(|v| format!("{v}\n"))
+        .collect::<String>();
+
+        let out_buf: Arc<Mutex<Vec<u8>>> = Arc::new(Mutex::new(Vec::new()));
+        struct SharedBuf(Arc<Mutex<Vec<u8>>>);
+        impl Write for SharedBuf {
+            fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+                self.0.lock().unwrap().extend_from_slice(buf);
+                Ok(buf.len())
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+
+        let code = run_rpc_with_io(
+            &ws,
+            &flags,
+            io::Cursor::new(requests),
+            SharedBuf(Arc::clone(&out_buf)),
+        );
+        assert_eq!(code, 0);
+
+        let raw = String::from_utf8(out_buf.lock().unwrap().clone()).unwrap();
+        let replies: Vec<Value> = raw
+            .lines()
+            .filter(|l| !l.trim().is_empty())
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+
+        let by_id = |target: i64| {
+            replies
+                .iter()
+                .find(|v| v.get("id").and_then(|x| x.as_i64()) == Some(target))
+                .expect("reply for id")
+        };
+
+        assert_eq!(by_id(1)["ok"], true);
+        assert_eq!(by_id(1)["result"]["capabilitiesVersion"], 2);
+        assert_eq!(by_id(1)["result"]["features"]["midTurnSteering"], true);
+
+        assert_eq!(by_id(2)["ok"], true);
+        assert_eq!(by_id(2)["result"]["mode"], "plan");
+
+        assert_eq!(by_id(3)["result"]["planMode"], true);
+        assert_eq!(by_id(4)["result"]["queued"], 1);
+
+        let found = by_id(5)["result"]["sessions"].as_array().unwrap();
+        assert!(found.iter().any(|s| s["sessionId"] == "rpc-p2-sess"));
+
+        assert_eq!(by_id(6)["ok"], true);
+        assert_eq!(std::fs::read_to_string(ws.join("note.txt")).unwrap(), "before\n");
+
+        assert_eq!(by_id(7)["ok"], true);
+        assert_eq!(by_id(7)["result"]["sessionId"], "rpc-p2-fork");
+
+        let _ = std::fs::remove_dir_all(&ws);
     }
 }

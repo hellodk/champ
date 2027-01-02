@@ -1280,11 +1280,28 @@ fn build_agent_prompt(
     memory: &HashMap<String, String>,
 ) -> String {
     let mut lines = vec![format!("Team task: {task}")];
-    for (key, value) in memory {
-        if key == "task" || key == &agent.id {
-            continue;
+    if !agent.depends_on.is_empty() {
+        // Deterministic, dependency-ordered handoff strictly following `depends_on` edges.
+        for dep in &agent.depends_on {
+            if dep == "task" || dep == &agent.id {
+                continue;
+            }
+            if let Some(value) = memory.get(dep) {
+                lines.push(format!("Output from {dep}:\n{value}"));
+            }
         }
-        lines.push(format!("Output from {key}:\n{value}"));
+    } else {
+        // Deterministic alphabetical order when no explicit `depends_on` is declared.
+        let mut keys: Vec<&String> = memory
+            .keys()
+            .filter(|k| k.as_str() != "task" && k.as_str() != agent.id.as_str())
+            .collect();
+        keys.sort();
+        for key in keys {
+            if let Some(value) = memory.get(key) {
+                lines.push(format!("Output from {key}:\n{value}"));
+            }
+        }
     }
     lines.join("\n\n")
 }
@@ -1334,25 +1351,7 @@ fn now_ms() -> i64 {
 }
 
 pub fn ist(ms: i64) -> String {
-    const MONTHS: [&str; 12] = [
-        "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
-    ];
-    if ms <= 0 {
-        return "unknown".into();
-    }
-    let secs = ms / 1000;
-    let ist_secs = secs + 5 * 3600 + 30 * 60;
-    let days = ist_secs / 86_400;
-    let rem = ist_secs % 86_400;
-    let (year, month, day) = crate::agent::jsonl::civil_from_days(days);
-    let mon = MONTHS
-        .get((month - 1).clamp(0, 11) as usize)
-        .copied()
-        .unwrap_or("Jan");
-    let hour = rem / 3600;
-    let min = (rem % 3600) / 60;
-    let sec = rem % 60;
-    format!("{day:02} {mon} {year:04}, {hour:02}:{min:02}:{sec:02} IST")
+    crate::time_util::format_unix_ms_with_offset(ms, 330, "IST")
 }
 
 #[cfg(test)]
@@ -1814,5 +1813,37 @@ mod tests {
         assert!(warn.contains("newdir/sub/owned.rs"));
 
         let _ = fs::remove_dir_all(&ws);
+    }
+
+    #[test]
+    fn build_agent_prompt_is_deterministic_and_respects_depends_on_order() {
+        let agent = TeamAgentYaml {
+            id: "reviewer".into(),
+            name: "Reviewer".into(),
+            role: "reviewer".into(),
+            model: None,
+            tools: vec![],
+            owns: vec![],
+            depends_on: vec!["planner".into(), "coder".into()],
+            system_prompt: String::new(),
+            max_iterations: None,
+            read_only: Some(true),
+        };
+        let mut memory = HashMap::new();
+        memory.insert("task".into(), "Ship feature".into());
+        memory.insert("unrelated".into(), "noise".into());
+        memory.insert("coder".into(), "wrote code".into());
+        memory.insert("planner".into(), "made plan".into());
+
+        let prompt = build_agent_prompt(&agent, "Ship feature", &memory);
+        let p_idx = prompt
+            .find("Output from planner:")
+            .expect("planner present");
+        let c_idx = prompt.find("Output from coder:").expect("coder present");
+        assert!(p_idx < c_idx, "depends_on order must be preserved");
+        assert!(
+            !prompt.contains("Output from unrelated:"),
+            "unrelated branch outputs must not leak into depends_on handoff"
+        );
     }
 }

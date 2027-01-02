@@ -19,6 +19,9 @@ pub enum ProviderKind {
     Gemini,
     Vllm,
     LlamaCpp,
+    Bedrock,
+    VertexAi,
+    AzureOpenAi,
 }
 
 impl ProviderKind {
@@ -30,6 +33,9 @@ impl ProviderKind {
             "vllm" => Self::Vllm,
             "llamacpp" | "llama.cpp" => Self::LlamaCpp,
             "openai" => Self::OpenAi,
+            "bedrock" | "aws-bedrock" => Self::Bedrock,
+            "vertex" | "vertex-ai" | "vertexai" => Self::VertexAi,
+            "azure" | "azure-openai" | "azure_openai" => Self::AzureOpenAi,
             _ => Self::OpenAiCompatible,
         }
     }
@@ -43,6 +49,9 @@ impl ProviderKind {
             Self::Gemini => "gemini",
             Self::Vllm => "vllm",
             Self::LlamaCpp => "llamacpp",
+            Self::Bedrock => "bedrock",
+            Self::VertexAi => "vertex-ai",
+            Self::AzureOpenAi => "azure-openai",
         }
     }
 
@@ -54,6 +63,9 @@ impl ProviderKind {
             Self::Ollama => "http://127.0.0.1:11434",
             Self::Vllm => "http://127.0.0.1:8000",
             Self::LlamaCpp => "http://127.0.0.1:8080",
+            Self::Bedrock => "https://bedrock-runtime.us-east-1.amazonaws.com",
+            Self::VertexAi => "https://us-central1-aiplatform.googleapis.com",
+            Self::AzureOpenAi => "https://api.openai.com",
             Self::OpenAiCompatible => "http://127.0.0.1:11434",
         }
     }
@@ -82,96 +94,107 @@ impl Default for ModelCapabilities {
     }
 }
 
-/// Detect model capabilities from explicit endpoint/model config or well-known model prefixes.
+/// Detect model capabilities from catalogue, explicit endpoint/model config, or well-known prefixes.
 pub fn detect_capabilities(
     kind: ProviderKind,
     model: &str,
     endpoint_meta: Option<&Value>,
 ) -> ModelCapabilities {
     let m = model.trim().to_ascii_lowercase();
-    let mut caps = match kind {
-        ProviderKind::Anthropic => ModelCapabilities {
-            context_window: 200_000,
-            max_output_tokens: 8_192,
-            supports_tools: true,
-            supports_streaming: true,
-            supports_vision: true,
-            supports_reasoning: m.contains("claude-3-7")
-                || m.contains("claude-4")
-                || m.contains("sonnet-4")
-                || m.contains("opus-4"),
-        },
-        ProviderKind::Gemini => ModelCapabilities {
-            context_window: 1_000_000,
-            max_output_tokens: 8_192,
-            supports_tools: true,
-            supports_streaming: true,
-            supports_vision: true,
-            supports_reasoning: m.contains("2.5") || m.contains("thinking") || m.contains("3"),
-        },
-        ProviderKind::OpenAi => ModelCapabilities {
-            context_window: if m.starts_with("o1")
-                || m.starts_with("o3")
-                || m.starts_with("o4")
-                || m.contains("gpt-4.1")
-            {
-                200_000
-            } else {
-                128_000
+    let mut caps = if let Some(entry) =
+        crate::providers::catalogue::ModelCatalogue::global().find(kind, model)
+    {
+        entry.to_capabilities()
+    } else {
+        match kind {
+            ProviderKind::Anthropic | ProviderKind::Bedrock => ModelCapabilities {
+                context_window: 200_000,
+                max_output_tokens: 16_384,
+                supports_tools: true,
+                supports_streaming: true,
+                supports_vision: true,
+                supports_reasoning: m.contains("claude-3-7")
+                    || m.contains("claude-4")
+                    || m.contains("sonnet-4")
+                    || m.contains("opus-4"),
             },
-            max_output_tokens: 16_384,
-            supports_tools: true,
-            supports_streaming: true,
-            supports_vision: m.contains("4o") || m.contains("4.1") || m.contains("gpt-5"),
-            supports_reasoning: m.starts_with("o1") || m.starts_with("o3") || m.starts_with("o4"),
-        },
-        _ => {
-            let context_window = if m.contains("128k")
-                || m.contains("qwen2.5")
-                || m.contains("qwen3")
-                || m.contains("llama3.1")
-                || m.contains("llama3.2")
-                || m.contains("llama3.3")
-                || m.contains("mistral")
-            {
-                128_000
-            } else if m.contains("deepseek") {
-                65_536
-            } else {
-                32_768
-            };
-            let known_tool_family = !m.contains("embed")
-                && (m.contains("qwen")
+            ProviderKind::Gemini | ProviderKind::VertexAi => ModelCapabilities {
+                context_window: 1_048_576,
+                max_output_tokens: 65_536,
+                supports_tools: true,
+                supports_streaming: true,
+                supports_vision: true,
+                supports_reasoning: m.contains("2.5") || m.contains("thinking") || m.contains("3"),
+            },
+            ProviderKind::OpenAi | ProviderKind::AzureOpenAi => ModelCapabilities {
+                context_window: if m.contains("gpt-4.1") {
+                    1_000_000
+                } else if m.contains("gpt-5") {
+                    400_000
+                } else if m.starts_with("o1") || m.starts_with("o3") || m.starts_with("o4") {
+                    200_000
+                } else {
+                    128_000
+                },
+                max_output_tokens: 16_384,
+                supports_tools: true,
+                supports_streaming: true,
+                supports_vision: m.contains("4o") || m.contains("4.1") || m.contains("gpt-5"),
+                supports_reasoning: m.starts_with("o1")
+                    || m.starts_with("o3")
+                    || m.starts_with("o4")
+                    || m.contains("gpt-5"),
+            },
+            _ => {
+                let context_window = if m.contains("128k")
+                    || m.contains("qwen2.5")
+                    || m.contains("qwen3")
                     || m.contains("llama3.1")
                     || m.contains("llama3.2")
                     || m.contains("llama3.3")
-                    || m.contains("llama-3")
                     || m.contains("mistral")
-                    || m.contains("mixtral")
-                    || m.contains("devstral")
-                    || m.contains("codestral")
-                    || m.contains("deepseek")
-                    || m.contains("glm")
-                    || m.contains("gemma")
-                    || m.contains("phi-4")
-                    || m.contains("command-r")
-                    || m.contains("hermes")
-                    || m.contains("functionary")
-                    || m.contains("tool")
-                    || m.contains("granite")
-                    || m.contains("nemotron")
-                    || m.contains("gpt-oss")
-                    || m.contains("gpt-4")
-                    || m.contains("gpt-5")
-                    || m.contains("claude")
-                    || m.contains("gemini"));
-            ModelCapabilities {
-                context_window,
-                max_output_tokens: 4_096,
-                supports_tools: known_tool_family,
-                supports_streaming: true,
-                supports_vision: m.contains("vision") || m.contains("vl") || m.contains("4o"),
-                supports_reasoning: m.contains("r1") || m.contains("qwq") || m.contains("thinking"),
+                {
+                    128_000
+                } else if m.contains("deepseek") {
+                    65_536
+                } else {
+                    32_768
+                };
+                let known_tool_family = !m.contains("embed")
+                    && (m.contains("qwen")
+                        || m.contains("llama3.1")
+                        || m.contains("llama3.2")
+                        || m.contains("llama3.3")
+                        || m.contains("llama-3")
+                        || m.contains("mistral")
+                        || m.contains("mixtral")
+                        || m.contains("devstral")
+                        || m.contains("codestral")
+                        || m.contains("deepseek")
+                        || m.contains("glm")
+                        || m.contains("gemma")
+                        || m.contains("phi-4")
+                        || m.contains("command-r")
+                        || m.contains("hermes")
+                        || m.contains("functionary")
+                        || m.contains("tool")
+                        || m.contains("granite")
+                        || m.contains("nemotron")
+                        || m.contains("gpt-oss")
+                        || m.contains("gpt-4")
+                        || m.contains("gpt-5")
+                        || m.contains("claude")
+                        || m.contains("gemini"));
+                ModelCapabilities {
+                    context_window,
+                    max_output_tokens: 4_096,
+                    supports_tools: known_tool_family,
+                    supports_streaming: true,
+                    supports_vision: m.contains("vision") || m.contains("vl") || m.contains("4o"),
+                    supports_reasoning: m.contains("r1")
+                        || m.contains("qwq")
+                        || m.contains("thinking"),
+                }
             }
         }
     };
@@ -1135,6 +1158,181 @@ pub fn resolve_endpoint_with_overrides(
     )
 }
 
+/// Resolve ordered fallback endpoints when `selection.failover.enabled` is true in `providers.json`.
+/// Respects `selection.failover.maxAttempts` (clamped to `1..=3`) and active pool membership / `allowCloud`.
+pub fn resolve_failover_candidates(
+    _workspace: Option<&Path>,
+    primary: &LlmEndpoint,
+) -> Vec<LlmEndpoint> {
+    let Ok(reg) = read_providers_document() else {
+        return Vec::new();
+    };
+    let failover = reg.get("selection").and_then(|s| s.get("failover"));
+    let enabled = failover
+        .and_then(|f| f.get("enabled"))
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+    if !enabled {
+        return Vec::new();
+    }
+    let max_attempts = failover
+        .and_then(|f| f.get("maxAttempts"))
+        .and_then(|v| v.as_u64())
+        .unwrap_or(2)
+        .clamp(1, 3) as usize;
+    let max_fallbacks = max_attempts.saturating_sub(1);
+    if max_fallbacks == 0 {
+        return Vec::new();
+    }
+    let Some(endpoints) = reg.get("endpoints").and_then(|v| v.as_array()) else {
+        return Vec::new();
+    };
+    let scope = reg.get("selection").and_then(|s| s.get("scope"));
+    let scope_kind = scope
+        .and_then(|s| s.get("kind"))
+        .and_then(|v| v.as_str())
+        .unwrap_or("global");
+    let (pool_ids, allow_cloud): (Option<Vec<&str>>, bool) = if scope_kind == "pool" {
+        let pool_id = scope
+            .and_then(|s| s.get("poolId"))
+            .and_then(|v| v.as_str())
+            .unwrap_or("");
+        if let Some(pool) = reg.get("pools").and_then(|p| p.as_array()).and_then(|arr| {
+            arr.iter().find(|p| {
+                p.get("id").and_then(|v| v.as_str()) == Some(pool_id)
+                    || p.get("name").and_then(|v| v.as_str()) == Some(pool_id)
+            })
+        }) {
+            let ids = pool
+                .get("endpointIds")
+                .and_then(|v| v.as_array())
+                .map(|arr| arr.iter().filter_map(|v| v.as_str()).collect())
+                .unwrap_or_default();
+            let ac = pool
+                .get("routing")
+                .and_then(|r| r.get("allowCloud"))
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            (Some(ids), ac)
+        } else {
+            (None, false)
+        }
+    } else {
+        let ac = scope
+            .and_then(|s| s.get("allowCloud"))
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+        (None, ac)
+    };
+
+    let mut out = Vec::new();
+    for ep in endpoints {
+        if out.len() >= max_fallbacks {
+            break;
+        }
+        if ep.get("enabled").and_then(|v| v.as_bool()) == Some(false) {
+            continue;
+        }
+        let id = ep.get("id").and_then(|v| v.as_str()).unwrap_or("");
+        if id.is_empty() || id == primary.id {
+            continue;
+        }
+        if let Some(ref ids) = pool_ids {
+            if !ids.contains(&id) {
+                continue;
+            }
+        }
+        let prov_str = ep
+            .get("provider")
+            .and_then(|v| v.as_str())
+            .unwrap_or("openai-compatible");
+        if !allow_cloud && is_cloud_provider_str(prov_str) {
+            continue;
+        }
+        let kind = ProviderKind::parse(prov_str);
+        let base_url = ep
+            .get("baseUrl")
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| kind.default_base_url())
+            .to_string();
+        let name = ep
+            .get("name")
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.is_empty())
+            .unwrap_or(id)
+            .to_string();
+        let model = first_model_id_on_endpoint(ep)
+            .map(str::to_string)
+            .unwrap_or_else(|| primary.model.clone());
+        let api_key = resolve_credential(ep, kind);
+        let capabilities = detect_capabilities(kind, &model, Some(ep));
+        out.push(LlmEndpoint {
+            id: id.to_string(),
+            name,
+            kind,
+            base_url,
+            model,
+            api_key,
+            capabilities,
+        });
+    }
+    out
+}
+
+/// Produce a descriptive routing explanation for `routing_state.rs`.
+pub fn describe_routing_reason(
+    workspace: Option<&Path>,
+    ep: &LlmEndpoint,
+    failover_from: Option<&str>,
+) -> String {
+    if let Some(from) = failover_from {
+        return format!(
+            "failover from '{}' -> '{}' ({}/{})",
+            from,
+            ep.name,
+            ep.kind.as_str(),
+            ep.model
+        );
+    }
+    if let Some(ws) = workspace {
+        if let Some(ws_ref) = crate::config_cmd::read_workspace_ref(ws) {
+            let pinned_id = ws_ref
+                .get("endpoint")
+                .or_else(|| ws_ref.get("endpointId"))
+                .and_then(|v| v.as_str());
+            if pinned_id == Some(ep.id.as_str()) {
+                return format!("workspace .champ/provider.json pinned '{}'", ep.name);
+            }
+        }
+    }
+    if let Ok(reg) = read_providers_document() {
+        if let Some(sel) = reg.get("selection") {
+            if sel
+                .get("pinned")
+                .and_then(|p| p.get("endpointId"))
+                .and_then(|v| v.as_str())
+                == Some(ep.id.as_str())
+            {
+                return format!("selection.pinned -> '{}'", ep.name);
+            }
+            if let Some(scope) = sel.get("scope") {
+                if let Some(kind) = scope.get("kind").and_then(|v| v.as_str()) {
+                    let pref = sel
+                        .get("preference")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("balanced");
+                    return format!(
+                        "selection.scope={kind} (preference={pref}) -> '{}'",
+                        ep.name
+                    );
+                }
+            }
+        }
+    }
+    format!("active endpoint '{}'", ep.name)
+}
+
 pub fn resolve_endpoint() -> Result<LlmEndpoint, String> {
     resolve_endpoint_with_overrides(None, None, None, None)
 }
@@ -1369,7 +1567,7 @@ mod tests {
         assert!(claude.supports_reasoning);
 
         let gemini = detect_capabilities(ProviderKind::Gemini, "gemini-2.5-flash", None);
-        assert_eq!(gemini.context_window, 1_000_000);
+        assert_eq!(gemini.context_window, 1_048_576);
         assert!(gemini.supports_vision);
 
         let custom = detect_capabilities(
@@ -1427,10 +1625,8 @@ mod tests {
             .unwrap_or_else(|e| e.into_inner());
         let prev_home = std::env::var("CHAMP_HOME").ok();
         let prev_base = std::env::var("CHAMP_BASE_URL").ok();
-        let home = std::env::temp_dir().join(format!(
-            "champ-switch-model-home-{}",
-            std::process::id()
-        ));
+        let home =
+            std::env::temp_dir().join(format!("champ-switch-model-home-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&home);
         std::fs::create_dir_all(home.join(".champ")).unwrap();
         let reg = serde_json::json!({
@@ -1527,5 +1723,22 @@ mod tests {
             parse_openai_models_context(&oai_models, "qwen-9b"),
             Some(24_576)
         );
+    }
+
+    #[test]
+    fn describe_routing_reason_reports_failover_and_active() {
+        let ep = LlmEndpoint {
+            id: "ep-fallback".into(),
+            name: "fallback-openai".into(),
+            kind: ProviderKind::OpenAi,
+            base_url: "https://api.openai.com/v1".into(),
+            model: "gpt-4o".into(),
+            api_key: None,
+            capabilities: detect_capabilities(ProviderKind::OpenAi, "gpt-4o", None),
+        };
+        let reason = describe_routing_reason(None, &ep, Some("primary-anthropic"));
+        assert!(reason.contains("failover from 'primary-anthropic' -> 'fallback-openai'"));
+        let active = describe_routing_reason(None, &ep, None);
+        assert!(!active.is_empty());
     }
 }

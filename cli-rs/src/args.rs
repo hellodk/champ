@@ -53,6 +53,7 @@ pub struct Flags {
     pub theme: Option<String>,
     pub skill: Option<String>,
     pub file: Option<String>,
+    pub images: Vec<String>,
     pub endpoint: Option<String>,
     pub preference: Option<String>,
     pub max_attempts: Option<u32>,
@@ -152,8 +153,8 @@ pub enum ParseResult {
         repo: Option<String>,
         prefix: Option<String>,
     },
-    /// Native parser handled flags; execute via the TypeScript CLI.
-    DelegateTs {
+    /// Native parser handled flags; dispatch to the native Rust subcommand handler.
+    NativeSubcommand {
         cwd: String,
     },
     Error(String),
@@ -595,7 +596,7 @@ fn parse_command(head: &str, positionals: &[String], flags: &Flags) -> ParseResu
                     "cannot combine board with --tui, --repl, or --rpc".to_string(),
                 );
             }
-            ParseResult::DelegateTs {
+            ParseResult::NativeSubcommand {
                 cwd: flags.cwd.clone(),
             }
         }
@@ -611,7 +612,7 @@ fn parse_command(head: &str, positionals: &[String], flags: &Flags) -> ParseResu
                     positionals[1..].join(" ")
                 ));
             }
-            ParseResult::DelegateTs {
+            ParseResult::NativeSubcommand {
                 cwd: flags.cwd.clone(),
             }
         }
@@ -645,11 +646,11 @@ fn parse_command(head: &str, positionals: &[String], flags: &Flags) -> ParseResu
                     "cannot combine {head} with --tui, --repl, or --rpc"
                 ));
             }
-            ParseResult::DelegateTs {
+            ParseResult::NativeSubcommand {
                 cwd: flags.cwd.clone(),
             }
         }
-        _ => ParseResult::DelegateTs {
+        _ => ParseResult::NativeSubcommand {
             cwd: flags.cwd.clone(),
         },
     }
@@ -952,12 +953,25 @@ pub fn parse_args(argv: &[String], stdin_is_tty: bool, cwd: &str) -> ParseResult
                     Ok(v) => v,
                     Err(e) => return ParseResult::Error(e),
                 };
-                if v != "dark" && v != "light" {
+                let norm = v.trim().to_ascii_lowercase();
+                if !matches!(
+                    norm.as_str(),
+                    "dark"
+                        | "light"
+                        | "indigo"
+                        | "midnight"
+                        | "midnight-indigo"
+                        | "aurora"
+                        | "paper"
+                        | "warm-paper"
+                        | "amber"
+                        | "amber-terminal"
+                ) {
                     return ParseResult::Error(format!(
-                        "--theme must be dark or light, got \"{v}\""
+                        "--theme must be one of dark, light, indigo, aurora, paper, amber, got \"{v}\""
                     ));
                 }
-                flags.theme = Some(v);
+                flags.theme = Some(norm);
             }
             "--skill" => {
                 let v = match take_value(argv, &mut i, &name, inline) {
@@ -983,6 +997,16 @@ pub fn parse_args(argv: &[String], stdin_is_tty: bool, cwd: &str) -> ParseResult
                     Ok(v) => v,
                     Err(e) => return ParseResult::Error(e),
                 });
+            }
+            "--image" => {
+                let v = match take_value(argv, &mut i, &name, inline) {
+                    Ok(v) => v,
+                    Err(e) => return ParseResult::Error(e),
+                };
+                if v.trim().is_empty() {
+                    return ParseResult::Error("--image cannot be empty".to_string());
+                }
+                flags.images.push(v);
             }
             "--endpoint" => {
                 flags.endpoint = Some(match take_value(argv, &mut i, &name, inline) {
@@ -1147,6 +1171,19 @@ pub fn parse_args(argv: &[String], stdin_is_tty: bool, cwd: &str) -> ParseResult
             | "--auto-approve" => {
                 // Subcommand-specific flags kept as positionals.
                 positionals.push(arg);
+            }
+            "--bundle" => {
+                if let Some(v) = inline {
+                    positionals.push(format!("--bundle={v}"));
+                } else {
+                    positionals.push("--bundle".into());
+                    if let Some(next) = argv.get(i + 1) {
+                        if !next.starts_with('-') {
+                            positionals.push(next.clone());
+                            i += 1;
+                        }
+                    }
+                }
             }
             "--port" | "--host" | "--token" | "--tail" => {
                 let v = match take_value(argv, &mut i, &name, inline) {
@@ -1582,7 +1619,7 @@ mod tests {
         ] {
             let r = parse_args(&args(&[cmd]), true, "/ws");
             assert!(
-                matches!(r, ParseResult::DelegateTs { .. }),
+                matches!(r, ParseResult::NativeSubcommand { .. }),
                 "expected TS delegate for {cmd}, got {r:?}"
             );
         }
@@ -1695,7 +1732,7 @@ mod tests {
         // -- ends flags; "doctor" is still a known command in TS and is parsed as command.
         let r = parse_args(&args(&["--", "doctor"]), true, "/ws");
         match r {
-            ParseResult::DelegateTs { .. } => {}
+            ParseResult::NativeSubcommand { .. } => {}
             other => panic!("expected TS delegate, got {other:?}"),
         }
     }
@@ -1720,6 +1757,32 @@ mod tests {
             match r {
                 ParseResult::Error(_) => {}
                 _ => panic!("expected error for {flag}"),
+            }
+        }
+    }
+
+    #[test]
+    fn accepts_all_six_theme_presets_case_insensitively() {
+        for preset in [
+            "dark",
+            "light",
+            "indigo",
+            "Midnight-Indigo",
+            "aurora",
+            "paper",
+            "Warm-Paper",
+            "amber",
+            "AMBER-TERMINAL",
+        ] {
+            let r = parse_args(&args(&["--theme", preset]), true, "/ws");
+            match r {
+                ParseResult::Run(f) => {
+                    assert_eq!(
+                        f.theme.as_deref(),
+                        Some(preset.to_ascii_lowercase().as_str())
+                    );
+                }
+                other => panic!("expected Run for --theme {preset}, got {other:?}"),
             }
         }
     }
@@ -1883,7 +1946,7 @@ mod tests {
 
         let r_mcp = parse_args(&args(&["mcp", "serve", "--auto-approve"]), true, "/ws");
         assert!(
-            matches!(r_mcp, ParseResult::DelegateTs { .. }),
+            matches!(r_mcp, ParseResult::NativeSubcommand { .. }),
             "expected mcp delegate, got {r_mcp:?}"
         );
     }
@@ -1909,6 +1972,26 @@ mod tests {
             ParseResult::Run(f) => {
                 assert!(f.ssh_mount);
                 assert_eq!(f.ssh_workspace.as_deref(), Some("ssh://prod-alias/srv/app"));
+            }
+            other => panic!("expected Run, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn parses_repeatable_image_flags() {
+        match parse_args(
+            &args(&[
+                "--image",
+                "shot1.png",
+                "--image=assets/shot2.webp",
+                "describe these",
+            ]),
+            true,
+            "/ws",
+        ) {
+            ParseResult::Run(f) => {
+                assert_eq!(f.images, vec!["shot1.png", "assets/shot2.webp"]);
+                assert_eq!(f.task.as_deref(), Some("describe these"));
             }
             other => panic!("expected Run, got {other:?}"),
         }

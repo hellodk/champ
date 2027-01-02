@@ -9,10 +9,79 @@ use crossterm::event::{
 use ratatui::layout::Rect;
 
 use super::state::{
-    doctor_dot_label, is_always_allow_approval_input, job_rows, next_char_boundary,
-    prev_char_boundary, ActiveInspector, EndpointModalMode, ModelPickerRow, OnboardingStep,
-    OverlayModal, SessionRow, TextSelection, TranscriptKind, TuiState, TuiTheme, WorkerCmd,
+    clamp_to_grapheme_boundary, doctor_dot_label, is_always_allow_approval_input, job_rows,
+    next_grapheme_boundary, next_word_boundary, prev_grapheme_boundary, prev_word_boundary,
+    ActiveInspector, EndpointModalMode, ModelPickerRow, OnboardingStep, OverlayModal, SessionRow,
+    TextSelection, TranscriptKind, TuiState, TuiTheme, WorkerCmd,
 };
+
+/// Compose or edit prompt text in an external `$VISUAL` / `$EDITOR` (or explicit `editor_override`).
+pub fn compose_in_external_editor_with(
+    initial: &str,
+    editor_override: Option<&str>,
+) -> Result<String, String> {
+    let editor = editor_override
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .or_else(|| {
+            std::env::var("VISUAL")
+                .ok()
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+        })
+        .or_else(|| {
+            std::env::var("EDITOR")
+                .ok()
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+        })
+        .unwrap_or_else(|| {
+            if cfg!(windows) {
+                "notepad".to_string()
+            } else {
+                "vi".to_string()
+            }
+        });
+
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let tmp_path = std::env::temp_dir().join(format!(
+        "champ-compose-{}-{nanos}.md",
+        std::process::id()
+    ));
+    std::fs::write(&tmp_path, initial)
+        .map_err(|e| format!("failed to write temporary compose buffer: {e}"))?;
+
+    let mut parts = editor.split_whitespace();
+    let Some(program) = parts.next() else {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err("external editor command is empty".into());
+    };
+    let args: Vec<&str> = parts.collect();
+    let status = std::process::Command::new(program)
+        .args(&args)
+        .arg(&tmp_path)
+        .status()
+        .map_err(|e| {
+            let _ = std::fs::remove_file(&tmp_path);
+            format!("failed to launch external editor '{program}': {e}")
+        })?;
+    let edited = std::fs::read_to_string(&tmp_path)
+        .map_err(|e| format!("failed to read external editor output: {e}"));
+    let _ = std::fs::remove_file(&tmp_path);
+    if !status.success() {
+        return Err(format!("external editor '{program}' exited with {status}"));
+    }
+    edited
+}
+
+/// Launch `$VISUAL` / `$EDITOR` to compose prompt text.
+pub fn compose_in_external_editor(initial: &str) -> Result<String, String> {
+    compose_in_external_editor_with(initial, None)
+}
 
 enum SessionDeleteConfirmation {
     Confirmed(Result<(), String>),
@@ -263,9 +332,26 @@ impl TuiState {
         if self.modal != OverlayModal::None || self.expanded_tool.is_some() {
             return;
         }
-        let pos = self.cursor_pos.min(self.input.len());
-        self.input.insert_str(pos, &normalized);
-        self.cursor_pos = pos + normalized.len();
+        self.push_composer_undo_snapshot();
+        let insert_text = if let Some(img_path) =
+            crate::multimodal::detect_pasted_image_path(&normalized, &self.workspace)
+        {
+            let name = std::path::Path::new(&img_path)
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or(&img_path);
+            self.toasts.push(
+                super::components::toast::ToastLevel::Info,
+                format!("Attached image: {name}"),
+                36,
+            );
+            format!("@{img_path} ")
+        } else {
+            normalized
+        };
+        let pos = clamp_to_grapheme_boundary(&self.input, self.cursor_pos);
+        self.input.insert_str(pos, &insert_text);
+        self.cursor_pos = pos + insert_text.len();
         self.history_index = None;
         self.history_draft.clear();
         self.autocomplete_cursor = 0;
@@ -754,7 +840,13 @@ impl TuiState {
     ) {
         match mouse.kind {
             MouseEventKind::ScrollUp => {
-                if !self.scroll_active_modal(-1) {
+                if self.pending_approval.is_some() {
+                    self.approval_scroll = self.approval_scroll.saturating_sub(3);
+                } else if self.active_inspector == ActiveInspector::Diffs
+                    && self.modal == OverlayModal::None
+                {
+                    self.diff_inspector_scroll = self.diff_inspector_scroll.saturating_sub(3);
+                } else if !self.scroll_active_modal(-1) {
                     if rect_contains(
                         self.click_regions.autocomplete_popup_rect,
                         mouse.column,
@@ -780,7 +872,13 @@ impl TuiState {
                 }
             }
             MouseEventKind::ScrollDown => {
-                if !self.scroll_active_modal(1) {
+                if self.pending_approval.is_some() {
+                    self.approval_scroll = self.approval_scroll.saturating_add(3);
+                } else if self.active_inspector == ActiveInspector::Diffs
+                    && self.modal == OverlayModal::None
+                {
+                    self.diff_inspector_scroll = self.diff_inspector_scroll.saturating_add(3);
+                } else if !self.scroll_active_modal(1) {
                     let ac_len = self.active_autocomplete().len();
                     if rect_contains(
                         self.click_regions.autocomplete_popup_rect,
@@ -970,6 +1068,7 @@ impl TuiState {
                 self.should_quit = true;
                 let _ = cmd_tx.send(WorkerCmd::Quit);
             } else {
+                self.push_composer_undo_snapshot();
                 self.input.clear();
                 self.cursor_pos = 0;
                 self.input_scroll = 0;
@@ -982,7 +1081,96 @@ impl TuiState {
 
         if let Some(pending) = self.pending_approval.take() {
             let tool_name = pending.request.tool_name.clone();
+            let high_risk = super::approval_ui::is_high_risk_approval(&pending.request);
+            let is_read_only = self.mode_label == "read-only";
+
+            // Scroll navigation inside the approval modal
+            match key.code {
+                KeyCode::Up => {
+                    self.approval_scroll = self.approval_scroll.saturating_sub(1);
+                    self.pending_approval = Some(pending);
+                    return;
+                }
+                KeyCode::Down => {
+                    self.approval_scroll = self.approval_scroll.saturating_add(1);
+                    self.pending_approval = Some(pending);
+                    return;
+                }
+                KeyCode::Char('k') if is_plain_char(key) => {
+                    self.approval_scroll = self.approval_scroll.saturating_sub(1);
+                    self.pending_approval = Some(pending);
+                    return;
+                }
+                KeyCode::Char('j') if is_plain_char(key) => {
+                    self.approval_scroll = self.approval_scroll.saturating_add(1);
+                    self.pending_approval = Some(pending);
+                    return;
+                }
+                KeyCode::PageUp => {
+                    self.approval_scroll = self.approval_scroll.saturating_sub(10);
+                    self.pending_approval = Some(pending);
+                    return;
+                }
+                KeyCode::PageDown => {
+                    self.approval_scroll = self.approval_scroll.saturating_add(10);
+                    self.pending_approval = Some(pending);
+                    return;
+                }
+                KeyCode::Home => {
+                    self.approval_scroll = 0;
+                    self.pending_approval = Some(pending);
+                    return;
+                }
+                _ => {}
+            }
+
+            // Session-scoped shell-prefix allow rule (`p`) for safe shell commands
+            if matches!(key.code, KeyCode::Char('p') | KeyCode::Char('P')) && is_plain_char(key) {
+                if is_read_only {
+                    self.pending_approval = Some(pending);
+                    return;
+                }
+                if let (Some(rule), Some(cmd)) = (
+                    super::approval_ui::approval_shell_prefix_rule(&pending.request),
+                    super::approval_ui::extract_approval_shell_command(&pending.request),
+                ) {
+                    if !self.session_allowed_shell_prefixes.contains(&rule.target) {
+                        self.session_allowed_shell_prefixes
+                            .push(rule.target.clone());
+                    }
+                    let _ = cmd_tx.send(WorkerCmd::Slash(format!("/allow-shell-prefix {cmd}")));
+                    self.push_item(
+                        TranscriptKind::System,
+                        format!(
+                            "Allowed shell prefix '{}' for this session.",
+                            rule.target
+                        ),
+                    );
+                    self.approval_scroll = 0;
+                    let _ = pending.reply.send(true);
+                    return;
+                }
+                self.toasts.push(
+                    super::components::toast::ToastLevel::Warning,
+                    "Session prefix allow is unavailable for this command",
+                    36,
+                );
+                self.pending_approval = Some(pending);
+                return;
+            }
+
             if is_always_allow_approval_input(key) && is_plain_char(key) {
+                if is_read_only || high_risk {
+                    if high_risk {
+                        self.toasts.push(
+                            super::components::toast::ToastLevel::Warning,
+                            "High-risk action cannot be session-cached; press [y] to approve once",
+                            40,
+                        );
+                    }
+                    self.pending_approval = Some(pending);
+                    return;
+                }
                 if !pending.request.allow_session_cache {
                     self.push_item(
                         TranscriptKind::System,
@@ -1025,15 +1213,38 @@ impl TuiState {
                         "Approved tool call (session allow).",
                     );
                 }
+                self.approval_scroll = 0;
                 let _ = pending.reply.send(true);
                 return;
             }
             match key.code {
-                KeyCode::Char('y') | KeyCode::Char('Y') | KeyCode::Enter => {
-                    let _ = pending.reply.send(true);
-                    self.push_item(TranscriptKind::System, "Approved tool call.");
+                KeyCode::Enter => {
+                    if is_read_only || high_risk {
+                        if high_risk {
+                            self.toasts.push(
+                                super::components::toast::ToastLevel::Warning,
+                                "High-risk action requires explicit [y] (Enter disabled)",
+                                42,
+                            );
+                        }
+                        self.pending_approval = Some(pending);
+                    } else {
+                        self.approval_scroll = 0;
+                        let _ = pending.reply.send(true);
+                        self.push_item(TranscriptKind::System, "Approved tool call.");
+                    }
+                }
+                KeyCode::Char('y') | KeyCode::Char('Y') => {
+                    if is_read_only {
+                        self.pending_approval = Some(pending);
+                    } else {
+                        self.approval_scroll = 0;
+                        let _ = pending.reply.send(true);
+                        self.push_item(TranscriptKind::System, "Approved tool call.");
+                    }
                 }
                 KeyCode::Esc | KeyCode::Char('n') | KeyCode::Char('N') => {
+                    self.approval_scroll = 0;
                     let _ = pending.reply.send(false);
                     self.push_item(TranscriptKind::System, "Denied tool call.");
                 }
@@ -1070,7 +1281,7 @@ impl TuiState {
                 }
                 KeyCode::Backspace => {
                     if pq.cursor > 0 && pq.cursor <= pq.answer.len() {
-                        let prev = prev_char_boundary(&pq.answer, pq.cursor);
+                        let prev = prev_grapheme_boundary(&pq.answer, pq.cursor);
                         pq.answer.drain(prev..pq.cursor);
                         pq.cursor = prev;
                     }
@@ -1078,17 +1289,17 @@ impl TuiState {
                 }
                 KeyCode::Delete => {
                     if pq.cursor < pq.answer.len() {
-                        let next = next_char_boundary(&pq.answer, pq.cursor);
+                        let next = next_grapheme_boundary(&pq.answer, pq.cursor);
                         pq.answer.drain(pq.cursor..next);
                     }
                     self.pending_question = Some(pq);
                 }
                 KeyCode::Left => {
-                    pq.cursor = prev_char_boundary(&pq.answer, pq.cursor);
+                    pq.cursor = prev_grapheme_boundary(&pq.answer, pq.cursor);
                     self.pending_question = Some(pq);
                 }
                 KeyCode::Right => {
-                    pq.cursor = next_char_boundary(&pq.answer, pq.cursor);
+                    pq.cursor = next_grapheme_boundary(&pq.answer, pq.cursor);
                     self.pending_question = Some(pq);
                 }
                 KeyCode::Home => {
@@ -1115,6 +1326,14 @@ impl TuiState {
         if self.modal != OverlayModal::None {
             self.handle_modal_key(key, cmd_tx);
             return;
+        }
+
+        if self.composer_chord_ctrl_x {
+            self.composer_chord_ctrl_x = false;
+            if matches!(key.code, KeyCode::Char('e') | KeyCode::Char('E')) {
+                self.pending_external_editor = true;
+                return;
+            }
         }
 
         if key.modifiers.contains(KeyModifiers::CONTROL)
@@ -1188,11 +1407,84 @@ impl TuiState {
             }
         }
 
-        if key.modifiers.contains(KeyModifiers::ALT)
-            && matches!(key.code, KeyCode::Char('m') | KeyCode::Char('M'))
+        if self.active_inspector == ActiveInspector::Diffs
+            && self.expanded_tool.is_none()
+            && self.input.is_empty()
+            && !key
+                .modifiers
+                .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT)
         {
-            self.toggle_mouse_capture();
-            return;
+            match key.code {
+                KeyCode::Down | KeyCode::Char('j') => {
+                    self.diff_inspector_scroll = self.diff_inspector_scroll.saturating_add(1);
+                    return;
+                }
+                KeyCode::Up | KeyCode::Char('k') => {
+                    self.diff_inspector_scroll = self.diff_inspector_scroll.saturating_sub(1);
+                    return;
+                }
+                KeyCode::PageDown => {
+                    self.diff_inspector_scroll = self.diff_inspector_scroll.saturating_add(10);
+                    return;
+                }
+                KeyCode::PageUp => {
+                    self.diff_inspector_scroll = self.diff_inspector_scroll.saturating_sub(10);
+                    return;
+                }
+                KeyCode::Char('[') => {
+                    self.diff_inspector_selected = self.diff_inspector_selected.saturating_sub(1);
+                    self.diff_inspector_scroll = 0;
+                    return;
+                }
+                KeyCode::Char(']') => {
+                    let max_idx = self.diff_inspector_files().len().saturating_sub(1);
+                    self.diff_inspector_selected = (self.diff_inspector_selected + 1).min(max_idx);
+                    self.diff_inspector_scroll = 0;
+                    return;
+                }
+                KeyCode::Char('s') => {
+                    self.diff_inspector_side_by_side = !self.diff_inspector_side_by_side;
+                    return;
+                }
+                _ => {}
+            }
+        }
+
+        if key.modifiers.contains(KeyModifiers::ALT) {
+            match key.code {
+                KeyCode::Char('m') | KeyCode::Char('M') => {
+                    self.toggle_mouse_capture();
+                    return;
+                }
+                KeyCode::Char('b') | KeyCode::Char('B') | KeyCode::Left => {
+                    self.cursor_pos = prev_word_boundary(&self.input, self.cursor_pos);
+                    self.clamp_autocomplete_cursor();
+                    return;
+                }
+                KeyCode::Char('f') | KeyCode::Char('F') | KeyCode::Right => {
+                    self.cursor_pos = next_word_boundary(&self.input, self.cursor_pos);
+                    self.clamp_autocomplete_cursor();
+                    return;
+                }
+                KeyCode::Backspace => {
+                    let cur = clamp_to_grapheme_boundary(&self.input, self.cursor_pos);
+                    let prev = prev_word_boundary(&self.input, cur);
+                    if prev < cur {
+                        self.push_composer_undo_snapshot();
+                        self.input.drain(prev..cur);
+                        self.cursor_pos = prev;
+                        self.history_index = None;
+                        self.history_draft.clear();
+                        self.autocomplete_cursor = 0;
+                    }
+                    return;
+                }
+                KeyCode::Char('Z') => {
+                    self.composer_redo();
+                    return;
+                }
+                _ => {}
+            }
         }
 
         if key.modifiers.contains(KeyModifiers::CONTROL) {
@@ -1221,7 +1513,11 @@ impl TuiState {
                     return;
                 }
                 KeyCode::Char('g') | KeyCode::Char('G') => {
-                    self.modal = OverlayModal::Details;
+                    self.pending_external_editor = true;
+                    return;
+                }
+                KeyCode::Char('x') | KeyCode::Char('X') => {
+                    self.composer_chord_ctrl_x = true;
                     return;
                 }
                 KeyCode::Char('l') | KeyCode::Char('L') => {
@@ -1234,6 +1530,68 @@ impl TuiState {
                         self.clear_conversation();
                         let _ = cmd_tx.send(WorkerCmd::Slash("/clear".into()));
                     }
+                    return;
+                }
+                KeyCode::Left => {
+                    self.cursor_pos = prev_word_boundary(&self.input, self.cursor_pos);
+                    self.clamp_autocomplete_cursor();
+                    return;
+                }
+                KeyCode::Right => {
+                    self.cursor_pos = next_word_boundary(&self.input, self.cursor_pos);
+                    self.clamp_autocomplete_cursor();
+                    return;
+                }
+                KeyCode::Char('w') | KeyCode::Char('W') => {
+                    let cur = clamp_to_grapheme_boundary(&self.input, self.cursor_pos);
+                    let prev = prev_word_boundary(&self.input, cur);
+                    if prev < cur {
+                        self.push_composer_undo_snapshot();
+                        self.input.drain(prev..cur);
+                        self.cursor_pos = prev;
+                        self.history_index = None;
+                        self.history_draft.clear();
+                        self.autocomplete_cursor = 0;
+                    }
+                    return;
+                }
+                KeyCode::Char('u') | KeyCode::Char('U') => {
+                    let cur = clamp_to_grapheme_boundary(&self.input, self.cursor_pos);
+                    let (line_start, _) = current_line_bounds(&self.input, cur);
+                    if line_start < cur {
+                        self.push_composer_undo_snapshot();
+                        self.input.drain(line_start..cur);
+                        self.cursor_pos = line_start;
+                        self.history_index = None;
+                        self.history_draft.clear();
+                        self.autocomplete_cursor = 0;
+                    }
+                    return;
+                }
+                KeyCode::Char('k') | KeyCode::Char('K') => {
+                    let cur = clamp_to_grapheme_boundary(&self.input, self.cursor_pos);
+                    let (_, line_end) = current_line_bounds(&self.input, cur);
+                    if cur < line_end {
+                        self.push_composer_undo_snapshot();
+                        self.input.drain(cur..line_end);
+                        self.history_index = None;
+                        self.history_draft.clear();
+                        self.autocomplete_cursor = 0;
+                    } else if cur < self.input.len() && self.input.as_bytes()[cur] == b'\n' {
+                        self.push_composer_undo_snapshot();
+                        self.input.drain(cur..cur + 1);
+                        self.history_index = None;
+                        self.history_draft.clear();
+                        self.autocomplete_cursor = 0;
+                    }
+                    return;
+                }
+                KeyCode::Char('z') | KeyCode::Char('Z') => {
+                    self.composer_undo();
+                    return;
+                }
+                KeyCode::Char('y') | KeyCode::Char('Y') => {
+                    self.composer_redo();
                     return;
                 }
                 KeyCode::Up => {
@@ -1380,7 +1738,8 @@ impl TuiState {
                     .modifiers
                     .intersects(KeyModifiers::SHIFT | KeyModifiers::ALT) =>
             {
-                let pos = self.cursor_pos.min(self.input.len());
+                self.push_composer_undo_snapshot();
+                let pos = clamp_to_grapheme_boundary(&self.input, self.cursor_pos);
                 self.input.insert(pos, '\n');
                 self.cursor_pos = pos + 1;
                 self.history_index = None;
@@ -1395,15 +1754,19 @@ impl TuiState {
                 self.input.clear();
                 self.cursor_pos = 0;
                 self.input_scroll = 0;
+                self.composer_undo_stack.clear();
+                self.composer_redo_stack.clear();
                 self.history_index = None;
                 self.history_draft.clear();
                 self.autocomplete_cursor = 0;
                 self.submit_text(&text, cmd_tx, abort_flag);
             }
             KeyCode::Backspace => {
-                if self.cursor_pos > 0 && self.cursor_pos <= self.input.len() {
-                    let prev = prev_char_boundary(&self.input, self.cursor_pos);
-                    self.input.drain(prev..self.cursor_pos);
+                let cur = clamp_to_grapheme_boundary(&self.input, self.cursor_pos);
+                if cur > 0 {
+                    let prev = prev_grapheme_boundary(&self.input, cur);
+                    self.push_composer_undo_snapshot();
+                    self.input.drain(prev..cur);
                     self.cursor_pos = prev;
                     self.history_index = None;
                     self.history_draft.clear();
@@ -1411,20 +1774,23 @@ impl TuiState {
                 }
             }
             KeyCode::Delete => {
-                if self.cursor_pos < self.input.len() {
-                    let next = next_char_boundary(&self.input, self.cursor_pos);
-                    self.input.drain(self.cursor_pos..next);
+                let cur = clamp_to_grapheme_boundary(&self.input, self.cursor_pos);
+                if cur < self.input.len() {
+                    let next = next_grapheme_boundary(&self.input, cur);
+                    self.push_composer_undo_snapshot();
+                    self.input.drain(cur..next);
+                    self.cursor_pos = cur;
                     self.history_index = None;
                     self.history_draft.clear();
                     self.autocomplete_cursor = 0;
                 }
             }
             KeyCode::Left => {
-                self.cursor_pos = prev_char_boundary(&self.input, self.cursor_pos);
+                self.cursor_pos = prev_grapheme_boundary(&self.input, self.cursor_pos);
                 self.clamp_autocomplete_cursor();
             }
             KeyCode::Right => {
-                self.cursor_pos = next_char_boundary(&self.input, self.cursor_pos);
+                self.cursor_pos = next_grapheme_boundary(&self.input, self.cursor_pos);
                 self.clamp_autocomplete_cursor();
             }
             KeyCode::Home => {
@@ -1446,7 +1812,8 @@ impl TuiState {
                 }
             }
             KeyCode::Char(c) if is_plain_char(key) => {
-                let pos = self.cursor_pos.min(self.input.len());
+                self.push_composer_undo_snapshot();
+                let pos = clamp_to_grapheme_boundary(&self.input, self.cursor_pos);
                 self.input.insert(pos, c);
                 self.cursor_pos = pos + c.len_utf8();
                 self.history_index = None;

@@ -78,9 +78,11 @@ pub struct ServerState {
     prompt_tokens_total: AtomicU64,
     completion_tokens_total: AtomicU64,
     tokens_total: AtomicU64,
+    estimated_cost_micro_usd_total: AtomicU64,
     event_tx: broadcast::Sender<String>,
     replay_log: Arc<crate::server_sse::SseReplayLog>,
     leases: Arc<crate::server_sse::SessionLeaseRegistry>,
+    mcp_tools_cache: Mutex<Option<(std::time::Instant, Vec<Value>)>>,
 }
 
 pub fn is_valid_http_session_id(id: &str) -> bool {
@@ -115,10 +117,36 @@ impl ServerState {
             prompt_tokens_total: AtomicU64::new(0),
             completion_tokens_total: AtomicU64::new(0),
             tokens_total: AtomicU64::new(0),
+            estimated_cost_micro_usd_total: AtomicU64::new(0),
             event_tx,
             replay_log: Arc::new(crate::server_sse::SseReplayLog::new(256)),
             leases: Arc::new(crate::server_sse::SessionLeaseRegistry::default()),
+            mcp_tools_cache: Mutex::new(None),
         }
+    }
+
+    pub async fn invalidate_mcp_tools_cache(&self) {
+        *self.mcp_tools_cache.lock().await = None;
+    }
+
+    /// Return cached MCP tool specs (60s TTL) so `GET /v1/tools` does not spawn
+    /// and tear down workspace MCP servers on every HTTP request (#797).
+    async fn cached_mcp_tool_specs(&self, read_only: bool) -> Vec<Value> {
+        const MCP_TOOLS_CACHE_TTL: Duration = Duration::from_secs(60);
+        {
+            let guard = self.mcp_tools_cache.lock().await;
+            if let Some((at, ref cached)) = *guard {
+                if at.elapsed() < MCP_TOOLS_CACHE_TTL {
+                    return cached.clone();
+                }
+            }
+        }
+        let mut mcp =
+            crate::mcp_client::McpManager::connect_workspace_async(&self.workspace).await;
+        let specs = mcp.tool_specs_for_mode(read_only);
+        mcp.shutdown().await;
+        *self.mcp_tools_cache.lock().await = Some((std::time::Instant::now(), specs.clone()));
+        specs
     }
 
     pub fn replay_log(&self) -> &crate::server_sse::SseReplayLog {
@@ -161,7 +189,8 @@ impl ServerState {
                 return Ok(Arc::clone(s));
             }
         }
-        let ep = agent::resolve_flags_endpoint(&self.flags).map_err(SessionLookupErr::Internal)?;
+        let ep = agent::resolve_flags_endpoint(&self.flags)
+            .map_err(|e| SessionLookupErr::Internal(e.to_string()))?;
         let ro = agent::permission_read_only(&self.flags);
         let auto = server_auto_approve(&self.flags);
         let mut ctx = AgentRuntimeContext::new(&self.workspace, ep, ro, auto).await;
@@ -219,7 +248,8 @@ pub fn token_path() -> PathBuf {
     champ_home().join(".champ").join("server-token.txt")
 }
 
-pub fn load_or_create_token() -> Result<String, String> {
+pub fn load_or_create_token() -> crate::error::ChampResult<String> {
+    use crate::error::ChampError;
     if let Ok(t) = std::env::var("CHAMP_SERVER_TOKEN") {
         let trimmed = t.trim();
         if !trimmed.is_empty() {
@@ -229,7 +259,10 @@ pub fn load_or_create_token() -> Result<String, String> {
     let path = token_path();
     if let Ok(meta) = fs::symlink_metadata(&path) {
         if meta.file_type().is_symlink() {
-            return Err("refusing symlink server-token.txt".into());
+            return Err(ChampError::policy_denied(
+                Some("server-token".into()),
+                "refusing symlink server-token.txt",
+            ));
         }
         #[cfg(unix)]
         {
@@ -244,7 +277,8 @@ pub fn load_or_create_token() -> Result<String, String> {
         }
     }
     let tok = crate::security::random_hex(32);
-    crate::security::write_atomic_secure(&path, format!("{tok}\n").as_bytes(), true)?;
+    crate::security::write_atomic_secure(&path, format!("{tok}\n").as_bytes(), true)
+        .map_err(ChampError::config)?;
     Ok(tok)
 }
 
@@ -460,6 +494,8 @@ pub async fn handle_http_request(
             .values()
             .filter(|r| r.status == "running")
             .count();
+        let cost_usd =
+            state.estimated_cost_micro_usd_total.load(Ordering::Relaxed) as f64 / 1_000_000.0;
         let body = format!(
             "# TYPE champ_http_requests_total counter\nchamp_http_requests_total {}\n\
              # TYPE champ_agent_turns_total counter\nchamp_agent_turns_total {}\n\
@@ -467,14 +503,16 @@ pub async fn handle_http_request(
              # TYPE champ_active_runs gauge\nchamp_active_runs {}\n\
              # TYPE champ_prompt_tokens_total counter\nchamp_prompt_tokens_total {}\n\
              # TYPE champ_completion_tokens_total counter\nchamp_completion_tokens_total {}\n\
-             # TYPE champ_tokens_total counter\nchamp_tokens_total {}\n",
+             # TYPE champ_tokens_total counter\nchamp_tokens_total {}\n\
+             # TYPE champ_estimated_cost_usd_total counter\nchamp_estimated_cost_usd_total {:.6}\n",
             state.requests_total.load(Ordering::Relaxed),
             state.turns_total.load(Ordering::Relaxed),
             state.errors_total.load(Ordering::Relaxed),
             active_runs,
             state.prompt_tokens_total.load(Ordering::Relaxed),
             state.completion_tokens_total.load(Ordering::Relaxed),
-            state.tokens_total.load(Ordering::Relaxed)
+            state.tokens_total.load(Ordering::Relaxed),
+            cost_usd
         );
         return Ok(text_response(
             StatusCode::OK,
@@ -493,10 +531,8 @@ pub async fn handle_http_request(
     if method == Method::GET && path == "/v1/tools" {
         let ro = agent::permission_read_only(&state.flags);
         let auto = server_auto_approve(&state.flags);
-        let mut mcp =
-            crate::mcp_client::McpManager::connect_workspace_async(&state.workspace).await;
-        let mut tools = crate::agent::tools::tool_specs(ro, Some(&mcp));
-        mcp.shutdown().await;
+        let mut tools = crate::agent::tools::tool_specs(ro, None);
+        tools.extend(state.cached_mcp_tool_specs(ro).await);
         tools.extend(crate::lsp_manager::LspManager::tool_specs());
         tools.extend(crate::plugins::custom_tool_specs(&state.workspace, ro));
         if !ro {
@@ -827,6 +863,15 @@ pub async fn handle_http_request(
                 json!({ "error": "invalid sessionId" }),
             ));
         }
+        let _lease = match state.leases().try_acquire(&sid, "http-chat") {
+            Ok(g) => g,
+            Err(msg) => {
+                return Ok(json_response(
+                    StatusCode::CONFLICT,
+                    json!({ "error": msg }),
+                ));
+            }
+        };
         return Ok(run_session_prompt(
             &state,
             &sid,
@@ -845,6 +890,11 @@ pub async fn handle_http_request(
                     json!({ "error": "invalid session id" }),
                 ));
             }
+            let wants_sse = req
+                .headers()
+                .get("accept")
+                .and_then(|v| v.to_str().ok())
+                .is_some_and(|a| a.to_ascii_lowercase().contains("text/event-stream"));
             match (method.clone(), action) {
                 (Method::POST, "prompt") => {
                     let body = match read_json_body(req).await {
@@ -864,6 +914,21 @@ pub async fn handle_http_request(
                             json!({ "error": "text is required" }),
                         ));
                     }
+                    let stream_requested = wants_sse
+                        || body.get("stream").and_then(|v| v.as_bool()).unwrap_or(false);
+                    let model = body
+                        .get("model")
+                        .and_then(|v| v.as_str())
+                        .map(str::to_string);
+                    if stream_requested {
+                        return Ok(run_session_prompt_sse(
+                            Arc::clone(&state),
+                            sid.to_string(),
+                            text,
+                            model,
+                        )
+                        .await);
+                    }
                     let _lease = match state.leases().try_acquire(sid, "http-prompt") {
                         Ok(g) => g,
                         Err(msg) => {
@@ -873,13 +938,55 @@ pub async fn handle_http_request(
                             ));
                         }
                     };
-                    let model = body.get("model").and_then(|v| v.as_str());
-                    let resp = run_session_prompt(&state, sid, &text, model).await;
+                    let resp = run_session_prompt(&state, sid, &text, model.as_deref()).await;
                     state.replay_log().push(
                         "session_turn_completed",
                         json!({ "sessionId": sid }).to_string(),
                     );
                     return Ok(resp);
+                }
+                (Method::POST, "approve") => {
+                    let body = match read_json_body(req).await {
+                        Ok(v) => v,
+                        Err(e) => return Ok(e.into_response()),
+                    };
+                    let Some(approved) = body.get("approved").and_then(|v| v.as_bool()) else {
+                        return Ok(json_response(
+                            StatusCode::BAD_REQUEST,
+                            json!({ "error": "approved boolean is required" }),
+                        ));
+                    };
+                    let token = body
+                        .get("token")
+                        .or_else(|| body.get("approvalId"))
+                        .and_then(|v| v.as_str());
+                    let slot = match state.sessions.lock().await.get(sid).cloned() {
+                        Some(s) => s,
+                        None => {
+                            return Ok(json_response(
+                                StatusCode::NOT_FOUND,
+                                json!({ "error": "session not found" }),
+                            ));
+                        }
+                    };
+                    match slot.lifecycle.resolve_approval(token, approved) {
+                        Ok(_) => {
+                            state.replay_log().push(
+                                "approval.resolved",
+                                json!({ "sessionId": sid, "approved": approved }).to_string(),
+                            );
+                            return Ok(json_response(
+                                StatusCode::OK,
+                                json!({ "ok": true, "sessionId": sid, "approved": approved }),
+                            ));
+                        }
+                        Err(e) => {
+                            return Ok(json_response(
+                                StatusCode::CONFLICT,
+                                json!({ "error": format!("{e:?}") }),
+                            ));
+                        }
+                    }
                 }
                 (Method::POST, "abort") => {
                     if let Some(slot) = state.sessions.lock().await.get(sid).cloned() {
@@ -1000,6 +1107,13 @@ async fn run_session_prompt(
             .saturating_sub(usage_before.total_tokens),
         Ordering::Relaxed,
     );
+    let delta_cost =
+        (ctx.cumulative_usage.estimated_cost_usd - usage_before.estimated_cost_usd).max(0.0);
+    if delta_cost > 0.0 {
+        state
+            .estimated_cost_micro_usd_total
+            .fetch_add((delta_cost * 1_000_000.0).round() as u64, Ordering::Relaxed);
+    }
     match loop_res {
         Ok((text, status)) => {
             let terminal = TerminalStatus::from_loop_status(status, turn.is_cancelled());
@@ -1037,6 +1151,238 @@ async fn run_session_prompt(
             json_response(StatusCode::INTERNAL_SERVER_ERROR, json!({ "error": e }))
         }
     }
+}
+
+/// Stream live `message.delta`, `tool.started`, `tool.completed`, `approval.required`,
+/// `usage`, and `turn.done` SSE frames for `POST /v1/sessions/{id}/prompt` (#797).
+async fn run_session_prompt_sse(
+    state: Arc<ServerState>,
+    session_id: String,
+    prompt: String,
+    model_override: Option<String>,
+) -> Response<BoxBody> {
+    let lease = match state.leases.try_acquire_owned(&session_id, "http-prompt-sse") {
+        Ok(g) => g,
+        Err(msg) => {
+            return json_response(StatusCode::CONFLICT, json!({ "error": msg }));
+        }
+    };
+    let slot = match state.get_or_create_session(&session_id).await {
+        Ok(s) => s,
+        Err(SessionLookupErr::InvalidId(e)) => {
+            return json_response(StatusCode::BAD_REQUEST, json!({ "error": e }));
+        }
+        Err(SessionLookupErr::Saturated(e)) => {
+            return json_response(StatusCode::TOO_MANY_REQUESTS, json!({ "error": e }));
+        }
+        Err(SessionLookupErr::Internal(e)) => {
+            return json_response(StatusCode::INTERNAL_SERVER_ERROR, json!({ "error": e }));
+        }
+    };
+    let turn = match slot.lifecycle.begin_turn() {
+        Ok(guard) => guard,
+        Err(LifecycleError::Closed) => {
+            return json_response(StatusCode::GONE, json!({ "error": "session is closed" }));
+        }
+        Err(LifecycleError::Busy) => {
+            return json_response(
+                StatusCode::CONFLICT,
+                json!({ "error": "session is already busy" }),
+            );
+        }
+    };
+
+    let (tx, rx) = tokio::sync::mpsc::channel::<String>(128);
+    let st = Arc::clone(&state);
+    let sid = session_id.clone();
+    tokio::spawn(async move {
+        let _lease = lease;
+        st.turns_total.fetch_add(1, Ordering::Relaxed);
+        let mut ctx = slot.ctx.lock().await;
+        if let Some(m) = model_override.as_deref() {
+            if let Err(e) = ctx.switch_model(m) {
+                let _ = turn.finish(TerminalStatus::Failed);
+                let frame = format!(
+                    "event: error\ndata: {}\n\n",
+                    json!({ "sessionId": sid, "error": e })
+                );
+                let _ = tx.send(frame).await;
+                return;
+            }
+        }
+        let tx_text = tx.clone();
+        let tx_start = tx.clone();
+        let tx_res = tx.clone();
+        let tx_app = tx.clone();
+        let sid_text = sid.clone();
+        let sid_start = sid.clone();
+        let sid_res = sid.clone();
+        let sid_app = sid.clone();
+        let lc_app = Arc::clone(&slot.lifecycle);
+        let replay_app = Arc::clone(&st.replay_log);
+        let supervised = !server_auto_approve(&st.flags);
+
+        let mut hooks = TurnHooks {
+            on_text: Some(Box::new(move |delta| {
+                let frame = format!(
+                    "event: message.delta\ndata: {}\n\n",
+                    json!({ "sessionId": sid_text, "delta": delta })
+                );
+                let _ = tx_text.try_send(frame);
+            })),
+            on_tool_start: Some(Box::new(move |tool_id, name, args| {
+                let frame = format!(
+                    "event: tool.started\ndata: {}\n\n",
+                    json!({ "sessionId": sid_start, "id": tool_id, "name": name, "arguments": args })
+                );
+                let _ = tx_start.try_send(frame);
+            })),
+            on_tool_result: Some(Box::new(move |tool_id, name, ok, output| {
+                let preview: String = output.chars().take(500).collect();
+                let frame = format!(
+                    "event: tool.completed\ndata: {}\n\n",
+                    json!({ "sessionId": sid_res, "id": tool_id, "name": name, "ok": ok, "output": preview })
+                );
+                let _ = tx_res.try_send(frame);
+            })),
+            approve: if supervised {
+                Some(Box::new(move |req| {
+                    let Ok(handle) = lc_app.register_approval(Some(&req.tool_name)) else {
+                        return false;
+                    };
+                    let payload = json!({
+                        "sessionId": sid_app,
+                        "approvalId": handle.token,
+                        "tool": req.tool_name,
+                        "reason": req.policy_reason,
+                    });
+                    replay_app.push("approval.required", payload.to_string());
+                    let _ = tx_app.try_send(format!("event: approval.required\ndata: {payload}\n\n"));
+                    handle.wait_blocking(&lc_app, Duration::from_secs(60))
+                }))
+            } else {
+                None
+            },
+            abort: Some(turn.abort_flag()),
+            cancel: Some(turn.cancel_handle()),
+            ..TurnHooks::default()
+        };
+        let mut jsonl = None;
+        let max_iter = st.flags.max_iterations.unwrap_or(40);
+        let usage_before = ctx.cumulative_usage.clone();
+        let loop_res = agent::run_loop_with_ctx(
+            &mut ctx,
+            &prompt,
+            Some(&sid),
+            max_iter,
+            !supervised,
+            &mut hooks,
+            &mut jsonl,
+            Some(false),
+        )
+        .await;
+        let prompt_toks = ctx
+            .cumulative_usage
+            .prompt_tokens
+            .saturating_sub(usage_before.prompt_tokens);
+        let comp_toks = ctx
+            .cumulative_usage
+            .completion_tokens
+            .saturating_sub(usage_before.completion_tokens);
+        let total_toks = ctx
+            .cumulative_usage
+            .total_tokens
+            .saturating_sub(usage_before.total_tokens);
+        let delta_cost =
+            (ctx.cumulative_usage.estimated_cost_usd - usage_before.estimated_cost_usd).max(0.0);
+        st.prompt_tokens_total
+            .fetch_add(prompt_toks, Ordering::Relaxed);
+        st.completion_tokens_total
+            .fetch_add(comp_toks, Ordering::Relaxed);
+        st.tokens_total.fetch_add(total_toks, Ordering::Relaxed);
+        if delta_cost > 0.0 {
+            st.estimated_cost_micro_usd_total
+                .fetch_add((delta_cost * 1_000_000.0).round() as u64, Ordering::Relaxed);
+        }
+        let usage_frame = format!(
+            "event: usage\ndata: {}\n\n",
+            json!({
+                "sessionId": sid,
+                "promptTokens": prompt_toks,
+                "completionTokens": comp_toks,
+                "totalTokens": total_toks,
+                "estimatedCostUsd": delta_cost,
+            })
+        );
+        let _ = tx.send(usage_frame).await;
+
+        match loop_res {
+            Ok((text, status)) => {
+                let terminal = TerminalStatus::from_loop_status(status, turn.is_cancelled());
+                let effective = turn.finish(terminal);
+                let cancelled = effective == TerminalStatus::Cancelled;
+                if !cancelled {
+                    let _ = crate::session_log::append_agent_turn(
+                        &ctx.workspace,
+                        Some(&sid),
+                        &ctx.endpoint.model,
+                        &prompt,
+                        &text,
+                    );
+                }
+                let done_frame = format!(
+                    "event: turn.done\ndata: {}\n\n",
+                    json!({
+                        "ok": true,
+                        "sessionId": sid,
+                        "status": if cancelled { "cancelled" } else { status },
+                        "aborted": cancelled,
+                        "model": ctx.endpoint.model,
+                        "text": text
+                    })
+                );
+                let _ = tx.send(done_frame).await;
+                st.replay_log().push(
+                    "session_turn_completed",
+                    json!({ "sessionId": sid }).to_string(),
+                );
+            }
+            Err(e) => {
+                let terminal = if turn.is_cancelled() {
+                    TerminalStatus::Cancelled
+                } else {
+                    TerminalStatus::Failed
+                };
+                let _ = turn.finish(terminal);
+                st.errors_total.fetch_add(1, Ordering::Relaxed);
+                let err_frame = format!(
+                    "event: error\ndata: {}\n\n",
+                    json!({ "sessionId": sid, "error": e })
+                );
+                let _ = tx.send(err_frame).await;
+            }
+        }
+    });
+
+    let stream = futures_util::stream::unfold(rx, |mut rx| async move {
+        rx.recv().await.map(|chunk| {
+            (
+                Ok::<_, std::convert::Infallible>(Frame::data(Bytes::from(chunk))),
+                rx,
+            )
+        })
+    });
+    Response::builder()
+        .status(StatusCode::OK)
+        .header("Content-Type", "text/event-stream")
+        .header("Cache-Control", "no-cache")
+        .body(StreamBody::new(stream).boxed())
+        .unwrap_or_else(|e| {
+            json_response(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                json!({ "error": format!("failed to build SSE response: {e}") }),
+            )
+        })
 }
 
 pub async fn open_run_sse_stream(state: Arc<ServerState>, run_id: &str) -> Option<BoxBody> {
@@ -1322,14 +1668,15 @@ pub async fn resolve_bind_addr(
     host: &str,
     port: u16,
     allow_remote: bool,
-) -> Result<SocketAddr, String> {
+) -> crate::error::ChampResult<SocketAddr> {
+    use crate::error::ChampError;
     let trimmed = host.trim();
     let bare = trimmed
         .strip_prefix('[')
         .and_then(|s| s.strip_suffix(']'))
         .unwrap_or(trimmed);
     if bare.is_empty() {
-        return Err("bind host cannot be empty".into());
+        return Err(ChampError::validation("host", "bind host cannot be empty"));
     }
     let addrs: Vec<SocketAddr> = if let Ok(ip) = bare.parse::<std::net::IpAddr>() {
         vec![SocketAddr::new(ip, port)]
@@ -1342,12 +1689,18 @@ pub async fn resolve_bind_addr(
                     port,
                 )]
             }
-            Err(e) => return Err(format!("invalid bind address {host}:{port}: {e}")),
+            Err(e) => {
+                return Err(ChampError::validation(
+                    "host",
+                    format!("invalid bind address {host}:{port}: {e}"),
+                ))
+            }
         }
     };
     if addrs.is_empty() {
-        return Err(format!(
-            "bind address {host}:{port} resolved to no addresses"
+        return Err(ChampError::validation(
+            "host",
+            format!("bind address {host}:{port} resolved to no addresses"),
         ));
     }
     let chosen = addrs
@@ -1357,8 +1710,11 @@ pub async fn resolve_bind_addr(
         .or_else(|| addrs.iter().copied().find(|a| a.ip().is_loopback()))
         .unwrap_or(addrs[0]);
     if !chosen.ip().is_loopback() && !allow_remote {
-        return Err(format!(
-            "refusing cleartext bind on non-loopback {chosen} without CHAMP_ALLOW_UNENCRYPTED_REMOTE=1"
+        return Err(ChampError::policy_denied(
+            Some("remote-bind".into()),
+            format!(
+                "refusing cleartext bind on non-loopback {chosen} without CHAMP_ALLOW_UNENCRYPTED_REMOTE=1"
+            ),
         ));
     }
     Ok(chosen)
@@ -1400,16 +1756,12 @@ pub fn run_server_cli(workspace: &Path, flags: &Flags, argv: &[String]) -> i32 {
         }
     };
 
-    let Ok(rt) = tokio::runtime::Runtime::new() else {
-        eprintln!("champ server: failed to initialize async runtime");
-        return 1;
-    };
-    rt.block_on(async move {
+    crate::runtime::block_on(async move {
         let addr = match resolve_bind_addr(&opts.host, opts.port, opts.allow_remote).await {
             Ok(a) => a,
             Err(e) => {
                 eprintln!("champ server: {e}");
-                return 1;
+                return e.exit_code();
             }
         };
         let listener = match TcpListener::bind(addr).await {
@@ -1498,7 +1850,7 @@ pub fn run_connect_cli(argv: &[String]) -> i32 {
         return 1;
     }
 
-    let rt = tokio::runtime::Runtime::new().expect("tokio");
+    let rt = crate::runtime::shared_handle();
     let client = Client::builder()
         .timeout(Duration::from_secs(120))
         .build()
@@ -1964,6 +2316,135 @@ mod tests {
         assert!(!state.has_session("lc-sess-1").await);
 
         task.abort();
+        let _ = fs::remove_dir_all(&ws);
+    }
+
+    #[tokio::test]
+    async fn tools_cache_sse_prompt_chat_lease_and_remote_approval_work() {
+        let ws = std::env::temp_dir().join(format!("champ-srv-p2-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&ws);
+        fs::create_dir_all(&ws).unwrap();
+
+        // Mock OpenAI chat completions server streaming one delta.
+        let mock_llm = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let llm_addr = mock_llm.local_addr().unwrap();
+        let llm_srv = tokio::spawn(async move {
+            loop {
+                let Ok((stream, _)) = mock_llm.accept().await else {
+                    break;
+                };
+                let io = TokioIo::new(stream);
+                tokio::spawn(async move {
+                    let svc = service_fn(|_req: Request<Incoming>| async move {
+                        let sse = concat!(
+                            "data: {\"id\":\"c1\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":\"hello \"},\"finish_reason\":null}]}\n\n",
+                            "data: {\"id\":\"c1\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"stream\"},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":10,\"completion_tokens\":2,\"total_tokens\":12}}\n\n",
+                            "data: [DONE]\n\n"
+                        );
+                        Ok::<_, std::convert::Infallible>(
+                            Response::builder()
+                                .status(StatusCode::OK)
+                                .header("Content-Type", "text/event-stream")
+                                .body(Full::new(Bytes::from_static(sse.as_bytes())))
+                                .unwrap(),
+                        )
+                    });
+                    let _ = http1::Builder::new().serve_connection(io, svc).await;
+                });
+            }
+        });
+
+        let flags = Flags {
+            base_url: Some(format!("http://{llm_addr}/v1")),
+            model: Some("gpt-4o-mini".into()),
+            yes: true,
+            ..Flags::default()
+        };
+        let state = Arc::new(ServerState::new(&ws, &flags, "tok-p2".into()));
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let st_bg = Arc::clone(&state);
+        let srv = tokio::spawn(async move {
+            loop {
+                let Ok((stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let io = TokioIo::new(stream);
+                let st = Arc::clone(&st_bg);
+                tokio::spawn(async move {
+                    let svc = service_fn(move |req| handle_http_request(Arc::clone(&st), req));
+                    let _ = http1::Builder::new().serve_connection(io, svc).await;
+                });
+            }
+        });
+
+        let client = Client::new();
+
+        // 1. GET /v1/tools populates and reuses MCP tools cache.
+        let r1 = client
+            .get(format!("http://{addr}/v1/tools"))
+            .bearer_auth("tok-p2")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r1.status(), reqwest::StatusCode::OK);
+        assert!(state.mcp_tools_cache.lock().await.is_some());
+        let r2 = client
+            .get(format!("http://{addr}/v1/tools"))
+            .bearer_auth("tok-p2")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r2.status(), reqwest::StatusCode::OK);
+
+        // 2. POST /v1/sessions/{id}/prompt with Accept: text/event-stream emits live deltas + turn.done.
+        let sse_resp = client
+            .post(format!("http://{addr}/v1/sessions/sse-sess/prompt"))
+            .bearer_auth("tok-p2")
+            .header("Accept", "text/event-stream")
+            .json(&json!({ "text": "say hello" }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(sse_resp.status(), reqwest::StatusCode::OK);
+        let body = sse_resp.text().await.unwrap();
+        assert!(body.contains("event: message.delta"), "got:\n{body}");
+        assert!(body.contains("event: usage"), "got:\n{body}");
+        assert!(body.contains("event: turn.done"), "got:\n{body}");
+        assert!(body.contains("hello stream"), "got:\n{body}");
+
+        // 3. POST /chat enforces SessionLeaseRegistry (returns 409 when lease held).
+        let held = state
+            .leases()
+            .try_acquire("leased-sess", "test-holder")
+            .expect("acquire lease");
+        let conflict = client
+            .post(format!("http://{addr}/chat"))
+            .bearer_auth("tok-p2")
+            .json(&json!({ "sessionId": "leased-sess", "message": "hi" }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(conflict.status(), reqwest::StatusCode::CONFLICT);
+        drop(held);
+
+        // 4. POST /v1/sessions/{id}/approve resolves a pending supervised approval.
+        let slot = state.get_or_create_session("approve-sess").await.unwrap();
+        let _turn = slot.lifecycle.begin_turn().unwrap();
+        let handle = slot.lifecycle.register_approval(Some("edit_file")).unwrap();
+        let app_resp = client
+            .post(format!("http://{addr}/v1/sessions/approve-sess/approve"))
+            .bearer_auth("tok-p2")
+            .json(&json!({ "approvalId": handle.token, "approved": true }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(app_resp.status(), reqwest::StatusCode::OK);
+        assert!(handle.wait_blocking(&slot.lifecycle, Duration::from_millis(50)));
+
+        srv.abort();
+        llm_srv.abort();
         let _ = fs::remove_dir_all(&ws);
     }
 }

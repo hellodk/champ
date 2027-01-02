@@ -122,7 +122,8 @@ pub trait SessionStore: Send + Sync {
     fn fork_session(&self, source_id: &str, new_id: &str) -> ChampResult<SessionRecord>;
 }
 
-/// Canonical SQLite database path for a workspace (`.champ/sessions.db`).
+/// Canonical SQLite database path for a workspace (`.champ/sessions.db`),
+/// SSHFS-aware via `effective_local_state_dir`.
 pub fn workspace_db_path(workspace: &Path) -> PathBuf {
     crate::remote_ssh::effective_local_state_dir(workspace)
         .join(".champ")

@@ -145,15 +145,15 @@ fn issue_430_ollama_setup_flag_scoped_and_executes_cleanly() {
 
     assert!(matches!(
         parse_args(&args(&["setup", "--yes", "--ollama"]), true, "/ws"),
-        ParseResult::DelegateTs { .. }
+        ParseResult::NativeSubcommand { .. }
     ));
     assert!(matches!(
         parse_args(&args(&["setup", "--non-interactive"]), true, "/ws"),
-        ParseResult::DelegateTs { .. }
+        ParseResult::NativeSubcommand { .. }
     ));
     assert!(matches!(
         parse_args(&args(&["setup", "--interactive"]), true, "/ws"),
-        ParseResult::DelegateTs { .. }
+        ParseResult::NativeSubcommand { .. }
     ));
 
     for bad in [
@@ -252,7 +252,7 @@ fn issue_440_load_session_messages_preserves_tool_call_boundaries() {
         "{\"role\":\"tool\",\"toolCallId\":\"c2\",\"content\":\"body2\"},",
         "{\"role\":\"assistant\",\"content\":\"done\"}",
         "]}\n",
-        "{\"v\":1,\"kind\":\"checkpoint\",\"seq\":2,\"at\":3,\"upTo\":2,\"label\":\"mid\"}\n"
+        "{\"v\":1,\"kind\":\"checkpoint\",\"seq\":2,\"at\":3,\"upTo\":2,\"label\":\"compaction\"}\n"
     );
     fs::write(dir.join("s-bound.jsonl"), log).unwrap();
 
@@ -432,7 +432,7 @@ fn issue_432_multiturn_rewind_preserves_prior_turns() {
         .push(json!({ "role": "assistant", "content": "a3" }));
     champ_cli_rs::session_log::append_agent_turn(&ws, Some("s3"), "llama3.2", "u3", "a3").unwrap();
     let mut cp3: Option<String> = None;
-    ensure_turn_file_checkpoint(&ws, "s3", &mut cp3, &["f.txt".into()], 1).unwrap();
+    ensure_turn_file_checkpoint(&ws, "s3", &mut cp3, &["f.txt".into()], 2).unwrap();
     fs::write(ws.join("f.txt"), "turn3").unwrap();
 
     // First rewind pops turn 3 and leaves turn 1 + turn 2 intact (system + 4 msgs)
@@ -1004,7 +1004,7 @@ fn issue_440_and_448_cli_flag_scoping_and_endpoint_validation() {
         ..Default::default()
     };
     let ep_err = champ_cli_rs::agent::resolve_flags_endpoint_in_workspace(&ws, &flags).unwrap_err();
-    assert!(ep_err.contains("unknown endpoint"));
+    assert!(ep_err.to_string().contains("unknown endpoint"));
 
     // Protected checkpoint paths & ./ normalization deduplication
     fs::write(ws.join("norm.txt"), "v1").unwrap();

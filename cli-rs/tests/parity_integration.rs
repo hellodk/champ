@@ -56,7 +56,20 @@ async fn streaming_retries_on_503_and_parallel_tools_plus_subagent_and_compactio
                 let svc = service_fn(move |req: Request<hyper::body::Incoming>| {
                     let c = Arc::clone(&cnt_req);
                     async move {
+                        let path = req.uri().path().to_string();
                         let body_bytes = req.collect().await.unwrap().to_bytes();
+                        if path.contains("/models") {
+                            let payload = json!({
+                                "data": [{ "id": "mock", "max_context_length": 8192 }]
+                            });
+                            return Ok::<_, std::convert::Infallible>(
+                                Response::builder()
+                                    .status(StatusCode::OK)
+                                    .header("Content-Type", "application/json")
+                                    .body(Full::new(Bytes::from(payload.to_string())))
+                                    .unwrap(),
+                            );
+                        }
                         let req_json: Value =
                             serde_json::from_slice(&body_bytes).unwrap_or_default();
                         let n = c.fetch_add(1, Ordering::SeqCst);
@@ -333,6 +346,7 @@ async fn mcp_client_connects_to_native_champ_mcp_serve_and_http_mock() {
         bearer_token: None,
         headers: HashMap::new(),
         allow_channel_events: false,
+        oauth: None,
     };
     let blocked_mgr = McpManager::connect_configs(vec![cfg.clone()]).await;
     assert!(!blocked_mgr.has_tool("mcp_mockhttp__ping"));

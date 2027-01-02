@@ -62,6 +62,19 @@ pub fn append_agent_turn_with_tools(
         "messages": messages
     });
     crate::security::append_line_no_symlink(&path, &record.to_string())?;
+    // Live-sync into the transactional SQLite session store (WAL + FTS5 + /fork).
+    if let Ok(store) = crate::storage::open_workspace_store(workspace) {
+        use crate::storage::SessionStore as _;
+        let title_hint = user
+            .lines()
+            .next()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|s| s.chars().take(80).collect::<String>());
+        let _ = store.upsert_session(&id, title_hint.as_deref(), None, Some(model));
+        let turn_id = format!("turn-{seq}");
+        let _ = store.append_messages(&id, &turn_id, &messages);
+    }
     Ok(())
 }
 
@@ -115,6 +128,18 @@ pub fn append_checkpoint_with_file_id(
         record["fileCheckpointId"] = serde_json::Value::String(fid.to_string());
     }
     crate::security::append_line_no_symlink(&path, &record.to_string())?;
+    if let Ok(store) = crate::storage::open_workspace_store(workspace) {
+        use crate::storage::SessionStore as _;
+        let _ = store.upsert_session(session_id, None, None, None);
+        let cp_id = format!("cp-{seq}");
+        let _ = store.create_checkpoint(
+            session_id,
+            &cp_id,
+            total_messages as i64,
+            summary,
+            file_checkpoint_id,
+        );
+    }
     Ok(())
 }
 
@@ -136,6 +161,171 @@ pub struct FileCheckpointRecord {
     /// 1-based index of the user turn when this checkpoint was taken (for `/rewind`).
     #[serde(default)]
     pub user_turn_index: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub git_shadow_tree: Option<String>,
+}
+
+/// Capture an isolated shadow-git tree snapshot (`git write-tree`) of the entire workspace
+/// without touching the user's real `.git/index`, `.git/HEAD`, or commit history.
+pub fn create_git_shadow_snapshot(workspace: &Path) -> Option<String> {
+    if !workspace.join(".git").exists() {
+        return None;
+    }
+    let state_root = checkpoint_state_root(workspace).ok()?;
+    let shadow_dir = state_root.join(".champ").join("shadow-git");
+    if !shadow_dir.join("HEAD").exists() {
+        std::fs::create_dir_all(&shadow_dir).ok()?;
+        let init = std::process::Command::new("git")
+            .args(["init", "--bare", "--quiet"])
+            .arg(&shadow_dir)
+            .output()
+            .ok()?;
+        if !init.status.success() {
+            return None;
+        }
+    }
+    let tmp_index = shadow_dir.join(format!(
+        "idx-{}-{}",
+        std::process::id(),
+        crate::security::random_hex(6)
+    ));
+    let _ = std::fs::remove_file(&tmp_index);
+
+    let add = std::process::Command::new("git")
+        .env("GIT_DIR", &shadow_dir)
+        .env("GIT_WORK_TREE", workspace)
+        .env("GIT_INDEX_FILE", &tmp_index)
+        .args(["add", "-A", "--", ".", ":(exclude).champ", ":(exclude).git"])
+        .current_dir(workspace)
+        .output()
+        .ok();
+    let tree_out = if add.as_ref().is_some_and(|o| o.status.success()) {
+        std::process::Command::new("git")
+            .env("GIT_DIR", &shadow_dir)
+            .env("GIT_WORK_TREE", workspace)
+            .env("GIT_INDEX_FILE", &tmp_index)
+            .args(["write-tree"])
+            .current_dir(workspace)
+            .output()
+            .ok()
+    } else {
+        None
+    };
+    let _ = std::fs::remove_file(&tmp_index);
+    let out = tree_out?;
+    if !out.status.success() {
+        return None;
+    }
+    let sha = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    if sha.len() >= 40 && sha.chars().all(|c| c.is_ascii_hexdigit()) {
+        Some(sha)
+    } else {
+        None
+    }
+}
+
+/// Restore the workspace working tree to a previously captured shadow-git tree SHA.
+/// Removes files created after the snapshot (excluding `.git/` and `.champ/`) and restores
+/// modified/deleted files without modifying the user's real `.git` index or history.
+pub fn restore_git_shadow_snapshot(
+    workspace: &Path,
+    tree_sha: &str,
+) -> Result<Vec<String>, String> {
+    if tree_sha.len() < 40 || !tree_sha.chars().all(|c| c.is_ascii_hexdigit()) {
+        return Err(format!("invalid git shadow tree sha: {tree_sha}"));
+    }
+    let state_root = checkpoint_state_root(workspace)?;
+    let shadow_dir = state_root.join(".champ").join("shadow-git");
+    if !shadow_dir.join("HEAD").exists() {
+        return Err("shadow git store missing for checkpoint restore".into());
+    }
+    let ls = std::process::Command::new("git")
+        .env("GIT_DIR", &shadow_dir)
+        .args(["ls-tree", "-r", "--name-only", "-z", tree_sha])
+        .output()
+        .map_err(|e| format!("shadow git ls-tree failed: {e}"))?;
+    if !ls.status.success() {
+        return Err(format!(
+            "shadow git ls-tree failed: {}",
+            String::from_utf8_lossy(&ls.stderr).trim()
+        ));
+    }
+    let snapshot_files: std::collections::HashSet<String> = ls
+        .stdout
+        .split(|&b| b == 0)
+        .filter(|s| !s.is_empty())
+        .map(|s| String::from_utf8_lossy(s).to_string())
+        .collect();
+
+    let mut touched = Vec::new();
+    let ws_canon = workspace
+        .canonicalize()
+        .map_err(|e| format!("workspace canonicalize failed: {e}"))?;
+    for entry in walkdir::WalkDir::new(&ws_canon)
+        .into_iter()
+        .filter_entry(|e| {
+            if e.depth() == 0 {
+                return true;
+            }
+            let name = e.file_name().to_string_lossy();
+            name != ".git" && name != ".champ"
+        })
+        .flatten()
+    {
+        if !entry.file_type().is_file() && !entry.file_type().is_symlink() {
+            continue;
+        }
+        let Ok(rel_path) = entry.path().strip_prefix(&ws_canon) else {
+            continue;
+        };
+        let rel = rel_path.to_string_lossy().replace('\\', "/");
+        if !snapshot_files.contains(&rel) && std::fs::remove_file(entry.path()).is_ok() {
+            touched.push(rel);
+        }
+    }
+
+    let tmp_index = shadow_dir.join(format!(
+        "restore-{}-{}",
+        std::process::id(),
+        crate::security::random_hex(6)
+    ));
+    let _ = std::fs::remove_file(&tmp_index);
+    let read_tree = std::process::Command::new("git")
+        .env("GIT_DIR", &shadow_dir)
+        .env("GIT_WORK_TREE", workspace)
+        .env("GIT_INDEX_FILE", &tmp_index)
+        .args(["read-tree", tree_sha])
+        .current_dir(workspace)
+        .output()
+        .map_err(|e| format!("shadow git read-tree failed: {e}"))?;
+    if !read_tree.status.success() {
+        let _ = std::fs::remove_file(&tmp_index);
+        return Err(format!(
+            "shadow git read-tree failed: {}",
+            String::from_utf8_lossy(&read_tree.stderr).trim()
+        ));
+    }
+    let co = std::process::Command::new("git")
+        .env("GIT_DIR", &shadow_dir)
+        .env("GIT_WORK_TREE", workspace)
+        .env("GIT_INDEX_FILE", &tmp_index)
+        .args(["checkout-index", "-a", "-f"])
+        .current_dir(workspace)
+        .output()
+        .map_err(|e| format!("shadow git checkout-index failed: {e}"))?;
+    let _ = std::fs::remove_file(&tmp_index);
+    if !co.status.success() {
+        return Err(format!(
+            "shadow git checkout-index failed: {}",
+            String::from_utf8_lossy(&co.stderr).trim()
+        ));
+    }
+    for f in snapshot_files {
+        touched.push(f);
+    }
+    touched.sort();
+    touched.dedup();
+    Ok(touched)
 }
 
 pub(crate) fn checkpoint_state_root(workspace: &Path) -> Result<std::path::PathBuf, String> {
@@ -205,11 +395,32 @@ pub fn load_file_checkpoints(
     serde_json::from_str(&raw).map_err(|e| format!("corrupt checkpoint store: {e}"))
 }
 
+fn checkpoints_lock_file(workspace: &Path, session_id: &str) -> Result<std::path::PathBuf, String> {
+    if !is_valid_session_id(session_id) {
+        return Err(format!("invalid session id: {session_id}"));
+    }
+    Ok(checkpoint_state_root(workspace)?
+        .join(".champ")
+        .join("checkpoints")
+        .join(format!(".{session_id}.lock")))
+}
+
+fn acquire_checkpoint_lock(
+    workspace: &Path,
+    session_id: &str,
+    exclusive: bool,
+) -> Result<crate::file_lock::AdvisoryFileLock, String> {
+    let root = checkpoint_state_root(workspace)?;
+    let lock_path = checkpoints_lock_file(workspace, session_id)?;
+    crate::file_lock::AdvisoryFileLock::acquire_under(&root, &lock_path, exclusive)
+}
+
 pub fn create_file_checkpoint(
     workspace: &Path,
     session_id: &str,
     rel_paths: &[String],
 ) -> Result<String, String> {
+    let _lock = acquire_checkpoint_lock(workspace, session_id, true)?;
     let mut records = load_file_checkpoints(workspace, session_id)?;
     let id = format!("fcp-{}-{}", now_ms(), crate::security::random_hex(4));
     let mut entries = Vec::new();
@@ -241,6 +452,7 @@ pub fn create_file_checkpoint(
         created_at: now_ms(),
         entries,
         user_turn_index: 0,
+        git_shadow_tree: create_git_shadow_snapshot(workspace),
     });
     let path = checkpoints_file(workspace, session_id)?;
     let json = serde_json::to_string_pretty(&records).map_err(|e| e.to_string())?;
@@ -254,6 +466,7 @@ pub fn record_post_checkpoint_hashes(
     session_id: &str,
     cp_id: &str,
 ) -> Result<(), String> {
+    let _lock = acquire_checkpoint_lock(workspace, session_id, true)?;
     let mut records = load_file_checkpoints(workspace, session_id)?;
     let Some(rec) = records.iter_mut().find(|r| r.id == cp_id) else {
         return Ok(());
@@ -410,10 +623,6 @@ pub fn truncate_session_to_turn_count(
         out.join("\n") + "\n"
     };
     crate::security::write_atomic_secure(&path, body.as_bytes(), true)
-}
-
-pub(crate) fn encode_snapshot_b64(input: &[u8]) -> String {
-    encode_base64(input)
 }
 
 fn encode_base64(input: &[u8]) -> String {
@@ -681,6 +890,70 @@ mod tests {
         assert!(raw_zero.contains("\"kind\":\"header\""));
         assert!(!raw_zero.contains("\"u1\""));
         assert!(!raw_zero.contains("\"cp1\""));
+        let _ = std::fs::remove_dir_all(&ws);
+    }
+
+    #[test]
+    fn git_shadow_snapshot_reverts_shell_mutations_without_touching_real_git() {
+        let ws = std::env::temp_dir().join(format!(
+            "champ-shadow-git-{}-{}",
+            std::process::id(),
+            crate::security::random_hex(4)
+        ));
+        let _ = std::fs::remove_dir_all(&ws);
+        std::fs::create_dir_all(&ws).unwrap();
+        let init = std::process::Command::new("git")
+            .args(["init", "--quiet"])
+            .current_dir(&ws)
+            .status()
+            .unwrap();
+        assert!(init.success());
+        std::fs::write(ws.join("keep.txt"), "before\n").unwrap();
+        std::fs::write(ws.join("delete_me.txt"), "exists\n").unwrap();
+
+        let tree_sha = create_git_shadow_snapshot(&ws).expect("shadow tree sha");
+        // Simulate arbitrary shell side effects: modify, delete, and create new file.
+        std::fs::write(ws.join("keep.txt"), "mutated by shell\n").unwrap();
+        std::fs::remove_file(ws.join("delete_me.txt")).unwrap();
+        std::fs::write(ws.join("created_by_shell.txt"), "new file\n").unwrap();
+
+        let restored = restore_git_shadow_snapshot(&ws, &tree_sha).unwrap();
+        assert!(!restored.is_empty());
+        assert_eq!(
+            std::fs::read_to_string(ws.join("keep.txt")).unwrap(),
+            "before\n"
+        );
+        assert_eq!(
+            std::fs::read_to_string(ws.join("delete_me.txt")).unwrap(),
+            "exists\n"
+        );
+        assert!(!ws.join("created_by_shell.txt").exists());
+        // Verify real git index has no staged changes from shadow operations.
+        let diff_cached = std::process::Command::new("git")
+            .args(["diff", "--cached", "--name-only"])
+            .current_dir(&ws)
+            .output()
+            .unwrap();
+        assert!(diff_cached.stdout.is_empty());
+
+        // Also verify SQLite live sync worked during append_agent_turn
+        append_agent_turn(
+            &ws,
+            Some("live-sql-1"),
+            "gpt-4o",
+            "find needle alpha",
+            "found it",
+        )
+        .unwrap();
+        let store = crate::storage::open_workspace_store(&ws).unwrap();
+        use crate::storage::SessionStore as _;
+        let hits = store.search_sessions("needle", 5).unwrap();
+        assert!(!hits.is_empty());
+        let forked = store.fork_session("live-sql-1", "live-sql-fork").unwrap();
+        assert_eq!(forked.id, "live-sql-fork");
+        let replay = crate::session::load_session_replay(&ws, "live-sql-fork").unwrap();
+        assert_eq!(replay.messages.len(), 2);
+
         let _ = std::fs::remove_dir_all(&ws);
     }
 }

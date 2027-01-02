@@ -8,9 +8,11 @@ pub mod llm;
 pub mod loop_guard;
 pub mod output_buffer;
 pub mod providers;
+pub mod pty;
 pub mod recovery;
 pub mod runtime_lifecycle;
 mod sandbox;
+pub mod seatbelt;
 pub mod subagents;
 pub mod tool_lifecycle;
 pub mod tool_preview;
@@ -62,8 +64,161 @@ fn format_sandbox_note(status: &str, network_allowed: bool) -> String {
     }
 }
 
+/// Parse optional `globs:` frontmatter from a `.champ/rules/*.md` rule file.
+/// Returns `(globs, body)`. Rules with empty `globs` apply globally to the workspace.
+fn parse_rule_globs_frontmatter(raw: &str) -> (Vec<String>, &str) {
+    let trimmed = raw.trim_start();
+    if !trimmed.starts_with("---") {
+        return (Vec::new(), raw.trim());
+    }
+    let after_open = &trimmed[3..];
+    let Some(nl) = after_open.find('\n') else {
+        return (Vec::new(), raw.trim());
+    };
+    let rest = &after_open[nl + 1..];
+    let mut offset = 0usize;
+    let mut globs = Vec::new();
+    let mut in_globs_list = false;
+    for line in rest.lines() {
+        offset += line.len() + 1;
+        let t = line.trim();
+        if t == "---" {
+            let body = rest.get(offset..).unwrap_or("").trim();
+            return (globs, body);
+        }
+        if let Some(val) = t.strip_prefix("globs:") {
+            let val = val.trim();
+            if val.is_empty() {
+                in_globs_list = true;
+            } else {
+                in_globs_list = false;
+                for item in val.trim_start_matches('[').trim_end_matches(']').split(',') {
+                    let clean = item.trim().trim_matches('"').trim_matches('\'');
+                    if !clean.is_empty() {
+                        globs.push(clean.to_string());
+                    }
+                }
+            }
+        } else if in_globs_list && t.starts_with('-') {
+            let clean = t
+                .trim_start_matches('-')
+                .trim()
+                .trim_matches('"')
+                .trim_matches('\'');
+            if !clean.is_empty() {
+                globs.push(clean.to_string());
+            }
+        } else if !t.is_empty() {
+            in_globs_list = false;
+        }
+    }
+    (Vec::new(), raw.trim())
+}
+
+fn rule_glob_matches(pattern: &str, rel_path: &str) -> bool {
+    let pat = pattern.trim().replace('\\', "/");
+    let path = rel_path.trim().replace('\\', "/");
+    let mut rx = String::from("^");
+    let chars: Vec<char> = pat.chars().collect();
+    let mut i = 0;
+    while i < chars.len() {
+        if chars[i] == '*' && i + 1 < chars.len() && chars[i + 1] == '*' {
+            rx.push_str(".*");
+            i += 2;
+            if i < chars.len() && chars[i] == '/' {
+                i += 1;
+            }
+        } else if chars[i] == '*' {
+            rx.push_str("[^/]*");
+            i += 1;
+        } else if chars[i] == '?' {
+            rx.push_str("[^/]");
+            i += 1;
+        } else {
+            rx.push_str(&regex::escape(&chars[i].to_string()));
+            i += 1;
+        }
+    }
+    rx.push('$');
+    regex::Regex::new(&rx)
+        .map(|re| re.is_match(&path))
+        .unwrap_or(false)
+}
+
+/// Discover glob-scoped `.champ/rules/*.md` and nested subdirectory instruction files
+/// matching `rel_path` (for lazy rule injection on read/edit).
+pub fn load_scoped_rules_for_path(workspace: &Path, rel_path: &str) -> Vec<(String, String)> {
+    let norm = rel_path
+        .trim()
+        .replace('\\', "/")
+        .trim_start_matches("./")
+        .to_string();
+    let mut found = Vec::new();
+    let rules_dir = workspace.join(".champ").join("rules");
+    if std::fs::symlink_metadata(&rules_dir).is_ok_and(|m| !m.file_type().is_symlink()) {
+        if let Ok(entries) = std::fs::read_dir(&rules_dir) {
+            let mut paths: Vec<PathBuf> = entries
+                .filter_map(|e| e.ok().map(|x| x.path()))
+                .filter(|p| p.extension().and_then(|s| s.to_str()) == Some("md"))
+                .collect();
+            paths.sort();
+            for p in paths {
+                if let Some(raw) = read_workspace_rule_file(workspace, &p) {
+                    let (globs, body) = parse_rule_globs_frontmatter(&raw);
+                    if !globs.is_empty()
+                        && globs.iter().any(|g| rule_glob_matches(g, &norm))
+                        && !body.is_empty()
+                    {
+                        let name = p
+                            .file_name()
+                            .and_then(|s| s.to_str())
+                            .unwrap_or("rule.md")
+                            .to_string();
+                        let capped: String = body.chars().take(2_000).collect();
+                        found.push((
+                            format!("glob:{name}"),
+                            format!("Scoped rule ({name}):\n{capped}"),
+                        ));
+                    }
+                }
+            }
+        }
+    }
+    // Walk nested ancestor directories below workspace root for subdirectory AGENTS.md / CLAUDE.md.
+    let mut dir = Path::new(&norm).parent();
+    let mut subdirs = Vec::new();
+    while let Some(d) = dir {
+        let ds = d.to_string_lossy().replace('\\', "/");
+        if ds.is_empty() || ds == "." {
+            break;
+        }
+        subdirs.push(ds);
+        dir = d.parent();
+    }
+    subdirs.reverse();
+    for sd in subdirs {
+        for fname in ["AGENTS.md", "CLAUDE.md"] {
+            let candidate = workspace.join(&sd).join(fname);
+            if let Some(trimmed) = read_workspace_rule_file(workspace, &candidate) {
+                let capped: String = trimmed.chars().take(2_000).collect();
+                found.push((
+                    format!("subdir:{sd}/{fname}"),
+                    format!("Subdirectory instructions ({sd}/{fname}):\n{capped}"),
+                ));
+            }
+        }
+    }
+    found
+}
+
 pub fn build_system_prompt(workspace: &Path, base: Option<&str>) -> String {
     let mut parts = vec![base.unwrap_or(DEFAULT_SYSTEM_PROMPT).to_string()];
+    if let Some(user_rules) = crate::config_cmd::read_user_rules() {
+        let capped: String = user_rules.chars().take(4_000).collect();
+        parts.push(format!(
+            "User global rules (~/.champ/config.yaml):\n{capped}"
+        ));
+    }
     let agents_md = workspace.join("AGENTS.md");
     if let Some(trimmed) = read_workspace_rule_file(workspace, &agents_md) {
         let capped: String = trimmed.chars().take(6_000).collect();
@@ -93,8 +248,13 @@ pub fn build_system_prompt(workspace: &Path, base: Option<&str>) -> String {
                     break;
                 }
                 if let Some(trimmed) = read_workspace_rule_file(workspace, &p) {
-                    let take = budget.min(trimmed.chars().count());
-                    let slice: String = trimmed.chars().take(take).collect();
+                    let (globs, body) = parse_rule_globs_frontmatter(&trimmed);
+                    // Glob-scoped rules are injected lazily when matching files are read/edited.
+                    if !globs.is_empty() || body.is_empty() {
+                        continue;
+                    }
+                    let take = budget.min(body.chars().count());
+                    let slice: String = body.chars().take(take).collect();
                     budget = budget.saturating_sub(take);
                     let name = p.file_name().and_then(|s| s.to_str()).unwrap_or("rule.md");
                     parts.push(format!("Rule ({name}):\n{slice}"));
@@ -199,6 +359,7 @@ pub struct TurnHooks {
     pub approve: Option<Box<dyn FnMut(&tool_preview::ApprovalRequest) -> bool + Send>>,
     pub take_pending_model_switch: Option<Box<dyn FnMut() -> Option<String> + Send>>,
     pub on_model_switched: Option<Box<dyn FnMut(Result<&llm::LlmEndpoint, &str>) + Send>>,
+    pub take_steering_messages: Option<Box<dyn FnMut() -> Vec<String> + Send>>,
     pub abort: Option<Arc<AtomicBool>>,
     pub cancel: Option<crate::cancel::CancelHandle>,
 }
@@ -256,8 +417,10 @@ pub struct AgentRuntimeContext {
     pub allowed_tools: Option<Vec<String>>,
     pub allowed_write_paths: Option<Vec<String>>,
     pub pending_edits: Vec<crate::review_cmd::PendingEdit>,
+    pub pending_images: Vec<crate::multimodal::ImageAttachment>,
     pub session_policy_rules: Vec<crate::policy_cmd::PolicyRule>,
     pub files_read: HashMap<String, Option<SystemTime>>,
+    pub loaded_scoped_rules: std::collections::HashSet<String>,
     pub proactive_compact_ratio: f64,
     pub plan_items: Vec<tools::TodoItem>,
     pub last_file_checkpoint_id: Option<String>,
@@ -274,6 +437,7 @@ pub struct AgentRuntimeContext {
     pub last_budget_usage: Option<budget::BudgetUsage>,
     /// When set, permission mode cannot be changed (RPC, REPL, or TUI).
     pub mode_lock_reason: Option<String>,
+    pub pending_child_budget_usages: Vec<budget::BudgetUsage>,
 }
 
 static AGENT_JOB_OWNER_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -309,12 +473,25 @@ impl AgentRuntimeContext {
                 "\nMode: read-only. Do not call run_terminal_cmd or write/edit tools; use repo_map, repo_inventory, file_search, grep_search, codebase_search, and read_file(start_line/end_line) / read_files.",
             );
         }
-        if let Ok(repo_map) =
-            tools::build_repo_map(workspace, ".", 60, 1_500, &[], read_only, auto_approve)
-        {
+        if let Ok(repo_map) = tools::build_repo_map_with_budget(
+            workspace,
+            ".",
+            60,
+            1_500,
+            &[],
+            read_only,
+            auto_approve,
+            tools::TraversalBudget::startup_repo_map(),
+        ) {
             if !repo_map.starts_with("No indexed symbol declarations found") {
                 sys_prompt.push_str("\n\n[Workspace repository map]\n");
                 sys_prompt.push_str(repo_map.trim());
+            }
+        }
+        if endpoint.capabilities.context_window > 32_768 {
+            if let Some(catalog) = crate::skills::format_compact_skill_catalog(workspace, false) {
+                sys_prompt.push_str("\n\n");
+                sys_prompt.push_str(&catalog);
             }
         }
         let messages = vec![json!({
@@ -341,8 +518,10 @@ impl AgentRuntimeContext {
             allowed_tools: None,
             allowed_write_paths: None,
             pending_edits: Vec::new(),
+            pending_images: Vec::new(),
             session_policy_rules: Vec::new(),
             files_read: HashMap::new(),
+            loaded_scoped_rules: std::collections::HashSet::new(),
             proactive_compact_ratio: compaction::compaction_ratio(),
             plan_items: Vec::new(),
             last_file_checkpoint_id: None,
@@ -358,6 +537,7 @@ impl AgentRuntimeContext {
             last_stop_reason: None,
             last_budget_usage: None,
             mode_lock_reason: None,
+            pending_child_budget_usages: Vec::new(),
         }
     }
 
@@ -370,6 +550,21 @@ impl AgentRuntimeContext {
             self.session_policy_rules
                 .push(crate::policy_cmd::allow_tool_for_session_rule(tool));
         }
+    }
+
+    pub fn allow_shell_prefix_for_session(
+        &mut self,
+        command: &str,
+    ) -> Option<crate::policy_cmd::PolicyRule> {
+        let rule = crate::policy_cmd::allow_shell_prefix_for_session_rule(command)?;
+        if !self
+            .session_policy_rules
+            .iter()
+            .any(|r| r.kind == "shell" && r.target == rule.target && r.decision == "ALLOW")
+        {
+            self.session_policy_rules.push(rule.clone());
+        }
+        Some(rule)
     }
 
     pub fn rewind_last_turn(&mut self, cp_id: Option<&str>) -> Result<Vec<String>, String> {
@@ -456,13 +651,25 @@ impl AgentRuntimeContext {
         self.sync_canonical_system_message();
     }
 
-    /// Activate a skill by applying its tool allowlist (if any) and merging its
-    /// instructions into the single canonical leading system message.
+    /// Activate a skill by applying its tool allowlist (if any), enforcing read-only mode
+    /// if declared, and merging its rendered instructions into the canonical system message.
     pub fn activate_skill(&mut self, skill: &crate::skills::Skill) {
+        self.activate_skill_with_input(skill, None);
+    }
+
+    pub fn activate_skill_with_input(
+        &mut self,
+        skill: &crate::skills::Skill,
+        user_input: Option<&str>,
+    ) {
         if !skill.allowed_tools.is_empty() {
             self.allowed_tools = Some(skill.allowed_tools.clone());
         }
-        self.append_system_instruction(&format!("Active skill /{}:\n{}", skill.name, skill.body));
+        if skill.is_read_only_mode() {
+            self.read_only = true;
+        }
+        let body = skill.render_body(user_input);
+        self.append_system_instruction(&format!("Active skill /{}:\n{}", skill.name, body));
     }
 
     pub fn load_session(&mut self, session_id: &str) -> Result<usize, String> {
@@ -614,8 +821,12 @@ impl AgentRuntimeContext {
         .await
     }
 
-    /// Proactive compaction that also accounts for serialized tool-schema tokens
-    /// and shrinks oversized tool outputs if a short transcript still exceeds budget.
+    /// Proactive two-stage compaction accounting for serialized tool-schema tokens
+    /// and reserved `max_output_tokens`:
+    /// 1. Stage 1 (Observation Masking): clears bulky old tool outputs (preserving spill
+    ///    pointers and the recent tail) before triggering lossy LLM summarization.
+    /// 2. Stage 2 (Structured Handoff Summary): summarizes dropped messages only if still
+    ///    above budget (or when `force` is requested), followed by tool output shrinking if needed.
     pub async fn compact_with_tools(
         &mut self,
         tools: &[Value],
@@ -625,16 +836,18 @@ impl AgentRuntimeContext {
         let cpt = self.token_calibration.chars_per_token;
         let tools_tokens = compaction::estimate_tools_tokens(tools, cpt);
         let cw = self.endpoint.capabilities.context_window;
+        let max_out = self.endpoint.capabilities.max_output_tokens;
+        let before = compaction::estimate_messages_tokens_calibrated(&self.messages, cpt);
         if !force
-            && !compaction::needs_compaction_with_overhead(
+            && !compaction::needs_compaction_with_reserve(
                 &self.messages,
                 tools_tokens,
                 cw,
+                max_out,
                 self.proactive_compact_ratio,
                 cpt,
             )
         {
-            let before = compaction::estimate_messages_tokens_calibrated(&self.messages, cpt);
             return compaction::CompactionReport {
                 compacted: false,
                 dropped_count: 0,
@@ -644,6 +857,28 @@ impl AgentRuntimeContext {
             };
         }
 
+        let budget = compaction::effective_input_budget(cw, max_out, self.proactive_compact_ratio);
+        let msg_budget = budget.saturating_sub(tools_tokens);
+
+        // Stage 1: Observation masking before lossy LLM summarization.
+        let (masked_count, reclaimed) =
+            compaction::mask_old_tool_observations(&mut self.messages, msg_budget, cpt, 6);
+        if !force && reclaimed > 0 {
+            let after_mask = compaction::estimate_messages_tokens_calibrated(&self.messages, cpt);
+            if after_mask <= msg_budget {
+                return compaction::CompactionReport {
+                    compacted: true,
+                    dropped_count: 0,
+                    tokens_before: before,
+                    tokens_after: after_mask,
+                    summary: format!(
+                        "Masked {masked_count} old tool observation(s), reclaiming ~{reclaimed} tokens without losing conversation history."
+                    ),
+                };
+            }
+        }
+
+        // Stage 2: Structured handoff summarization.
         let mut report = compaction::compact_messages_calibrated(
             &self.endpoint,
             &mut self.messages,
@@ -655,9 +890,11 @@ impl AgentRuntimeContext {
             abort,
         )
         .await;
+        if reclaimed > 0 {
+            report.tokens_before = before;
+            report.compacted = true;
+        }
 
-        let budget = ((cw as f64) * self.proactive_compact_ratio.clamp(0.25, 0.98)) as usize;
-        let msg_budget = budget.saturating_sub(tools_tokens);
         let after_compact = compaction::estimate_messages_tokens_calibrated(&self.messages, cpt);
         if after_compact > msg_budget {
             let saved =
@@ -726,9 +963,9 @@ impl AgentRuntimeContext {
                         | "trivy_summarize"
                         | "lsp_completion"
                         | "lsp_code_actions"
-                        | "lsp_formatting"
+                        | "lsp_format"
                         | "lsp_hover"
-                        | "lsp_rename_preview"
+                        | "lsp_rename"
                         | "lsp_workspace_symbols"
                 )
             });
@@ -780,9 +1017,9 @@ fn validate_explicit_endpoint_id(endpoint_id: &str) -> Result<(), String> {
     Ok(())
 }
 
-pub fn resolve_flags_endpoint(flags: &Flags) -> Result<llm::LlmEndpoint, String> {
+pub fn resolve_flags_endpoint(flags: &Flags) -> crate::error::ChampResult<llm::LlmEndpoint> {
     if let Some(ref ep_id) = flags.endpoint {
-        validate_explicit_endpoint_id(ep_id)?;
+        validate_explicit_endpoint_id(ep_id).map_err(crate::error::ChampError::from_message)?;
     }
     let ws = (!flags.cwd.trim().is_empty()).then(|| Path::new(&flags.cwd));
     let provider_or_endpoint = flags.endpoint.as_deref().or(flags.provider.as_deref());
@@ -794,14 +1031,15 @@ pub fn resolve_flags_endpoint(flags: &Flags) -> Result<llm::LlmEndpoint, String>
         flags.base_url.as_deref(),
         flags.api_key.as_deref(),
     )
+    .map_err(crate::error::ChampError::config)
 }
 
 pub fn resolve_flags_endpoint_in_workspace(
     workspace: &Path,
     flags: &Flags,
-) -> Result<llm::LlmEndpoint, String> {
+) -> crate::error::ChampResult<llm::LlmEndpoint> {
     if let Some(ref ep_id) = flags.endpoint {
-        validate_explicit_endpoint_id(ep_id)?;
+        validate_explicit_endpoint_id(ep_id).map_err(crate::error::ChampError::from_message)?;
     }
     let provider_or_endpoint = flags.endpoint.as_deref().or(flags.provider.as_deref());
     providers::resolve_endpoint_with_workspace(
@@ -812,6 +1050,7 @@ pub fn resolve_flags_endpoint_in_workspace(
         flags.base_url.as_deref(),
         flags.api_key.as_deref(),
     )
+    .map_err(crate::error::ChampError::config)
 }
 
 pub async fn run_from_flags(workspace: &Path, flags: &Flags, task: &str) -> i32 {
@@ -857,7 +1096,9 @@ pub async fn run_from_flags(workspace: &Path, flags: &Flags, task: &str) -> i32 
             let terminal =
                 runtime_lifecycle::TerminalStatus::from_loop_status(status, turn.is_cancelled());
             let _ = turn.finish(terminal);
-            if terminal != runtime_lifecycle::TerminalStatus::Cancelled {
+            if terminal == runtime_lifecycle::TerminalStatus::Cancelled {
+                crate::error::ChampError::Cancelled.exit_code()
+            } else {
                 let model = resolve_flags_endpoint_in_workspace(workspace, flags)
                     .map(|e| e.model)
                     .unwrap_or_else(|_| "unknown".into());
@@ -869,17 +1110,23 @@ pub async fn run_from_flags(workspace: &Path, flags: &Flags, task: &str) -> i32 
                     &reply,
                     &tool_trace,
                 );
+                if status == "budget_exhausted" && reply.to_ascii_lowercase().contains("wall-clock")
+                {
+                    124
+                } else {
+                    0
+                }
             }
-            0
         }
         Err(e) => {
             let _ = turn.finish(runtime_lifecycle::TerminalStatus::Failed);
+            let msg = e.to_string();
             if let Some(sink) = jsonl_sink.as_mut() {
-                let _ = sink.error(&e);
+                let _ = sink.error(&msg);
                 let _ = sink.session_completed("failed");
             }
-            eprintln!("champ: {e}");
-            1
+            eprintln!("champ: {msg}");
+            e.exit_code()
         }
     };
     lifecycle.close();
@@ -930,10 +1177,12 @@ pub async fn run_turn(
     jsonl: &mut Option<jsonl::JsonlEventSink>,
     endpoint: Option<&llm::LlmEndpoint>,
     mcp: Option<&crate::mcp_client::McpHub>,
-) -> Result<(String, &'static str), String> {
-    run_turn_with_trace(workspace, flags, task, headless, hooks, jsonl, endpoint, mcp)
-        .await
-        .map(|(reply, status, _)| (reply, status))
+) -> crate::error::ChampResult<(String, &'static str)> {
+    run_turn_with_trace(
+        workspace, flags, task, headless, hooks, jsonl, endpoint, mcp,
+    )
+    .await
+    .map(|(reply, status, _)| (reply, status))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -946,11 +1195,15 @@ pub async fn run_turn_with_trace(
     jsonl: &mut Option<jsonl::JsonlEventSink>,
     endpoint: Option<&llm::LlmEndpoint>,
     _mcp: Option<&crate::mcp_client::McpHub>,
-) -> Result<(String, &'static str, Vec<Value>), String> {
-    let profile = crate::policy_cmd::resolve_permission_profile_for_flags(flags)?;
+) -> crate::error::ChampResult<(String, &'static str, Vec<Value>)> {
+    let profile = crate::policy_cmd::resolve_permission_profile_for_flags(flags)
+        .map_err(crate::error::ChampError::from_message)?;
     let read_only = profile.read_only();
     if flags.commit && read_only {
-        return Err("--commit cannot be combined with read-only permission profile".into());
+        return Err(crate::error::ChampError::validation(
+            "commit",
+            "--commit cannot be combined with read-only permission profile",
+        ));
     }
     let auto_approve = profile.auto_approve();
     let max_iter = flags.max_iterations.unwrap_or(40);
@@ -979,7 +1232,12 @@ pub async fn run_turn_with_trace(
                 ));
                 ctx.ssh_target = Some(target);
             }
-            Err(e) => return Err(format!("invalid SSH workspace '{ssh_spec}': {e}")),
+            Err(e) => {
+                return Err(crate::error::ChampError::validation(
+                    "ssh_workspace",
+                    format!("invalid SSH workspace '{ssh_spec}': {e}"),
+                ))
+            }
         }
     }
     if let Some(ref file_path) = flags.file {
@@ -988,9 +1246,20 @@ pub async fn run_turn_with_trace(
             ctx.append_system_instruction(&format!("Target file context (--file): {trimmed}"));
         }
     }
+    for img_path in &flags.images {
+        match crate::multimodal::load_image_attachment_in_workspace(workspace, img_path) {
+            Ok(att) => ctx.pending_images.push(att),
+            Err(e) => {
+                return Err(crate::error::ChampError::validation(
+                    "image",
+                    format!("invalid --image '{img_path}': {e}"),
+                ))
+            }
+        }
+    }
     if let Some(skill_name) = &flags.skill {
         if let Some(sk) = crate::skills::resolve_skill(workspace, skill_name, flags.no_skills) {
-            ctx.activate_skill(&sk);
+            ctx.activate_skill_with_input(&sk, Some(task));
         }
     }
     let effective_session_id = if let Some(ref import_path) = flags.import_session {
@@ -998,14 +1267,19 @@ pub async fn run_turn_with_trace(
             workspace,
             Path::new(import_path),
             flags.session.as_deref(),
-        )?;
-        let count = ctx.load_session(&imported_id)?;
+        )
+        .map_err(crate::error::ChampError::session)?;
+        let count = ctx
+            .load_session(&imported_id)
+            .map_err(crate::error::ChampError::session)?;
         if count > 0 && jsonl.is_none() {
             eprintln!("champ: imported session {imported_id} ({count} message(s) in context)");
         }
         Some(imported_id)
     } else if let Some(id) = flags.session.as_deref() {
-        let count = ctx.load_session(id)?;
+        let count = ctx
+            .load_session(id)
+            .map_err(crate::error::ChampError::session)?;
         if count > 0 && jsonl.is_none() {
             eprintln!("champ: resumed session {id} ({count} message(s) in context)");
         }
@@ -1055,7 +1329,7 @@ pub async fn run_turn_with_trace(
         if let Ok((_, "success")) = &result {
             let paths: Vec<String> = ctx.last_turn_edited_paths.clone();
             if !paths.is_empty() {
-                match commit_agent_changes(workspace, &paths, task) {
+                match commit_agent_changes(workspace, &paths, task).await {
                     Ok(hash) => {
                         if jsonl.is_none() {
                             eprintln!("champ: committed {hash}");
@@ -1093,7 +1367,9 @@ pub async fn run_turn_with_trace(
             }
         }
     }
-    result.map(|(reply, status)| (reply, status, tool_trace))
+    result
+        .map(|(reply, status)| (reply, status, tool_trace))
+        .map_err(crate::error::ChampError::from_message)
 }
 
 pub fn permission_read_only(flags: &Flags) -> bool {
@@ -1121,6 +1397,278 @@ async fn finish_budget_limited_turn(
     ))
 }
 
+/// Expand `@file[:start-end]`, `@Git`, `@Codebase`, `@Docs`, and `@Web` context mentions
+/// before LLM inference, enforcing workspace containment and policy `DENY` rules.
+pub async fn expand_at_mentions(ctx: &mut AgentRuntimeContext, prompt: &str) -> String {
+    if !prompt.contains('@') {
+        return prompt.to_string();
+    }
+    const MAX_FILE_MENTIONS: usize = 5;
+    const MAX_BYTES_PER_FILE: usize = 16_384;
+    const MAX_TOTAL_BYTES: usize = 48_000;
+
+    let mut raw_tokens: Vec<String> = Vec::new();
+    let bytes = prompt.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'@' {
+            let valid_boundary = i == 0
+                || matches!(
+                    bytes[i - 1],
+                    b' ' | b'\t' | b'\n' | b'\r' | b'(' | b'[' | b'{' | b'"' | b'\''
+                );
+            if valid_boundary {
+                let start = i + 1;
+                let mut end = start;
+                while end < bytes.len()
+                    && !matches!(
+                        bytes[end],
+                        b' ' | b'\t'
+                            | b'\n'
+                            | b'\r'
+                            | b','
+                            | b';'
+                            | b')'
+                            | b']'
+                            | b'}'
+                            | b'"'
+                            | b'\''
+                    )
+                {
+                    end += 1;
+                }
+                let tok = prompt[start..end].trim_end_matches(['.', '?', '!']);
+                if !tok.is_empty() && !raw_tokens.iter().any(|t| t == tok) {
+                    raw_tokens.push(tok.to_string());
+                }
+                i = end;
+                continue;
+            }
+        }
+        i += 1;
+    }
+    if raw_tokens.is_empty() {
+        return prompt.to_string();
+    }
+
+    let query_without_mentions = prompt
+        .split_whitespace()
+        .filter(|w| !w.starts_with('@'))
+        .collect::<Vec<_>>()
+        .join(" ");
+
+    let layers = crate::policy_cmd::load_policy_layers_struct(&ctx.workspace, None)
+        .map(|l| l.with_session_rules(&ctx.session_policy_rules))
+        .ok();
+
+    let mut blocks: Vec<String> = Vec::new();
+    let mut total_bytes = 0usize;
+    let mut file_count = 0usize;
+
+    for tok in raw_tokens {
+        if total_bytes >= MAX_TOTAL_BYTES {
+            break;
+        }
+        match tok.as_str() {
+            "Git" | "git" => {
+                let status = tools::execute_inner_with_context(
+                    &ctx.workspace,
+                    "git_status",
+                    &json!({}),
+                    ctx.auto_approve,
+                    true,
+                    &ctx.session_policy_rules,
+                    &mut ctx.pending_edits,
+                    None,
+                    ctx.allowed_write_paths.as_deref(),
+                )
+                .await
+                .unwrap_or_default();
+                let diff = tools::execute_inner_with_context(
+                    &ctx.workspace,
+                    "git_diff",
+                    &json!({}),
+                    ctx.auto_approve,
+                    true,
+                    &ctx.session_policy_rules,
+                    &mut ctx.pending_edits,
+                    None,
+                    ctx.allowed_write_paths.as_deref(),
+                )
+                .await
+                .unwrap_or_default();
+                let combined: String = format!("{status}\n{diff}").chars().take(8_000).collect();
+                if !combined.trim().is_empty() {
+                    total_bytes += combined.len();
+                    blocks.push(format!(
+                        "<context mention=\"@Git\">\n{}\n</context>",
+                        combined.trim()
+                    ));
+                }
+            }
+            "Codebase" | "codebase" => {
+                let q = if query_without_mentions.is_empty() {
+                    "main architecture entrypoints"
+                } else {
+                    query_without_mentions.as_str()
+                };
+                if let Ok(out) = tools::execute_inner_with_context(
+                    &ctx.workspace,
+                    "codebase_search",
+                    &json!({ "query": q, "topK": 5 }),
+                    ctx.auto_approve,
+                    true,
+                    &ctx.session_policy_rules,
+                    &mut ctx.pending_edits,
+                    None,
+                    ctx.allowed_write_paths.as_deref(),
+                )
+                .await
+                {
+                    let clipped: String = out.chars().take(8_000).collect();
+                    total_bytes += clipped.len();
+                    blocks.push(format!(
+                        "<context mention=\"@Codebase\">\n{}\n</context>",
+                        clipped.trim()
+                    ));
+                }
+            }
+            "Docs" | "docs" => {
+                let q = if query_without_mentions.is_empty() {
+                    "architecture"
+                } else {
+                    query_without_mentions.as_str()
+                };
+                if let Ok(out) = tools::execute_inner_with_context(
+                    &ctx.workspace,
+                    "search_docs",
+                    &json!({ "query": q }),
+                    ctx.auto_approve,
+                    true,
+                    &ctx.session_policy_rules,
+                    &mut ctx.pending_edits,
+                    None,
+                    ctx.allowed_write_paths.as_deref(),
+                )
+                .await
+                {
+                    let clipped: String = out.chars().take(6_000).collect();
+                    total_bytes += clipped.len();
+                    blocks.push(format!(
+                        "<context mention=\"@Docs\">\n{}\n</context>",
+                        clipped.trim()
+                    ));
+                }
+            }
+            "Web" | "web" => {
+                if integrations::are_web_tools_enabled() && !query_without_mentions.is_empty() {
+                    if let Ok(out) = integrations::web_search(&query_without_mentions, 4).await {
+                        let clipped: String = out.chars().take(4_000).collect();
+                        total_bytes += clipped.len();
+                        blocks.push(format!(
+                            "<context mention=\"@Web\">\n{}\n</context>",
+                            clipped.trim()
+                        ));
+                    }
+                }
+            }
+            other => {
+                if crate::multimodal::is_image_path(other) {
+                    continue;
+                }
+                if file_count >= MAX_FILE_MENTIONS {
+                    continue;
+                }
+                // Parse optional `:start-end` or `:line` suffix.
+                let (rel_part, range_opt) = if let Some((p, r)) = other.rsplit_once(':') {
+                    let parsed_range = if let Some((a, b)) = r.split_once('-') {
+                        match (a.parse::<usize>(), b.parse::<usize>()) {
+                            (Ok(s), Ok(e)) if s >= 1 && e >= s => Some((s, e)),
+                            _ => None,
+                        }
+                    } else if let Ok(line) = r.parse::<usize>() {
+                        (line >= 1).then_some((line, line))
+                    } else {
+                        None
+                    };
+                    if parsed_range.is_some() {
+                        (p, parsed_range)
+                    } else {
+                        (other, None)
+                    }
+                } else {
+                    (other, None)
+                };
+                // Enforce workspace containment and policy DENY rules.
+                let Ok(resolved) = tools::resolve_in_workspace(&ctx.workspace, rel_part) else {
+                    continue;
+                };
+                if !resolved.is_file() {
+                    continue;
+                }
+                if let Some(ref l) = layers {
+                    if !crate::policy_cmd::is_path_readable_under_policy(
+                        l,
+                        &ctx.workspace,
+                        rel_part,
+                        true,
+                        ctx.auto_approve,
+                    ) {
+                        blocks.push(format!(
+                            "<context mention=\"@{other}\" status=\"denied\">Blocked by workspace policy</context>"
+                        ));
+                        continue;
+                    }
+                }
+                let Ok(contained) =
+                    contained_fs::ContainedPath::open_read(&ctx.workspace, rel_part)
+                else {
+                    continue;
+                };
+                let Ok(raw_text) = contained.read_to_string_lossy_capped(MAX_BYTES_PER_FILE) else {
+                    continue;
+                };
+                let body = if let Some((start_l, end_l)) = range_opt {
+                    raw_text
+                        .lines()
+                        .enumerate()
+                        .filter(|(idx, _)| {
+                            let ln = idx + 1;
+                            ln >= start_l && ln <= end_l
+                        })
+                        .map(|(idx, l)| format!("{}: {l}", idx + 1))
+                        .collect::<Vec<_>>()
+                        .join("\n")
+                } else {
+                    raw_text
+                        .lines()
+                        .enumerate()
+                        .map(|(idx, l)| format!("{}: {l}", idx + 1))
+                        .collect::<Vec<_>>()
+                        .join("\n")
+                };
+                let remaining = MAX_TOTAL_BYTES.saturating_sub(total_bytes);
+                let clipped: String = body
+                    .chars()
+                    .take(remaining.min(MAX_BYTES_PER_FILE))
+                    .collect();
+                total_bytes += clipped.len();
+                file_count += 1;
+                record_file_read(ctx, &json!({ "path": rel_part }));
+                blocks.push(format!(
+                    "<context mention=\"@{other}\">\n{clipped}\n</context>"
+                ));
+            }
+        }
+    }
+
+    if blocks.is_empty() {
+        prompt.to_string()
+    } else {
+        format!("{prompt}\n\n{}", blocks.join("\n\n"))
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 pub async fn run_loop_with_ctx(
     ctx: &mut AgentRuntimeContext,
@@ -1137,6 +1685,8 @@ pub async fn run_loop_with_ctx(
     }
     ctx.last_turn_edited_paths.clear();
     let mut verify_attempts: u32 = 0;
+    let mut stop_hook_continuations: u32 = 0;
+    const MAX_STOP_HOOK_CONTINUATIONS: u32 = 2;
     let prompt_hook = run_lifecycle_hooks(
         HookEvent::UserPromptSubmit,
         ctx.session_id.as_deref(),
@@ -1147,12 +1697,43 @@ pub async fn run_loop_with_ctx(
     if let Some(reason) = prompt_hook.blocked {
         return Err(format!("Prompt blocked by policy/hooks: {reason}"));
     }
-    let effective_task = match prompt_hook.additional_context {
-        Some(extra) => format!("{task}\n\n[Hook context]\n{extra}"),
-        None => task.to_string(),
+    let expanded_task = expand_at_mentions(ctx, task).await;
+    let mut effective_task = match prompt_hook.additional_context {
+        Some(extra) => format!("{expanded_task}\n\n[Hook context]\n{extra}"),
+        None => expanded_task,
     };
-    ctx.messages
-        .push(json!({ "role": "user", "content": effective_task }));
+    let mut turn_images = std::mem::take(&mut ctx.pending_images);
+    for img_ref in crate::multimodal::extract_at_image_mentions(task) {
+        if turn_images.len() >= crate::multimodal::MAX_IMAGES_PER_MESSAGE {
+            break;
+        }
+        match crate::multimodal::load_image_attachment_in_workspace(&ctx.workspace, &img_ref) {
+            Ok(att) => {
+                if !turn_images.iter().any(|existing| existing.path == att.path) {
+                    turn_images.push(att);
+                }
+            }
+            Err(e) => {
+                effective_task.push_str(&format!(
+                    "\n\n[Image attachment warning for @{img_ref}: {e}]"
+                ));
+            }
+        }
+    }
+    let user_msg = if turn_images.is_empty() {
+        json!({ "role": "user", "content": effective_task })
+    } else {
+        let img_vals: Vec<Value> = turn_images
+            .iter()
+            .map(crate::multimodal::ImageAttachment::to_message_value)
+            .collect();
+        json!({
+            "role": "user",
+            "content": effective_task,
+            "_images": img_vals
+        })
+    };
+    ctx.messages.push(user_msg);
     let mut tools = ctx.tool_specs();
     let stream_to_stdout =
         print_stdout_deltas.unwrap_or_else(|| jsonl.is_none() && hooks.on_text.is_none());
@@ -1160,20 +1741,24 @@ pub async fn run_loop_with_ctx(
     let mut loop_guard = loop_guard::LoopGuard::default();
     let mut loop_guard_triggers: u32 = 0;
     let turn_started = std::time::Instant::now();
+    let turn_start_unix_ns = crate::telemetry::now_unix_nanos();
+    let turn_trace_id = crate::telemetry::new_trace_id();
+    let turn_root_span_id = crate::telemetry::new_span_id();
+    let usage_at_turn_start = ctx.cumulative_usage.clone();
     let turn_budget = wall_clock::turn_wall_clock_budget();
-    let effective_budget = ctx
-        .run_budget
-        .clone()
-        .unwrap_or_else(|| budget::RunBudget {
-            max_turns: Some(max_iter),
-            max_tool_calls: None,
-            max_elapsed_secs: Some(turn_budget.as_secs()),
-            max_tokens: None,
-        })
-        .clamped_to_turns(max_iter);
-    let mut budget_tracker = budget::BudgetTracker::new(effective_budget);
+    let base_budget = ctx.run_budget.clone().unwrap_or_else(|| {
+        let mut env_budget = budget::RunBudget::from_env();
+        if env_budget.max_elapsed_secs.is_none() {
+            env_budget.max_elapsed_secs = Some(turn_budget.as_secs());
+        }
+        env_budget
+    });
+    let effective_budget = base_budget.clamped_to_turns(max_iter);
+    let mut budget_tracker = budget::BudgetTracker::new(effective_budget.clone());
+    ctx.run_budget = Some(effective_budget);
     ctx.last_stop_reason = None;
-    ctx.last_budget_usage = None;
+    ctx.last_budget_usage = Some(budget_tracker.usage());
+    ctx.pending_child_budget_usages.clear();
     let mut turn_sm = turn_state::TurnStateMachine::new(
         ctx.session_id
             .clone()
@@ -1183,6 +1768,17 @@ pub async fn run_loop_with_ctx(
     let mut turn_file_cp_id: Option<String> = None;
 
     for iter in 0..max_iter {
+        if ctx.mcp.refresh_dirty_tools().await > 0 {
+            tools = ctx.tool_specs();
+        }
+        for ev in ctx.mcp.drain_channel_events() {
+            if ev.method != "notifications/tools/list_changed" {
+                ctx.messages.push(json!({
+                    "role": "user",
+                    "content": ev.to_framed_prompt()
+                }));
+            }
+        }
         if hooks.is_cancelled() {
             ctx.last_stop_reason = Some(budget::StopReason::UserCancelled);
             ctx.last_budget_usage = Some(budget_tracker.usage());
@@ -1227,6 +1823,17 @@ pub async fn run_loop_with_ctx(
             )
             .await;
         }
+        if let Some(ref mut take_steer) = hooks.take_steering_messages {
+            for steer in take_steer() {
+                let trimmed = steer.trim();
+                if !trimmed.is_empty() {
+                    ctx.messages.push(json!({
+                        "role": "user",
+                        "content": format!("[User steering] {trimmed}")
+                    }));
+                }
+            }
+        }
         if let Some(stop_reason) = budget_tracker.check() {
             ctx.last_stop_reason = Some(stop_reason.clone());
             ctx.last_budget_usage = Some(budget_tracker.usage());
@@ -1240,6 +1847,7 @@ pub async fn run_loop_with_ctx(
             .await;
         }
         budget_tracker.record_turn();
+        ctx.last_budget_usage = Some(budget_tracker.usage());
 
         advance_turn_phase(&mut turn_sm, turn_state::TurnPhase::CompactingContext)?;
         let _compact_report = ctx
@@ -1255,7 +1863,13 @@ pub async fn run_loop_with_ctx(
                 },
             )?;
             let ep = ctx.endpoint.clone();
-            crate::routing_state::record_coding_turn(&ep.id, ep.kind.as_str(), &ep.model, &ep.name);
+            let route_reason = providers::describe_routing_reason(Some(&ctx.workspace), &ep, None);
+            crate::routing_state::record_coding_turn(
+                &ep.id,
+                ep.kind.as_str(),
+                &ep.model,
+                &route_reason,
+            );
             let abort_ref = hooks.abort.as_deref();
             let mut router = ThinkingTagRouter::default();
 
@@ -1280,10 +1894,30 @@ pub async fn run_loop_with_ctx(
                 }
             };
 
-            match llm::chat_stream(&ep, &ctx.messages, &tools, Some(&mut delta_cb), abort_ref)
-                .await
+            match llm::chat_stream_with_failover(
+                &ep,
+                Some(&ctx.workspace),
+                &ctx.messages,
+                &tools,
+                Some(&mut delta_cb),
+                abort_ref,
+            )
+            .await
             {
-                Ok(r) => {
+                Ok((r, used_ep, failover_from)) => {
+                    if let Some(ref from_name) = failover_from {
+                        let reason = providers::describe_routing_reason(
+                            Some(&ctx.workspace),
+                            &used_ep,
+                            Some(from_name.as_str()),
+                        );
+                        crate::routing_state::record_coding_turn(
+                            &used_ep.id,
+                            used_ep.kind.as_str(),
+                            &used_ep.model,
+                            &reason,
+                        );
+                    }
                     let (tail_vis, tail_reason) = router.finish();
                     if !tail_reason.is_empty() {
                         if let Some(cb) = hooks.on_reasoning.as_mut() {
@@ -1366,16 +2000,16 @@ pub async fn run_loop_with_ctx(
         resp.content = strip_thinking_tags(&resp.content);
 
         if let Some(ref u) = resp.usage {
-            let prompt_eff = u.effective_prompt_tokens();
-            ctx.token_calibration
-                .observe(&ctx.messages, prompt_eff);
+            let prompt_eff = u.effective_prompt_tokens(ctx.endpoint.kind);
+            ctx.token_calibration.observe(&ctx.messages, prompt_eff);
             ctx.last_usage = Some(u.clone());
             ctx.cumulative_usage.prompt_tokens += prompt_eff;
-            ctx.cumulative_usage.cache_read_tokens += u.cache_read_tokens;
-            ctx.cumulative_usage.cache_creation_tokens += u.cache_creation_tokens;
             ctx.cumulative_usage.completion_tokens += u.completion_tokens;
             ctx.cumulative_usage.total_tokens += u.total_tokens;
-            budget_tracker.record_tokens(u.total_tokens as u64);
+            ctx.cumulative_usage.cache_read_tokens += u.cache_read_tokens;
+            ctx.cumulative_usage.cache_creation_tokens += u.cache_creation_tokens;
+            ctx.cumulative_usage.estimated_cost_usd += u.estimated_cost_usd;
+            budget_tracker.record_tokens(u.total_tokens);
         }
         ctx.messages.push(resp.to_assistant_message());
 
@@ -1557,16 +2191,87 @@ pub async fn run_loop_with_ctx(
                 }
                 ctx.pending_edits.clear();
             }
-            let _ = run_lifecycle_hooks(
+            let stop_res = run_lifecycle_hooks(
                 HookEvent::Stop,
                 ctx.session_id.as_deref(),
                 None,
                 &ctx.workspace,
             )
             .await;
+            if (stop_res.blocked.is_some() || stop_res.additional_context.is_some())
+                && iter + 1 < max_iter
+                && stop_hook_continuations < MAX_STOP_HOOK_CONTINUATIONS
+            {
+                stop_hook_continuations = stop_hook_continuations.saturating_add(1);
+                let mut notice_parts = Vec::new();
+                if let Some(reason) = stop_res.blocked {
+                    notice_parts.push(format!("Stop hook requested continuation: {reason}"));
+                }
+                if let Some(extra) = stop_res.additional_context {
+                    notice_parts.push(extra);
+                }
+                ctx.messages.push(json!({
+                    "role": "user",
+                    "content": format!("[Stop hook] {}", notice_parts.join("\n"))
+                }));
+                continue;
+            }
             ctx.last_stop_reason = Some(budget::StopReason::Completed);
-            ctx.last_budget_usage = Some(budget_tracker.usage());
+            let final_budget_usage = budget_tracker.usage();
+            ctx.last_budget_usage = Some(final_budget_usage.clone());
             advance_turn_phase(&mut turn_sm, turn_state::TurnPhase::Completed)?;
+            let turn_span = crate::telemetry::TelemetrySpan {
+                trace_id: turn_trace_id,
+                span_id: turn_root_span_id,
+                parent_span_id: None,
+                name: "champ.turn".into(),
+                start_time_unix_nano: turn_start_unix_ns,
+                end_time_unix_nano: crate::telemetry::now_unix_nanos(),
+                ok: true,
+                attributes: vec![
+                    (
+                        "llm.model".into(),
+                        crate::telemetry::TelemetryAttr::Str(ctx.endpoint.model.clone()),
+                    ),
+                    (
+                        "llm.provider".into(),
+                        crate::telemetry::TelemetryAttr::Str(ctx.endpoint.kind.as_str().to_string()),
+                    ),
+                    (
+                        "champ.iterations".into(),
+                        crate::telemetry::TelemetryAttr::Int((iter + 1) as i64),
+                    ),
+                    (
+                        "champ.tool_calls".into(),
+                        crate::telemetry::TelemetryAttr::Int(final_budget_usage.tool_calls as i64),
+                    ),
+                ],
+            };
+            let turn_metrics = crate::telemetry::TurnMetrics {
+                duration_ms: turn_started.elapsed().as_millis() as u64,
+                prompt_tokens: ctx
+                    .cumulative_usage
+                    .prompt_tokens
+                    .saturating_sub(usage_at_turn_start.prompt_tokens),
+                completion_tokens: ctx
+                    .cumulative_usage
+                    .completion_tokens
+                    .saturating_sub(usage_at_turn_start.completion_tokens),
+                cache_read_tokens: ctx
+                    .cumulative_usage
+                    .cache_read_tokens
+                    .saturating_sub(usage_at_turn_start.cache_read_tokens),
+                estimated_cost_usd: (ctx.cumulative_usage.estimated_cost_usd
+                    - usage_at_turn_start.estimated_cost_usd)
+                    .max(0.0),
+                tool_calls: final_budget_usage.tool_calls as u64,
+                tool_failures: 0,
+                compactions: 0,
+                policy_denials: 0,
+                model: ctx.endpoint.model.clone(),
+                provider: ctx.endpoint.kind.as_str().to_string(),
+            };
+            crate::telemetry::spawn_export_if_enabled(vec![turn_span], turn_metrics);
             return Ok((resp.content, "success"));
         }
 
@@ -1597,7 +2302,10 @@ pub async fn run_loop_with_ctx(
                     Ok(json!({}))
                 } else {
                     serde_json::from_str::<Value>(raw)
-                        .map_err(|e| format!("invalid tool arguments JSON: {e}"))
+                        .or_else(|e| {
+                            llm::repair_tool_json(raw)
+                                .ok_or_else(|| format!("invalid tool arguments JSON: {e}"))
+                        })
                 };
                 let validated = parsed.and_then(|val| {
                     let spec = find_tool_spec(&tools, &c.name);
@@ -1629,18 +2337,32 @@ pub async fn run_loop_with_ctx(
         }
 
         if let Some(sid) = ctx.session_id.as_deref() {
-            let mutpaths: Vec<String> = parsed_calls
-                .iter()
-                .filter(|(_, n, _)| is_mutating_file_tool(n))
-                .filter_map(|(_, _, r)| {
-                    r.as_ref()
-                        .ok()
-                        .and_then(|v| v.get("path"))
-                        .and_then(|p| p.as_str())
-                        .map(str::to_string)
-                })
-                .collect();
-            if !mutpaths.is_empty() {
+            let mut mutpaths: Vec<String> = Vec::new();
+            let mut has_any_mutating_tool = false;
+            for (_, n, r) in &parsed_calls {
+                if !tools::is_read_only_tool(n) && !matches!(n.as_str(), "todo_write" | "ask_user")
+                {
+                    has_any_mutating_tool = true;
+                }
+                if !is_mutating_file_tool(n) {
+                    continue;
+                }
+                let Ok(v) = r else {
+                    continue;
+                };
+                if let Some(p) = v.get("path").and_then(|p| p.as_str()) {
+                    mutpaths.push(p.to_string());
+                } else if n == "apply_patch" {
+                    if let Some(patch_str) = v.get("patch").and_then(|p| p.as_str()) {
+                        if let Ok(parsed) = tool_preview::parse_unified_patch(patch_str) {
+                            for fp in parsed {
+                                mutpaths.push(fp.path);
+                            }
+                        }
+                    }
+                }
+            }
+            if !mutpaths.is_empty() || (has_any_mutating_tool && turn_file_cp_id.is_none()) {
                 let was_none = turn_file_cp_id.is_none();
                 let user_turn_index = ctx
                     .messages
@@ -1648,26 +2370,34 @@ pub async fn run_loop_with_ctx(
                     .filter(|m| m.get("role").and_then(|v| v.as_str()) == Some("user"))
                     .count()
                     .max(1);
-                let cp_id = ensure_turn_file_checkpoint(
-                    &ctx.workspace,
-                    sid,
-                    &mut turn_file_cp_id,
-                    &mutpaths,
-                    user_turn_index,
-                )?
-                .ok_or_else(|| {
-                    "failed to create automatic pre-mutation file checkpoint".to_string()
-                })?;
-                if was_none {
-                    let _ = crate::session_log::append_checkpoint_with_file_id(
+                let cp_id_opt = if !mutpaths.is_empty() {
+                    ensure_turn_file_checkpoint(
                         &ctx.workspace,
                         sid,
-                        "pre-mutation",
-                        "Automatic pre-edit checkpoint",
-                        Some(&cp_id),
-                    );
+                        &mut turn_file_cp_id,
+                        &mutpaths,
+                        user_turn_index,
+                    )?
+                } else {
+                    ensure_turn_git_shadow_checkpoint(
+                        &ctx.workspace,
+                        sid,
+                        &mut turn_file_cp_id,
+                        user_turn_index,
+                    )?
+                };
+                if let Some(cp_id) = cp_id_opt {
+                    if was_none {
+                        let _ = crate::session_log::append_checkpoint_with_file_id(
+                            &ctx.workspace,
+                            sid,
+                            "pre-mutation",
+                            "Automatic pre-edit checkpoint",
+                            Some(&cp_id),
+                        );
+                    }
+                    ctx.last_file_checkpoint_id = Some(cp_id);
                 }
-                ctx.last_file_checkpoint_id = Some(cp_id);
             }
         }
 
@@ -1687,12 +2417,17 @@ pub async fn run_loop_with_ctx(
                 batch_id: format!("iter-{iter}"),
             },
         )?;
+        ctx.last_budget_usage = Some(budget_tracker.usage());
         let (results, was_aborted) = execute_tool_batch(ctx, &parsed_calls, headless, hooks).await;
+        for child_usage in ctx.pending_child_budget_usages.drain(..) {
+            budget_tracker.merge_child_usage(&child_usage);
+        }
 
         let mut loop_trigger: Option<loop_guard::LoopGuardTrigger> = None;
         for ((id, name, arg_res), (ok, content)) in parsed_calls.iter().zip(results) {
             if arg_res.is_ok() && !(was_aborted && content == "error: cancelled") {
                 dedup.mark_if_new(id);
+                budget_tracker.record_tool_call();
             }
             let mut budgeted = content.clone();
             if ok {
@@ -1737,6 +2472,30 @@ pub async fn run_loop_with_ctx(
                 "content": budgeted
             }));
         }
+        ctx.last_budget_usage = Some(budget_tracker.usage());
+        if let Some(ref mut take_steer) = hooks.take_steering_messages {
+            for steer in take_steer() {
+                let trimmed = steer.trim();
+                if !trimmed.is_empty() {
+                    ctx.messages.push(json!({
+                        "role": "user",
+                        "content": format!("[User steering] {trimmed}")
+                    }));
+                }
+            }
+        }
+        if let Some(stop_reason) = budget_tracker.check() {
+            ctx.last_stop_reason = Some(stop_reason.clone());
+            ctx.last_budget_usage = Some(budget_tracker.usage());
+            crate::diag_log::log_warn("budget", &stop_reason.display_label());
+            return finish_budget_limited_turn(
+                &mut turn_sm,
+                ctx,
+                session_id,
+                &format!("Run stopped: {}", stop_reason.display_label()),
+            )
+            .await;
+        }
         if let Some(trigger) = loop_trigger {
             loop_guard_triggers = loop_guard_triggers.saturating_add(1);
             let guidance = trigger.guidance_message();
@@ -1774,13 +2533,6 @@ pub async fn run_loop_with_ctx(
         }
         ctx.pending_edits.clear();
     }
-    let _ = run_lifecycle_hooks(
-        HookEvent::Stop,
-        ctx.session_id.as_deref(),
-        None,
-        &ctx.workspace,
-    )
-    .await;
     finish_budget_limited_turn(
         &mut turn_sm,
         ctx,
@@ -1979,8 +2731,8 @@ fn binary_blob_path(
 
 fn snapshot_entry_for_path(
     workspace: &Path,
-    _session_id: &str,
-    _cp_id: &str,
+    session_id: &str,
+    cp_id: &str,
     rel_norm: &str,
 ) -> Result<crate::session_log::FileSnapshotEntry, String> {
     if is_protected_checkpoint_path(rel_norm) {
@@ -1990,24 +2742,36 @@ fn snapshot_entry_for_path(
     }
     let abs = tools::resolve_in_workspace_for_write(workspace, rel_norm)?;
     let existed = abs.exists();
-    let (before_content, before_content_b64) = if existed {
+    let before_content = if existed {
         let bytes = std::fs::read(&abs)
             .map_err(|e| format!("failed reading {rel_norm} for checkpoint: {e}"))?;
         match String::from_utf8(bytes) {
-            Ok(text) => (Some(text), None),
-            Err(utf8_err) => (
-                None,
-                Some(crate::session_log::encode_snapshot_b64(&utf8_err.into_bytes())),
-            ),
+            Ok(text) => Some(text),
+            Err(utf8_err) => {
+                let raw_bytes = utf8_err.into_bytes();
+                let (blobs_dir, blob_path) =
+                    binary_blob_path(workspace, session_id, cp_id, rel_norm)?;
+                let state_root = crate::session_log::checkpoint_state_root(workspace)?;
+                if !blob_path.starts_with(&blobs_dir) {
+                    return Err("invalid binary blob path".into());
+                }
+                crate::security::write_atomic_secure_bytes_under(
+                    &state_root,
+                    &blob_path,
+                    &raw_bytes,
+                    true,
+                )?;
+                None
+            }
         }
     } else {
-        (None, None)
+        None
     };
     Ok(crate::session_log::FileSnapshotEntry {
         path: rel_norm.to_string(),
         existed,
         before_content,
-        before_content_b64,
+        before_content_b64: None,
         after_sha256: None,
     })
 }
@@ -2071,6 +2835,7 @@ pub fn ensure_turn_file_checkpoint(
                 created_at: now_ms_i64(),
                 entries,
                 user_turn_index,
+                git_shadow_tree: crate::session_log::create_git_shadow_snapshot(workspace),
             });
             *current_cp_id = Some(new_id.clone());
             new_id
@@ -2088,6 +2853,7 @@ pub fn ensure_turn_file_checkpoint(
             created_at: now_ms_i64(),
             entries,
             user_turn_index,
+            git_shadow_tree: crate::session_log::create_git_shadow_snapshot(workspace),
         });
         *current_cp_id = Some(new_id.clone());
         new_id
@@ -2199,6 +2965,37 @@ fn session_log_decode_b64(input: &str) -> Result<Vec<u8>, String> {
     Ok(out)
 }
 
+/// Capture a git-shadow tree checkpoint before shell/MCP/plugin mutations (when in a Git repo)
+/// so `/rewind` can undo non-file-tool workspace side effects too.
+fn ensure_turn_git_shadow_checkpoint(
+    workspace: &Path,
+    session_id: &str,
+    current_cp_id: &mut Option<String>,
+    user_turn_index: usize,
+) -> Result<Option<String>, String> {
+    if current_cp_id.is_some() {
+        return Ok(current_cp_id.clone());
+    }
+    let Some(tree_sha) = crate::session_log::create_git_shadow_snapshot(workspace) else {
+        return Ok(None);
+    };
+    let mut records = crate::session_log::load_file_checkpoints(workspace, session_id)?;
+    let new_id = format!("fcp-{}-{}", now_ms_i64(), crate::security::random_hex(4));
+    records.push(crate::session_log::FileCheckpointRecord {
+        id: new_id.clone(),
+        created_at: now_ms_i64(),
+        entries: Vec::new(),
+        user_turn_index,
+        git_shadow_tree: Some(tree_sha),
+    });
+    let state_root = crate::session_log::checkpoint_state_root(workspace)?;
+    let path = checkpoint_store_path(workspace, session_id)?;
+    let json = serde_json::to_string_pretty(&records).map_err(|e| e.to_string())?;
+    crate::security::write_atomic_secure_bytes_under(&state_root, &path, json.as_bytes(), true)?;
+    *current_cp_id = Some(new_id.clone());
+    Ok(Some(new_id))
+}
+
 fn restore_and_consume_file_checkpoint(
     workspace: &Path,
     session_id: &str,
@@ -2228,14 +3025,18 @@ fn restore_and_consume_file_checkpoint(
     let state_root = crate::session_log::checkpoint_state_root(workspace)?;
     let keep_turns = records[idx].user_turn_index;
     let mut restored = Vec::new();
-    for rec in records[idx..].iter().rev() {
-        restored.extend(restore_checkpoint_entries(
-            workspace,
-            session_id,
-            rec,
-            &ws_canon,
-            &state_root,
-        )?);
+    if let Some(ref tree_sha) = records[idx].git_shadow_tree {
+        restored = crate::session_log::restore_git_shadow_snapshot(workspace, tree_sha)?;
+    } else {
+        for rec in records[idx..].iter().rev() {
+            restored.extend(restore_checkpoint_entries(
+                workspace,
+                session_id,
+                rec,
+                &ws_canon,
+                &state_root,
+            )?);
+        }
     }
 
     let consumed: Vec<_> = records.drain(idx..).collect();
@@ -2262,11 +3063,12 @@ fn restore_and_consume_file_checkpoint(
     Ok((restored, keep_turns))
 }
 
-fn commit_agent_changes(
+async fn commit_agent_changes(
     workspace: &Path,
     paths: &[String],
     user_task: &str,
-) -> Result<String, String> {
+) -> crate::error::ChampResult<String> {
+    use crate::error::ChampError;
     let mut unique: Vec<String> = Vec::new();
     for p in paths {
         let t = p.trim();
@@ -2275,18 +3077,28 @@ fn commit_agent_changes(
         }
     }
     if unique.is_empty() {
-        return Err("no agent-modified files to commit".into());
+        return Err(ChampError::validation(
+            "commit",
+            "no agent-modified files to commit",
+        ));
     }
-    let mut add_cmd = std::process::Command::new("git");
+    let mut add_cmd = tokio::process::Command::new("git");
     add_cmd
         .arg("add")
         .arg("--")
         .args(&unique)
         .current_dir(workspace);
-    crate::security::strip_sensitive_env_std(&mut add_cmd);
-    let add_out = add_cmd.output().map_err(|e| e.to_string())?;
+    crate::security::strip_sensitive_env_tokio(&mut add_cmd);
+    let add_out = add_cmd
+        .output()
+        .await
+        .map_err(|e| ChampError::io("git add failed", e))?;
     if !add_out.status.success() {
-        return Err(String::from_utf8_lossy(&add_out.stderr).trim().to_string());
+        return Err(ChampError::tool(
+            "git",
+            String::from_utf8_lossy(&add_out.stderr).trim().to_string(),
+            false,
+        ));
     }
     let msg_raw: String = user_task.trim().chars().take(240).collect();
     let msg = if msg_raw.is_empty() {
@@ -2294,23 +3106,31 @@ fn commit_agent_changes(
     } else {
         msg_raw
     };
-    let mut commit_cmd = std::process::Command::new("git");
+    let mut commit_cmd = tokio::process::Command::new("git");
     commit_cmd
         .args(["commit", "-m", &msg])
         .current_dir(workspace);
-    crate::security::strip_sensitive_env_std(&mut commit_cmd);
-    let commit_out = commit_cmd.output().map_err(|e| e.to_string())?;
+    crate::security::strip_sensitive_env_tokio(&mut commit_cmd);
+    let commit_out = commit_cmd
+        .output()
+        .await
+        .map_err(|e| ChampError::io("git commit failed", e))?;
     if !commit_out.status.success() {
-        return Err(String::from_utf8_lossy(&commit_out.stderr)
-            .trim()
-            .to_string());
+        return Err(ChampError::tool(
+            "git",
+            String::from_utf8_lossy(&commit_out.stderr)
+                .trim()
+                .to_string(),
+            false,
+        ));
     }
-    let mut rev_cmd = std::process::Command::new("git");
+    let mut rev_cmd = tokio::process::Command::new("git");
     rev_cmd
         .args(["rev-parse", "--short", "HEAD"])
         .current_dir(workspace);
     let rev = rev_cmd
         .output()
+        .await
         .ok()
         .filter(|o| o.status.success())
         .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
@@ -2322,7 +3142,7 @@ fn commit_agent_changes(
 fn is_mutating_file_tool(name: &str) -> bool {
     matches!(
         name,
-        "write_file" | "create_file" | "edit_file" | "apply_hunks" | "delete_file"
+        "write_file" | "create_file" | "edit_file" | "apply_hunks" | "apply_patch" | "delete_file"
     )
 }
 
@@ -2418,6 +3238,26 @@ fn can_run_in_parallel(ctx: &AgentRuntimeContext, name: &str, args: &Value) -> b
         name,
         args,
         false,
+        true,
+        ctx.auto_approve,
+    );
+    eval.decision == "ALLOW"
+}
+
+fn can_run_subagent_in_parallel(ctx: &AgentRuntimeContext, args: &Value) -> bool {
+    if check_runtime_tool_allowed(ctx, "delegate_task", args).is_err() {
+        return false;
+    }
+    let Ok(layers) = crate::policy_cmd::load_policy_layers_struct(&ctx.workspace, None) else {
+        return false;
+    };
+    let merged = layers.with_session_rules(&ctx.session_policy_rules);
+    let eval = crate::policy_cmd::evaluate_effective_tool_policy(
+        &merged,
+        Some(&ctx.workspace),
+        "delegate_task",
+        args,
+        true,
         true,
         ctx.auto_approve,
     );
@@ -2541,6 +3381,227 @@ async fn execute_tool_batch(
             continue;
         }
 
+        // Execute multiple contiguous `delegate_task` calls concurrently (bounded to 4)
+        // when auto-approved or policy ALLOW permits unattended subagent execution.
+        if name == "delegate_task" && can_run_subagent_in_parallel(ctx, args) {
+            let run_start = i;
+            let mut run_end = i + 1;
+            while run_end < calls.len() {
+                let (_, n2, r2) = &calls[run_end];
+                if n2 == "delegate_task"
+                    && r2
+                        .as_ref()
+                        .is_ok_and(|a2| can_run_subagent_in_parallel(ctx, a2))
+                {
+                    run_end += 1;
+                } else {
+                    break;
+                }
+            }
+            if run_end - run_start > 1 {
+                const MAX_PARALLEL_SUBAGENTS: usize = 4;
+                let shared_cb = hooks
+                    .on_delegated_agent
+                    .take()
+                    .map(|cb| Arc::new(std::sync::Mutex::new(cb)));
+                let shared_usages =
+                    Arc::new(std::sync::Mutex::new(Vec::<budget::BudgetUsage>::new()));
+                let indices: Vec<usize> = (run_start..run_end).collect();
+                for chunk in indices.chunks(MAX_PARALLEL_SUBAGENTS) {
+                    if hooks.is_cancelled() {
+                        aborted = true;
+                        break;
+                    }
+                    let futs = chunk.iter().filter_map(|&idx| {
+                        let (id_ref, _, arg_ref) = &calls[idx];
+                        let args_c = arg_ref.as_ref().ok()?.clone();
+                        let id_c = id_ref.clone();
+                        let ws_c = ctx.workspace.clone();
+                        let ep_c = ctx.endpoint.clone();
+                        let ro_parent = ctx.read_only;
+                        let auto_app = ctx.auto_approve;
+                        let perm_prof = ctx.permission_profile;
+                        let depth = ctx.subagent_depth;
+                        let rules_c = ctx.session_policy_rules.clone();
+                        let allowed_tools = ctx.allowed_tools.clone();
+                        let allowed_write = ctx.allowed_write_paths.clone();
+                        let ssh_t = ctx.ssh_target.clone();
+                        let rem_budget = ctx.run_budget.as_ref().map(|parent| {
+                            let used = ctx.last_budget_usage.clone().unwrap_or_default();
+                            parent.child_budget(&used, &budget::RunBudget::default())
+                        });
+                        let parent_run_id = ctx.session_id.clone();
+                        let abort_c = hooks.abort.clone();
+                        let cancel_c = hooks.effective_cancel();
+                        let pending_c = ctx.pending_approvals.clone();
+                        let cb_c = shared_cb.clone();
+                        let usages_c = Arc::clone(&shared_usages);
+                        Some(async move {
+                            let inv = tool_lifecycle::ToolInvocation {
+                                call_id: &id_c,
+                                tool_name: "delegate_task",
+                                args: &args_c,
+                                class: tool_lifecycle::ToolClass::Subagent,
+                                workspace: &ws_c,
+                                session_policy_rules: &rules_c,
+                                headless: true,
+                                auto_approve: auto_app,
+                                requires_approval: true,
+                                output_budget: Some(out_budget),
+                                cancel: cancel_c,
+                                pending_approvals: &pending_c,
+                                allowed_write_paths: allowed_write.as_deref(),
+                            };
+                            let id_inner = id_c.clone();
+                            let ws_inner = ws_c.clone();
+                            let rules_inner = rules_c.clone();
+                            let allowed_write_inner = allowed_write.clone();
+                            let outcome = tool_lifecycle::run_tool_lifecycle(
+                                inv,
+                                Ok(()),
+                                None,
+                                None,
+                                move |effective_args| async move {
+                                    let role = effective_args
+                                        .get("role")
+                                        .and_then(|v| v.as_str())
+                                        .ok_or_else(|| "missing arg role".to_string())?
+                                        .to_string();
+                                    let task = effective_args
+                                        .get("task")
+                                        .and_then(|v| v.as_str())
+                                        .ok_or_else(|| "missing arg task".to_string())?
+                                        .to_string();
+                                    let ro = ro_parent
+                                        || effective_args
+                                            .get("readOnly")
+                                            .and_then(|v| v.as_bool())
+                                            .unwrap_or(false);
+                                    let model = effective_args
+                                        .get("model")
+                                        .and_then(|v| v.as_str())
+                                        .map(|s| s.to_string());
+                                    let max_iterations = effective_args
+                                        .get("maxIterations")
+                                        .and_then(|v| v.as_u64())
+                                        .unwrap_or(15) as u32;
+                                    if let Some(ref callback) = cb_c {
+                                        if let Ok(mut cb) = callback.lock() {
+                                            cb(
+                                                &id_inner,
+                                                &role,
+                                                &task,
+                                                crate::agent::runtime_lifecycle::DelegatedAgentEvent::Started,
+                                            );
+                                        }
+                                    }
+                                    let activity_cb = cb_c.as_ref().map(|callback| {
+                                        let pid = id_inner.clone();
+                                        let r = role.clone();
+                                        let t = task.clone();
+                                        let callback = Arc::clone(callback);
+                                        Box::new(move |activity: String| {
+                                            if let Ok(mut cb) = callback.lock() {
+                                                cb(
+                                                    &pid,
+                                                    &r,
+                                                    &t,
+                                                    crate::agent::runtime_lifecycle::DelegatedAgentEvent::Activity(activity),
+                                                );
+                                            }
+                                        }) as Box<dyn FnMut(String) + Send>
+                                    });
+                                    let lifecycle =
+                                        crate::agent::runtime_lifecycle::RuntimeLifecycle::for_subagent(
+                                            abort_c.map(|flag| {
+                                                crate::cancel::CancelHandle::from_legacy(Some(flag))
+                                            }),
+                                        );
+                                    let result = subagents::run_subagent_with_activity(
+                                        &ws_inner,
+                                        &ep_c,
+                                        subagents::SubagentRequest {
+                                            role: role.clone(),
+                                            task: task.clone(),
+                                            read_only: ro,
+                                            permission_profile: perm_prof,
+                                            max_iterations,
+                                            model,
+                                            depth,
+                                            session_policy_rules: rules_inner,
+                                            allowed_tools,
+                                            allowed_write_paths: allowed_write_inner,
+                                            ssh_target: ssh_t,
+                                            budget: rem_budget,
+                                            correlation: Some(subagents::SubagentCorrelation {
+                                                run_id: format!("sub-{id_inner}"),
+                                                parent_run_id,
+                                                parent_tool_call_id: Some(id_inner.clone()),
+                                                root_task_id: None,
+                                                depth: depth + 1,
+                                            }),
+                                        },
+                                        ro_parent,
+                                        auto_app,
+                                        lifecycle,
+                                        activity_cb,
+                                    )
+                                    .await;
+                                    if let Ok(ref o) = result {
+                                        if let Some(ref u) = o.usage {
+                                            if let Ok(mut guard) = usages_c.lock() {
+                                                guard.push(u.clone());
+                                            }
+                                        }
+                                    }
+                                    if let Some(ref callback) = cb_c {
+                                        let status = match &result {
+                                            Ok(o) if o.state == subagents::SubagentRunState::Completed => {
+                                                crate::agent::runtime_lifecycle::TerminalStatus::Completed
+                                            }
+                                            Ok(o) if o.state == subagents::SubagentRunState::Cancelled => {
+                                                crate::agent::runtime_lifecycle::TerminalStatus::Cancelled
+                                            }
+                                            _ => crate::agent::runtime_lifecycle::TerminalStatus::Failed,
+                                        };
+                                        if let Ok(mut cb) = callback.lock() {
+                                            cb(
+                                                &id_inner,
+                                                &role,
+                                                &task,
+                                                crate::agent::runtime_lifecycle::DelegatedAgentEvent::Finished(status),
+                                            );
+                                        }
+                                    }
+                                    result.map(|o| o.format_for_parent())
+                                },
+                            )
+                            .await;
+                            (idx, outcome.into_batch_pair())
+                        })
+                    });
+                    for (idx, pair) in futures_util::future::join_all(futs).await {
+                        out[idx] = Some(pair);
+                    }
+                }
+                if let Some(cb_arc) = shared_cb {
+                    if let Ok(mutex) = Arc::try_unwrap(cb_arc) {
+                        if let Ok(cb) = mutex.into_inner() {
+                            hooks.on_delegated_agent = Some(cb);
+                        }
+                    }
+                }
+                if let Ok(mut guard) = shared_usages.lock() {
+                    ctx.pending_child_budget_usages.extend(guard.drain(..));
+                }
+                if aborted {
+                    break;
+                }
+                i = run_end;
+                continue;
+            }
+        }
+
         if is_disk_observing_tool(name) {
             if let (Some(sid), Some(cp_id)) = (
                 ctx.session_id.as_deref(),
@@ -2598,6 +3659,21 @@ async fn execute_tool_batch(
     (finalized, aborted)
 }
 
+fn canonical_rel_key(workspace: &Path, rel: &str) -> String {
+    if let Ok(resolved) = tools::resolve_in_workspace(workspace, rel) {
+        if let Ok(canon_ws) = workspace.canonicalize() {
+            if let Ok(stripped) = resolved.strip_prefix(&canon_ws) {
+                return stripped.to_string_lossy().replace('\\', "/");
+            }
+        }
+        if let Ok(stripped) = resolved.strip_prefix(workspace) {
+            return stripped.to_string_lossy().replace('\\', "/");
+        }
+    }
+    let trimmed = rel.trim().replace('\\', "/");
+    trimmed.strip_prefix("./").unwrap_or(&trimmed).to_string()
+}
+
 fn file_mtime_for_rel(workspace: &Path, rel: &str) -> Option<SystemTime> {
     tools::resolve_in_workspace(workspace, rel)
         .ok()
@@ -2607,14 +3683,32 @@ fn file_mtime_for_rel(workspace: &Path, rel: &str) -> Option<SystemTime> {
 
 fn record_file_read(ctx: &mut AgentRuntimeContext, args: &Value) {
     if let Some(rel) = args.get("path").and_then(|v| v.as_str()) {
+        let key = canonical_rel_key(&ctx.workspace, rel);
         let mtime = file_mtime_for_rel(&ctx.workspace, rel);
-        ctx.files_read.insert(rel.to_string(), mtime);
+        ctx.files_read.insert(key, mtime);
     }
     if let Some(paths) = args.get("paths").and_then(|v| v.as_array()) {
         for item in paths {
             if let Some(rel) = item.as_str().map(str::trim).filter(|s| !s.is_empty()) {
+                let key = canonical_rel_key(&ctx.workspace, rel);
                 let mtime = file_mtime_for_rel(&ctx.workspace, rel);
-                ctx.files_read.insert(rel.to_string(), mtime);
+                ctx.files_read.insert(key, mtime);
+            }
+        }
+    }
+    if let Some(patch_str) = args.get("patch").and_then(|v| v.as_str()) {
+        if let Ok(parsed) = tool_preview::parse_unified_patch(patch_str) {
+            for fp in parsed {
+                let key = canonical_rel_key(&ctx.workspace, &fp.path);
+                match fp.op {
+                    tool_preview::PatchOp::Delete => {
+                        ctx.files_read.remove(&key);
+                    }
+                    _ => {
+                        let mtime = file_mtime_for_rel(&ctx.workspace, &fp.path);
+                        ctx.files_read.insert(key, mtime);
+                    }
+                }
             }
         }
     }
@@ -2645,22 +3739,65 @@ fn read_only_explore_cap_nudge(ctx: &AgentRuntimeContext, tool_name: &str) -> Op
     ))
 }
 
-fn read_before_edit_warning(ctx: &AgentRuntimeContext, rel: &str) -> Option<String> {
-    match ctx.files_read.get(rel) {
-        None => Some(format!(
-            "[warning: edited \"{rel}\" without calling read_file first in this session]\n"
-        )),
-        Some(prev_mtime) => {
-            let now_mtime = file_mtime_for_rel(&ctx.workspace, rel);
-            if prev_mtime.is_some() && now_mtime.is_some() && *prev_mtime != now_mtime {
-                Some(format!(
-                    "[warning: \"{rel}\" changed on disk since last read_file]\n"
-                ))
-            } else {
-                None
+/// Hard read-before-edit and stale-file guard for mutating file tools.
+/// Creating a brand-new file with `write_file` or `apply_patch` (`PatchOp::Add`) is allowed
+/// without a prior `read_file`; overwriting, editing, or deleting an existing file requires
+/// that the file was read in this session and has not changed on disk since.
+fn enforce_read_before_edit_guard(
+    ctx: &AgentRuntimeContext,
+    name: &str,
+    args: &Value,
+) -> Result<(), String> {
+    let check_existing = |rel: &str| -> Result<(), String> {
+        let resolved = match tools::resolve_in_workspace(&ctx.workspace, rel) {
+            Ok(p) => p,
+            Err(_) => return Ok(()), // path validation runs in tool execution
+        };
+        if !resolved.exists() {
+            // New files are allowed; for edits the tool emits its canonical missing-file error.
+            return Ok(());
+        }
+        let key = canonical_rel_key(&ctx.workspace, rel);
+        match ctx.files_read.get(&key) {
+            None => Err(format!(
+                "Refused to modify existing file \"{key}\" before reading it: call read_file first to inspect current contents."
+            )),
+            Some(prev_mtime) => {
+                let now_mtime = file_mtime_for_rel(&ctx.workspace, rel);
+                if prev_mtime.is_some() && now_mtime.is_some() && *prev_mtime != now_mtime {
+                    Err(format!(
+                        "Refused to modify \"{key}\": file changed on disk since last read_file. Call read_file again before editing."
+                    ))
+                } else {
+                    Ok(())
+                }
             }
         }
+    };
+
+    match name {
+        "edit_file" | "apply_hunks" | "delete_file" => {
+            if let Some(rel) = args.get("path").and_then(|v| v.as_str()) {
+                check_existing(rel)?;
+            }
+        }
+        "write_file" | "create_file" => {
+            if let Some(rel) = args.get("path").and_then(|v| v.as_str()) {
+                check_existing(rel)?;
+            }
+        }
+        "apply_patch" => {
+            if let Some(patch_str) = args.get("patch").and_then(|v| v.as_str()) {
+                if let Ok(parsed) = tool_preview::parse_unified_patch(patch_str) {
+                    for fp in parsed {
+                        check_existing(&fp.path)?;
+                    }
+                }
+            }
+        }
+        _ => {}
     }
+    Ok(())
 }
 
 async fn execute_one_tool_lifecycle(
@@ -2723,6 +3860,7 @@ async fn execute_one_tool_lifecycle(
             |effective_args| async move {
                 lsp.execute_tool_with_cancel(name, &effective_args, cancel_for_lsp.as_ref())
                     .await
+                    .map_err(String::from)
             },
         )
         .await;
@@ -2755,7 +3893,10 @@ async fn execute_one_tool_lifecycle(
             .on_delegated_agent
             .take()
             .map(|callback| Arc::new(std::sync::Mutex::new(callback)));
-        return tool_lifecycle::run_tool_lifecycle(
+        let cb_for_restore = on_delegated_agent.clone();
+        let child_usage_slot = Arc::new(std::sync::Mutex::new(None::<budget::BudgetUsage>));
+        let child_usage_write = Arc::clone(&child_usage_slot);
+        let outcome = tool_lifecycle::run_tool_lifecycle(
             inv,
             runtime_auth,
             approve_cb,
@@ -2845,6 +3986,13 @@ async fn execute_one_tool_lifecycle(
                     activity_callback,
                 )
                 .await;
+                if let Ok(ref outcome) = result {
+                    if let Some(ref u) = outcome.usage {
+                        if let Ok(mut guard) = child_usage_write.lock() {
+                            *guard = Some(u.clone());
+                        }
+                    }
+                }
                 if let Some(callback) = &on_delegated_agent {
                     let status = match &result {
                         Ok(outcome) if outcome.state == subagents::SubagentRunState::Completed => {
@@ -2868,6 +4016,19 @@ async fn execute_one_tool_lifecycle(
             },
         )
         .await;
+        if let Some(cb_arc) = cb_for_restore {
+            if let Ok(mutex) = Arc::try_unwrap(cb_arc) {
+                if let Ok(cb) = mutex.into_inner() {
+                    hooks.on_delegated_agent = Some(cb);
+                }
+            }
+        }
+        if let Ok(mut guard) = child_usage_slot.lock() {
+            if let Some(u) = guard.take() {
+                ctx.pending_child_budget_usages.push(u);
+            }
+        }
+        return outcome;
     }
 
     if name == "todo_write" {
@@ -3006,6 +4167,50 @@ async fn execute_one_tool_lifecycle(
         .await;
     }
 
+    if name == "load_skill" {
+        let skill_name = args
+            .get("name")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .unwrap_or("")
+            .to_string();
+        let input_arg = args
+            .get("input")
+            .and_then(|v| v.as_str())
+            .map(str::to_string);
+        let ws = ctx.workspace.clone();
+        let resolved_skill = crate::skills::resolve_skill(&ws, &skill_name, false);
+        if let Some(sk) = resolved_skill {
+            let rendered = sk.render_body(input_arg.as_deref());
+            let outcome = tool_lifecycle::run_tool_lifecycle(
+                inv,
+                runtime_auth,
+                None,
+                None,
+                move |_| async move { Ok(format!("Loaded skill /{skill_name}:\n\n{rendered}\n")) },
+            )
+            .await;
+            if outcome.ok() {
+                if !sk.allowed_tools.is_empty() {
+                    ctx.allowed_tools = Some(sk.allowed_tools.clone());
+                }
+                if sk.is_read_only_mode() {
+                    ctx.read_only = true;
+                }
+            }
+            return outcome;
+        } else {
+            return tool_lifecycle::run_tool_lifecycle(
+                inv,
+                runtime_auth,
+                None,
+                None,
+                move |_| async move { Err(format!("skill not found: {skill_name}")) },
+            )
+            .await;
+        }
+    }
+
     if tools::is_builtin_tool(name) {
         if let Some(ssh_target) = ctx.ssh_target.clone() {
             // When mounted via sshfs, all file/search/edit/inventory/git tools operate
@@ -3032,12 +4237,10 @@ async fn execute_one_tool_lifecycle(
                 .await;
             }
         }
-        let warning = if matches!(name, "edit_file" | "apply_hunks") {
-            args.get("path")
-                .and_then(|v| v.as_str())
-                .and_then(|rel| read_before_edit_warning(ctx, rel))
+        let guard_auth = if runtime_auth.is_ok() {
+            enforce_read_before_edit_guard(ctx, name, args)
         } else {
-            None
+            runtime_auth
         };
         let workspace = ctx.workspace.clone();
         let auto_approve = ctx.auto_approve;
@@ -3045,11 +4248,11 @@ async fn execute_one_tool_lifecycle(
         let allowed_write_paths = ctx.allowed_write_paths.clone();
         let pending_edits = &mut ctx.pending_edits;
         let mcp = &ctx.mcp;
-        let outcome = tool_lifecycle::run_tool_lifecycle(
+        let mut outcome = tool_lifecycle::run_tool_lifecycle(
             inv,
-            runtime_auth,
+            guard_auth,
             approve_cb,
-            warning,
+            None,
             move |effective_args| async move {
                 tools::execute_inner_with_context(
                     &workspace,
@@ -3066,8 +4269,8 @@ async fn execute_one_tool_lifecycle(
             },
         )
         .await;
-        if outcome.ok()
-            && matches!(
+        if outcome.ok() {
+            if matches!(
                 name,
                 "read_file"
                     | "read_files"
@@ -3075,9 +4278,86 @@ async fn execute_one_tool_lifecycle(
                     | "create_file"
                     | "edit_file"
                     | "apply_hunks"
-            )
-        {
-            record_file_read(ctx, &outcome.effective_args);
+                    | "apply_patch"
+            ) {
+                record_file_read(ctx, &outcome.effective_args);
+                // Lazily surface any glob-scoped or subdirectory rules matching accessed paths.
+                let mut touched_for_rules = Vec::new();
+                if let Some(p) = outcome.effective_args.get("path").and_then(|v| v.as_str()) {
+                    touched_for_rules.push(p.to_string());
+                }
+                if let Some(arr) = outcome
+                    .effective_args
+                    .get("paths")
+                    .and_then(|v| v.as_array())
+                {
+                    for item in arr {
+                        if let Some(p) = item.as_str() {
+                            touched_for_rules.push(p.to_string());
+                        }
+                    }
+                }
+                let mut newly_matched = Vec::new();
+                for rel in touched_for_rules {
+                    for (rule_key, rule_body) in load_scoped_rules_for_path(&ctx.workspace, &rel) {
+                        if ctx.loaded_scoped_rules.insert(rule_key) {
+                            newly_matched.push(rule_body);
+                        }
+                    }
+                }
+                if !newly_matched.is_empty() {
+                    let block = format!(
+                        "\n[Scoped workspace rules]\n{}\n",
+                        newly_matched.join("\n\n")
+                    );
+                    outcome.output.push_str(&block);
+                    if let Ok(ref mut raw) = outcome.raw_result {
+                        raw.push_str(&block);
+                    }
+                }
+            } else if name == "delete_file" {
+                if let Some(rel) = outcome.effective_args.get("path").and_then(|v| v.as_str()) {
+                    let key = canonical_rel_key(&ctx.workspace, rel);
+                    ctx.files_read.remove(&key);
+                }
+            }
+            if matches!(
+                name,
+                "write_file" | "create_file" | "edit_file" | "apply_hunks" | "apply_patch"
+            ) {
+                let mut edited_paths = Vec::new();
+                if let Some(rel) = outcome.effective_args.get("path").and_then(|v| v.as_str()) {
+                    edited_paths.push(rel.to_string());
+                } else if name == "apply_patch" {
+                    if let Some(p) = outcome.effective_args.get("patch").and_then(|v| v.as_str()) {
+                        if let Ok(parsed) = tool_preview::parse_unified_patch(p) {
+                            for fp in parsed {
+                                if !matches!(fp.op, tool_preview::PatchOp::Delete) {
+                                    edited_paths.push(fp.path);
+                                }
+                            }
+                        }
+                    }
+                }
+                if let Some(diag_block) = ctx
+                    .lsp
+                    .post_edit_diagnostics(&edited_paths, hooks.cancel.as_ref())
+                    .await
+                {
+                    if !outcome.output.ends_with('\n') {
+                        outcome.output.push('\n');
+                    }
+                    outcome.output.push_str(&diag_block);
+                    outcome.output.push('\n');
+                    if let Ok(ref mut raw) = outcome.raw_result {
+                        if !raw.ends_with('\n') {
+                            raw.push('\n');
+                        }
+                        raw.push_str(&diag_block);
+                        raw.push('\n');
+                    }
+                }
+            }
         }
         return outcome;
     }
@@ -3098,7 +4378,11 @@ async fn execute_one_tool_lifecycle(
             mcp_auth,
             approve_cb,
             None,
-            move |effective_args| async move { mcp.call_tool(name, &effective_args).await },
+            move |effective_args| async move {
+                mcp.call_tool(name, &effective_args)
+                    .await
+                    .map_err(String::from)
+            },
         )
         .await;
     }
@@ -3242,19 +4526,39 @@ mod tests {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let handle = tokio::spawn(async move {
-            for body in responses {
+            let replies = std::sync::Arc::new(std::sync::Mutex::new(
+                std::collections::VecDeque::from(responses),
+            ));
+            loop {
                 let Ok((stream, _)) = listener.accept().await else {
                     break;
                 };
                 let io = TokioIo::new(stream);
-                let body_cell = std::sync::Arc::new(std::sync::Mutex::new(Some(body)));
+                let replies_svc = std::sync::Arc::clone(&replies);
                 let svc = service_fn(move |req: Request<hyper::body::Incoming>| {
-                    let body_cell = std::sync::Arc::clone(&body_cell);
+                    let replies = std::sync::Arc::clone(&replies_svc);
                     async move {
+                        let path = req.uri().path().to_string();
                         // Drain the full request body before replying so Windows sockets
                         // do not send TCP RST on close with unread kernel buffer data.
                         let _ = req.collect().await;
-                        let payload = body_cell.lock().unwrap().take().unwrap_or_default();
+                        if path.contains("/models") {
+                            let payload =
+                                r#"{"data":[{"id":"mock-model","max_model_len":16384}]}"#;
+                            return Ok::<_, std::convert::Infallible>(
+                                Response::builder()
+                                    .status(StatusCode::OK)
+                                    .header("Content-Type", "application/json")
+                                    .header("Connection", "close")
+                                    .body(Full::new(Bytes::from(payload)))
+                                    .unwrap(),
+                            );
+                        }
+                        let payload = replies
+                            .lock()
+                            .unwrap()
+                            .pop_front()
+                            .unwrap_or_default();
                         Ok::<_, std::convert::Infallible>(
                             Response::builder()
                                 .status(StatusCode::OK)
@@ -3269,6 +4573,9 @@ mod tests {
                     .keep_alive(false)
                     .serve_connection(io, svc)
                     .await;
+                if replies.lock().unwrap().is_empty() {
+                    break;
+                }
             }
         });
         (format!("http://{addr}/v1"), handle)
@@ -3595,6 +4902,7 @@ mod tests {
         assert_eq!(reply_a, "fixed");
 
         // Part B: broken edit -> verify fails -> model claims done without fixing -> must return Err, never success.
+        let _ = std::fs::remove_file(ws.join("state.txt"));
         let (url_b, srv_b) = spawn_mock_openai_sse_server(vec![
             sse_tool_calls_reply(&[(
                 "w3",
@@ -3752,8 +5060,6 @@ while True:
         std::fs::create_dir_all(&ws).unwrap();
 
         let (url, srv) = spawn_mock_openai_sse_server(vec![
-            // Reserved for proactive compaction if tool-schema overhead triggers a summarize call.
-            sse_text_reply("compaction summary"),
             sse_text_reply_with_reason("partial output", "length"),
             sse_text_reply_with_reason("blocked output", "content_filter"),
             sse_text_reply_with_reason("complete output", "end_turn"),
@@ -3948,7 +5254,7 @@ while True:
         let legacy_log = concat!(
             "{\"v\":1,\"kind\":\"header\",\"id\":\"sess-legacy\",\"createdAt\":1,\"workspace\":\"/ws\"}\n",
             "{\"v\":1,\"kind\":\"messages\",\"seq\":1,\"at\":2,\"messages\":[{\"role\":\"user\",\"content\":\"old\"}]}\n",
-            "{\"v\":1,\"kind\":\"checkpoint\",\"seq\":2,\"at\":3,\"upTo\":1,\"label\":\"m1\",\"summary\":\"prior work done\"}\n",
+            "{\"v\":1,\"kind\":\"checkpoint\",\"seq\":2,\"at\":3,\"upTo\":1,\"label\":\"compaction\",\"summary\":\"prior work done\"}\n",
             "{\"v\":1,\"kind\":\"messages\",\"seq\":3,\"at\":4,\"messages\":[{\"role\":\"user\",\"content\":\"scan\"},{\"role\":\"system\",\"content\":\"Loop guard triggered\"}]}\n",
         );
         std::fs::write(sess_dir.join("sess-legacy.jsonl"), legacy_log).unwrap();
@@ -3979,7 +5285,8 @@ while True:
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let srv = tokio::spawn(async move {
-            for _ in 0..2 {
+            let mut chat_turns = 0u8;
+            while chat_turns < 2 {
                 let (mut sock, _) = match listener.accept().await {
                     Ok(v) => v,
                     Err(_) => break,
@@ -3988,6 +5295,7 @@ while True:
                 let mut tmp = [0u8; 4096];
                 let mut content_len = 0usize;
                 let mut header_end = None;
+                let mut is_models_probe = false;
                 loop {
                     let n = sock.read(&mut tmp).await.unwrap_or(0);
                     if n == 0 {
@@ -3998,6 +5306,11 @@ while True:
                         if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
                             header_end = Some(pos + 4);
                             let headers = String::from_utf8_lossy(&buf[..pos]);
+                            if headers.starts_with("GET /v1/models")
+                                || headers.starts_with("GET /models")
+                            {
+                                is_models_probe = true;
+                            }
                             for line in headers.lines() {
                                 if let Some((k, v)) = line.split_once(':') {
                                     if k.eq_ignore_ascii_case("content-length") {
@@ -4013,6 +5326,17 @@ while True:
                         }
                     }
                 }
+                if is_models_probe {
+                    let body = r#"{"data":[{"id":"mock-model","max_model_len":16384}]}"#;
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                    continue;
+                }
+                chat_turns += 1;
                 let body_bytes = header_end.map(|he| &buf[he..]).unwrap_or(&[]);
                 let parsed: Value = serde_json::from_slice(body_bytes).unwrap_or(json!({}));
                 let has_misplaced_system = parsed
@@ -4168,100 +5492,67 @@ while True:
 
         let srv = tokio::spawn(async move {
             for reply_sse in replies {
-                let (mut sock, _) = match listener.accept().await {
-                    Ok(v) => v,
-                    Err(_) => break,
-                };
-                let mut buf = Vec::new();
-                let mut tmp = [0u8; 4096];
-                let mut content_len = 0usize;
-                let mut header_end = None;
-                let mut is_models_probe = false;
                 loop {
-                    let n = sock.read(&mut tmp).await.unwrap_or(0);
-                    if n == 0 {
-                        break;
-                    }
-                    buf.extend_from_slice(&tmp[..n]);
-                    if header_end.is_none() {
-                        if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
-                            header_end = Some(pos + 4);
-                            let headers = String::from_utf8_lossy(&buf[..pos]);
-                            if headers.starts_with("GET /v1/models") {
-                                is_models_probe = true;
-                            }
-                            for line in headers.lines() {
-                                if let Some((k, v)) = line.split_once(':') {
-                                    if k.eq_ignore_ascii_case("content-length") {
-                                        content_len = v.trim().parse().unwrap_or(0);
-                                    }
-                                }
-                            }
-                        }
-                    }
-                    if let Some(he) = header_end {
-                        if buf.len() >= he + content_len {
-                            break;
-                        }
-                    }
-                }
-                if is_models_probe {
-                    let body = r#"{"data":[{"id":"mock-model","max_model_len":16384}]}"#;
-                    let resp = format!(
-                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
-                        body.len(),
-                        body
-                    );
-                    let _ = sock.write_all(resp.as_bytes()).await;
-                    let (mut sock2, _) = listener.accept().await.unwrap();
-                    let mut buf2 = Vec::new();
-                    let mut cl2 = 0usize;
-                    let mut he2 = None;
+                    let (mut sock, _) = match listener.accept().await {
+                        Ok(v) => v,
+                        Err(_) => return,
+                    };
+                    let mut buf = Vec::new();
+                    let mut tmp = [0u8; 4096];
+                    let mut content_len = 0usize;
+                    let mut header_end = None;
+                    let mut is_models_probe = false;
                     loop {
-                        let n = sock2.read(&mut tmp).await.unwrap_or(0);
+                        let n = sock.read(&mut tmp).await.unwrap_or(0);
                         if n == 0 {
                             break;
                         }
-                        buf2.extend_from_slice(&tmp[..n]);
-                        if he2.is_none() {
-                            if let Some(pos) = buf2.windows(4).position(|w| w == b"\r\n\r\n") {
-                                he2 = Some(pos + 4);
-                                let headers = String::from_utf8_lossy(&buf2[..pos]);
+                        buf.extend_from_slice(&tmp[..n]);
+                        if header_end.is_none() {
+                            if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                                header_end = Some(pos + 4);
+                                let headers = String::from_utf8_lossy(&buf[..pos]);
+                                if headers.starts_with("GET /v1/models")
+                                    || headers.starts_with("GET /models")
+                                {
+                                    is_models_probe = true;
+                                }
                                 for line in headers.lines() {
                                     if let Some((k, v)) = line.split_once(':') {
                                         if k.eq_ignore_ascii_case("content-length") {
-                                            cl2 = v.trim().parse().unwrap_or(0);
+                                            content_len = v.trim().parse().unwrap_or(0);
                                         }
                                     }
                                 }
                             }
                         }
-                        if let Some(he) = he2 {
-                            if buf2.len() >= he + cl2 {
+                        if let Some(he) = header_end {
+                            if buf.len() >= he + content_len {
                                 break;
                             }
                         }
                     }
+                    if is_models_probe {
+                        let body = r#"{"data":[{"id":"mock-model","max_model_len":16384}]}"#;
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                            body.len(),
+                            body
+                        );
+                        let _ = sock.write_all(resp.as_bytes()).await;
+                        continue;
+                    }
                     let parsed: Value =
-                        serde_json::from_slice(&buf2[he2.unwrap()..]).unwrap_or(json!({}));
+                        serde_json::from_slice(&buf[header_end.unwrap()..]).unwrap_or(json!({}));
                     cap_clone.lock().unwrap().push(parsed);
-                    let resp2 = format!(
+                    let resp = format!(
                         "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
                         reply_sse.len(),
                         reply_sse
                     );
-                    let _ = sock2.write_all(resp2.as_bytes()).await;
-                    continue;
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                    break;
                 }
-                let parsed: Value =
-                    serde_json::from_slice(&buf[header_end.unwrap()..]).unwrap_or(json!({}));
-                cap_clone.lock().unwrap().push(parsed);
-                let resp = format!(
-                    "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
-                    reply_sse.len(),
-                    reply_sse
-                );
-                let _ = sock.write_all(resp.as_bytes()).await;
             }
         });
 
@@ -4610,17 +5901,16 @@ while True:
         record_file_read(&mut ctx, &json!({"paths": ["a.rs", "b.rs"]}));
         assert!(ctx.files_read.contains_key("a.rs"));
         assert!(ctx.files_read.contains_key("b.rs"));
-        assert!(read_before_edit_warning(&ctx, "a.rs").is_none());
+        assert!(
+            enforce_read_before_edit_guard(&ctx, "edit_file", &json!({"path": "a.rs"})).is_ok()
+        );
         ctx.shutdown().await;
         let _ = std::fs::remove_dir_all(&ws);
     }
 
     #[tokio::test]
     async fn switch_model_repairs_dangling_tool_calls_and_resets_calibration() {
-        let ws = std::env::temp_dir().join(format!(
-            "champ-switch-repair-{}",
-            std::process::id()
-        ));
+        let ws = std::env::temp_dir().join(format!("champ-switch-repair-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&ws);
         std::fs::create_dir_all(&ws).unwrap();
 
@@ -4628,7 +5918,8 @@ while True:
             AgentRuntimeContext::new(&ws, mock_endpoint("http://127.0.0.1:1".into()), false, true)
                 .await;
         ctx.token_calibration.chars_per_token = 1.25;
-        ctx.messages.push(json!({"role": "user", "content": "read file"}));
+        ctx.messages
+            .push(json!({"role": "user", "content": "read file"}));
         ctx.messages.push(json!({
             "role": "assistant",
             "content": Value::Null,
@@ -4657,6 +5948,200 @@ while True:
         );
 
         ctx.shutdown().await;
+        let _ = std::fs::remove_dir_all(&ws);
+    }
+
+    #[tokio::test]
+    async fn expand_at_mentions_reads_ranged_file_and_enforces_policy_deny() {
+        let ws = std::env::temp_dir().join(format!("champ-at-mentions-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&ws);
+        std::fs::create_dir_all(ws.join("src")).unwrap();
+        std::fs::create_dir_all(ws.join(".champ")).unwrap();
+        std::fs::write(ws.join("src/demo.rs"), "line1\nline2\nline3\nline4\n").unwrap();
+        std::fs::write(ws.join("secret.env"), "TOKEN=topsecret\n").unwrap();
+        std::fs::write(
+            ws.join(".champ/policy.json"),
+            r#"{"rules":[{"kind":"path","target":"*.env","decision":"DENY"}]}"#,
+        )
+        .unwrap();
+
+        let mut ctx =
+            AgentRuntimeContext::new(&ws, mock_endpoint("http://127.0.0.1:1".into()), false, true)
+                .await;
+        let expanded = expand_at_mentions(
+            &mut ctx,
+            "Inspect @src/demo.rs:2-3 and @secret.env and ignore user@example.com",
+        )
+        .await;
+        assert!(expanded.contains("<context mention=\"@src/demo.rs:2-3\">"));
+        assert!(expanded.contains("2: line2"));
+        assert!(expanded.contains("3: line3"));
+        assert!(!expanded.contains("1: line1"));
+        assert!(expanded.contains("Blocked by workspace policy"));
+        assert!(!expanded.contains("topsecret"));
+        assert!(ctx.files_read.contains_key("src/demo.rs"));
+
+        ctx.shutdown().await;
+        let _ = std::fs::remove_dir_all(&ws);
+    }
+
+    #[test]
+    fn scoped_glob_and_subdirectory_rules_load_lazily_for_matching_paths() {
+        let ws = std::env::temp_dir().join(format!("champ-scoped-rules-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&ws);
+        std::fs::create_dir_all(ws.join(".champ/rules")).unwrap();
+        std::fs::create_dir_all(ws.join("packages/api/src")).unwrap();
+        std::fs::write(
+            ws.join(".champ/rules/rust-only.md"),
+            "---\nglobs: [\"**/*.rs\"]\n---\nAlways return Result instead of panicking.\n",
+        )
+        .unwrap();
+        std::fs::write(
+            ws.join("packages/api/AGENTS.md"),
+            "All API handlers must validate payloads.\n",
+        )
+        .unwrap();
+
+        // Glob-scoped rule is NOT eagerly dumped into global system prompt.
+        let sys = build_system_prompt(&ws, Some("BASE"));
+        assert!(!sys.contains("Always return Result"));
+
+        // Matching path triggers both glob rule and nested subdirectory AGENTS.md.
+        let matched = load_scoped_rules_for_path(&ws, "packages/api/src/handler.rs");
+        assert_eq!(matched.len(), 2);
+        assert!(matched
+            .iter()
+            .any(|(_, b)| b.contains("Always return Result")));
+        assert!(matched.iter().any(|(_, b)| b.contains("All API handlers")));
+
+        // Non-matching path skips rust-only rule.
+        let ts_matched = load_scoped_rules_for_path(&ws, "README.md");
+        assert!(ts_matched.is_empty());
+
+        let _ = std::fs::remove_dir_all(&ws);
+    }
+
+    #[tokio::test]
+    async fn enforce_read_before_edit_guard_blocks_unread_and_stale_existing_files() {
+        let ws = std::env::temp_dir().join(format!("champ-edit-guard-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&ws);
+        std::fs::create_dir_all(&ws).unwrap();
+        std::fs::write(ws.join("existing.txt"), "v1\n").unwrap();
+
+        let mut ctx =
+            AgentRuntimeContext::new(&ws, mock_endpoint("http://127.0.0.1:1".into()), false, true)
+                .await;
+        // Brand-new file allowed with write_file
+        assert!(enforce_read_before_edit_guard(
+            &ctx,
+            "write_file",
+            &json!({"path": "brand_new.txt", "content": "hi"})
+        )
+        .is_ok());
+
+        // Existing unread file rejected for edit_file & overwrite write_file
+        assert!(enforce_read_before_edit_guard(
+            &ctx,
+            "edit_file",
+            &json!({"path": "./existing.txt", "old_string": "v1", "new_string": "v2"})
+        )
+        .is_err());
+
+        // After reading via canonicalized key, edit is allowed regardless of "./" prefix
+        record_file_read(&mut ctx, &json!({"path": "existing.txt"}));
+        assert!(enforce_read_before_edit_guard(
+            &ctx,
+            "edit_file",
+            &json!({"path": "./existing.txt", "old_string": "v1", "new_string": "v2"})
+        )
+        .is_ok());
+
+        ctx.shutdown().await;
+        let _ = std::fs::remove_dir_all(&ws);
+    }
+
+    #[tokio::test]
+    async fn budget_tracker_enforces_tool_call_limit_and_mid_turn_steering_injects_message() {
+        let ws = std::env::temp_dir().join(format!("champ-budget-steer-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&ws);
+        std::fs::create_dir_all(&ws).unwrap();
+        std::fs::write(ws.join("a.txt"), "hello\n").unwrap();
+
+        // 1. Mid-turn steering injects queued user message after tool batch.
+        let (url_s, srv_s) = spawn_mock_openai_sse_server(vec![
+            sse_tool_calls_reply(&[("r1", "read_file", r#"{"path":"a.txt"}"#)]),
+            sse_text_reply("steered done"),
+        ])
+        .await;
+        let mut ctx_s = AgentRuntimeContext::new(&ws, mock_endpoint(url_s), false, true).await;
+        let steer_once = Arc::new(std::sync::Mutex::new(Some(vec![
+            "Focus only on error handling".to_string(),
+        ])));
+        let steer_clone = Arc::clone(&steer_once);
+        let mut hooks_s = TurnHooks {
+            take_steering_messages: Some(Box::new(move || {
+                steer_clone
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .take()
+                    .unwrap_or_default()
+            })),
+            ..TurnHooks::default()
+        };
+        let (reply_s, status_s) = run_loop_with_ctx(
+            &mut ctx_s,
+            "inspect a.txt",
+            None,
+            4,
+            true,
+            &mut hooks_s,
+            &mut None,
+            Some(false),
+        )
+        .await
+        .expect("steered turn should succeed");
+        assert_eq!(status_s, "success");
+        assert_eq!(reply_s, "steered done");
+        assert!(
+            ctx_s.messages.iter().any(|m| {
+                m.get("role").and_then(|v| v.as_str()) == Some("user")
+                    && m.get("content")
+                        .and_then(|v| v.as_str())
+                        .is_some_and(|c| c.contains("Focus only on error handling"))
+            }),
+            "expected mid-turn steering message in conversation history"
+        );
+        ctx_s.shutdown().await;
+        let _ = srv_s.await;
+
+        // 2. BudgetTracker enforces max_tool_calls and returns budget_exhausted.
+        let (url_b, srv_b) = spawn_mock_openai_sse_server(vec![sse_tool_calls_reply(&[(
+            "r2",
+            "read_file",
+            r#"{"path":"a.txt"}"#,
+        )])])
+        .await;
+        let mut ctx_b = AgentRuntimeContext::new(&ws, mock_endpoint(url_b), false, true).await;
+        ctx_b.run_budget = Some(budget::RunBudget {
+            max_tool_calls: Some(1),
+            ..budget::RunBudget::default()
+        });
+        let mut hooks_b = TurnHooks::default();
+        let (_reply_b, status_b) = run_loop_with_ctx(
+            &mut ctx_b,
+            "read a.txt",
+            None,
+            4,
+            true,
+            &mut hooks_b,
+            &mut None,
+            Some(false),
+        )
+        .await
+        .expect("budget stop should return partial result cleanly");
+        assert_eq!(status_b, "budget_exhausted");
+        ctx_b.shutdown().await;
+        let _ = srv_b.await;
         let _ = std::fs::remove_dir_all(&ws);
     }
 }

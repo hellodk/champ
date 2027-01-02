@@ -73,7 +73,20 @@ async fn start_golden_llm() -> (std::net::SocketAddr, tokio::task::JoinHandle<()
                 let svc = service_fn(move |req: Request<hyper::body::Incoming>| {
                     let calls = Arc::clone(&calls);
                     async move {
+                        let path = req.uri().path().to_string();
                         let body_bytes = req.collect().await.unwrap().to_bytes();
+                        if path.contains("/models") {
+                            let payload = json!({
+                                "data": [{ "id": "llama3.2", "max_context_length": 8192 }]
+                            });
+                            return Ok::<_, std::convert::Infallible>(
+                                Response::builder()
+                                    .status(StatusCode::OK)
+                                    .header("Content-Type", "application/json")
+                                    .body(Full::new(Bytes::from(payload.to_string())))
+                                    .unwrap(),
+                            );
+                        }
                         let req_json: Value =
                             serde_json::from_slice(&body_bytes).unwrap_or_default();
                         let has_tool_result = req_json["messages"].as_array().is_some_and(|msgs| {
