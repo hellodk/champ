@@ -939,13 +939,19 @@ pub fn run_tui_sync(workspace: &Path, flags: &Flags) -> i32 {
         {
             Ok(()) => {}
             Err(e) => {
-                eprintln!("champ: failed to import session: {e}");
+                eprintln!(
+                    "champ: failed to import session ({})",
+                    session_load_failure_reason(&e)
+                );
                 return 1;
             }
         }
     } else if let Some(id) = flags.session.as_deref() {
         if let Err(e) = ctx.load_session(id) {
-            eprintln!("champ: failed to load session '{id}': {e}");
+            eprintln!(
+                "champ: failed to load requested session ({})",
+                session_load_failure_reason(&e)
+            );
             return 1;
         }
     } else {
@@ -1768,13 +1774,16 @@ pub fn run_repl_sync(workspace: &Path, flags: &Flags) -> i32 {
             Path::new(import_path),
             flags.session.as_deref(),
         )
-        .and_then(|sid| ctx.load_session(&sid).map(|n| (sid, n)))
+        .and_then(|sid| ctx.load_session(&sid))
         {
-            Ok((sid, n)) => {
-                println!("Imported session '{sid}' ({n} message(s) in context).");
+            Ok(n) => {
+                println!("Imported requested session ({n} message(s) in context).");
             }
             Err(e) => {
-                eprintln!("champ: failed to import session: {e}");
+                eprintln!(
+                    "champ: failed to import session ({})",
+                    session_load_failure_reason(&e)
+                );
                 return 1;
             }
         }
@@ -1782,11 +1791,14 @@ pub fn run_repl_sync(workspace: &Path, flags: &Flags) -> i32 {
         match ctx.load_session(id) {
             Ok(n) => {
                 if n > 0 {
-                    println!("Resumed session '{id}' ({n} message(s) in context).");
+                    println!("Resumed requested session ({n} message(s) in context).");
                 }
             }
             Err(e) => {
-                eprintln!("champ: failed to load session '{id}': {e}");
+                eprintln!(
+                    "champ: failed to load requested session ({})",
+                    session_load_failure_reason(&e)
+                );
                 return 1;
             }
         }
@@ -1971,6 +1983,23 @@ pub fn run_repl_sync(workspace: &Path, flags: &Flags) -> i32 {
     0
 }
 
+/// Map raw session-load error text onto a static user-safe reason so raw session
+/// identifiers or paths are never emitted to terminal or CI logs.
+fn session_load_failure_reason(err: &str) -> &'static str {
+    let lower = err.to_ascii_lowercase();
+    if lower.contains("invalid session") {
+        "invalid session identifier"
+    } else if lower.contains("not found") || lower.contains("no such file") {
+        "session file not found"
+    } else if lower.contains("symlink") {
+        "refused symlinked session file"
+    } else if lower.contains("does not match") {
+        "session file path mismatch"
+    } else {
+        "failed to read session state"
+    }
+}
+
 #[cfg(test)]
 mod runtime_consolidation_tests {
     use super::*;
@@ -2038,5 +2067,20 @@ mod runtime_consolidation_tests {
         let (_tx2, rx2) = mpsc::channel::<bool>();
         abort.store(true, Ordering::SeqCst);
         assert!(!wait_for_tui_reply(&rx2, &abort, false));
+    }
+
+    #[test]
+    fn session_load_failure_reason_omits_raw_session_identifier() {
+        let reason = session_load_failure_reason("invalid session id: secret-sess-123");
+        assert_eq!(reason, "invalid session identifier");
+        assert!(!reason.contains("secret-sess-123"));
+        assert_eq!(
+            session_load_failure_reason("refusing symlinked session"),
+            "refused symlinked session file"
+        );
+        assert_eq!(
+            session_load_failure_reason("unexpected io failure"),
+            "failed to read session state"
+        );
     }
 }
