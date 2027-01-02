@@ -63,6 +63,20 @@ impl ModelCatalogue {
             schema_version: 1,
             models: vec![
                 ModelEntry {
+                    id: "claude-opus-4-20250514".into(),
+                    name: "Claude Opus 4".into(),
+                    provider: "anthropic".into(),
+                    context_window: 200_000,
+                    max_output_tokens: 32_000,
+                    supports_tools: true,
+                    supports_streaming: true,
+                    supports_vision: true,
+                    supports_reasoning: true,
+                    deprecated: false,
+                    cost_per_1m_input_usd: Some(15.0),
+                    cost_per_1m_output_usd: Some(75.0),
+                },
+                ModelEntry {
                     id: "claude-sonnet-4-20250514".into(),
                     name: "Claude Sonnet 4".into(),
                     provider: "anthropic".into(),
@@ -91,6 +105,20 @@ impl ModelCatalogue {
                     cost_per_1m_output_usd: Some(15.0),
                 },
                 ModelEntry {
+                    id: "gpt-5".into(),
+                    name: "GPT-5".into(),
+                    provider: "openai".into(),
+                    context_window: 400_000,
+                    max_output_tokens: 128_000,
+                    supports_tools: true,
+                    supports_streaming: true,
+                    supports_vision: true,
+                    supports_reasoning: true,
+                    deprecated: false,
+                    cost_per_1m_input_usd: Some(1.25),
+                    cost_per_1m_output_usd: Some(10.0),
+                },
+                ModelEntry {
                     id: "gpt-4.1".into(),
                     name: "GPT-4.1".into(),
                     provider: "openai".into(),
@@ -103,6 +131,34 @@ impl ModelCatalogue {
                     deprecated: false,
                     cost_per_1m_input_usd: Some(2.0),
                     cost_per_1m_output_usd: Some(8.0),
+                },
+                ModelEntry {
+                    id: "gpt-4o".into(),
+                    name: "GPT-4o".into(),
+                    provider: "openai".into(),
+                    context_window: 128_000,
+                    max_output_tokens: 16_384,
+                    supports_tools: true,
+                    supports_streaming: true,
+                    supports_vision: true,
+                    supports_reasoning: false,
+                    deprecated: false,
+                    cost_per_1m_input_usd: Some(2.5),
+                    cost_per_1m_output_usd: Some(10.0),
+                },
+                ModelEntry {
+                    id: "o4-mini".into(),
+                    name: "OpenAI o4-mini".into(),
+                    provider: "openai".into(),
+                    context_window: 200_000,
+                    max_output_tokens: 100_000,
+                    supports_tools: true,
+                    supports_streaming: true,
+                    supports_vision: true,
+                    supports_reasoning: true,
+                    deprecated: false,
+                    cost_per_1m_input_usd: Some(1.1),
+                    cost_per_1m_output_usd: Some(4.4),
                 },
                 ModelEntry {
                     id: "o3".into(),
@@ -198,13 +254,81 @@ impl ModelCatalogue {
         Ok(merged)
     }
 
-    /// Look up a model entry by provider kind and model ID (case-insensitive).
+    /// Look up a model entry by provider kind and model ID (case-insensitive exact or prefix match).
     pub fn find(&self, kind: ProviderKind, model_id: &str) -> Option<&ModelEntry> {
         let target_provider = kind.as_str();
         let target_id = model_id.trim().to_ascii_lowercase();
-        self.models.iter().find(|m| {
+        if target_id.is_empty() {
+            return None;
+        }
+        // Exact provider + ID match first.
+        if let Some(exact) = self.models.iter().find(|m| {
             m.provider.eq_ignore_ascii_case(target_provider)
                 && m.id.to_ascii_lowercase() == target_id
+        }) {
+            return Some(exact);
+        }
+        // Prefix match for dated snapshots (e.g., `claude-sonnet-4` <-> `claude-sonnet-4-20250514`, `gpt-5-mini`).
+        self.models.iter().find(|m| {
+            let mid = m.id.to_ascii_lowercase();
+            (m.provider.eq_ignore_ascii_case(target_provider)
+                || matches!(
+                    kind,
+                    ProviderKind::OpenAiCompatible
+                        | ProviderKind::Bedrock
+                        | ProviderKind::VertexAi
+                        | ProviderKind::AzureOpenAi
+                ))
+                && (target_id.starts_with(&mid) || mid.starts_with(&target_id))
+        })
+    }
+
+    /// Estimate USD cost for a turn's token usage, applying standard cache read/creation pricing.
+    pub fn estimate_cost_usd(
+        &self,
+        kind: ProviderKind,
+        model_id: &str,
+        prompt_tokens: u64,
+        completion_tokens: u64,
+        cache_read_tokens: u64,
+        cache_creation_tokens: u64,
+    ) -> Option<f64> {
+        let entry = self.find(kind, model_id)?;
+        let in_rate = entry.cost_per_1m_input_usd?;
+        let out_rate = entry.cost_per_1m_output_usd.unwrap_or(in_rate);
+        let uncached_input = if kind == ProviderKind::Anthropic {
+            prompt_tokens
+        } else {
+            prompt_tokens.saturating_sub(cache_read_tokens)
+        };
+        let cache_read_multiplier = match kind {
+            ProviderKind::Anthropic | ProviderKind::Bedrock => 0.10,
+            ProviderKind::Gemini | ProviderKind::VertexAi => 0.25,
+            _ => 0.50,
+        };
+        let cache_write_multiplier = match kind {
+            ProviderKind::Anthropic | ProviderKind::Bedrock => 1.25,
+            _ => 1.0,
+        };
+        let cost = (uncached_input as f64 / 1_000_000.0) * in_rate
+            + (cache_read_tokens as f64 / 1_000_000.0) * (in_rate * cache_read_multiplier)
+            + (cache_creation_tokens as f64 / 1_000_000.0) * (in_rate * cache_write_multiplier)
+            + (completion_tokens as f64 / 1_000_000.0) * out_rate;
+        Some(cost)
+    }
+
+    /// Process-wide catalogue initialized from the embedded baseline plus optional `~/.champ/models.json`.
+    pub fn global() -> &'static ModelCatalogue {
+        static CAT: std::sync::OnceLock<ModelCatalogue> = std::sync::OnceLock::new();
+        CAT.get_or_init(|| {
+            let mut cat = ModelCatalogue::embedded_baseline();
+            let path = crate::config_cmd::champ_home()
+                .join(".champ")
+                .join("models.json");
+            if let Ok(raw) = std::fs::read_to_string(&path) {
+                let _ = cat.merge_override_json(&raw);
+            }
+            cat
         })
     }
 }

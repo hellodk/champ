@@ -54,6 +54,7 @@ pub(crate) struct LoadedVectorIndex {
     pub(crate) embedding_model_id: Option<String>,
     pub(crate) chunks: Vec<VectorChunk>,
     pub(crate) norms: Vec<f32>,
+    pub(crate) simhashes: Vec<u64>,
 }
 
 type VectorIndexCacheKey = (PathBuf, u64, u128);
@@ -152,6 +153,7 @@ pub(crate) fn load_vector_index_with_meta(path: &Path) -> Result<LoadedVectorInd
     }
     let mut out = Vec::with_capacity(meta.chunks.len());
     let mut norms = Vec::with_capacity(meta.chunks.len());
+    let mut simhashes = Vec::with_capacity(meta.chunks.len());
     for (i, c) in meta.chunks.into_iter().enumerate() {
         let offset = emb_start + i * dim * 4;
         let bytes = &raw[offset..offset + dim * 4];
@@ -169,6 +171,7 @@ pub(crate) fn load_vector_index_with_meta(path: &Path) -> Result<LoadedVectorInd
             embedding.push(v);
         }
         norms.push(norm_sq.sqrt());
+        simhashes.push(compute_simhash64(&embedding));
         out.push(VectorChunk {
             file_path: c.file_path,
             chunk_text: c.chunk_text,
@@ -183,6 +186,7 @@ pub(crate) fn load_vector_index_with_meta(path: &Path) -> Result<LoadedVectorInd
         embedding_model_id: meta.embedding_model_id,
         chunks: out,
         norms,
+        simhashes,
     })
 }
 
@@ -759,11 +763,12 @@ where
                                         .enumerate()
                                         .filter(|(_, c)| allow_path(&c.file_path))
                                         .map(|(idx, c)| {
-                                            (
-                                                (q_sig ^ compute_simhash64(&c.embedding))
-                                                    .count_ones(),
-                                                idx,
-                                            )
+                                            let sig = loaded
+                                                .simhashes
+                                                .get(idx)
+                                                .copied()
+                                                .unwrap_or_else(|| compute_simhash64(&c.embedding));
+                                            ((q_sig ^ sig).count_ones(), idx)
                                         })
                                         .collect();
                                     let keep = (candidate_k * 16).max(512);
@@ -1436,6 +1441,72 @@ mod tests {
             created_at: "2026-01-01T00:00:00Z".into(),
         };
         assert!(detect_index_staleness(&dir, &manifest).is_none());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn loaded_vector_index_precomputes_simhashes_matching_direct_ranking() {
+        let dir = std::env::temp_dir().join(format!("champ-simhash-cache-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let idx_path = dir.join("test.idx");
+
+        let embeddings: Vec<Vec<f32>> = vec![
+            (0..64).map(|i| if i % 2 == 0 { 1.0 } else { -1.0 }).collect(),
+            (0..64).map(|i| if i < 32 { 1.0 } else { -1.0 }).collect(),
+            (0..64).map(|i| if i % 3 == 0 { -0.5 } else { 0.8 }).collect(),
+        ];
+        let chunks_meta: Vec<serde_json::Value> = (0..embeddings.len())
+            .map(|i| {
+                serde_json::json!({
+                    "k": format!("src/f{i}.rs::1-5::sym_{i}"),
+                    "filePath": format!("src/f{i}.rs"),
+                    "chunkText": format!("fn sym_{i}() {{}}"),
+                    "startLine": 1,
+                    "endLine": 5,
+                    "symbolName": format!("sym_{i}"),
+                    "chunkType": "function"
+                })
+            })
+            .collect();
+        let header = serde_json::json!({
+            "version": 1,
+            "count": embeddings.len(),
+            "dim": 64,
+            "embeddingModelId": "test-model",
+            "chunks": chunks_meta
+        });
+        let mut buf = serde_json::to_vec(&header).unwrap();
+        buf.push(b'\n');
+        for emb in &embeddings {
+            for &v in emb {
+                buf.extend_from_slice(&v.to_le_bytes());
+            }
+        }
+        fs::write(&idx_path, buf).unwrap();
+
+        let loaded = load_vector_index_with_meta(&idx_path).expect("load vector index");
+        assert_eq!(loaded.simhashes.len(), loaded.chunks.len());
+        let query: Vec<f32> = (0..64).map(|i| if i % 2 == 0 { 0.9 } else { -0.7 }).collect();
+        let q_sig = compute_simhash64(&query);
+
+        let mut cached_ranking: Vec<(u32, usize)> = loaded
+            .simhashes
+            .iter()
+            .enumerate()
+            .map(|(i, &sig)| ((q_sig ^ sig).count_ones(), i))
+            .collect();
+        let mut direct_ranking: Vec<(u32, usize)> = loaded
+            .chunks
+            .iter()
+            .enumerate()
+            .map(|(i, c)| ((q_sig ^ compute_simhash64(&c.embedding)).count_ones(), i))
+            .collect();
+        cached_ranking.sort();
+        direct_ranking.sort();
+        assert_eq!(cached_ranking, direct_ranking);
+        assert_eq!(cached_ranking[0].1, 0);
+
         let _ = fs::remove_dir_all(&dir);
     }
 }

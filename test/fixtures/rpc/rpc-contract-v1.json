@@ -18,7 +18,13 @@
     "list_mcp",
     "list_lsp",
     "load_session",
-    "hydrate_transcript"
+    "hydrate_transcript",
+    "get_capabilities",
+    "set_plan_mode",
+    "rewind",
+    "search_sessions",
+    "fork_session",
+    "steer"
   ],
   "sdk_notifications": [
     "message.delta",

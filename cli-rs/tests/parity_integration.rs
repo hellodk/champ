@@ -333,6 +333,7 @@ async fn mcp_client_connects_to_native_champ_mcp_serve_and_http_mock() {
         bearer_token: None,
         headers: HashMap::new(),
         allow_channel_events: false,
+        oauth: None,
     };
     let blocked_mgr = McpManager::connect_configs(vec![cfg.clone()]).await;
     assert!(!blocked_mgr.has_tool("mcp_mockhttp__ping"));

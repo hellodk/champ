@@ -134,7 +134,7 @@ fn parse_paren_tokens_after(haystack: &str, marker: &str) -> Option<usize> {
 }
 
 /// Detect provider-agnostic context-window overflow errors (llama.cpp, vLLM,
-/// Ollama, LM Studio, OpenAI, Anthropic) and extract token counts when present.
+/// Ollama, LM Studio, OpenAI, Anthropic, Gemini) and extract token counts when present.
 pub fn parse_context_overflow(err: &str) -> Option<ContextOverflowInfo> {
     let lower = err.to_ascii_lowercase();
     let is_overflow = lower.contains("exceed_context_size_error")
@@ -145,6 +145,9 @@ pub fn parse_context_overflow(err: &str) -> Option<ContextOverflowInfo> {
         || lower.contains("prompt is too long")
         || lower.contains("input is too long")
         || lower.contains("too many tokens")
+        || lower.contains("exceeds the maximum number of tokens")
+        || lower.contains("token count exceeds")
+        || (lower.contains("input token count") && lower.contains("exceed"))
         || (lower.contains("request too large") && lower.contains("token"));
     if !is_overflow {
         return None;
@@ -152,19 +155,121 @@ pub fn parse_context_overflow(err: &str) -> Option<ContextOverflowInfo> {
 
     let prompt_tokens = parse_json_usize_field(err, "n_prompt_tokens")
         .or_else(|| parse_paren_tokens_after(&lower, "request"))
+        .or_else(|| parse_paren_tokens_after(&lower, "input token count"))
+        .or_else(|| parse_number_after(&lower, "input token count of "))
         .or_else(|| parse_number_after(&lower, "resulted in "))
         .or_else(|| parse_number_after(&lower, "prompt is too long:"));
 
     let context_limit = parse_json_usize_field(err, "n_ctx")
         .or_else(|| parse_json_usize_field(err, "max_context_length"))
         .or_else(|| parse_paren_tokens_after(&lower, "available context size"))
+        .or_else(|| parse_paren_tokens_after(&lower, "maximum number of tokens allowed"))
+        .or_else(|| parse_paren_tokens_after(&lower, "maximum number of tokens"))
         .or_else(|| parse_number_after(&lower, "maximum context length is "))
+        .or_else(|| parse_number_after(&lower, "maximum of "))
         .or_else(|| parse_number_after(&lower, "tokens > "));
 
     Some(ContextOverflowInfo {
         prompt_tokens,
         context_limit,
     })
+}
+
+/// Stage-1 observation masking: before triggering lossy LLM summarization, replace old
+/// bulky `role: "tool"` outputs outside the protected recent tail with compact placeholders
+/// preserving tool metadata and any `.champ/tool-outputs/...` spill pointer.
+/// Returns `(masked_count, tokens_reclaimed)`.
+pub fn mask_old_tool_observations(
+    messages: &mut [Value],
+    target_tokens: usize,
+    chars_per_token: f64,
+    protect_tail: usize,
+) -> (usize, usize) {
+    const MASK_THRESHOLD_CHARS: usize = 600;
+    let before = estimate_messages_tokens_calibrated(messages, chars_per_token);
+    if before <= target_tokens {
+        return (0, 0);
+    }
+
+    // Build call_id -> compact tool hint map from assistant tool_calls.
+    let mut call_hints: std::collections::HashMap<String, String> =
+        std::collections::HashMap::new();
+    for msg in messages.iter() {
+        if let Some(tcs) = msg.get("tool_calls").and_then(|v| v.as_array()) {
+            for tc in tcs {
+                let id = tc.get("id").and_then(|v| v.as_str()).unwrap_or("");
+                if !id.is_empty() {
+                    if let Some(digest) = tool_call_digest(tc) {
+                        call_hints.insert(id.to_string(), digest);
+                    }
+                }
+            }
+        }
+    }
+
+    let protected_start = messages.len().saturating_sub(protect_tail);
+    let mut masked_count = 0usize;
+    let mut current = before;
+
+    for idx in 0..protected_start {
+        if current <= target_tokens {
+            break;
+        }
+        if messages[idx].get("role").and_then(|v| v.as_str()) != Some("tool") {
+            continue;
+        }
+        let Some(content) = messages[idx]
+            .get("content")
+            .and_then(|v| v.as_str())
+            .map(str::to_string)
+        else {
+            continue;
+        };
+        if content.starts_with("[Earlier tool output cleared") {
+            continue;
+        }
+        let char_len = content.chars().count();
+        if char_len <= MASK_THRESHOLD_CHARS {
+            continue;
+        }
+        let call_id = messages[idx]
+            .get("tool_call_id")
+            .and_then(|v| v.as_str())
+            .unwrap_or("");
+        let hint = call_hints
+            .get(call_id)
+            .cloned()
+            .unwrap_or_else(|| "tool".to_string());
+        let spill_footer = content
+            .rfind("\n[full output saved to ")
+            .map(|pos| &content[pos..])
+            .unwrap_or("");
+        let placeholder = format!(
+            "[Earlier tool output cleared ({char_len} chars) for {hint} — re-read if needed]{spill_footer}"
+        );
+        if placeholder.len() < content.len() {
+            if let Some(obj) = messages[idx].as_object_mut() {
+                obj.insert("content".to_string(), Value::String(placeholder));
+            }
+            masked_count += 1;
+            current = estimate_messages_tokens_calibrated(messages, chars_per_token);
+        }
+    }
+
+    (masked_count, before.saturating_sub(current))
+}
+
+/// Compute effective input token budget after reserving output token headroom.
+pub fn effective_input_budget(
+    context_window: usize,
+    max_output_tokens: usize,
+    ratio: f64,
+) -> usize {
+    let effective_ratio = ratio.clamp(0.25, 0.98);
+    // Cap output reserve at 40% of context_window so small local windows stay usable.
+    let reserved_output = max_output_tokens.min((context_window * 2) / 5);
+    let available = context_window.saturating_sub(reserved_output);
+    ((available as f64) * effective_ratio) as usize
 }
 
 /// Truncate the largest `tool` messages in-place so the transcript fits within
@@ -253,10 +358,27 @@ pub fn needs_compaction_with_overhead(
     ratio: f64,
     chars_per_token: f64,
 ) -> bool {
-    let effective_ratio = ratio.clamp(0.25, 0.98);
-    let budget = ((context_window as f64) * effective_ratio) as usize;
-    let total = estimate_messages_tokens_calibrated(messages, chars_per_token)
-        .saturating_add(tools_tokens);
+    needs_compaction_with_reserve(
+        messages,
+        tools_tokens,
+        context_window,
+        0,
+        ratio,
+        chars_per_token,
+    )
+}
+
+pub fn needs_compaction_with_reserve(
+    messages: &[Value],
+    tools_tokens: usize,
+    context_window: usize,
+    max_output_tokens: usize,
+    ratio: f64,
+    chars_per_token: f64,
+) -> bool {
+    let budget = effective_input_budget(context_window, max_output_tokens, ratio);
+    let total =
+        estimate_messages_tokens_calibrated(messages, chars_per_token).saturating_add(tools_tokens);
     if messages.len() <= MIN_KEEP_TAIL + 2 {
         return total > budget && messages.len() > 2;
     }
@@ -331,7 +453,14 @@ fn tool_call_digest(call: &Value) -> Option<String> {
         None => Value::Null,
     };
     let mut fields = Vec::new();
-    for key in ["path", "command", "action", "target", "old_string", "new_string"] {
+    for key in [
+        "path",
+        "command",
+        "action",
+        "target",
+        "old_string",
+        "new_string",
+    ] {
         if let Some(value) = args.get(key).and_then(Value::as_str) {
             let safe = crate::security::scrub_secrets_unbounded(value);
             let limit = if key == "path" { 512 } else { 120 };
@@ -348,7 +477,12 @@ fn tool_call_digest(call: &Value) -> Option<String> {
 
 pub fn build_summariser_prompt(dropped: &[Value], max_prompt_chars: usize) -> String {
     let header = format!(
-        "{SUMMARISER_MARKER} in 3 concise sentences, preserving key files, decisions, and pending tasks:\n\n"
+        "{SUMMARISER_MARKER} into a structured engineering handoff with concise bullet sections:\n\
+- **Objective**: user goal and current status\n\
+- **Files & Symbols**: inspected or modified file paths and key symbols\n\
+- **Decisions & Constraints**: architectural choices, invariants, and policies observed\n\
+- **Errors & Dead Ends**: active failures or approaches already ruled out\n\
+- **Next Steps**: exact pending actions to finish the task\n\n"
     );
     let mut lines = Vec::new();
     let mut used = header.len() + 64;
@@ -566,8 +700,8 @@ pub async fn compact_messages_calibrated(
     let mut dropped = prior_summaries;
     dropped.extend(messages[first_non_system..split].iter().cloned());
     let dropped_count = dropped.len();
-    let prompt_budget = ((ep.capabilities.context_window as f64 * 0.2) as usize * 4)
-        .clamp(256, MAX_PROMPT_CHARS);
+    let prompt_budget =
+        ((ep.capabilities.context_window as f64 * 0.2) as usize * 4).clamp(256, MAX_PROMPT_CHARS);
     let prompt = build_summariser_prompt(&dropped, prompt_budget);
 
     let summary = match llm::chat_stream(
@@ -982,5 +1116,48 @@ mod tests {
             compacted.ends_with(spill),
             "expected spill pointer preserved verbatim, got: {compacted}"
         );
+    }
+
+    #[test]
+    fn stage1_observation_masking_preserves_spill_pointers_and_recent_tail() {
+        let spill = "\n[full output saved to .champ/tool-outputs/read_file-1.log]";
+        let old_big = format!("{}{spill}", "line of code\n".repeat(120));
+        let recent_big = "recent tool output\n".repeat(120);
+        let mut msgs = vec![
+            json!({"role": "system", "content": "sys"}),
+            json!({"role": "user", "content": "inspect"}),
+            json!({
+                "role": "assistant",
+                "content": "",
+                "tool_calls": [{"id": "c1", "function": {"name": "read_file", "arguments": "{\"path\":\"src/lib.rs\"}"}}]
+            }),
+            json!({"role": "tool", "tool_call_id": "c1", "content": old_big}),
+            json!({"role": "assistant", "content": "noted"}),
+            json!({"role": "user", "content": "next"}),
+            json!({"role": "tool", "tool_call_id": "c2", "content": recent_big.clone()}),
+        ];
+        let (masked, reclaimed) = mask_old_tool_observations(&mut msgs, 900, 4.0, 3);
+        assert_eq!(masked, 1);
+        assert!(reclaimed > 200);
+        let masked_text = msgs[3]["content"].as_str().unwrap();
+        assert!(masked_text.starts_with("[Earlier tool output cleared"));
+        assert!(masked_text.contains("src/lib.rs"));
+        assert!(masked_text.ends_with(spill));
+        // Protected tail untouched
+        assert_eq!(msgs[6]["content"].as_str().unwrap(), recent_big);
+    }
+
+    #[test]
+    fn parse_context_overflow_handles_gemini_and_output_reserve() {
+        let info = parse_context_overflow(
+            "INVALID_ARGUMENT: The input token count (1050000) exceeds the maximum number of tokens allowed (1048576).",
+        )
+        .expect("should detect Gemini overflow");
+        assert_eq!(info.prompt_tokens, Some(1_050_000));
+        assert_eq!(info.context_limit, Some(1_048_576));
+
+        let without_reserve = effective_input_budget(16_384, 0, 0.85);
+        let with_reserve = effective_input_budget(16_384, 4_096, 0.85);
+        assert!(with_reserve < without_reserve);
     }
 }

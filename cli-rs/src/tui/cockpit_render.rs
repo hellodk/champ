@@ -1138,6 +1138,7 @@ fn parse_inline_markdown_spans(
     };
 
     while i < text.len() {
+        // Inline code: `code`
         if bytes[i] == b'`' {
             if let Some(rel_end) = text[i + 1..].find('`') {
                 flush(&mut buf, base, &mut spans);
@@ -1147,6 +1148,49 @@ fn parse_inline_markdown_spans(
                 continue;
             }
         }
+        // Markdown links: [label](url)
+        if bytes[i] == b'[' {
+            if let Some(close_bracket) = text[i + 1..].find("](") {
+                let label_start = i + 1;
+                let label_end = label_start + close_bracket;
+                let url_start = label_end + 2;
+                if let Some(url_rel_end) = text[url_start..].find(')') {
+                    let label = &text[label_start..label_end];
+                    let url = &text[url_start..url_start + url_rel_end];
+                    if !label.is_empty() && !url.is_empty() && !label.contains('\n') {
+                        flush(&mut buf, base, &mut spans);
+                        spans.push(Span::styled(
+                            label.to_string(),
+                            code_style
+                                .bg(base.bg.unwrap_or(ratatui::style::Color::Reset))
+                                .add_modifier(Modifier::UNDERLINED),
+                        ));
+                        spans.push(Span::styled(
+                            format!(" ({url})"),
+                            base.add_modifier(Modifier::DIM),
+                        ));
+                        i = url_start + url_rel_end + 1;
+                        continue;
+                    }
+                }
+            }
+        }
+        // Bold + italic: ***text***
+        if text[i..].starts_with("***") {
+            if let Some(rel_end) = text[i + 3..].find("***") {
+                if rel_end > 0 {
+                    flush(&mut buf, base, &mut spans);
+                    let inner = &text[i + 3..i + 3 + rel_end];
+                    spans.push(Span::styled(
+                        inner.to_string(),
+                        base.add_modifier(Modifier::BOLD | Modifier::ITALIC),
+                    ));
+                    i += rel_end + 6;
+                    continue;
+                }
+            }
+        }
+        // Bold: **text** or __text__
         if text[i..].starts_with("**") {
             if let Some(rel_end) = text[i + 2..].find("**") {
                 if rel_end > 0 {
@@ -1157,6 +1201,57 @@ fn parse_inline_markdown_spans(
                         base.add_modifier(Modifier::BOLD),
                     ));
                     i += rel_end + 4;
+                    continue;
+                }
+            }
+        }
+        // Italic: *text* (non-space right after opening `*`)
+        if bytes[i] == b'*'
+            && !text[i..].starts_with("**")
+            && text[i + 1..].chars().next().is_some_and(|c| !c.is_whitespace())
+        {
+            if let Some(rel_end) = text[i + 1..].find('*') {
+                if rel_end > 0 && !text[i + 1..i + 1 + rel_end].ends_with(' ') {
+                    flush(&mut buf, base, &mut spans);
+                    let italic = &text[i + 1..i + 1 + rel_end];
+                    spans.push(Span::styled(
+                        italic.to_string(),
+                        base.add_modifier(Modifier::ITALIC),
+                    ));
+                    i += rel_end + 2;
+                    continue;
+                }
+            }
+        }
+        // Italic: _text_ (only at word boundaries so snake_case identifiers stay untouched)
+        let prev_is_boundary = i == 0
+            || text[..i]
+                .chars()
+                .next_back()
+                .is_some_and(|c| !c.is_alphanumeric() && c != '_');
+        if bytes[i] == b'_'
+            && prev_is_boundary
+            && !text[i..].starts_with("__")
+            && text[i + 1..].chars().next().is_some_and(|c| !c.is_whitespace() && c != '_')
+        {
+            if let Some(rel_end) = text[i + 1..].find('_') {
+                let after_idx = i + 1 + rel_end + 1;
+                let next_is_boundary = after_idx >= text.len()
+                    || text[after_idx..]
+                        .chars()
+                        .next()
+                        .is_some_and(|c| !c.is_alphanumeric() && c != '_');
+                if rel_end > 0
+                    && next_is_boundary
+                    && !text[i + 1..i + 1 + rel_end].ends_with(' ')
+                {
+                    flush(&mut buf, base, &mut spans);
+                    let italic = &text[i + 1..i + 1 + rel_end];
+                    spans.push(Span::styled(
+                        italic.to_string(),
+                        base.add_modifier(Modifier::ITALIC),
+                    ));
+                    i = after_idx;
                     continue;
                 }
             }
@@ -1214,150 +1309,477 @@ fn wrap_line_for_gutter(line: &str, max_content_width: usize) -> Vec<String> {
     out
 }
 
-fn is_code_keyword(word: &str) -> bool {
-    matches!(
-        word,
-        "fn" | "pub"
-            | "let"
-            | "mut"
-            | "const"
-            | "static"
-            | "if"
-            | "else"
-            | "match"
-            | "for"
-            | "while"
-            | "loop"
-            | "return"
-            | "async"
-            | "await"
-            | "struct"
-            | "enum"
-            | "impl"
-            | "trait"
-            | "type"
-            | "use"
-            | "mod"
-            | "where"
-            | "self"
-            | "Self"
-            | "true"
-            | "false"
-            | "Some"
-            | "None"
-            | "Ok"
-            | "Err"
-            | "function"
-            | "import"
-            | "export"
-            | "from"
-            | "class"
-            | "def"
-            | "in"
-            | "as"
-            | "try"
-            | "catch"
-            | "throw"
-            | "new"
-            | "null"
-            | "undefined"
-    )
+fn pad_card_line(
+    mut spans: Vec<Span<'static>>,
+    card_w: usize,
+    bg: ratatui::style::Color,
+) -> Line<'static> {
+    let style = Style::default().bg(bg);
+    if card_w > 0 {
+        let cur_w: usize = spans.iter().map(Span::width).sum();
+        if cur_w < card_w {
+            spans.push(Span::styled(" ".repeat(card_w - cur_w), style));
+        }
+    }
+    Line::from(spans).style(style)
 }
 
-fn highlight_code_line(line: &str, tok: &super::theme::ThemeTokens) -> Vec<Span<'static>> {
-    let bg = tok.elevated_bg;
-    let base = Style::default().fg(tok.fg_primary).bg(bg);
-    let comment_style = Style::default()
-        .fg(tok.fg_tertiary)
-        .bg(bg)
-        .add_modifier(Modifier::ITALIC);
-    let string_style = Style::default().fg(tok.success).bg(bg);
-    let kw_style = Style::default()
-        .fg(tok.accent)
-        .bg(bg)
-        .add_modifier(Modifier::BOLD);
-    let num_style = Style::default().fg(tok.warning).bg(bg);
-
-    let trimmed = line.trim_start();
-    if trimmed.starts_with("//") || trimmed.starts_with("# ") || trimmed == "#" {
-        return vec![Span::styled(line.to_string(), comment_style)];
+fn pad_card_line_with_right_meta(
+    mut spans: Vec<Span<'static>>,
+    right_meta: Option<(&str, Style)>,
+    card_w: usize,
+    bg: ratatui::style::Color,
+) -> Line<'static> {
+    let style = Style::default().bg(bg);
+    if card_w > 0 {
+        let cur_w: usize = spans.iter().map(Span::width).sum();
+        if let Some((meta, meta_style)) = right_meta {
+            let meta_w = Span::raw(meta).width();
+            if cur_w + meta_w + 2 <= card_w {
+                spans.push(Span::styled(
+                    " ".repeat(card_w - cur_w - meta_w),
+                    style,
+                ));
+                spans.push(Span::styled(meta.to_string(), meta_style));
+                return Line::from(spans).style(style);
+            }
+        }
+        if cur_w < card_w {
+            spans.push(Span::styled(" ".repeat(card_w - cur_w), style));
+        }
     }
+    Line::from(spans).style(style)
+}
 
-    let mut spans = Vec::new();
-    let mut buf = String::new();
-    let chars: Vec<char> = line.chars().collect();
-    let mut i = 0;
+pub fn highlight_code_line(line: &str, tok: &super::theme::ThemeTokens) -> Vec<Span<'static>> {
+    super::syntax::highlight_code_line_for_lang(super::syntax::SyntaxLang::Generic, line, tok)
+}
 
-    let flush = |buf: &mut String, style: Style, out: &mut Vec<Span<'static>>| {
-        if !buf.is_empty() {
-            out.push(Span::styled(std::mem::take(buf), style));
+fn is_markdown_table_row(line: &str) -> bool {
+    let t = line.trim();
+    t.starts_with('|') && t.ends_with('|') && t.matches('|').count() >= 2
+}
+
+fn is_markdown_table_separator(line: &str) -> bool {
+    let t = line.trim();
+    if !is_markdown_table_row(t) {
+        return false;
+    }
+    let cells = split_table_cells(t);
+    !cells.is_empty()
+        && cells.iter().all(|c| {
+            let trimmed = c.trim();
+            !trimmed.is_empty()
+                && trimmed.chars().all(|ch| matches!(ch, '-' | ':' | ' '))
+                && trimmed.contains('-')
+        })
+}
+
+fn split_table_cells(line: &str) -> Vec<String> {
+    let inner = line.trim().trim_start_matches('|').trim_end_matches('|');
+    inner.split('|').map(|s| s.trim().to_string()).collect()
+}
+
+fn parse_list_prefix(line: &str) -> Option<(String, String, &str)> {
+    let indent_len = line.len() - line.trim_start_matches(' ').len();
+    let indent = &line[..indent_len];
+    let rest = &line[indent_len..];
+    if let Some(body) = rest
+        .strip_prefix("- ")
+        .or_else(|| rest.strip_prefix("* "))
+        .or_else(|| rest.strip_prefix("+ "))
+    {
+        return Some((indent.to_string(), "• ".to_string(), body));
+    }
+    let digits_len = rest.bytes().take_while(|b| b.is_ascii_digit()).count();
+    if digits_len > 0 && digits_len <= 4 {
+        let after_digits = &rest[digits_len..];
+        if let Some(body) = after_digits
+            .strip_prefix(". ")
+            .or_else(|| after_digits.strip_prefix(") "))
+        {
+            let marker = format!("{} ", &rest[..digits_len + 1]);
+            return Some((indent.to_string(), marker, body));
+        }
+    }
+    None
+}
+
+/// Shared Markdown block renderer used identically for finalized Assistant items AND
+/// live streaming (`streaming_buf`), eliminating end-of-turn reflow.
+#[allow(clippy::too_many_arguments)]
+fn render_assistant_markdown_lines(
+    text: &str,
+    width: u16,
+    card_w: usize,
+    content_w: usize,
+    bar_color: ratatui::style::Color,
+    card_bg: ratatui::style::Color,
+    tok: &super::theme::ThemeTokens,
+    mut role_glyph_pending: bool,
+    mut inline_right_meta: Option<String>,
+    out: &mut Vec<Line<'static>>,
+) {
+    let base_text_style = Style::default().fg(tok.fg_primary).bg(card_bg);
+    let code_style = Style::default().fg(tok.accent).bg(tok.user_card_bg);
+    let fence_border_w = content_w.clamp(12, 80);
+
+    let raw_lines: Vec<&str> = text
+        .split('\n')
+        .map(|l| l.strip_suffix('\r').unwrap_or(l))
+        .collect();
+
+    let mut in_fence = false;
+    let mut fence_char = '`';
+    let mut fence_lang = super::syntax::SyntaxLang::Generic;
+    let mut idx = 0usize;
+
+    let push_padded = |spans: Vec<Span<'static>>,
+                       line_bg: ratatui::style::Color,
+                       inline_right_meta: &mut Option<String>,
+                       out: &mut Vec<Line<'static>>| {
+        if let Some(rm) = inline_right_meta.take() {
+            out.push(pad_card_line_with_right_meta(
+                spans,
+                Some((
+                    rm.as_str(),
+                    Style::default().fg(tok.fg_tertiary).bg(line_bg),
+                )),
+                card_w,
+                line_bg,
+            ));
+        } else {
+            out.push(pad_card_line(spans, card_w, line_bg));
         }
     };
 
-    while i < chars.len() {
-        let ch = chars[i];
-        if ch == '/' && i + 1 < chars.len() && chars[i + 1] == '/' {
-            flush(&mut buf, base, &mut spans);
-            let rest: String = chars[i..].iter().collect();
-            spans.push(Span::styled(rest, comment_style));
-            return spans;
+    while idx < raw_lines.len() {
+        let l = raw_lines[idx];
+        let tline = l.trim();
+        if tline == "</tool_result>" || tline == "<tool_result>" {
+            idx += 1;
+            continue;
         }
-        if ch == '"' || ch == '\'' {
-            flush(&mut buf, base, &mut spans);
-            let quote = ch;
-            let mut s = String::new();
-            s.push(quote);
-            i += 1;
-            let mut escaped = false;
-            while i < chars.len() {
-                let c = chars[i];
-                s.push(c);
-                i += 1;
-                if escaped {
-                    escaped = false;
-                } else if c == '\\' {
-                    escaped = true;
-                } else if c == quote {
-                    break;
+
+        // Fenced code blocks (```lang or ~~~lang), including unclosed live streaming fences.
+        let trimmed_start = l.trim_start();
+        let is_fence_delim = if in_fence {
+            (fence_char == '`' && trimmed_start.starts_with("```"))
+                || (fence_char == '~' && trimmed_start.starts_with("~~~"))
+        } else {
+            trimmed_start.starts_with("```") || trimmed_start.starts_with("~~~")
+        };
+        if is_fence_delim {
+            let delim_ch = if trimmed_start.starts_with("~~~") {
+                '~'
+            } else {
+                '`'
+            };
+            in_fence = !in_fence;
+            role_glyph_pending = false;
+            if in_fence {
+                fence_char = delim_ch;
+                let lang_tag = trimmed_start.trim_start_matches(delim_ch).trim();
+                fence_lang = super::syntax::SyntaxLang::from_fence_tag(lang_tag);
+                let prefix = if lang_tag.is_empty() {
+                    "╭─ code ".to_string()
+                } else {
+                    format!("╭─ {lang_tag} ")
+                };
+                let fill = fence_border_w.saturating_sub(prefix.chars().count());
+                let label = format!("{prefix}{}", "─".repeat(fill));
+                push_padded(
+                    vec![
+                        Span::styled("▎ ", Style::default().fg(bar_color).bg(card_bg)),
+                        Span::styled(
+                            label,
+                            Style::default().fg(tok.fg_tertiary).bg(tok.elevated_bg),
+                        ),
+                    ],
+                    tok.elevated_bg,
+                    &mut inline_right_meta,
+                    out,
+                );
+            } else {
+                let label = format!("╰{}", "─".repeat(fence_border_w.saturating_sub(1)));
+                push_padded(
+                    vec![
+                        Span::styled("▎ ", Style::default().fg(bar_color).bg(card_bg)),
+                        Span::styled(
+                            label,
+                            Style::default().fg(tok.fg_tertiary).bg(tok.elevated_bg),
+                        ),
+                    ],
+                    tok.elevated_bg,
+                    &mut inline_right_meta,
+                    out,
+                );
+            }
+            idx += 1;
+            continue;
+        }
+
+        // Markdown tables: header row + separator row (+ 0 or more body rows).
+        if !in_fence
+            && is_markdown_table_row(l)
+            && raw_lines
+                .get(idx + 1)
+                .is_some_and(|next| is_markdown_table_separator(next))
+        {
+            role_glyph_pending = false;
+            let header_cells = split_table_cells(l);
+            let mut body_rows: Vec<Vec<String>> = Vec::new();
+            let mut j = idx + 2;
+            while j < raw_lines.len() && is_markdown_table_row(raw_lines[j]) {
+                body_rows.push(split_table_cells(raw_lines[j]));
+                j += 1;
+            }
+            let ncols = header_cells
+                .len()
+                .max(body_rows.iter().map(Vec::len).max().unwrap_or(0))
+                .max(1);
+            let mut col_widths = vec![3usize; ncols];
+            for (ci, cell) in header_cells.iter().enumerate() {
+                col_widths[ci] = col_widths[ci].max(Span::raw(cell.as_str()).width());
+            }
+            for row in &body_rows {
+                for (ci, cell) in row.iter().enumerate() {
+                    if ci < ncols {
+                        col_widths[ci] = col_widths[ci].max(Span::raw(cell.as_str()).width());
+                    }
                 }
             }
-            spans.push(Span::styled(s, string_style));
+            // Clamp total table width to content_w
+            let overhead = ncols.saturating_sub(1) * 3 + 2;
+            let avail_for_cols = content_w.saturating_sub(overhead).max(ncols * 3);
+            let sum_w: usize = col_widths.iter().sum();
+            if sum_w > avail_for_cols {
+                let per = (avail_for_cols / ncols).max(3);
+                for w in &mut col_widths {
+                    *w = (*w).min(per);
+                }
+            }
+
+            let format_table_row = |cells: &[String], cell_style: Style| -> Vec<Span<'static>> {
+                let mut spans = vec![Span::styled(
+                    "▎ ",
+                    Style::default().fg(bar_color).bg(card_bg),
+                )];
+                for ci in 0..ncols {
+                    if ci > 0 {
+                        spans.push(Span::styled(
+                            " │ ",
+                            Style::default().fg(tok.border).bg(card_bg),
+                        ));
+                    }
+                    let raw_cell = cells.get(ci).map(String::as_str).unwrap_or("");
+                    let shown = truncate_chars(raw_cell, col_widths[ci]);
+                    let w = Span::raw(shown.as_str()).width();
+                    spans.push(Span::styled(shown, cell_style));
+                    if w < col_widths[ci] {
+                        spans.push(Span::styled(
+                            " ".repeat(col_widths[ci] - w),
+                            Style::default().bg(card_bg),
+                        ));
+                    }
+                }
+                spans
+            };
+
+            let header_style = Style::default()
+                .fg(tok.accent)
+                .bg(card_bg)
+                .add_modifier(Modifier::BOLD);
+            push_padded(
+                format_table_row(&header_cells, header_style),
+                card_bg,
+                &mut inline_right_meta,
+                out,
+            );
+            let sep_rule: String = col_widths
+                .iter()
+                .map(|&w| "─".repeat(w))
+                .collect::<Vec<_>>()
+                .join("─┼─");
+            push_padded(
+                vec![
+                    Span::styled("▎ ", Style::default().fg(bar_color).bg(card_bg)),
+                    Span::styled(sep_rule, Style::default().fg(tok.border).bg(card_bg)),
+                ],
+                card_bg,
+                &mut inline_right_meta,
+                out,
+            );
+            for row in &body_rows {
+                push_padded(
+                    format_table_row(row, base_text_style),
+                    card_bg,
+                    &mut inline_right_meta,
+                    out,
+                );
+            }
+            idx = j;
             continue;
         }
-        if ch.is_ascii_alphabetic() || ch == '_' {
-            flush(&mut buf, base, &mut spans);
-            let mut word = String::new();
-            while i < chars.len() && (chars[i].is_ascii_alphanumeric() || chars[i] == '_') {
-                word.push(chars[i]);
-                i += 1;
-            }
-            if is_code_keyword(&word) {
-                spans.push(Span::styled(word, kw_style));
+
+        // Inside fenced code block: wrap and syntax-highlight without Markdown inline parsing.
+        if in_fence {
+            let wrapped_rows = if width > 0 {
+                wrap_line_for_gutter(l, content_w.max(8))
             } else {
-                spans.push(Span::styled(word, base));
+                vec![l.to_string()]
+            };
+            for row_text in wrapped_rows {
+                let mut spans = vec![Span::styled(
+                    "▎ ",
+                    Style::default().fg(bar_color).bg(card_bg),
+                )];
+                let line_bg = if fence_lang == super::syntax::SyntaxLang::Diff {
+                    if row_text.starts_with('+') && !row_text.starts_with("+++") {
+                        spans.extend(super::syntax::highlight_code_line_for_lang(
+                            fence_lang, &row_text, tok,
+                        ));
+                        tok.diff_add_bg
+                    } else if row_text.starts_with('-') && !row_text.starts_with("---") {
+                        spans.extend(super::syntax::highlight_code_line_for_lang(
+                            fence_lang, &row_text, tok,
+                        ));
+                        tok.diff_del_bg
+                    } else {
+                        spans.extend(super::syntax::highlight_code_line_for_lang(
+                            fence_lang, &row_text, tok,
+                        ));
+                        tok.elevated_bg
+                    }
+                } else {
+                    spans.extend(super::syntax::highlight_code_line_for_lang(
+                        fence_lang, &row_text, tok,
+                    ));
+                    tok.elevated_bg
+                };
+                push_padded(spans, line_bg, &mut inline_right_meta, out);
             }
+            idx += 1;
             continue;
         }
-        if ch.is_ascii_digit() {
-            flush(&mut buf, base, &mut spans);
-            let mut num = String::new();
-            while i < chars.len()
-                && (chars[i].is_ascii_alphanumeric() || chars[i] == '.' || chars[i] == '_')
+
+        // Blockquotes: `> text`
+        if let Some(quote_body) = l.trim_start().strip_prefix("> ")
+            .or_else(|| (l.trim_start() == ">").then_some(""))
+        {
+            role_glyph_pending = false;
+            let quote_style = Style::default()
+                .fg(tok.fg_secondary)
+                .bg(card_bg)
+                .add_modifier(Modifier::ITALIC);
+            let wrapped_rows = if width > 0 {
+                wrap_line_for_gutter(quote_body, content_w.saturating_sub(2).max(8))
+            } else {
+                vec![quote_body.to_string()]
+            };
+            for row_text in wrapped_rows {
+                let mut spans = vec![
+                    Span::styled("▎ ", Style::default().fg(bar_color).bg(card_bg)),
+                    Span::styled("│ ", Style::default().fg(tok.accent).bg(card_bg)),
+                ];
+                spans.extend(parse_inline_markdown_spans(&row_text, quote_style, code_style));
+                push_padded(spans, card_bg, &mut inline_right_meta, out);
+            }
+            idx += 1;
+            continue;
+        }
+
+        // Bullet and numbered lists
+        if let Some((indent, marker, body)) = parse_list_prefix(l) {
+            role_glyph_pending = false;
+            let prefix_w = indent.chars().count() + marker.chars().count();
+            let wrapped_rows = if width > 0 {
+                wrap_line_for_gutter(body, content_w.saturating_sub(prefix_w).max(8))
+            } else {
+                vec![body.to_string()]
+            };
+            for (r_idx, row_text) in wrapped_rows.into_iter().enumerate() {
+                let mut spans = vec![Span::styled(
+                    "▎ ",
+                    Style::default().fg(bar_color).bg(card_bg),
+                )];
+                if r_idx == 0 {
+                    if !indent.is_empty() {
+                        spans.push(Span::styled(indent.clone(), base_text_style));
+                    }
+                    spans.push(Span::styled(
+                        marker.clone(),
+                        Style::default()
+                            .fg(tok.accent)
+                            .bg(card_bg)
+                            .add_modifier(Modifier::BOLD),
+                    ));
+                } else {
+                    spans.push(Span::styled(" ".repeat(prefix_w), base_text_style));
+                }
+                spans.extend(parse_inline_markdown_spans(
+                    &row_text,
+                    base_text_style,
+                    code_style,
+                ));
+                push_padded(spans, card_bg, &mut inline_right_meta, out);
+            }
+            idx += 1;
+            continue;
+        }
+
+        // Standard paragraph or heading (`#`, `##`, `###`, `####`)
+        let glyph_reserve = if role_glyph_pending { 2 } else { 0 };
+        let wrap_w = content_w.saturating_sub(glyph_reserve).max(8);
+        let wrapped_rows = if width > 0 {
+            wrap_line_for_gutter(l, wrap_w)
+        } else {
+            vec![l.to_string()]
+        };
+        for row_text in wrapped_rows {
+            let mut spans = if role_glyph_pending {
+                role_glyph_pending = false;
+                vec![
+                    Span::styled("▎ ", Style::default().fg(bar_color).bg(card_bg)),
+                    Span::styled(
+                        "✦ ",
+                        Style::default()
+                            .fg(tok.success)
+                            .bg(card_bg)
+                            .add_modifier(Modifier::BOLD),
+                    ),
+                ]
+            } else {
+                vec![Span::styled(
+                    "▎ ",
+                    Style::default().fg(bar_color).bg(card_bg),
+                )]
+            };
+            if row_text.starts_with("# ")
+                || row_text.starts_with("## ")
+                || row_text.starts_with("### ")
+                || row_text.starts_with("#### ")
             {
-                num.push(chars[i]);
-                i += 1;
+                let heading_style = Style::default()
+                    .fg(tok.accent)
+                    .bg(card_bg)
+                    .add_modifier(Modifier::BOLD);
+                spans.extend(parse_inline_markdown_spans(
+                    &row_text,
+                    heading_style,
+                    code_style,
+                ));
+            } else {
+                spans.extend(parse_inline_markdown_spans(
+                    &row_text,
+                    base_text_style,
+                    code_style,
+                ));
             }
-            spans.push(Span::styled(num, num_style));
-            continue;
+            push_padded(spans, card_bg, &mut inline_right_meta, out);
         }
-        buf.push(ch);
-        i += 1;
+        idx += 1;
     }
-    flush(&mut buf, base, &mut spans);
-    if spans.is_empty() {
-        spans.push(Span::styled(String::new(), base));
-    }
-    spans
 }
 
 fn read_tool_name_if_groupable<'a>(
@@ -1451,15 +1873,6 @@ fn card_body_line(
     spans.push(Span::styled(" ", fill_style));
     spans.push(Span::styled(" ", bg_margin));
     Line::from(spans).style(fill_style)
-}
-
-fn card_blank_line(
-    inner_w: usize,
-    bar_color: ratatui::style::Color,
-    card_bg: ratatui::style::Color,
-    tok: &super::theme::ThemeTokens,
-) -> Line<'static> {
-    card_body_line(Vec::new(), inner_w, bar_color, card_bg, tok)
 }
 
 fn card_body_line_with_right_spans(
@@ -1934,7 +2347,6 @@ fn transcript_prefix_lines(state: &TuiState, width: u16) -> TranscriptRenderResu
     // Inside card_w: "┃ " (2) + inner_w + " " (1).
     let card_w = (width as usize).saturating_sub(2).max(8);
     let inner_w = card_w.saturating_sub(3).max(4);
-    let box_inner_w = inner_w.saturating_sub(4).max(4);
     let mut lines: Vec<Line<'static>> = Vec::new();
     let mut last_error_action_line_idx = None;
     let mut item_line_ranges: Vec<(usize, usize)> = Vec::with_capacity(state.transcript.len());
@@ -2201,134 +2613,56 @@ fn transcript_prefix_lines(state: &TuiState, width: u16) -> TranscriptRenderResu
         }
 
         let base_text_style = Style::default().fg(text_fg).bg(card_bg);
-        let code_style = Style::default().fg(t.accent()).bg(t.user_card_bg());
-        let mut in_fence = false;
-        let mut fence_is_diff = false;
-        let mut emitted_body = false;
         let skip_empty_body = matches!(item.kind, TranscriptKind::User | TranscriptKind::Assistant)
             && item.text.is_empty();
-        for raw_l in item.text.split('\n') {
-            if skip_empty_body {
-                break;
-            }
-            let l = raw_l.strip_suffix('\r').unwrap_or(raw_l);
+        if !skip_empty_body {
             if item.kind == TranscriptKind::Assistant {
-                let tline = l.trim();
-                if tline == "</tool_result>" || tline == "<tool_result>" {
-                    continue;
+                render_assistant_markdown_lines(
+                    &item.text,
+                    width,
+                    card_w,
+                    inner_w,
+                    bar_color,
+                    card_bg,
+                    &tok,
+                    false,
+                    None,
+                    &mut lines,
+                );
+            } else if item.kind == TranscriptKind::Error {
+                let err_card = super::components::error_card::ErrorCardModel::from_message(
+                    &state.provider_label,
+                    &item.text,
+                );
+                for line in err_card.render_lines(&tok, card_bg) {
+                    lines.push(pad_card_line(line.spans, card_w, card_bg));
                 }
-            }
-            if item.kind == TranscriptKind::Assistant && l.trim_start().starts_with("```") {
-                in_fence = !in_fence;
-                let lang = l.trim_start().trim_start_matches('`').trim();
-                fence_is_diff = in_fence
-                    && matches!(lang.to_ascii_lowercase().as_str(), "diff" | "patch");
-                if in_fence {
-                    if emitted_body {
-                        lines.push(card_blank_line(inner_w, bar_color, card_bg, &tok));
-                    }
-                    lines.push(inner_box_top(inner_w, bar_color, card_bg, &tok));
-                } else {
-                    lines.push(inner_box_bottom(inner_w, bar_color, card_bg, &tok));
-                }
-                emitted_body = true;
-                continue;
-            }
-            let wrap_w = if item.kind == TranscriptKind::Assistant && in_fence {
-                box_inner_w
             } else {
-                inner_w
-            };
-            let wrapped_rows = if width > 0 {
-                wrap_line_for_gutter(l, wrap_w)
-            } else {
-                vec![l.to_string()]
-            };
-            for row_text in wrapped_rows {
-                emitted_body = true;
-                if item.kind == TranscriptKind::Assistant && in_fence {
-                    if fence_is_diff && row_text.starts_with('+') && !row_text.starts_with("+++") {
-                        lines.push(inner_box_row(
-                            vec![Span::styled(
-                                row_text,
-                                Style::default().fg(tok.success).bg(tok.diff_add_bg),
-                            )],
-                            inner_w,
-                            tok.diff_add_bg,
-                            bar_color,
-                            card_bg,
-                            &tok,
-                        ));
-                    } else if fence_is_diff
-                        && row_text.starts_with('-')
-                        && !row_text.starts_with("---")
-                    {
-                        lines.push(inner_box_row(
-                            vec![Span::styled(
-                                row_text,
-                                Style::default().fg(tok.error).bg(tok.diff_del_bg),
-                            )],
-                            inner_w,
-                            tok.diff_del_bg,
-                            bar_color,
-                            card_bg,
-                            &tok,
-                        ));
-                    } else if fence_is_diff && row_text.starts_with("@@ ") {
-                        lines.push(inner_box_row(
-                            vec![Span::styled(
-                                row_text,
-                                Style::default()
-                                    .fg(tok.accent)
-                                    .bg(tok.elevated_bg)
-                                    .add_modifier(Modifier::BOLD),
-                            )],
-                            inner_w,
-                            tok.elevated_bg,
-                            bar_color,
-                            card_bg,
-                            &tok,
-                        ));
+                for raw_l in item.text.split('\n') {
+                    let l = raw_l.strip_suffix('\r').unwrap_or(raw_l);
+                    let wrapped_rows = if width > 0 {
+                        wrap_line_for_gutter(l, inner_w)
                     } else {
-                        lines.push(inner_box_row(
-                            highlight_code_line(&row_text, &tok),
+                        vec![l.to_string()]
+                    };
+                    for row_text in wrapped_rows {
+                        lines.push(card_body_line(
+                            vec![Span::styled(row_text, base_text_style)],
                             inner_w,
-                            tok.elevated_bg,
                             bar_color,
                             card_bg,
                             &tok,
                         ));
                     }
-                } else if item.kind == TranscriptKind::Assistant
-                    && (row_text.starts_with("# ")
-                        || row_text.starts_with("## ")
-                        || row_text.starts_with("### "))
-                {
-                    let heading_style = Style::default()
-                        .fg(t.accent())
-                        .bg(card_bg)
-                        .add_modifier(Modifier::BOLD);
-                    let spans = parse_inline_markdown_spans(&row_text, heading_style, code_style);
-                    lines.push(card_body_line(spans, inner_w, bar_color, card_bg, &tok));
-                } else if item.kind == TranscriptKind::Assistant {
-                    let spans = parse_inline_markdown_spans(&row_text, base_text_style, code_style);
-                    lines.push(card_body_line(spans, inner_w, bar_color, card_bg, &tok));
-                } else {
-                    lines.push(card_body_line(
-                        vec![Span::styled(row_text, base_text_style)],
-                        inner_w,
-                        bar_color,
-                        card_bg,
-                        &tok,
-                    ));
                 }
             }
-        }
-        if in_fence {
-            lines.push(inner_box_bottom(inner_w, bar_color, card_bg, &tok));
         }
 
         if let Some(err) = &item.inline_error {
+            let err_card = super::components::error_card::ErrorCardModel::from_message(
+                &state.provider_label,
+                &err.detail,
+            );
             lines.push(card_body_line(
                 vec![Span::styled(
                     "─".repeat(inner_w.min(48)),
@@ -2341,7 +2675,10 @@ fn transcript_prefix_lines(state: &TuiState, width: u16) -> TranscriptRenderResu
             ));
             lines.push(card_body_line(
                 vec![Span::styled(
-                    truncate_chars(&format!("{}  {}", err.title, err.code_or_time), inner_w),
+                    truncate_chars(
+                        &format!("{} · {}  {}", err_card.title, err.title, err.code_or_time),
+                        inner_w,
+                    ),
                     Style::default()
                         .fg(tok.error)
                         .add_modifier(Modifier::BOLD)
@@ -2355,7 +2692,7 @@ fn transcript_prefix_lines(state: &TuiState, width: u16) -> TranscriptRenderResu
             lines.push(card_body_line(
                 vec![Span::styled(
                     truncate_chars(
-                        &crate::security::scrub_secrets_unbounded(&err.detail),
+                        &crate::security::scrub_secrets_unbounded(&err_card.summary),
                         inner_w,
                     ),
                     Style::default().fg(tok.error).bg(card_bg),
@@ -2473,20 +2810,19 @@ fn live_tail_lines(state: &TuiState, width: u16) -> Vec<Line<'static>> {
     }
 
     if !state.streaming_buf.is_empty() {
-        let base_text_style = Style::default().fg(tok.fg_primary).bg(tok.card_bg);
-        let code_style = Style::default().fg(tok.accent).bg(tok.user_card_bg);
-        for raw_l in state.streaming_buf.split('\n') {
-            let l = raw_l.strip_suffix('\r').unwrap_or(raw_l);
-            let wrapped_rows = if width > 0 {
-                wrap_line_for_gutter(l, inner_w)
-            } else {
-                vec![l.to_string()]
-            };
-            for row_text in wrapped_rows {
-                let spans = parse_inline_markdown_spans(&row_text, base_text_style, code_style);
-                lines.push(card_body_line(spans, inner_w, tok.success, tok.card_bg, &tok));
-            }
-        }
+        let tok = super::theme::ThemeTokens::for_theme(t);
+        render_assistant_markdown_lines(
+            &state.streaming_buf,
+            width,
+            card_w,
+            inner_w,
+            tok.success,
+            tok.card_bg,
+            &tok,
+            true,
+            None,
+            &mut lines,
+        );
     }
 
     lines
@@ -3079,7 +3415,7 @@ pub fn draw_v8_layout(f: &mut Frame, state: &mut TuiState) {
     if state.active_inspector != ActiveInspector::Chat {
         let title = match state.active_inspector {
             ActiveInspector::Jobs => "Jobs",
-            ActiveInspector::Diffs => "Diffs",
+            ActiveInspector::Diffs => "Diffs · ↑/↓ scroll · [/] file · s split",
             ActiveInspector::Plan => "Plan",
             ActiveInspector::Mcp => "MCP",
             ActiveInspector::Lsp => "LSP",
@@ -3124,6 +3460,65 @@ pub fn draw_v8_layout(f: &mut Frame, state: &mut TuiState) {
                     .style(Style::default().bg(t.bg()).fg(t.fg())),
                 body_area,
             );
+        } else if state.active_inspector == ActiveInspector::Diffs {
+            use super::components::diff_view::DiffViewComponent;
+            use super::components::TuiComponent;
+            let files = state.diff_inspector_files();
+            if files.is_empty() {
+                let empty_view = DiffViewComponent::new("Diffs", "(no changed files)")
+                    .with_scroll(state.diff_inspector_scroll)
+                    .with_side_by_side(state.diff_inspector_side_by_side);
+                empty_view.render(f, body_area, &tok);
+            } else {
+                let sel_idx = state
+                    .diff_inspector_selected
+                    .min(files.len().saturating_sub(1));
+                state.diff_inspector_selected = sel_idx;
+                let selected_file = &files[sel_idx];
+                let diff_text = state
+                    .resolve_diff_for_file(selected_file)
+                    .unwrap_or_else(|| format!("--- a/{selected_file}\n+++ b/{selected_file}\n(no textual diff available)"));
+                let diff_title = format!("{selected_file} [{}/{}]", sel_idx + 1, files.len());
+                let diff_view = DiffViewComponent::new(diff_title, diff_text)
+                    .with_scroll(state.diff_inspector_scroll)
+                    .with_side_by_side(state.diff_inspector_side_by_side);
+                if files.len() > 1 && body_area.width >= 76 {
+                    let panes = Layout::default()
+                        .direction(Direction::Horizontal)
+                        .constraints([Constraint::Length(26), Constraint::Min(40)])
+                        .split(body_area);
+                    let list_lines: Vec<Line<'static>> = files
+                        .iter()
+                        .enumerate()
+                        .map(|(i, path)| {
+                            let marker = if i == sel_idx { "▶ " } else { "  " };
+                            let style = if i == sel_idx {
+                                Style::default()
+                                    .fg(tok.accent)
+                                    .bg(tok.selected_bg)
+                                    .add_modifier(Modifier::BOLD)
+                            } else {
+                                Style::default().fg(tok.fg_primary).bg(tok.card_bg)
+                            };
+                            Line::from(Span::styled(
+                                format!("{marker}{}", truncate_chars(path, 22)),
+                                style,
+                            ))
+                        })
+                        .collect();
+                    let file_list = Paragraph::new(list_lines).block(
+                        Block::default()
+                            .title(format!(" Changed ({}) ", files.len()))
+                            .borders(Borders::ALL)
+                            .border_style(Style::default().fg(tok.border))
+                            .style(Style::default().bg(tok.card_bg)),
+                    );
+                    f.render_widget(file_list, panes[0]);
+                    diff_view.render(f, panes[1], &tok);
+                } else {
+                    diff_view.render(f, body_area, &tok);
+                }
+            }
         } else {
             let body = match state.active_inspector {
                 ActiveInspector::Jobs => {
@@ -3132,13 +3527,6 @@ pub fn draw_v8_layout(f: &mut Frame, state: &mut TuiState) {
                         "(no background jobs)".into()
                     } else {
                         rows.join("\n")
-                    }
-                }
-                ActiveInspector::Diffs => {
-                    if state.changed_files.is_empty() {
-                        "(no changed files)".into()
-                    } else {
-                        state.changed_files.join("\n")
                     }
                 }
                 ActiveInspector::Plan => {
@@ -3160,7 +3548,9 @@ pub fn draw_v8_layout(f: &mut Frame, state: &mut TuiState) {
                         state.mcp_details.join("\n")
                     }
                 }
-                ActiveInspector::Lsp | ActiveInspector::Chat => String::new(),
+                ActiveInspector::Diffs | ActiveInspector::Lsp | ActiveInspector::Chat => {
+                    String::new()
+                }
             };
             f.render_widget(
                 Paragraph::new(body)

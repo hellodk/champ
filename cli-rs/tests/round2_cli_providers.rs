@@ -145,15 +145,15 @@ fn issue_430_ollama_setup_flag_scoped_and_executes_cleanly() {
 
     assert!(matches!(
         parse_args(&args(&["setup", "--yes", "--ollama"]), true, "/ws"),
-        ParseResult::DelegateTs { .. }
+        ParseResult::NativeSubcommand { .. }
     ));
     assert!(matches!(
         parse_args(&args(&["setup", "--non-interactive"]), true, "/ws"),
-        ParseResult::DelegateTs { .. }
+        ParseResult::NativeSubcommand { .. }
     ));
     assert!(matches!(
         parse_args(&args(&["setup", "--interactive"]), true, "/ws"),
-        ParseResult::DelegateTs { .. }
+        ParseResult::NativeSubcommand { .. }
     ));
 
     for bad in [
@@ -1002,7 +1002,7 @@ fn issue_440_and_448_cli_flag_scoping_and_endpoint_validation() {
         ..Default::default()
     };
     let ep_err = champ_cli_rs::agent::resolve_flags_endpoint_in_workspace(&ws, &flags).unwrap_err();
-    assert!(ep_err.contains("unknown endpoint"));
+    assert!(ep_err.to_string().contains("unknown endpoint"));
 
     // Protected checkpoint paths & ./ normalization deduplication
     fs::write(ws.join("norm.txt"), "v1").unwrap();

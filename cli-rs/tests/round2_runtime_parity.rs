@@ -253,11 +253,16 @@ fn jobs_workspace_scoping_prevents_cross_workspace_idor_and_enforces_bwrap() {
         assert_eq!(mgr.list(Some(&ws_a)).len(), 100);
     });
 
-    // Fail-closed bwrap check when CHAMP_REQUIRE_OS_ISOLATION=1 and bwrap is missing.
+    // Fail-closed isolation check when CHAMP_REQUIRE_OS_ISOLATION=1 and sandbox binary is missing.
     std::env::set_var("CHAMP_REQUIRE_OS_ISOLATION", "1");
     std::env::set_var("CHAMP_BWRAP_BIN", "/nonexistent/champ-missing-bwrap");
+    std::env::set_var(
+        "CHAMP_SANDBOX_EXEC_BIN",
+        "/nonexistent/champ-missing-sandbox-exec",
+    );
     let err = build_shell_command(&ws_a, "echo unsafe").unwrap_err();
     assert!(err.contains("failing closed"));
+    std::env::remove_var("CHAMP_SANDBOX_EXEC_BIN");
     std::env::remove_var("CHAMP_BWRAP_BIN");
     std::env::remove_var("CHAMP_REQUIRE_OS_ISOLATION");
 
@@ -426,7 +431,12 @@ async fn doctor_checks_http_health_bwrap_and_ssh_deps() {
         std::env::set_var("CHAMP_CONFIG", home_clone.join(".champ/config.yaml"));
         std::env::set_var("CHAMP_REQUIRE_OS_ISOLATION", "1");
         std::env::set_var("CHAMP_BWRAP_BIN", "/nonexistent/bwrap-doctor-test");
+        std::env::set_var(
+            "CHAMP_SANDBOX_EXEC_BIN",
+            "/nonexistent/sandbox-exec-doctor-test",
+        );
         let (code, out, _) = run_doctor(&ws_clone);
+        std::env::remove_var("CHAMP_SANDBOX_EXEC_BIN");
         std::env::remove_var("CHAMP_BWRAP_BIN");
         std::env::remove_var("CHAMP_REQUIRE_OS_ISOLATION");
         std::env::remove_var("CHAMP_CONFIG");

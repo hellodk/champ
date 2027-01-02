@@ -11,6 +11,7 @@ pub mod events;
 pub mod modals;
 pub mod render;
 pub mod state;
+pub mod syntax;
 pub mod text_editor;
 pub mod theme;
 pub mod tool_cards;

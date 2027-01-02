@@ -1,15 +1,19 @@
 pub mod agent;
 pub mod allowlist;
 pub mod args;
+pub mod ast_symbols;
 pub mod audit_bundle;
 pub mod audit_log;
 pub mod board_cmd;
 pub mod cancel;
 pub mod config_cmd;
+pub mod config_migrations;
 pub mod diag_log;
 pub mod doctor_cmd;
 pub mod enterprise_skills;
 pub mod error;
+pub mod file_lock;
+pub mod gitignore;
 pub mod hooks;
 pub mod index_cmd;
 pub mod index_fts;
@@ -19,6 +23,7 @@ pub mod lsp_manager;
 pub mod mcp_client;
 pub mod mcp_events;
 pub mod mcp_server;
+pub mod multimodal;
 pub mod plugin_lifecycle;
 pub mod plugins;
 pub mod policy_cmd;
@@ -30,6 +35,7 @@ pub mod review_cmd;
 pub mod routing_cmd;
 pub mod routing_state;
 pub mod rpc;
+pub mod runtime;
 pub mod security;
 pub mod server;
 pub mod server_sse;
@@ -40,6 +46,8 @@ pub mod skills;
 pub mod storage;
 pub mod team_cmd;
 pub mod team_runner;
+pub mod telemetry;
+pub mod time_util;
 #[cfg(feature = "tui")]
 pub mod tui;
 #[cfg(feature = "tui")]
@@ -107,7 +115,7 @@ Options:
       --json              Emit structured JSONL events on stdout (one-shot runs)
       --rpc               Newline-delimited JSON RPC on stdin/stdout
       --tui               Force the full-screen TUI
-      --theme <dark|light>  Force TUI palette
+      --theme <preset>      Force TUI palette (dark|light|indigo|aurora|paper|amber)
   -r, --repl              Force the line REPL instead of the TUI
       --cwd <dir>         Workspace root (default: current directory)
       --session <id>      Resume (or create) a named session in the workspace

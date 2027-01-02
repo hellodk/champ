@@ -113,10 +113,91 @@ impl ChampError {
         }
     }
 
+    pub fn mcp(server: impl Into<String>, message: impl Into<String>) -> Self {
+        Self::Mcp {
+            server: server.into(),
+            message: message.into(),
+        }
+    }
+
+    pub fn lsp(server: impl Into<String>, message: impl Into<String>) -> Self {
+        Self::Lsp {
+            server: server.into(),
+            message: message.into(),
+        }
+    }
+
+    pub fn config(message: impl Into<String>) -> Self {
+        Self::Config {
+            message: message.into(),
+        }
+    }
+
     pub fn validation(field: impl Into<String>, message: impl Into<String>) -> Self {
         Self::Validation {
             field: field.into(),
             message: message.into(),
+        }
+    }
+
+    /// Classify a legacy string error into the most specific [`ChampError`] variant.
+    pub fn from_message(message: impl Into<String>) -> Self {
+        let msg = message.into();
+        let lower = msg.to_ascii_lowercase();
+        if lower.contains("cancelled") || lower.contains("canceled") || lower.contains("interrupted")
+        {
+            return Self::Cancelled;
+        }
+        if lower.contains("timed out")
+            || lower.contains("timeout")
+            || lower.contains("wall-clock")
+            || lower.contains("deadline exceeded")
+        {
+            return Self::Timeout {
+                operation: msg,
+                elapsed_ms: 0,
+            };
+        }
+        if lower.contains("blocked by policy")
+            || lower.contains("policy denied")
+            || lower.contains("denied by policy")
+            || lower.contains("permission denied")
+            || lower.contains("read-only mode")
+        {
+            return Self::PolicyDenied {
+                rule: None,
+                message: msg,
+            };
+        }
+        if lower.contains("invalid config")
+            || lower.contains("unknown endpoint")
+            || lower.contains("invalid flag")
+            || lower.contains("invalid session id")
+            || lower.contains("cannot be combined with")
+        {
+            return Self::Validation {
+                field: "request".into(),
+                message: msg,
+            };
+        }
+        Self::Session { message: msg }
+    }
+
+    /// Structured machine-readable error code for JSON-RPC and HTTP responses.
+    pub fn error_code(&self) -> &'static str {
+        match self {
+            Self::Provider { .. } => "PROVIDER_ERROR",
+            Self::Tool { .. } => "TOOL_ERROR",
+            Self::Session { .. } => "SESSION_ERROR",
+            Self::PolicyDenied { .. } => "POLICY_DENIED",
+            Self::Mcp { .. } => "MCP_ERROR",
+            Self::Lsp { .. } => "LSP_ERROR",
+            Self::Config { .. } => "CONFIG_ERROR",
+            Self::Validation { .. } => "INVALID_INPUT",
+            Self::Cancelled => "CANCELLED",
+            Self::Timeout { .. } => "TIMEOUT",
+            Self::Io { .. } => "IO_ERROR",
+            Self::Internal { .. } => "INTERNAL_ERROR",
         }
     }
 
@@ -210,6 +291,70 @@ impl From<ChampError> for String {
     }
 }
 
+impl From<std::io::Error> for ChampError {
+    fn from(source: std::io::Error) -> Self {
+        Self::Io {
+            context: "I/O error".into(),
+            source,
+        }
+    }
+}
+
+impl From<serde_json::Error> for ChampError {
+    fn from(err: serde_json::Error) -> Self {
+        Self::Validation {
+            field: "json".into(),
+            message: err.to_string(),
+        }
+    }
+}
+
+/// Map a runtime error message onto deterministic POSIX CLI exit codes aligned with
+/// `ChampError::exit_code()`:
+/// - `130`: cancelled / interrupted
+/// - `124`: timed out / wall-clock budget exceeded
+/// - `3`: policy denied / blocked by policy
+/// - `2`: invalid usage / configuration / unknown endpoint
+/// - `1`: general operational failure
+pub fn exit_code_for_error_message(msg: &str) -> i32 {
+    let lower = msg.to_ascii_lowercase();
+    if lower.contains("cancelled") || lower.contains("canceled") || lower.contains("interrupted") {
+        return ChampError::Cancelled.exit_code();
+    }
+    if lower.contains("timed out")
+        || lower.contains("timeout")
+        || lower.contains("wall-clock")
+        || lower.contains("deadline exceeded")
+    {
+        return ChampError::timeout("", 0).exit_code();
+    }
+    if lower.contains("blocked by policy")
+        || lower.contains("policy denied")
+        || lower.contains("denied by policy")
+        || lower.contains("permission denied")
+        || lower.contains("read-only mode")
+    {
+        return ChampError::PolicyDenied {
+            rule: None,
+            message: String::new(),
+        }
+        .exit_code();
+    }
+    if lower.contains("invalid config")
+        || lower.contains("unknown endpoint")
+        || lower.contains("invalid flag")
+        || lower.contains("invalid session id")
+        || lower.contains("cannot be combined with")
+    {
+        return ChampError::Validation {
+            field: String::new(),
+            message: String::new(),
+        }
+        .exit_code();
+    }
+    1
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -254,5 +399,20 @@ mod tests {
 
         let bad_auth = ChampError::provider("openai", "401 invalid key", false, Some(401));
         assert!(!bad_auth.is_retryable());
+    }
+
+    #[test]
+    fn exit_code_for_error_message_maps_posix_codes() {
+        assert_eq!(exit_code_for_error_message("turn cancelled by user"), 130);
+        assert_eq!(
+            exit_code_for_error_message("command timed out after 120s"),
+            124
+        );
+        assert_eq!(
+            exit_code_for_error_message("blocked by policy: write_file"),
+            3
+        );
+        assert_eq!(exit_code_for_error_message("unknown endpoint \"foo\""), 2);
+        assert_eq!(exit_code_for_error_message("unexpected network failure"), 1);
     }
 }

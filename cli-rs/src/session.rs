@@ -304,7 +304,9 @@ pub fn discover_sessions_bounded(
         }
 
         let metadata = match fs::symlink_metadata(&path) {
-            Ok(metadata) if metadata.file_type().is_file() && !metadata.file_type().is_symlink() => {
+            Ok(metadata)
+                if metadata.file_type().is_file() && !metadata.file_type().is_symlink() =>
+            {
                 metadata
             }
             _ => {
@@ -395,34 +397,7 @@ pub fn discover_sessions_bounded(
 }
 
 pub fn format_last_activity_ist(ms: i64) -> String {
-    // Compute IST (UTC+5:30) manually to avoid tz deps.
-    if ms <= 0 {
-        return "unknown".to_string();
-    }
-    let total_secs = ms.div_euclid(1000);
-    let ist_secs = total_secs + (5 * 3600) + (30 * 60);
-    let days = ist_secs.div_euclid(86_400);
-    let time_of_day = ist_secs.rem_euclid(86_400);
-    let hour = time_of_day / 3600;
-    let min = (time_of_day % 3600) / 60;
-    let sec = time_of_day % 60;
-    let (year, month, day) = civil_from_days(days);
-    let month_name = match month {
-        1 => "Jan",
-        2 => "Feb",
-        3 => "Mar",
-        4 => "Apr",
-        5 => "May",
-        6 => "Jun",
-        7 => "Jul",
-        8 => "Aug",
-        9 => "Sep",
-        10 => "Oct",
-        11 => "Nov",
-        12 => "Dec",
-        _ => "???",
-    };
-    format!("{day:02} {month_name} {year}, {hour:02}:{min:02}:{sec:02} IST")
+    crate::time_util::format_unix_ms_with_offset(ms, 330, "IST")
 }
 
 pub fn format_relative_age(ms: i64, now_ms: i64) -> String {
@@ -441,21 +416,6 @@ pub fn format_relative_age(ms: i64, now_ms: i64) -> String {
     }
 }
 
-// Howard Hinnant civil_from_days algorithm (public domain).
-fn civil_from_days(z: i64) -> (i64, i64, i64) {
-    let z = z + 719_468;
-    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
-    let doe = z - era * 146_097;
-    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
-    let y = yoe + era * 400;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    let d = doy - (153 * mp + 2) / 5 + 1;
-    let m = if mp < 10 { mp + 3 } else { mp - 9 };
-    let year = y + if m <= 2 { 1 } else { 0 };
-    (year, m, d)
-}
-
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SessionReplay {
     pub messages: Vec<Value>,
@@ -467,6 +427,18 @@ pub struct SessionReplay {
 /// `resumedHistory()` (checkpoint bounding + optional summary/elided context).
 pub fn load_session_replay(workspace: &Path, session_id: &str) -> Result<SessionReplay, String> {
     let Some(path) = resolve_session_path(workspace, session_id)? else {
+        // Fallback to live SQLite session store (e.g. sessions forked via `/fork` or `session-db`).
+        if let Ok(store) = crate::storage::open_workspace_store(workspace) {
+            use crate::storage::SessionStore as _;
+            if let Ok(Some(_)) = store.get_session(session_id) {
+                if let Ok(messages) = store.load_messages(session_id, None) {
+                    return Ok(SessionReplay {
+                        messages,
+                        resume_system: None,
+                    });
+                }
+            }
+        }
         return Ok(SessionReplay {
             messages: Vec::new(),
             resume_system: None,
@@ -690,8 +662,12 @@ fn ensure_session_path_contained(
     }
     let parent_canon = fs::canonicalize(parent)
         .map_err(|e| format!("failed to resolve session parent {}: {e}", parent.display()))?;
-    let sessions_canon = fs::canonicalize(&dir)
-        .map_err(|e| format!("failed to resolve sessions directory {}: {e}", dir.display()))?;
+    let sessions_canon = fs::canonicalize(&dir).map_err(|e| {
+        format!(
+            "failed to resolve sessions directory {}: {e}",
+            dir.display()
+        )
+    })?;
     if parent_canon != sessions_canon {
         return Err(format!(
             "session path does not match session id: {}",
@@ -908,7 +884,10 @@ fn message_to_openai(msg: &Value) -> Option<Value> {
 
 pub fn sessions_report(workspace: &Path) -> Result<String, String> {
     let Some(dir) = validated_sessions_dir(workspace)? else {
-        return Ok(format!("no sessions in {}\n", sessions_dir(workspace).display()));
+        return Ok(format!(
+            "no sessions in {}\n",
+            sessions_dir(workspace).display()
+        ));
     };
     let sessions = list_sessions(workspace)?;
     let sessions: Vec<SessionSummary> = sessions
@@ -1198,7 +1177,11 @@ mod tests {
             "{\"v\":1,\"kind\":\"header\",\"id\":\"outside-1\",\"createdAt\":1000,\"workspace\":\"/outside\",\"model\":\"m1\"}\n",
             "{\"v\":1,\"kind\":\"messages\",\"seq\":1,\"at\":2000,\"messages\":[{\"role\":\"user\",\"content\":\"EXTERNAL_SESSION_SENTINEL\"}]}\n"
         );
-        fs::write(sessions_dir(&external).join("outside-1.jsonl"), external_log).unwrap();
+        fs::write(
+            sessions_dir(&external).join("outside-1.jsonl"),
+            external_log,
+        )
+        .unwrap();
         fs::remove_dir_all(sessions_dir(&ws)).unwrap();
         symlink(sessions_dir(&external), sessions_dir(&ws)).unwrap();
 
@@ -1206,9 +1189,11 @@ mod tests {
         assert!(load_session_messages(&ws, "outside-1").is_err());
         assert!(export_session(&ws, "outside-1", false).is_err());
         assert!(delete_session(&ws, "outside-1").is_err());
-        assert!(fs::read_to_string(sessions_dir(&external).join("outside-1.jsonl"))
-            .unwrap()
-            .contains("EXTERNAL_SESSION_SENTINEL"));
+        assert!(
+            fs::read_to_string(sessions_dir(&external).join("outside-1.jsonl"))
+                .unwrap()
+                .contains("EXTERNAL_SESSION_SENTINEL")
+        );
 
         let _ = fs::remove_dir_all(&ws);
         let _ = fs::remove_dir_all(&external);

@@ -6,7 +6,6 @@
 //!   (`cargo check --tests`, `npm test`, or `pytest -q`).
 //! - Any other non-empty string: executed directly as the verification command.
 
-use std::io::Read;
 use std::path::Path;
 use std::process::Stdio;
 use std::time::{Duration, Instant};
@@ -20,7 +19,6 @@ const CAPTURE_CHUNK_BYTES: usize = 8192;
 const DEFAULT_VERIFY_TIMEOUT_SECS: u64 = 120;
 const MIN_VERIFY_TIMEOUT_SECS: u64 = 1;
 const MAX_VERIFY_TIMEOUT_SECS: u64 = 1800;
-const SYNC_POLL_INTERVAL_MS: u64 = 25;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct VerifyResult {
@@ -144,94 +142,7 @@ pub fn run_verify_command_with_timeout(
     command: &str,
     timeout: Duration,
 ) -> VerifyResult {
-    let start = Instant::now();
-    let mut cmd = match super::jobs::build_shell_command_std(workspace, command) {
-        Ok(c) => c,
-        Err(reason) => {
-            return VerifyResult {
-                command: command.to_string(),
-                passed: false,
-                timed_out: false,
-                exit_code: None,
-                output_tail: reason,
-                duration_ms: start.elapsed().as_millis() as u64,
-            };
-        }
-    };
-    #[cfg(unix)]
-    {
-        use std::os::unix::process::CommandExt;
-        unsafe {
-            cmd.pre_exec(|| {
-                libc::setpgid(0, 0);
-                Ok(())
-            });
-        }
-    }
-    cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
-    let mut child = match cmd.spawn() {
-        Ok(c) => c,
-        Err(e) => {
-            return VerifyResult {
-                command: command.to_string(),
-                passed: false,
-                timed_out: false,
-                exit_code: None,
-                output_tail: format!("failed to launch verify command: {e}"),
-                duration_ms: start.elapsed().as_millis() as u64,
-            };
-        }
-    };
-    let pid = Some(child.id());
-    let stdout_handle = child
-        .stdout
-        .take()
-        .map(|s| std::thread::spawn(move || drain_bounded_sync(s)));
-    let stderr_handle = child
-        .stderr
-        .take()
-        .map(|s| std::thread::spawn(move || drain_bounded_sync(s)));
-
-    let mut timed_out = false;
-    let status = loop {
-        match child.try_wait() {
-            Ok(Some(st)) => break Some(st),
-            Ok(None) => {
-                if start.elapsed() >= timeout {
-                    timed_out = true;
-                    super::jobs::terminate_process_group(pid);
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    break None;
-                }
-                std::thread::sleep(Duration::from_millis(SYNC_POLL_INTERVAL_MS));
-            }
-            Err(_) => {
-                super::jobs::terminate_process_group(pid);
-                let _ = child.kill();
-                let _ = child.wait();
-                break None;
-            }
-        }
-    };
-
-    let (stdout_bytes, stdout_truncated) = stdout_handle
-        .and_then(|h| h.join().ok())
-        .unwrap_or_default();
-    let (stderr_bytes, stderr_truncated) = stderr_handle
-        .and_then(|h| h.join().ok())
-        .unwrap_or_default();
-    build_verify_result(
-        command,
-        status,
-        timed_out,
-        false,
-        timeout,
-        &stdout_bytes,
-        &stderr_bytes,
-        stdout_truncated || stderr_truncated,
-        start.elapsed().as_millis() as u64,
-    )
+    crate::runtime::block_on(run_verify_command_async(workspace, command, timeout, None))
 }
 
 pub async fn run_verify_command_async(
@@ -416,25 +327,6 @@ fn append_bounded(kept: &mut Vec<u8>, chunk: &[u8]) {
     kept.extend_from_slice(chunk);
 }
 
-/// Drain a child stream to EOF without buffering unbounded output.
-fn drain_bounded_sync<R: Read>(mut reader: R) -> (Vec<u8>, bool) {
-    let mut kept = Vec::new();
-    let mut truncated = false;
-    let mut chunk = [0u8; CAPTURE_CHUNK_BYTES];
-    loop {
-        match reader.read(&mut chunk) {
-            Ok(0) => return (kept, truncated),
-            Ok(n) => {
-                if n == MAX_CAPTURE_BYTES || kept.len().saturating_add(n) > MAX_CAPTURE_BYTES {
-                    truncated = true;
-                }
-                append_bounded(&mut kept, &chunk[..n]);
-            }
-            Err(_) => return (kept, truncated),
-        }
-    }
-}
-
 /// Drain an async child stream to EOF without buffering unbounded output.
 async fn drain_bounded_async<R: tokio::io::AsyncRead + Unpin>(mut reader: R) -> (Vec<u8>, bool) {
     let mut kept = Vec::new();
@@ -528,8 +420,10 @@ mod tests {
 
         let prev_iso = std::env::var_os("CHAMP_REQUIRE_OS_ISOLATION");
         let prev_bwrap = std::env::var_os("CHAMP_BWRAP_BIN");
+        let prev_sb = std::env::var_os("CHAMP_SANDBOX_EXEC_BIN");
         std::env::set_var("CHAMP_REQUIRE_OS_ISOLATION", "1");
         std::env::set_var("CHAMP_BWRAP_BIN", "/nonexistent/bwrap-missing");
+        std::env::set_var("CHAMP_SANDBOX_EXEC_BIN", "/nonexistent/sandbox-exec-missing");
         let blocked = run_verify_command(&ws, "echo should-not-run");
         match prev_iso {
             Some(v) => std::env::set_var("CHAMP_REQUIRE_OS_ISOLATION", v),
@@ -538,6 +432,10 @@ mod tests {
         match prev_bwrap {
             Some(v) => std::env::set_var("CHAMP_BWRAP_BIN", v),
             None => std::env::remove_var("CHAMP_BWRAP_BIN"),
+        }
+        match prev_sb {
+            Some(v) => std::env::set_var("CHAMP_SANDBOX_EXEC_BIN", v),
+            None => std::env::remove_var("CHAMP_SANDBOX_EXEC_BIN"),
         }
         assert!(!blocked.passed);
         assert!(blocked.output_tail.contains("failing closed"));
