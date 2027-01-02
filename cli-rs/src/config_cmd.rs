@@ -1053,7 +1053,7 @@ pub fn run_config(workspace: &Path, cmd: ConfigCommand) -> (i32, String, String)
             export_config(workspace, true, true)
         }
         ConfigCommand::Migrate { dry_run } => migrate_from_yaml(dry_run),
-        ConfigCommand::ScrubSecrets { dry_run } => scrub_yaml_secrets(dry_run),
+        ConfigCommand::ScrubSecrets { dry_run } => clean_migrated_yaml_entries(dry_run),
         ConfigCommand::Routing { mode } => set_routing_mode(&mode),
         ConfigCommand::Edit => run_config_edit(),
     }
@@ -1689,7 +1689,7 @@ fn strip_provider_api_keys(yaml_text: &str, kinds: &HashSet<String>) -> String {
     out.join("\n")
 }
 
-fn scrub_yaml_secrets(dry_run: bool) -> (i32, String, String) {
+fn clean_migrated_yaml_entries(dry_run: bool) -> (i32, String, String) {
     let path = config_path();
     let text = match fs::read_to_string(&path) {
         Ok(t) => t,
