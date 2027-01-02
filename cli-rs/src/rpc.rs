@@ -1911,6 +1911,45 @@ mod tests {
 
     #[test]
     fn rpc_v2_parity_methods_capabilities_plan_steer_fork_search_and_rewind_work() {
+        let _guard = crate::security::TEST_ENV_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let home = std::env::temp_dir().join(format!("champ-rpc-p2-home-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&home);
+        std::fs::create_dir_all(home.join(".champ")).unwrap();
+        let prev_home = std::env::var_os("HOME");
+        let prev_champ_home = std::env::var_os("CHAMP_HOME");
+        let prev_profile = std::env::var_os("CHAMP_PERMISSION_PROFILE");
+        std::env::set_var("HOME", &home);
+        std::env::set_var("CHAMP_HOME", &home);
+        std::env::remove_var("CHAMP_PERMISSION_PROFILE");
+        struct RestoreEnv {
+            home: Option<std::ffi::OsString>,
+            champ_home: Option<std::ffi::OsString>,
+            profile: Option<std::ffi::OsString>,
+        }
+        impl Drop for RestoreEnv {
+            fn drop(&mut self) {
+                match self.home.take() {
+                    Some(v) => std::env::set_var("HOME", v),
+                    None => std::env::remove_var("HOME"),
+                }
+                match self.champ_home.take() {
+                    Some(v) => std::env::set_var("CHAMP_HOME", v),
+                    None => std::env::remove_var("CHAMP_HOME"),
+                }
+                match self.profile.take() {
+                    Some(v) => std::env::set_var("CHAMP_PERMISSION_PROFILE", v),
+                    None => std::env::remove_var("CHAMP_PERMISSION_PROFILE"),
+                }
+            }
+        }
+        let _restore = RestoreEnv {
+            home: prev_home,
+            champ_home: prev_champ_home,
+            profile: prev_profile,
+        };
+
         let ws = std::env::temp_dir().join(format!("champ-rpc-p2-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&ws);
         std::fs::create_dir_all(&ws).unwrap();
@@ -1990,7 +2029,12 @@ mod tests {
         assert_eq!(by_id(1)["result"]["capabilitiesVersion"], 2);
         assert_eq!(by_id(1)["result"]["features"]["midTurnSteering"], true);
 
-        assert_eq!(by_id(2)["ok"], true);
+        assert_eq!(
+            by_id(2)["ok"],
+            true,
+            "set_plan_mode failed: {}",
+            by_id(2)
+        );
         assert_eq!(by_id(2)["result"]["mode"], "plan");
 
         assert_eq!(by_id(3)["result"]["planMode"], true);
@@ -2006,5 +2050,6 @@ mod tests {
         assert_eq!(by_id(7)["result"]["sessionId"], "rpc-p2-fork");
 
         let _ = std::fs::remove_dir_all(&ws);
+        let _ = std::fs::remove_dir_all(&home);
     }
 }
