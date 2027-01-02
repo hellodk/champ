@@ -21,7 +21,7 @@ alwaysApply: true
 | Merge/push to `develop` | **Tier B** — integration matrix |
 | macOS ARM | **`ci:full-platform`** label, `workflow_dispatch`, or nightly — not every PR |
 
-Local **pre-push** runs fast CI (`CHAMP_LOCAL_CI_FAST=1`). Full parity: `pnpm run test:ci:local`. Bypass only with `CHAMP_SKIP_PRE_PUSH=1` and note it in the PR.
+Local **pre-push is off by default** (set `CHAMP_ENABLE_PRE_PUSH=1` to enable path-scoped fast CI). Full parity: `pnpm run test:ci:local`; quick scoped: `pnpm run test:ci:scoped`.
 
 ## Before you push
 

@@ -26,7 +26,7 @@ Maintain in GitHub **Settings → Branches**: require PR + status checks on **`d
 | PR → `develop` | **Tier A** path-scoped checks | **Opt-in** only (`ci:full-platform` label) |
 | Push to `develop` | **Tier B** integration (Linux + Windows matrix) | Nightly / label / dispatch |
 | Push to `master` | Same as Tier B + release workflow | `full-platform.yml` schedule |
-| Local `git push` | **Fast** pre-push via `.husky/pre-push` (`CHAMP_LOCAL_CI_FAST=1`) | Not run locally by default |
+| Local `git push` | **No pre-push CI by default** (opt-in: `CHAMP_ENABLE_PRE_PUSH=1`) | Path-scoped when enabled |
 
 Routine PR CI is already **Linux + Windows** only; **macOS validation** runs when `needs.changes.outputs.full_platform == 'true'` (label `ci:full-platform`, `workflow_dispatch`, or nightly `full-platform.yml`). See `.github/workflows/ci.yml`.
 
@@ -62,7 +62,7 @@ Optional: subscribe PR checks with Cursor `subscribe_github_ci` on the PR URL af
 
 1. Branch from latest `develop`: `git fetch origin develop && git checkout -b feat/... origin/develop`
 2. Run **targeted** tests for touched areas (not full matrix unless requested).
-3. Push; pre-push runs **fast** local CI. Skip only when intentional: `CHAMP_SKIP_PRE_PUSH=1 git push` (document why in PR).
+3. **Push freely** — `.husky/pre-push` does not run CI unless you set `CHAMP_ENABLE_PRE_PUSH=1`. Use targeted tests locally; optional scoped sweep: `pnpm run test:ci:scoped` (paths vs `github/develop`). Full parity before merge: `pnpm run test:ci:local`.
 4. Open **draft** PR → `develop`; add `ci:full-platform` if you touched `cli-rs/`, packaging, or macOS-specific paths.
 5. Fix failures on **your branch**; do not merge to `develop` until required checks are green.
 

@@ -1,25 +1,18 @@
 #!/usr/bin/env node
 
 /**
- * Local CI parity runner matching `.github/workflows/ci.yml`:
- *   1. Parallel static checks: eslint, tsc --noEmit, build:webview
- *   2. Unit tests (vitest.config.ts)
- *   3. Integration tests (vitest.integration.config.ts)
- *   4. E2E tests (vitest.e2e.config.ts)
+ * Local CI parity runner matching `.github/workflows/ci.yml`.
  *
- * Speed & case-by-case exclusions:
- *   - CHAMP_LOCAL_CI_FAST=1 (default in .husky/pre-push): skips slow tarball
- *     packing/global-install E2E specs (`cli-packaging.test.ts`,
- *     `browser-runtime-packaging.test.ts`) so pushes stay fast.
- *   - CHAMP_LOCAL_CI_AUDIT=1: also runs `pnpm audit --audit-level=critical`
- *     (skipped by default locally because it requires live registry network).
- *   - CHAMP_LOCAL_CI_EXCLUDE="a.test.ts,b.test.ts": comma-separated extra
- *     Vitest `--exclude` patterns for case-by-case local exclusions.
- *   - CHAMP_SKIP_PRE_PUSH=1: bypasses the pre-push hook cleanly.
+ * Modes:
+ *   - Full: `pnpm run test:ci:local` (CHAMP_LOCAL_CI_FULL=1)
+ *   - Path-scoped: CHAMP_LOCAL_CI_SCOPED=1 + CHAMP_LOCAL_CI_BASE (default github/develop)
+ *
+ * Pre-push is off by default; see `.husky/pre-push`.
  */
 
 import { spawn } from "node:child_process";
 import process from "node:process";
+import { formatScope, resolveScopeFromGit } from "./ci-local-scope.mjs";
 
 if (process.env.CHAMP_SKIP_PRE_PUSH === "1") {
   console.log("[local-ci] CHAMP_SKIP_PRE_PUSH=1 — skipping local CI checks.");
@@ -27,8 +20,14 @@ if (process.env.CHAMP_SKIP_PRE_PUSH === "1") {
 }
 
 const isWin = process.platform === "win32";
+const fullMode = process.env.CHAMP_LOCAL_CI_FULL === "1";
+const scopedMode =
+  process.env.CHAMP_LOCAL_CI_SCOPED === "1" ||
+  (!fullMode && process.env.CHAMP_LOCAL_CI_SCOPED !== "0");
 const fastMode = process.env.CHAMP_LOCAL_CI_FAST === "1";
 const runAudit = process.env.CHAMP_LOCAL_CI_AUDIT === "1";
+const diffBase = process.env.CHAMP_LOCAL_CI_BASE?.trim() || "github/develop";
+const skipRustClean = process.env.CHAMP_SKIP_RUST_CLEAN === "1" || fastMode;
 
 const extraExcludes = (process.env.CHAMP_LOCAL_CI_EXCLUDE ?? "")
   .split(",")
@@ -58,13 +57,16 @@ if (fastMode) {
     "test/e2e/browser-runtime-packaging.test.ts",
   );
   excludedReasons.push(
-    "test/e2e/cli-packaging.test.ts & browser-runtime-packaging.test.ts: slow tarball/global-install tests skipped in CHAMP_LOCAL_CI_FAST=1 (run `npm run test:ci:local` for full E2E)",
+    "test/e2e/cli-packaging.test.ts & browser-runtime-packaging.test.ts: skipped in CHAMP_LOCAL_CI_FAST=1 (use `pnpm run test:ci:local` for full E2E)",
   );
 }
 
-// Pushing from a linked worktree makes the pre-push hook export GIT_DIR.
-// Passing it to the test runners makes temp-repo suites operate on the
-// developer's checkout, so spawn every check without those variables (#367).
+if (skipRustClean) {
+  excludedReasons.push(
+    "Rust artifact cleanup: skipped in fast mode (set CHAMP_SKIP_RUST_CLEAN=0 to force)",
+  );
+}
+
 const childEnv = { ...process.env };
 for (const key of [
   "GIT_DIR",
@@ -106,10 +108,14 @@ function vitestArgs(configFile, excludes) {
 }
 
 async function main() {
+  const useScoped = scopedMode && !fullMode;
+  const scope = resolveScopeFromGit({ diffBase, full: !useScoped });
   const totalStart = Date.now();
-  console.log(
-    `[local-ci] Starting local CI parity (${fastMode ? "fast pre-push" : "full"} mode)...`,
-  );
+  const modeLabel = fullMode ? "full" : useScoped ? `scoped vs ${diffBase}` : "full";
+  console.log(`[local-ci] Starting (${modeLabel}, ${fastMode ? "fast" : "full suites"})...`);
+  if (useScoped) {
+    console.log(`[local-ci] Scope: ${formatScope(scope)} (${scope.mode})`);
+  }
   if (excludedReasons.length > 0) {
     console.log("[local-ci] Excluded checks:");
     for (const reason of excludedReasons) {
@@ -117,62 +123,84 @@ async function main() {
     }
   }
 
-  // Stage 1: Run static checks and webview build in parallel
-  const stage1 = [
-    runCommand("Lint", "npx", ["eslint", "src/", "test/", "--ext", ".ts,.tsx"]),
-    runCommand("Type Check", "npx", ["tsc", "--noEmit"]),
-    runCommand("Build Webview", "npm", ["run", "build:webview"]),
-  ];
-  if (runAudit) {
+  if (
+    !scope.tsLight &&
+    !scope.rust &&
+    !scope.runUnit &&
+    !scope.runIntegration &&
+    !scope.runE2e
+  ) {
+    console.log("[local-ci] No CI-relevant paths changed — nothing to run.");
+    return;
+  }
+
+  const stage1 = [];
+  if (scope.tsLight) {
+    stage1.push(
+      runCommand("Lint", "npx", ["eslint", "src/", "test/", "--ext", ".ts,.tsx"]),
+      runCommand("Type Check", "npx", ["tsc", "--noEmit"]),
+      runCommand("Build Webview", "npm", ["run", "build:webview"]),
+    );
+  }
+  if (runAudit && scope.tsLight) {
     stage1.push(
       runCommand("Supply Chain", "pnpm", ["audit", "--audit-level=critical"]),
     );
   }
-  await Promise.all(stage1);
+  if (stage1.length > 0) {
+    await Promise.all(stage1);
+  }
 
-  try {
-    await runCommand("Rust CLI Tests", "cargo", [
-      "test",
-      "--manifest-path",
-      "cli-rs/Cargo.toml",
-      "--",
-      "--test-threads=1",
-    ]);
-  } finally {
-    if (process.env.CHAMP_SKIP_RUST_CLEAN !== "1") {
-      try {
-        await runCommand("Clean Rust Artifacts", "bash", [
-          "scripts/clean-rust-artifacts.sh",
-        ]);
-      } catch (err) {
-        console.warn(
-          `[local-ci] warning: Rust artifact cleanup failed: ${err instanceof Error ? err.message : String(err)}`,
-        );
+  if (scope.rust) {
+    try {
+      await runCommand("Rust CLI Tests", "cargo", [
+        "test",
+        "--manifest-path",
+        "cli-rs/Cargo.toml",
+        "--",
+        "--test-threads=1",
+      ]);
+    } finally {
+      if (!skipRustClean) {
+        try {
+          await runCommand("Clean Rust Artifacts", "bash", [
+            "scripts/clean-rust-artifacts.sh",
+          ]);
+        } catch (err) {
+          console.warn(
+            `[local-ci] warning: Rust artifact cleanup failed: ${err instanceof Error ? err.message : String(err)}`,
+          );
+        }
       }
     }
   }
 
-  // Stage 2: Run Unit, Integration, and E2E suites
-  await runCommand("Unit Tests", "npx", vitestArgs("vitest.config.ts", extraExcludes));
-  await runCommand("Webview Unit Tests", "npx", [
-    "vitest",
-    "run",
-    "--config",
-    "webview-ui/vitest.config.ts",
-  ]);
-  await runCommand(
-    "Integration Tests",
-    "npx",
-    vitestArgs("vitest.integration.config.ts", integrationExcludes),
-  );
-  await runCommand(
-    "E2E Tests",
-    "npx",
-    vitestArgs("vitest.e2e.config.ts", e2eExcludes),
-  );
+  if (scope.runUnit) {
+    await runCommand("Unit Tests", "npx", vitestArgs("vitest.config.ts", extraExcludes));
+    await runCommand("Webview Unit Tests", "npx", [
+      "vitest",
+      "run",
+      "--config",
+      "webview-ui/vitest.config.ts",
+    ]);
+  }
+  if (scope.runIntegration) {
+    await runCommand(
+      "Integration Tests",
+      "npx",
+      vitestArgs("vitest.integration.config.ts", integrationExcludes),
+    );
+  }
+  if (scope.runE2e) {
+    await runCommand(
+      "E2E Tests",
+      "npx",
+      vitestArgs("vitest.e2e.config.ts", e2eExcludes),
+    );
+  }
 
   const totalSec = ((Date.now() - totalStart) / 1000).toFixed(1);
-  console.log(`[local-ci] All local CI gates passed in ${totalSec}s.`);
+  console.log(`[local-ci] All selected gates passed in ${totalSec}s.`);
 }
 
 main().catch((err) => {
