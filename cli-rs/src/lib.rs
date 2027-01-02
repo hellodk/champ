@@ -89,8 +89,8 @@ Commands:
                                           Manage persistent cross-session memory bank
   policy show|validate|test <cases.json> [--headless] [--json]
                                           Inspect, validate, or test layered tool policy
-  review list|show|diff|accept|reject|dismiss [id] [--force]
-                                          Review pending file edits
+  review list|show|diff|accept|reject|dismiss [id] [--file <p>] [--hunk <n>] [--force]
+                                          Review pending file edits (whole review or per-hunk)
   mcp status|list|tools|call <tool> [json]|serve [--read-only]
                                           Inspect/call MCP servers or run Champ as MCP server
   lsp status|list|diagnostics [path]|doctor
@@ -110,7 +110,7 @@ Interactive TUI / REPL:
   !<cmd> / ! <cmd>        Run a local shell command directly (e.g. `! ls -ltr`)
   /<skill> [args]         Invoke a skill (`/skills` lists built-in, user & plugin skills)
   /help /model /endpoints /onboard /settings /doctor /sessions /tasks /compact /rewind /mode
-  /plan /details /memory /mcp /lsp /plugins /jobs /logs /queue /copy [code] /mouse [on|off] /clear /quit
+  /plan /details /memory /commit [msg] /diff [path] /mcp /lsp /plugins /jobs /logs /queue /copy [code] /mouse [on|off] /clear /quit
 
 Options:
   -h, --help              Show this help
@@ -131,7 +131,8 @@ Options:
       --api-key <key>     Override the API key (prefer env/credential store)
       --max-iter <n>      Maximum tool-calling iterations (default: 40)
       --skill <name>      Run a skill in one-shot mode
-      --file <path>       Target file context for skills and rules
+      --file <path>       Target file context for skills, rules, and `champ review`
+      --hunk <n>          1-based hunk index for `champ review accept|reject`
       --list-skills       List available skills and exit
       --no-skills         Skip workspace/user skill directories
       --endpoint <id>     Filter models by endpoint

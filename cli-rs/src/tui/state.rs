@@ -2266,6 +2266,14 @@ impl TuiState {
                 "/memory".into(),
                 "Inspect or save cross-session memory entries".into(),
             ),
+            (
+                "/commit".into(),
+                "Commit last turn's agent edits with dirty-tree isolation".into(),
+            ),
+            (
+                "/diff".into(),
+                "Show bounded working tree git diff (/diff [path])".into(),
+            ),
             ("/details".into(), "Show workspace runtime context".into()),
             ("/skill".into(), "Activate a skill".into()),
             ("/skills".into(), "List available skills".into()),

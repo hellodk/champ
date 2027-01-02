@@ -47,12 +47,18 @@ fn store_path(cwd: &Path) -> PathBuf {
 }
 
 fn review_lock_path(cwd: &Path) -> PathBuf {
-    cwd.join(".champ").join(".reviews.lock")
+    crate::remote_ssh::effective_local_state_dir(cwd)
+        .join(".champ")
+        .join(".reviews.lock")
 }
 
-fn acquire_review_lock(cwd: &Path, exclusive: bool) -> Result<crate::file_lock::AdvisoryFileLock, String> {
+fn acquire_review_lock(
+    cwd: &Path,
+    exclusive: bool,
+) -> Result<crate::file_lock::AdvisoryFileLock, String> {
+    let state_root = crate::remote_ssh::effective_local_state_dir(cwd);
     let lock_path = review_lock_path(cwd);
-    crate::file_lock::AdvisoryFileLock::acquire_under(cwd, &lock_path, exclusive)
+    crate::file_lock::AdvisoryFileLock::acquire_under(&state_root, &lock_path, exclusive)
 }
 
 fn read_doc(cwd: &Path) -> ReviewDocument {
@@ -133,17 +139,167 @@ fn detect_conflicts_in_entry(cwd: &Path, entry: &mut ReviewEntry) -> bool {
     any_conflict
 }
 
-fn apply(
+fn normalize_rel_filter(path: &str) -> String {
+    path.trim()
+        .replace('\\', "/")
+        .trim_start_matches("./")
+        .to_string()
+}
+
+fn recompute_entry_status(entry: &mut ReviewEntry) {
+    if entry.edits.is_empty() {
+        return;
+    }
+    let all_accepted = entry
+        .edits
+        .iter()
+        .all(|e| entry.file_statuses.get(&e.path).map(String::as_str) == Some("accepted"));
+    let all_rejected = entry
+        .edits
+        .iter()
+        .all(|e| entry.file_statuses.get(&e.path).map(String::as_str) == Some("rejected"));
+    entry.status = if all_accepted {
+        "accepted".to_string()
+    } else if all_rejected {
+        "rejected".to_string()
+    } else if entry
+        .edits
+        .iter()
+        .any(|e| entry.file_statuses.get(&e.path).map(String::as_str) == Some("conflicting"))
+    {
+        "conflicting".to_string()
+    } else {
+        "pending".to_string()
+    };
+}
+
+fn apply_scoped(
     cwd: &Path,
     doc: &mut ReviewDocument,
     id: &str,
     status: &str,
     force: bool,
+    file_filter: Option<&str>,
+    hunk_index: Option<usize>,
 ) -> Result<Option<ReviewEntry>, String> {
     let Some(entry) = doc.entries.iter_mut().find(|e| e.id == id) else {
         return Ok(None);
     };
-    for edit in &entry.edits {
+
+    // Resolve target file when --hunk or --file is supplied.
+    let target_indices: Vec<usize> = match file_filter {
+        Some(f) => {
+            let norm = normalize_rel_filter(f);
+            let matched: Vec<usize> = entry
+                .edits
+                .iter()
+                .enumerate()
+                .filter(|(_, e)| normalize_rel_filter(&e.path) == norm)
+                .map(|(idx, _)| idx)
+                .collect();
+            if matched.is_empty() {
+                return Err(format!(
+                    "review \"{id}\" does not contain file \"{f}\""
+                ));
+            }
+            matched
+        }
+        None => {
+            if hunk_index.is_some() && entry.edits.len() > 1 {
+                let files = entry
+                    .edits
+                    .iter()
+                    .map(|e| e.path.as_str())
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                return Err(format!(
+                    "--hunk requires --file when review \"{id}\" has multiple files ({files})"
+                ));
+            }
+            (0..entry.edits.len()).collect()
+        }
+    };
+
+    if let Some(hunk_num) = hunk_index {
+        let edit_idx = target_indices[0];
+        let edit = entry.edits[edit_idx].clone();
+        let Some(target) = is_safe_path(cwd, &edit.path) else {
+            return Err(format!("unsafe review path: {}", edit.path));
+        };
+        let expected = entry
+            .base_hashes
+            .get(&edit.path)
+            .cloned()
+            .unwrap_or_else(|| hash(&edit.new_content));
+        let current = fs::read_to_string(&target).ok();
+        if current.as_ref().map(|c| hash(c)) != Some(expected) && !force {
+            let reason = if current.is_none() {
+                format!("file {} no longer exists", edit.path)
+            } else {
+                "the file changed after it was recorded".to_string()
+            };
+            entry.status = "conflicting".to_string();
+            entry
+                .file_statuses
+                .insert(edit.path.clone(), "conflicting".to_string());
+            entry
+                .conflict_reasons
+                .insert(edit.path.clone(), reason.clone());
+            return Err(format!(
+                "review \"{id}\" is stale for {}: {reason} (use --force to overwrite or dismiss to keep current file)",
+                edit.path
+            ));
+        }
+
+        let segments = diff_segments(&edit.old_content, &edit.new_content);
+        let total_hunks = segments
+            .iter()
+            .filter(|s| matches!(s, DiffSegment::Hunk { .. }))
+            .count();
+        if hunk_num == 0 || hunk_num > total_hunks {
+            return Err(format!(
+                "hunk #{hunk_num} out of range for {} (has {total_hunks} hunk(s))",
+                edit.path
+            ));
+        }
+
+        let decisions = entry
+            .hunk_decisions
+            .entry(edit.path.clone())
+            .or_default();
+        decisions.insert(hunk_num.to_string(), status.to_string());
+
+        let written = reconstruct_from_segments(&segments, decisions);
+        if let Some(parent) = target.parent() {
+            fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+        }
+        crate::security::write_atomic_secure(&target, written.as_bytes(), false)?;
+        // Keep base_hashes aligned with the exact post-hunk disk bytes so subsequent
+        // --hunk accept/reject calls never false-conflict.
+        entry.base_hashes.insert(edit.path.clone(), hash(&written));
+        entry.conflict_reasons.remove(&edit.path);
+
+        let all_hunks_accepted = (1..=total_hunks)
+            .all(|n| decisions.get(&n.to_string()).map(String::as_str) == Some("accepted"));
+        let all_hunks_rejected = (1..=total_hunks)
+            .all(|n| decisions.get(&n.to_string()).map(String::as_str) == Some("rejected"));
+        let file_status = if all_hunks_accepted {
+            "accepted"
+        } else if all_hunks_rejected {
+            "rejected"
+        } else {
+            "partial"
+        };
+        entry
+            .file_statuses
+            .insert(edit.path.clone(), file_status.to_string());
+        entry.forced = entry.forced || force;
+        recompute_entry_status(entry);
+        return Ok(Some(entry.clone()));
+    }
+
+    for edit_idx in target_indices {
+        let edit = entry.edits[edit_idx].clone();
         let Some(target) = is_safe_path(cwd, &edit.path) else {
             continue;
         };
@@ -185,9 +341,17 @@ fn apply(
             .file_statuses
             .insert(edit.path.clone(), status.to_string());
         entry.conflict_reasons.remove(&edit.path);
+        // Record whole-file decision across all hunks for consistency.
+        let total_hunks = split_into_hunks(&edit.old_content, &edit.new_content).len();
+        if total_hunks > 0 {
+            let dec = entry.hunk_decisions.entry(edit.path.clone()).or_default();
+            for n in 1..=total_hunks {
+                dec.insert(n.to_string(), status.to_string());
+            }
+        }
     }
-    entry.status = status.to_string();
-    entry.forced = force;
+    entry.forced = entry.forced || force;
+    recompute_entry_status(entry);
     Ok(Some(entry.clone()))
 }
 
@@ -316,7 +480,7 @@ pub fn run_review(cwd: &Path, cmd: ReviewCommand) -> (i32, String, String) {
                 Err(e) => (1, String::new(), format!("champ: {e}\n")),
             }
         }
-        ReviewCommand::Diff { id } => {
+        ReviewCommand::Diff { id, file } => {
             let Some(entry) = doc.entries.iter().find(|e| e.id == id) else {
                 return (
                     1,
@@ -324,25 +488,65 @@ pub fn run_review(cwd: &Path, cmd: ReviewCommand) -> (i32, String, String) {
                     format!("champ: unknown review id \"{id}\"\n"),
                 );
             };
+            let norm_filter = file.as_deref().map(normalize_rel_filter);
             let mut out = String::new();
+            let mut matched = 0usize;
             for edit in &entry.edits {
+                if let Some(ref f) = norm_filter {
+                    if normalize_rel_filter(&edit.path) != *f {
+                        continue;
+                    }
+                }
+                matched += 1;
                 out.push_str(&format!("--- {}\n", edit.path));
-                // minimal diff: show unified-like header and content; TS uses buildEditPreview.
                 out.push_str(&simple_diff(
                     &edit.old_content,
                     &edit.new_content,
                     &edit.path,
+                    entry.hunk_decisions.get(&edit.path),
                 ));
                 if !out.ends_with('\n') {
                     out.push('\n');
                 }
             }
+            if let Some(ref f) = file {
+                if matched == 0 {
+                    return (
+                        1,
+                        String::new(),
+                        format!("champ: review \"{id}\" does not contain file \"{f}\"\n"),
+                    );
+                }
+            }
             (0, out, String::new())
         }
-        ReviewCommand::Accept { id, force } => match apply(cwd, &mut doc, &id, "accepted", force) {
+        ReviewCommand::Accept {
+            id,
+            force,
+            file,
+            hunk,
+        } => match apply_scoped(
+            cwd,
+            &mut doc,
+            &id,
+            "accepted",
+            force,
+            file.as_deref(),
+            hunk,
+        ) {
             Ok(Some(entry)) => {
                 let _ = write_doc(cwd, &doc);
-                (0, format!("{} {}\n", entry.status, entry.id), String::new())
+                let suffix = match (file.as_deref(), hunk) {
+                    (Some(f), Some(h)) => format!(" ({f} hunk #{h})"),
+                    (None, Some(h)) => format!(" (hunk #{h})"),
+                    (Some(f), None) => format!(" ({f})"),
+                    (None, None) => String::new(),
+                };
+                (
+                    0,
+                    format!("{} {}{suffix}\n", entry.status, entry.id),
+                    String::new(),
+                )
             }
             Ok(None) => (
                 1,
@@ -354,10 +558,33 @@ pub fn run_review(cwd: &Path, cmd: ReviewCommand) -> (i32, String, String) {
                 (1, String::new(), format!("champ: {e}\n"))
             }
         },
-        ReviewCommand::Reject { id, force } => match apply(cwd, &mut doc, &id, "rejected", force) {
+        ReviewCommand::Reject {
+            id,
+            force,
+            file,
+            hunk,
+        } => match apply_scoped(
+            cwd,
+            &mut doc,
+            &id,
+            "rejected",
+            force,
+            file.as_deref(),
+            hunk,
+        ) {
             Ok(Some(entry)) => {
                 let _ = write_doc(cwd, &doc);
-                (0, format!("{} {}\n", entry.status, entry.id), String::new())
+                let suffix = match (file.as_deref(), hunk) {
+                    (Some(f), Some(h)) => format!(" ({f} hunk #{h})"),
+                    (None, Some(h)) => format!(" (hunk #{h})"),
+                    (Some(f), None) => format!(" ({f})"),
+                    (None, None) => String::new(),
+                };
+                (
+                    0,
+                    format!("{} {}{suffix}\n", entry.status, entry.id),
+                    String::new(),
+                )
             }
             Ok(None) => (
                 1,
@@ -392,42 +619,122 @@ pub fn run_review(cwd: &Path, cmd: ReviewCommand) -> (i32, String, String) {
     }
 }
 
-#[derive(Clone)]
+#[derive(Clone, Debug)]
 struct Hunk {
     old_lines: Vec<String>,
     new_lines: Vec<String>,
 }
 
-fn split_into_hunks(old_text: &str, new_text: &str) -> Vec<Hunk> {
-    if old_text == new_text {
-        return vec![];
+#[derive(Clone, Debug)]
+enum DiffSegment {
+    Equal(Vec<String>),
+    Hunk {
+        index: usize,
+        old_lines: Vec<String>,
+        new_lines: Vec<String>,
+    },
+}
+
+fn text_to_lines(text: &str) -> Vec<String> {
+    if text.is_empty() {
+        Vec::new()
+    } else {
+        text.split('\n').map(str::to_string).collect()
     }
-    let old_lines: Vec<String> = old_text.split('\n').map(|s| s.to_string()).collect();
-    let new_lines: Vec<String> = new_text.split('\n').map(|s| s.to_string()).collect();
+}
+
+fn diff_segments(old_text: &str, new_text: &str) -> Vec<DiffSegment> {
+    let old_lines = text_to_lines(old_text);
+    let new_lines = text_to_lines(new_text);
+    if old_lines == new_lines {
+        return if old_lines.is_empty() {
+            Vec::new()
+        } else {
+            vec![DiffSegment::Equal(old_lines)]
+        };
+    }
     let edits = compute_edits(&old_lines, &new_lines);
-    let mut hunks = Vec::new();
+    let mut segments = Vec::new();
+    let mut hunk_index = 0usize;
     let mut i = 0usize;
     while i < edits.len() {
         if edits[i].0 == EditType::Equal {
-            i += 1;
-            continue;
-        }
-        let mut old_block = Vec::new();
-        let mut new_block = Vec::new();
-        while i < edits.len() && edits[i].0 != EditType::Equal {
-            match edits[i].0 {
-                EditType::Delete => old_block.push(edits[i].1.clone()),
-                EditType::Insert => new_block.push(edits[i].1.clone()),
-                EditType::Equal => {}
+            let mut eq = Vec::new();
+            while i < edits.len() && edits[i].0 == EditType::Equal {
+                eq.push(edits[i].1.clone());
+                i += 1;
             }
-            i += 1;
+            segments.push(DiffSegment::Equal(eq));
+        } else {
+            let mut old_block = Vec::new();
+            let mut new_block = Vec::new();
+            while i < edits.len() && edits[i].0 != EditType::Equal {
+                match edits[i].0 {
+                    EditType::Delete => old_block.push(edits[i].1.clone()),
+                    EditType::Insert => new_block.push(edits[i].1.clone()),
+                    EditType::Equal => {}
+                }
+                i += 1;
+            }
+            hunk_index += 1;
+            segments.push(DiffSegment::Hunk {
+                index: hunk_index,
+                old_lines: old_block,
+                new_lines: new_block,
+            });
         }
-        hunks.push(Hunk {
-            old_lines: old_block,
-            new_lines: new_block,
-        });
     }
-    hunks
+    segments
+}
+
+/// Reconstruct file content from diff segments and per-hunk decisions:
+/// undecided and `"accepted"` hunks retain `new_lines`; `"rejected"` hunks revert to `old_lines`.
+fn reconstruct_from_segments(
+    segments: &[DiffSegment],
+    decisions: &std::collections::BTreeMap<String, String>,
+) -> String {
+    let mut lines: Vec<&str> = Vec::new();
+    for seg in segments {
+        match seg {
+            DiffSegment::Equal(eq) => {
+                for l in eq {
+                    lines.push(l.as_str());
+                }
+            }
+            DiffSegment::Hunk {
+                index,
+                old_lines,
+                new_lines,
+            } => {
+                let rejected = decisions
+                    .get(&index.to_string())
+                    .map(String::as_str)
+                    == Some("rejected");
+                let chosen = if rejected { old_lines } else { new_lines };
+                for l in chosen {
+                    lines.push(l.as_str());
+                }
+            }
+        }
+    }
+    lines.join("\n")
+}
+
+fn split_into_hunks(old_text: &str, new_text: &str) -> Vec<Hunk> {
+    diff_segments(old_text, new_text)
+        .into_iter()
+        .filter_map(|seg| match seg {
+            DiffSegment::Hunk {
+                old_lines,
+                new_lines,
+                ..
+            } => Some(Hunk {
+                old_lines,
+                new_lines,
+            }),
+            DiffSegment::Equal(_) => None,
+        })
+        .collect()
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -437,71 +744,148 @@ enum EditType {
     Delete,
 }
 
+const MAX_MYERS_EDIT_DISTANCE: usize = 2_048;
+
+/// Prefix/suffix-trimmed Myers O(ND) shortest edit script with a bounded fallback
+/// so large files never allocate quadratic DP tables.
 fn compute_edits(a: &[String], b: &[String]) -> Vec<(EditType, String)> {
-    let lcs = lcs_pairs(a, b);
-    let mut edits = Vec::new();
-    let (mut ia, mut ib) = (0usize, 0usize);
-    for (ai, bi) in lcs {
-        while ia < ai {
-            edits.push((EditType::Delete, a[ia].clone()));
-            ia += 1;
-        }
-        while ib < bi {
-            edits.push((EditType::Insert, b[ib].clone()));
-            ib += 1;
-        }
-        edits.push((EditType::Equal, a[ia].clone()));
-        ia += 1;
-        ib += 1;
+    let min_len = a.len().min(b.len());
+    let mut prefix = 0usize;
+    while prefix < min_len && a[prefix] == b[prefix] {
+        prefix += 1;
     }
-    while ia < a.len() {
-        edits.push((EditType::Delete, a[ia].clone()));
-        ia += 1;
+    let mut suffix = 0usize;
+    while suffix < (min_len - prefix)
+        && a[a.len() - 1 - suffix] == b[b.len() - 1 - suffix]
+    {
+        suffix += 1;
     }
-    while ib < b.len() {
-        edits.push((EditType::Insert, b[ib].clone()));
-        ib += 1;
+
+    let a_mid = &a[prefix..a.len() - suffix];
+    let b_mid = &b[prefix..b.len() - suffix];
+
+    let mut out = Vec::with_capacity(a.len() + b.len());
+    for line in &a[..prefix] {
+        out.push((EditType::Equal, line.clone()));
     }
-    edits
+    out.extend(myers_mid_edits(a_mid, b_mid));
+    for line in &a[a.len() - suffix..] {
+        out.push((EditType::Equal, line.clone()));
+    }
+    out
 }
 
-fn lcs_pairs(a: &[String], b: &[String]) -> Vec<(usize, usize)> {
-    let (m, n) = (a.len(), b.len());
-    let mut dp = vec![vec![0u32; n + 1]; m + 1];
-    for i in 1..=m {
-        for j in 1..=n {
-            dp[i][j] = if a[i - 1] == b[j - 1] {
-                dp[i - 1][j - 1] + 1
+fn myers_mid_edits(a: &[String], b: &[String]) -> Vec<(EditType, String)> {
+    let n = a.len();
+    let m = b.len();
+    if n == 0 {
+        return b.iter().map(|s| (EditType::Insert, s.clone())).collect();
+    }
+    if m == 0 {
+        return a.iter().map(|s| (EditType::Delete, s.clone())).collect();
+    }
+    let max_d = (n + m).min(MAX_MYERS_EDIT_DISTANCE);
+    let offset = max_d as isize;
+    let mut v = vec![0isize; 2 * max_d + 1];
+    let mut trace: Vec<Vec<isize>> = Vec::new();
+
+    let mut found_d: Option<usize> = None;
+    'outer: for d in 0..=max_d {
+        trace.push(v.clone());
+        let d_i = d as isize;
+        let mut k = -d_i;
+        while k <= d_i {
+            let mut x = if k == -d_i
+                || (k != d_i && v[(offset + k - 1) as usize] < v[(offset + k + 1) as usize])
+            {
+                v[(offset + k + 1) as usize]
             } else {
-                dp[i - 1][j].max(dp[i][j - 1])
+                v[(offset + k - 1) as usize] + 1
             };
+            let mut y = x - k;
+            while (x as usize) < n && (y as usize) < m && a[x as usize] == b[y as usize] {
+                x += 1;
+                y += 1;
+            }
+            v[(offset + k) as usize] = x;
+            if (x as usize) >= n && (y as usize) >= m {
+                found_d = Some(d);
+                break 'outer;
+            }
+            k += 2;
         }
     }
-    let mut pairs = Vec::new();
-    let (mut i, mut j) = (m as i32, n as i32);
-    while i > 0 && j > 0 {
-        let (iu, ju) = ((i - 1) as usize, (j - 1) as usize);
-        if a[iu] == b[ju] {
-            pairs.push((iu, ju));
-            i -= 1;
-            j -= 1;
-        } else if dp[iu + 1][ju] > dp[iu][ju + 1] {
-            i -= 1;
+
+    let Some(final_d) = found_d else {
+        // Bounded fallback when edit distance exceeds MAX_MYERS_EDIT_DISTANCE.
+        let mut fallback = Vec::with_capacity(n + m);
+        for line in a {
+            fallback.push((EditType::Delete, line.clone()));
+        }
+        for line in b {
+            fallback.push((EditType::Insert, line.clone()));
+        }
+        return fallback;
+    };
+
+    // Backtrack from (n, m) through saved V-vectors.
+    let mut rev_ops: Vec<(EditType, String)> = Vec::new();
+    let mut x = n as isize;
+    let mut y = m as isize;
+    for d in (1..=final_d).rev() {
+        let prev_v = &trace[d];
+        let d_i = d as isize;
+        let k = x - y;
+        let prev_k = if k == -d_i
+            || (k != d_i && prev_v[(offset + k - 1) as usize] < prev_v[(offset + k + 1) as usize])
+        {
+            k + 1
         } else {
-            j -= 1;
+            k - 1
+        };
+        let prev_x = prev_v[(offset + prev_k) as usize];
+        let prev_y = prev_x - prev_k;
+
+        while x > prev_x && y > prev_y {
+            x -= 1;
+            y -= 1;
+            rev_ops.push((EditType::Equal, a[x as usize].clone()));
+        }
+        if x == prev_x {
+            y -= 1;
+            rev_ops.push((EditType::Insert, b[y as usize].clone()));
+        } else {
+            x -= 1;
+            rev_ops.push((EditType::Delete, a[x as usize].clone()));
         }
     }
-    pairs.reverse();
-    pairs
+    while x > 0 && y > 0 {
+        x -= 1;
+        y -= 1;
+        rev_ops.push((EditType::Equal, a[x as usize].clone()));
+    }
+    rev_ops.reverse();
+    rev_ops
 }
 
-fn simple_diff(old: &str, new: &str, _path: &str) -> String {
+fn simple_diff(
+    old: &str,
+    new: &str,
+    _path: &str,
+    decisions: Option<&std::collections::BTreeMap<String, String>>,
+) -> String {
     let hunks = split_into_hunks(old, new);
     if hunks.is_empty() {
         return "(no textual diff)\n".to_string();
     }
     let mut lines: Vec<String> = Vec::new();
-    for h in hunks.iter().take(5) {
+    for (idx, h) in hunks.iter().take(20).enumerate() {
+        let hunk_num = idx + 1;
+        let status = decisions
+            .and_then(|d| d.get(&hunk_num.to_string()))
+            .map(|s| format!(" [{s}]"))
+            .unwrap_or_default();
+        lines.push(format!("@@ hunk #{hunk_num}{status} @@"));
         for l in &h.old_lines {
             lines.push(format!("-{l}"));
         }
@@ -510,8 +894,8 @@ fn simple_diff(old: &str, new: &str, _path: &str) -> String {
         }
         lines.push(String::new());
     }
-    if hunks.len() > 5 {
-        lines.push(format!("… ({} more hunk(s) not shown)", hunks.len() - 5));
+    if hunks.len() > 20 {
+        lines.push(format!("… ({} more hunk(s) not shown)", hunks.len() - 20));
     }
     lines.join("\n") + "\n"
 }
@@ -600,6 +984,8 @@ mod tests {
             ReviewCommand::Reject {
                 id: "rev_1".into(),
                 force: false,
+                file: None,
+                hunk: None,
             },
         );
         assert_eq!(code, 0, "{err}");
@@ -611,6 +997,8 @@ mod tests {
             ReviewCommand::Accept {
                 id: "rev_1".into(),
                 force: false,
+                file: None,
+                hunk: None,
             },
         );
         assert_eq!(code, 0, "{err}");
@@ -630,6 +1018,8 @@ mod tests {
             ReviewCommand::Accept {
                 id: "rev_1".into(),
                 force: false,
+                file: None,
+                hunk: None,
             },
         );
         assert_eq!(code, 1);
@@ -652,5 +1042,112 @@ mod tests {
         assert_eq!(saved.entries[0].status, "rejected");
         assert!(saved.entries[0].conflict_reasons.is_empty());
         let _ = fs::remove_dir_all(ws);
+    }
+
+    #[test]
+    fn per_hunk_reject_and_accept_updates_disk_and_base_hashes_sequentially() {
+        let ws = tmp("perhunk");
+        let old = "line1\nold_a\nline3\nline4\nold_b\nline6\n";
+        let new = "line1\nnew_a\nline3\nline4\nnew_b\nline6\n";
+        fs::write(ws.join("multi.txt"), new).unwrap();
+        let doc = ReviewDocument {
+            version: 1,
+            entries: vec![ReviewEntry {
+                id: "rev_hunk".into(),
+                created_at: "2026-01-01T00:00:00Z".into(),
+                status: "pending".into(),
+                edits: vec![EditRecord {
+                    path: "multi.txt".into(),
+                    old_content: old.into(),
+                    new_content: new.into(),
+                    timestamp: 0,
+                }],
+                base_hashes: std::collections::BTreeMap::from([(
+                    "multi.txt".into(),
+                    hash(new),
+                )]),
+                file_statuses: std::collections::BTreeMap::from([(
+                    "multi.txt".into(),
+                    "pending".into(),
+                )]),
+                hunk_decisions: Default::default(),
+                conflict_reasons: Default::default(),
+                forced: false,
+            }],
+        };
+        write_doc_at(&ws, &doc);
+
+        // Diff shows numbered hunks #1 and #2.
+        let (dcode, dout, _) = run_review(
+            &ws,
+            ReviewCommand::Diff {
+                id: "rev_hunk".into(),
+                file: Some("multi.txt".into()),
+            },
+        );
+        assert_eq!(dcode, 0);
+        assert!(dout.contains("@@ hunk #1 @@"));
+        assert!(dout.contains("@@ hunk #2 @@"));
+
+        // Reject hunk #1 only -> hunk #1 reverts to old_a, undecided hunk #2 stays new_b.
+        let (code1, _, err1) = run_review(
+            &ws,
+            ReviewCommand::Reject {
+                id: "rev_hunk".into(),
+                force: false,
+                file: Some("multi.txt".into()),
+                hunk: Some(1),
+            },
+        );
+        assert_eq!(code1, 0, "{err1}");
+        assert_eq!(
+            fs::read_to_string(ws.join("multi.txt")).unwrap(),
+            "line1\nold_a\nline3\nline4\nnew_b\nline6\n"
+        );
+
+        // Subsequent accept on hunk #2 succeeds WITHOUT false stale conflict because base_hashes updated!
+        let (code2, _, err2) = run_review(
+            &ws,
+            ReviewCommand::Accept {
+                id: "rev_hunk".into(),
+                force: false,
+                file: Some("multi.txt".into()),
+                hunk: Some(2),
+            },
+        );
+        assert_eq!(code2, 0, "{err2}");
+        assert_eq!(
+            fs::read_to_string(ws.join("multi.txt")).unwrap(),
+            "line1\nold_a\nline3\nline4\nnew_b\nline6\n"
+        );
+
+        // Out-of-range hunk #3 fails cleanly.
+        let (code3, _, err3) = run_review(
+            &ws,
+            ReviewCommand::Accept {
+                id: "rev_hunk".into(),
+                force: false,
+                file: Some("multi.txt".into()),
+                hunk: Some(3),
+            },
+        );
+        assert_eq!(code3, 1);
+        assert!(err3.contains("out of range"));
+
+        let _ = fs::remove_dir_all(ws);
+    }
+
+    #[test]
+    fn myers_diff_handles_large_file_with_small_middle_edit_quickly() {
+        let mut old_lines: Vec<String> = (0..5_000).map(|i| format!("line_{i}")).collect();
+        let mut new_lines = old_lines.clone();
+        new_lines[2_500] = "line_2500_changed".into();
+        let old = old_lines.join("\n");
+        let new = new_lines.join("\n");
+        let hunks = split_into_hunks(&old, &new);
+        assert_eq!(hunks.len(), 1);
+        assert_eq!(hunks[0].old_lines, vec!["line_2500"]);
+        assert_eq!(hunks[0].new_lines, vec!["line_2500_changed"]);
+        old_lines.clear();
     }
 }

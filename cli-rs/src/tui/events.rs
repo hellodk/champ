@@ -3637,6 +3637,8 @@ impl TuiState {
                     | "/plan"
                     | "/details"
                     | "/memory"
+                    | "/commit"
+                    | "/diff"
                     | "/skill"
                     | "/skills"
                     | "/mcp"
@@ -3666,6 +3668,7 @@ impl TuiState {
                     | "/rewind"
                     | "/session"
                     | "/mode"
+                    | "/commit"
                     | "/skill"
                     | "/allow-session"
             ) || (cmd_word == "/sessions" && trimmed != "/sessions")
