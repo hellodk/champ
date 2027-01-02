@@ -113,17 +113,23 @@ pub fn verify_audit_bundle(bundle: &AuditBundle) -> ChampResult<()> {
     Ok(())
 }
 
+fn default_empty_object() -> serde_json::Value {
+    serde_json::json!({})
+}
+
 /// Single policy-as-code test case evaluated against workspace policy rules.
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PolicyTestCase {
     pub name: String,
     pub tool: String,
+    #[serde(default = "default_empty_object")]
     pub args: serde_json::Value,
     pub expected_action: String,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct PolicyTestOutcome {
     pub name: String,
     pub passed: bool,
@@ -142,12 +148,13 @@ pub fn run_policy_test_cases(
     Ok(cases
         .iter()
         .map(|case| {
+            let requires_approval = crate::policy_cmd::tool_requires_approval(&case.tool);
             let eval = crate::policy_cmd::evaluate_tool_call_in_workspace(
                 &layers,
                 Some(workspace),
                 &case.tool,
                 &case.args,
-                false,
+                requires_approval,
                 headless,
             );
             let actual = eval.decision.to_ascii_lowercase();
@@ -160,6 +167,92 @@ pub fn run_policy_test_cases(
             }
         })
         .collect())
+}
+
+/// Parse a policy test file accepting either a bare JSON array `[...]` or `{ "cases": [...] }`.
+pub fn parse_policy_test_cases(raw: &str) -> Result<Vec<PolicyTestCase>, String> {
+    let val: serde_json::Value =
+        serde_json::from_str(raw).map_err(|e| format!("invalid policy test JSON: {e}"))?;
+    let cases_val = if val.is_array() {
+        val
+    } else if let Some(inner) = val.get("cases") {
+        inner.clone()
+    } else {
+        return Err("policy test file must be a JSON array or an object with a \"cases\" array".into());
+    };
+    let cases: Vec<PolicyTestCase> = serde_json::from_value(cases_val)
+        .map_err(|e| format!("invalid policy test case schema: {e}"))?;
+    if cases.is_empty() {
+        return Err("policy test file contains zero test cases".into());
+    }
+    for case in &cases {
+        let exp = case.expected_action.trim().to_ascii_lowercase();
+        if !matches!(exp.as_str(), "allow" | "ask" | "deny") {
+            return Err(format!(
+                "case \"{}\": invalid expectedAction \"{}\" (expected: allow, ask, deny)",
+                case.name, case.expected_action
+            ));
+        }
+    }
+    Ok(cases)
+}
+
+/// CLI handler for `champ policy test <cases.json> [--headless] [--json]`.
+/// Exits `0` if all cases pass, `1` if any case fails, `2` on usage/input errors.
+pub fn run_policy_test_cli(
+    workspace: &Path,
+    file: &str,
+    headless: bool,
+    json_out: bool,
+) -> (i32, String, String) {
+    let path = Path::new(file);
+    let resolved = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        workspace.join(path)
+    };
+    let raw = match fs::read_to_string(&resolved) {
+        Ok(s) => s,
+        Err(e) => {
+            return (
+                2,
+                String::new(),
+                format!("Failed to read policy test file {}: {e}\n", resolved.display()),
+            );
+        }
+    };
+    let cases = match parse_policy_test_cases(&raw) {
+        Ok(c) => c,
+        Err(e) => return (2, String::new(), format!("{e}\n")),
+    };
+    let outcomes = match run_policy_test_cases(workspace, &cases, headless) {
+        Ok(o) => o,
+        Err(e) => return (1, String::new(), format!("Policy test evaluation failed: {e}\n")),
+    };
+    let total = outcomes.len();
+    let passed = outcomes.iter().filter(|o| o.passed).count();
+    let failed = total - passed;
+    let code = if failed == 0 { 0 } else { 1 };
+    if json_out {
+        let payload = serde_json::json!({
+            "total": total,
+            "passed": passed,
+            "failed": failed,
+            "outcomes": outcomes,
+        });
+        let text = serde_json::to_string_pretty(&payload).unwrap_or_default() + "\n";
+        return (code, text, String::new());
+    }
+    let mut out = String::new();
+    for o in &outcomes {
+        let mark = if o.passed { "PASS" } else { "FAIL" };
+        out.push_str(&format!(
+            "[{mark}] {} (expected={}, actual={})\n",
+            o.name, o.expected, o.actual
+        ));
+    }
+    out.push_str(&format!("Policy tests: {passed}/{total} passed\n"));
+    (code, out, String::new())
 }
 
 /// CLI handler for `champ audit status|export [file]|verify <file>` and `champ policy test <cases.json>`.
@@ -427,5 +520,39 @@ mod tests {
         );
 
         assert!(verify_audit_bundle(&bundle).is_err());
+    }
+
+    #[test]
+    fn policy_test_cli_evaluates_approval_defaults_and_json_output() {
+        let ws = std::env::temp_dir().join(format!("champ-pol-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&ws);
+        fs::create_dir_all(&ws).unwrap();
+
+        let cases_file = ws.join("cases.json");
+        fs::write(
+            &cases_file,
+            r#"{
+              "cases": [
+                { "name": "read allowed", "tool": "read_file", "args": {"path": "src/lib.rs"}, "expectedAction": "allow" },
+                { "name": "write asks interactively", "tool": "write_file", "args": {"path": "src/lib.rs"}, "expectedAction": "ask" }
+              ]
+            }"#,
+        )
+        .unwrap();
+
+        let (code, out, err) =
+            run_policy_test_cli(&ws, cases_file.to_str().unwrap(), false, true);
+        assert_eq!(code, 0, "stderr={err} stdout={out}");
+        let parsed: serde_json::Value = serde_json::from_str(&out).unwrap();
+        assert_eq!(parsed["passed"], 2);
+        assert_eq!(parsed["failed"], 0);
+
+        // In headless mode, unapproved `write_file` escalates from `ask` to `deny`, so expected `ask` fails.
+        let (h_code, h_out, _) =
+            run_policy_test_cli(&ws, cases_file.to_str().unwrap(), true, false);
+        assert_eq!(h_code, 1, "expected failure in headless mode: {h_out}");
+        assert!(h_out.contains("[FAIL] write asks interactively"));
+
+        let _ = fs::remove_dir_all(&ws);
     }
 }

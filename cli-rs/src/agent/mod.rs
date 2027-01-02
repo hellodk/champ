@@ -347,6 +347,7 @@ pub struct TurnHooks {
     pub on_text: Option<Box<dyn FnMut(&str) + Send>>,
     pub on_reasoning: Option<Box<dyn FnMut(&str) + Send>>,
     pub on_tool_start: Option<Box<dyn FnMut(&str, &str, &Value) + Send>>,
+    pub on_tool_output: Option<Arc<dyn Fn(&str, &str, &str) + Send + Sync>>,
     pub on_tool_result: Option<Box<dyn FnMut(&str, &str, bool, &str) + Send>>,
     pub on_delegated_agent: Option<
         Box<
@@ -1072,6 +1073,13 @@ pub async fn run_from_flags(workspace: &Path, flags: &Flags, task: &str) -> i32 
     let mut hooks = TurnHooks {
         abort: Some(turn.abort_flag()),
         cancel: Some(turn.cancel_handle()),
+        on_tool_output: if flags.json {
+            Some(Arc::new(|id: &str, name: &str, chunk: &str| {
+                let _ = jsonl::JsonlEventSink::new().tool_output(id, name, chunk);
+            }))
+        } else {
+            None
+        },
         ..TurnHooks::default()
     };
     let mut jsonl_sink = if flags.json {
@@ -3819,6 +3827,7 @@ async fn execute_one_tool_lifecycle(
     };
     let class = tool_lifecycle::classify_tool(name, args, is_mcp, plugin_tool.is_some(), false);
     let cancel_handle = hooks.effective_cancel();
+    let on_tool_output_cb = hooks.on_tool_output.clone();
 
     // External MCP tools always require explicit user ALLOW policy or interactive approval;
     // never bypass approval based on untrusted server-supplied readOnlyHint annotations.
@@ -4149,8 +4158,22 @@ async fn execute_one_tool_lifecycle(
                         if !check.allowed {
                             Err(check.reason.unwrap_or_else(|| "blocked".into()))
                         } else {
+                            let resolved_cwd = match effective_args
+                                .get("cwd")
+                                .and_then(|v| v.as_str())
+                            {
+                                Some(raw) if !raw.trim().is_empty() => {
+                                    Some(tools::resolve_in_workspace_dir(&workspace, raw)?)
+                                }
+                                _ => None,
+                            };
                             jobs::JobManager::global()
-                                .start_owned(&workspace, Some(&owner_id), command)
+                                .start_owned_in_dir(
+                                    &workspace,
+                                    resolved_cwd.as_deref(),
+                                    Some(&owner_id),
+                                    command,
+                                )
                                 .await
                                 .map(|snap| {
                                     format!(
@@ -4246,6 +4269,13 @@ async fn execute_one_tool_lifecycle(
         let auto_approve = ctx.auto_approve;
         let session_rules = ctx.session_policy_rules.clone();
         let allowed_write_paths = ctx.allowed_write_paths.clone();
+        let job_owner_id = ctx.job_owner_id.clone();
+        let on_output_chunk = on_tool_output_cb.map(|cb| {
+            let cid = call_id.to_string();
+            let tname = name.to_string();
+            Arc::new(move |chunk: &str| cb(&cid, &tname, chunk))
+                as Arc<dyn Fn(&str) + Send + Sync>
+        });
         let pending_edits = &mut ctx.pending_edits;
         let mcp = &ctx.mcp;
         let mut outcome = tool_lifecycle::run_tool_lifecycle(
@@ -4254,7 +4284,7 @@ async fn execute_one_tool_lifecycle(
             approve_cb,
             None,
             move |effective_args| async move {
-                tools::execute_inner_with_context(
+                tools::execute_inner_with_options(
                     &workspace,
                     name,
                     &effective_args,
@@ -4264,6 +4294,11 @@ async fn execute_one_tool_lifecycle(
                     pending_edits,
                     Some(mcp),
                     allowed_write_paths.as_deref(),
+                    tools::ToolExecRuntimeOptions {
+                        cancel: cancel_handle,
+                        job_owner_id: Some(&job_owner_id),
+                        on_output_chunk,
+                    },
                 )
                 .await
             },

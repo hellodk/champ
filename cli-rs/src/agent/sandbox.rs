@@ -49,7 +49,7 @@ fn compiled_rules() -> &'static CompiledRules {
                 "destructive git clean blocked",
             ),
             (
-                r"(?i)\bgit\s+push\b.*\s(--force\b|-f\b)",
+                r"(?i)\bgit\s+push\b.*\s(--force(?:\s|$)|-f(?:\s|$))",
                 "destructive git push --force blocked",
             ),
             (
@@ -265,27 +265,231 @@ fn extract_inline_eval_payload(cmd: &str) -> Option<String> {
     None
 }
 
+const MAX_SANDBOX_RECURSION_DEPTH: usize = 8;
+
+/// Extract POSIX command substitution payloads (`$(...)` and backticks) outside
+/// single-quoted literals. Respects nested parentheses and escapes; fails closed
+/// if nesting depth exceeds `MAX_SANDBOX_RECURSION_DEPTH`.
+fn extract_command_substitutions(text: &str) -> Result<Vec<String>, String> {
+    let mut payloads = Vec::new();
+    let bytes = text.as_bytes();
+    let mut i = 0usize;
+    let mut in_single = false;
+    let mut in_double = false;
+
+    while i < bytes.len() {
+        let b = bytes[i];
+        if in_single {
+            if b == b'\'' {
+                in_single = false;
+            }
+            i += 1;
+            continue;
+        }
+        if b == b'\\' && i + 1 < bytes.len() {
+            i += 2;
+            continue;
+        }
+        if b == b'\'' && !in_double {
+            in_single = true;
+            i += 1;
+            continue;
+        }
+        if b == b'"' {
+            in_double = !in_double;
+            i += 1;
+            continue;
+        }
+        if b == b'$' && i + 1 < bytes.len() && bytes[i + 1] == b'(' {
+            // Skip arithmetic expansion `$((...))` only if it contains no nested subshells;
+            // still inspect inner text conservatively.
+            let start = i + 2;
+            let mut j = start;
+            let mut depth = 1usize;
+            let mut sub_single = false;
+            let mut sub_double = false;
+            while j < bytes.len() && depth > 0 {
+                let c = bytes[j];
+                if sub_single {
+                    if c == b'\'' {
+                        sub_single = false;
+                    }
+                    j += 1;
+                    continue;
+                }
+                if c == b'\\' && j + 1 < bytes.len() {
+                    j += 2;
+                    continue;
+                }
+                if c == b'\'' && !sub_double {
+                    sub_single = true;
+                } else if c == b'"' {
+                    sub_double = !sub_double;
+                } else if !sub_double {
+                    if c == b'(' {
+                        depth += 1;
+                        if depth > MAX_SANDBOX_RECURSION_DEPTH + 2 {
+                            return Err("command substitution nesting depth exceeded".into());
+                        }
+                    } else if c == b')' {
+                        depth -= 1;
+                        if depth == 0 {
+                            break;
+                        }
+                    }
+                }
+                j += 1;
+            }
+            let inner = text[start..j.min(bytes.len())].trim();
+            if !inner.is_empty() {
+                payloads.push(inner.to_string());
+            }
+            i = (j + 1).min(bytes.len());
+            continue;
+        }
+        if b == b'`' {
+            let start = i + 1;
+            let mut j = start;
+            while j < bytes.len() {
+                if bytes[j] == b'\\' && j + 1 < bytes.len() {
+                    j += 2;
+                    continue;
+                }
+                if bytes[j] == b'`' {
+                    break;
+                }
+                j += 1;
+            }
+            let inner = text[start..j.min(bytes.len())].trim();
+            if !inner.is_empty() {
+                payloads.push(inner.to_string());
+            }
+            i = (j + 1).min(bytes.len());
+            continue;
+        }
+        i += 1;
+    }
+    Ok(payloads)
+}
+
+/// Unwrap wrapper/eval prefixes (`env`, `xargs`, `eval`) to recover the inner command.
+fn extract_wrapper_payload(segment: &str) -> Option<String> {
+    let tokens = shell_like_tokens(segment);
+    if tokens.is_empty() {
+        return None;
+    }
+    let head = tokens[0].rsplit('/').next().unwrap_or(&tokens[0]);
+    match head {
+        "env" => {
+            let mut i = 1usize;
+            while i < tokens.len() {
+                let t = tokens[i].as_str();
+                if t == "--" {
+                    i += 1;
+                    break;
+                }
+                if matches!(t, "-u" | "-C" | "-S" | "--unset" | "--chdir") {
+                    i += 2;
+                    continue;
+                }
+                if t.starts_with('-') || (t.contains('=') && !t.starts_with('=')) {
+                    i += 1;
+                    continue;
+                }
+                break;
+            }
+            if i < tokens.len() {
+                Some(tokens[i..].join(" "))
+            } else {
+                None
+            }
+        }
+        "xargs" => {
+            let mut i = 1usize;
+            while i < tokens.len() {
+                let t = tokens[i].as_str();
+                if t == "--" {
+                    i += 1;
+                    break;
+                }
+                if matches!(t, "-I" | "-L" | "-n" | "-P" | "-d" | "-E" | "-a" | "-J" | "-s") {
+                    i += 2;
+                    continue;
+                }
+                if t.starts_with('-') {
+                    i += 1;
+                    continue;
+                }
+                break;
+            }
+            if i < tokens.len() {
+                Some(tokens[i..].join(" "))
+            } else {
+                None
+            }
+        }
+        "eval" => {
+            if tokens.len() <= 1 {
+                return None;
+            }
+            let joined = tokens[1..]
+                .iter()
+                .map(|t| unquote_arg(t))
+                .collect::<Vec<_>>()
+                .join(" ");
+            if joined.trim().is_empty() {
+                None
+            } else {
+                Some(joined)
+            }
+        }
+        _ => None,
+    }
+}
+
 fn check_segments_and_rules(text: &str, rules: &CompiledRules) -> Option<String> {
+    check_segments_and_rules_depth(text, rules, 0)
+}
+
+fn check_segments_and_rules_depth(
+    text: &str,
+    rules: &CompiledRules,
+    depth: usize,
+) -> Option<String> {
+    if depth > MAX_SANDBOX_RECURSION_DEPTH {
+        return Some("command nesting depth exceeded".into());
+    }
     for (re, reason) in &rules.full_command {
         if re.is_match(text) {
             return Some((*reason).into());
         }
     }
-    for segment in split_command_segments(text) {
-        let seg_lower = segment.to_ascii_lowercase();
-        if seg_lower.starts_with("git push")
-            && seg_lower.split_whitespace().any(|t| t == "--force-with-lease")
-        {
-            continue;
+    match extract_command_substitutions(text) {
+        Err(reason) => return Some(reason),
+        Ok(subs) => {
+            for payload in subs {
+                if let Some(reason) = check_segments_and_rules_depth(&payload, rules, depth + 1) {
+                    return Some(reason);
+                }
+            }
         }
+    }
+    for segment in split_command_segments(text) {
         for (re, reason) in &rules.per_segment {
             if re.is_match(segment) {
                 return Some((*reason).into());
             }
         }
+        if let Some(payload) = extract_wrapper_payload(segment) {
+            if payload.trim() != segment.trim() {
+                if let Some(reason) = check_segments_and_rules_depth(&payload, rules, depth + 1) {
+                    return Some(reason);
+                }
+            }
+        }
         // Recurse into inline eval payloads (shell -c / python -c / node -e etc.)
         if let Some(payload) = extract_inline_eval_payload(segment) {
-            if let Some(reason) = check_segments_and_rules(&payload, rules) {
+            if let Some(reason) = check_segments_and_rules_depth(&payload, rules, depth + 1) {
                 return Some(reason);
             }
         }
@@ -469,5 +673,29 @@ mod tests {
                 result.reason
             );
         }
+    }
+
+    #[test]
+    fn blocks_force_with_lease_combined_with_force_or_substitutions_and_wrappers() {
+        let blocked = [
+            "git push --force --force-with-lease origin main",
+            "git push -f --force-with-lease origin main",
+            "git push --force-with-lease $(rm -rf /)",
+            "git push --force-with-lease `rm -rf /`",
+            "echo \"$(rm -rf /)\"",
+            "env FOO=bar rm -rf /",
+            "xargs -I{} rm -rf /",
+            "eval \"rm -rf /\"",
+            "echo $(echo $(echo $(echo $(echo $(echo $(echo $(echo $(echo $(echo hi))))))))))",
+        ];
+        for cmd in blocked {
+            let res = check_command(cmd);
+            assert!(!res.allowed, "expected blocked: {cmd:?}");
+        }
+        // Single-quoted substitution syntax is literal text in POSIX shell, not executed.
+        let literal = check_command("echo '$(rm -rf /)'");
+        assert!(literal.allowed, "single-quoted literal should be allowed: {:?}", literal.reason);
+        let safe_lease = check_command("git push --force-with-lease=refs/heads/feat origin feat");
+        assert!(safe_lease.allowed, "force-with-lease=<ref> should be allowed: {:?}", safe_lease.reason);
     }
 }

@@ -28,6 +28,7 @@ pub struct Flags {
     pub inference: bool,
     pub check: bool,
     pub force: bool,
+    pub headless: bool,
     pub ollama: bool,
     pub non_interactive: bool,
     pub interactive: bool,
@@ -70,6 +71,11 @@ pub struct Flags {
 pub enum PolicyCommand {
     Show,
     Validate,
+    Test {
+        file: String,
+        headless: bool,
+        json: bool,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -307,26 +313,39 @@ fn parse_command(head: &str, positionals: &[String], flags: &Flags) -> ParseResu
         "config" => parse_config_command(positionals, flags),
         "policy" => {
             let sub = positionals.get(1).map(|s| s.as_str());
-            if positionals.len() > 2 {
-                return ParseResult::Error(format!(
-                    "unexpected arguments for \"policy\": {}",
-                    positionals[2..].join(" ")
-                ));
-            }
             match sub {
-                Some("show") => ParseResult::Policy {
+                Some("show") if positionals.len() == 2 => ParseResult::Policy {
                     cwd: flags.cwd.clone(),
                     command: PolicyCommand::Show,
                 },
-                Some("validate") => ParseResult::Policy {
+                Some("validate") if positionals.len() == 2 => ParseResult::Policy {
                     cwd: flags.cwd.clone(),
                     command: PolicyCommand::Validate,
                 },
+                Some("test") => {
+                    if positionals.len() != 3 {
+                        return ParseResult::Error(
+                            "\"policy test\" requires a single <cases.json> file path".to_string(),
+                        );
+                    }
+                    ParseResult::Policy {
+                        cwd: flags.cwd.clone(),
+                        command: PolicyCommand::Test {
+                            file: positionals[2].clone(),
+                            headless: flags.headless,
+                            json: flags.json,
+                        },
+                    }
+                }
+                Some("show") | Some("validate") => ParseResult::Error(format!(
+                    "unexpected arguments for \"policy\": {}",
+                    positionals[2..].join(" ")
+                )),
                 Some(other) => ParseResult::Error(format!(
-                    "unknown policy subcommand \"{other}\" (expected: show, validate)"
+                    "unknown policy subcommand \"{other}\" (expected: show, validate, test)"
                 )),
                 None => ParseResult::Error(
-                    "unknown policy subcommand \"\" (expected: show, validate)".to_string(),
+                    "unknown policy subcommand \"\" (expected: show, validate, test)".to_string(),
                 ),
             }
         }
@@ -802,6 +821,11 @@ pub fn parse_args(argv: &[String], stdin_is_tty: bool, cwd: &str) -> ParseResult
         }
         if arg == "--force" {
             flags.force = true;
+            i += 1;
+            continue;
+        }
+        if arg == "--headless" {
+            flags.headless = true;
             i += 1;
             continue;
         }

@@ -1209,6 +1209,10 @@ pub enum WorkerEvent {
         summary: String,
         path: Option<String>,
     },
+    ToolOutput {
+        id: String,
+        chunk: String,
+    },
     ToolResult {
         id: String,
         name: String,
@@ -3361,6 +3365,14 @@ impl TuiState {
                 self.push_item(TranscriptKind::Tool, line);
                 if let Some(item) = self.transcript.get_mut(t_idx) {
                     item.tool_record_idx = Some(idx);
+                }
+            }
+            WorkerEvent::ToolOutput { id, chunk } => {
+                if let Some(&idx) = self.tool_id_map.get(&id) {
+                    if let Some(rec) = self.tool_records.get_mut(idx) {
+                        rec.append_live_output(&chunk);
+                        self.invalidate_transcript_layout();
+                    }
                 }
             }
             WorkerEvent::ToolResult {

@@ -12,7 +12,9 @@ use crate::config_cmd::champ_home;
 use crate::release_signing::{
     parse_checksum_file, verify_signature as verify_rsa_signature, DEFAULT_RELEASE_PUBLIC_KEY,
 };
-use crate::security::{random_hex, sha256_bytes, strip_sensitive_env_std, write_atomic_secure};
+use crate::security::{
+    random_hex, sha256_bytes, strip_sensitive_env_std, try_random_hex, write_atomic_secure,
+};
 use crate::version_string;
 
 pub const DEFAULT_UPDATE_REPO: &str = "https://github.com/hellodk/champ.git";
@@ -667,7 +669,7 @@ fn extract_and_install_release_binary(
     let stage_dir = std::env::temp_dir().join(format!(
         "champ-extract-{}-{}",
         std::process::id(),
-        random_hex(6)
+        try_random_hex(6)?
     ));
     create_private_dir(&stage_dir)?;
     let res = (|| -> Result<PathBuf, String> {

@@ -180,6 +180,18 @@ pub fn build_seatbelt_command(
     command: &str,
     allow_network: bool,
 ) -> std::process::Command {
+    build_seatbelt_command_in_dir(workspace, None, command, allow_network)
+}
+
+/// Build a `std::process::Command` wrapped in macOS `sandbox-exec`, keeping the
+/// Seatbelt write boundary anchored to `workspace` while setting `current_dir`
+/// to `cwd.unwrap_or(workspace)`.
+pub fn build_seatbelt_command_in_dir(
+    workspace: &Path,
+    cwd: Option<&Path>,
+    command: &str,
+    allow_network: bool,
+) -> std::process::Command {
     let home = std::env::var_os("HOME").map(PathBuf::from);
     let profile = build_seatbelt_profile(workspace, home.as_deref(), allow_network);
     let bin = configured_sandbox_exec_bin();
@@ -189,7 +201,7 @@ pub fn build_seatbelt_command(
         .arg("/bin/sh")
         .arg("-c")
         .arg(command);
-    cmd.current_dir(workspace);
+    cmd.current_dir(cwd.unwrap_or(workspace));
     crate::security::strip_sensitive_env_std(&mut cmd);
     cmd
 }

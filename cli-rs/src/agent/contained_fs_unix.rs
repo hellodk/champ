@@ -294,7 +294,7 @@ impl ContainedPath {
         let mut tmp_name = None;
         let mut tmp_fd: libc::c_int = -1;
         for attempt in 0..16u32 {
-            let suffix = crate::security::random_hex(6);
+            let suffix = crate::security::try_random_hex(6)?;
             let candidate = format!(".champ-tmp-{}-{attempt}-{suffix}", std::process::id());
             let c_tmp = std::ffi::CString::new(candidate.as_bytes())
                 .map_err(|_| "invalid temp filename".to_string())?;

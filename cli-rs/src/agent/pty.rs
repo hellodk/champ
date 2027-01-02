@@ -1,86 +1,16 @@
-//! Streaming foreground shell execution (bounded head+tail capture) and opt-in
-//! PTY execution with clean cancellation and process-group teardown (#800).
+//! Opt-in PTY shell execution with bounded head+tail capture (`BoundedOutputBuffer`),
+//! incremental UTF-8-safe chunk streaming, cooperative `CancelHandle` cancellation,
+//! and process-group teardown (#780, #800).
 
 use std::path::Path;
-use std::process::Stdio;
-use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
-use tokio::io::AsyncReadExt;
+use super::output_buffer::BoundedOutputBuffer;
+use crate::cancel::CancelHandle;
 
-/// Bounded head + tail accumulator so long-running commands never OOM while
-/// preserving both early startup context and final error lines.
-#[derive(Debug, Clone)]
-pub struct HeadTailCapture {
-    head_limit: usize,
-    tail_limit: usize,
-    head: Vec<u8>,
-    tail: Vec<u8>,
-    total_bytes: usize,
-    omitted_bytes: usize,
-}
-
-impl HeadTailCapture {
-    pub fn new(head_limit: usize, tail_limit: usize) -> Self {
-        Self {
-            head_limit: head_limit.max(256),
-            tail_limit: tail_limit.max(256),
-            head: Vec::new(),
-            tail: Vec::new(),
-            total_bytes: 0,
-            omitted_bytes: 0,
-        }
-    }
-
-    pub fn push(&mut self, chunk: &[u8]) {
-        self.total_bytes = self.total_bytes.saturating_add(chunk.len());
-        if self.head.len() < self.head_limit {
-            let take = (self.head_limit - self.head.len()).min(chunk.len());
-            self.head.extend_from_slice(&chunk[..take]);
-            let rest = &chunk[take..];
-            if !rest.is_empty() {
-                self.push_tail(rest);
-            }
-        } else {
-            self.push_tail(chunk);
-        }
-    }
-
-    fn push_tail(&mut self, data: &[u8]) {
-        if data.len() >= self.tail_limit {
-            self.omitted_bytes = self
-                .omitted_bytes
-                .saturating_add(self.tail.len())
-                .saturating_add(data.len() - self.tail_limit);
-            self.tail.clear();
-            self.tail
-                .extend_from_slice(&data[data.len() - self.tail_limit..]);
-            return;
-        }
-        self.tail.extend_from_slice(data);
-        if self.tail.len() > self.tail_limit {
-            let excess = self.tail.len() - self.tail_limit;
-            self.tail.drain(..excess);
-            self.omitted_bytes = self.omitted_bytes.saturating_add(excess);
-        }
-    }
-
-    pub fn into_string(self) -> String {
-        let head_str = String::from_utf8_lossy(&self.head);
-        if self.tail.is_empty() {
-            return head_str.into_owned();
-        }
-        let tail_str = String::from_utf8_lossy(&self.tail);
-        if self.omitted_bytes == 0 {
-            return format!("{head_str}{tail_str}");
-        }
-        format!(
-            "{head_str}\n... [{} bytes omitted from middle; total {} bytes] ...\n{tail_str}",
-            self.omitted_bytes, self.total_bytes
-        )
-    }
-}
+/// Re-exported byte caps shared with non-PTY foreground capture (128 KiB head + 384 KiB tail = 512 KiB).
+pub const PTY_HEAD_BYTES: usize = 128 * 1024;
+pub const PTY_TAIL_BYTES: usize = 384 * 1024;
 
 #[derive(Debug, Clone)]
 pub struct StreamingCommandResult {
@@ -90,139 +20,68 @@ pub struct StreamingCommandResult {
     pub cancelled: bool,
 }
 
-#[cfg(unix)]
-fn terminate_process_group(pid: u32) {
-    let pgid = -(pid as libc::pid_t);
-    unsafe {
-        libc::kill(pgid, libc::SIGTERM);
-    }
-    std::thread::sleep(Duration::from_millis(50));
-    unsafe {
-        libc::kill(pgid, libc::SIGKILL);
-    }
+/// Decodes arbitrary byte slices into valid UTF-8 strings without splitting
+/// multi-byte UTF-8 characters across chunk boundaries.
+#[derive(Debug, Default)]
+pub(crate) struct Utf8StreamDecoder {
+    pending: Vec<u8>,
 }
 
-/// Run a foreground shell command asynchronously, streaming live stdout/stderr
-/// chunks to `on_chunk` while maintaining bounded head+tail capture and clean
-/// process-group teardown on timeout or cancellation.
-pub async fn run_streaming_command<F>(
-    workspace: &Path,
-    command: &str,
-    timeout: Duration,
-    abort: Option<Arc<AtomicBool>>,
-    mut on_chunk: F,
-) -> Result<StreamingCommandResult, String>
-where
-    F: FnMut(&str) + Send,
-{
-    let mut cmd = super::jobs::build_shell_command(workspace, command)?;
-    cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
-    let mut child = cmd
-        .spawn()
-        .map_err(|e| format!("failed to spawn shell command: {e}"))?;
-    let pid = child.id();
-    let stdout = child.stdout.take();
-    let stderr = child.stderr.take();
+impl Utf8StreamDecoder {
+    pub fn push(&mut self, bytes: &[u8]) -> String {
+        if bytes.is_empty() {
+            return String::new();
+        }
+        let mut combined = Vec::with_capacity(self.pending.len() + bytes.len());
+        combined.extend_from_slice(&self.pending);
+        combined.extend_from_slice(bytes);
+        self.pending.clear();
 
-    let (tx, mut rx) = tokio::sync::mpsc::channel::<Vec<u8>>(64);
-    let spawn_reader = |pipe: Option<tokio::process::ChildStdout>,
-                        tx: tokio::sync::mpsc::Sender<Vec<u8>>| {
-        tokio::spawn(async move {
-            let Some(mut p) = pipe else { return };
-            let mut buf = [0u8; 4096];
-            while let Ok(n) = p.read(&mut buf).await {
-                if n == 0 {
+        let mut out = String::new();
+        let mut slice = combined.as_slice();
+        while !slice.is_empty() {
+            match std::str::from_utf8(slice) {
+                Ok(valid) => {
+                    out.push_str(valid);
                     break;
                 }
-                if tx.send(buf[..n].to_vec()).await.is_err() {
-                    break;
-                }
-            }
-        })
-    };
-    let spawn_err_reader = |pipe: Option<tokio::process::ChildStderr>,
-                            tx: tokio::sync::mpsc::Sender<Vec<u8>>| {
-        tokio::spawn(async move {
-            let Some(mut p) = pipe else { return };
-            let mut buf = [0u8; 4096];
-            while let Ok(n) = p.read(&mut buf).await {
-                if n == 0 {
-                    break;
-                }
-                if tx.send(buf[..n].to_vec()).await.is_err() {
-                    break;
-                }
-            }
-        })
-    };
-
-    let t_out = spawn_reader(stdout, tx.clone());
-    let t_err = spawn_err_reader(stderr, tx);
-
-    let mut capture = HeadTailCapture::new(32 * 1024, 32 * 1024);
-    let deadline = tokio::time::Instant::now() + timeout;
-    let mut timed_out = false;
-    let mut cancelled = false;
-    let mut poll_tick = tokio::time::interval(Duration::from_millis(25));
-
-    loop {
-        tokio::select! {
-            maybe_chunk = rx.recv() => {
-                match maybe_chunk {
-                    Some(bytes) => {
-                        capture.push(&bytes);
-                        let text = String::from_utf8_lossy(&bytes);
-                        on_chunk(&text);
+                Err(err) => {
+                    let valid_up_to = err.valid_up_to();
+                    if valid_up_to > 0 {
+                        // SAFETY: `valid_up_to` is guaranteed valid UTF-8.
+                        out.push_str(std::str::from_utf8(&slice[..valid_up_to]).unwrap_or(""));
                     }
-                    None => break,
-                }
-            }
-            _ = tokio::time::sleep_until(deadline) => {
-                timed_out = true;
-                break;
-            }
-            _ = poll_tick.tick() => {
-                if abort.as_ref().is_some_and(|a| a.load(Ordering::SeqCst)) {
-                    cancelled = true;
-                    break;
+                    if let Some(error_len) = err.error_len() {
+                        out.push('\u{FFFD}');
+                        slice = &slice[valid_up_to + error_len..];
+                    } else {
+                        // Incomplete trailing UTF-8 sequence (1..=3 bytes) — carry to next chunk.
+                        self.pending.extend_from_slice(&slice[valid_up_to..]);
+                        break;
+                    }
                 }
             }
         }
+        out
     }
 
-    if timed_out || cancelled {
-        #[cfg(unix)]
-        if let Some(p) = pid {
-            terminate_process_group(p);
+    pub fn finish(&mut self) -> String {
+        if self.pending.is_empty() {
+            return String::new();
         }
-        let _ = child.kill().await;
+        let trailing = std::mem::take(&mut self.pending);
+        String::from_utf8_lossy(&trailing).into_owned()
     }
-    let status = child.wait().await.ok();
-    t_out.abort();
-    t_err.abort();
-
-    let exit_code = if timed_out {
-        124
-    } else if cancelled {
-        130
-    } else {
-        status.and_then(|s| s.code()).unwrap_or(-1)
-    };
-    Ok(StreamingCommandResult {
-        exit_code,
-        output: capture.into_string(),
-        timed_out,
-        cancelled,
-    })
 }
 
 /// Opt-in PTY command execution for TTY-aware CLIs, streaming incremental output
 /// with bounded head+tail capture and guaranteed process-group teardown on timeout/cancel.
 pub async fn run_pty_command<F>(
     workspace: &Path,
+    cwd: Option<&Path>,
     command: &str,
     timeout: Duration,
-    abort: Option<Arc<AtomicBool>>,
+    cancel: Option<&CancelHandle>,
     mut on_chunk: F,
 ) -> Result<StreamingCommandResult, String>
 where
@@ -230,14 +89,50 @@ where
 {
     #[cfg(not(unix))]
     {
-        return run_streaming_command(workspace, command, timeout, abort, on_chunk).await;
+        use std::sync::{Arc, Mutex};
+        let cb_slot = Arc::new(Mutex::new(&mut on_chunk));
+        let _ = cb_slot;
+        let opts = super::tools::ShellExecOptions {
+            timeout,
+            cancel,
+            on_chunk: None,
+            cwd,
+        };
+        let res = super::tools::run_shell_structured_with_options(workspace, command, opts).await?;
+        let text = res.format_output();
+        if !text.is_empty() {
+            on_chunk(&text);
+        }
+        let exit_code = if res.timed_out {
+            124
+        } else if res.cancelled {
+            130
+        } else {
+            res.exit_code.unwrap_or(-1)
+        };
+        return Ok(StreamingCommandResult {
+            exit_code,
+            output: text,
+            timed_out: res.timed_out,
+            cancelled: res.cancelled,
+        });
     }
     #[cfg(unix)]
     {
         use std::os::fd::{FromRawFd, IntoRawFd};
+        use std::process::Stdio;
+
+        if cancel.is_some_and(CancelHandle::is_cancelled) {
+            return Ok(StreamingCommandResult {
+                exit_code: 130,
+                output: String::new(),
+                timed_out: false,
+                cancelled: true,
+            });
+        }
 
         // Build command through standard OS isolation policy first so PTY honors Seatbelt/bwrap.
-        let mut std_cmd = super::jobs::build_shell_command_std(workspace, command)?;
+        let mut std_cmd = super::jobs::build_shell_command_std_in_dir(workspace, cwd, command)?;
 
         let mut master_fd: libc::c_int = -1;
         let mut slave_fd: libc::c_int = -1;
@@ -312,11 +207,20 @@ where
             }
         });
 
-        let mut capture = HeadTailCapture::new(32 * 1024, 32 * 1024);
+        let mut capture = BoundedOutputBuffer::new(PTY_HEAD_BYTES, PTY_TAIL_BYTES);
+        let mut decoder = Utf8StreamDecoder::default();
         let deadline = tokio::time::Instant::now() + timeout;
         let mut timed_out = false;
         let mut cancelled = false;
-        let mut poll_tick = tokio::time::interval(Duration::from_millis(25));
+
+        let cancel_fut = async {
+            if let Some(c) = cancel {
+                c.cancelled().await;
+            } else {
+                std::future::pending::<()>().await;
+            }
+        };
+        tokio::pin!(cancel_fut);
 
         loop {
             tokio::select! {
@@ -324,8 +228,10 @@ where
                     match maybe_chunk {
                         Some(bytes) => {
                             capture.push(&bytes);
-                            let text = String::from_utf8_lossy(&bytes);
-                            on_chunk(&text);
+                            let text = decoder.push(&bytes);
+                            if !text.is_empty() {
+                                on_chunk(&text);
+                            }
                         }
                         None => break,
                     }
@@ -334,22 +240,26 @@ where
                     timed_out = true;
                     break;
                 }
-                _ = poll_tick.tick() => {
-                    if abort.as_ref().is_some_and(|a| a.load(Ordering::SeqCst)) {
-                        cancelled = true;
-                        break;
-                    }
+                _ = &mut cancel_fut => {
+                    cancelled = true;
+                    break;
                 }
             }
         }
 
+        let tail = decoder.finish();
+        if !tail.is_empty() {
+            on_chunk(&tail);
+        }
+
         if timed_out || cancelled {
-            if let Some(p) = pid {
-                terminate_process_group(p);
-            }
+            super::jobs::terminate_process_group(pid);
             let _ = child.kill().await;
         }
-        let status = child.wait().await.ok();
+        let status = tokio::time::timeout(Duration::from_millis(500), child.wait())
+            .await
+            .ok()
+            .and_then(|r| r.ok());
         let _ = tokio::time::timeout(Duration::from_millis(250), reader_handle).await;
 
         let exit_code = if timed_out {
@@ -361,7 +271,7 @@ where
         };
         Ok(StreamingCommandResult {
             exit_code,
-            output: capture.into_string(),
+            output: capture.render_lossy(),
             timed_out,
             cancelled,
         })
@@ -373,56 +283,20 @@ mod tests {
     use super::*;
 
     #[test]
-    fn head_tail_capture_preserves_head_and_tail_with_omission_marker() {
-        let mut cap = HeadTailCapture::new(256, 256);
-        cap.push(&b"HEAD_MARKER_".repeat(30));
-        cap.push(&b"MIDDLE_NOISE_".repeat(80));
-        cap.push(&b"TAIL_MARKER_".repeat(30));
-        let out = cap.into_string();
-        assert!(out.starts_with("HEAD_MARKER_"));
-        assert!(out.contains("bytes omitted from middle"));
-        assert!(out.ends_with("TAIL_MARKER_"));
-    }
-
-    #[tokio::test]
-    #[allow(clippy::await_holding_lock)]
-    async fn streaming_command_emits_incremental_chunks_before_completion() {
-        let _guard = crate::security::TEST_ENV_LOCK
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        let prev = std::env::var_os("CHAMP_REQUIRE_OS_ISOLATION");
-        std::env::set_var("CHAMP_REQUIRE_OS_ISOLATION", "0");
-
-        let ws = std::env::temp_dir().join(format!("champ-stream-{}", std::process::id()));
-        let _ = std::fs::create_dir_all(&ws);
-        let mut chunks = Vec::new();
-        let res = run_streaming_command(
-            &ws,
-            "printf 'chunk1\\n'; sleep 0.08; printf 'chunk2\\n'",
-            Duration::from_secs(5),
-            None,
-            |c| chunks.push(c.to_string()),
-        )
-        .await
-        .expect("streaming command");
-
-        if let Some(v) = prev {
-            std::env::set_var("CHAMP_REQUIRE_OS_ISOLATION", v);
-        } else {
-            std::env::remove_var("CHAMP_REQUIRE_OS_ISOLATION");
-        }
-
-        assert_eq!(res.exit_code, 0);
-        assert!(res.output.contains("chunk1"));
-        assert!(res.output.contains("chunk2"));
-        assert!(chunks.len() >= 2, "expected incremental chunks, got {chunks:?}");
-        let _ = std::fs::remove_dir_all(&ws);
+    fn utf8_stream_decoder_preserves_multibyte_chars_across_chunks() {
+        let mut dec = Utf8StreamDecoder::default();
+        // U+1F680 🚀 is 4 bytes: [0xF0, 0x9F, 0x9A, 0x80]
+        let a = dec.push(&[b'h', b'i', 0xF0, 0x9F]);
+        let b = dec.push(&[0x9A, 0x80, b'!']);
+        assert_eq!(a, "hi");
+        assert_eq!(b, "🚀!");
+        assert_eq!(dec.finish(), "");
     }
 
     #[cfg(unix)]
     #[tokio::test]
     #[allow(clippy::await_holding_lock)]
-    async fn pty_command_runs_with_tty_and_tears_down_cleanly_on_timeout() {
+    async fn pty_command_runs_with_tty_and_tears_down_cleanly_on_timeout_and_cancel() {
         let _guard = crate::security::TEST_ENV_LOCK
             .lock()
             .unwrap_or_else(|e| e.into_inner());
@@ -430,12 +304,14 @@ mod tests {
         std::env::set_var("CHAMP_REQUIRE_OS_ISOLATION", "0");
 
         let ws = std::env::temp_dir().join(format!("champ-pty-{}", std::process::id()));
-        let _ = std::fs::create_dir_all(&ws);
+        let sub = ws.join("sub");
+        let _ = std::fs::create_dir_all(&sub);
 
-        // 1. Verify TTY semantics (`test -t 1`).
+        // 1. Verify TTY semantics (`test -t 1`) and `cwd` support.
         let tty_res = run_pty_command(
             &ws,
-            "if [ -t 1 ]; then echo IS_TTY; else echo NO_TTY; fi",
+            Some(&sub),
+            "if [ -t 1 ]; then printf 'IS_TTY:'; fi; pwd",
             Duration::from_secs(5),
             None,
             |_| {},
@@ -444,8 +320,13 @@ mod tests {
         .expect("pty tty check");
         assert_eq!(tty_res.exit_code, 0);
         assert!(
-            tty_res.output.contains("IS_TTY"),
+            tty_res.output.contains("IS_TTY:"),
             "expected TTY inside PTY, got: {}",
+            tty_res.output
+        );
+        assert!(
+            tty_res.output.contains("sub"),
+            "expected cwd inside sub, got: {}",
             tty_res.output
         );
 
@@ -453,6 +334,7 @@ mod tests {
         let started = std::time::Instant::now();
         let timeout_res = run_pty_command(
             &ws,
+            None,
             "echo started; sleep 30",
             Duration::from_millis(200),
             None,
@@ -466,6 +348,32 @@ mod tests {
             started.elapsed() < Duration::from_secs(3),
             "PTY teardown stalled: {:?}",
             started.elapsed()
+        );
+
+        // 3. Verify cooperative cancellation via CancelHandle.
+        let cancel = CancelHandle::new();
+        let cancel_clone = cancel.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(120)).await;
+            cancel_clone.cancel();
+        });
+        let c_start = std::time::Instant::now();
+        let cancel_res = run_pty_command(
+            &ws,
+            None,
+            "sleep 30",
+            Duration::from_secs(30),
+            Some(&cancel),
+            |_| {},
+        )
+        .await
+        .expect("pty cancel check");
+        assert!(cancel_res.cancelled);
+        assert_eq!(cancel_res.exit_code, 130);
+        assert!(
+            c_start.elapsed() < Duration::from_millis(1500),
+            "PTY cancel stalled: {:?}",
+            c_start.elapsed()
         );
 
         if let Some(v) = prev {

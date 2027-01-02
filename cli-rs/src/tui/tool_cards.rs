@@ -124,9 +124,25 @@ impl ToolRecord {
         }
     }
 
+    pub fn append_live_output(&mut self, chunk: &str) {
+        if chunk.is_empty() || self.status != ToolCardStatus::Running {
+            return;
+        }
+        let clean = crate::security::scrub_secrets_unbounded(chunk);
+        self.output_tail.push_str(&clean);
+        if self.output_tail.len() > MAX_TOOL_DETAIL_BYTES {
+            let mut cut = self.output_tail.len() - MAX_TOOL_DETAIL_BYTES;
+            while cut < self.output_tail.len() && !self.output_tail.is_char_boundary(cut) {
+                cut += 1;
+            }
+            self.output_tail.drain(..cut);
+        }
+    }
+
     pub fn finish(&mut self, ok: bool, output: &str) {
         self.duration = Some(self.started.elapsed());
-        let interrupted = !ok && output.to_ascii_lowercase().contains("abort");
+        let lower = output.to_ascii_lowercase();
+        let interrupted = !ok && (lower.contains("abort") || lower.contains("cancel"));
         self.status = if interrupted {
             ToolCardStatus::Interrupted
         } else if ok {

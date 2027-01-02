@@ -95,6 +95,16 @@ fn main() {
                 champ_cli_rs::args::PolicyCommand::Validate => {
                     champ_cli_rs::policy_cmd::run_policy(&PathBuf::from(&cwd), true)
                 }
+                champ_cli_rs::args::PolicyCommand::Test {
+                    file,
+                    headless,
+                    json,
+                } => champ_cli_rs::audit_bundle::run_policy_test_cli(
+                    &PathBuf::from(&cwd),
+                    &file,
+                    headless,
+                    json,
+                ),
             };
             emit_and_exit(code, out, err);
         }
