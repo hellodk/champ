@@ -1,0 +1,90 @@
+name: Coding Benchmark Eval
+
+on:
+  workflow_dispatch:
+    inputs:
+      provider:
+        description: "Provider kind (openai, anthropic, gemini, ollama, openai-compatible)"
+        type: choice
+        options:
+          - openai
+          - anthropic
+          - gemini
+          - ollama
+          - openai-compatible
+        default: openai
+      model:
+        description: "Model ID to benchmark (e.g. gpt-4.1, claude-sonnet-4-20250514, gemini-2.5-pro, qwen2.5-coder:14b)"
+        type: string
+        default: gpt-4.1
+      base_url:
+        description: "Optional custom base URL override (required for self-hosted/local endpoints)"
+        type: string
+        default: ""
+      task_filter:
+        description: "Optional comma-separated filter by task ID, language (rust|typescript|python), or category (bug_fix|refactor|feature)"
+        type: string
+        default: ""
+      run_live:
+        description: "Run live model benchmark (false runs deterministic smoke verification only)"
+        type: boolean
+        default: true
+  schedule:
+    # Weekly Sunday 05:00 UTC opt-in benchmark (executes live run only when API secret is configured)
+    - cron: "0 5 * * 0"
+
+permissions:
+  contents: read
+
+jobs:
+  coding-eval:
+    name: Multi-File Coding Benchmark Eval
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: cli-rs
+
+      - uses: actions/setup-node@v7
+        with:
+          node-version: "22"
+
+      - name: Verify deterministic harness, graders, and mock baselines
+        working-directory: cli-rs
+        env:
+          RUSTFLAGS: "-D warnings"
+        run: cargo test --test coding_eval_harness -- --test-threads=1
+
+      - name: Run live coding benchmark suite
+        id: live_eval
+        if: >-
+          (github.event_name == 'workflow_dispatch' && inputs.run_live) ||
+          (github.event_name == 'schedule' && vars.CHAMP_EVAL_NIGHTLY_ENABLED == 'true')
+        working-directory: cli-rs
+        env:
+          CHAMP_EVAL_LIVE: "1"
+          CHAMP_EVAL_PROVIDER: ${{ inputs.provider || vars.CHAMP_EVAL_PROVIDER || 'openai' }}
+          CHAMP_EVAL_MODEL: ${{ inputs.model || vars.CHAMP_EVAL_MODEL || 'gpt-4.1' }}
+          CHAMP_EVAL_BASE_URL: ${{ inputs.base_url || vars.CHAMP_EVAL_BASE_URL || '' }}
+          CHAMP_EVAL_TASKS: ${{ inputs.task_filter || vars.CHAMP_EVAL_TASKS || '' }}
+          CHAMP_EVAL_REPORT_PATH: target/eval-reports/coding-eval-report.json
+          CHAMP_EVAL_API_KEY: ${{ secrets.CHAMP_EVAL_API_KEY }}
+          OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
+          ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+        run: |
+          cargo test --test coding_eval_harness harness_live_coding_eval_suite -- --ignored --nocapture
+
+      - name: Upload coding benchmark JSON report
+        if: always() && steps.live_eval.outcome != 'skipped'
+        uses: actions/upload-artifact@v7
+        with:
+          name: coding-eval-report-${{ inputs.provider || vars.CHAMP_EVAL_PROVIDER || 'openai' }}-${{ github.run_id }}
+          path: cli-rs/target/eval-reports/*.json
+          if-no-files-found: warn
+          retention-days: 90
