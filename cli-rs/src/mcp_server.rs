@@ -350,9 +350,7 @@ pub fn run_mcp_server_with_io<R: BufRead, W: Write>(
     mut writer: W,
     max_line_bytes: usize,
 ) -> i32 {
-    let Ok(rt) = tokio::runtime::Runtime::new() else {
-        return 1;
-    };
+    let rt = crate::runtime::shared_runtime();
     loop {
         let line = match read_bounded_sync_line(&mut reader, max_line_bytes) {
             Ok(Some(l)) => l,
@@ -406,7 +404,7 @@ mod tests {
         std::fs::create_dir_all(&ws).unwrap();
         std::fs::write(ws.join("hello.txt"), "world").unwrap();
 
-        let rt = tokio::runtime::Runtime::new().unwrap();
+        let rt = crate::runtime::shared_runtime();
         let init = handle_mcp_request(
             &ws,
             true,

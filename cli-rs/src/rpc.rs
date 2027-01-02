@@ -156,7 +156,7 @@ struct RpcSnapshot {
 }
 
 struct RpcRuntime {
-    rt: Arc<tokio::runtime::Runtime>,
+    rt: tokio::runtime::Handle,
     ctx: Arc<tokio::sync::Mutex<AgentRuntimeContext>>,
     snapshot: Mutex<RpcSnapshot>,
     lifecycle: Arc<RuntimeLifecycle>,
@@ -187,6 +187,11 @@ impl RpcRuntime {
             "ok": false,
             "error": { "code": code, "message": message }
         }));
+    }
+
+    #[allow(dead_code)]
+    fn reply_champ_error(&self, id: Option<Value>, err: &crate::error::ChampError) {
+        self.reply_error(id, err.error_code(), &err.user_message());
     }
 
     async fn refresh_snapshot_from_ctx(&self, g: &AgentRuntimeContext) {
@@ -302,10 +307,7 @@ pub fn run_rpc_with_io<R: BufRead, W: Write + Send + 'static>(
     reader: R,
     writer: W,
 ) -> i32 {
-    let Ok(rt) = tokio::runtime::Runtime::new() else {
-        return 1;
-    };
-    let rt = Arc::new(rt);
+    let rt = crate::runtime::shared_handle();
     let initial_ep = agent::resolve_flags_endpoint(flags).unwrap_or_else(|_| llm::LlmEndpoint {
         id: "default".into(),
         name: "default".into(),
@@ -363,7 +365,7 @@ pub fn run_rpc_with_io<R: BufRead, W: Write + Send + 'static>(
     };
 
     let runtime = Arc::new(RpcRuntime {
-        rt: Arc::clone(&rt),
+        rt: rt.clone(),
         ctx: Arc::new(tokio::sync::Mutex::new(ctx)),
         snapshot: Mutex::new(init_snap),
         lifecycle: RuntimeLifecycle::new(InterfaceKind::Rpc, session_id),
@@ -1507,7 +1509,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&ws);
         std::fs::create_dir_all(&ws).unwrap();
 
-        let rt = Arc::new(tokio::runtime::Runtime::new().unwrap());
+        let rt = crate::runtime::shared_handle();
         let ep = llm::LlmEndpoint {
             id: "test".into(),
             name: "test".into(),
@@ -1522,7 +1524,7 @@ mod tests {
         let active_turn = lifecycle.begin_turn().unwrap();
         let _ = lifecycle.cancel();
         let runtime = Arc::new(RpcRuntime {
-            rt: Arc::clone(&rt),
+            rt: rt.clone(),
             ctx: Arc::new(tokio::sync::Mutex::new(ctx)),
             snapshot: Mutex::new(RpcSnapshot {
                 model: "llama3.2".into(),
@@ -1607,7 +1609,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&ws);
         std::fs::create_dir_all(&ws).unwrap();
 
-        let rt = Arc::new(tokio::runtime::Runtime::new().unwrap());
+        let rt = crate::runtime::shared_handle();
         let ep = llm::LlmEndpoint {
             id: "test".into(),
             name: "test".into(),
@@ -1619,7 +1621,7 @@ mod tests {
         };
         let ctx = rt.block_on(AgentRuntimeContext::new(&ws, ep, false, false));
         let runtime = Arc::new(RpcRuntime {
-            rt: Arc::clone(&rt),
+            rt: rt.clone(),
             ctx: Arc::new(tokio::sync::Mutex::new(ctx)),
             snapshot: Mutex::new(RpcSnapshot {
                 model: "llama3.2".into(),
@@ -1732,7 +1734,7 @@ mod tests {
 
     fn test_approval_runtime(ws: &std::path::Path) -> (Arc<RpcRuntime>, Arc<Mutex<Vec<u8>>>) {
         let buf = Arc::new(Mutex::new(Vec::<u8>::new()));
-        let rt = Arc::new(tokio::runtime::Runtime::new().unwrap());
+        let rt = crate::runtime::shared_handle();
         let ep = llm::LlmEndpoint {
             id: "test".into(),
             name: "test".into(),

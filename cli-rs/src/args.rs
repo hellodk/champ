@@ -153,8 +153,8 @@ pub enum ParseResult {
         repo: Option<String>,
         prefix: Option<String>,
     },
-    /// Native parser handled flags; execute via the TypeScript CLI.
-    DelegateTs {
+    /// Native parser handled flags; dispatch to the native Rust subcommand handler.
+    NativeSubcommand {
         cwd: String,
     },
     Error(String),
@@ -596,7 +596,7 @@ fn parse_command(head: &str, positionals: &[String], flags: &Flags) -> ParseResu
                     "cannot combine board with --tui, --repl, or --rpc".to_string(),
                 );
             }
-            ParseResult::DelegateTs {
+            ParseResult::NativeSubcommand {
                 cwd: flags.cwd.clone(),
             }
         }
@@ -612,7 +612,7 @@ fn parse_command(head: &str, positionals: &[String], flags: &Flags) -> ParseResu
                     positionals[1..].join(" ")
                 ));
             }
-            ParseResult::DelegateTs {
+            ParseResult::NativeSubcommand {
                 cwd: flags.cwd.clone(),
             }
         }
@@ -646,11 +646,11 @@ fn parse_command(head: &str, positionals: &[String], flags: &Flags) -> ParseResu
                     "cannot combine {head} with --tui, --repl, or --rpc"
                 ));
             }
-            ParseResult::DelegateTs {
+            ParseResult::NativeSubcommand {
                 cwd: flags.cwd.clone(),
             }
         }
-        _ => ParseResult::DelegateTs {
+        _ => ParseResult::NativeSubcommand {
             cwd: flags.cwd.clone(),
         },
     }
@@ -1619,7 +1619,7 @@ mod tests {
         ] {
             let r = parse_args(&args(&[cmd]), true, "/ws");
             assert!(
-                matches!(r, ParseResult::DelegateTs { .. }),
+                matches!(r, ParseResult::NativeSubcommand { .. }),
                 "expected TS delegate for {cmd}, got {r:?}"
             );
         }
@@ -1732,7 +1732,7 @@ mod tests {
         // -- ends flags; "doctor" is still a known command in TS and is parsed as command.
         let r = parse_args(&args(&["--", "doctor"]), true, "/ws");
         match r {
-            ParseResult::DelegateTs { .. } => {}
+            ParseResult::NativeSubcommand { .. } => {}
             other => panic!("expected TS delegate, got {other:?}"),
         }
     }
@@ -1946,7 +1946,7 @@ mod tests {
 
         let r_mcp = parse_args(&args(&["mcp", "serve", "--auto-approve"]), true, "/ws");
         assert!(
-            matches!(r_mcp, ParseResult::DelegateTs { .. }),
+            matches!(r_mcp, ParseResult::NativeSubcommand { .. }),
             "expected mcp delegate, got {r_mcp:?}"
         );
     }

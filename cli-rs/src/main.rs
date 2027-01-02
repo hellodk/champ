@@ -107,9 +107,9 @@ fn main() {
         ParseResult::Team { cwd, argv, yes } => {
             let ws = PathBuf::from(&cwd);
             let _ = champ_cli_rs::local_profile::ensure_local_defaults();
-            let rt = tokio::runtime::Runtime::new().expect("tokio runtime");
-            let (code, out, err) =
-                rt.block_on(champ_cli_rs::team_cmd::run_team_command(&ws, &argv, yes));
+            let (code, out, err) = champ_cli_rs::runtime::block_on(
+                champ_cli_rs::team_cmd::run_team_command(&ws, &argv, yes),
+            );
             emit_and_exit(code, out, err);
         }
         ParseResult::Error(msg) => {
@@ -155,7 +155,7 @@ fn main() {
             }
             emit_and_exit(code, out, err);
         }
-        ParseResult::DelegateTs { cwd } => handle_delegate(&argv, &cwd),
+        ParseResult::NativeSubcommand { cwd } => handle_native_subcommand(&argv, &cwd),
         ParseResult::Run(mut f) => {
             let mut ws = PathBuf::from(&f.cwd);
             // Establish & authenticate SSH remote workspace BEFORE entering TUI raw mode
@@ -196,7 +196,7 @@ fn main() {
                 }
             }
             let _ = champ_cli_rs::local_profile::ensure_local_defaults();
-            let rt = tokio::runtime::Runtime::new().expect("tokio runtime");
+            let rt = champ_cli_rs::runtime::shared_runtime();
             #[cfg(unix)]
             if ssh_session.is_some() {
                 rt.spawn(async {
@@ -247,9 +247,9 @@ fn main() {
             } else {
                 match resolve_task(&f, stdin_is_tty) {
                     Ok(task) => rt.block_on(champ_cli_rs::agent::run_from_flags(&ws, &f, &task)),
-                    Err(msg) => {
-                        eprintln!("{msg}");
-                        EXIT_USAGE
+                    Err(err) => {
+                        eprintln!("{}", err.user_message());
+                        err.exit_code()
                     }
                 }
             };
@@ -365,8 +365,9 @@ fn handle_index(argv: &[String], cwd: &str) {
         }
     }
     if argv.iter().any(|a| a == "--rebuild") {
-        let rt = tokio::runtime::Runtime::new().expect("tokio runtime");
-        match rt.block_on(champ_cli_rs::index_cmd::run_index_rebuild(&ws)) {
+        match champ_cli_rs::runtime::shared_runtime()
+            .block_on(champ_cli_rs::index_cmd::run_index_rebuild(&ws))
+        {
             Ok(out) => {
                 print!("{out}");
                 std::process::exit(EXIT_OK);
@@ -378,8 +379,9 @@ fn handle_index(argv: &[String], cwd: &str) {
         }
     }
     if argv.iter().any(|a| a == "--watch") {
-        let rt = tokio::runtime::Runtime::new().expect("tokio runtime");
-        match rt.block_on(champ_cli_rs::index_cmd::run_index_watch(&ws, None)) {
+        match champ_cli_rs::runtime::shared_runtime()
+            .block_on(champ_cli_rs::index_cmd::run_index_watch(&ws, None))
+        {
             Ok(out) => {
                 print!("{out}");
                 std::process::exit(EXIT_OK);
@@ -399,10 +401,9 @@ fn handle_index(argv: &[String], cwd: &str) {
             .map(|s| s.as_str())
             .collect();
         let q = query.join(" ");
-        let rt = tokio::runtime::Runtime::new().expect("tokio runtime");
-        match rt.block_on(champ_cli_rs::index_search::codebase_search_with_explain(
-            &ws, &q, 8, explain,
-        )) {
+        match champ_cli_rs::runtime::block_on(
+            champ_cli_rs::index_search::codebase_search_with_explain(&ws, &q, 8, explain),
+        ) {
             Ok(out) => {
                 print!("{out}");
                 std::process::exit(EXIT_OK);
@@ -425,7 +426,7 @@ fn handle_index(argv: &[String], cwd: &str) {
     }
 }
 
-fn handle_delegate(argv: &[String], cwd: &str) {
+fn handle_native_subcommand(argv: &[String], cwd: &str) {
     let ws = PathBuf::from(cwd);
     match argv.first().map(|s| s.as_str()) {
         Some("setup") => {
@@ -551,7 +552,11 @@ fn handle_browser(argv: &[String]) -> (i32, String, String) {
     }
 }
 
-fn resolve_task(flags: &champ_cli_rs::args::Flags, stdin_is_tty: bool) -> Result<String, String> {
+fn resolve_task(
+    flags: &champ_cli_rs::args::Flags,
+    stdin_is_tty: bool,
+) -> champ_cli_rs::error::ChampResult<String> {
+    use champ_cli_rs::error::ChampError;
     if let Some(skill) = &flags.skill {
         return Ok(format!("Use skill: {skill}"));
     }
@@ -565,17 +570,21 @@ fn resolve_task(flags: &champ_cli_rs::args::Flags, stdin_is_tty: bool) -> Result
             let mut buf = String::new();
             std::io::stdin()
                 .read_to_string(&mut buf)
-                .map_err(|e| e.to_string())?;
+                .map_err(|e| ChampError::io("failed reading task from stdin", e))?;
             let t = buf.trim().to_string();
             if t.is_empty() {
-                return Err("empty stdin task".into());
+                return Err(ChampError::validation("stdin", "empty stdin task"));
             }
             Ok(t)
         }
-        Some(Mode::Tui) | Some(Mode::Repl) | Some(Mode::Rpc) => Err(
-            "native binary: TUI/REPL/RPC not built yet — pass a quoted task or pipe stdin".into(),
-        ),
-        _ => Err("missing task — pass a prompt or use `champ -` with piped stdin".into()),
+        Some(Mode::Tui) | Some(Mode::Repl) | Some(Mode::Rpc) => Err(ChampError::validation(
+            "mode",
+            "native binary: TUI/REPL/RPC not built yet — pass a quoted task or pipe stdin",
+        )),
+        _ => Err(ChampError::validation(
+            "task",
+            "missing task — pass a prompt or use `champ -` with piped stdin",
+        )),
     }
 }
 

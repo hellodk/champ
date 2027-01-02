@@ -1490,7 +1490,7 @@ fn try_ripgrep_search(
     headless: bool,
     auto_approve: bool,
 ) -> Option<String> {
-    try_ripgrep_search_with_options(
+    crate::runtime::block_on(try_ripgrep_search_with_options(
         workspace,
         root,
         pattern,
@@ -1503,11 +1503,11 @@ fn try_ripgrep_search(
         layers,
         headless,
         auto_approve,
-    )
+    ))
 }
 
 #[allow(clippy::too_many_arguments)]
-fn try_ripgrep_search_with_options(
+async fn try_ripgrep_search_with_options(
     workspace: &Path,
     root: &Path,
     pattern: &str,
@@ -1521,10 +1521,10 @@ fn try_ripgrep_search_with_options(
     headless: bool,
     auto_approve: bool,
 ) -> Option<String> {
-    use std::io::BufRead;
+    use tokio::io::AsyncBufReadExt;
 
     let mut ws_ignore = crate::gitignore::WorkspaceIgnore::load(workspace, &[]);
-    let mut cmd = std::process::Command::new("rg");
+    let mut cmd = tokio::process::Command::new("rg");
     cmd.arg("--color=never");
     match output_mode {
         GrepOutputMode::Content => {
@@ -1556,14 +1556,28 @@ fn try_ripgrep_search_with_options(
         .stderr(std::process::Stdio::null());
     let mut child = cmd.spawn().ok()?;
     let stdout = child.stdout.take()?;
+    let mut reader = tokio::io::BufReader::new(stdout);
+    let mut raw_line = Vec::new();
     let mut kept = Vec::new();
     let mut seen = 0usize;
     let mut truncated = false;
-    for line_res in std::io::BufReader::new(stdout).lines() {
-        let line = match line_res {
-            Ok(line) => line,
-            Err(err) if err.kind() == std::io::ErrorKind::InvalidData => continue,
+    loop {
+        raw_line.clear();
+        let n = match reader.read_until(b'\n', &mut raw_line).await {
+            Ok(n) => n,
             Err(_) => break,
+        };
+        if n == 0 {
+            break;
+        }
+        if raw_line.last() == Some(&b'\n') {
+            raw_line.pop();
+        }
+        if raw_line.last() == Some(&b'\r') {
+            raw_line.pop();
+        }
+        let Ok(line) = String::from_utf8(raw_line.clone()) else {
+            continue;
         };
         if output_mode == GrepOutputMode::Content && line == "--" {
             if seen >= offset {
@@ -1608,11 +1622,11 @@ fn try_ripgrep_search_with_options(
         if kept.len() >= limit {
             kept.push("… (truncated)".into());
             truncated = true;
-            let _ = child.kill();
+            let _ = child.kill().await;
             break;
         }
     }
-    let status = child.wait().ok();
+    let status = child.wait().await.ok();
     // Exit code 0 = matches found, 1 = no matches, anything else = fallback to WalkDir.
     // If killed early after hitting limit, return the truncated results.
     if !truncated && !matches!(status.and_then(|s| s.code()), Some(0 | 1)) {
@@ -1635,7 +1649,7 @@ fn file_mtime_ns(path: &Path) -> u128 {
 }
 
 #[allow(clippy::too_many_arguments)]
-fn try_ripgrep_file_search(
+async fn try_ripgrep_file_search(
     workspace: &Path,
     root: &Path,
     pattern: &str,
@@ -1645,10 +1659,10 @@ fn try_ripgrep_file_search(
     headless: bool,
     auto_approve: bool,
 ) -> Option<String> {
-    use std::io::BufRead;
+    use tokio::io::AsyncBufReadExt;
 
     let mut ws_ignore = crate::gitignore::WorkspaceIgnore::load(workspace, &[]);
-    let mut child = std::process::Command::new("rg")
+    let mut child = tokio::process::Command::new("rg")
         .arg("--files")
         .arg("--null")
         .arg("--glob")
@@ -1660,14 +1674,14 @@ fn try_ripgrep_file_search(
         .spawn()
         .ok()?;
     let stdout = child.stdout.take()?;
-    let mut reader = std::io::BufReader::new(stdout);
+    let mut reader = tokio::io::BufReader::new(stdout);
     let mut buf = Vec::new();
     let mut matches: Vec<(u128, String)> = Vec::new();
     let collect_cap = (offset.saturating_add(limit).saturating_mul(4)).clamp(limit, 4_000);
     let mut budget = TraversalBudget::default_walk();
-    while reader.read_until(0, &mut buf).ok()? > 0 {
+    while reader.read_until(0, &mut buf).await.ok()? > 0 {
         if !budget.step() {
-            let _ = child.kill();
+            let _ = child.kill().await;
             break;
         }
         if buf.last() == Some(&0) {
@@ -1685,11 +1699,11 @@ fn try_ripgrep_file_search(
         }
         matches.push((file_mtime_ns(p), rel_p));
         if matches.len() >= collect_cap {
-            let _ = child.kill();
+            let _ = child.kill().await;
             break;
         }
     }
-    let status = child.wait().ok()?;
+    let status = child.wait().await.ok()?;
     // If killed early at cap/budget, we already have bounded results.
     if !budget.truncated && matches.len() < collect_cap && !matches!(status.code(), Some(0 | 1)) {
         return None;
@@ -1805,7 +1819,7 @@ async fn dispatch_tool(
         let hub = ctx
             .mcp
             .ok_or_else(|| "MCP tools are not configured".to_string())?;
-        return hub.call_tool(name, args).await;
+        return hub.call_tool(name, args).await.map_err(String::from);
     }
     if let Some(output) = exec_fs_read_tool(ctx, name, args)? {
         return Ok(output);
@@ -2607,8 +2621,8 @@ async fn exec_search_tool(
     args: &Value,
 ) -> Result<Option<String>, String> {
     let result: Result<String, String> = match name {
-        "file_search" => exec_file_search(ctx, args),
-        "grep_search" => exec_grep_search(ctx, args),
+        "file_search" => exec_file_search(ctx, args).await,
+        "grep_search" => exec_grep_search(ctx, args).await,
         "codebase_search" => {
             let query = arg_str(args, "query")?;
             let top_k = args.get("topK").and_then(|v| v.as_u64()).unwrap_or(8) as usize;
@@ -2664,7 +2678,7 @@ async fn exec_search_tool(
     result.map(Some)
 }
 
-fn exec_file_search(ctx: &ToolExecContext<'_>, args: &Value) -> Result<String, String> {
+async fn exec_file_search(ctx: &ToolExecContext<'_>, args: &Value) -> Result<String, String> {
     let pattern = arg_str(args, "pattern")?;
     let sub = arg_str(args, "path").unwrap_or_else(|_| ".".into());
     let limit = args
@@ -2689,7 +2703,9 @@ fn exec_file_search(ctx: &ToolExecContext<'_>, args: &Value) -> Result<String, S
         &layers,
         ctx.headless,
         ctx.auto_approve,
-    ) {
+    )
+    .await
+    {
         return Ok(rg_out);
     }
     let glob_re = glob_to_regex(&pattern)?;
@@ -2777,7 +2793,7 @@ fn exec_file_search(ctx: &ToolExecContext<'_>, args: &Value) -> Result<String, S
     })
 }
 
-fn exec_grep_search(ctx: &ToolExecContext<'_>, args: &Value) -> Result<String, String> {
+async fn exec_grep_search(ctx: &ToolExecContext<'_>, args: &Value) -> Result<String, String> {
     let pattern = arg_str(args, "pattern")?;
     let sub = arg_str(args, "path").unwrap_or_else(|_| ".".into());
     let root = resolve_in_workspace(ctx.workspace, &sub)?;
@@ -2833,7 +2849,9 @@ fn exec_grep_search(ctx: &ToolExecContext<'_>, args: &Value) -> Result<String, S
         &layers,
         ctx.headless,
         ctx.auto_approve,
-    ) {
+    )
+    .await
+    {
         return Ok(rg_out);
     }
     let mut ws_ignore = crate::gitignore::WorkspaceIgnore::load(ctx.workspace, &[]);
@@ -3865,7 +3883,7 @@ mod tests {
         let _ = fs::remove_dir_all(&ws);
         fs::create_dir_all(&ws).unwrap();
         let mut pending = Vec::new();
-        let rt = tokio::runtime::Runtime::new().unwrap();
+        let rt = crate::runtime::shared_handle();
         rt.block_on(async {
             execute_inner(
                 &ws,

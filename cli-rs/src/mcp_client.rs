@@ -313,50 +313,26 @@ pub async fn validate_sse_gateway_url_async(
     Ok(Some((host, addrs)))
 }
 
-pub fn validate_sse_gateway_url(url: &str) -> Result<(), String> {
-    let Some((host, port)) = validate_sse_url_syntax(url)? else {
+pub fn validate_sse_gateway_url(url: &str) -> crate::error::ChampResult<()> {
+    use crate::error::ChampError;
+    let Some((host, port)) =
+        validate_sse_url_syntax(url).map_err(|e| ChampError::policy_denied(Some("mcp-ssrf".into()), e))?
+    else {
         return Ok(());
     };
-    // Perform async DNS check via Tokio lookup_host without blocking ToSocketAddrs.
-    let res = match tokio::runtime::Handle::try_current() {
-        Ok(handle) if handle.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread => {
-            tokio::task::block_in_place(|| {
-                handle.block_on(async move {
-                    tokio::net::lookup_host((host.as_str(), port))
-                        .await
-                        .map(|iter| iter.collect::<Vec<_>>())
-                })
-            })
-        }
-        Ok(_) => std::thread::spawn(move || {
-            let rt = tokio::runtime::Builder::new_current_thread()
-                .enable_all()
-                .build()
-                .map_err(std::io::Error::other)?;
-            rt.block_on(async move {
-                tokio::net::lookup_host((host.as_str(), port))
-                    .await
-                    .map(|iter| iter.collect::<Vec<_>>())
-            })
-        })
-        .join()
-        .unwrap_or_else(|_| Err(std::io::Error::other("dns thread panicked"))),
-        Err(_) => {
-            let rt = tokio::runtime::Builder::new_current_thread()
-                .enable_all()
-                .build()
-                .map_err(|e| format!("runtime error: {e}"))?;
-            rt.block_on(async move {
-                tokio::net::lookup_host((host.as_str(), port))
-                    .await
-                    .map(|iter| iter.collect::<Vec<_>>())
-            })
-        }
-    };
+    // Perform async DNS check via shared Tokio runtime without allocating a fresh runtime.
+    let res = crate::runtime::block_on(async move {
+        tokio::net::lookup_host((host.as_str(), port))
+            .await
+            .map(|iter| iter.collect::<Vec<_>>())
+    });
     if let Ok(addrs) = res {
         for addr in addrs {
             if is_disallowed_ip(&addr.ip()) {
-                return Err(format!("refused DNS resolving to private MCP IP: {url}"));
+                return Err(ChampError::policy_denied(
+                    Some("mcp-ssrf".into()),
+                    format!("refused DNS resolving to private MCP IP: {url}"),
+                ));
             }
         }
     }
@@ -1137,38 +1113,7 @@ impl McpManager {
 
     pub fn connect_workspace(workspace: &Path) -> Self {
         let ws = workspace.to_path_buf();
-        match tokio::runtime::Handle::try_current() {
-            Ok(handle) if handle.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread => {
-                tokio::task::block_in_place(|| handle.block_on(Self::connect_workspace_async(&ws)))
-            }
-            Ok(_) => {
-                // Under `current_thread` runtimes, `block_in_place` panics; use a dedicated OS thread.
-                std::thread::spawn(move || {
-                    let rt = tokio::runtime::Builder::new_current_thread()
-                        .enable_all()
-                        .build()
-                        .expect("tokio");
-                    rt.block_on(Self::connect_workspace_async(&ws))
-                })
-                .join()
-                .unwrap_or_else(|_| Self {
-                    servers: std::sync::RwLock::new(HashMap::new()),
-                    errors: std::sync::RwLock::new(HashMap::new()),
-                    tool_index: std::sync::RwLock::new(HashMap::new()),
-                    configs: Vec::new(),
-                    event_bus: Arc::new(crate::mcp_events::McpEventBus::new(
-                        std::collections::HashSet::new(),
-                        16,
-                        Duration::from_secs(60),
-                        64,
-                    )),
-                })
-            }
-            Err(_) => {
-                let rt = tokio::runtime::Runtime::new().expect("tokio");
-                rt.block_on(Self::connect_workspace_async(&ws))
-            }
-        }
+        crate::runtime::block_on(Self::connect_workspace_async(&ws))
     }
 
     pub async fn connect_configs(configs: Vec<McpServerConfig>) -> Self {
@@ -1297,13 +1242,17 @@ impl McpManager {
     }
 
     /// Reconnect a dropped MCP server using bounded exponential backoff (up to 3 attempts).
-    pub async fn reconnect_server_with_backoff(&self, server_name: &str) -> Result<(), String> {
+    pub async fn reconnect_server_with_backoff(
+        &self,
+        server_name: &str,
+    ) -> crate::error::ChampResult<()> {
+        use crate::error::ChampError;
         let cfg = self
             .configs
             .iter()
             .find(|c| c.name == server_name)
             .cloned()
-            .ok_or_else(|| format!("unknown MCP server: {server_name}"))?;
+            .ok_or_else(|| ChampError::mcp(server_name, format!("unknown MCP server: {server_name}")))?;
         let delays_ms = [50u64, 150, 350];
         let mut last_err = String::new();
         for (attempt, delay) in delays_ms.iter().enumerate() {
@@ -1332,45 +1281,59 @@ impl McpManager {
             .write()
             .unwrap_or_else(|e| e.into_inner())
             .insert(server_name.to_string(), last_err.clone());
-        Err(format!(
-            "failed to reconnect MCP server '{server_name}' after 3 attempts: {last_err}"
+        Err(ChampError::mcp(
+            server_name,
+            format!("failed to reconnect MCP server '{server_name}' after 3 attempts: {last_err}"),
         ))
     }
 
     /// List resources advertised by a connected MCP server (`resources/list`).
-    pub async fn list_resources(&self, server_name: &str) -> Result<Value, String> {
+    pub async fn list_resources(&self, server_name: &str) -> crate::error::ChampResult<Value> {
+        use crate::error::ChampError;
         let conn = self
             .servers
             .read()
             .unwrap_or_else(|e| e.into_inner())
             .get(server_name)
             .cloned()
-            .ok_or_else(|| format!("MCP server {server_name} not connected"))?;
-        conn.request("resources/list", json!({})).await
+            .ok_or_else(|| ChampError::mcp(server_name, format!("MCP server {server_name} not connected")))?;
+        conn.request("resources/list", json!({}))
+            .await
+            .map_err(|e| ChampError::mcp(server_name, e))
     }
 
     /// Read a resource URI from a connected MCP server (`resources/read`).
-    pub async fn read_resource(&self, server_name: &str, uri: &str) -> Result<Value, String> {
+    pub async fn read_resource(
+        &self,
+        server_name: &str,
+        uri: &str,
+    ) -> crate::error::ChampResult<Value> {
+        use crate::error::ChampError;
         let conn = self
             .servers
             .read()
             .unwrap_or_else(|e| e.into_inner())
             .get(server_name)
             .cloned()
-            .ok_or_else(|| format!("MCP server {server_name} not connected"))?;
-        conn.request("resources/read", json!({ "uri": uri })).await
+            .ok_or_else(|| ChampError::mcp(server_name, format!("MCP server {server_name} not connected")))?;
+        conn.request("resources/read", json!({ "uri": uri }))
+            .await
+            .map_err(|e| ChampError::mcp(server_name, e))
     }
 
     /// List prompts advertised by a connected MCP server (`prompts/list`).
-    pub async fn list_prompts(&self, server_name: &str) -> Result<Value, String> {
+    pub async fn list_prompts(&self, server_name: &str) -> crate::error::ChampResult<Value> {
+        use crate::error::ChampError;
         let conn = self
             .servers
             .read()
             .unwrap_or_else(|e| e.into_inner())
             .get(server_name)
             .cloned()
-            .ok_or_else(|| format!("MCP server {server_name} not connected"))?;
-        conn.request("prompts/list", json!({})).await
+            .ok_or_else(|| ChampError::mcp(server_name, format!("MCP server {server_name} not connected")))?;
+        conn.request("prompts/list", json!({}))
+            .await
+            .map_err(|e| ChampError::mcp(server_name, e))
     }
 
     /// Fetch a rendered prompt from a connected MCP server (`prompts/get`).
@@ -1479,21 +1442,28 @@ impl McpManager {
         out
     }
 
-    pub async fn call_tool(&self, qualified_name: &str, args: &Value) -> Result<String, String> {
+    pub async fn call_tool(
+        &self,
+        qualified_name: &str,
+        args: &Value,
+    ) -> crate::error::ChampResult<String> {
+        use crate::error::ChampError;
         let entry = self
             .tool_index
             .read()
             .unwrap_or_else(|e| e.into_inner())
             .get(qualified_name)
             .cloned()
-            .ok_or_else(|| format!("unknown MCP tool: {qualified_name}"))?;
+            .ok_or_else(|| ChampError::mcp("unknown", format!("unknown MCP tool: {qualified_name}")))?;
         let conn = self
             .servers
             .read()
             .unwrap_or_else(|e| e.into_inner())
             .get(&entry.server)
             .cloned()
-            .ok_or_else(|| format!("MCP server {} not connected", entry.server))?;
+            .ok_or_else(|| {
+                ChampError::mcp(&entry.server, format!("MCP server {} not connected", entry.server))
+            })?;
         let call_params = json!({
             "name": entry.raw_name,
             "arguments": args
@@ -1514,10 +1484,18 @@ impl McpManager {
                     .unwrap_or_else(|e| e.into_inner())
                     .get(&entry.server)
                     .cloned()
-                    .ok_or_else(|| format!("MCP server {} not connected after reconnect", entry.server))?;
-                reconnected.request("tools/call", call_params).await?
+                    .ok_or_else(|| {
+                        ChampError::mcp(
+                            &entry.server,
+                            format!("MCP server {} not connected after reconnect", entry.server),
+                        )
+                    })?;
+                reconnected
+                    .request("tools/call", call_params)
+                    .await
+                    .map_err(|e| ChampError::mcp(&entry.server, e))?
             }
-            Err(e) => return Err(e),
+            Err(e) => return Err(ChampError::mcp(&entry.server, e)),
         };
         let is_err = res
             .get("isError")
@@ -1546,7 +1524,7 @@ impl McpManager {
             lines.join("\n")
         };
         if is_err {
-            Err(text)
+            Err(ChampError::mcp(&entry.server, text))
         } else {
             Ok(text)
         }
@@ -1593,8 +1571,10 @@ async fn build_pinned_http_client_with_timeout(
     builder.build().map_err(|e| e.to_string())
 }
 
-pub async fn build_pinned_http_client(url: &str) -> Result<Client, String> {
-    build_pinned_http_client_with_timeout(url, Some(Duration::from_secs(MCP_TIMEOUT_SECS))).await
+pub async fn build_pinned_http_client(url: &str) -> crate::error::ChampResult<Client> {
+    build_pinned_http_client_with_timeout(url, Some(Duration::from_secs(MCP_TIMEOUT_SECS)))
+        .await
+        .map_err(|e| crate::error::ChampError::mcp("http", e))
 }
 
 fn json_depth(v: &Value) -> usize {
@@ -2029,10 +2009,12 @@ pub fn run_mcp_cli(workspace: &Path, argv: &[String]) -> (i32, String, String) {
             (code, String::new(), String::new())
         }
         "list" | "status" => {
-            let rt = tokio::runtime::Runtime::new().expect("tokio");
-            let mut mgr = rt.block_on(McpManager::connect_workspace_async(workspace));
-            let statuses = mgr.statuses();
-            rt.block_on(mgr.shutdown());
+            let statuses = crate::runtime::block_on(async {
+                let mut mgr = McpManager::connect_workspace_async(workspace).await;
+                let statuses = mgr.statuses();
+                mgr.shutdown().await;
+                statuses
+            });
             if statuses.is_empty() {
                 return (
                     0,
@@ -2061,10 +2043,12 @@ pub fn run_mcp_cli(workspace: &Path, argv: &[String]) -> (i32, String, String) {
             (0, lines.join("\n") + "\n", String::new())
         }
         "tools" => {
-            let rt = tokio::runtime::Runtime::new().expect("tokio");
-            let mut mgr = rt.block_on(McpManager::connect_workspace_async(workspace));
-            let tools = mgr.list_tools();
-            rt.block_on(mgr.shutdown());
+            let tools = crate::runtime::block_on(async {
+                let mut mgr = McpManager::connect_workspace_async(workspace).await;
+                let tools = mgr.list_tools();
+                mgr.shutdown().await;
+                tools
+            });
             if tools.is_empty() {
                 return (0, "No MCP tools discovered.\n".into(), String::new());
             }
@@ -2086,13 +2070,15 @@ pub fn run_mcp_cli(workspace: &Path, argv: &[String]) -> (i32, String, String) {
                 .get(3)
                 .and_then(|s| serde_json::from_str(s).ok())
                 .unwrap_or_else(|| json!({}));
-            let rt = tokio::runtime::Runtime::new().expect("tokio");
-            let mut mgr = rt.block_on(McpManager::connect_workspace_async(workspace));
-            let call_res = rt.block_on(mgr.call_tool(tool_name, &args));
-            rt.block_on(mgr.shutdown());
+            let call_res = crate::runtime::block_on(async {
+                let mut mgr = McpManager::connect_workspace_async(workspace).await;
+                let res = mgr.call_tool(tool_name, &args).await;
+                mgr.shutdown().await;
+                res
+            });
             match call_res {
                 Ok(out) => (0, format!("{out}\n"), String::new()),
-                Err(e) => (1, String::new(), format!("error: {e}\n")),
+                Err(e) => (e.exit_code(), String::new(), format!("error: {e}\n")),
             }
         }
         other => (

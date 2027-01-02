@@ -217,7 +217,11 @@ async fn surfaces_mcp_tool_errors_cleanly() {
         .call_tool("mcp_opensre__cloudtrail_lookup", &json!({}))
         .await
         .unwrap_err();
-    assert!(err.contains("AccessDenied") || err.contains("-32001"), "unexpected error: {err}");
+    let err_msg = err.to_string();
+    assert!(
+        err_msg.contains("AccessDenied") || err_msg.contains("-32001"),
+        "unexpected error: {err_msg}"
+    );
     let _ = srv.join();
 }
 

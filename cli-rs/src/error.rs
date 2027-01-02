@@ -113,10 +113,91 @@ impl ChampError {
         }
     }
 
+    pub fn mcp(server: impl Into<String>, message: impl Into<String>) -> Self {
+        Self::Mcp {
+            server: server.into(),
+            message: message.into(),
+        }
+    }
+
+    pub fn lsp(server: impl Into<String>, message: impl Into<String>) -> Self {
+        Self::Lsp {
+            server: server.into(),
+            message: message.into(),
+        }
+    }
+
+    pub fn config(message: impl Into<String>) -> Self {
+        Self::Config {
+            message: message.into(),
+        }
+    }
+
     pub fn validation(field: impl Into<String>, message: impl Into<String>) -> Self {
         Self::Validation {
             field: field.into(),
             message: message.into(),
+        }
+    }
+
+    /// Classify a legacy string error into the most specific [`ChampError`] variant.
+    pub fn from_message(message: impl Into<String>) -> Self {
+        let msg = message.into();
+        let lower = msg.to_ascii_lowercase();
+        if lower.contains("cancelled") || lower.contains("canceled") || lower.contains("interrupted")
+        {
+            return Self::Cancelled;
+        }
+        if lower.contains("timed out")
+            || lower.contains("timeout")
+            || lower.contains("wall-clock")
+            || lower.contains("deadline exceeded")
+        {
+            return Self::Timeout {
+                operation: msg,
+                elapsed_ms: 0,
+            };
+        }
+        if lower.contains("blocked by policy")
+            || lower.contains("policy denied")
+            || lower.contains("denied by policy")
+            || lower.contains("permission denied")
+            || lower.contains("read-only mode")
+        {
+            return Self::PolicyDenied {
+                rule: None,
+                message: msg,
+            };
+        }
+        if lower.contains("invalid config")
+            || lower.contains("unknown endpoint")
+            || lower.contains("invalid flag")
+            || lower.contains("invalid session id")
+            || lower.contains("cannot be combined with")
+        {
+            return Self::Validation {
+                field: "request".into(),
+                message: msg,
+            };
+        }
+        Self::Session { message: msg }
+    }
+
+    /// Structured machine-readable error code for JSON-RPC and HTTP responses.
+    pub fn error_code(&self) -> &'static str {
+        match self {
+            Self::Provider { .. } => "PROVIDER_ERROR",
+            Self::Tool { .. } => "TOOL_ERROR",
+            Self::Session { .. } => "SESSION_ERROR",
+            Self::PolicyDenied { .. } => "POLICY_DENIED",
+            Self::Mcp { .. } => "MCP_ERROR",
+            Self::Lsp { .. } => "LSP_ERROR",
+            Self::Config { .. } => "CONFIG_ERROR",
+            Self::Validation { .. } => "INVALID_INPUT",
+            Self::Cancelled => "CANCELLED",
+            Self::Timeout { .. } => "TIMEOUT",
+            Self::Io { .. } => "IO_ERROR",
+            Self::Internal { .. } => "INTERNAL_ERROR",
         }
     }
 
@@ -207,6 +288,24 @@ impl ChampError {
 impl From<ChampError> for String {
     fn from(err: ChampError) -> Self {
         err.to_string()
+    }
+}
+
+impl From<std::io::Error> for ChampError {
+    fn from(source: std::io::Error) -> Self {
+        Self::Io {
+            context: "I/O error".into(),
+            source,
+        }
+    }
+}
+
+impl From<serde_json::Error> for ChampError {
+    fn from(err: serde_json::Error) -> Self {
+        Self::Validation {
+            field: "json".into(),
+            message: err.to_string(),
+        }
     }
 }
 

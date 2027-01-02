@@ -464,7 +464,7 @@ async fn cancellation_and_timeout_while_waiting_for_diagnostics_cleans_up_pendin
 
         cancel.cancel();
         let err = wait_call.await.unwrap().unwrap_err();
-        assert!(err.contains("cancelled"), "got: {err}");
+        assert!(err.is_cancelled() && err.to_string().contains("cancelled"), "got: {err}");
 
         let st = mgr
             .session_debug_state("rust", ws.path())
@@ -514,7 +514,7 @@ async fn cancellation_and_timeout_while_waiting_for_diagnostics_cleans_up_pendin
 
         cancel.cancel();
         let err = wait_call.await.unwrap().unwrap_err();
-        assert!(err.contains("cancelled"), "got: {err}");
+        assert!(err.is_cancelled() && err.to_string().contains("cancelled"), "got: {err}");
 
         let cancel_notif = server.recv_expect().await;
         assert_eq!(cancel_notif["method"], "$/cancelRequest");
@@ -589,7 +589,8 @@ async fn cancellation_and_timeout_while_waiting_for_diagnostics_cleans_up_pendin
 
         let err = hover_call.await.unwrap().unwrap_err();
         assert!(
-            err.contains("LSP request textDocument/hover timed out"),
+            err.to_string()
+                .contains("LSP request textDocument/hover timed out"),
             "got: {err}"
         );
 
@@ -641,7 +642,11 @@ async fn server_exit_with_outstanding_request_errors_deterministically_and_clean
         server.exit();
 
         let err = hover_call.await.unwrap().unwrap_err();
-        assert_eq!(err, "LSP closed before textDocument/hover completed");
+        assert!(
+            err.to_string()
+                .contains("LSP closed before textDocument/hover completed"),
+            "got: {err}"
+        );
 
         let after = mgr
             .session_debug_state("rust", ws.path())
@@ -838,7 +843,10 @@ async fn lsp_header_content_length_and_document_size_bounds() {
         )
         .await
         .unwrap_err();
-    assert!(err.contains("exceeds LSP sync size limit"), "got: {err}");
+    assert!(
+        err.to_string().contains("exceeds LSP sync size limit"),
+        "got: {err}"
+    );
 
     let st = mgr
         .session_debug_state("rust", ws.path())
@@ -1086,7 +1094,7 @@ async fn lsp_lifecycle_bounds_restarts_and_surfaces_unhealthy_state() {
             )
             .await
             .unwrap_err();
-        assert!(!err.is_empty());
+        assert!(!err.to_string().is_empty());
     }
     let capped_err = mgr
         .execute_tool(
@@ -1096,7 +1104,9 @@ async fn lsp_lifecycle_bounds_restarts_and_surfaces_unhealthy_state() {
         .await
         .unwrap_err();
     assert!(
-        capped_err.contains("consecutive startup/crash failures"),
+        capped_err
+            .to_string()
+            .contains("consecutive startup/crash failures"),
         "expected bounded restart error, got: {capped_err}"
     );
 

@@ -189,7 +189,8 @@ impl ServerState {
                 return Ok(Arc::clone(s));
             }
         }
-        let ep = agent::resolve_flags_endpoint(&self.flags).map_err(SessionLookupErr::Internal)?;
+        let ep = agent::resolve_flags_endpoint(&self.flags)
+            .map_err(|e| SessionLookupErr::Internal(e.to_string()))?;
         let ro = agent::permission_read_only(&self.flags);
         let auto = server_auto_approve(&self.flags);
         let mut ctx = AgentRuntimeContext::new(&self.workspace, ep, ro, auto).await;
@@ -247,7 +248,8 @@ pub fn token_path() -> PathBuf {
     champ_home().join(".champ").join("server-token.txt")
 }
 
-pub fn load_or_create_token() -> Result<String, String> {
+pub fn load_or_create_token() -> crate::error::ChampResult<String> {
+    use crate::error::ChampError;
     if let Ok(t) = std::env::var("CHAMP_SERVER_TOKEN") {
         let trimmed = t.trim();
         if !trimmed.is_empty() {
@@ -257,7 +259,10 @@ pub fn load_or_create_token() -> Result<String, String> {
     let path = token_path();
     if let Ok(meta) = fs::symlink_metadata(&path) {
         if meta.file_type().is_symlink() {
-            return Err("refusing symlink server-token.txt".into());
+            return Err(ChampError::policy_denied(
+                Some("server-token".into()),
+                "refusing symlink server-token.txt",
+            ));
         }
         #[cfg(unix)]
         {
@@ -272,7 +277,8 @@ pub fn load_or_create_token() -> Result<String, String> {
         }
     }
     let tok = crate::security::random_hex(32);
-    crate::security::write_atomic_secure(&path, format!("{tok}\n").as_bytes(), true)?;
+    crate::security::write_atomic_secure(&path, format!("{tok}\n").as_bytes(), true)
+        .map_err(ChampError::config)?;
     Ok(tok)
 }
 
@@ -1662,14 +1668,15 @@ pub async fn resolve_bind_addr(
     host: &str,
     port: u16,
     allow_remote: bool,
-) -> Result<SocketAddr, String> {
+) -> crate::error::ChampResult<SocketAddr> {
+    use crate::error::ChampError;
     let trimmed = host.trim();
     let bare = trimmed
         .strip_prefix('[')
         .and_then(|s| s.strip_suffix(']'))
         .unwrap_or(trimmed);
     if bare.is_empty() {
-        return Err("bind host cannot be empty".into());
+        return Err(ChampError::validation("host", "bind host cannot be empty"));
     }
     let addrs: Vec<SocketAddr> = if let Ok(ip) = bare.parse::<std::net::IpAddr>() {
         vec![SocketAddr::new(ip, port)]
@@ -1682,12 +1689,18 @@ pub async fn resolve_bind_addr(
                     port,
                 )]
             }
-            Err(e) => return Err(format!("invalid bind address {host}:{port}: {e}")),
+            Err(e) => {
+                return Err(ChampError::validation(
+                    "host",
+                    format!("invalid bind address {host}:{port}: {e}"),
+                ))
+            }
         }
     };
     if addrs.is_empty() {
-        return Err(format!(
-            "bind address {host}:{port} resolved to no addresses"
+        return Err(ChampError::validation(
+            "host",
+            format!("bind address {host}:{port} resolved to no addresses"),
         ));
     }
     let chosen = addrs
@@ -1697,8 +1710,11 @@ pub async fn resolve_bind_addr(
         .or_else(|| addrs.iter().copied().find(|a| a.ip().is_loopback()))
         .unwrap_or(addrs[0]);
     if !chosen.ip().is_loopback() && !allow_remote {
-        return Err(format!(
-            "refusing cleartext bind on non-loopback {chosen} without CHAMP_ALLOW_UNENCRYPTED_REMOTE=1"
+        return Err(ChampError::policy_denied(
+            Some("remote-bind".into()),
+            format!(
+                "refusing cleartext bind on non-loopback {chosen} without CHAMP_ALLOW_UNENCRYPTED_REMOTE=1"
+            ),
         ));
     }
     Ok(chosen)
@@ -1740,16 +1756,12 @@ pub fn run_server_cli(workspace: &Path, flags: &Flags, argv: &[String]) -> i32 {
         }
     };
 
-    let Ok(rt) = tokio::runtime::Runtime::new() else {
-        eprintln!("champ server: failed to initialize async runtime");
-        return 1;
-    };
-    rt.block_on(async move {
+    crate::runtime::block_on(async move {
         let addr = match resolve_bind_addr(&opts.host, opts.port, opts.allow_remote).await {
             Ok(a) => a,
             Err(e) => {
                 eprintln!("champ server: {e}");
-                return 1;
+                return e.exit_code();
             }
         };
         let listener = match TcpListener::bind(addr).await {
@@ -1838,7 +1850,7 @@ pub fn run_connect_cli(argv: &[String]) -> i32 {
         return 1;
     }
 
-    let rt = tokio::runtime::Runtime::new().expect("tokio");
+    let rt = crate::runtime::shared_handle();
     let client = Client::builder()
         .timeout(Duration::from_secs(120))
         .build()
