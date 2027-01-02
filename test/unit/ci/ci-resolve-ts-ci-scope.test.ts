@@ -40,6 +40,19 @@ describe("ci-resolve-ts-ci-scope.mjs", () => {
     expect(ci).toContain("ci-resolve-ts-ci-scope.mjs");
     expect(ci).toMatch(/if: needs\.changes\.outputs\.ts_matrix == 'true'/);
     expect(ci).toMatch(/if: needs\.changes\.outputs\.ts_light == 'true'/);
+    // Regression guard: numeric 0 is falsy in GitHub Actions (`&& 0 || 1` evaluates to 1).
+    expect(ci).not.toContain("&& 0 || 1");
+    expect(ci).toContain('git fetch --no-tags --depth=1 origin "$BASE_SHA"');
+  });
+
+  it("does not trigger redundant push-to-master runs in ci, codeql, or security workflows", () => {
+    for (const file of ["ci.yml", "codeql.yml", "security.yml"]) {
+      const content = fs.readFileSync(
+        path.join(ROOT, ".github/workflows", file),
+        "utf8",
+      );
+      expect(content).not.toMatch(/^\s*push:\s*\n\s*branches:\s*\[master\]/m);
+    }
   });
 
   it("detects version-only package.json bump", () => {
