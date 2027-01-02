@@ -43,6 +43,7 @@ pub fn is_read_only_tool(name: &str) -> bool {
             | "jenkins_build_status"
             | "jenkins_console_log"
             | "recall_note"
+            | "memory_read"
             | "git_status"
             | "git_diff"
             | "git_log"
@@ -77,6 +78,7 @@ pub fn is_builtin_tool(name: &str) -> bool {
                 | "todo_write"
                 | "ask_user"
                 | "save_note"
+                | "memory_save"
                 | "jira_create_issue"
                 | "jira_update_issue"
                 | "jira_add_comment"
@@ -520,6 +522,17 @@ pub fn tool_specs(read_only: bool, mcp: Option<&crate::mcp_client::McpHub>) -> V
             }
         }),
     ));
+    tools.push(tool(
+        "memory_read",
+        "Read persistent cross-session memory entries (omit slug to list available slugs, or provide slug to inspect full Markdown)",
+        json!({
+            "type": "object",
+            "properties": {
+                "slug": { "type": "string", "description": "Optional memory slug (^[a-z0-9][a-z0-9_-]{0,63}$); omit to list entries" },
+                "scope": { "type": "string", "enum": ["global", "workspace"] }
+            }
+        }),
+    ));
     if super::integrations::is_jenkins_configured() {
         tools.push(tool(
             "jenkins_build_status",
@@ -587,6 +600,19 @@ pub fn tool_specs(read_only: bool, mcp: Option<&crate::mcp_client::McpHub>) -> V
                     "tags": { "type": "array", "items": { "type": "string" } }
                 },
                 "required": ["key", "content"]
+            }),
+        ));
+        tools.push(tool(
+            "memory_save",
+            "Save a durable cross-session memory Markdown entry (max 4 KiB, secrets auto-scrubbed; workspace scope requires a trusted workspace)",
+            json!({
+                "type": "object",
+                "properties": {
+                    "slug": { "type": "string", "description": "Identifier matching ^[a-z0-9][a-z0-9_-]{0,63}$" },
+                    "content": { "type": "string", "description": "Markdown content (max 4 KiB)" },
+                    "scope": { "type": "string", "enum": ["workspace", "global"] }
+                },
+                "required": ["slug", "content"]
             }),
         ));
         if super::integrations::is_jira_configured() {
@@ -902,6 +928,8 @@ pub(crate) fn check_protected_write_path(workspace: &Path, path: &Path) -> Resul
     if matches!(
         lower.as_str(),
         ".champ/audit.jsonl"
+            | ".champ/config.yaml"
+            | ".champ/config.yml"
             | ".champ/policy.json"
             | ".champ/hooks.json"
             | ".champ/plugins.json"
@@ -3280,6 +3308,80 @@ async fn exec_runtime_tool(
         "recall_note" => {
             let query = args.get("query").and_then(|v| v.as_str()).unwrap_or("");
             recall_note(ctx.workspace, query)
+        }
+        "memory_read" => {
+            let scope = match args.get("scope").and_then(|v| v.as_str()) {
+                Some("global") => Some(crate::memory_bank::MemoryScope::Global),
+                Some("workspace") => Some(crate::memory_bank::MemoryScope::Workspace),
+                Some(other) => {
+                    return Ok(Some(format!(
+                        "Error: invalid memory scope \"{other}\" (expected \"global\" or \"workspace\")"
+                    )))
+                }
+                None => None,
+            };
+            let slug = args
+                .get("slug")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            match slug {
+                Some(s) => match crate::memory_bank::read_entry(ctx.workspace, s, scope) {
+                    Ok(Some(entry)) => Ok(format!(
+                        "[{} memory: {}]\n{}",
+                        entry.scope.as_str(),
+                        entry.slug,
+                        entry.content
+                    )),
+                    Ok(None) => Ok(format!("Memory entry \"{s}\" not found.")),
+                    Err(e) => Err(e),
+                },
+                None => match crate::memory_bank::list_entries(ctx.workspace, scope) {
+                    Ok(list) if list.is_empty() => Ok("No memory entries found.".to_string()),
+                    Ok(list) => Ok(list
+                        .into_iter()
+                        .map(|e| {
+                            format!(
+                                "- [{}] {} ({}B): {}",
+                                e.scope.as_str(),
+                                e.slug,
+                                e.bytes,
+                                e.preview
+                            )
+                        })
+                        .collect::<Vec<_>>()
+                        .join("\n")),
+                    Err(e) => Err(e),
+                },
+            }
+        }
+        "memory_save" => {
+            let slug = arg_str(args, "slug")?;
+            let content = arg_str(args, "content")?;
+            let scope = match args.get("scope").and_then(|v| v.as_str()) {
+                Some("global") => crate::memory_bank::MemoryScope::Global,
+                Some("workspace") => crate::memory_bank::MemoryScope::Workspace,
+                Some(other) => {
+                    return Err(format!(
+                        "invalid memory scope \"{other}\" (expected \"global\" or \"workspace\")"
+                    ))
+                }
+                None => {
+                    if crate::security::is_workspace_trusted(ctx.workspace) {
+                        crate::memory_bank::MemoryScope::Workspace
+                    } else {
+                        crate::memory_bank::MemoryScope::Global
+                    }
+                }
+            };
+            crate::memory_bank::save_entry(ctx.workspace, &slug, &content, scope).map(|entry| {
+                format!(
+                    "Saved memory \"{}\" ({} scope, {} bytes).",
+                    entry.slug,
+                    entry.scope.as_str(),
+                    entry.content.len()
+                )
+            })
         }
         "todo_write" => {
             let items = parse_todo_items(args)?;

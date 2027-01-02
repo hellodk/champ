@@ -23,6 +23,7 @@ pub mod lsp_manager;
 pub mod mcp_client;
 pub mod mcp_events;
 pub mod mcp_server;
+pub mod memory_bank;
 pub mod multimodal;
 pub mod plugin_lifecycle;
 pub mod plugins;
@@ -84,7 +85,10 @@ Commands:
   index search <query> [--explain]        Hybrid vector + keyword codebase search
   config show|get|set|edit|validate|doctor|export --redact|migrate|scrub-secrets|routing
                                           Manage ~/.champ/config.yaml & providers.json
-  policy show|validate                    Inspect or validate layered tool policy
+  memory list|show <slug>|save <slug> <text>|rm <slug> [--global|--workspace]
+                                          Manage persistent cross-session memory bank
+  policy show|validate|test <cases.json> [--headless] [--json]
+                                          Inspect, validate, or test layered tool policy
   review list|show|diff|accept|reject|dismiss [id] [--force]
                                           Review pending file edits
   mcp status|list|tools|call <tool> [json]|serve [--read-only]
@@ -106,7 +110,7 @@ Interactive TUI / REPL:
   !<cmd> / ! <cmd>        Run a local shell command directly (e.g. `! ls -ltr`)
   /<skill> [args]         Invoke a skill (`/skills` lists built-in, user & plugin skills)
   /help /model /endpoints /onboard /settings /doctor /sessions /tasks /compact /rewind /mode
-  /plan /details /mcp /lsp /plugins /jobs /logs /queue /copy [code] /mouse [on|off] /clear /quit
+  /plan /details /memory /mcp /lsp /plugins /jobs /logs /queue /copy [code] /mouse [on|off] /clear /quit
 
 Options:
   -h, --help              Show this help
@@ -135,7 +139,8 @@ Options:
       --preference <p>    SmartRoute preference: quality | balanced | fast
       --max-attempts <n>  Failover retry limit (1-3)
       --allow-cloud       Opt in to cloud targets in global routing scope
-      --workspace         Write model selection to workspace .champ/provider.json
+      --workspace         Write model selection to workspace .champ/provider.json (or target workspace memory)
+      --global            Target global ~/.champ/memory store in `champ memory`
       --dry-run           Preview migrate, scrub-secrets, or update
       --redact            Required for `config export` and `sessions export`
       --inference         Run minimal inference probe in `provider test`

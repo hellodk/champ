@@ -193,6 +193,7 @@ async fn handle_slash_command_with_events(
                 "  /search-sessions <query>        Full-text search across saved sessions",
                 "  /rewind [checkpoint-id]         Restore file/git checkpoint + conversation turn",
                 "  /plan                           Open task plan modal",
+                "  /memory [list|show|save|rm]     Inspect or manage persistent memory bank",
                 "  /details                        Open workspace context drawer",
                 "  /skill <name>                   Inject skill instructions",
                 "  /skills                         List available skills",
@@ -234,6 +235,7 @@ async fn handle_slash_command_with_events(
                 Some(format!("Session allow rule added for {arg}"))
             }
         }
+        "/memory" => Some(crate::memory_bank::handle_memory_slash(&ctx.workspace, arg)),
         "/allow-shell-prefix" => {
             if arg.is_empty() {
                 Some("usage: /allow-shell-prefix <command>".into())

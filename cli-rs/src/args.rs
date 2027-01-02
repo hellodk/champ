@@ -23,6 +23,7 @@ pub struct Flags {
     pub details: bool,
     pub allow_cloud: bool,
     pub workspace: bool,
+    pub global: bool,
     pub dry_run: bool,
     pub redact: bool,
     pub inference: bool,
@@ -134,6 +135,11 @@ pub enum ParseResult {
         cwd: String,
         command: ConfigCommand,
     },
+    Memory {
+        cwd: String,
+        scope: Option<crate::memory_bank::MemoryScope>,
+        command: crate::memory_bank::MemoryCommand,
+    },
     Review {
         cwd: String,
         command: ReviewCommand,
@@ -175,8 +181,8 @@ fn flag_default(cwd: &str) -> Flags {
 
 const TOP_LEVEL_COMMANDS: &[&str] = &[
     "index", "doctor", "team", "board", "update", "browser", "provider", "models", "model",
-    "config", "policy", "review", "setup", "mcp", "lsp", "plugin", "server", "connect", "sessions",
-    "routing", "logs",
+    "config", "memory", "policy", "review", "setup", "mcp", "lsp", "plugin", "server", "connect",
+    "sessions", "routing", "logs",
 ];
 
 fn take_value(
@@ -311,6 +317,83 @@ fn parse_config_command(positionals: &[String], flags: &Flags) -> ParseResult {
 fn parse_command(head: &str, positionals: &[String], flags: &Flags) -> ParseResult {
     match head {
         "config" => parse_config_command(positionals, flags),
+        "memory" => {
+            if flags.tui || flags.repl || flags.rpc {
+                return ParseResult::Error(
+                    "cannot combine memory with --tui, --repl, or --rpc".to_string(),
+                );
+            }
+            if flags.global && flags.workspace {
+                return ParseResult::Error(
+                    "cannot combine --global and --workspace on `champ memory`".to_string(),
+                );
+            }
+            let scope = if flags.global {
+                Some(crate::memory_bank::MemoryScope::Global)
+            } else if flags.workspace {
+                Some(crate::memory_bank::MemoryScope::Workspace)
+            } else {
+                None
+            };
+            let sub = positionals.get(1).map(|s| s.as_str()).unwrap_or("list");
+            match sub {
+                "list" if positionals.len() <= 2 => ParseResult::Memory {
+                    cwd: flags.cwd.clone(),
+                    scope,
+                    command: crate::memory_bank::MemoryCommand::List,
+                },
+                "show" | "read" | "get" => {
+                    let Some(slug) = positionals.get(2) else {
+                        return ParseResult::Error("expected \"memory show <slug>\"".to_string());
+                    };
+                    if positionals.len() != 3 {
+                        return ParseResult::Error("expected \"memory show <slug>\"".to_string());
+                    }
+                    ParseResult::Memory {
+                        cwd: flags.cwd.clone(),
+                        scope,
+                        command: crate::memory_bank::MemoryCommand::Show { slug: slug.clone() },
+                    }
+                }
+                "save" | "set" => {
+                    let Some(slug) = positionals.get(2) else {
+                        return ParseResult::Error(
+                            "expected \"memory save <slug> <content>\"".to_string(),
+                        );
+                    };
+                    if positionals.len() < 4 {
+                        return ParseResult::Error(
+                            "expected \"memory save <slug> <content>\"".to_string(),
+                        );
+                    }
+                    let content = positionals[3..].join(" ");
+                    ParseResult::Memory {
+                        cwd: flags.cwd.clone(),
+                        scope,
+                        command: crate::memory_bank::MemoryCommand::Save {
+                            slug: slug.clone(),
+                            content,
+                        },
+                    }
+                }
+                "rm" | "remove" | "delete" => {
+                    let Some(slug) = positionals.get(2) else {
+                        return ParseResult::Error("expected \"memory rm <slug>\"".to_string());
+                    };
+                    if positionals.len() != 3 {
+                        return ParseResult::Error("expected \"memory rm <slug>\"".to_string());
+                    }
+                    ParseResult::Memory {
+                        cwd: flags.cwd.clone(),
+                        scope,
+                        command: crate::memory_bank::MemoryCommand::Remove { slug: slug.clone() },
+                    }
+                }
+                other => ParseResult::Error(format!(
+                    "unknown memory subcommand \"{other}\" (expected: list, show, save, rm)"
+                )),
+            }
+        }
         "policy" => {
             let sub = positionals.get(1).map(|s| s.as_str());
             match sub {
@@ -796,6 +879,11 @@ pub fn parse_args(argv: &[String], stdin_is_tty: bool, cwd: &str) -> ParseResult
                     }
                 }
             }
+            i += 1;
+            continue;
+        }
+        if arg == "--global" {
+            flags.global = true;
             i += 1;
             continue;
         }
@@ -2018,6 +2106,43 @@ mod tests {
                 assert_eq!(f.task.as_deref(), Some("describe these"));
             }
             other => panic!("expected Run, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn parses_memory_subcommands_and_scopes() {
+        match parse_args(&args(&["memory", "list", "--global"]), true, "/ws") {
+            ParseResult::Memory {
+                scope: Some(crate::memory_bank::MemoryScope::Global),
+                command: crate::memory_bank::MemoryCommand::List,
+                ..
+            } => {}
+            other => panic!("expected Memory List global, got {other:?}"),
+        }
+
+        match parse_args(
+            &args(&["memory", "save", "arch-notes", "use", "rustls", "--workspace"]),
+            true,
+            "/ws",
+        ) {
+            ParseResult::Memory {
+                scope: Some(crate::memory_bank::MemoryScope::Workspace),
+                command: crate::memory_bank::MemoryCommand::Save { slug, content },
+                ..
+            } => {
+                assert_eq!(slug, "arch-notes");
+                assert_eq!(content, "use rustls");
+            }
+            other => panic!("expected Memory Save workspace, got {other:?}"),
+        }
+
+        match parse_args(
+            &args(&["memory", "list", "--global", "--workspace"]),
+            true,
+            "/ws",
+        ) {
+            ParseResult::Error(e) => assert!(e.contains("cannot combine --global and --workspace")),
+            other => panic!("expected Error, got {other:?}"),
         }
     }
 }
