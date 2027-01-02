@@ -77,11 +77,7 @@ impl ToolPreview {
     }
 
     /// Fail-closed preview returned when path validation or edit planning fails.
-    pub fn unavailable(
-        operation: &str,
-        rel: &str,
-        reason: impl Into<String>,
-    ) -> Self {
+    pub fn unavailable(operation: &str, rel: &str, reason: impl Into<String>) -> Self {
         Self {
             preview_type: "diff".into(),
             content: PREVIEW_UNAVAILABLE.into(),
@@ -162,11 +158,10 @@ pub fn build_tool_preview_with_owns(
     allowed_write_paths: Option<&[String]>,
 ) -> Option<ToolPreview> {
     let pv = match name {
-        "write_file" | "create_file" => {
-            preview_write(workspace, args, allowed_write_paths)
-        }
+        "write_file" | "create_file" => preview_write(workspace, args, allowed_write_paths),
         "edit_file" => preview_edit(workspace, args, allowed_write_paths),
         "apply_hunks" => preview_hunks(workspace, args, allowed_write_paths),
+        "apply_patch" => preview_apply_patch(workspace, args, allowed_write_paths),
         "delete_file" => preview_delete(workspace, args, allowed_write_paths),
         "run_terminal_cmd" => preview_shell(workspace, args),
         "git" => preview_git(args),
@@ -322,17 +317,84 @@ fn preview_edit(
         Err(pv) => return Some(pv),
     }
     let Ok(text) = crate::agent::tools::read_contained_text(workspace, rel) else {
-        return Some(ToolPreview::unavailable("edit", rel, "cannot read target file"));
+        return Some(ToolPreview::unavailable(
+            "edit",
+            rel,
+            "cannot read target file",
+        ));
     };
-    if !text.contains(old_snip) {
-        return Some(ToolPreview::unavailable("edit", rel, "old_string not found"));
+    match plan_edit(&text, old_snip, new_snip, replace_all) {
+        Ok((updated, _tier)) => Some(diff_preview("edit", rel, &text, &updated, None)),
+        Err(reason) => Some(ToolPreview::unavailable("edit", rel, reason)),
     }
-    let updated = if replace_all {
-        text.replace(old_snip, new_snip)
-    } else {
-        text.replacen(old_snip, new_snip, 1)
+}
+
+fn preview_apply_patch(
+    workspace: &Path,
+    args: &Value,
+    allowed_write_paths: Option<&[String]>,
+) -> Option<ToolPreview> {
+    let patch_text = arg_str(args, "patch")?;
+    let parsed = match parse_unified_patch(patch_text) {
+        Ok(p) => p,
+        Err(reason) => {
+            return Some(ToolPreview::unavailable("apply_patch", "patch", reason));
+        }
     };
-    Some(diff_preview("edit", rel, &text, &updated, None))
+    let mut diffs = Vec::new();
+    let mut paths = Vec::new();
+    for file_patch in &parsed {
+        if let Err(pv) = validate_preview_path(
+            workspace,
+            &file_patch.path,
+            "apply_patch",
+            allowed_write_paths,
+        ) {
+            return Some(pv);
+        }
+        paths.push(file_patch.path.clone());
+        match &file_patch.op {
+            PatchOp::Add(content) => {
+                let (d, _) = format_unified_diff("", content);
+                diffs.push(format!("=== {} (add) ===\n{d}", file_patch.path));
+            }
+            PatchOp::Delete => {
+                let old = crate::agent::tools::read_contained_text(workspace, &file_patch.path)
+                    .unwrap_or_default();
+                let (d, _) = format_unified_diff(&old, "");
+                diffs.push(format!("=== {} (delete) ===\n{d}", file_patch.path));
+            }
+            PatchOp::Update(hunks) => {
+                let Ok(orig) =
+                    crate::agent::tools::read_contained_text(workspace, &file_patch.path)
+                else {
+                    return Some(ToolPreview::unavailable(
+                        "apply_patch",
+                        &file_patch.path,
+                        "cannot read target file",
+                    ));
+                };
+                match apply_unified_hunks(&orig, hunks) {
+                    Ok(updated) => {
+                        let (d, _) = format_unified_diff(&orig, &updated);
+                        diffs.push(format!("=== {} ===\n{d}", file_patch.path));
+                    }
+                    Err(reason) => {
+                        return Some(ToolPreview::unavailable(
+                            "apply_patch",
+                            &file_patch.path,
+                            reason,
+                        ));
+                    }
+                }
+            }
+        }
+    }
+    Some(ToolPreview::diff(
+        diffs.join("\n\n"),
+        format!("apply_patch ({} file(s))", paths.len()),
+        paths,
+    ))
 }
 
 fn preview_hunks(
@@ -364,7 +426,8 @@ fn preview_hunks(
         Err(reason) => {
             let mut pv = ToolPreview::unavailable("apply_hunks", rel, reason.clone());
             if reason.contains("old_string not found") {
-                pv.warning = Some("Preview incomplete: 1 hunk(s) did not match target content.".into());
+                pv.warning =
+                    Some("Preview incomplete: 1 hunk(s) did not match target content.".into());
             }
             Some(pv)
         }
@@ -422,7 +485,276 @@ fn preview_git(args: &Value) -> Option<ToolPreview> {
 }
 
 /// Shared patch planner for `apply_hunks` preview and execution.
-/// Rejects zero or multiple matches against the evolving content after each hunk.
+fn split_lines_with_spans(text: &str) -> Vec<(usize, usize, &str, &str)> {
+    // Returns (start_byte, end_byte_excl_eol, line_without_eol, eol_str)
+    let mut out = Vec::new();
+    let mut start = 0usize;
+    let bytes = text.as_bytes();
+    while start < bytes.len() {
+        let mut end = start;
+        while end < bytes.len() && bytes[end] != b'\n' {
+            end += 1;
+        }
+        let (line_end, next_start, eol) = if end < bytes.len() {
+            if end > start && bytes[end - 1] == b'\r' {
+                (end - 1, end + 1, "\r\n")
+            } else {
+                (end, end + 1, "\n")
+            }
+        } else {
+            (end, end, "")
+        };
+        out.push((start, line_end, &text[start..line_end], eol));
+        start = next_start;
+    }
+    out
+}
+
+fn leading_ws(s: &str) -> &str {
+    let n = s.bytes().take_while(|b| *b == b' ' || *b == b'\t').count();
+    &s[..n]
+}
+
+fn min_indent(lines: &[&str]) -> usize {
+    lines
+        .iter()
+        .filter(|l| !l.trim().is_empty())
+        .map(|l| leading_ws(l).len())
+        .min()
+        .unwrap_or(0)
+}
+
+fn strip_indent(line: &str, amount: usize) -> &str {
+    let ws = leading_ws(line).len();
+    &line[ws.min(amount)..]
+}
+
+fn normalize_ws_line(line: &str) -> String {
+    line.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+fn apply_byte_span_replacements(text: &str, matches: &[(usize, usize, String)]) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut cursor = 0usize;
+    for (start, end, replacement) in matches {
+        out.push_str(&text[cursor..*start]);
+        out.push_str(replacement);
+        cursor = *end;
+    }
+    out.push_str(&text[cursor..]);
+    out
+}
+
+/// Deterministic 4-tier edit planner shared by `edit_file`, `apply_hunks`, `apply_patch`,
+/// and `tool_preview`:
+/// 1. Exact substring match
+/// 2. Line-trimmed (trailing-whitespace tolerant)
+/// 3. Indentation-flexible (relative-indentation preserving)
+/// 4. Whitespace-normalized (collapsed horizontal whitespace per line)
+///
+/// Ambiguous matches (`count > 1` when `!replace_all`) are always rejected.
+pub(crate) fn plan_edit(
+    text: &str,
+    old: &str,
+    new: &str,
+    replace_all: bool,
+) -> Result<(String, &'static str), String> {
+    if old.is_empty() {
+        return Err("old_string cannot be empty".into());
+    }
+
+    // Tier 1: Exact substring match
+    let exact_count = text.matches(old).count();
+    if exact_count > 0 {
+        if !replace_all && exact_count > 1 {
+            return Err(format!(
+                "Ambiguous match ({exact_count} occurrences of old_string); provide more context or set replace_all: true"
+            ));
+        }
+        let updated = if replace_all {
+            text.replace(old, new)
+        } else {
+            text.replacen(old, new, 1)
+        };
+        return Ok((updated, "exact"));
+    }
+
+    // Line-oriented fallback tiers (2..4)
+    let text_lines = split_lines_with_spans(text);
+    let old_lines_raw: Vec<&str> = split_lines_with_spans(old)
+        .into_iter()
+        .map(|(_, _, l, _)| l)
+        .collect();
+    if old_lines_raw.is_empty() || text_lines.len() < old_lines_raw.len() {
+        return Err("old_string not found".into());
+    }
+    let old_has_trailing_nl = old.ends_with('\n');
+    let new_has_trailing_nl = new.ends_with('\n');
+    let new_lines_raw: Vec<&str> = split_lines_with_spans(new)
+        .into_iter()
+        .map(|(_, _, l, _)| l)
+        .collect();
+    let window = old_lines_raw.len();
+
+    let format_replacement_for_span =
+        |start_idx: usize, reindent: Option<(usize, &str)>| -> (usize, usize, String) {
+            let span_start = text_lines[start_idx].0;
+            let last_line = text_lines[start_idx + window - 1];
+            let eol = if !last_line.3.is_empty() {
+                last_line.3
+            } else if text.contains("\r\n") {
+                "\r\n"
+            } else {
+                "\n"
+            };
+            let span_end = if old_has_trailing_nl {
+                last_line.1 + last_line.3.len()
+            } else {
+                last_line.1
+            };
+            let mut repl = if let Some((old_new_indent, target_prefix)) = reindent {
+                new_lines_raw
+                    .iter()
+                    .map(|l| {
+                        if l.trim().is_empty() {
+                            String::new()
+                        } else {
+                            format!("{target_prefix}{}", strip_indent(l, old_new_indent))
+                        }
+                    })
+                    .collect::<Vec<_>>()
+                    .join(eol)
+            } else {
+                new_lines_raw.join(eol)
+            };
+            if new_has_trailing_nl || (old_has_trailing_nl && !new.is_empty()) {
+                if !repl.ends_with(eol) && !last_line.3.is_empty() && old_has_trailing_nl {
+                    repl.push_str(eol);
+                }
+            }
+            (span_start, span_end, repl)
+        };
+
+    // Tier 2: Line-trimmed (trailing whitespace tolerant)
+    let mut tier2_indices = Vec::new();
+    let mut i = 0usize;
+    while i + window <= text_lines.len() {
+        let matched =
+            (0..window).all(|k| text_lines[i + k].2.trim_end() == old_lines_raw[k].trim_end());
+        if matched {
+            tier2_indices.push(i);
+            i += window;
+        } else {
+            i += 1;
+        }
+    }
+    if !tier2_indices.is_empty() {
+        if !replace_all && tier2_indices.len() > 1 {
+            return Err(format!(
+                "Ambiguous match ({} line-trimmed occurrences of old_string); provide more context or set replace_all: true",
+                tier2_indices.len()
+            ));
+        }
+        let spans: Vec<_> = tier2_indices
+            .iter()
+            .map(|&idx| format_replacement_for_span(idx, None))
+            .collect();
+        return Ok((apply_byte_span_replacements(text, &spans), "line-trimmed"));
+    }
+
+    // Tier 3: Indentation-flexible (relative indentation preserved)
+    let old_base_indent = min_indent(&old_lines_raw);
+    let old_dedented: Vec<&str> = old_lines_raw
+        .iter()
+        .map(|l| strip_indent(l, old_base_indent).trim_end())
+        .collect();
+    let new_base_indent = min_indent(&new_lines_raw);
+    let mut tier3_matches: Vec<(usize, String)> = Vec::new();
+    let mut i = 0usize;
+    while i + window <= text_lines.len() {
+        let slice_lines: Vec<&str> = (0..window).map(|k| text_lines[i + k].2).collect();
+        let cand_indent = min_indent(&slice_lines);
+        let matched = (0..window)
+            .all(|k| strip_indent(slice_lines[k], cand_indent).trim_end() == old_dedented[k]);
+        if matched {
+            let prefix = slice_lines
+                .iter()
+                .find(|l| !l.trim().is_empty())
+                .map(|l| leading_ws(l)[..cand_indent].to_string())
+                .unwrap_or_default();
+            tier3_matches.push((i, prefix));
+            i += window;
+        } else {
+            i += 1;
+        }
+    }
+    if !tier3_matches.is_empty() {
+        if !replace_all && tier3_matches.len() > 1 {
+            return Err(format!(
+                "Ambiguous match ({} indentation-flexible occurrences of old_string); provide more context or set replace_all: true",
+                tier3_matches.len()
+            ));
+        }
+        let spans: Vec<_> = tier3_matches
+            .iter()
+            .map(|(idx, prefix)| {
+                format_replacement_for_span(*idx, Some((new_base_indent, prefix.as_str())))
+            })
+            .collect();
+        return Ok((
+            apply_byte_span_replacements(text, &spans),
+            "indentation-flexible",
+        ));
+    }
+
+    // Tier 4: Whitespace-normalized per line
+    let old_norm: Vec<String> = old_lines_raw.iter().map(|l| normalize_ws_line(l)).collect();
+    if old_norm.iter().any(|l| !l.is_empty()) {
+        let mut tier4_indices = Vec::new();
+        let mut i = 0usize;
+        while i + window <= text_lines.len() {
+            let matched =
+                (0..window).all(|k| normalize_ws_line(text_lines[i + k].2) == old_norm[k]);
+            if matched {
+                tier4_indices.push(i);
+                i += window;
+            } else {
+                i += 1;
+            }
+        }
+        if !tier4_indices.is_empty() {
+            if !replace_all && tier4_indices.len() > 1 {
+                return Err(format!(
+                    "Ambiguous match ({} whitespace-normalized occurrences of old_string); provide more context or set replace_all: true",
+                    tier4_indices.len()
+                ));
+            }
+            let spans: Vec<_> = tier4_indices
+                .iter()
+                .map(|&idx| {
+                    let slice_lines: Vec<&str> =
+                        (0..window).map(|k| text_lines[idx + k].2).collect();
+                    let cand_indent = min_indent(&slice_lines);
+                    let prefix = slice_lines
+                        .iter()
+                        .find(|l| !l.trim().is_empty())
+                        .map(|l| leading_ws(l)[..cand_indent].to_string())
+                        .unwrap_or_default();
+                    format_replacement_for_span(idx, Some((new_base_indent, prefix.as_str())))
+                })
+                .collect();
+            return Ok((
+                apply_byte_span_replacements(text, &spans),
+                "whitespace-normalized",
+            ));
+        }
+    }
+
+    Err("old_string not found".into())
+}
+
+/// Shared patch planner for `apply_hunks` preview and execution.
+/// Uses the deterministic 4-tier matcher and rejects zero or ambiguous matches.
 pub(crate) fn plan_hunks(original: &str, hunks: &[Value]) -> Result<String, String> {
     let mut updated = original.to_string();
     for (idx, h) in hunks.iter().enumerate() {
@@ -437,16 +769,192 @@ pub(crate) fn plan_hunks(original: &str, hunks: &[Value]) -> Result<String, Stri
             .get("new_string")
             .and_then(|v| v.as_str())
             .ok_or_else(|| format!("hunk {idx} missing new_string"))?;
-        let matches = updated.matches(old).count();
-        if matches == 0 {
-            return Err(format!("hunk {idx}: old_string not found"));
+        let (next, _tier) =
+            plan_edit(&updated, old, new, false).map_err(|e| format!("hunk {idx}: {e}"))?;
+        updated = next;
+    }
+    Ok(updated)
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct UnifiedHunk {
+    pub old_lines: Vec<String>,
+    pub new_lines: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum PatchOp {
+    Add(String),
+    Delete,
+    Update(Vec<UnifiedHunk>),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ParsedFilePatch {
+    pub path: String,
+    pub op: PatchOp,
+}
+
+fn clean_diff_path(raw: &str) -> String {
+    let trimmed = raw.trim().split('\t').next().unwrap_or("").trim();
+    trimmed
+        .strip_prefix("a/")
+        .or_else(|| trimmed.strip_prefix("b/"))
+        .unwrap_or(trimmed)
+        .to_string()
+}
+
+/// Parse a standard unified diff (single- or multi-file) into structured file operations.
+pub(crate) fn parse_unified_patch(patch: &str) -> Result<Vec<ParsedFilePatch>, String> {
+    let lines: Vec<&str> = patch.lines().collect();
+    let mut i = 0usize;
+    let mut files = Vec::new();
+
+    while i < lines.len() {
+        let line = lines[i];
+        if line.starts_with("diff --git ")
+            || line.starts_with("index ")
+            || line.starts_with("new file mode ")
+            || line.starts_with("deleted file mode ")
+            || line.starts_with("old mode ")
+            || line.starts_with("new mode ")
+            || line.trim().is_empty()
+        {
+            i += 1;
+            continue;
         }
-        if matches > 1 {
+        if !line.starts_with("--- ") {
             return Err(format!(
-                "hunk {idx}: Ambiguous match ({matches} occurrences of old_string); provide a longer unique old_string"
+                "invalid unified patch at line {}: expected `--- <path>` header",
+                i + 1
             ));
         }
-        updated = updated.replacen(old, new, 1);
+        let old_header = line.strip_prefix("--- ").unwrap().trim();
+        i += 1;
+        if i >= lines.len() || !lines[i].starts_with("+++ ") {
+            return Err(format!(
+                "invalid unified patch at line {}: expected `+++ <path>` header",
+                i + 1
+            ));
+        }
+        let new_header = lines[i].strip_prefix("+++ ").unwrap().trim();
+        i += 1;
+
+        let is_add = old_header == "/dev/null";
+        let is_del = new_header == "/dev/null";
+        if is_add && is_del {
+            return Err("invalid unified patch: both --- and +++ are /dev/null".into());
+        }
+        let path = if is_del {
+            clean_diff_path(old_header)
+        } else {
+            clean_diff_path(new_header)
+        };
+        if path.is_empty() {
+            return Err("invalid unified patch: empty target file path".into());
+        }
+
+        let mut hunks = Vec::new();
+        while i < lines.len()
+            && !lines[i].starts_with("--- ")
+            && !lines[i].starts_with("diff --git ")
+        {
+            if !lines[i].starts_with("@@ ") {
+                if lines[i].trim().is_empty() {
+                    i += 1;
+                    continue;
+                }
+                return Err(format!(
+                    "invalid unified patch for '{path}' at line {}: expected `@@` hunk header",
+                    i + 1
+                ));
+            }
+            i += 1;
+            let mut old_lines = Vec::new();
+            let mut new_lines = Vec::new();
+            while i < lines.len()
+                && !lines[i].starts_with("@@ ")
+                && !lines[i].starts_with("--- ")
+                && !lines[i].starts_with("diff --git ")
+            {
+                let hl = lines[i];
+                if let Some(rest) = hl.strip_prefix(' ') {
+                    old_lines.push(rest.to_string());
+                    new_lines.push(rest.to_string());
+                } else if let Some(rest) = hl.strip_prefix('-') {
+                    old_lines.push(rest.to_string());
+                } else if let Some(rest) = hl.strip_prefix('+') {
+                    new_lines.push(rest.to_string());
+                } else if hl.starts_with("\\ No newline at end of file") {
+                    // Valid diff marker; ignore.
+                } else if hl.is_empty() {
+                    old_lines.push(String::new());
+                    new_lines.push(String::new());
+                } else {
+                    break;
+                }
+                i += 1;
+            }
+            hunks.push(UnifiedHunk {
+                old_lines,
+                new_lines,
+            });
+        }
+
+        if is_add {
+            let mut added = Vec::new();
+            for h in hunks {
+                added.extend(h.new_lines);
+            }
+            let mut body = added.join("\n");
+            if !body.is_empty() {
+                body.push('\n');
+            }
+            files.push(ParsedFilePatch {
+                path,
+                op: PatchOp::Add(body),
+            });
+        } else if is_del {
+            files.push(ParsedFilePatch {
+                path,
+                op: PatchOp::Delete,
+            });
+        } else {
+            if hunks.is_empty() {
+                return Err(format!("unified patch for '{path}' contains no hunks"));
+            }
+            files.push(ParsedFilePatch {
+                path,
+                op: PatchOp::Update(hunks),
+            });
+        }
+    }
+
+    if files.is_empty() {
+        return Err("unified patch contains no file entries".into());
+    }
+    Ok(files)
+}
+
+pub(crate) fn apply_unified_hunks(original: &str, hunks: &[UnifiedHunk]) -> Result<String, String> {
+    let mut updated = original.to_string();
+    for (idx, h) in hunks.iter().enumerate() {
+        if h.old_lines.is_empty() {
+            let insertion = h.new_lines.join("\n");
+            if !updated.is_empty() && !updated.ends_with('\n') {
+                updated.push('\n');
+            }
+            updated.push_str(&insertion);
+            if !insertion.is_empty() {
+                updated.push('\n');
+            }
+            continue;
+        }
+        let old_block = h.old_lines.join("\n");
+        let new_block = h.new_lines.join("\n");
+        let (next, _tier) = plan_edit(&updated, &old_block, &new_block, false)
+            .map_err(|e| format!("patch hunk {idx}: {e}"))?;
+        updated = next;
     }
     Ok(updated)
 }
@@ -502,17 +1010,10 @@ fn format_unified_diff(old: &str, new: &str) -> (String, bool) {
         ops.push(Op::Add(n[j]));
         j += 1;
     }
-    let removed = ops
-        .iter()
-        .filter(|op| matches!(op, Op::Del(_)))
-        .count();
-    let added = ops
-        .iter()
-        .filter(|op| matches!(op, Op::Add(_)))
-        .count();
-    let truncated = input_truncated
-        || removed > MAX_PREVIEW_DIFF_LINES
-        || added > MAX_PREVIEW_DIFF_LINES;
+    let removed = ops.iter().filter(|op| matches!(op, Op::Del(_))).count();
+    let added = ops.iter().filter(|op| matches!(op, Op::Add(_))).count();
+    let truncated =
+        input_truncated || removed > MAX_PREVIEW_DIFF_LINES || added > MAX_PREVIEW_DIFF_LINES;
 
     let mut out = format!("@@ -1,{} +1,{} @@\n", o.len(), n.len());
     if !truncated {
@@ -603,7 +1104,8 @@ mod tests {
     }
 
     fn preview_fixture_ws(tag: &str) -> std::path::PathBuf {
-        let root = std::env::temp_dir().join(format!("champ-preview552-{tag}-{}", std::process::id()));
+        let root =
+            std::env::temp_dir().join(format!("champ-preview552-{tag}-{}", std::process::id()));
         let _ = fs::remove_dir_all(&root);
         fs::create_dir_all(root.join("ws/.champ")).unwrap();
         fs::write(
@@ -618,11 +1120,8 @@ mod tests {
         .unwrap();
         fs::write(root.join("ws/ok.txt"), "old line\n").unwrap();
         #[cfg(unix)]
-        std::os::unix::fs::symlink(
-            root.join("secret-outside.txt"),
-            root.join("ws/escape.txt"),
-        )
-        .unwrap();
+        std::os::unix::fs::symlink(root.join("secret-outside.txt"), root.join("ws/escape.txt"))
+            .unwrap();
         root
     }
 
@@ -644,7 +1143,9 @@ mod tests {
             let args = match tool {
                 "write_file" => json!({"path": path, "content": "replacement\n"}),
                 "edit_file" => json!({"path": path, "old_string": "SENTINEL", "new_string": "x"}),
-                "apply_hunks" => json!({"path": path, "hunks": [{"old_string": "SENTINEL", "new_string": "x"}]}),
+                "apply_hunks" => {
+                    json!({"path": path, "hunks": [{"old_string": "SENTINEL", "new_string": "x"}]})
+                }
                 _ => json!({"path": path}),
             };
             let pv = build_tool_preview(&ws, tool, &args)
@@ -728,7 +1229,10 @@ mod tests {
         let edit_args = json!({"path": "target.txt", "old_string": "beta", "new_string": "BETA"});
         let pv = build_tool_preview(&ws, "edit_file", &edit_args).unwrap();
         assert!(pv.warning.is_none(), "got: {:?}", pv.warning);
-        assert_eq!(preview_removed_and_added(&pv.content), (vec!["beta"], vec!["BETA"]));
+        assert_eq!(
+            preview_removed_and_added(&pv.content),
+            (vec!["beta"], vec!["BETA"])
+        );
         assert_eq!(orig.replace("beta", "BETA"), "alpha\nBETA\ngamma\n");
 
         let hunks_args = json!({"path": "target.txt", "hunks": [
@@ -743,14 +1247,20 @@ mod tests {
 
         let write_args = json!({"path": "target.txt", "content": "alpha\nBETA\nGAMMA\n"});
         let pv = build_tool_preview(&ws, "write_file", &write_args).unwrap();
-        assert_eq!(preview_removed_and_added(&pv.content), (vec!["beta", "gamma"], vec!["BETA", "GAMMA"]));
+        assert_eq!(
+            preview_removed_and_added(&pv.content),
+            (vec!["beta", "gamma"], vec!["BETA", "GAMMA"])
+        );
 
         let pv = build_tool_preview(&ws, "delete_file", &json!({"path": "target.txt"})).unwrap();
         assert_eq!(
             preview_removed_and_added(&pv.content),
             (vec!["alpha", "beta", "gamma"], vec![])
         );
-        assert!(pv.warning.as_deref().is_some_and(|w| w.contains("This file will be removed.")));
+        assert!(pv
+            .warning
+            .as_deref()
+            .is_some_and(|w| w.contains("This file will be removed.")));
         let _ = fs::remove_dir_all(&root);
     }
 
@@ -773,8 +1283,14 @@ mod tests {
             Some("Preview incomplete: 1 hunk(s) did not match target content.")
         );
 
-        let big_old = (0..50).map(|i| format!("old-{i}")).collect::<Vec<_>>().join("\n");
-        let big_new = (0..50).map(|i| format!("new-{i}")).collect::<Vec<_>>().join("\n");
+        let big_old = (0..50)
+            .map(|i| format!("old-{i}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let big_new = (0..50)
+            .map(|i| format!("new-{i}"))
+            .collect::<Vec<_>>()
+            .join("\n");
         fs::write(ws.join("big.txt"), &big_old).unwrap();
         let pv = build_tool_preview(
             &ws,
@@ -809,5 +1325,98 @@ mod tests {
         assert_eq!(pv.validation_error.as_deref(), Some(err.as_str()));
         assert!(!pv.content.contains("timeout = 60"));
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn plan_edit_supports_four_deterministic_tiers_and_rejects_ambiguity() {
+        // Tier 1: exact
+        let (out, tier) = plan_edit(
+            "let a = 1;\nlet b = 2;\n",
+            "let b = 2;",
+            "let b = 3;",
+            false,
+        )
+        .unwrap();
+        assert_eq!(tier, "exact");
+        assert_eq!(out, "let a = 1;\nlet b = 3;\n");
+
+        // Tier 2: line-trimmed (trailing spaces)
+        let (out, tier) = plan_edit(
+            "fn main() {   \n    x();\n}\n",
+            "fn main() {\n    x();\n}",
+            "fn main() {\n    y();\n}",
+            false,
+        )
+        .unwrap();
+        assert_eq!(tier, "line-trimmed");
+        assert!(out.contains("y();"));
+
+        // Tier 3: indentation-flexible
+        let src = "mod a {\n        fn helper() {\n            do_work();\n        }\n}\n";
+        let old = "fn helper() {\n    do_work();\n}";
+        let new = "fn helper() {\n    do_better_work();\n}";
+        let (out, tier) = plan_edit(src, old, new, false).unwrap();
+        assert_eq!(tier, "indentation-flexible");
+        assert!(out.contains("        fn helper() {\n            do_better_work();\n        }"));
+
+        // Tier 4: whitespace-normalized
+        let src = "let   total   =   a  +  b;\n";
+        let (out, tier) =
+            plan_edit(src, "let total = a + b;", "let total = a * b;", false).unwrap();
+        assert_eq!(tier, "whitespace-normalized");
+        assert!(out.contains("let total = a * b;"));
+
+        // Ambiguity rejected on preview_edit just like execution
+        let root = preview_fixture_ws("ambig-edit");
+        let ws = root.join("ws");
+        fs::write(ws.join("dup.txt"), "val = 1\nval = 1\n").unwrap();
+        let pv = build_tool_preview(
+            &ws,
+            "edit_file",
+            &json!({"path": "dup.txt", "old_string": "val = 1", "new_string": "val = 2"}),
+        )
+        .unwrap();
+        assert!(!pv.trusted);
+        assert!(pv
+            .validation_error
+            .as_deref()
+            .unwrap_or("")
+            .contains("Ambiguous match"));
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn parse_and_apply_unified_patch_multi_file() {
+        let patch = "\
+--- a/foo.txt
++++ b/foo.txt
+@@ -1,3 +1,3 @@
+ alpha
+-beta
++BETA
+ gamma
+--- /dev/null
++++ b/new.txt
+@@ -0,0 +1,2 @@
++hello
++world
+--- a/old.txt
++++ /dev/null
+@@ -1,1 +0,0 @@
+-gone
+";
+        let parsed = parse_unified_patch(patch).unwrap();
+        assert_eq!(parsed.len(), 3);
+        assert_eq!(parsed[0].path, "foo.txt");
+        if let PatchOp::Update(ref hunks) = parsed[0].op {
+            let out = apply_unified_hunks("alpha\nbeta\ngamma\n", hunks).unwrap();
+            assert_eq!(out, "alpha\nBETA\ngamma\n");
+        } else {
+            panic!("expected Update");
+        }
+        assert_eq!(parsed[1].path, "new.txt");
+        assert_eq!(parsed[1].op, PatchOp::Add("hello\nworld\n".into()));
+        assert_eq!(parsed[2].path, "old.txt");
+        assert_eq!(parsed[2].op, PatchOp::Delete);
     }
 }

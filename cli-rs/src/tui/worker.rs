@@ -188,7 +188,10 @@ async fn handle_slash_command_with_events(
                 "  /mode <read-only|supervised|autonomous>  Switch permission mode",
                 "  /compact                        Compact context window now",
                 "  /session <id>                   Load/resume saved session",
-                "  /rewind [checkpoint-id]         Restore file checkpoint + conversation turn",
+                "  /fork [new-id]                  Branch current session into a new SQLite session",
+                "  /rename <title>                 Rename current session in SQLite store",
+                "  /search-sessions <query>        Full-text search across saved sessions",
+                "  /rewind [checkpoint-id]         Restore file/git checkpoint + conversation turn",
                 "  /plan                           Open task plan modal",
                 "  /details                        Open workspace context drawer",
                 "  /skill <name>                   Inject skill instructions",
@@ -357,14 +360,89 @@ async fn handle_slash_command_with_events(
                 }
             }
         }
+        "/fork" => {
+            let Some(src_id) = ctx.session_id.clone() else {
+                return Some("No active session to fork.".into());
+            };
+            let new_id = if arg.is_empty() {
+                format!("{src_id}-fork-{}", crate::security::random_hex(3))
+            } else {
+                arg.to_string()
+            };
+            match crate::storage::open_workspace_store(&ctx.workspace) {
+                Ok(store) => {
+                    use crate::storage::SessionStore as _;
+                    let _ = store.import_legacy_jsonl_dir(&ctx.workspace);
+                    match store.fork_session(&src_id, &new_id) {
+                        Ok(rec) => {
+                            ctx.session_id = Some(rec.id.clone());
+                            Some(format!(
+                                "Forked session '{src_id}' -> '{}' ({} messages).",
+                                rec.id, rec.message_count
+                            ))
+                        }
+                        Err(e) => Some(format!("fork failed: {e}")),
+                    }
+                }
+                Err(e) => Some(format!("session store error: {e}")),
+            }
+        }
+        "/rename" => {
+            let Some(sid) = ctx.session_id.clone() else {
+                return Some("No active session to rename.".into());
+            };
+            if arg.is_empty() {
+                return Some("usage: /rename <new title>".into());
+            }
+            match crate::storage::open_workspace_store(&ctx.workspace) {
+                Ok(store) => {
+                    use crate::storage::SessionStore as _;
+                    let _ = store.upsert_session(&sid, Some(arg), None, Some(&ctx.endpoint.model));
+                    match store.rename_session(&sid, arg) {
+                        Ok(true) => Some(format!("Renamed session '{sid}' to \"{arg}\".")),
+                        Ok(false) => Some(format!("Session not found: {sid}")),
+                        Err(e) => Some(format!("rename failed: {e}")),
+                    }
+                }
+                Err(e) => Some(format!("session store error: {e}")),
+            }
+        }
+        "/search-sessions" => {
+            if arg.is_empty() {
+                return Some("usage: /search-sessions <query>".into());
+            }
+            match crate::storage::open_workspace_store(&ctx.workspace) {
+                Ok(store) => {
+                    use crate::storage::SessionStore as _;
+                    let _ = store.import_legacy_jsonl_dir(&ctx.workspace);
+                    match store.search_sessions(arg, 10) {
+                        Ok(hits) if hits.is_empty() => Some("No matching session messages found.".into()),
+                        Ok(hits) => Some(
+                            hits.iter()
+                                .map(|h| format!("{} [seq {}]: {}", h.session_id, h.message_seq, h.snippet))
+                                .collect::<Vec<_>>()
+                                .join("\n"),
+                        ),
+                        Err(e) => Some(format!("search failed: {e}")),
+                    }
+                }
+                Err(e) => Some(format!("session store error: {e}")),
+            }
+        }
         "/skill" => {
             if arg.is_empty() {
-                Some("usage: /skill <name>".into())
-            } else if let Some(sk) = crate::skills::resolve_skill(&ctx.workspace, arg, false) {
-                ctx.activate_skill(&sk);
-                Some(format!("Activated skill /{}", sk.name))
+                Some("usage: /skill <name> [input]".into())
             } else {
-                Some(format!("Skill not found: {arg}"))
+                let (skill_name, rest) = arg
+                    .split_once(char::is_whitespace)
+                    .map(|(n, r)| (n.trim(), r.trim()))
+                    .unwrap_or((arg.trim(), ""));
+                if let Some(sk) = crate::skills::resolve_skill(&ctx.workspace, skill_name, false) {
+                    ctx.activate_skill_with_input(&sk, (!rest.is_empty()).then_some(rest));
+                    Some(format!("Activated skill /{}", sk.name))
+                } else {
+                    Some(format!("Skill not found: {skill_name}"))
+                }
             }
         }
         "/skills" => {
@@ -426,7 +504,7 @@ async fn handle_slash_command_with_events(
         other => {
             let skill_name = other.trim_start_matches('/');
             if let Some(sk) = crate::skills::resolve_skill(&ctx.workspace, skill_name, false) {
-                ctx.activate_skill(&sk);
+                ctx.activate_skill_with_input(&sk, (!arg.is_empty()).then_some(arg));
                 Some(format!("Activated skill /{}", sk.name))
             } else {
                 Some(format!("Unknown command: {other} (try /help)"))
@@ -853,8 +931,7 @@ pub fn run_tui_sync(workspace: &Path, flags: &Flags) -> i32 {
 
     let mut state = TuiState::new(workspace, &ctx, TuiTheme::from_flag(flags.theme.as_deref()));
     state.effective_permission_profile = profile.as_str().to_string();
-    state.mode_locked_reason =
-        crate::policy_cmd::permission_profile_lock_reason(flags, profile);
+    state.mode_locked_reason = crate::policy_cmd::permission_profile_lock_reason(flags, profile);
     let ssh_spec_raw = flags.ssh_workspace.clone().or_else(|| {
         let s = workspace.to_string_lossy().to_string();
         if crate::remote_ssh::is_ssh_workspace_spec(&s) {
@@ -1162,8 +1239,7 @@ pub fn run_tui_sync(workspace: &Path, flags: &Flags) -> i32 {
                             move || {
                                 let mut guard = slot.lock().unwrap_or_else(|e| e.into_inner());
                                 let (seq, target) = guard.take()?;
-                                let mut sguard =
-                                    seq_slot.lock().unwrap_or_else(|e| e.into_inner());
+                                let mut sguard = seq_slot.lock().unwrap_or_else(|e| e.into_inner());
                                 *sguard = Some(seq);
                                 Some(target)
                             }
@@ -1199,6 +1275,7 @@ pub fn run_tui_sync(workspace: &Path, flags: &Flags) -> i32 {
                         })),
                         abort: Some(turn_guard.abort_flag()),
                         cancel: Some(turn_guard.cancel_handle()),
+                        take_steering_messages: None,
                     };
                     let mut jsonl = None;
                     let sid = ctx.session_id.clone();

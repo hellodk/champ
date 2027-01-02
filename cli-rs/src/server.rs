@@ -78,6 +78,7 @@ pub struct ServerState {
     prompt_tokens_total: AtomicU64,
     completion_tokens_total: AtomicU64,
     tokens_total: AtomicU64,
+    estimated_cost_micro_usd_total: AtomicU64,
     event_tx: broadcast::Sender<String>,
     replay_log: Arc<crate::server_sse::SseReplayLog>,
     leases: Arc<crate::server_sse::SessionLeaseRegistry>,
@@ -115,6 +116,7 @@ impl ServerState {
             prompt_tokens_total: AtomicU64::new(0),
             completion_tokens_total: AtomicU64::new(0),
             tokens_total: AtomicU64::new(0),
+            estimated_cost_micro_usd_total: AtomicU64::new(0),
             event_tx,
             replay_log: Arc::new(crate::server_sse::SseReplayLog::new(256)),
             leases: Arc::new(crate::server_sse::SessionLeaseRegistry::default()),
@@ -460,6 +462,8 @@ pub async fn handle_http_request(
             .values()
             .filter(|r| r.status == "running")
             .count();
+        let cost_usd =
+            state.estimated_cost_micro_usd_total.load(Ordering::Relaxed) as f64 / 1_000_000.0;
         let body = format!(
             "# TYPE champ_http_requests_total counter\nchamp_http_requests_total {}\n\
              # TYPE champ_agent_turns_total counter\nchamp_agent_turns_total {}\n\
@@ -467,14 +471,16 @@ pub async fn handle_http_request(
              # TYPE champ_active_runs gauge\nchamp_active_runs {}\n\
              # TYPE champ_prompt_tokens_total counter\nchamp_prompt_tokens_total {}\n\
              # TYPE champ_completion_tokens_total counter\nchamp_completion_tokens_total {}\n\
-             # TYPE champ_tokens_total counter\nchamp_tokens_total {}\n",
+             # TYPE champ_tokens_total counter\nchamp_tokens_total {}\n\
+             # TYPE champ_estimated_cost_usd_total counter\nchamp_estimated_cost_usd_total {:.6}\n",
             state.requests_total.load(Ordering::Relaxed),
             state.turns_total.load(Ordering::Relaxed),
             state.errors_total.load(Ordering::Relaxed),
             active_runs,
             state.prompt_tokens_total.load(Ordering::Relaxed),
             state.completion_tokens_total.load(Ordering::Relaxed),
-            state.tokens_total.load(Ordering::Relaxed)
+            state.tokens_total.load(Ordering::Relaxed),
+            cost_usd
         );
         return Ok(text_response(
             StatusCode::OK,
@@ -1000,6 +1006,13 @@ async fn run_session_prompt(
             .saturating_sub(usage_before.total_tokens),
         Ordering::Relaxed,
     );
+    let delta_cost =
+        (ctx.cumulative_usage.estimated_cost_usd - usage_before.estimated_cost_usd).max(0.0);
+    if delta_cost > 0.0 {
+        state
+            .estimated_cost_micro_usd_total
+            .fetch_add((delta_cost * 1_000_000.0).round() as u64, Ordering::Relaxed);
+    }
     match loop_res {
         Ok((text, status)) => {
             let terminal = TerminalStatus::from_loop_status(status, turn.is_cancelled());

@@ -375,11 +375,16 @@ fn apply_lsp_config_layer(
     };
     let defaults = default_lsp_servers();
     let mut parsed = Vec::new();
+    let mut disabled_ids = Vec::new();
     for (id, val) in servers_obj {
         if !val.is_object() {
             diagnostics.push(format!(
                 "{source}: server '{id}' definition must be an object"
             ));
+            continue;
+        }
+        if val.get("enabled").and_then(|v| v.as_bool()) == Some(false) {
+            disabled_ids.push(id.clone());
             continue;
         }
         let base_def = servers
@@ -444,18 +449,28 @@ fn apply_lsp_config_layer(
             initialization_options,
         });
     }
-    if parsed.is_empty() {
+    if parsed.is_empty() && disabled_ids.is_empty() {
         return;
     }
     if replace_servers {
         *servers = parsed;
     } else {
+        if !disabled_ids.is_empty() {
+            servers.retain(|s| !disabled_ids.iter().any(|d| d == &s.id));
+        }
+        let mut custom_new = Vec::new();
         for def in parsed {
             if let Some(existing) = servers.iter_mut().find(|s| s.id == def.id) {
                 *existing = def;
             } else {
-                servers.push(def);
+                custom_new.push(def);
             }
+        }
+        if !custom_new.is_empty() {
+            // Prepend newly-defined custom servers so their fileExtensions take
+            // precedence over built-in defaults while preserving all built-in defaults.
+            custom_new.append(servers);
+            *servers = custom_new;
         }
     }
     *has_custom_config = true;
@@ -485,7 +500,7 @@ pub fn resolve_lsp_config_with_layers(
                     apply_lsp_config_layer(
                         &doc,
                         &label,
-                        true,
+                        false,
                         &mut enabled,
                         &mut auto_diagnostics,
                         &mut servers,
@@ -521,7 +536,7 @@ pub fn resolve_lsp_config_with_layers(
                     apply_lsp_config_layer(
                         &doc,
                         &label,
-                        true,
+                        false,
                         &mut enabled,
                         &mut auto_diagnostics,
                         &mut servers,
@@ -829,6 +844,7 @@ struct LspSession {
     stdin: Arc<Mutex<Box<dyn AsyncWrite + Unpin + Send>>>,
     next_id: AtomicU64,
     next_sync_gen: AtomicU64,
+    last_activity_ms: AtomicU64,
     pending: Arc<Mutex<HashMap<u64, tokio::sync::oneshot::Sender<Value>>>>,
     diag_state: Arc<Mutex<SessionDocDiagState>>,
     diag_rx: watch::Receiver<u64>,
@@ -837,6 +853,34 @@ struct LspSession {
     alive: Arc<AtomicBool>,
     request_timeout: Duration,
     _reader_task: tokio::task::JoinHandle<()>,
+}
+
+fn lsp_now_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+fn binary_available_on_path(cmd: &str) -> bool {
+    let p = Path::new(cmd);
+    if p.is_absolute() || cmd.contains(std::path::MAIN_SEPARATOR) {
+        return p.is_file();
+    }
+    let Some(path_var) = std::env::var_os("PATH") else {
+        return false;
+    };
+    for dir in std::env::split_paths(&path_var) {
+        let cand = dir.join(cmd);
+        if cand.is_file() {
+            return true;
+        }
+        #[cfg(windows)]
+        if dir.join(format!("{cmd}.exe")).is_file() {
+            return true;
+        }
+    }
+    false
 }
 
 impl LspSession {
@@ -1158,6 +1202,7 @@ impl LspSession {
             stdin,
             next_id: AtomicU64::new(1),
             next_sync_gen: AtomicU64::new(0),
+            last_activity_ms: AtomicU64::new(lsp_now_ms()),
             pending,
             diag_state,
             diag_rx,
@@ -1233,6 +1278,7 @@ impl LspSession {
     }
 
     async fn write_frame(&self, body: &Value) -> Result<(), String> {
+        self.last_activity_ms.store(lsp_now_ms(), Ordering::SeqCst);
         let bytes = serde_json::to_vec(body).map_err(|e| e.to_string())?;
         let header = format!("Content-Length: {}\r\n\r\n", bytes.len());
         let mut stdin = self.stdin.lock().await;
@@ -1510,6 +1556,51 @@ impl LspSession {
         }
     }
 
+    async fn close_document(&self, key: &str) -> Result<(), String> {
+        let uri = {
+            let mut state = self.diag_state.lock().await;
+            let existed = state.docs.remove(key).is_some();
+            state.diagnostics.remove(key);
+            if !existed {
+                return Ok(());
+            }
+            key.to_string()
+        };
+        self.notify(
+            "textDocument/didClose",
+            json!({ "textDocument": { "uri": uri } }),
+        )
+        .await
+    }
+
+    async fn diagnostics_for_range(&self, key: &str, start_line: u64, end_line: u64) -> Vec<Value> {
+        let state = self.diag_state.lock().await;
+        let Some(entry) = state.diagnostics.get(key) else {
+            return Vec::new();
+        };
+        entry
+            .diagnostics
+            .iter()
+            .filter(|d| {
+                let Some(r) = d.get("range") else {
+                    return true;
+                };
+                let ds = r
+                    .get("start")
+                    .and_then(|p| p.get("line"))
+                    .and_then(|l| l.as_u64())
+                    .unwrap_or(0);
+                let de = r
+                    .get("end")
+                    .and_then(|p| p.get("line"))
+                    .and_then(|l| l.as_u64())
+                    .unwrap_or(ds);
+                ds <= end_line && de >= start_line
+            })
+            .cloned()
+            .collect()
+    }
+
     async fn diagnostics_snapshot(&self, key: &str, synced_gen: u64) -> (bool, String, Vec<Value>) {
         let state = self.diag_state.lock().await;
         if let Some(entry) = state.diagnostics.get(key) {
@@ -1707,7 +1798,186 @@ impl LspManager {
     }
 
     pub fn auto_diagnostics(&self) -> bool {
+        if let Ok(v) = std::env::var("CHAMP_AUTO_DIAGNOSTICS") {
+            let trimmed = v.trim();
+            if trimmed == "0"
+                || trimmed.eq_ignore_ascii_case("false")
+                || trimmed.eq_ignore_ascii_case("off")
+            {
+                return false;
+            }
+            if trimmed == "1"
+                || trimmed.eq_ignore_ascii_case("true")
+                || trimmed.eq_ignore_ascii_case("on")
+            {
+                return true;
+            }
+        }
         self.auto_diagnostics
+    }
+
+    /// Close a previously synced document (`textDocument/didClose`) across matching sessions.
+    pub async fn close_document(&self, rel: &str) -> Result<(), String> {
+        let abs = crate::agent::tools::resolve_in_workspace(&self.workspace, rel)?;
+        let key = normalize_uri_key(&path_to_uri(&abs));
+        let sessions: Vec<Arc<LspSession>> = self.sessions.lock().await.values().cloned().collect();
+        for sess in sessions {
+            let _ = sess.close_document(&key).await;
+        }
+        Ok(())
+    }
+
+    /// Evict idle LSP sessions whose last activity is older than `max_idle`.
+    pub async fn evict_idle_sessions(&self, max_idle: Duration) -> usize {
+        let now = lsp_now_ms();
+        let threshold_ms = max_idle.as_millis() as u64;
+        let to_evict: Vec<(SessionKey, Arc<LspSession>)> = {
+            let mut guard = self.sessions.lock().await;
+            let keys: Vec<SessionKey> = guard
+                .iter()
+                .filter(|(_, s)| {
+                    now.saturating_sub(s.last_activity_ms.load(Ordering::SeqCst)) >= threshold_ms
+                })
+                .map(|(k, _)| k.clone())
+                .collect();
+            keys.into_iter()
+                .filter_map(|k| guard.remove(&k).map(|s| (k, s)))
+                .collect()
+        };
+        let count = to_evict.len();
+        for (_, sess) in to_evict {
+            sess.shutdown_cleanly().await;
+        }
+        count
+    }
+
+    /// Push edited file changes (`didOpen`/`didChange`) to applicable LSP servers and wait
+    /// briefly for newly published error diagnostics to inject directly into edit tool results.
+    pub async fn post_edit_diagnostics(
+        &self,
+        paths: &[String],
+        cancel: Option<&crate::cancel::CancelHandle>,
+    ) -> Option<String> {
+        if !self.enabled || !self.auto_diagnostics() || paths.is_empty() {
+            return None;
+        }
+        let wait_ms: u64 = std::env::var("CHAMP_LSP_AUTO_DIAG_MS")
+            .ok()
+            .and_then(|v| v.parse::<u64>().ok())
+            .unwrap_or(500)
+            .clamp(50, 5_000);
+        let mut seen = std::collections::HashSet::new();
+        let mut blocks = Vec::new();
+        for raw_rel in paths.iter().take(5) {
+            if cancel.is_some_and(|c| c.is_cancelled()) {
+                break;
+            }
+            let rel = raw_rel.trim();
+            if rel.is_empty() || !seen.insert(rel.to_string()) {
+                continue;
+            }
+            let Ok(abs) = crate::agent::tools::resolve_in_workspace(&self.workspace, rel) else {
+                continue;
+            };
+            if !abs.is_file() {
+                continue;
+            }
+            let Some(def) = pick_server_for_path(&self.defs, rel).cloned() else {
+                continue;
+            };
+            let root = find_project_root(&self.workspace, &abs, &def.root_patterns);
+            let root_canon = root.canonicalize().unwrap_or_else(|_| root.clone());
+            let key = (def.id.clone(), root_canon);
+            let already_running = self.sessions.lock().await.contains_key(&key);
+            if !already_running && !binary_available_on_path(&def.command) {
+                continue;
+            }
+            let Ok(sess) = self.ensure_session(&def, root, cancel).await else {
+                continue;
+            };
+            let Ok(sync) = sess.sync_document(&abs, rel).await else {
+                continue;
+            };
+            let diags = if let Ok(Some((_, pulled))) = sess
+                .pull_document_diagnostics(&sync.key, &sync.uri, sync.synced_gen, cancel)
+                .await
+            {
+                pulled
+            } else {
+                let deadline = tokio::time::Instant::now() + Duration::from_millis(wait_ms);
+                let mut rx = sess.diag_rx.clone();
+                rx.borrow_and_update();
+                loop {
+                    let (fresh, _, current) =
+                        sess.diagnostics_snapshot(&sync.key, sync.synced_gen).await;
+                    if fresh {
+                        break current;
+                    }
+                    if tokio::time::Instant::now() >= deadline {
+                        let (_, _, fallback) =
+                            sess.diagnostics_snapshot(&sync.key, sync.synced_gen).await;
+                        break fallback;
+                    }
+                    let next_poll =
+                        (tokio::time::Instant::now() + Duration::from_millis(50)).min(deadline);
+                    tokio::select! {
+                        biased;
+                        _ = async {
+                            match cancel {
+                                Some(c) => c.cancelled().await,
+                                None => std::future::pending::<()>().await,
+                            }
+                        } => {
+                            return None;
+                        }
+                        res = rx.changed() => {
+                            if res.is_err() {
+                                break Vec::new();
+                            }
+                        }
+                        _ = tokio::time::sleep_until(next_poll) => {}
+                    }
+                }
+            };
+            let errors: Vec<String> = diags
+                .iter()
+                .filter(|d| d.get("severity").and_then(|s| s.as_u64()).unwrap_or(1) == 1)
+                .take(12)
+                .map(|d| {
+                    let line = d
+                        .get("range")
+                        .and_then(|r| r.get("start"))
+                        .and_then(|s| s.get("line"))
+                        .and_then(|l| l.as_u64())
+                        .map(|l| l + 1)
+                        .unwrap_or(1);
+                    let col = d
+                        .get("range")
+                        .and_then(|r| r.get("start"))
+                        .and_then(|s| s.get("character"))
+                        .and_then(|c| c.as_u64())
+                        .map(|c| c + 1)
+                        .unwrap_or(1);
+                    let msg = d
+                        .get("message")
+                        .and_then(|m| m.as_str())
+                        .unwrap_or("diagnostic")
+                        .replace('\n', " ");
+                    format!("  [error] {rel}:{line}:{col} {msg}")
+                })
+                .collect();
+            if !errors.is_empty() {
+                blocks.push(format!(
+                    "<lsp_diagnostics path=\"{rel}\">\n{}\n</lsp_diagnostics>",
+                    errors.join("\n")
+                ));
+            }
+        }
+        if blocks.is_empty() {
+            None
+        } else {
+            Some(blocks.join("\n"))
+        }
     }
 
     pub fn config_diagnostics(&self) -> &[String] {
@@ -2043,7 +2313,16 @@ impl LspManager {
             .unwrap_or_else(|_| self.workspace.clone());
         let mut grouped: HashMap<SessionKey, WorkspaceTarget> = HashMap::new();
         let mut order: Vec<SessionKey> = Vec::new();
-        let truncated_files = 0usize;
+        let max_files: Option<usize> = match std::env::var("CHAMP_LSP_MAX_DISCOVER_FILES")
+            .ok()
+            .and_then(|v| v.parse::<usize>().ok())
+        {
+            Some(0) => None,
+            Some(n) => Some(n),
+            None => Some(500),
+        };
+        let mut discovered_files = 0usize;
+        let mut truncated_files = 0usize;
 
         let walker = WalkDir::new(&ws_canon).into_iter().filter_entry(|entry| {
             if entry.depth() == 0 {
@@ -2066,6 +2345,10 @@ impl LspManager {
             };
             let rel = rel_path.to_string_lossy().replace('\\', "/");
             if let Some(def) = pick_server_for_path(&self.defs, &rel) {
+                if max_files.is_some_and(|cap| discovered_files >= cap) {
+                    truncated_files += 1;
+                    continue;
+                }
                 let root = find_project_root(&ws_canon, &abs, &def.root_patterns);
                 let key = (def.id.clone(), root.clone());
                 let bucket = grouped.entry(key.clone()).or_insert_with(|| {
@@ -2077,6 +2360,7 @@ impl LspManager {
                     }
                 });
                 bucket.files.push((abs, rel));
+                discovered_files += 1;
             }
         }
 
@@ -2652,19 +2936,30 @@ impl LspManager {
                         Ok(format_completions(&res))
                     }
                     "lsp_code_actions" => {
-                        let end_line1 = args.get("endLine").and_then(|v| v.as_u64()).unwrap_or(line1);
-                        let end_ch = args.get("endCharacter").and_then(|v| v.as_u64()).unwrap_or(ch);
+                        let end_line1 = args
+                            .get("endLine")
+                            .and_then(|v| v.as_u64())
+                            .unwrap_or(line1);
+                        let end_ch = args
+                            .get("endCharacter")
+                            .and_then(|v| v.as_u64())
+                            .unwrap_or(ch);
+                        let start_l0 = line1.saturating_sub(1);
+                        let end_l0 = end_line1.saturating_sub(1);
                         let range = json!({
                             "start": pos,
-                            "end": { "line": end_line1.saturating_sub(1), "character": end_ch }
+                            "end": { "line": end_l0, "character": end_ch }
                         });
+                        let cached_diags = sess
+                            .diagnostics_for_range(&sync.key, start_l0, end_l0)
+                            .await;
                         let res = sess
                             .request_with_cancel(
                                 "textDocument/codeAction",
                                 json!({
                                     "textDocument": { "uri": sync.uri },
                                     "range": range,
-                                    "context": { "diagnostics": [] }
+                                    "context": { "diagnostics": cached_diags }
                                 }),
                                 cancel,
                             )
@@ -3199,7 +3494,10 @@ fn format_text_edits(path: &str, res: &Value) -> String {
         return format!("No formatting edits for {path}.");
     }
     const MAX_EDITS: usize = 40;
-    let mut lines = vec![format!("Formatting preview for {path} ({} edit(s)):", arr.len())];
+    let mut lines = vec![format!(
+        "Formatting preview for {path} ({} edit(s)):",
+        arr.len()
+    )];
     for edit in arr.iter().take(MAX_EDITS) {
         let start_line = edit
             .pointer("/range/start/line")
@@ -3273,7 +3571,11 @@ fn format_workspace_edit(workspace: &Path, res: &Value) -> String {
                 .unwrap_or("");
             if !uri.is_empty() {
                 let rel = uri_to_rel(workspace, uri);
-                let count = dc.get("edits").and_then(|v| v.as_array()).map(|a| a.len()).unwrap_or(0);
+                let count = dc
+                    .get("edits")
+                    .and_then(|v| v.as_array())
+                    .map(|a| a.len())
+                    .unwrap_or(0);
                 lines.push(format!("- {rel}: {count} edit(s)"));
             }
         }
@@ -3281,7 +3583,10 @@ fn format_workspace_edit(workspace: &Path, res: &Value) -> String {
     if lines.is_empty() {
         "No rename edits proposed.".into()
     } else {
-        format!("Rename preview (read-only, apply via edit_file):\n{}", lines.join("\n"))
+        format!(
+            "Rename preview (read-only, apply via edit_file):\n{}",
+            lines.join("\n")
+        )
     }
 }
 
@@ -3746,7 +4051,11 @@ while True:
             py_elapsed < Duration::from_millis(700),
             "python + statuses() stalled behind rust init: {py_elapsed:?}"
         );
-        assert_eq!(statuses.len(), 2);
+        assert!(
+            statuses.iter().any(|s| s.id == "python" && s.running),
+            "expected python running while rust still initializing: {statuses:?}"
+        );
+        assert!(statuses.iter().any(|s| s.id == "rust"));
 
         mgr.shutdown().await;
         let _ = fs::remove_dir_all(&ws);
@@ -4404,7 +4713,8 @@ while True:
         assert_eq!(ws_clean_after_py, "No diagnostics.\n");
         let statuses = mgr1.statuses().await;
         assert!(
-            statuses.iter().all(|s| s.running),
+            statuses.iter().any(|s| s.id == "rust" && s.running)
+                && statuses.iter().any(|s| s.id == "python" && s.running),
             "expected both rust and python running: {statuses:?}"
         );
         mgr1.shutdown().await;
@@ -4780,10 +5090,23 @@ while True:
         fs::write(deep.join("deep.rs"), "fn deep() {}\n").unwrap();
 
         let mgr = LspManager::new(&ws);
+        // Default configurable cap (500) truncates oversized repos and reports truncated_files.
+        std::env::remove_var("CHAMP_LSP_MAX_DISCOVER_FILES");
+        let capped = mgr.discover_workspace_targets();
+        assert_eq!(
+            capped.truncated_files, 21,
+            "default cap (500) must report 21 truncated files"
+        );
+        let capped_total: usize = capped.targets.iter().map(|t| t.files.len()).sum();
+        assert_eq!(capped_total, 500);
+
+        // Setting CHAMP_LSP_MAX_DISCOVER_FILES=0 disables the file cap while preserving uncapped depth.
+        std::env::set_var("CHAMP_LSP_MAX_DISCOVER_FILES", "0");
         let disc = mgr.discover_workspace_targets();
+        std::env::remove_var("CHAMP_LSP_MAX_DISCOVER_FILES");
         assert_eq!(
             disc.truncated_files, 0,
-            "workspace discovery must not truncate"
+            "uncapped discovery must not truncate"
         );
         let total_files: usize = disc.targets.iter().map(|t| t.files.len()).sum();
         assert_eq!(
@@ -5094,5 +5417,152 @@ while True:
             "non-ASCII bytes must be percent-encoded: {uri}"
         );
         assert_eq!(uri_to_path_str(&uri), "/tmp/my workspace/src/café file.rs");
+    }
+
+    #[test]
+    fn custom_config_merges_with_defaults_and_supports_disable() {
+        let _env_guard = crate::security::TEST_ENV_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let base = std::env::temp_dir().join(format!("champ-lsp-merge-{}", std::process::id()));
+        let ws = base.join("ws");
+        let home = base.join("home");
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(ws.join(".champ")).unwrap();
+        fs::create_dir_all(&home).unwrap();
+        fs::write(
+            ws.join(".champ/lsp.json"),
+            r#"{
+                "servers": {
+                    "zig": {
+                        "command": "zls",
+                        "args": [],
+                        "fileExtensions": [".zig"],
+                        "rootPatterns": ["build.zig"]
+                    },
+                    "go": { "enabled": false }
+                }
+            }"#,
+        )
+        .unwrap();
+        std::env::set_var("CHAMP_TRUST_WORKSPACE", "1");
+        let cfg = resolve_lsp_config_with_layers(&ws, Some(&home), None);
+        std::env::remove_var("CHAMP_TRUST_WORKSPACE");
+        let ids: Vec<&str> = cfg.servers.iter().map(|s| s.id.as_str()).collect();
+        assert!(ids.contains(&"zig"), "custom server missing: {ids:?}");
+        assert!(ids.contains(&"rust"), "built-in rust wiped: {ids:?}");
+        assert!(ids.contains(&"typescript"), "built-in ts wiped: {ids:?}");
+        assert!(ids.contains(&"python"), "built-in python wiped: {ids:?}");
+        assert!(
+            !ids.contains(&"go"),
+            "disabled server still present: {ids:?}"
+        );
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[tokio::test]
+    async fn lsp_code_actions_includes_cached_diagnostics_and_post_edit_diagnostics_works() {
+        let ws = std::env::temp_dir().join(format!("champ-lsp-postedit-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&ws);
+        fs::create_dir_all(ws.join(".champ")).unwrap();
+        fs::write(
+            ws.join("broken.rs"),
+            "fn main() { let x: i32 = \"bad\"; }\n",
+        )
+        .unwrap();
+
+        let script = r#"
+import sys, json
+def read_msg():
+    cl = 0
+    while True:
+        line = sys.stdin.buffer.readline()
+        if not line: return None
+        if line in (b"\r\n", b"\n"): break
+        if line.lower().startswith(b"content-length:"):
+            cl = int(line.split(b":",1)[1].strip())
+    return json.loads(sys.stdin.buffer.read(cl).decode())
+def send_msg(obj):
+    data = json.dumps(obj).encode()
+    sys.stdout.buffer.write(f"Content-Length: {len(data)}\r\n\r\n".encode() + data)
+    sys.stdout.buffer.flush()
+while True:
+    m = read_msg()
+    if m is None: break
+    method = m.get("method", "")
+    mid = m.get("id")
+    if method == "initialize":
+        send_msg({"jsonrpc":"2.0","id":mid,"result":{"capabilities":{"textDocumentSync":1,"codeActionProvider":True}}})
+    elif method in ("textDocument/didOpen", "textDocument/didChange"):
+        td = m["params"]["textDocument"]
+        uri = td["uri"]
+        ver = td.get("version", 1)
+        send_msg({
+            "jsonrpc":"2.0",
+            "method":"textDocument/publishDiagnostics",
+            "params":{
+                "uri": uri,
+                "version": ver,
+                "diagnostics":[{
+                    "range":{"start":{"line":0,"character":25},"end":{"line":0,"character":30}},
+                    "severity":1,
+                    "message":"mismatched types: expected i32"
+                }]
+            }
+        })
+    elif method == "textDocument/codeAction":
+        diags = m["params"]["context"]["diagnostics"]
+        title = f"fix:{len(diags)}:{diags[0]['message']}" if diags else "fix:0"
+        send_msg({"jsonrpc":"2.0","id":mid,"result":[{"title":title,"kind":"quickfix"}]})
+    elif method == "shutdown":
+        send_msg({"jsonrpc":"2.0","id":mid,"result":None})
+"#;
+        fs::write(ws.join("mock_lsp.py"), script).unwrap();
+        fs::write(
+            ws.join(".champ/lsp.json"),
+            json!({
+                "autoDiagnostics": true,
+                "servers": {
+                    "rust": {
+                        "command": "python3",
+                        "args": [ws.join("mock_lsp.py").to_string_lossy()],
+                        "fileExtensions": [".rs"],
+                        "rootPatterns": ["broken.rs"]
+                    }
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        let mgr = trusted_lsp_manager(&ws);
+        let post = mgr
+            .post_edit_diagnostics(&["broken.rs".to_string()], None)
+            .await
+            .expect("post_edit_diagnostics should return error block");
+        assert!(
+            post.contains("<lsp_diagnostics path=\"broken.rs\">"),
+            "got: {post}"
+        );
+        assert!(
+            post.contains("mismatched types: expected i32"),
+            "got: {post}"
+        );
+
+        let actions = mgr
+            .execute_tool(
+                "lsp_code_actions",
+                &json!({ "path": "broken.rs", "line": 1, "character": 25 }),
+            )
+            .await
+            .unwrap();
+        assert!(
+            actions.contains("fix:1:mismatched types: expected i32"),
+            "expected cached diagnostic in codeAction context, got: {actions}"
+        );
+
+        let _ = mgr.close_document("broken.rs").await;
+        mgr.shutdown().await;
+        let _ = fs::remove_dir_all(&ws);
     }
 }

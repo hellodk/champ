@@ -119,6 +119,9 @@ fn usage_to_json(usage: &TokenUsage) -> Value {
         "promptTokens": usage.prompt_tokens,
         "completionTokens": usage.completion_tokens,
         "totalTokens": usage.total_tokens,
+        "cacheReadTokens": usage.cache_read_tokens,
+        "cacheCreationTokens": usage.cache_creation_tokens,
+        "estimatedCostUsd": usage.estimated_cost_usd,
     })
 }
 
@@ -192,11 +195,17 @@ mod tests {
             prompt_tokens: 120,
             completion_tokens: 30,
             total_tokens: 150,
+            cache_read_tokens: 20,
+            cache_creation_tokens: 10,
+            estimated_cost_usd: 0.0042,
         };
         let msg = build_message_completed_event("hello", "completed", Some(&usage));
         assert_eq!(msg["usage"]["promptTokens"], 120);
         assert_eq!(msg["usage"]["completionTokens"], 30);
         assert_eq!(msg["usage"]["totalTokens"], 150);
+        assert_eq!(msg["usage"]["cacheReadTokens"], 20);
+        assert_eq!(msg["usage"]["cacheCreationTokens"], 10);
+        assert!(msg["usage"]["estimatedCostUsd"].as_f64().unwrap() > 0.0);
 
         let msg_no_usage = build_message_completed_event("hello", "completed", None);
         assert!(msg_no_usage.get("usage").is_none());

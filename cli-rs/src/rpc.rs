@@ -1031,11 +1031,7 @@ fn handle_approve_tool(runtime: Arc<RpcRuntime>, id: Option<Value>, params: &Val
     let token = match params.get("token").and_then(|v| v.as_str()) {
         Some(t) if !t.trim().is_empty() => Some(t),
         _ => {
-            runtime.reply_error(
-                id,
-                "invalid_params",
-                "approve_tool requires token",
-            );
+            runtime.reply_error(id, "invalid_params", "approve_tool requires token");
             return;
         }
     };
@@ -1172,6 +1168,20 @@ fn handle_prompt(flags: &Flags, runtime: Arc<RpcRuntime>, id: Option<Value>, par
                         reply,
                     );
                 }
+            }
+            if let Some(ref u) = guard.last_usage {
+                st.notify(
+                    "usage",
+                    json!({
+                        "promptTokens": u.prompt_tokens,
+                        "completionTokens": u.completion_tokens,
+                        "totalTokens": u.total_tokens,
+                        "cacheReadTokens": u.cache_read_tokens,
+                        "cacheCreationTokens": u.cache_creation_tokens,
+                        "estimatedCostUsd": u.estimated_cost_usd,
+                        "cumulativeCostUsd": guard.cumulative_usage.estimated_cost_usd,
+                    }),
+                );
             }
             st.refresh_snapshot_from_ctx(&guard).await;
             res
@@ -1517,7 +1527,11 @@ mod tests {
             .unwrap();
         let token = ticket.token.clone();
 
-        handle_approve_tool(Arc::clone(&runtime), Some(json!(1)), &json!({"approved": true}));
+        handle_approve_tool(
+            Arc::clone(&runtime),
+            Some(json!(1)),
+            &json!({"approved": true}),
+        );
         assert_eq!(
             String::from_utf8(buf.lock().unwrap().clone()).unwrap(),
             "{\"error\":{\"code\":\"invalid_params\",\"message\":\"approve_tool requires token\"},\"id\":1,\"ok\":false}\n"
