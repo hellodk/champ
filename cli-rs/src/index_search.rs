@@ -928,10 +928,11 @@ pub async fn embed_texts(
         return Ok(Vec::new());
     }
     let url = embeddings_url(&ep.base_url);
-    let client = reqwest::Client::builder()
-        .timeout(std::time::Duration::from_secs(60))
-        .build()
-        .map_err(|e| e.to_string())?;
+    let client = crate::tls::apply_tls_and_proxy(
+        reqwest::Client::builder().timeout(std::time::Duration::from_secs(60)),
+    )?
+    .build()
+    .map_err(|e| e.to_string())?;
     let body = serde_json::json!({
         "model": ep.model,
         "input": inputs,

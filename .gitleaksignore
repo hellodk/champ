@@ -1,0 +1,2 @@
+# Synthetic unit-test JWT string introduced in PR #825 (cleaned up to dynamic assembly in PR 2A).
+2db531ea532ea132ea2f5ce203746ac6d04f939f:cli-rs/src/security.rs:jwt:657

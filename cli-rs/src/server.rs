@@ -1851,10 +1851,17 @@ pub fn run_connect_cli(argv: &[String]) -> i32 {
     }
 
     let rt = crate::runtime::shared_handle();
-    let client = Client::builder()
-        .timeout(Duration::from_secs(120))
-        .build()
-        .expect("reqwest");
+    let client = match crate::tls::apply_tls_and_proxy(
+        Client::builder().timeout(Duration::from_secs(120)),
+    )
+    .and_then(|b| b.build().map_err(|e| e.to_string()))
+    {
+        Ok(c) => c,
+        Err(e) => {
+            eprintln!("error: HTTP client TLS/proxy initialization failed: {e}");
+            return 1;
+        }
+    };
 
     let health = rt.block_on(
         client

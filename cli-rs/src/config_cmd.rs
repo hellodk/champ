@@ -162,6 +162,27 @@ const CONFIG_KEYS: &[ConfigKeyDef] = &[
         allowed: None,
         yaml_only: true,
     },
+    ConfigKeyDef {
+        key: "tls.caBundle",
+        description: "path to custom PEM root CA bundle for HTTPS/TLS",
+        value_type: KeyType::String,
+        allowed: None,
+        yaml_only: true,
+    },
+    ConfigKeyDef {
+        key: "tls.clientCert",
+        description: "path to PEM client certificate for mTLS",
+        value_type: KeyType::String,
+        allowed: None,
+        yaml_only: true,
+    },
+    ConfigKeyDef {
+        key: "tls.clientKey",
+        description: "path to PEM client private key for mTLS",
+        value_type: KeyType::String,
+        allowed: None,
+        yaml_only: true,
+    },
 ];
 
 const PROVIDER_KINDS: &[&str] = &[

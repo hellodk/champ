@@ -1560,9 +1560,11 @@ async fn build_pinned_http_client_with_timeout(
     request_timeout: Option<Duration>,
 ) -> Result<Client, String> {
     let pinned = validate_sse_gateway_url_async(url).await?;
-    let mut builder = Client::builder()
-        .connect_timeout(Duration::from_secs(MCP_TIMEOUT_SECS))
-        .redirect(reqwest::redirect::Policy::none());
+    let mut builder = crate::tls::apply_tls_and_proxy(
+        Client::builder()
+            .connect_timeout(Duration::from_secs(MCP_TIMEOUT_SECS))
+            .redirect(reqwest::redirect::Policy::none()),
+    )?;
     if let Some(timeout) = request_timeout {
         builder = builder.timeout(timeout);
     }

@@ -387,11 +387,14 @@ pub async fn probe_effective_context_window(ep: &LlmEndpoint) -> Option<usize> {
     ) {
         return None;
     }
-    let client = reqwest::Client::builder()
-        .connect_timeout(std::time::Duration::from_millis(800))
-        .timeout(std::time::Duration::from_millis(1500))
-        .build()
-        .ok()?;
+    let client = crate::tls::apply_tls_and_proxy(
+        reqwest::Client::builder()
+            .connect_timeout(std::time::Duration::from_millis(800))
+            .timeout(std::time::Duration::from_millis(1500)),
+    )
+    .ok()?
+    .build()
+    .ok()?;
     let base = ep.base_url.trim_end_matches('/');
     match ep.kind {
         ProviderKind::Ollama => {

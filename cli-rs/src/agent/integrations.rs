@@ -18,9 +18,12 @@ fn config_str(section: &str, key: &str) -> Option<String> {
 }
 
 fn http_client() -> Result<Client, String> {
-    Client::builder()
-        .timeout(Duration::from_secs(REQUEST_TIMEOUT_SECS))
-        .redirect(reqwest::redirect::Policy::none())
+    let builder = crate::tls::apply_tls_and_proxy(
+        Client::builder()
+            .timeout(Duration::from_secs(REQUEST_TIMEOUT_SECS))
+            .redirect(reqwest::redirect::Policy::none()),
+    )?;
+    builder
         .build()
         .map_err(|e| format!("http client init error: {e}"))
 }
@@ -692,9 +695,11 @@ fn build_pinned_web_fetch_client(
     host: &str,
     addrs: &[std::net::SocketAddr],
 ) -> Result<reqwest::Client, String> {
-    let mut builder = reqwest::Client::builder()
-        .timeout(std::time::Duration::from_secs(20))
-        .redirect(reqwest::redirect::Policy::none());
+    let mut builder = crate::tls::apply_tls_and_proxy(
+        reqwest::Client::builder()
+            .timeout(std::time::Duration::from_secs(20))
+            .redirect(reqwest::redirect::Policy::none()),
+    )?;
     if host.parse::<std::net::IpAddr>().is_err() && !addrs.is_empty() {
         builder = builder.resolve_to_addrs(host, addrs);
     }

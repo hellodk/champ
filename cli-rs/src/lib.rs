@@ -48,6 +48,7 @@ pub mod team_cmd;
 pub mod team_runner;
 pub mod telemetry;
 pub mod time_util;
+pub mod tls;
 #[cfg(feature = "tui")]
 pub mod tui;
 #[cfg(feature = "tui")]

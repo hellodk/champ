@@ -244,10 +244,12 @@ pub async fn export_otlp(
     spans: &[TelemetrySpan],
     metrics: Option<&TurnMetrics>,
 ) -> Result<(), String> {
-    let client = reqwest::Client::builder()
-        .timeout(Duration::from_secs(3))
-        .build()
-        .map_err(|e| format!("otlp client build: {e}"))?;
+    let client = crate::tls::apply_tls_and_proxy(
+        reqwest::Client::builder().timeout(Duration::from_secs(3)),
+    )
+    .map_err(|e| format!("otlp tls config: {e}"))?
+    .build()
+    .map_err(|e| format!("otlp client build: {e}"))?;
 
     if !spans.is_empty() {
         let payload = build_otlp_traces_payload(&cfg.service_name, spans);

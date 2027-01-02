@@ -538,12 +538,13 @@ fn handle_browser(argv: &[String]) -> (i32, String, String) {
                 );
             };
             let status_url = format!("{}/status", base.trim_end_matches('/'));
-            let ok = reqwest::blocking::Client::builder()
-                .timeout(std::time::Duration::from_secs(3))
-                .build()
-                .ok()
-                .and_then(|c| c.get(&status_url).send().ok())
-                .is_some_and(|r| r.status().is_success());
+            let ok = champ_cli_rs::tls::apply_tls_and_proxy_blocking(
+                reqwest::blocking::Client::builder().timeout(std::time::Duration::from_secs(3)),
+            )
+            .ok()
+            .and_then(|b| b.build().ok())
+            .and_then(|c| c.get(&status_url).send().ok())
+            .is_some_and(|r| r.status().is_success());
             if ok {
                 (0, format!("OK browser endpoint reachable: {base}\n"), String::new())
             } else {

@@ -227,10 +227,12 @@ pub async fn exchange_authorization_code(
     code: &str,
     verifier: &str,
 ) -> ChampResult<OAuthTokenSet> {
-    let client = reqwest::Client::builder()
-        .timeout(std::time::Duration::from_secs(30))
-        .build()
-        .map_err(|e| ChampError::provider("oauth", e.to_string(), false, None))?;
+    let client = crate::tls::apply_tls_and_proxy(
+        reqwest::Client::builder().timeout(std::time::Duration::from_secs(30)),
+    )
+    .map_err(|e| ChampError::provider("oauth", e, false, None))?
+    .build()
+    .map_err(|e| ChampError::provider("oauth", e.to_string(), false, None))?;
     let mut form = vec![
         ("grant_type", "authorization_code"),
         ("code", code),
@@ -274,10 +276,12 @@ pub async fn refresh_access_token(
     cfg: &OAuthClientConfig,
     refresh_token: &str,
 ) -> ChampResult<OAuthTokenSet> {
-    let client = reqwest::Client::builder()
-        .timeout(std::time::Duration::from_secs(30))
-        .build()
-        .map_err(|e| ChampError::provider("oauth", e.to_string(), false, None))?;
+    let client = crate::tls::apply_tls_and_proxy(
+        reqwest::Client::builder().timeout(std::time::Duration::from_secs(30)),
+    )
+    .map_err(|e| ChampError::provider("oauth", e, false, None))?
+    .build()
+    .map_err(|e| ChampError::provider("oauth", e.to_string(), false, None))?;
     let mut form = vec![
         ("grant_type", "refresh_token"),
         ("refresh_token", refresh_token),
