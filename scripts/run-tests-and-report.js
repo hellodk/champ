@@ -12,9 +12,14 @@ const fs = require('fs');
 const path = require('path');
 
 const REPORTS_DIR = path.join(__dirname, '..', 'test-reports');
+const REPO_ROOT = path.join(__dirname, '..');
 
 function run(cmd) {
   return execSync(cmd, { encoding: 'utf-8' }).trim();
+}
+
+function commitPathScope() {
+  return run('node scripts/hooks/commit-path-scope.mjs head');
 }
 
 function main() {
@@ -34,22 +39,55 @@ function main() {
   const reportFileName = `${branch}_${commitShort}_${timestampFile}.json`;
   const reportPath = path.join(REPORTS_DIR, reportFileName);
 
-  console.log(`\n--- Running test suite for ${branch}@${commitShort} ---\n`);
+  const scope = commitPathScope();
+  console.log(`\n--- Running test suite for ${branch}@${commitShort} (${scope}) ---\n`);
 
   const startTime = Date.now();
-  // Run vitest. It writes its JSON output to test-reports/latest.json
-  // (configured in vitest.config.ts via outputFile.json) so we read that
-  // file directly rather than trying to parse stdout, which is mixed
-  // with deprecation warnings and other noise.
   let exitCode = 0;
-  try {
-    execSync('corepack pnpm exec vitest run', {
-      encoding: 'utf-8',
-      cwd: path.join(__dirname, '..'),
-      stdio: 'inherit',
-    });
-  } catch (err) {
-    exitCode = err.status || 1;
+  let rustCliReport = null;
+
+  if (scope === 'rust-cli-only') {
+    console.log(
+      'post-commit: cli-rs only — skipping full Vitest; running scoped cargo test --lib\n',
+    );
+    try {
+      const cargoOut = execSync(
+        'cargo test --manifest-path cli-rs/Cargo.toml --lib -- --test-threads=4',
+        {
+          encoding: 'utf-8',
+          cwd: REPO_ROOT,
+          stdio: ['ignore', 'pipe', 'pipe'],
+        },
+      );
+      const passed = (cargoOut.match(/\b(\d+) passed\b/) || [])[1];
+      rustCliReport = {
+        runner: 'cargo',
+        passed: passed ? Number(passed) : null,
+        raw_tail: cargoOut.split('\n').slice(-4).join('\n'),
+      };
+    } catch (err) {
+      exitCode = err.status || 1;
+      rustCliReport = {
+        runner: 'cargo',
+        error: (err.stderr || err.stdout || String(err)).toString().slice(-2000),
+      };
+      if (err.stdout) process.stdout.write(err.stdout);
+      if (err.stderr) process.stderr.write(err.stderr);
+    }
+  } else {
+    // Run vitest. It writes its JSON output to test-reports/latest.json
+    // (configured in vitest.config.ts via outputFile.json) so we read that
+    // file directly rather than trying to parse stdout, which is mixed
+    // with deprecation warnings and other noise.
+    try {
+      execSync('corepack pnpm exec vitest run', {
+        encoding: 'utf-8',
+        cwd: REPO_ROOT,
+        stdio: 'inherit',
+      });
+    } catch (err) {
+      exitCode = err.status || 1;
+    }
   }
 
   const durationMs = Date.now() - startTime;
@@ -71,7 +109,9 @@ function main() {
     commitId: commitId,
     commitMessage: commitMessage,
     timestamp: timestamp,
+    pathScope: scope,
     duration_ms: durationMs,
+    rustCli: rustCliReport,
     summary: {
       total: parsed?.numTotalTests ?? 0,
       passed: parsed?.numPassedTests ?? 0,

@@ -846,7 +846,7 @@ pub fn build_shell_command_std(
             }
             #[cfg(not(target_os = "macos"))]
             {
-                let _ver = probe_bwrap_isolation().map_err(|reason| {
+                probe_bwrap_runtime_sandbox().map_err(|reason| {
                     format!("OS isolation required (CHAMP_REQUIRE_OS_ISOLATION=1), failing closed: {reason}")
                 })?;
                 true
@@ -896,6 +896,22 @@ pub fn build_shell_command_std(
             cmd.args(["--dev", "/dev", "--proc", "/proc", "--tmpfs", "/tmp"]);
             let ws_str = canon_ws.to_string_lossy().into_owned();
             cmd.args(["--bind", &ws_str, &ws_str]);
+            for sub in [".champ", ".git/hooks"] {
+                let p = canon_ws.join(sub);
+                if p.exists() {
+                    let ps = p.to_string_lossy().into_owned();
+                    cmd.args(["--ro-bind", &ps, &ps]);
+                }
+            }
+            if let Ok(home) = std::env::var("HOME") {
+                for sub in [".cargo", ".rustup", ".nvm", ".local"] {
+                    let p = std::path::Path::new(&home).join(sub);
+                    if p.exists() {
+                        let ps = p.to_string_lossy().into_owned();
+                        cmd.args(["--ro-bind", &ps, &ps]);
+                    }
+                }
+            }
             cmd.args(["--chdir", &ws_str, "--", "sh", "-c", command]);
             cmd.current_dir(&canon_ws);
             crate::security::strip_sensitive_env_std(&mut cmd);

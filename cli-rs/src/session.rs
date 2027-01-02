@@ -461,6 +461,12 @@ pub fn load_session_replay_from_path(
     })
 }
 
+/// Only explicit context-compaction checkpoints bound replay; automatic `pre-mutation`
+/// file checkpoints must not elide conversation history on resume.
+fn checkpoint_elides_messages(label: &str) -> bool {
+    label == "compaction"
+}
+
 fn load_checkpoint_resume_system_from_path(
     workspace: &Path,
     session_id: &str,
@@ -488,21 +494,23 @@ fn load_checkpoint_resume_system_from_path(
                 message_count += n;
             }
             Some("checkpoint") => {
+                let label = record
+                    .get("label")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("checkpoint");
+                if !checkpoint_elides_messages(label) {
+                    continue;
+                }
                 let up_to = record
                     .get("upTo")
                     .and_then(|v| v.as_u64())
                     .map(|n| n as usize)
                     .unwrap_or(0);
-                let label = record
-                    .get("label")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("checkpoint")
-                    .to_string();
                 let summary = record
                     .get("summary")
                     .and_then(|v| v.as_str())
                     .map(str::to_string);
-                checkpoint = Some((up_to, label, summary));
+                checkpoint = Some((up_to, label.to_string(), summary));
             }
             _ => {}
         }
@@ -568,6 +576,13 @@ pub fn load_session_messages_from_path(
                 }
             }
             Some("checkpoint") => {
+                let label = record
+                    .get("label")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("checkpoint");
+                if !checkpoint_elides_messages(label) {
+                    continue;
+                }
                 let up_to = record
                     .get("upTo")
                     .and_then(|v| v.as_u64())
@@ -1131,6 +1146,25 @@ mod tests {
     }
 
     #[test]
+    fn pre_mutation_checkpoint_does_not_elide_session_messages() {
+        let ws = tmp_ws("pre-mutation-resume");
+        let dir = sessions_dir(&ws);
+        let log = concat!(
+            "{\"v\":1,\"kind\":\"header\",\"id\":\"sess-pm\",\"createdAt\":1000,\"workspace\":\"/ws\",\"model\":\"m1\"}\n",
+            "{\"v\":1,\"kind\":\"messages\",\"seq\":1,\"at\":2000,\"messages\":[{\"role\":\"user\",\"content\":\"turn1\"},{\"role\":\"assistant\",\"content\":\"ok1\"}]}\n",
+            "{\"v\":1,\"kind\":\"checkpoint\",\"seq\":2,\"at\":2500,\"upTo\":2,\"label\":\"pre-mutation\",\"summary\":\"Automatic pre-edit checkpoint\"}\n",
+            "{\"v\":1,\"kind\":\"messages\",\"seq\":3,\"at\":3000,\"messages\":[{\"role\":\"user\",\"content\":\"turn2\"},{\"role\":\"assistant\",\"content\":\"ok2\"}]}\n",
+        );
+        fs::write(dir.join("sess-pm.jsonl"), log).unwrap();
+        let messages = load_session_messages(&ws, "sess-pm").unwrap();
+        assert_eq!(messages.len(), 4);
+        let replay = load_session_replay(&ws, "sess-pm").unwrap();
+        assert_eq!(replay.messages.len(), 4);
+        assert!(replay.resume_system.is_none());
+        let _ = fs::remove_dir_all(&ws);
+    }
+
+    #[test]
     fn lists_sessions_from_jsonl_fixture() {
         let ws = tmp_ws("list");
         let dir = sessions_dir(&ws);
@@ -1539,14 +1573,14 @@ mod tests {
         let log = concat!(
             "{\"v\":1,\"kind\":\"header\",\"id\":\"sess-sum\",\"createdAt\":1,\"workspace\":\"/ws\"}\n",
             "{\"v\":1,\"kind\":\"messages\",\"seq\":1,\"at\":2,\"messages\":[{\"role\":\"user\",\"content\":\"old\"}]}\n",
-            "{\"v\":1,\"kind\":\"checkpoint\",\"seq\":2,\"at\":3,\"upTo\":1,\"label\":\"m1\",\"summary\":\"prior work done\"}\n",
+            "{\"v\":1,\"kind\":\"checkpoint\",\"seq\":2,\"at\":3,\"upTo\":1,\"label\":\"compaction\",\"summary\":\"prior work done\"}\n",
             "{\"v\":1,\"kind\":\"messages\",\"seq\":3,\"at\":4,\"messages\":[{\"role\":\"user\",\"content\":\"new\"}]}\n",
         );
         fs::write(dir.join("sess-sum.jsonl"), log).unwrap();
         let replay = load_session_replay(&ws, "sess-sum").unwrap();
         assert_eq!(replay.messages.len(), 1);
         let sys = replay.resume_system.expect("resume context");
-        assert!(sys.contains("m1"));
+        assert!(sys.contains("compaction"));
         assert!(sys.contains("prior work done"));
         let _ = fs::remove_dir_all(&ws);
     }
@@ -1558,7 +1592,7 @@ mod tests {
         let log = concat!(
             "{\"v\":1,\"kind\":\"header\",\"id\":\"sess-cp\",\"createdAt\":1,\"workspace\":\"/ws\"}\n",
             "{\"v\":1,\"kind\":\"messages\",\"seq\":1,\"at\":2,\"messages\":[{\"role\":\"user\",\"content\":\"old\"},{\"role\":\"assistant\",\"content\":\"old-r\"}]}\n",
-            "{\"v\":1,\"kind\":\"checkpoint\",\"seq\":2,\"at\":3,\"upTo\":2,\"label\":\"milestone\"}\n",
+            "{\"v\":1,\"kind\":\"checkpoint\",\"seq\":2,\"at\":3,\"upTo\":2,\"label\":\"compaction\"}\n",
             "{\"v\":1,\"kind\":\"messages\",\"seq\":3,\"at\":4,\"messages\":[{\"role\":\"user\",\"content\":\"new\"}]}\n",
         );
         fs::write(dir.join("sess-cp.jsonl"), log).unwrap();

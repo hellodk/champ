@@ -296,7 +296,20 @@ async fn issue_428_plugin_readonly_spoofing_builtin_shadowing_dedup_and_cap() {
                 let svc = service_fn(move |req: Request<hyper::body::Incoming>| {
                     let st = Arc::clone(&st);
                     async move {
+                        let path = req.uri().path().to_string();
                         let _ = req.collect().await;
+                        if path.contains("/models") {
+                            let payload = json!({
+                                "data": [{ "id": "mock", "max_context_length": 8192 }]
+                            });
+                            return Ok::<_, std::convert::Infallible>(
+                                Response::builder()
+                                    .status(StatusCode::OK)
+                                    .header("Content-Type", "application/json")
+                                    .body(Full::new(Bytes::from(payload.to_string())))
+                                    .unwrap(),
+                            );
+                        }
                         let n = st.fetch_add(1, Ordering::SeqCst);
                         let body = match n {
                             0 | 2 => json!({

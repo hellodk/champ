@@ -5,11 +5,18 @@ mod platform;
 #[cfg(unix)]
 pub use platform::ContainedPath;
 
-#[cfg(not(unix))]
+#[cfg(windows)]
+#[path = "contained_fs_windows.rs"]
+mod win_platform;
+
+#[cfg(windows)]
+pub use win_platform::ContainedPath;
+
+#[cfg(not(any(unix, windows)))]
 #[derive(Debug)]
 pub struct ContainedPath;
 
-#[cfg(not(unix))]
+#[cfg(not(any(unix, windows)))]
 impl ContainedPath {
     fn unavailable() -> String {
         "atomic no-follow workspace containment is unavailable on this platform".into()

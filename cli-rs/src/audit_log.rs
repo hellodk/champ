@@ -135,11 +135,6 @@ pub fn record_tool_with_duration(
     let path = canonical_audit_path(workspace);
     let at = chrono_lite_iso();
     let scrubbed = detail.map(crate::security::scrub_secrets_in_text);
-    // Verify the existing chain before anchoring on its tail; never chain onto corrupt data.
-    if let Err(reason) = verify_hash_chain_path(&path) {
-        eprintln!("champ: audit chain repair required ({reason}); refusing append");
-        return;
-    }
     let prev_hash = match last_audit_hash(&path) {
         Ok(h) => h,
         Err(reason) => {
@@ -349,15 +344,6 @@ pub fn verify_hash_chain_from_str(text: &str) -> Result<usize, &'static str> {
         return Err("append-only JSONL (contains legacy unchained entries)");
     }
     Ok(n)
-}
-
-/// Verify SHA-256 hash chain directly from a path (caller holds the exclusive file lock).
-fn verify_hash_chain_path(path: &Path) -> Result<usize, &'static str> {
-    if !path.exists() {
-        return Ok(0);
-    }
-    let text = std::fs::read_to_string(path).map_err(|_| "repair required: cannot read audit log")?;
-    verify_hash_chain_from_str(&text)
 }
 
 /// Verify SHA-256 hash chain across `.champ/audit.jsonl`.

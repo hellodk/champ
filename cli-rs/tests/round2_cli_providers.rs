@@ -252,7 +252,7 @@ fn issue_440_load_session_messages_preserves_tool_call_boundaries() {
         "{\"role\":\"tool\",\"toolCallId\":\"c2\",\"content\":\"body2\"},",
         "{\"role\":\"assistant\",\"content\":\"done\"}",
         "]}\n",
-        "{\"v\":1,\"kind\":\"checkpoint\",\"seq\":2,\"at\":3,\"upTo\":2,\"label\":\"mid\"}\n"
+        "{\"v\":1,\"kind\":\"checkpoint\",\"seq\":2,\"at\":3,\"upTo\":2,\"label\":\"compaction\"}\n"
     );
     fs::write(dir.join("s-bound.jsonl"), log).unwrap();
 
@@ -343,6 +343,7 @@ fn issue_432_and_440_session_reset_and_multiturn_binary_checkpoint_rewind() {
         "s1",
         &mut turn_cp_id,
         &["a.txt".into(), "bin.dat".into()],
+        1,
     )
     .unwrap();
     assert!(turn_cp_id.is_some());
@@ -357,6 +358,7 @@ fn issue_432_and_440_session_reset_and_multiturn_binary_checkpoint_rewind() {
         "s1",
         &mut turn_cp_id,
         &["a.txt".into(), "b.txt".into(), "new.txt".into()],
+        2,
     )
     .unwrap();
     fs::write(ws.join("a.txt"), "mut-a-2").unwrap();
@@ -420,7 +422,7 @@ fn issue_432_multiturn_rewind_preserves_prior_turns() {
 
     // Turn 2 snapshot before mutating for turn 2
     let mut cp2: Option<String> = None;
-    ensure_turn_file_checkpoint(&ws, "s3", &mut cp2, &["f.txt".into()]).unwrap();
+    ensure_turn_file_checkpoint(&ws, "s3", &mut cp2, &["f.txt".into()], 1).unwrap();
     fs::write(ws.join("f.txt"), "turn2").unwrap();
 
     // Turn 3 user+assistant + turn 3 snapshot before mutating for turn 3
@@ -430,7 +432,7 @@ fn issue_432_multiturn_rewind_preserves_prior_turns() {
         .push(json!({ "role": "assistant", "content": "a3" }));
     champ_cli_rs::session_log::append_agent_turn(&ws, Some("s3"), "llama3.2", "u3", "a3").unwrap();
     let mut cp3: Option<String> = None;
-    ensure_turn_file_checkpoint(&ws, "s3", &mut cp3, &["f.txt".into()]).unwrap();
+    ensure_turn_file_checkpoint(&ws, "s3", &mut cp3, &["f.txt".into()], 2).unwrap();
     fs::write(ws.join("f.txt"), "turn3").unwrap();
 
     // First rewind pops turn 3 and leaves turn 1 + turn 2 intact (system + 4 msgs)
@@ -1007,17 +1009,18 @@ fn issue_440_and_448_cli_flag_scoping_and_endpoint_validation() {
     // Protected checkpoint paths & ./ normalization deduplication
     fs::write(ws.join("norm.txt"), "v1").unwrap();
     let mut cp_id: Option<String> = None;
-    ensure_turn_file_checkpoint(&ws, "s-norm", &mut cp_id, &["norm.txt".into()]).unwrap();
-    ensure_turn_file_checkpoint(&ws, "s-norm", &mut cp_id, &["./norm.txt".into()]).unwrap();
+    ensure_turn_file_checkpoint(&ws, "s-norm", &mut cp_id, &["norm.txt".into()], 1).unwrap();
+    ensure_turn_file_checkpoint(&ws, "s-norm", &mut cp_id, &["./norm.txt".into()], 1).unwrap();
     let cps = champ_cli_rs::session_log::load_file_checkpoints(&ws, "s-norm").unwrap();
     assert_eq!(cps.len(), 1);
     assert_eq!(cps[0].entries.len(), 1);
     assert!(
-        ensure_turn_file_checkpoint(&ws, "s-norm", &mut cp_id, &[".champ/policy.json".into()])
+        ensure_turn_file_checkpoint(&ws, "s-norm", &mut cp_id, &[".champ/policy.json".into()], 1)
             .is_err()
     );
     assert!(
-        ensure_turn_file_checkpoint(&ws, "s-norm", &mut cp_id, &[".git/config".into()]).is_err()
+        ensure_turn_file_checkpoint(&ws, "s-norm", &mut cp_id, &[".git/config".into()], 1)
+            .is_err()
     );
 
     // index --embedding-provider unknown_ep exits 2

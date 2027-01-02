@@ -112,6 +112,32 @@ pub fn tool_output_budget_for_context(context_window: Option<usize>) -> usize {
     floor + ((w - 16_000) * (MAX_TOOL_OUTPUT_BUDGET_CHARS - floor)) / (128_000 - 16_000)
 }
 
+/// Cap tool output chars by context window and estimated transcript size so late-turn
+/// reads still fit without blowing past the model limit.
+pub fn tool_output_budget_for_turn(
+    context_window: Option<usize>,
+    estimated_messages_tokens: usize,
+    chars_per_token: f64,
+) -> usize {
+    let cap = tool_output_budget_for_context(context_window);
+    let Some(w) = context_window else {
+        return cap;
+    };
+    let cpt = if chars_per_token.is_finite() && chars_per_token > 0.0 {
+        chars_per_token
+    } else {
+        4.0
+    };
+    let window_chars = ((w as f64) * cpt).ceil() as usize;
+    let used_chars = ((estimated_messages_tokens as f64) * cpt).ceil() as usize;
+    let reserve_completion_chars = (w / 4).max(2_048);
+    let remaining = window_chars
+        .saturating_sub(used_chars)
+        .saturating_sub(reserve_completion_chars);
+    let floor = DEFAULT_TOOL_OUTPUT_BUDGET_CHARS.max(2_000);
+    cap.min(remaining.max(floor))
+}
+
 pub fn budget_tool_output_with_spill(
     workspace: Option<&Path>,
     call_id: &str,
@@ -176,7 +202,8 @@ pub fn budget_tool_output_with_spill(
         };
         let spill_rel = format!(".champ/tool-outputs/{file_name}");
         let spill_abs = ws.join(&spill_rel);
-        if crate::security::write_atomic_secure_bytes_under(ws, &spill_abs, output.as_bytes(), true)
+        let spill_body = crate::security::scrub_secrets_unbounded(output);
+        if crate::security::write_atomic_secure_bytes_under(ws, &spill_abs, spill_body.as_bytes(), true)
             .is_ok()
         {
             return format!(
@@ -2115,10 +2142,23 @@ fn exec_read_files(ctx: &ToolExecContext<'_>, args: &Value) -> Result<String, St
                         scope.spawn(move || (slot_idx, read_single_file_raw(ws, rel, per_file_cap)))
                     })
                     .collect();
-                handles
-                    .into_iter()
-                    .map(|h| h.join().expect("read_files worker thread panicked"))
-                    .collect()
+                let mut chunk_results = Vec::with_capacity(handles.len());
+                for h in handles {
+                    match h.join() {
+                        Ok(v) => chunk_results.push(v),
+                        Err(_) => {
+                            chunk_results.clear();
+                            chunk_results.push((
+                                usize::MAX,
+                                ReadFileAttempt::ReadError(
+                                    "read_files worker thread panicked".into(),
+                                ),
+                            ));
+                            break;
+                        }
+                    }
+                }
+                chunk_results
             });
             for (slot_idx, attempt) in chunk_results {
                 if let PreparedReadSlot::Ready(_, ref mut slot) = slots[slot_idx] {
@@ -4031,6 +4071,12 @@ mod tests {
         assert_eq!(tool_output_budget_for_context(Some(200_000)), 48_000);
         let mid = tool_output_budget_for_context(Some(72_000));
         assert!(mid > 8_000 && mid < 48_000);
+
+        let fresh = tool_output_budget_for_turn(Some(128_000), 1_000, 4.0);
+        assert_eq!(fresh, 48_000);
+        let tight = tool_output_budget_for_turn(Some(32_000), 28_000, 4.0);
+        assert!(tight < 48_000);
+        assert!(tight >= DEFAULT_TOOL_OUTPUT_BUDGET_CHARS.max(2_000));
 
         let ws = std::env::temp_dir().join(format!("champ-tools-ext-{}", std::process::id()));
         let _ = fs::remove_dir_all(&ws);

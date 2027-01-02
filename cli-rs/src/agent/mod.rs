@@ -435,6 +435,8 @@ pub struct AgentRuntimeContext {
     pub run_budget: Option<budget::RunBudget>,
     pub last_stop_reason: Option<budget::StopReason>,
     pub last_budget_usage: Option<budget::BudgetUsage>,
+    /// When set, permission mode cannot be changed (RPC, REPL, or TUI).
+    pub mode_lock_reason: Option<String>,
     pub pending_child_budget_usages: Vec<budget::BudgetUsage>,
 }
 
@@ -452,7 +454,13 @@ impl AgentRuntimeContext {
         read_only: bool,
         auto_approve: bool,
     ) -> Self {
-        if endpoint.kind == llm::ProviderKind::Ollama {
+        if matches!(
+            endpoint.kind,
+            llm::ProviderKind::Ollama
+                | llm::ProviderKind::Vllm
+                | llm::ProviderKind::LlamaCpp
+                | llm::ProviderKind::OpenAiCompatible
+        ) {
             if let Some(probed_ctx) = providers::probe_effective_context_window(&endpoint).await {
                 endpoint.capabilities.context_window = probed_ctx;
             }
@@ -528,6 +536,7 @@ impl AgentRuntimeContext {
             run_budget: None,
             last_stop_reason: None,
             last_budget_usage: None,
+            mode_lock_reason: None,
             pending_child_budget_usages: Vec::new(),
         }
     }
@@ -563,24 +572,31 @@ impl AgentRuntimeContext {
             .session_id
             .clone()
             .ok_or_else(|| "no active session id to rewind".to_string())?;
-        let restored = restore_and_consume_file_checkpoint(&self.workspace, &sid, cp_id)?;
+        let (restored, keep_turns) =
+            restore_and_consume_file_checkpoint(&self.workspace, &sid, cp_id)?;
         let remaining =
             crate::session_log::load_file_checkpoints(&self.workspace, &sid).unwrap_or_default();
         self.last_file_checkpoint_id = remaining.last().map(|r| r.id.clone());
         self.pending_edits.clear();
         self.files_read.clear();
-        // Roll back the most recent user+assistant+tool turn in memory cleanly.
-        if let Some(last_user) = self
+        if keep_turns > 0 {
+            truncate_messages_to_user_turns(&mut self.messages, keep_turns);
+            crate::session_log::truncate_session_to_turn_count(&self.workspace, &sid, keep_turns)?;
+        } else if let Some(last_user) = self
             .messages
             .iter()
             .rposition(|m| m.get("role").and_then(|v| v.as_str()) == Some("user"))
         {
-            let keep_turns = self.messages[..last_user]
+            let legacy_keep = self.messages[..last_user]
                 .iter()
                 .filter(|m| m.get("role").and_then(|v| v.as_str()) == Some("user"))
                 .count();
             self.messages.truncate(last_user);
-            crate::session_log::truncate_session_to_turn_count(&self.workspace, &sid, keep_turns)?;
+            crate::session_log::truncate_session_to_turn_count(
+                &self.workspace,
+                &sid,
+                legacy_keep,
+            )?;
         }
         Ok(restored)
     }
@@ -762,6 +778,12 @@ impl AgentRuntimeContext {
     }
 
     pub fn set_permission_profile(&mut self, profile: &str) -> Result<(), String> {
+        if let Some(reason) = self.mode_lock_reason.as_deref() {
+            return Err(format!(
+                "permission profile locked by {reason} (current: {})",
+                self.permission_profile.as_str()
+            ));
+        }
         match profile {
             "read-only" => {
                 self.read_only = true;
@@ -809,6 +831,7 @@ impl AgentRuntimeContext {
         &mut self,
         tools: &[Value],
         force: bool,
+        abort: Option<&std::sync::atomic::AtomicBool>,
     ) -> compaction::CompactionReport {
         let cpt = self.token_calibration.chars_per_token;
         let tools_tokens = compaction::estimate_tools_tokens(tools, cpt);
@@ -864,7 +887,7 @@ impl AgentRuntimeContext {
             force,
             self.proactive_compact_ratio,
             cpt,
-            None,
+            abort,
         )
         .await;
         if reclaimed > 0 {
@@ -1827,7 +1850,9 @@ pub async fn run_loop_with_ctx(
         ctx.last_budget_usage = Some(budget_tracker.usage());
 
         advance_turn_phase(&mut turn_sm, turn_state::TurnPhase::CompactingContext)?;
-        let _compact_report = ctx.compact_with_tools(&tools, false).await;
+        let _compact_report = ctx
+            .compact_with_tools(&tools, false, hooks.abort.as_deref())
+            .await;
         const MAX_CONTEXT_OVERFLOW_RETRIES: u8 = 2;
         let mut overflow_attempt: u8 = 0;
         let mut resp = loop {
@@ -1928,7 +1953,9 @@ pub async fn run_loop_with_ctx(
                                 .observe(&ctx.messages, prompt_toks as u64);
                         }
                         advance_turn_phase(&mut turn_sm, turn_state::TurnPhase::CompactingContext)?;
-                        let report = ctx.compact_with_tools(&tools, true).await;
+                        let report = ctx
+                            .compact_with_tools(&tools, true, hooks.abort.as_deref())
+                            .await;
                         let reduced = report.tokens_after < report.tokens_before;
                         if reduced {
                             overflow_attempt += 1;
@@ -1973,10 +2000,10 @@ pub async fn run_loop_with_ctx(
         resp.content = strip_thinking_tags(&resp.content);
 
         if let Some(ref u) = resp.usage {
-            let eff_prompt = u.effective_prompt_tokens(ctx.endpoint.kind);
-            ctx.token_calibration.observe(&ctx.messages, eff_prompt);
+            let prompt_eff = u.effective_prompt_tokens(ctx.endpoint.kind);
+            ctx.token_calibration.observe(&ctx.messages, prompt_eff);
             ctx.last_usage = Some(u.clone());
-            ctx.cumulative_usage.prompt_tokens += u.prompt_tokens;
+            ctx.cumulative_usage.prompt_tokens += prompt_eff;
             ctx.cumulative_usage.completion_tokens += u.completion_tokens;
             ctx.cumulative_usage.total_tokens += u.total_tokens;
             ctx.cumulative_usage.cache_read_tokens += u.cache_read_tokens;
@@ -2337,15 +2364,27 @@ pub async fn run_loop_with_ctx(
             }
             if !mutpaths.is_empty() || (has_any_mutating_tool && turn_file_cp_id.is_none()) {
                 let was_none = turn_file_cp_id.is_none();
+                let user_turn_index = ctx
+                    .messages
+                    .iter()
+                    .filter(|m| m.get("role").and_then(|v| v.as_str()) == Some("user"))
+                    .count()
+                    .max(1);
                 let cp_id_opt = if !mutpaths.is_empty() {
                     ensure_turn_file_checkpoint(
                         &ctx.workspace,
                         sid,
                         &mut turn_file_cp_id,
                         &mutpaths,
+                        user_turn_index,
                     )?
                 } else {
-                    ensure_turn_git_shadow_checkpoint(&ctx.workspace, sid, &mut turn_file_cp_id)?
+                    ensure_turn_git_shadow_checkpoint(
+                        &ctx.workspace,
+                        sid,
+                        &mut turn_file_cp_id,
+                        user_turn_index,
+                    )?
                 };
                 if let Some(cp_id) = cp_id_opt {
                     if was_none {
@@ -2383,8 +2422,6 @@ pub async fn run_loop_with_ctx(
         for child_usage in ctx.pending_child_budget_usages.drain(..) {
             budget_tracker.merge_child_usage(&child_usage);
         }
-        let out_budget =
-            tools::tool_output_budget_for_context(Some(ctx.endpoint.capabilities.context_window));
 
         let mut loop_trigger: Option<loop_guard::LoopGuardTrigger> = None;
         for ((id, name, arg_res), (ok, content)) in parsed_calls.iter().zip(results) {
@@ -2392,13 +2429,15 @@ pub async fn run_loop_with_ctx(
                 dedup.mark_if_new(id);
                 budget_tracker.record_tool_call();
             }
-            let screened = crate::security::screen_untrusted_tool_output(&content);
-            let budgeted = tools::budget_tool_output_with_spill(
-                Some(&ctx.workspace),
-                id,
-                &screened,
-                out_budget,
-            );
+            let mut budgeted = content.clone();
+            if ok {
+                if let Some(nudge) = read_only_explore_cap_nudge(ctx, name) {
+                    if !budgeted.ends_with('\n') && !budgeted.is_empty() {
+                        budgeted.push('\n');
+                    }
+                    budgeted.push_str(&nudge);
+                }
+            }
             if let Some(sink) = jsonl.as_ref() {
                 if ok {
                     let _ = sink.tool_completed(id, name, &budgeted);
@@ -2742,6 +2781,7 @@ pub fn ensure_turn_file_checkpoint(
     session_id: &str,
     current_cp_id: &mut Option<String>,
     rel_paths: &[String],
+    user_turn_index: usize,
 ) -> Result<Option<String>, String> {
     let mut unique: Vec<String> = Vec::new();
     for p in rel_paths {
@@ -2794,6 +2834,7 @@ pub fn ensure_turn_file_checkpoint(
                 id: new_id.clone(),
                 created_at: now_ms_i64(),
                 entries,
+                user_turn_index,
                 git_shadow_tree: crate::session_log::create_git_shadow_snapshot(workspace),
             });
             *current_cp_id = Some(new_id.clone());
@@ -2811,6 +2852,7 @@ pub fn ensure_turn_file_checkpoint(
             id: new_id.clone(),
             created_at: now_ms_i64(),
             entries,
+            user_turn_index,
             git_shadow_tree: crate::session_log::create_git_shadow_snapshot(workspace),
         });
         *current_cp_id = Some(new_id.clone());
@@ -2824,12 +2866,112 @@ pub fn ensure_turn_file_checkpoint(
     Ok(Some(cp_id))
 }
 
+fn truncate_messages_to_user_turns(messages: &mut Vec<Value>, keep_turns: usize) {
+    if keep_turns == 0 {
+        messages.retain(|m| m.get("role").and_then(|r| r.as_str()) == Some("system"));
+        return;
+    }
+    let mut user_count = 0usize;
+    let mut end = messages.len();
+    for (i, m) in messages.iter().enumerate() {
+        if m.get("role").and_then(|r| r.as_str()) == Some("user") {
+            user_count += 1;
+            if user_count > keep_turns {
+                end = i;
+                break;
+            }
+        }
+    }
+    messages.truncate(end);
+}
+
+fn restore_checkpoint_entries(
+    workspace: &Path,
+    session_id: &str,
+    record: &crate::session_log::FileCheckpointRecord,
+    ws_canon: &Path,
+    state_root: &Path,
+) -> Result<Vec<String>, String> {
+    let mut restored = Vec::new();
+    for entry in &record.entries {
+        let norm_entry = normalize_checkpoint_rel_path(workspace, &entry.path)?;
+        let abs = tools::resolve_in_workspace_for_write(workspace, &norm_entry)?;
+        if entry.existed {
+            if let Some(content) = &entry.before_content {
+                crate::security::write_atomic_secure_bytes_under(
+                    ws_canon,
+                    &abs,
+                    content.as_bytes(),
+                    false,
+                )?;
+                restored.push(norm_entry);
+            } else if let Some(b64) = &entry.before_content_b64 {
+                let decoded = session_log_decode_b64(b64)?;
+                crate::security::write_atomic_secure_bytes_under(ws_canon, &abs, &decoded, false)?;
+                restored.push(norm_entry);
+            } else {
+                let (blobs_dir, blob_path) =
+                    binary_blob_path(workspace, session_id, &record.id, &norm_entry)?;
+                if !blob_path.exists() {
+                    return Err(format!("missing binary checkpoint blob for {}", entry.path));
+                }
+                if std::fs::symlink_metadata(&blob_path)
+                    .map(|m| m.file_type().is_symlink())
+                    .unwrap_or(false)
+                {
+                    return Err(format!(
+                        "refusing to read symlinked checkpoint blob: {}",
+                        blob_path.display()
+                    ));
+                }
+                let blobs_canon = blobs_dir.canonicalize().map_err(|e| e.to_string())?;
+                let blob_canon = blob_path.canonicalize().map_err(|e| e.to_string())?;
+                if !blobs_canon.starts_with(state_root) || !blob_canon.starts_with(&blobs_canon) {
+                    return Err("checkpoint blob escapes blob directory".into());
+                }
+                let bytes = std::fs::read(&blob_canon).map_err(|e| e.to_string())?;
+                crate::security::write_atomic_secure_bytes_under(ws_canon, &abs, &bytes, false)?;
+                restored.push(norm_entry);
+            }
+        } else if abs.exists() {
+            std::fs::remove_file(&abs).map_err(|e| e.to_string())?;
+            restored.push(norm_entry);
+        }
+    }
+    Ok(restored)
+}
+
+fn session_log_decode_b64(input: &str) -> Result<Vec<u8>, String> {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = Vec::new();
+    let mut buf = 0u32;
+    let mut bits = 0u32;
+    for c in input.chars().filter(|c| !c.is_ascii_whitespace()) {
+        if c == '=' {
+            break;
+        }
+        let val = TABLE
+            .iter()
+            .position(|&b| b as char == c)
+            .ok_or_else(|| "invalid base64".to_string())? as u32;
+        buf = (buf << 6) | val;
+        bits += 6;
+        if bits >= 8 {
+            bits -= 8;
+            out.push((buf >> bits) as u8);
+            buf &= (1 << bits) - 1;
+        }
+    }
+    Ok(out)
+}
+
 /// Capture a git-shadow tree checkpoint before shell/MCP/plugin mutations (when in a Git repo)
 /// so `/rewind` can undo non-file-tool workspace side effects too.
 fn ensure_turn_git_shadow_checkpoint(
     workspace: &Path,
     session_id: &str,
     current_cp_id: &mut Option<String>,
+    user_turn_index: usize,
 ) -> Result<Option<String>, String> {
     if current_cp_id.is_some() {
         return Ok(current_cp_id.clone());
@@ -2843,6 +2985,7 @@ fn ensure_turn_git_shadow_checkpoint(
         id: new_id.clone(),
         created_at: now_ms_i64(),
         entries: Vec::new(),
+        user_turn_index,
         git_shadow_tree: Some(tree_sha),
     });
     let state_root = crate::session_log::checkpoint_state_root(workspace)?;
@@ -2857,7 +3000,7 @@ fn restore_and_consume_file_checkpoint(
     workspace: &Path,
     session_id: &str,
     cp_id: Option<&str>,
-) -> Result<Vec<String>, String> {
+) -> Result<(Vec<String>, usize), String> {
     if let Some(id) = cp_id {
         if !is_valid_checkpoint_id(id) {
             return Err(format!("invalid checkpoint id: {id}"));
@@ -2880,55 +3023,19 @@ fn restore_and_consume_file_checkpoint(
         .canonicalize()
         .map_err(|e| format!("workspace error: {e}"))?;
     let state_root = crate::session_log::checkpoint_state_root(workspace)?;
-    let target = records[idx].clone();
+    let keep_turns = records[idx].user_turn_index;
     let mut restored = Vec::new();
-    if let Some(ref tree_sha) = target.git_shadow_tree {
+    if let Some(ref tree_sha) = records[idx].git_shadow_tree {
         restored = crate::session_log::restore_git_shadow_snapshot(workspace, tree_sha)?;
     } else {
-        for entry in &target.entries {
-            let norm_entry = normalize_checkpoint_rel_path(workspace, &entry.path)?;
-            let abs = tools::resolve_in_workspace_for_write(workspace, &norm_entry)?;
-            if entry.existed {
-                if let Some(content) = &entry.before_content {
-                    crate::security::write_atomic_secure_bytes_under(
-                        &ws_canon,
-                        &abs,
-                        content.as_bytes(),
-                        false,
-                    )?;
-                    restored.push(norm_entry);
-                } else {
-                    let (blobs_dir, blob_path) =
-                        binary_blob_path(workspace, session_id, &target.id, &norm_entry)?;
-                    if !blob_path.exists() {
-                        return Err(format!("missing binary checkpoint blob for {}", entry.path));
-                    }
-                    if std::fs::symlink_metadata(&blob_path)
-                        .map(|m| m.file_type().is_symlink())
-                        .unwrap_or(false)
-                    {
-                        return Err(format!(
-                            "refusing to read symlinked checkpoint blob: {}",
-                            blob_path.display()
-                        ));
-                    }
-                    let blobs_canon = blobs_dir.canonicalize().map_err(|e| e.to_string())?;
-                    let blob_canon = blob_path.canonicalize().map_err(|e| e.to_string())?;
-                    if !blobs_canon.starts_with(&state_root)
-                        || !blob_canon.starts_with(&blobs_canon)
-                    {
-                        return Err("checkpoint blob escapes blob directory".into());
-                    }
-                    let bytes = std::fs::read(&blob_canon).map_err(|e| e.to_string())?;
-                    crate::security::write_atomic_secure_bytes_under(
-                        &ws_canon, &abs, &bytes, false,
-                    )?;
-                    restored.push(norm_entry);
-                }
-            } else if abs.exists() {
-                std::fs::remove_file(&abs).map_err(|e| e.to_string())?;
-                restored.push(norm_entry);
-            }
+        for rec in records[idx..].iter().rev() {
+            restored.extend(restore_checkpoint_entries(
+                workspace,
+                session_id,
+                rec,
+                &ws_canon,
+                &state_root,
+            )?);
         }
     }
 
@@ -2953,7 +3060,7 @@ fn restore_and_consume_file_checkpoint(
     let path = checkpoint_store_path(workspace, session_id)?;
     let json = serde_json::to_string_pretty(&records).map_err(|e| e.to_string())?;
     crate::security::write_atomic_secure_bytes_under(&state_root, &path, json.as_bytes(), true)?;
-    Ok(restored)
+    Ok((restored, keep_turns))
 }
 
 async fn commit_agent_changes(
@@ -3166,8 +3273,7 @@ async fn execute_tool_batch(
     let mut out: Vec<Option<(bool, String)>> = vec![None; calls.len()];
     let mut aborted = false;
     let mut i = 0usize;
-    let out_budget =
-        tools::tool_output_budget_for_context(Some(ctx.endpoint.capabilities.context_window));
+    let out_budget = tool_output_budget_for_messages(ctx);
 
     // Execute contiguous parallel-safe runs in bounded chunks while preserving causal
     // ordering across any sequential/mutating calls. Both parallel and serial paths
@@ -3606,6 +3712,31 @@ fn record_file_read(ctx: &mut AgentRuntimeContext, args: &Value) {
             }
         }
     }
+}
+
+const READ_ONLY_EXPLORE_FILE_SOFT_CAP: usize = 8;
+
+fn tool_output_budget_for_messages(ctx: &AgentRuntimeContext) -> usize {
+    let cpt = ctx.token_calibration.chars_per_token;
+    let msg_tokens = compaction::estimate_messages_tokens_calibrated(&ctx.messages, cpt);
+    tools::tool_output_budget_for_turn(
+        Some(ctx.endpoint.capabilities.context_window),
+        msg_tokens,
+        cpt,
+    )
+}
+
+fn read_only_explore_cap_nudge(ctx: &AgentRuntimeContext, tool_name: &str) -> Option<String> {
+    if !ctx.read_only || !matches!(tool_name, "read_file" | "read_files") {
+        return None;
+    }
+    if ctx.files_read.len() < READ_ONLY_EXPLORE_FILE_SOFT_CAP {
+        return None;
+    }
+    Some(format!(
+        "\n[agent] Read-only exploration: you have opened {} distinct file(s). Stop calling read_file/read_files and deliver findings with file:line references, or use grep_search/codebase_search for gaps.\n",
+        ctx.files_read.len()
+    ))
 }
 
 /// Hard read-before-edit and stale-file guard for mutating file tools.
@@ -4395,19 +4526,39 @@ mod tests {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let handle = tokio::spawn(async move {
-            for body in responses {
+            let replies = std::sync::Arc::new(std::sync::Mutex::new(
+                std::collections::VecDeque::from(responses),
+            ));
+            loop {
                 let Ok((stream, _)) = listener.accept().await else {
                     break;
                 };
                 let io = TokioIo::new(stream);
-                let body_cell = std::sync::Arc::new(std::sync::Mutex::new(Some(body)));
+                let replies_svc = std::sync::Arc::clone(&replies);
                 let svc = service_fn(move |req: Request<hyper::body::Incoming>| {
-                    let body_cell = std::sync::Arc::clone(&body_cell);
+                    let replies = std::sync::Arc::clone(&replies_svc);
                     async move {
+                        let path = req.uri().path().to_string();
                         // Drain the full request body before replying so Windows sockets
                         // do not send TCP RST on close with unread kernel buffer data.
                         let _ = req.collect().await;
-                        let payload = body_cell.lock().unwrap().take().unwrap_or_default();
+                        if path.contains("/models") {
+                            let payload =
+                                r#"{"data":[{"id":"mock-model","max_model_len":16384}]}"#;
+                            return Ok::<_, std::convert::Infallible>(
+                                Response::builder()
+                                    .status(StatusCode::OK)
+                                    .header("Content-Type", "application/json")
+                                    .header("Connection", "close")
+                                    .body(Full::new(Bytes::from(payload)))
+                                    .unwrap(),
+                            );
+                        }
+                        let payload = replies
+                            .lock()
+                            .unwrap()
+                            .pop_front()
+                            .unwrap_or_default();
                         Ok::<_, std::convert::Infallible>(
                             Response::builder()
                                 .status(StatusCode::OK)
@@ -4422,6 +4573,9 @@ mod tests {
                     .keep_alive(false)
                     .serve_connection(io, svc)
                     .await;
+                if replies.lock().unwrap().is_empty() {
+                    break;
+                }
             }
         });
         (format!("http://{addr}/v1"), handle)
@@ -4488,9 +4642,15 @@ mod tests {
 
         let mut cp_id = None;
         let cp_id =
-            ensure_turn_file_checkpoint(&mount, "s-agent-sshfs", &mut cp_id, &["img.bin".into()])
-                .unwrap()
-                .unwrap();
+            ensure_turn_file_checkpoint(
+                &mount,
+                "s-agent-sshfs",
+                &mut cp_id,
+                &["img.bin".into()],
+                1,
+            )
+            .unwrap()
+            .unwrap();
         let state_checkpoints = home.join(".champ/remote-state/remote-agent/.champ/checkpoints");
         let manifest = state_checkpoints.join("s-agent-sshfs.json");
         assert!(
@@ -4515,10 +4675,9 @@ mod tests {
         );
 
         std::fs::write(mount.join("img.bin"), b"changed").unwrap();
-        assert_eq!(
-            restore_and_consume_file_checkpoint(&mount, "s-agent-sshfs", Some(&cp_id)).unwrap(),
-            vec!["img.bin"]
-        );
+        let (restored, _) =
+            restore_and_consume_file_checkpoint(&mount, "s-agent-sshfs", Some(&cp_id)).unwrap();
+        assert_eq!(restored, vec!["img.bin".to_string()]);
         assert_eq!(std::fs::read(mount.join("img.bin")).unwrap(), original);
         drop(_home_guard);
         let _ = std::fs::remove_dir_all(&home);
@@ -5095,7 +5254,7 @@ while True:
         let legacy_log = concat!(
             "{\"v\":1,\"kind\":\"header\",\"id\":\"sess-legacy\",\"createdAt\":1,\"workspace\":\"/ws\"}\n",
             "{\"v\":1,\"kind\":\"messages\",\"seq\":1,\"at\":2,\"messages\":[{\"role\":\"user\",\"content\":\"old\"}]}\n",
-            "{\"v\":1,\"kind\":\"checkpoint\",\"seq\":2,\"at\":3,\"upTo\":1,\"label\":\"m1\",\"summary\":\"prior work done\"}\n",
+            "{\"v\":1,\"kind\":\"checkpoint\",\"seq\":2,\"at\":3,\"upTo\":1,\"label\":\"compaction\",\"summary\":\"prior work done\"}\n",
             "{\"v\":1,\"kind\":\"messages\",\"seq\":3,\"at\":4,\"messages\":[{\"role\":\"user\",\"content\":\"scan\"},{\"role\":\"system\",\"content\":\"Loop guard triggered\"}]}\n",
         );
         std::fs::write(sess_dir.join("sess-legacy.jsonl"), legacy_log).unwrap();
@@ -5126,7 +5285,8 @@ while True:
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let srv = tokio::spawn(async move {
-            for _ in 0..2 {
+            let mut chat_turns = 0u8;
+            while chat_turns < 2 {
                 let (mut sock, _) = match listener.accept().await {
                     Ok(v) => v,
                     Err(_) => break,
@@ -5135,6 +5295,7 @@ while True:
                 let mut tmp = [0u8; 4096];
                 let mut content_len = 0usize;
                 let mut header_end = None;
+                let mut is_models_probe = false;
                 loop {
                     let n = sock.read(&mut tmp).await.unwrap_or(0);
                     if n == 0 {
@@ -5145,6 +5306,11 @@ while True:
                         if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
                             header_end = Some(pos + 4);
                             let headers = String::from_utf8_lossy(&buf[..pos]);
+                            if headers.starts_with("GET /v1/models")
+                                || headers.starts_with("GET /models")
+                            {
+                                is_models_probe = true;
+                            }
                             for line in headers.lines() {
                                 if let Some((k, v)) = line.split_once(':') {
                                     if k.eq_ignore_ascii_case("content-length") {
@@ -5160,6 +5326,17 @@ while True:
                         }
                     }
                 }
+                if is_models_probe {
+                    let body = r#"{"data":[{"id":"mock-model","max_model_len":16384}]}"#;
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                    continue;
+                }
+                chat_turns += 1;
                 let body_bytes = header_end.map(|he| &buf[he..]).unwrap_or(&[]);
                 let parsed: Value = serde_json::from_slice(body_bytes).unwrap_or(json!({}));
                 let has_misplaced_system = parsed
@@ -5315,100 +5492,67 @@ while True:
 
         let srv = tokio::spawn(async move {
             for reply_sse in replies {
-                let (mut sock, _) = match listener.accept().await {
-                    Ok(v) => v,
-                    Err(_) => break,
-                };
-                let mut buf = Vec::new();
-                let mut tmp = [0u8; 4096];
-                let mut content_len = 0usize;
-                let mut header_end = None;
-                let mut is_models_probe = false;
                 loop {
-                    let n = sock.read(&mut tmp).await.unwrap_or(0);
-                    if n == 0 {
-                        break;
-                    }
-                    buf.extend_from_slice(&tmp[..n]);
-                    if header_end.is_none() {
-                        if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
-                            header_end = Some(pos + 4);
-                            let headers = String::from_utf8_lossy(&buf[..pos]);
-                            if headers.starts_with("GET /v1/models") {
-                                is_models_probe = true;
-                            }
-                            for line in headers.lines() {
-                                if let Some((k, v)) = line.split_once(':') {
-                                    if k.eq_ignore_ascii_case("content-length") {
-                                        content_len = v.trim().parse().unwrap_or(0);
-                                    }
-                                }
-                            }
-                        }
-                    }
-                    if let Some(he) = header_end {
-                        if buf.len() >= he + content_len {
-                            break;
-                        }
-                    }
-                }
-                if is_models_probe {
-                    let body = r#"{"data":[{"id":"mock-model","max_model_len":16384}]}"#;
-                    let resp = format!(
-                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
-                        body.len(),
-                        body
-                    );
-                    let _ = sock.write_all(resp.as_bytes()).await;
-                    let (mut sock2, _) = listener.accept().await.unwrap();
-                    let mut buf2 = Vec::new();
-                    let mut cl2 = 0usize;
-                    let mut he2 = None;
+                    let (mut sock, _) = match listener.accept().await {
+                        Ok(v) => v,
+                        Err(_) => return,
+                    };
+                    let mut buf = Vec::new();
+                    let mut tmp = [0u8; 4096];
+                    let mut content_len = 0usize;
+                    let mut header_end = None;
+                    let mut is_models_probe = false;
                     loop {
-                        let n = sock2.read(&mut tmp).await.unwrap_or(0);
+                        let n = sock.read(&mut tmp).await.unwrap_or(0);
                         if n == 0 {
                             break;
                         }
-                        buf2.extend_from_slice(&tmp[..n]);
-                        if he2.is_none() {
-                            if let Some(pos) = buf2.windows(4).position(|w| w == b"\r\n\r\n") {
-                                he2 = Some(pos + 4);
-                                let headers = String::from_utf8_lossy(&buf2[..pos]);
+                        buf.extend_from_slice(&tmp[..n]);
+                        if header_end.is_none() {
+                            if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                                header_end = Some(pos + 4);
+                                let headers = String::from_utf8_lossy(&buf[..pos]);
+                                if headers.starts_with("GET /v1/models")
+                                    || headers.starts_with("GET /models")
+                                {
+                                    is_models_probe = true;
+                                }
                                 for line in headers.lines() {
                                     if let Some((k, v)) = line.split_once(':') {
                                         if k.eq_ignore_ascii_case("content-length") {
-                                            cl2 = v.trim().parse().unwrap_or(0);
+                                            content_len = v.trim().parse().unwrap_or(0);
                                         }
                                     }
                                 }
                             }
                         }
-                        if let Some(he) = he2 {
-                            if buf2.len() >= he + cl2 {
+                        if let Some(he) = header_end {
+                            if buf.len() >= he + content_len {
                                 break;
                             }
                         }
                     }
+                    if is_models_probe {
+                        let body = r#"{"data":[{"id":"mock-model","max_model_len":16384}]}"#;
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                            body.len(),
+                            body
+                        );
+                        let _ = sock.write_all(resp.as_bytes()).await;
+                        continue;
+                    }
                     let parsed: Value =
-                        serde_json::from_slice(&buf2[he2.unwrap()..]).unwrap_or(json!({}));
+                        serde_json::from_slice(&buf[header_end.unwrap()..]).unwrap_or(json!({}));
                     cap_clone.lock().unwrap().push(parsed);
-                    let resp2 = format!(
+                    let resp = format!(
                         "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
                         reply_sse.len(),
                         reply_sse
                     );
-                    let _ = sock2.write_all(resp2.as_bytes()).await;
-                    continue;
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                    break;
                 }
-                let parsed: Value =
-                    serde_json::from_slice(&buf[header_end.unwrap()..]).unwrap_or(json!({}));
-                cap_clone.lock().unwrap().push(parsed);
-                let resp = format!(
-                    "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
-                    reply_sse.len(),
-                    reply_sse
-                );
-                let _ = sock.write_all(resp.as_bytes()).await;
             }
         });
 
@@ -5723,6 +5867,24 @@ while True:
         let tool_content = trace[1]["content"].as_str().unwrap();
         assert!(!tool_content.contains("sk-1234567890abcdef1234567890"));
         assert!(tool_content.contains("[truncated in session log]"));
+    }
+
+    #[tokio::test]
+    async fn read_only_explore_nudge_after_soft_cap() {
+        let ws = std::env::temp_dir().join(format!("champ-ro-cap-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&ws);
+        std::fs::create_dir_all(&ws).unwrap();
+
+        let mut ctx =
+            AgentRuntimeContext::new(&ws, mock_endpoint("http://127.0.0.1:1".into()), true, true)
+                .await;
+        for i in 0..READ_ONLY_EXPLORE_FILE_SOFT_CAP {
+            ctx.files_read.insert(format!("f{i}.rs"), None);
+        }
+        assert!(read_only_explore_cap_nudge(&ctx, "grep_search").is_none());
+        assert!(read_only_explore_cap_nudge(&ctx, "read_file").is_some());
+        ctx.shutdown().await;
+        let _ = std::fs::remove_dir_all(&ws);
     }
 
     #[tokio::test]

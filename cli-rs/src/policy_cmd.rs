@@ -420,6 +420,18 @@ pub fn pattern_matches(pattern: &str, value: &str) -> bool {
     if pattern == value {
         return true;
     }
+    // `secrets_dir/` is a directory prefix: it must cover the directory itself
+    // and every nested path, including when grep_search uses ripgrep and only
+    // sees file paths such as `secrets_dir/nested.key`.
+    if let Some(dir) = pattern.strip_suffix('/') {
+        if !dir.is_empty()
+            && !dir.contains('*')
+            && !dir.contains('?')
+            && (value == dir || value.starts_with(&format!("{dir}/")))
+        {
+            return true;
+        }
+    }
     if !pattern.contains('*') && !pattern.contains('?') {
         return false;
     }
@@ -996,6 +1008,10 @@ mod tests {
     fn pattern_glob_matches() {
         assert!(pattern_matches("read_*", "read_file"));
         assert!(!pattern_matches("read_*", "write_file"));
+        assert!(pattern_matches("secrets_dir/", "secrets_dir"));
+        assert!(pattern_matches("secrets_dir/", "secrets_dir/"));
+        assert!(pattern_matches("secrets_dir/", "secrets_dir/nested.key"));
+        assert!(!pattern_matches("secrets_dir/", "secrets_dir_other/nested.key"));
     }
 
     #[test]

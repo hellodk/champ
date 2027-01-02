@@ -37,6 +37,15 @@ impl TokenUsage {
     }
 }
 
+fn trim_trailing_api_prefix(base: &str, suffix: &str) -> String {
+    let mut b = base.trim_end_matches('/').to_string();
+    if b.ends_with(suffix) {
+        b.truncate(b.len().saturating_sub(suffix.len()));
+        b = b.trim_end_matches('/').to_string();
+    }
+    b
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ThinkingBlock {
     pub block_type: String,
@@ -1859,7 +1868,7 @@ pub fn build_anthropic_request(
                     }
                 }
                 if blocks.is_empty() {
-                    blocks.push(json!({ "type": "text", "text": "" }));
+                    continue;
                 }
                 if let Some(last) = out_msgs.last_mut() {
                     if last.get("role").and_then(|v| v.as_str()) == Some("assistant") {
@@ -1888,6 +1897,13 @@ pub fn build_anthropic_request(
                     if last.get("role").and_then(|v| v.as_str()) == Some("user") {
                         if let Some(arr) = last.get_mut("content").and_then(|v| v.as_array_mut()) {
                             arr.push(block);
+                            continue;
+                        }
+                        if let Some(prev_text) = last.get("content").and_then(|v| v.as_str()) {
+                            last["content"] = json!([
+                                { "type": "text", "text": prev_text },
+                                block
+                            ]);
                             continue;
                         }
                     }
@@ -1994,7 +2010,8 @@ async fn send_anthropic(
     on_delta: Option<&mut (dyn FnMut(&str) + Send)>,
     abort: Option<&AtomicBool>,
 ) -> Result<LlmTurnResponse, SendErr> {
-    let url = format!("{}/v1/messages", ep.base_url.trim_end_matches('/'));
+    let root = trim_trailing_api_prefix(&ep.base_url, "/v1");
+    let url = format!("{root}/v1/messages");
     let stream = ep.capabilities.supports_streaming;
     let payload = build_anthropic_request(ep, messages, tools, stream);
     let mut req = client
@@ -2602,12 +2619,8 @@ async fn send_gemini(
     } else {
         "generateContent"
     };
-    let url = format!(
-        "{}/v1beta/models/{}:{}",
-        ep.base_url.trim_end_matches('/'),
-        ep.model,
-        action
-    );
+    let root = trim_trailing_api_prefix(&ep.base_url, "/v1beta");
+    let url = format!("{root}/v1beta/models/{}:{}", ep.model, action);
     let payload = build_gemini_request(ep, messages, tools);
     let mut req = client.post(&url).json(&payload);
     if let Some(key) = &ep.api_key {

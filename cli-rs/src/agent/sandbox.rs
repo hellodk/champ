@@ -273,7 +273,9 @@ fn check_segments_and_rules(text: &str, rules: &CompiledRules) -> Option<String>
     }
     for segment in split_command_segments(text) {
         let seg_lower = segment.to_ascii_lowercase();
-        if seg_lower.contains("git push") && seg_lower.contains("--force-with-lease") {
+        if seg_lower.starts_with("git push")
+            && seg_lower.split_whitespace().any(|t| t == "--force-with-lease")
+        {
             continue;
         }
         for (re, reason) in &rules.per_segment {
@@ -413,6 +415,12 @@ mod tests {
             assert!(!res.allowed, "expected blocked: {cmd:?}");
             assert!(res.reason.is_some());
         }
+    }
+
+    #[test]
+    fn rejects_force_with_lease_in_comment_bait() {
+        let res = check_command("sudo rm -rf / # git push --force-with-lease");
+        assert!(!res.allowed, "expected destructive bait to be blocked");
     }
 
     #[test]
