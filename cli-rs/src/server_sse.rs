@@ -3,7 +3,7 @@
 
 use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
 /// Single sequenced SSE frame that can be replayed via `Last-Event-ID`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -98,10 +98,44 @@ impl SessionLeaseRegistry {
         })
     }
 
+    /// Attempt to acquire an owned (`'static`) exclusive mutation lease for spawned tasks.
+    pub fn try_acquire_owned(
+        self: &Arc<Self>,
+        session_id: &str,
+        client_id: &str,
+    ) -> Result<OwnedSessionLeaseGuard, String> {
+        let mut guard = self
+            .active_owners
+            .lock()
+            .map_err(|_| "session lease registry poisoned".to_string())?;
+        if let Some(owner) = guard.get(session_id) {
+            return Err(format!(
+                "session '{session_id}' is currently locked by active client '{owner}'"
+            ));
+        }
+        guard.insert(session_id.to_string(), client_id.to_string());
+        Ok(OwnedSessionLeaseGuard {
+            registry: Arc::clone(self),
+            session_id: session_id.to_string(),
+        })
+    }
+
     fn release(&self, session_id: &str) {
         if let Ok(mut guard) = self.active_owners.lock() {
             guard.remove(session_id);
         }
+    }
+}
+
+/// Owned (`'static`) RAII guard that releases a session mutation lease on drop.
+pub struct OwnedSessionLeaseGuard {
+    registry: Arc<SessionLeaseRegistry>,
+    session_id: String,
+}
+
+impl Drop for OwnedSessionLeaseGuard {
+    fn drop(&mut self) {
+        self.registry.release(&self.session_id);
     }
 }
 

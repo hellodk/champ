@@ -1373,17 +1373,22 @@ pub fn transcript_items_from_messages(messages: &[serde_json::Value]) -> Vec<Tra
 }
 
 pub fn terminal_auto_diagnostics(workspace: &Path) -> bool {
-    if std::env::var("CHAMP_AUTO_DIAGNOSTICS")
-        .ok()
-        .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"))
-    {
-        return true;
+    if let Ok(v) = std::env::var("CHAMP_AUTO_DIAGNOSTICS") {
+        let trimmed = v.trim();
+        if trimmed == "0"
+            || trimmed.eq_ignore_ascii_case("false")
+            || trimmed.eq_ignore_ascii_case("off")
+        {
+            return false;
+        }
+        if trimmed == "1"
+            || trimmed.eq_ignore_ascii_case("true")
+            || trimmed.eq_ignore_ascii_case("on")
+        {
+            return true;
+        }
     }
-    let path = workspace.join("config.yaml");
-    let Ok(text) = std::fs::read_to_string(&path) else {
-        return false;
-    };
-    text.contains("autoDiagnostics: true") || text.contains("auto_diagnostics: true")
+    crate::lsp_manager::resolve_lsp_config(workspace).auto_diagnostics
 }
 
 pub fn index_status_label(workspace: &Path) -> String {
@@ -1476,6 +1481,123 @@ pub fn next_char_boundary(s: &str, idx: usize) -> usize {
     }
     i
 }
+
+/// Clamp `idx` down to a valid extended Unicode grapheme cluster boundary.
+pub fn clamp_to_grapheme_boundary(s: &str, idx: usize) -> usize {
+    use unicode_segmentation::UnicodeSegmentation;
+    let pos = idx.min(s.len());
+    let mut last = 0usize;
+    for (g_idx, _) in s.grapheme_indices(true) {
+        if g_idx == pos {
+            return g_idx;
+        }
+        if g_idx > pos {
+            return last;
+        }
+        last = g_idx;
+    }
+    if pos >= s.len() {
+        s.len()
+    } else {
+        last
+    }
+}
+
+/// Previous extended Unicode grapheme cluster boundary before `idx` (never splits ZWJ emoji or combining marks).
+pub fn prev_grapheme_boundary(s: &str, idx: usize) -> usize {
+    use unicode_segmentation::UnicodeSegmentation;
+    let pos = idx.min(s.len());
+    let mut prev = 0usize;
+    for (g_idx, _) in s.grapheme_indices(true) {
+        if g_idx >= pos {
+            return prev;
+        }
+        prev = g_idx;
+    }
+    prev
+}
+
+/// Next extended Unicode grapheme cluster boundary after `idx` (never splits ZWJ emoji or combining marks).
+pub fn next_grapheme_boundary(s: &str, idx: usize) -> usize {
+    use unicode_segmentation::UnicodeSegmentation;
+    let pos = idx.min(s.len());
+    for (g_idx, g) in s.grapheme_indices(true) {
+        if g_idx == pos {
+            return g_idx + g.len();
+        }
+        if g_idx > pos {
+            return g_idx;
+        }
+    }
+    s.len()
+}
+
+fn is_word_grapheme(g: &str) -> bool {
+    g.chars()
+        .next()
+        .is_some_and(|c| c.is_alphanumeric() || c == '_')
+}
+
+fn is_ws_grapheme(g: &str) -> bool {
+    g.chars().all(char::is_whitespace)
+}
+
+/// Move one word backward from `idx` using grapheme-cluster boundaries (Ctrl+Left / Alt+B / Ctrl+W).
+pub fn prev_word_boundary(s: &str, idx: usize) -> usize {
+    use unicode_segmentation::UnicodeSegmentation;
+    let pos = clamp_to_grapheme_boundary(s, idx);
+    if pos == 0 {
+        return 0;
+    }
+    let graphemes: Vec<(usize, &str)> = s[..pos].grapheme_indices(true).collect();
+    let mut i = graphemes.len();
+    while i > 0 && is_ws_grapheme(graphemes[i - 1].1) {
+        i -= 1;
+    }
+    if i == 0 {
+        return 0;
+    }
+    let target_is_word = is_word_grapheme(graphemes[i - 1].1);
+    while i > 0 {
+        let g = graphemes[i - 1].1;
+        if is_ws_grapheme(g) || is_word_grapheme(g) != target_is_word {
+            break;
+        }
+        i -= 1;
+    }
+    graphemes.get(i).map(|(b, _)| *b).unwrap_or(0)
+}
+
+/// Move one word forward from `idx` using grapheme-cluster boundaries (Ctrl+Right / Alt+F).
+pub fn next_word_boundary(s: &str, idx: usize) -> usize {
+    use unicode_segmentation::UnicodeSegmentation;
+    let pos = clamp_to_grapheme_boundary(s, idx);
+    if pos >= s.len() {
+        return s.len();
+    }
+    let graphemes: Vec<(usize, &str)> = s[pos..].grapheme_indices(true).collect();
+    let mut i = 0usize;
+    while i < graphemes.len() && is_ws_grapheme(graphemes[i].1) {
+        i += 1;
+    }
+    if i >= graphemes.len() {
+        return s.len();
+    }
+    let target_is_word = is_word_grapheme(graphemes[i].1);
+    while i < graphemes.len() {
+        let g = graphemes[i].1;
+        if is_ws_grapheme(g) || is_word_grapheme(g) != target_is_word {
+            break;
+        }
+        i += 1;
+    }
+    graphemes
+        .get(i)
+        .map(|(rel, _)| pos + *rel)
+        .unwrap_or(s.len())
+}
+
+pub const MAX_COMPOSER_UNDO: usize = 100;
 
 pub fn truncate_chars(s: &str, max_chars: usize) -> String {
     super::cell_text::truncate_display_width(s, max_chars)
@@ -1667,6 +1789,10 @@ pub struct TuiState {
     pub theme: TuiTheme,
     pub input: String,
     pub cursor_pos: usize,
+    pub composer_undo_stack: VecDeque<(String, usize)>,
+    pub composer_redo_stack: VecDeque<(String, usize)>,
+    pub pending_external_editor: bool,
+    pub composer_chord_ctrl_x: bool,
     pub prompt_history: Vec<String>,
     pub history_index: Option<usize>,
     pub history_draft: String,
@@ -1698,6 +1824,7 @@ pub struct TuiState {
     pub modal: OverlayModal,
     pub show_technical_details: bool,
     pub pending_approval: Option<PendingApprovalState>,
+    pub approval_scroll: usize,
     pub tool_records: Vec<ToolRecord>,
     pub tool_id_map: HashMap<String, usize>,
     pub tool_transcript_idx: HashMap<String, usize>,
@@ -1710,6 +1837,7 @@ pub struct TuiState {
     pub pending_question: Option<PendingQuestionState>,
     pub session_always_approve: bool,
     pub session_allowed_tools: HashSet<String>,
+    pub session_allowed_shell_prefixes: Vec<String>,
     pub persistent_allowed_tools: HashSet<String>,
     pub should_quit: bool,
     pub available_models: Vec<String>,
@@ -1723,6 +1851,11 @@ pub struct TuiState {
     pub autocomplete_cursor: usize,
     pub plan_items: Vec<crate::agent::tools::TodoItem>,
     pub changed_files: Vec<String>,
+    pub recorded_diffs: HashMap<String, String>,
+    pub diff_inspector_selected: usize,
+    pub diff_inspector_scroll: u16,
+    pub diff_inspector_side_by_side: bool,
+    pub active_error_card: Option<super::components::error_card::ErrorCardModel>,
     pub active_inspector: ActiveInspector,
     pub rail_pinned_override: Option<bool>,
     pub rail_overlay_open: bool,
@@ -1859,6 +1992,10 @@ impl TuiState {
             theme,
             input: String::new(),
             cursor_pos: 0,
+            composer_undo_stack: VecDeque::new(),
+            composer_redo_stack: VecDeque::new(),
+            pending_external_editor: false,
+            composer_chord_ctrl_x: false,
             prompt_history: Vec::new(),
             history_index: None,
             history_draft: String::new(),
@@ -1890,6 +2027,7 @@ impl TuiState {
             },
             show_technical_details: false,
             pending_approval: None,
+            approval_scroll: 0,
             tool_records: Vec::new(),
             tool_id_map: HashMap::new(),
             tool_transcript_idx: HashMap::new(),
@@ -1902,6 +2040,7 @@ impl TuiState {
             pending_question: None,
             session_always_approve: false,
             session_allowed_tools: HashSet::new(),
+            session_allowed_shell_prefixes: Vec::new(),
             persistent_allowed_tools: HashSet::new(),
             should_quit: false,
             available_models: models,
@@ -1915,6 +2054,11 @@ impl TuiState {
             autocomplete_cursor: 0,
             plan_items: Vec::new(),
             changed_files: Vec::new(),
+            recorded_diffs: HashMap::new(),
+            diff_inspector_selected: 0,
+            diff_inspector_scroll: 0,
+            diff_inspector_side_by_side: false,
+            active_error_card: None,
             active_inspector: ActiveInspector::Chat,
             rail_pinned_override: None,
             rail_overlay_open: false,
@@ -2089,7 +2233,10 @@ impl TuiState {
             ("/logs".into(), "View recent diagnostic log entries".into()),
             ("/audit".into(), "Inspect hash-chained audit log".into()),
             ("/policy".into(), "Inspect layered tool policy".into()),
-            ("/routing".into(), "Explain last SmartRouter decision".into()),
+            (
+                "/routing".into(),
+                "Explain last SmartRouter decision".into(),
+            ),
             (
                 "/copy".into(),
                 "Copy last assistant response via OSC 52".into(),
@@ -2111,11 +2258,20 @@ impl TuiState {
                 "Inspect or clear queued prompts (/queue clear)".into(),
             ),
             ("/providers".into(), "Alias for /endpoints".into()),
-            ("/integrations".into(), "Inspect configured integrations".into()),
+            (
+                "/integrations".into(),
+                "Inspect configured integrations".into(),
+            ),
             ("/ssh".into(), "Show or manage remote SSH workspace".into()),
             ("/kill-job".into(), "Stop a running background job".into()),
-            ("/allow-session".into(), "Allow a tool for this session".into()),
-            ("/export".into(), "Export session logs to a file (/export [json] [path])".into()),
+            (
+                "/allow-session".into(),
+                "Allow a tool for this session".into(),
+            ),
+            (
+                "/export".into(),
+                "Export session logs to a file (/export [json] [path])".into(),
+            ),
             ("/clear".into(), "Clear conversation".into()),
             ("/quit".into(), "Exit Champ".into()),
         ];
@@ -2592,12 +2748,178 @@ impl TuiState {
         self.expanded_tool = None;
         self.plan_items.clear();
         self.changed_files.clear();
+        self.recorded_diffs.clear();
+        self.diff_inspector_selected = 0;
+        self.diff_inspector_scroll = 0;
+        self.active_error_card = None;
+        self.approval_scroll = 0;
         self.tokens_est = 0;
         self.attention_reason = None;
         self.last_failed_prompt = None;
         self.text_selection = None;
         self.pending_terminal_clear = true;
         self.jump_to_bottom();
+    }
+
+    /// Save the current composer input + cursor onto the bounded undo stack before a mutation.
+    pub fn push_composer_undo_snapshot(&mut self) {
+        let snap = (self.input.clone(), self.cursor_pos);
+        if self.composer_undo_stack.back() == Some(&snap) {
+            return;
+        }
+        if self.composer_undo_stack.len() >= MAX_COMPOSER_UNDO {
+            self.composer_undo_stack.pop_front();
+        }
+        self.composer_undo_stack.push_back(snap);
+        self.composer_redo_stack.clear();
+    }
+
+    /// Undo the most recent composer edit (`Ctrl+Z`). Returns `true` if restored.
+    pub fn composer_undo(&mut self) -> bool {
+        let Some((prev_text, prev_cursor)) = self.composer_undo_stack.pop_back() else {
+            return false;
+        };
+        if self.composer_redo_stack.len() >= MAX_COMPOSER_UNDO {
+            self.composer_redo_stack.pop_front();
+        }
+        self.composer_redo_stack
+            .push_back((self.input.clone(), self.cursor_pos));
+        self.input = prev_text;
+        self.cursor_pos = clamp_to_grapheme_boundary(&self.input, prev_cursor);
+        self.history_index = None;
+        self.history_draft.clear();
+        self.clamp_autocomplete_cursor();
+        true
+    }
+
+    /// Redo the most recently undone composer edit (`Ctrl+Y` / `Alt+Shift+Z`). Returns `true` if restored.
+    pub fn composer_redo(&mut self) -> bool {
+        let Some((next_text, next_cursor)) = self.composer_redo_stack.pop_back() else {
+            return false;
+        };
+        if self.composer_undo_stack.len() >= MAX_COMPOSER_UNDO {
+            self.composer_undo_stack.pop_front();
+        }
+        self.composer_undo_stack
+            .push_back((self.input.clone(), self.cursor_pos));
+        self.input = next_text;
+        self.cursor_pos = clamp_to_grapheme_boundary(&self.input, next_cursor);
+        self.history_index = None;
+        self.history_draft.clear();
+        self.clamp_autocomplete_cursor();
+        true
+    }
+
+    /// Record a unified diff snapshot for a workspace file so `ActiveInspector::Diffs` renders it directly.
+    pub fn record_file_diff(&mut self, path: impl Into<String>, diff_text: impl Into<String>) {
+        let p = path.into();
+        let d = diff_text.into();
+        if p.is_empty() || d.trim().is_empty() {
+            return;
+        }
+        if !self.changed_files.contains(&p) {
+            self.changed_files.push(p.clone());
+        }
+        self.recorded_diffs.insert(p, d);
+    }
+
+    /// Files eligible for display in `ActiveInspector::Diffs` (recorded changed files or git dirty files).
+    pub fn diff_inspector_files(&self) -> Vec<String> {
+        if !self.changed_files.is_empty() {
+            return self.changed_files.clone();
+        }
+        if !self.recorded_diffs.is_empty() {
+            let mut keys: Vec<String> = self.recorded_diffs.keys().cloned().collect();
+            keys.sort();
+            return keys;
+        }
+        if let Ok(out) = std::process::Command::new("git")
+            .args(["diff", "--name-only"])
+            .current_dir(&self.workspace)
+            .output()
+        {
+            if out.status.success() {
+                let files: Vec<String> = String::from_utf8_lossy(&out.stdout)
+                    .lines()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string)
+                    .collect();
+                if !files.is_empty() {
+                    return files;
+                }
+            }
+        }
+        Vec::new()
+    }
+
+    /// Resolve unified diff text for `rel_path` from recorded diffs, git diff, or a synthesized new-file diff.
+    pub fn resolve_diff_for_file(&self, rel_path: &str) -> Option<String> {
+        if let Some(recorded) = self.recorded_diffs.get(rel_path) {
+            if !recorded.trim().is_empty() {
+                return Some(recorded.clone());
+            }
+        }
+        // Check `.champ/reviews.json` pending/recent edits for this file.
+        if let Ok(text) = std::fs::read_to_string(self.workspace.join(".champ").join("reviews.json"))
+        {
+            if let Ok(val) = serde_json::from_str::<serde_json::Value>(&text) {
+                if let Some(entries) = val.get("entries").and_then(|v| v.as_array()) {
+                    for entry in entries.iter().rev() {
+                        if let Some(edits) = entry.get("edits").and_then(|v| v.as_array()) {
+                            for edit in edits.iter().rev() {
+                                if edit.get("path").and_then(|p| p.as_str()) == Some(rel_path) {
+                                    let old = edit
+                                        .get("oldContent")
+                                        .and_then(|v| v.as_str())
+                                        .unwrap_or("");
+                                    let new = edit
+                                        .get("newContent")
+                                        .and_then(|v| v.as_str())
+                                        .unwrap_or("");
+                                    let (diff, _) =
+                                        crate::agent::tool_preview::format_unified_diff(old, new);
+                                    if !diff.trim().is_empty() {
+                                        return Some(format!(
+                                            "--- a/{rel_path}\n+++ b/{rel_path}\n{diff}"
+                                        ));
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        // Fall back to `git diff -- <rel_path>`.
+        if let Ok(out) = std::process::Command::new("git")
+            .args(["diff", "--", rel_path])
+            .current_dir(&self.workspace)
+            .output()
+        {
+            if out.status.success() {
+                let s = String::from_utf8_lossy(&out.stdout).into_owned();
+                if !s.trim().is_empty() {
+                    return Some(s);
+                }
+            }
+        }
+        // Synthesize an added-file unified diff for newly created untracked files on disk.
+        let full = self.workspace.join(rel_path);
+        if full.is_file() {
+            if let Ok(content) = std::fs::read_to_string(&full) {
+                let mut lines = vec![
+                    "--- /dev/null".to_string(),
+                    format!("+++ b/{rel_path}"),
+                    format!("@@ -0,0 +1,{} @@", content.lines().count().max(1)),
+                ];
+                for l in content.lines().take(400) {
+                    lines.push(format!("+{l}"));
+                }
+                return Some(lines.join("\n"));
+            }
+        }
+        None
     }
 
     pub fn apply_selected_autocomplete(&mut self) -> bool {
@@ -3120,14 +3442,35 @@ impl TuiState {
                 self.plan_items = items;
             }
             WorkerEvent::ApprovalRequest { request, reply } => {
+                if let Some(ref pv) = request.preview {
+                    if pv.preview_type == "diff" && pv.trusted && !pv.content.trim().is_empty() {
+                        if let Some(ref paths) = pv.target_paths {
+                            for p in paths {
+                                self.recorded_diffs.insert(p.clone(), pv.content.clone());
+                            }
+                        }
+                    }
+                }
                 let tool_name = request.tool_name.clone();
-                if request.allow_session_cache
-                    && (self.session_always_approve
-                        || self.session_allowed_tools.contains(&tool_name)
-                        || self.persistent_allowed_tools.contains(&tool_name))
+                let shell_prefix_allowed = request.tool_name == "run_terminal_cmd"
+                    && request.allow_session_cache
+                    && !super::approval_ui::is_high_risk_approval(&request)
+                    && super::approval_ui::extract_approval_shell_command(&request).is_some_and(
+                        |cmd| {
+                            self.session_allowed_shell_prefixes
+                                .iter()
+                                .any(|pat| crate::policy_cmd::shell_pattern_matches(pat, &cmd))
+                        },
+                    );
+                if shell_prefix_allowed
+                    || (request.allow_session_cache
+                        && (self.session_always_approve
+                            || self.session_allowed_tools.contains(&tool_name)
+                            || self.persistent_allowed_tools.contains(&tool_name)))
                 {
                     let _ = reply.send(true);
                 } else {
+                    self.approval_scroll = 0;
                     self.pending_approval = Some(PendingApprovalState { request, reply });
                     self.pending_bell = Some(super::bell::BellCue::MutedWoodError);
                 }
@@ -3181,6 +3524,12 @@ impl TuiState {
                             ),
                         );
                         self.attention_reason = Some(message.clone());
+                        self.active_error_card = Some(
+                            super::components::error_card::ErrorCardModel::from_message(
+                                &self.provider_label,
+                                &message,
+                            ),
+                        );
                         self.pending_bell = Some(super::bell::BellCue::MutedWoodError);
                         let attached_inline = if !had_streamed {
                             if let Some(last) = self.transcript.last_mut() {
@@ -3218,6 +3567,7 @@ impl TuiState {
                 }
                 self.reasoning_buf.clear();
                 self.pending_approval = None;
+                self.approval_scroll = 0;
                 self.pending_question = None;
                 self.pending_tool_paths.clear();
                 self.busy = false;
@@ -3235,10 +3585,9 @@ impl TuiState {
                 if !cancelled {
                     self.pending_bell = Some(super::bell::BellCue::MutedWoodError);
                 }
-                let is_truncation = self
-                    .attention_reason
-                    .as_deref()
-                    .is_some_and(|r| r.contains("finish_reason: length") || r.contains("finish_reason: max_tokens"));
+                let is_truncation = self.attention_reason.as_deref().is_some_and(|r| {
+                    r.contains("finish_reason: length") || r.contains("finish_reason: max_tokens")
+                });
                 if !ok && !cancelled && !is_truncation {
                     self.doctor_dot = "down".into();
                     self.health_latency_ms = None;
@@ -3255,6 +3604,7 @@ impl TuiState {
                 } else if ok {
                     self.doctor_dot = "ok".into();
                     self.attention_reason = None;
+                    self.active_error_card = None;
                     self.last_failed_prompt = None;
                 }
                 self.index_label = index_status_label(&self.workspace);

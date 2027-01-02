@@ -18,6 +18,7 @@ pub struct DiffViewComponent {
     pub title: String,
     pub diff_text: String,
     pub scroll: u16,
+    pub side_by_side: bool,
 }
 
 impl DiffViewComponent {
@@ -26,15 +27,30 @@ impl DiffViewComponent {
             title: title.into(),
             diff_text: diff_text.into(),
             scroll: 0,
+            side_by_side: false,
         }
     }
 
+    pub fn with_scroll(mut self, scroll: u16) -> Self {
+        self.scroll = scroll;
+        self
+    }
+
+    pub fn with_side_by_side(mut self, enabled: bool) -> Self {
+        self.side_by_side = enabled;
+        self
+    }
+
     pub fn styled_lines(&self, tokens: &ThemeTokens) -> Vec<Line<'static>> {
+        let no_color = crate::tui::animations::no_color_enabled();
         self.diff_text
             .lines()
             .map(|raw| {
                 let owned = raw.to_string();
-                if raw.starts_with("+++") || raw.starts_with("---") {
+                if no_color {
+                    return Line::from(Span::raw(owned));
+                }
+                if raw.starts_with("+++") || raw.starts_with("---") || raw.starts_with("diff --git") {
                     Line::from(Span::styled(
                         owned,
                         Style::default()
@@ -67,6 +83,102 @@ impl DiffViewComponent {
             })
             .collect()
     }
+
+    pub fn side_by_side_lines(&self, width: u16, tokens: &ThemeTokens) -> Vec<Line<'static>> {
+        let no_color = crate::tui::animations::no_color_enabled();
+        let col_w = (width.saturating_sub(3) / 2).max(12) as usize;
+        let pad_col = |s: &str| -> String {
+            let mut clipped: String = s.chars().take(col_w).collect();
+            let cur = clipped.chars().count();
+            if cur < col_w {
+                clipped.push_str(&" ".repeat(col_w - cur));
+            }
+            clipped
+        };
+
+        let mut out = Vec::new();
+        let mut pending_del: Vec<&str> = Vec::new();
+        let mut pending_add: Vec<&str> = Vec::new();
+
+        let flush_pairs =
+            |del: &mut Vec<&str>, add: &mut Vec<&str>, out: &mut Vec<Line<'static>>| {
+                let n = del.len().max(add.len());
+                for i in 0..n {
+                    let left = del.get(i).copied().unwrap_or("");
+                    let right = add.get(i).copied().unwrap_or("");
+                    let left_str = pad_col(left);
+                    let right_str = pad_col(right);
+                    if no_color {
+                        out.push(Line::from(format!("{left_str} │ {right_str}")));
+                    } else {
+                        let l_style = if left.is_empty() {
+                            Style::default().fg(tokens.fg_tertiary)
+                        } else {
+                            Style::default().fg(tokens.error).bg(tokens.diff_del_bg)
+                        };
+                        let r_style = if right.is_empty() {
+                            Style::default().fg(tokens.fg_tertiary)
+                        } else {
+                            Style::default().fg(tokens.success).bg(tokens.diff_add_bg)
+                        };
+                        out.push(Line::from(vec![
+                            Span::styled(left_str, l_style),
+                            Span::styled(" │ ", Style::default().fg(tokens.border)),
+                            Span::styled(right_str, r_style),
+                        ]));
+                    }
+                }
+                del.clear();
+                add.clear();
+            };
+
+        for raw in self.diff_text.lines() {
+            if raw.starts_with("+++") || raw.starts_with("---") || raw.starts_with("diff --git") {
+                flush_pairs(&mut pending_del, &mut pending_add, &mut out);
+                if no_color {
+                    out.push(Line::from(Span::raw(raw.to_string())));
+                } else {
+                    out.push(Line::from(Span::styled(
+                        raw.to_string(),
+                        Style::default()
+                            .fg(tokens.fg_primary)
+                            .add_modifier(Modifier::BOLD),
+                    )));
+                }
+            } else if raw.starts_with("@@") {
+                flush_pairs(&mut pending_del, &mut pending_add, &mut out);
+                if no_color {
+                    out.push(Line::from(Span::raw(raw.to_string())));
+                } else {
+                    out.push(Line::from(Span::styled(
+                        raw.to_string(),
+                        Style::default()
+                            .fg(tokens.accent)
+                            .add_modifier(Modifier::BOLD),
+                    )));
+                }
+            } else if raw.starts_with('-') {
+                pending_del.push(raw);
+            } else if raw.starts_with('+') {
+                pending_add.push(raw);
+            } else {
+                flush_pairs(&mut pending_del, &mut pending_add, &mut out);
+                let col = pad_col(raw);
+                if no_color {
+                    out.push(Line::from(format!("{col} │ {col}")));
+                } else {
+                    let st = Style::default().fg(tokens.fg_secondary);
+                    out.push(Line::from(vec![
+                        Span::styled(col.clone(), st),
+                        Span::styled(" │ ", Style::default().fg(tokens.border)),
+                        Span::styled(col, st),
+                    ]));
+                }
+            }
+        }
+        flush_pairs(&mut pending_del, &mut pending_add, &mut out);
+        out
+    }
 }
 
 impl TuiComponent for DiffViewComponent {
@@ -88,17 +200,32 @@ impl TuiComponent for DiffViewComponent {
                 self.scroll = self.scroll.saturating_sub(10);
                 EventResult::Consumed
             }
+            KeyCode::Char('s') => {
+                self.side_by_side = !self.side_by_side;
+                EventResult::Consumed
+            }
             _ => EventResult::Ignored,
         }
     }
 
     fn render(&self, frame: &mut Frame, area: Rect, tokens: &ThemeTokens) {
+        let mode_tag = if self.side_by_side && area.width >= 60 {
+            "side-by-side"
+        } else {
+            "unified"
+        };
         let block = Block::default()
-            .title(format!(" {} ", self.title))
+            .title(format!(" {} ({mode_tag}) ", self.title))
             .borders(Borders::ALL)
             .border_style(Style::default().fg(tokens.border))
             .style(Style::default().bg(tokens.card_bg));
-        let widget = Paragraph::new(self.styled_lines(tokens))
+        let inner_w = area.width.saturating_sub(2);
+        let lines = if self.side_by_side && inner_w >= 56 {
+            self.side_by_side_lines(inner_w, tokens)
+        } else {
+            self.styled_lines(tokens)
+        };
+        let widget = Paragraph::new(lines)
             .block(block)
             .scroll((self.scroll, 0))
             .wrap(Wrap { trim: false });

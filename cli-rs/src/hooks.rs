@@ -72,8 +72,10 @@ pub fn load_hook_definitions(workspace: &Path) -> Vec<HookDefinition> {
         hooks.extend(parse_hooks_file(
             &workspace.join(".champ").join("hooks.json"),
         ));
-        hooks.extend(crate::plugins::load_plugin_hooks(workspace));
     }
+    // `load_plugin_hooks` delegates to `plugins::load_plugins`, which always loads
+    // user-scoped `~/.champ/plugins/` and trust-gates workspace plugins.
+    hooks.extend(crate::plugins::load_plugin_hooks(workspace));
     hooks
 }
 
@@ -375,5 +377,53 @@ mod tests {
             std::env::remove_var("CHAMP_TRUST_WORKSPACE");
         }
         let _ = fs::remove_dir_all(&ws);
+    }
+
+    #[test]
+    fn user_plugin_hooks_load_in_untrusted_workspace_while_workspace_plugins_stay_gated() {
+        let _guard = crate::security::TEST_ENV_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let prev_home = std::env::var("CHAMP_HOME").ok();
+        let prev_trust = std::env::var("CHAMP_TRUST_WORKSPACE").ok();
+
+        let base =
+            std::env::temp_dir().join(format!("champ-hooks-user-plugin-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let home = base.join("home");
+        let ws = base.join("ws");
+        fs::create_dir_all(home.join(".champ/plugins/user-p")).unwrap();
+        fs::create_dir_all(ws.join(".champ/plugins/ws-p")).unwrap();
+        fs::write(
+            home.join(".champ/plugins/user-p/plugin.json"),
+            r#"{"name":"user-p","hooks":[{"event":"Stop","command":"true"}]}"#,
+        )
+        .unwrap();
+        fs::write(
+            ws.join(".champ/plugins/ws-p/plugin.json"),
+            r#"{"name":"ws-p","hooks":[{"event":"Stop","command":"false"}]}"#,
+        )
+        .unwrap();
+
+        std::env::set_var("CHAMP_HOME", &home);
+        std::env::remove_var("CHAMP_TRUST_WORKSPACE");
+        let untrusted = load_hook_definitions(&ws);
+        assert!(untrusted.iter().any(|h| h.command == "true"));
+        assert!(!untrusted.iter().any(|h| h.command == "false"));
+
+        std::env::set_var("CHAMP_TRUST_WORKSPACE", "1");
+        let trusted = load_hook_definitions(&ws);
+        assert!(trusted.iter().any(|h| h.command == "true"));
+        assert!(trusted.iter().any(|h| h.command == "false"));
+
+        match prev_home {
+            Some(v) => std::env::set_var("CHAMP_HOME", v),
+            None => std::env::remove_var("CHAMP_HOME"),
+        }
+        match prev_trust {
+            Some(v) => std::env::set_var("CHAMP_TRUST_WORKSPACE", v),
+            None => std::env::remove_var("CHAMP_TRUST_WORKSPACE"),
+        }
+        let _ = fs::remove_dir_all(&base);
     }
 }

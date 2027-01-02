@@ -74,24 +74,114 @@ fn extract_adf_text(node: &Value, out: &mut String, limit: usize) {
 }
 
 fn strip_html_tags(input: &str, limit: usize) -> String {
-    let mut out = String::new();
-    let mut in_tag = false;
-    for ch in input.chars() {
-        if ch == '<' {
-            in_tag = true;
-            if !out.ends_with(' ') && !out.is_empty() {
-                out.push(' ');
-            }
-        } else if ch == '>' {
-            in_tag = false;
-        } else if !in_tag {
-            out.push(ch);
-            if out.len() >= limit {
+    // Pass 1: Remove <script>, <style>, and <noscript> blocks including their bodies.
+    let mut cleaned = String::with_capacity(input.len());
+    let lower = input.to_ascii_lowercase();
+    let bytes = input.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let mut skipped = false;
+        for tag in ["<script", "<style", "<noscript"] {
+            if lower[i..].starts_with(tag) {
+                let end_tag = format!("</{}", &tag[1..]);
+                if let Some(close_rel) = lower[i..].find(&end_tag) {
+                    let after_close = i + close_rel + end_tag.len();
+                    if let Some(gt_rel) = input[after_close..].find('>') {
+                        i = after_close + gt_rel + 1;
+                    } else {
+                        i = bytes.len();
+                    }
+                } else {
+                    i = bytes.len();
+                }
+                cleaned.push(' ');
+                skipped = true;
                 break;
             }
         }
+        if !skipped {
+            let ch = input[i..].chars().next().unwrap();
+            cleaned.push(ch);
+            i += ch.len_utf8();
+        }
     }
-    out.split_whitespace().collect::<Vec<_>>().join(" ")
+
+    // Pass 2: Convert basic structural tags to Markdown-friendly text while stripping remaining tags.
+    let mut out = String::new();
+    let mut chars = cleaned.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if out.len() >= limit {
+            break;
+        }
+        if ch == '<' {
+            let mut tag = String::new();
+            for tc in chars.by_ref() {
+                if tc == '>' {
+                    break;
+                }
+                if tag.len() < 40 {
+                    tag.push(tc);
+                }
+            }
+            let tl = tag.trim().to_ascii_lowercase();
+            let name = tl.split_whitespace().next().unwrap_or("");
+            match name {
+                "h1" => out.push_str("\n# "),
+                "h2" => out.push_str("\n## "),
+                "h3" => out.push_str("\n### "),
+                "li" => out.push_str("\n- "),
+                "p" | "div" | "br" | "br/" | "/p" | "/div" | "/h1" | "/h2" | "/h3" | "/li"
+                | "tr" | "/tr" => {
+                    if !out.ends_with('\n') && !out.is_empty() {
+                        out.push('\n');
+                    }
+                }
+                "pre" | "/pre" => out.push_str("\n```\n"),
+                "code" | "/code" => out.push('`'),
+                _ => {
+                    if !out.ends_with([' ', '\n']) && !out.is_empty() {
+                        out.push(' ');
+                    }
+                }
+            }
+        } else {
+            out.push(ch);
+        }
+    }
+
+    // Pass 3: Decode common HTML entities and normalize whitespace per line.
+    let decoded = out
+        .replace("&amp;", "&")
+        .replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&quot;", "\"")
+        .replace("&#39;", "'")
+        .replace("&apos;", "'")
+        .replace("&nbsp;", " ");
+    let mut lines = Vec::new();
+    let mut prev_blank = false;
+    for raw_line in decoded.lines() {
+        let collapsed = raw_line.split_whitespace().collect::<Vec<_>>().join(" ");
+        if collapsed.is_empty() {
+            if !prev_blank && !lines.is_empty() {
+                lines.push(String::new());
+                prev_blank = true;
+            }
+        } else {
+            lines.push(collapsed);
+            prev_blank = false;
+        }
+    }
+    let result = lines.join("\n").trim().to_string();
+    if result.len() > limit {
+        let mut end = limit;
+        while end > 0 && !result.is_char_boundary(end) {
+            end -= 1;
+        }
+        result[..end].to_string()
+    } else {
+        result
+    }
 }
 
 pub fn is_jira_configured() -> bool {
@@ -111,10 +201,7 @@ pub fn is_confluence_configured() -> bool {
 async fn http_error_with_body(service: &str, resp: reqwest::Response) -> String {
     let status = resp.status();
     let raw = resp.text().await.unwrap_or_default();
-    let single: String = raw
-        .split_whitespace()
-        .collect::<Vec<_>>()
-        .join(" ");
+    let single: String = raw.split_whitespace().collect::<Vec<_>>().join(" ");
     if single.is_empty() {
         return format!("{service} HTTP {status}");
     }
@@ -561,7 +648,9 @@ pub async fn web_search(query: &str, count: u32) -> Result<String, String> {
     Ok(lines.join("\n") + "\n")
 }
 
-async fn validate_resolved_dns_public(url: &reqwest::Url) -> Result<(), String> {
+async fn validate_resolved_dns_public(
+    url: &reqwest::Url,
+) -> Result<(String, Vec<std::net::SocketAddr>), String> {
     let Some(host) = url.host_str() else {
         return Err("URL must include a hostname".into());
     };
@@ -569,14 +658,26 @@ async fn validate_resolved_dns_public(url: &reqwest::Url) -> Result<(), String> 
         .strip_prefix('[')
         .and_then(|s| s.strip_suffix(']'))
         .unwrap_or(host);
-    if clean_host.parse::<std::net::IpAddr>().is_ok() {
-        return Ok(());
-    }
     let port = url.port_or_known_default().unwrap_or(80);
-    let addrs = tokio::net::lookup_host((clean_host, port))
+    if let Ok(ip) = clean_host.parse::<std::net::IpAddr>() {
+        if is_blocked_ip(ip) {
+            return Err(format!("web_fetch blocked private/loopback IP {ip}"));
+        }
+        return Ok((
+            clean_host.to_string(),
+            vec![std::net::SocketAddr::new(ip, port)],
+        ));
+    }
+    let addrs: Vec<std::net::SocketAddr> = tokio::net::lookup_host((clean_host, port))
         .await
-        .map_err(|e| format!("web_fetch DNS lookup failed for {clean_host}: {e}"))?;
-    for addr in addrs {
+        .map_err(|e| format!("web_fetch DNS lookup failed for {clean_host}: {e}"))?
+        .collect();
+    if addrs.is_empty() {
+        return Err(format!(
+            "web_fetch DNS returned no addresses for {clean_host}"
+        ));
+    }
+    for addr in &addrs {
         if is_blocked_ip(addr.ip()) {
             return Err(format!(
                 "web_fetch blocked host '{clean_host}' resolving to private/loopback IP {}",
@@ -584,7 +685,20 @@ async fn validate_resolved_dns_public(url: &reqwest::Url) -> Result<(), String> 
             ));
         }
     }
-    Ok(())
+    Ok((clean_host.to_string(), addrs))
+}
+
+fn build_pinned_web_fetch_client(
+    host: &str,
+    addrs: &[std::net::SocketAddr],
+) -> Result<reqwest::Client, String> {
+    let mut builder = reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(20))
+        .redirect(reqwest::redirect::Policy::none());
+    if host.parse::<std::net::IpAddr>().is_err() && !addrs.is_empty() {
+        builder = builder.resolve_to_addrs(host, addrs);
+    }
+    builder.build().map_err(|e| e.to_string())
 }
 
 pub async fn web_fetch(url: &str, max_bytes: usize) -> Result<String, String> {
@@ -593,20 +707,17 @@ pub async fn web_fetch(url: &str, max_bytes: usize) -> Result<String, String> {
     }
     let mut current = validate_public_http_url(url)?;
     let cap = max_bytes.clamp(1_024, 131_072);
-    let client = http_client()?;
     let mut resp = None;
     for _ in 0..=5 {
-        validate_resolved_dns_public(&current).await?;
-        let r = client
+        let (clean_host, resolved_addrs) = validate_resolved_dns_public(&current).await?;
+        let pinned_client = build_pinned_web_fetch_client(&clean_host, &resolved_addrs)?;
+        let r = pinned_client
             .get(current.clone())
             .header("User-Agent", "Champ-CLI/1.0")
             .send()
             .await
             .map_err(|e| format!("web_fetch request failed: {e}"))?;
-        if matches!(
-            r.status().as_u16(),
-            301 | 302 | 303 | 307 | 308
-        ) {
+        if matches!(r.status().as_u16(), 301 | 302 | 303 | 307 | 308) {
             let Some(loc) = r
                 .headers()
                 .get(reqwest::header::LOCATION)
@@ -614,7 +725,10 @@ pub async fn web_fetch(url: &str, max_bytes: usize) -> Result<String, String> {
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
             else {
-                return Err(format!("web_fetch HTTP {} without Location header", r.status()));
+                return Err(format!(
+                    "web_fetch HTTP {} without Location header",
+                    r.status()
+                ));
             };
             let next_url = current
                 .join(loc)
@@ -649,7 +763,13 @@ pub async fn web_fetch(url: &str, max_bytes: usize) -> Result<String, String> {
 }
 
 pub fn is_jenkins_configured() -> bool {
-    resolve_var(&["JENKINS_URL", "JENKINS_BASE_URL"], "jenkins", "baseUrl", "").is_ok()
+    resolve_var(
+        &["JENKINS_URL", "JENKINS_BASE_URL"],
+        "jenkins",
+        "baseUrl",
+        "",
+    )
+    .is_ok()
 }
 
 fn severity_rank(sev: &str) -> u8 {
@@ -709,9 +829,13 @@ pub fn summarize_trivy_json(raw: &str, min_severity: &str) -> Result<String, Str
                 .trim();
             if !fixed.is_empty() {
                 fixable += 1;
-                lines.push(format!("- [{sev}] {id} ({pkg} {installed} -> {fixed}) [{target}]"));
+                lines.push(format!(
+                    "- [{sev}] {id} ({pkg} {installed} -> {fixed}) [{target}]"
+                ));
             } else {
-                lines.push(format!("- [{sev}] {id} ({pkg} {installed}, no fix) [{target}]"));
+                lines.push(format!(
+                    "- [{sev}] {id} ({pkg} {installed}, no fix) [{target}]"
+                ));
             }
         }
     }
@@ -845,7 +969,8 @@ pub fn parse_quay_image_ref(
     let repo = s.trim().trim_matches('/').to_string();
     if repo.is_empty() || !repo.contains('/') {
         return Err(
-            "repository must be in 'namespace/repo' format (or 'quay.io/namespace/repo:tag')".into(),
+            "repository must be in 'namespace/repo' format (or 'quay.io/namespace/repo:tag')"
+                .into(),
         );
     }
 
@@ -890,14 +1015,10 @@ async fn resolve_quay_tag_digest(
             return Err(http_error_with_body("Quay tag lookup", resp).await);
         }
         let doc: Value = resp.json().await.map_err(|e| e.to_string())?;
-        if let Some(digest) = doc
-            .get("tags")
-            .and_then(|t| t.as_array())
-            .and_then(|arr| {
-                arr.iter()
-                    .find_map(|entry| entry.get("manifest_digest").and_then(|d| d.as_str()))
-            })
-        {
+        if let Some(digest) = doc.get("tags").and_then(|t| t.as_array()).and_then(|arr| {
+            arr.iter()
+                .find_map(|entry| entry.get("manifest_digest").and_then(|d| d.as_str()))
+        }) {
             if !digest.trim().is_empty() {
                 return Ok(digest.trim().to_string());
             }
@@ -951,7 +1072,12 @@ pub async fn quay_get_security_report_with_tag(
         return Err(http_error_with_body("Quay", resp).await);
     }
     let doc: Value = resp.json().await.map_err(|e| e.to_string())?;
-    Ok(summarize_quay_security_json(&repo, &dig, &doc, min_severity))
+    Ok(summarize_quay_security_json(
+        &repo,
+        &dig,
+        &doc,
+        min_severity,
+    ))
 }
 
 fn jenkins_job_path(job: &str) -> Result<String, String> {
@@ -996,7 +1122,13 @@ fn jenkins_auth_and_base() -> Result<(String, Option<String>, Option<String>), S
     )?;
     validate_atlassian_base_url(&base)?;
     let user = resolve_var(&["JENKINS_USER", "JENKINS_USERNAME"], "jenkins", "user", "").ok();
-    let token = resolve_var(&["JENKINS_API_TOKEN", "JENKINS_TOKEN"], "jenkins", "apiToken", "").ok();
+    let token = resolve_var(
+        &["JENKINS_API_TOKEN", "JENKINS_TOKEN"],
+        "jenkins",
+        "apiToken",
+        "",
+    )
+    .ok();
     Ok((base, user, token))
 }
 
@@ -1031,7 +1163,10 @@ pub async fn jenkins_build_status(job: &str, build: &str) -> Result<String, Stri
         .get("result")
         .and_then(|v| v.as_str())
         .unwrap_or("IN_PROGRESS");
-    let building = doc.get("building").and_then(|v| v.as_bool()).unwrap_or(false);
+    let building = doc
+        .get("building")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
     let duration_ms = doc.get("duration").and_then(|v| v.as_u64()).unwrap_or(0);
     let build_url = doc.get("url").and_then(|v| v.as_str()).unwrap_or("");
     Ok(format!(
@@ -1039,7 +1174,11 @@ pub async fn jenkins_build_status(job: &str, build: &str) -> Result<String, Stri
     ))
 }
 
-pub async fn jenkins_console_log(job: &str, build: &str, tail_lines: usize) -> Result<String, String> {
+pub async fn jenkins_console_log(
+    job: &str,
+    build: &str,
+    tail_lines: usize,
+) -> Result<String, String> {
     let (base, user, token) = jenkins_auth_and_base()?;
     let job_path = jenkins_job_path(job)?;
     let b = if build.trim().is_empty() {
@@ -1408,9 +1547,12 @@ mod tests {
         assert_eq!(dig, None);
         assert_eq!(tag.as_deref(), Some("node-22.23.4-20261104-plain"));
 
-        let (repo2, dig2, tag2) =
-            parse_quay_image_ref("https://quay.io/hellodk/base-image@sha256:deadbeef", None, None)
-                .unwrap();
+        let (repo2, dig2, tag2) = parse_quay_image_ref(
+            "https://quay.io/hellodk/base-image@sha256:deadbeef",
+            None,
+            None,
+        )
+        .unwrap();
         assert_eq!(repo2, "hellodk/base-image");
         assert_eq!(dig2.as_deref(), Some("sha256:deadbeef"));
         assert_eq!(tag2, None);
@@ -1427,7 +1569,13 @@ mod tests {
         let ws = std::env::temp_dir().join(format!("champ-notes-test-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&ws);
         std::fs::create_dir_all(&ws).unwrap();
-        save_note(&ws, "tf-tags", "Always set managed_by=terraform", &["Terraform".into()]).unwrap();
+        save_note(
+            &ws,
+            "tf-tags",
+            "Always set managed_by=terraform",
+            &["Terraform".into()],
+        )
+        .unwrap();
         let hit = recall_note(&ws, "terraform").unwrap();
         assert!(hit.contains("tf-tags"));
         assert!(hit.contains("managed_by=terraform"));
@@ -1438,7 +1586,22 @@ mod tests {
 
     #[test]
     fn builds_nested_jenkins_job_path() {
-        assert_eq!(jenkins_job_path("platform/api-build").unwrap(), "job/platform/job/api-build");
+        assert_eq!(
+            jenkins_job_path("platform/api-build").unwrap(),
+            "job/platform/job/api-build"
+        );
         assert!(jenkins_job_path("   ").is_err());
+    }
+
+    #[test]
+    fn strip_html_tags_drops_script_style_and_renders_markdown() {
+        let html = "<html><head><style>.x{color:red}</style><script>alert('pwn')</script></head>\
+                    <body><h1>Guide</h1><p>Read <a href=\"https://example.com\">Docs</a> &amp; run <code>cargo test</code>.</p></body></html>";
+        let md = strip_html_tags(html, 4_096);
+        assert!(!md.contains("alert('pwn')"), "script body leaked: {md}");
+        assert!(!md.contains("color:red"), "style body leaked: {md}");
+        assert!(md.contains("# Guide"), "heading missing: {md}");
+        assert!(md.contains("Docs"), "link text missing: {md}");
+        assert!(md.contains("cargo test"), "code missing: {md}");
     }
 }

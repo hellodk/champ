@@ -188,7 +188,10 @@ async fn handle_slash_command_with_events(
                 "  /mode <read-only|supervised|autonomous>  Switch permission mode",
                 "  /compact                        Compact context window now",
                 "  /session <id>                   Load/resume saved session",
-                "  /rewind [checkpoint-id]         Restore file checkpoint + conversation turn",
+                "  /fork [new-id]                  Branch current session into a new SQLite session",
+                "  /rename <title>                 Rename current session in SQLite store",
+                "  /search-sessions <query>        Full-text search across saved sessions",
+                "  /rewind [checkpoint-id]         Restore file/git checkpoint + conversation turn",
                 "  /plan                           Open task plan modal",
                 "  /details                        Open workspace context drawer",
                 "  /skill <name>                   Inject skill instructions",
@@ -229,6 +232,15 @@ async fn handle_slash_command_with_events(
             } else {
                 ctx.allow_tool_for_session(arg);
                 Some(format!("Session allow rule added for {arg}"))
+            }
+        }
+        "/allow-shell-prefix" => {
+            if arg.is_empty() {
+                Some("usage: /allow-shell-prefix <command>".into())
+            } else if let Some(rule) = ctx.allow_shell_prefix_for_session(arg) {
+                Some(format!("Session shell prefix allow rule added: {}", rule.target))
+            } else {
+                Some("cannot build safe session prefix rule for that command".into())
             }
         }
         "/model" => {
@@ -357,14 +369,89 @@ async fn handle_slash_command_with_events(
                 }
             }
         }
+        "/fork" => {
+            let Some(src_id) = ctx.session_id.clone() else {
+                return Some("No active session to fork.".into());
+            };
+            let new_id = if arg.is_empty() {
+                format!("{src_id}-fork-{}", crate::security::random_hex(3))
+            } else {
+                arg.to_string()
+            };
+            match crate::storage::open_workspace_store(&ctx.workspace) {
+                Ok(store) => {
+                    use crate::storage::SessionStore as _;
+                    let _ = store.import_legacy_jsonl_dir(&ctx.workspace);
+                    match store.fork_session(&src_id, &new_id) {
+                        Ok(rec) => {
+                            ctx.session_id = Some(rec.id.clone());
+                            Some(format!(
+                                "Forked session '{src_id}' -> '{}' ({} messages).",
+                                rec.id, rec.message_count
+                            ))
+                        }
+                        Err(e) => Some(format!("fork failed: {e}")),
+                    }
+                }
+                Err(e) => Some(format!("session store error: {e}")),
+            }
+        }
+        "/rename" => {
+            let Some(sid) = ctx.session_id.clone() else {
+                return Some("No active session to rename.".into());
+            };
+            if arg.is_empty() {
+                return Some("usage: /rename <new title>".into());
+            }
+            match crate::storage::open_workspace_store(&ctx.workspace) {
+                Ok(store) => {
+                    use crate::storage::SessionStore as _;
+                    let _ = store.upsert_session(&sid, Some(arg), None, Some(&ctx.endpoint.model));
+                    match store.rename_session(&sid, arg) {
+                        Ok(true) => Some(format!("Renamed session '{sid}' to \"{arg}\".")),
+                        Ok(false) => Some(format!("Session not found: {sid}")),
+                        Err(e) => Some(format!("rename failed: {e}")),
+                    }
+                }
+                Err(e) => Some(format!("session store error: {e}")),
+            }
+        }
+        "/search-sessions" => {
+            if arg.is_empty() {
+                return Some("usage: /search-sessions <query>".into());
+            }
+            match crate::storage::open_workspace_store(&ctx.workspace) {
+                Ok(store) => {
+                    use crate::storage::SessionStore as _;
+                    let _ = store.import_legacy_jsonl_dir(&ctx.workspace);
+                    match store.search_sessions(arg, 10) {
+                        Ok(hits) if hits.is_empty() => Some("No matching session messages found.".into()),
+                        Ok(hits) => Some(
+                            hits.iter()
+                                .map(|h| format!("{} [seq {}]: {}", h.session_id, h.message_seq, h.snippet))
+                                .collect::<Vec<_>>()
+                                .join("\n"),
+                        ),
+                        Err(e) => Some(format!("search failed: {e}")),
+                    }
+                }
+                Err(e) => Some(format!("session store error: {e}")),
+            }
+        }
         "/skill" => {
             if arg.is_empty() {
-                Some("usage: /skill <name>".into())
-            } else if let Some(sk) = crate::skills::resolve_skill(&ctx.workspace, arg, false) {
-                ctx.activate_skill(&sk);
-                Some(format!("Activated skill /{}", sk.name))
+                Some("usage: /skill <name> [input]".into())
             } else {
-                Some(format!("Skill not found: {arg}"))
+                let (skill_name, rest) = arg
+                    .split_once(char::is_whitespace)
+                    .map(|(n, r)| (n.trim(), r.trim()))
+                    .unwrap_or((arg.trim(), ""));
+                if let Some(sk) = crate::skills::resolve_skill(&ctx.workspace, skill_name, false) {
+                    ctx.activate_skill_with_input(&sk, (!rest.is_empty()).then_some(rest));
+                    Some(format!("Activated skill /{}", sk.name))
+                } else {
+                    Some(format!("Skill not found: {skill_name}"))
+                }
             }
         }
         "/skills" => {
@@ -426,7 +513,7 @@ async fn handle_slash_command_with_events(
         other => {
             let skill_name = other.trim_start_matches('/');
             if let Some(sk) = crate::skills::resolve_skill(&ctx.workspace, skill_name, false) {
-                ctx.activate_skill(&sk);
+                ctx.activate_skill_with_input(&sk, (!arg.is_empty()).then_some(arg));
                 Some(format!("Activated skill /{}", sk.name))
             } else {
                 Some(format!("Unknown command: {other} (try /help)"))
@@ -437,7 +524,7 @@ async fn handle_slash_command_with_events(
 
 fn emit_integrations_sync(
     ctx: &AgentRuntimeContext,
-    rt: &tokio::runtime::Runtime,
+    rt: &tokio::runtime::Handle,
     ev_tx: &mpsc::Sender<WorkerEvent>,
 ) {
     let mcp_statuses = ctx.mcp.statuses();
@@ -689,9 +776,23 @@ fn default_session_id() -> String {
     format!("rust_{ms}")
 }
 
+/// Wait for a synchronous UI reply channel without starving Tokio async workers.
+fn wait_for_tui_reply<T>(rx: &mpsc::Receiver<T>, abort: &AtomicBool, fallback: T) -> T {
+    crate::runtime::block_in_place_if_multi_thread(|| loop {
+        if abort.load(Ordering::SeqCst) {
+            return fallback;
+        }
+        match rx.recv_timeout(Duration::from_millis(100)) {
+            Ok(val) => return val,
+            Err(mpsc::RecvTimeoutError::Timeout) => continue,
+            Err(mpsc::RecvTimeoutError::Disconnected) => return fallback,
+        }
+    })
+}
+
 fn run_tui_bang_shell(
     ctx: &mut AgentRuntimeContext,
-    rt_w: &tokio::runtime::Runtime,
+    rt_w: &tokio::runtime::Handle,
     ev_tx: &mpsc::Sender<WorkerEvent>,
     abort_worker: &Arc<AtomicBool>,
     shell_cmd: &str,
@@ -716,16 +817,7 @@ fn run_tui_bang_shell(
         {
             return false;
         }
-        loop {
-            if ab_app.load(Ordering::SeqCst) {
-                return false;
-            }
-            match rrx.recv_timeout(Duration::from_millis(100)) {
-                Ok(ok) => return ok,
-                Err(mpsc::RecvTimeoutError::Timeout) => continue,
-                Err(mpsc::RecvTimeoutError::Disconnected) => return false,
-            }
-        }
+        wait_for_tui_reply(&rrx, &ab_app, false)
     };
     let res = rt_w.block_on(execute_local_bang_command(
         ctx,
@@ -788,7 +880,7 @@ fn run_tui_bang_shell(
 
 /// Run the full-screen Ratatui TUI synchronously.
 pub fn run_tui_sync(workspace: &Path, flags: &Flags) -> i32 {
-    let rt = tokio::runtime::Runtime::new().expect("tokio");
+    let rt = crate::runtime::shared_handle();
     let ep = match agent::resolve_flags_endpoint_in_workspace(workspace, flags) {
         Ok(e) => e,
         Err(e) => {
@@ -828,6 +920,15 @@ pub fn run_tui_sync(workspace: &Path, flags: &Flags) -> i32 {
             ctx.ssh_target = Some(target);
         }
     }
+    for img_path in &flags.images {
+        match crate::multimodal::load_image_attachment_in_workspace(workspace, img_path) {
+            Ok(att) => ctx.pending_images.push(att),
+            Err(e) => {
+                eprintln!("champ: invalid --image '{img_path}': {e}");
+                return 1;
+            }
+        }
+    }
     if let Some(ref import_path) = flags.import_session {
         match crate::session::import_session_file(
             workspace,
@@ -838,13 +939,19 @@ pub fn run_tui_sync(workspace: &Path, flags: &Flags) -> i32 {
         {
             Ok(()) => {}
             Err(e) => {
-                eprintln!("champ: failed to import session: {e}");
+                eprintln!(
+                    "champ: failed to import session ({})",
+                    session_load_failure_reason(&e)
+                );
                 return 1;
             }
         }
     } else if let Some(id) = flags.session.as_deref() {
         if let Err(e) = ctx.load_session(id) {
-            eprintln!("champ: failed to load session '{id}': {e}");
+            eprintln!(
+                "champ: failed to load requested session ({})",
+                session_load_failure_reason(&e)
+            );
             return 1;
         }
     } else {
@@ -853,8 +960,7 @@ pub fn run_tui_sync(workspace: &Path, flags: &Flags) -> i32 {
 
     let mut state = TuiState::new(workspace, &ctx, TuiTheme::from_flag(flags.theme.as_deref()));
     state.effective_permission_profile = profile.as_str().to_string();
-    state.mode_locked_reason =
-        crate::policy_cmd::permission_profile_lock_reason(flags, profile);
+    state.mode_locked_reason = crate::policy_cmd::permission_profile_lock_reason(flags, profile);
     let ssh_spec_raw = flags.ssh_workspace.clone().or_else(|| {
         let s = workspace.to_string_lossy().to_string();
         if crate::remote_ssh::is_ssh_workspace_spec(&s) {
@@ -913,8 +1019,8 @@ pub fn run_tui_sync(workspace: &Path, flags: &Flags) -> i32 {
 
     let (done_tx, done_rx) = mpsc::channel::<()>();
 
+    let rt_w = rt.clone();
     let worker = std::thread::spawn(move || {
-        let rt_w = tokio::runtime::Runtime::new().expect("tokio-worker");
         emit_integrations_sync(&ctx, &rt_w, &ev_tx);
         while let Ok(cmd) = cmd_rx.recv() {
             match cmd {
@@ -924,11 +1030,13 @@ pub fn run_tui_sync(workspace: &Path, flags: &Flags) -> i32 {
                 }
                 WorkerCmd::RunSetup => {
                     let exe = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("champ"));
-                    let output = std::process::Command::new(exe)
-                        .args(["setup", "--yes", "--ollama"])
-                        .current_dir(&ctx.workspace)
-                        .stdin(Stdio::null())
-                        .output();
+                    let output = rt_w.block_on(
+                        tokio::process::Command::new(exe)
+                            .args(["setup", "--yes", "--ollama"])
+                            .current_dir(&ctx.workspace)
+                            .stdin(Stdio::null())
+                            .output(),
+                    );
                     let info = match output {
                         Ok(out) if out.status.success() => {
                             let stdout_s = String::from_utf8_lossy(&out.stdout);
@@ -1118,16 +1226,7 @@ pub fn run_tui_sync(workspace: &Path, flags: &Flags) -> i32 {
                                 {
                                     return None;
                                 }
-                                loop {
-                                    if ab.load(Ordering::SeqCst) {
-                                        return None;
-                                    }
-                                    match rrx.recv_timeout(Duration::from_millis(100)) {
-                                        Ok(ans) => return ans,
-                                        Err(mpsc::RecvTimeoutError::Timeout) => continue,
-                                        Err(mpsc::RecvTimeoutError::Disconnected) => return None,
-                                    }
-                                }
+                                wait_for_tui_reply(&rrx, &ab, None)
                             }
                         })),
                         approve: Some(Box::new({
@@ -1144,16 +1243,7 @@ pub fn run_tui_sync(workspace: &Path, flags: &Flags) -> i32 {
                                 {
                                     return false;
                                 }
-                                loop {
-                                    if ab.load(Ordering::SeqCst) {
-                                        return false;
-                                    }
-                                    match rrx.recv_timeout(Duration::from_millis(100)) {
-                                        Ok(ok) => return ok,
-                                        Err(mpsc::RecvTimeoutError::Timeout) => continue,
-                                        Err(mpsc::RecvTimeoutError::Disconnected) => return false,
-                                    }
-                                }
+                                wait_for_tui_reply(&rrx, &ab, false)
                             }
                         })),
                         take_pending_model_switch: Some(Box::new({
@@ -1162,8 +1252,7 @@ pub fn run_tui_sync(workspace: &Path, flags: &Flags) -> i32 {
                             move || {
                                 let mut guard = slot.lock().unwrap_or_else(|e| e.into_inner());
                                 let (seq, target) = guard.take()?;
-                                let mut sguard =
-                                    seq_slot.lock().unwrap_or_else(|e| e.into_inner());
+                                let mut sguard = seq_slot.lock().unwrap_or_else(|e| e.into_inner());
                                 *sguard = Some(seq);
                                 Some(target)
                             }
@@ -1199,6 +1288,7 @@ pub fn run_tui_sync(workspace: &Path, flags: &Flags) -> i32 {
                         })),
                         abort: Some(turn_guard.abort_flag()),
                         cancel: Some(turn_guard.cancel_handle()),
+                        take_steering_messages: None,
                     };
                     let mut jsonl = None;
                     let sid = ctx.session_id.clone();
@@ -1472,6 +1562,51 @@ pub fn run_tui_sync(workspace: &Path, flags: &Flags) -> i32 {
         state.modal_transition.tick();
         state.toasts.tick();
         state.tick = state.tick.wrapping_add(1);
+        if state.pending_external_editor {
+            state.pending_external_editor = false;
+            let _ = disable_raw_mode();
+            let _ = execute!(
+                terminal.backend_mut(),
+                DisableMouseCapture,
+                DisableBracketedPaste,
+                LeaveAlternateScreen,
+                crossterm::cursor::Show
+            );
+            let res = super::events::compose_in_external_editor(&state.input);
+            let _ = enable_raw_mode();
+            let _ = execute!(
+                terminal.backend_mut(),
+                EnterAlternateScreen,
+                EnableBracketedPaste,
+                crossterm::cursor::SetCursorStyle::BlinkingBar
+            );
+            if last_mouse_capture {
+                let _ = execute!(terminal.backend_mut(), EnableMouseCapture);
+            }
+            let _ = terminal.clear();
+            match res {
+                Ok(edited) => {
+                    let normalized = edited
+                        .replace("\r\n", "\n")
+                        .replace('\r', "\n")
+                        .trim_end_matches('\n')
+                        .to_string();
+                    if normalized != state.input {
+                        state.push_composer_undo_snapshot();
+                        state.input = normalized;
+                        state.cursor_pos = state.input.len();
+                        state.input_scroll = 0;
+                    }
+                }
+                Err(e) => {
+                    state.toasts.push(
+                        super::components::toast::ToastLevel::Warning,
+                        e,
+                        48,
+                    );
+                }
+            }
+        }
         if state.pending_terminal_clear {
             state.pending_terminal_clear = false;
             let _ = terminal.clear();
@@ -1584,7 +1719,7 @@ pub fn repl_prompt_ask_user(
 
 /// Interactive line REPL (`champ --repl`) for non-alt-screen or piped interactive use.
 pub fn run_repl_sync(workspace: &Path, flags: &Flags) -> i32 {
-    let rt = tokio::runtime::Runtime::new().expect("tokio");
+    let rt = crate::runtime::shared_handle();
     let ep = match agent::resolve_flags_endpoint_in_workspace(workspace, flags) {
         Ok(e) => e,
         Err(e) => {
@@ -1624,19 +1759,31 @@ pub fn run_repl_sync(workspace: &Path, flags: &Flags) -> i32 {
             ctx.ssh_target = Some(target);
         }
     }
+    for img_path in &flags.images {
+        match crate::multimodal::load_image_attachment_in_workspace(workspace, img_path) {
+            Ok(att) => ctx.pending_images.push(att),
+            Err(e) => {
+                eprintln!("champ: invalid --image '{img_path}': {e}");
+                return 1;
+            }
+        }
+    }
     if let Some(ref import_path) = flags.import_session {
         match crate::session::import_session_file(
             workspace,
             Path::new(import_path),
             flags.session.as_deref(),
         )
-        .and_then(|sid| ctx.load_session(&sid).map(|n| (sid, n)))
+        .and_then(|sid| ctx.load_session(&sid))
         {
-            Ok((sid, n)) => {
-                println!("Imported session '{sid}' ({n} message(s) in context).");
+            Ok(n) => {
+                println!("Imported requested session ({n} message(s) in context).");
             }
             Err(e) => {
-                eprintln!("champ: failed to import session: {e}");
+                eprintln!(
+                    "champ: failed to import session ({})",
+                    session_load_failure_reason(&e)
+                );
                 return 1;
             }
         }
@@ -1644,11 +1791,14 @@ pub fn run_repl_sync(workspace: &Path, flags: &Flags) -> i32 {
         match ctx.load_session(id) {
             Ok(n) => {
                 if n > 0 {
-                    println!("Resumed session '{id}' ({n} message(s) in context).");
+                    println!("Resumed requested session ({n} message(s) in context).");
                 }
             }
             Err(e) => {
-                eprintln!("champ: failed to load session '{id}': {e}");
+                eprintln!(
+                    "champ: failed to load requested session ({})",
+                    session_load_failure_reason(&e)
+                );
                 return 1;
             }
         }
@@ -1831,4 +1981,106 @@ pub fn run_repl_sync(workspace: &Path, flags: &Flags) -> i32 {
     }
     rt.block_on(ctx.shutdown());
     0
+}
+
+/// Map raw session-load error text onto a static user-safe reason so raw session
+/// identifiers or paths are never emitted to terminal or CI logs.
+fn session_load_failure_reason(err: &str) -> &'static str {
+    let lower = err.to_ascii_lowercase();
+    if lower.contains("invalid session") {
+        "invalid session identifier"
+    } else if lower.contains("not found") || lower.contains("no such file") {
+        "session file not found"
+    } else if lower.contains("symlink") {
+        "refused symlinked session file"
+    } else if lower.contains("does not match") {
+        "session file path mismatch"
+    } else {
+        "failed to read session state"
+    }
+}
+
+#[cfg(test)]
+mod runtime_consolidation_tests {
+    use super::*;
+
+    #[test]
+    fn tui_worker_lifecycle_shuts_down_cleanly_on_single_shared_runtime() {
+        let ws = std::env::temp_dir().join(format!(
+            "champ-tui-single-rt-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&ws);
+        std::fs::create_dir_all(&ws).unwrap();
+
+        let rt = crate::runtime::shared_handle();
+        let ep = crate::agent::llm::LlmEndpoint {
+            id: "ep".into(),
+            name: "Ollama".into(),
+            kind: crate::agent::providers::ProviderKind::Ollama,
+            base_url: "http://127.0.0.1:11434".into(),
+            model: "llama3.2".into(),
+            api_key: None,
+            capabilities: crate::agent::providers::detect_capabilities(
+                crate::agent::providers::ProviderKind::Ollama,
+                "llama3.2",
+                None,
+            ),
+        };
+        let mut ctx = rt.block_on(AgentRuntimeContext::new(&ws, ep, true, false));
+        let (cmd_tx, cmd_rx) = mpsc::channel::<WorkerCmd>();
+        let (ev_tx, ev_rx) = mpsc::channel::<WorkerEvent>();
+        let (done_tx, done_rx) = mpsc::channel::<()>();
+
+        let rt_w = rt.clone();
+        let worker_rt_id = rt_w.id();
+        let worker = std::thread::spawn(move || {
+            emit_integrations_sync(&ctx, &rt_w, &ev_tx);
+            while let Ok(cmd) = cmd_rx.recv() {
+                if matches!(cmd, WorkerCmd::Quit) {
+                    break;
+                }
+            }
+            rt_w.block_on(ctx.shutdown());
+            let _ = done_tx.send(());
+        });
+
+        assert_eq!(rt.id(), worker_rt_id);
+        assert_eq!(crate::runtime::shared_runtime_init_count(), 1);
+        assert!(ev_rx.recv_timeout(Duration::from_secs(5)).is_ok());
+
+        cmd_tx.send(WorkerCmd::Quit).unwrap();
+        assert!(done_rx.recv_timeout(Duration::from_secs(5)).is_ok());
+        worker.join().expect("TUI worker exited cleanly");
+        assert_eq!(crate::runtime::shared_runtime_init_count(), 1);
+
+        let _ = std::fs::remove_dir_all(&ws);
+    }
+
+    #[test]
+    fn wait_for_tui_reply_returns_immediately_on_abort_or_reply() {
+        let abort = AtomicBool::new(false);
+        let (tx, rx) = mpsc::channel::<bool>();
+        tx.send(true).unwrap();
+        assert!(wait_for_tui_reply(&rx, &abort, false));
+
+        let (_tx2, rx2) = mpsc::channel::<bool>();
+        abort.store(true, Ordering::SeqCst);
+        assert!(!wait_for_tui_reply(&rx2, &abort, false));
+    }
+
+    #[test]
+    fn session_load_failure_reason_omits_raw_session_identifier() {
+        let reason = session_load_failure_reason("invalid session id: secret-sess-123");
+        assert_eq!(reason, "invalid session identifier");
+        assert!(!reason.contains("secret-sess-123"));
+        assert_eq!(
+            session_load_failure_reason("refusing symlinked session"),
+            "refused symlinked session file"
+        );
+        assert_eq!(
+            session_load_failure_reason("unexpected io failure"),
+            "failed to read session state"
+        );
+    }
 }

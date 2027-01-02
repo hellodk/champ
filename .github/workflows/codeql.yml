@@ -1,20 +1,17 @@
 name: CodeQL SAST
 
 on:
-  push:
-    branches: [master]
-    paths-ignore:
-      - "**/*.md"
-      - "docs/**"
-      - ".github/workflows/**"
-      - ".github/agents/**"
   pull_request:
     branches: [develop, master]
-    paths-ignore:
-      - "**/*.md"
-      - "docs/**"
-      - ".github/workflows/**"
-      - ".github/agents/**"
+    paths:
+      - "src/**"
+      - "webview-ui/**"
+      - "scripts/**"
+      - "shims/**"
+      - "cli-rs/**"
+      - "*.ts"
+      - "*.js"
+      - "*.mjs"
   schedule:
     - cron: "0 5 * * 1"
   workflow_dispatch:
@@ -31,13 +28,9 @@ concurrency:
 jobs:
   analyze:
     name: CodeQL (${{ matrix.language }})
-    # Skip automated release version-bump PRs and master release pushes;
-    # promotion PRs and weekly cron already cover SAST.
+    # Defense in depth: release version-bump PRs never modify analyzed source.
     if: >-
       ${{
-        !(github.event_name == 'push' &&
-          github.ref == 'refs/heads/master' &&
-          startsWith(github.event.head_commit.message, 'chore(release):')) &&
         !(github.event_name == 'pull_request' &&
           startsWith(github.head_ref, 'release/v'))
       }}

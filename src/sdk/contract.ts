@@ -38,6 +38,12 @@ export const RPC_EXTENSION_METHODS = [
   "list_lsp",
   "load_session",
   "hydrate_transcript",
+  "get_capabilities",
+  "set_plan_mode",
+  "rewind",
+  "search_sessions",
+  "fork_session",
+  "steer",
 ] as const;
 
 export const RPC_NOTIFICATIONS = [
@@ -120,7 +126,17 @@ export interface NotificationParamsMap {
   };
   "tool.completed": { id: string; name: string; output: unknown };
   "tool.failed": { id: string; name: string; output: unknown };
-  usage: { inputTokens: number; outputTokens: number };
+  usage: {
+    inputTokens?: number;
+    outputTokens?: number;
+    promptTokens?: number;
+    completionTokens?: number;
+    totalTokens?: number;
+    cacheReadTokens?: number;
+    cacheCreationTokens?: number;
+    estimatedCostUsd?: number;
+    cumulativeCostUsd?: number;
+  };
   error: { message: string };
   "approval.required": { token: string; description: string };
   "turn.done": { id?: string | number; status: TurnStatus; error?: string };

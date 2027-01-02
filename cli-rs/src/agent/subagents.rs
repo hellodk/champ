@@ -371,7 +371,15 @@ pub fn run_subagent_with_lifecycle<'a>(
     auto_approve: bool,
     lifecycle: Arc<RuntimeLifecycle>,
 ) -> Pin<Box<dyn Future<Output = Result<SubagentOutcome, String>> + Send + 'a>> {
-    run_subagent_with_activity(workspace, parent_ep, req, parent_read_only, auto_approve, lifecycle, None)
+    run_subagent_with_activity(
+        workspace,
+        parent_ep,
+        req,
+        parent_read_only,
+        auto_approve,
+        lifecycle,
+        None,
+    )
 }
 
 pub fn run_subagent_with_activity<'a>(
@@ -467,7 +475,8 @@ pub fn run_subagent_with_activity<'a>(
             }
         };
 
-        let child_read_only = parent_read_only || req.read_only || req.permission_profile.read_only();
+        let child_read_only =
+            parent_read_only || req.read_only || req.permission_profile.read_only();
         let child_auto_approve = auto_approve && req.permission_profile.auto_approve();
         let system_prompt = format!(
             "You are a focused Champ subagent acting as '{}'. Complete the delegated task thoroughly using your tools and return a concise, factual summary of findings and changes.",
@@ -492,7 +501,20 @@ pub fn run_subagent_with_activity<'a>(
         ctx.allowed_tools = req.allowed_tools;
         ctx.allowed_write_paths = req.allowed_write_paths;
         ctx.ssh_target = req.ssh_target;
-        ctx.run_budget = req.budget;
+        ctx.run_budget = req.budget.clone();
+        let deadline = effective_deadline(
+            None,
+            req.budget
+                .as_ref()
+                .and_then(|b| b.max_elapsed_secs)
+                .map(Duration::from_secs),
+        );
+        let retry_policy = SubagentRetryPolicy::default();
+        let max_attempts = if child_read_only {
+            1 + u32::from(retry_policy.max_retries)
+        } else {
+            1
+        };
         let mut hooks = TurnHooks {
             abort: Some(turn.abort_flag()),
             cancel: Some(turn.cancel_handle()),
@@ -504,17 +526,52 @@ pub fn run_subagent_with_activity<'a>(
             ..TurnHooks::default()
         };
         let mut jsonl = None;
-        let res = super::run_loop_with_ctx(
-            &mut ctx,
-            &req.task,
-            None,
-            req.max_iterations.clamp(1, 25),
-            true,
-            &mut hooks,
-            &mut jsonl,
-            None,
-        )
-        .await;
+        let mut attempt = 0u32;
+        let res = loop {
+            attempt += 1;
+            let run_fut = super::run_loop_with_ctx(
+                &mut ctx,
+                &req.task,
+                None,
+                req.max_iterations.clamp(1, 25),
+                true,
+                &mut hooks,
+                &mut jsonl,
+                None,
+            );
+            let outcome = if let Some(dl) = deadline {
+                let remaining = dl.saturating_duration_since(Instant::now());
+                if remaining.is_zero() {
+                    Err("subagent deadline exceeded".to_string())
+                } else {
+                    match tokio::time::timeout(remaining, run_fut).await {
+                        Ok(r) => r,
+                        Err(_) => {
+                            turn.abort_flag()
+                                .store(true, std::sync::atomic::Ordering::SeqCst);
+                            Err("subagent deadline exceeded".to_string())
+                        }
+                    }
+                }
+            } else {
+                run_fut.await
+            };
+            let should_retry = match &outcome {
+                Err(msg) if attempt < max_attempts && !turn.is_cancelled() => {
+                    let lower = msg.to_ascii_lowercase();
+                    lower.contains("http 429")
+                        || lower.contains("http 503")
+                        || lower.contains("connection reset")
+                        || lower.contains("overloaded")
+                }
+                _ => false,
+            };
+            if should_retry {
+                tokio::time::sleep(Duration::from_millis(retry_policy.backoff_ms)).await;
+                continue;
+            }
+            break outcome;
+        };
         let usage = ctx.last_budget_usage.clone();
         let stop_from_ctx = ctx.last_stop_reason.clone();
         ctx.shutdown().await;
@@ -529,7 +586,9 @@ pub fn run_subagent_with_activity<'a>(
                 let terminal = match state {
                     SubagentRunState::Completed => TerminalStatus::Completed,
                     SubagentRunState::Cancelled => TerminalStatus::Cancelled,
-                    SubagentRunState::Partial => TerminalStatus::from_loop_status(status, cancelled),
+                    SubagentRunState::Partial => {
+                        TerminalStatus::from_loop_status(status, cancelled)
+                    }
                     SubagentRunState::TimedOut
                     | SubagentRunState::BudgetExhausted
                     | SubagentRunState::PolicyDenied
@@ -566,7 +625,11 @@ pub fn run_subagent_with_activity<'a>(
                     workspace,
                     "subagent",
                     &policy.decision,
-                    if stop_reason.is_success() { "ok" } else { "stopped" },
+                    if stop_reason.is_success() {
+                        "ok"
+                    } else {
+                        "stopped"
+                    },
                     Some(&req.role),
                 );
                 Ok(SubagentOutcome {
@@ -902,7 +965,10 @@ mod tests {
         let parent_deadline = now + Duration::from_secs(10);
         let eff = effective_deadline(Some(parent_deadline), Some(Duration::from_secs(60)))
             .expect("deadline");
-        assert_eq!(eff, parent_deadline, "child must not extend parent deadline");
+        assert_eq!(
+            eff, parent_deadline,
+            "child must not extend parent deadline"
+        );
     }
 
     #[test]

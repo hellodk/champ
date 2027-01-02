@@ -4,6 +4,13 @@ on:
   pull_request:
     branches:
       - develop
+    paths:
+      - "package.json"
+      - "pnpm-lock.yaml"
+      - "cli-rs/Cargo.toml"
+      - "cli-rs/Cargo.lock"
+      - ".github/workflows/**"
+      - ".github/actions/**"
 
 permissions:
   contents: write

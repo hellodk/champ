@@ -14,6 +14,189 @@ pub fn run_doctor(workspace: &Path) -> (i32, String, String) {
     run_doctor_for_endpoint(workspace, None).0
 }
 
+pub fn run_doctor_with_args(workspace: &Path, argv: &[String]) -> (i32, String, String) {
+    if let Some(pos) = argv.iter().position(|a| a == "--bundle" || a.starts_with("--bundle=")) {
+        let out_path = if let Some(val) = argv[pos].strip_prefix("--bundle=") {
+            std::path::PathBuf::from(val)
+        } else if let Some(next) = argv.get(pos + 1).filter(|s| !s.starts_with('-')) {
+            std::path::PathBuf::from(next)
+        } else {
+            let ts = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_secs())
+                .unwrap_or(0);
+            std::env::temp_dir().join(format!("champ-doctor-bundle-{ts}.tar.gz"))
+        };
+        return match generate_doctor_bundle(workspace, &out_path) {
+            Ok(summary) => (
+                0,
+                format!("Wrote redacted support bundle to {}\n{summary}", out_path.display()),
+                String::new(),
+            ),
+            Err(e) => (1, String::new(), format!("champ doctor --bundle failed: {e}\n")),
+        };
+    }
+    run_doctor(workspace)
+}
+
+/// Generate a fully secret-scrubbed, source-code-free support diagnostic bundle
+/// (`.json` or `.tar.gz`) containing OS/arch, version, sandbox/TLS/LSP/MCP probes,
+/// and redacted diagnostic log tails (#807).
+pub fn generate_doctor_bundle(workspace: &Path, output_path: &Path) -> Result<String, String> {
+    let ((exit_code, raw_doctor, _), llm_ok, llm_latency_ms) =
+        run_doctor_for_endpoint(workspace, None);
+    let scrubbed_doctor = crate::security::scrub_secrets_unbounded(&raw_doctor);
+    let (sandboxed, sandbox_label) = sandbox_status();
+    let mcp_configs = crate::mcp_client::load_mcp_configs(workspace);
+    let mcp_names: Vec<serde_json::Value> = mcp_configs
+        .iter()
+        .map(|c| {
+            serde_json::json!({
+                "name": c.name,
+                "transport": format!("{:?}", c.transport).to_ascii_lowercase()
+            })
+        })
+        .collect();
+
+    let diag_tail = crate::diag_log::tail_lines(50)
+        .into_iter()
+        .map(|line| crate::security::scrub_secrets_unbounded(&line))
+        .collect::<Vec<_>>();
+
+    let (_, exported_cfg, _) =
+        config_cmd::run_config(workspace, ConfigCommand::Export { redact: true });
+    let scrubbed_cfg = crate::security::scrub_secrets_unbounded(&exported_cfg);
+
+    let bundle_doc = serde_json::json!({
+        "schemaVersion": 1,
+        "generatedAtUnixSecs": std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0),
+        "version": crate::version_string(),
+        "os": std::env::consts::OS,
+        "arch": std::env::consts::ARCH,
+        "doctorExitCode": exit_code,
+        "llmReachable": llm_ok,
+        "llmLatencyMs": llm_latency_ms,
+        "sandbox": {
+            "active": sandboxed,
+            "status": sandbox_label,
+            "mode": format!("{:?}", os_isolation_mode()).to_ascii_lowercase(),
+        },
+        "tls": {
+            "sslCertFileConfigured": std::env::var("SSL_CERT_FILE").is_ok(),
+            "sslCertDirConfigured": std::env::var("SSL_CERT_DIR").is_ok(),
+            "httpsProxyConfigured": std::env::var("HTTPS_PROXY").is_ok() || std::env::var("https_proxy").is_ok(),
+        },
+        "mcpServers": mcp_names,
+        "redactedConfigSummary": scrubbed_cfg,
+        "doctorReport": scrubbed_doctor,
+        "recentDiagnostics": diag_tail,
+    });
+
+    let json_bytes = serde_json::to_vec_pretty(&bundle_doc)
+        .map_err(|e| format!("serialize doctor bundle: {e}"))?;
+
+    if let Some(parent) = output_path.parent() {
+        if !parent.as_os_str().is_empty() {
+            std::fs::create_dir_all(parent)
+                .map_err(|e| format!("create output dir {}: {e}", parent.display()))?;
+        }
+    }
+
+    let is_tar_gz = output_path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .is_some_and(|n| n.ends_with(".tar.gz") || n.ends_with(".tgz"));
+
+    if is_tar_gz {
+        let tar = build_single_file_tar("doctor-bundle.json", &json_bytes);
+        let gz = gzip_store_bytes(&tar);
+        crate::security::write_atomic_secure(output_path, &gz, true)?;
+    } else {
+        crate::security::write_atomic_secure(output_path, &json_bytes, true)?;
+    }
+
+    Ok(format!(
+        "Bundle size: {} bytes (redacted, source-free)\n",
+        std::fs::metadata(output_path).map(|m| m.len()).unwrap_or(0)
+    ))
+}
+
+fn build_single_file_tar(name: &str, data: &[u8]) -> Vec<u8> {
+    let mut header = [0u8; 512];
+    let name_bytes = name.as_bytes();
+    let nlen = name_bytes.len().min(100);
+    header[..nlen].copy_from_slice(&name_bytes[..nlen]);
+    header[100..108].copy_from_slice(b"0000600\0");
+    header[108..116].copy_from_slice(b"0000000\0");
+    header[116..124].copy_from_slice(b"0000000\0");
+    let size_oct = format!("{:011o}\0", data.len());
+    header[124..136].copy_from_slice(size_oct.as_bytes());
+    let mtime = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let mtime_oct = format!("{mtime:011o}\0");
+    header[136..148].copy_from_slice(mtime_oct.as_bytes());
+    header[148..156].copy_from_slice(b"        ");
+    header[156] = b'0';
+    header[257..263].copy_from_slice(b"ustar\0");
+    header[263..265].copy_from_slice(b"00");
+    let checksum: u32 = header.iter().map(|&b| b as u32).sum();
+    let chk_oct = format!("{checksum:06o}\0 ");
+    header[148..156].copy_from_slice(chk_oct.as_bytes());
+
+    let mut tar = Vec::with_capacity(512 + data.len() + 1536);
+    tar.extend_from_slice(&header);
+    tar.extend_from_slice(data);
+    let pad = (512 - (data.len() % 512)) % 512;
+    tar.resize(tar.len() + pad, 0);
+    // Two 512-byte zero blocks mark end-of-archive.
+    tar.resize(tar.len() + 1024, 0);
+    tar
+}
+
+fn crc32_ieee(data: &[u8]) -> u32 {
+    let mut crc = 0xffff_ffffu32;
+    for &byte in data {
+        crc ^= byte as u32;
+        for _ in 0..8 {
+            if (crc & 1) != 0 {
+                crc = (crc >> 1) ^ 0xedb8_8320;
+            } else {
+                crc >>= 1;
+            }
+        }
+    }
+    !crc
+}
+
+/// Produce a valid RFC 1952 gzip stream using DEFLATE stored blocks (zero external deps).
+fn gzip_store_bytes(data: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(data.len() + 32);
+    // Gzip header: ID1, ID2, CM=8 (deflate), FLG=0, MTIME=0, XFL=0, OS=255
+    out.extend_from_slice(&[0x1f, 0x8b, 0x08, 0x00, 0, 0, 0, 0, 0x00, 0xff]);
+    let chunks: Vec<&[u8]> = if data.is_empty() {
+        vec![&[][..]]
+    } else {
+        data.chunks(65_535).collect()
+    };
+    for (idx, chunk) in chunks.iter().enumerate() {
+        let is_final = if idx + 1 == chunks.len() { 1u8 } else { 0u8 };
+        out.push(is_final); // BFINAL + BTYPE=00 (stored)
+        let len = chunk.len() as u16;
+        let nlen = !len;
+        out.extend_from_slice(&len.to_le_bytes());
+        out.extend_from_slice(&nlen.to_le_bytes());
+        out.extend_from_slice(chunk);
+    }
+    out.extend_from_slice(&crc32_ieee(data).to_le_bytes());
+    out.extend_from_slice(&(data.len() as u32).to_le_bytes());
+    out
+}
+
 /// Run Champ Doctor, optionally probing the caller's active in-session `LlmEndpoint`
 /// instead of only the saved default assignment. Returns `((exit_code, stdout, stderr), llm_ok, llm_latency_ms)`.
 pub fn run_doctor_for_endpoint(
@@ -529,5 +712,61 @@ mod tests {
             check_openssh_meets_min("OpenSSH_for_Windows_8.6p1, LibreSSL 3.4.3"),
             Ok((8, 6))
         );
+    }
+
+    #[test]
+    fn doctor_bundle_redacts_secrets_and_excludes_workspace_source_contents() {
+        let _guard = crate::security::TEST_ENV_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let base = std::env::temp_dir().join(format!("champ-doctor-bundle-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let ws = base.join("ws");
+        let home = base.join("home");
+        std::fs::create_dir_all(ws.join("src")).unwrap();
+        std::fs::create_dir_all(home.join(".champ/logs")).unwrap();
+        std::fs::write(
+            ws.join("src/secret_code.rs"),
+            "const PROPRIETARY_MARKER_998877: &str = \"super_secret_business_logic\";\n",
+        )
+        .unwrap();
+        std::fs::write(
+            home.join(".champ/logs/champ.log"),
+            "2026-01-01 auth failed with sk-proj-supersecretkey1234567890abcdef\n",
+        )
+        .unwrap();
+
+        let prev_home = std::env::var("CHAMP_HOME").ok();
+        let prev_key = std::env::var("OPENAI_API_KEY").ok();
+        std::env::set_var("CHAMP_HOME", &home);
+        std::env::set_var("OPENAI_API_KEY", "sk-live-secret999999999999999999999");
+
+        let json_out = base.join("bundle.json");
+        generate_doctor_bundle(&ws, &json_out).expect("json bundle");
+        let raw = std::fs::read_to_string(&json_out).unwrap();
+        assert!(!raw.contains("sk-proj-supersecretkey1234567890abcdef"));
+        assert!(!raw.contains("sk-live-secret999999999999999999999"));
+        assert!(!raw.contains("PROPRIETARY_MARKER_998877"));
+        assert!(!raw.contains("super_secret_business_logic"));
+        let parsed: serde_json::Value = serde_json::from_str(&raw).expect("valid bundle JSON");
+        assert_eq!(parsed["schemaVersion"], 1);
+        assert!(parsed["sandbox"]["status"].is_string());
+
+        let tgz_out = base.join("bundle.tar.gz");
+        generate_doctor_bundle(&ws, &tgz_out).expect("tar.gz bundle");
+        let gz_bytes = std::fs::read(&tgz_out).unwrap();
+        assert_eq!(&gz_bytes[..2], &[0x1f, 0x8b], "valid gzip magic");
+
+        if let Some(v) = prev_home {
+            std::env::set_var("CHAMP_HOME", v);
+        } else {
+            std::env::remove_var("CHAMP_HOME");
+        }
+        if let Some(v) = prev_key {
+            std::env::set_var("OPENAI_API_KEY", v);
+        } else {
+            std::env::remove_var("OPENAI_API_KEY");
+        }
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

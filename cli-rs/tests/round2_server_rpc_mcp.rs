@@ -1479,6 +1479,7 @@ async fn mcp_sse_shared_post_url_multiline_data_and_fast_fail_on_dead_stream() {
         bearer_token: None,
         headers: HashMap::new(),
         allow_channel_events: false,
+        oauth: None,
     };
     let mut mgr = McpManager::connect_configs(vec![cfg]).await;
     assert!(mgr.has_tool("mcp_sse__ping"));
@@ -1487,11 +1488,20 @@ async fn mcp_sse_shared_post_url_multiline_data_and_fast_fail_on_dead_stream() {
         "updated endpoint event must propagate to shared SseConn.post_url"
     );
 
-    // Close the SSE stream by dropping the sole sender, wait briefly for reader_task to notice EOF.
+    // Close the SSE stream while server is still alive -> bounded auto-reconnect recovers cleanly (#797).
+    drop(sse_tx_slot.lock().await.take());
+    tokio::time::sleep(Duration::from_millis(80)).await;
+    let reconnected = mgr.call_tool("mcp_sse__ping", &json!({})).await;
+    assert!(
+        reconnected.is_ok(),
+        "dropped SSE stream should auto-reconnect cleanly when server is up: {reconnected:?}"
+    );
+
+    // Now stop the server completely and drop the SSE stream -> must fail fast (<2s), NOT hang 30s!
+    srv.abort();
     drop(sse_tx_slot.lock().await.take());
     tokio::time::sleep(Duration::from_millis(80)).await;
 
-    // Subsequent request on dead SSE stream must fail fast (<2s), NOT hang 30s!
     let t0 = Instant::now();
     let res = mgr.call_tool("mcp_sse__ping", &json!({})).await;
     assert!(res.is_err());
@@ -1502,7 +1512,6 @@ async fn mcp_sse_shared_post_url_multiline_data_and_fast_fail_on_dead_stream() {
     );
 
     mgr.shutdown().await;
-    srv.abort();
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -1580,6 +1589,7 @@ async fn mcp_http_multiline_sse_response_parsing() {
         bearer_token: None,
         headers: HashMap::new(),
         allow_channel_events: false,
+        oauth: None,
     };
     let mut mgr = McpManager::connect_configs(vec![cfg]).await;
     assert!(mgr.has_tool("mcp_hsse__multi"));
@@ -1673,6 +1683,7 @@ printf '{"jsonrpc":"2.0","id":4,"result":{"prompts":[]}}\n'
             bearer_token: None,
             headers: HashMap::new(),
             allow_channel_events: false,
+            oauth: None,
         };
         let mut mgr = McpManager::connect_configs(vec![cfg]).await;
         assert!(
@@ -1847,6 +1858,7 @@ async fn mcp_tool_schema_and_description_bounds() {
         bearer_token: None,
         headers: HashMap::new(),
         allow_channel_events: false,
+        oauth: None,
     };
     let mut mgr = McpManager::connect_configs(vec![cfg]).await;
     assert!(mgr.has_tool("mcp_b__safe"));
