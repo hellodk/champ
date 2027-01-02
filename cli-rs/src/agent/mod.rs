@@ -8,9 +8,11 @@ pub mod llm;
 pub mod loop_guard;
 pub mod output_buffer;
 pub mod providers;
+pub mod pty;
 pub mod recovery;
 pub mod runtime_lifecycle;
 mod sandbox;
+pub mod seatbelt;
 pub mod subagents;
 pub mod tool_lifecycle;
 pub mod tool_preview;
@@ -1692,6 +1694,10 @@ pub async fn run_loop_with_ctx(
     let mut loop_guard = loop_guard::LoopGuard::default();
     let mut loop_guard_triggers: u32 = 0;
     let turn_started = std::time::Instant::now();
+    let turn_start_unix_ns = crate::telemetry::now_unix_nanos();
+    let turn_trace_id = crate::telemetry::new_trace_id();
+    let turn_root_span_id = crate::telemetry::new_span_id();
+    let usage_at_turn_start = ctx.cumulative_usage.clone();
     let turn_budget = wall_clock::turn_wall_clock_budget();
     let base_budget = ctx.run_budget.clone().unwrap_or_else(|| {
         let mut env_budget = budget::RunBudget::from_env();
@@ -1715,6 +1721,17 @@ pub async fn run_loop_with_ctx(
     let mut turn_file_cp_id: Option<String> = None;
 
     for iter in 0..max_iter {
+        if ctx.mcp.refresh_dirty_tools().await > 0 {
+            tools = ctx.tool_specs();
+        }
+        for ev in ctx.mcp.drain_channel_events() {
+            if ev.method != "notifications/tools/list_changed" {
+                ctx.messages.push(json!({
+                    "role": "user",
+                    "content": ev.to_framed_prompt()
+                }));
+            }
+        }
         if hooks.is_cancelled() {
             ctx.last_stop_reason = Some(budget::StopReason::UserCancelled);
             ctx.last_budget_usage = Some(budget_tracker.usage());
@@ -2149,8 +2166,61 @@ pub async fn run_loop_with_ctx(
                 continue;
             }
             ctx.last_stop_reason = Some(budget::StopReason::Completed);
-            ctx.last_budget_usage = Some(budget_tracker.usage());
+            let final_budget_usage = budget_tracker.usage();
+            ctx.last_budget_usage = Some(final_budget_usage.clone());
             advance_turn_phase(&mut turn_sm, turn_state::TurnPhase::Completed)?;
+            let turn_span = crate::telemetry::TelemetrySpan {
+                trace_id: turn_trace_id,
+                span_id: turn_root_span_id,
+                parent_span_id: None,
+                name: "champ.turn".into(),
+                start_time_unix_nano: turn_start_unix_ns,
+                end_time_unix_nano: crate::telemetry::now_unix_nanos(),
+                ok: true,
+                attributes: vec![
+                    (
+                        "llm.model".into(),
+                        crate::telemetry::TelemetryAttr::Str(ctx.endpoint.model.clone()),
+                    ),
+                    (
+                        "llm.provider".into(),
+                        crate::telemetry::TelemetryAttr::Str(ctx.endpoint.kind.as_str().to_string()),
+                    ),
+                    (
+                        "champ.iterations".into(),
+                        crate::telemetry::TelemetryAttr::Int((iter + 1) as i64),
+                    ),
+                    (
+                        "champ.tool_calls".into(),
+                        crate::telemetry::TelemetryAttr::Int(final_budget_usage.tool_calls as i64),
+                    ),
+                ],
+            };
+            let turn_metrics = crate::telemetry::TurnMetrics {
+                duration_ms: turn_started.elapsed().as_millis() as u64,
+                prompt_tokens: ctx
+                    .cumulative_usage
+                    .prompt_tokens
+                    .saturating_sub(usage_at_turn_start.prompt_tokens),
+                completion_tokens: ctx
+                    .cumulative_usage
+                    .completion_tokens
+                    .saturating_sub(usage_at_turn_start.completion_tokens),
+                cache_read_tokens: ctx
+                    .cumulative_usage
+                    .cache_read_tokens
+                    .saturating_sub(usage_at_turn_start.cache_read_tokens),
+                estimated_cost_usd: (ctx.cumulative_usage.estimated_cost_usd
+                    - usage_at_turn_start.estimated_cost_usd)
+                    .max(0.0),
+                tool_calls: final_budget_usage.tool_calls as u64,
+                tool_failures: 0,
+                compactions: 0,
+                policy_denials: 0,
+                model: ctx.endpoint.model.clone(),
+                provider: ctx.endpoint.kind.as_str().to_string(),
+            };
+            crate::telemetry::spawn_export_if_enabled(vec![turn_span], turn_metrics);
             return Ok((resp.content, "success"));
         }
 

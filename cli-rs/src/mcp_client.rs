@@ -63,6 +63,121 @@ pub enum McpTransport {
     Sse,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct McpOAuthConfig {
+    pub client_id: String,
+    pub auth_url: String,
+    pub token_url: String,
+    #[serde(default)]
+    pub scopes: Vec<String>,
+    #[serde(default)]
+    pub redirect_uri: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PkcePair {
+    pub code_verifier: String,
+    pub code_challenge: String,
+    pub method: &'static str,
+}
+
+fn base64url_no_pad(bytes: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+    let mut out = String::with_capacity((bytes.len() * 4).div_ceil(3));
+    for chunk in bytes.chunks(3) {
+        let b0 = chunk[0] as u32;
+        let b1 = if chunk.len() > 1 { chunk[1] as u32 } else { 0 };
+        let b2 = if chunk.len() > 2 { chunk[2] as u32 } else { 0 };
+        let n = (b0 << 16) | (b1 << 8) | b2;
+        out.push(TABLE[((n >> 18) & 0x3f) as usize] as char);
+        out.push(TABLE[((n >> 12) & 0x3f) as usize] as char);
+        if chunk.len() > 1 {
+            out.push(TABLE[((n >> 6) & 0x3f) as usize] as char);
+        }
+        if chunk.len() > 2 {
+            out.push(TABLE[(n & 0x3f) as usize] as char);
+        }
+    }
+    out
+}
+
+/// Generate a RFC 7636 PKCE (`S256`) code verifier and challenge pair for MCP OAuth 2.0.
+pub fn generate_pkce_pair() -> PkcePair {
+    use sha2::{Digest, Sha256};
+    let mut raw = [0u8; 32];
+    let _ = getrandom::fill(&mut raw);
+    let verifier = base64url_no_pad(&raw);
+    let challenge = base64url_no_pad(&Sha256::digest(verifier.as_bytes()));
+    PkcePair {
+        code_verifier: verifier,
+        code_challenge: challenge,
+        method: "S256",
+    }
+}
+
+/// Construct an OAuth 2.0 + PKCE authorization URL for an MCP server.
+pub fn build_oauth_authorize_url(
+    cfg: &McpOAuthConfig,
+    pkce: &PkcePair,
+    state: &str,
+) -> Result<String, String> {
+    let mut url = reqwest::Url::parse(cfg.auth_url.trim())
+        .map_err(|e| format!("invalid MCP OAuth auth_url: {e}"))?;
+    {
+        let mut q = url.query_pairs_mut();
+        q.append_pair("response_type", "code")
+            .append_pair("client_id", &cfg.client_id)
+            .append_pair("code_challenge", &pkce.code_challenge)
+            .append_pair("code_challenge_method", pkce.method)
+            .append_pair("state", state);
+        if let Some(ref redir) = cfg.redirect_uri {
+            q.append_pair("redirect_uri", redir);
+        }
+        if !cfg.scopes.is_empty() {
+            q.append_pair("scope", &cfg.scopes.join(" "));
+        }
+    }
+    Ok(url.to_string())
+}
+
+/// Exchange an OAuth authorization code + PKCE verifier for a bearer access token.
+pub async fn exchange_oauth_code(
+    cfg: &McpOAuthConfig,
+    code: &str,
+    code_verifier: &str,
+) -> Result<String, String> {
+    let client = build_pinned_http_client(&cfg.token_url).await?;
+    let mut form = vec![
+        ("grant_type", "authorization_code"),
+        ("client_id", cfg.client_id.as_str()),
+        ("code", code),
+        ("code_verifier", code_verifier),
+    ];
+    let redir_owned = cfg.redirect_uri.clone();
+    if let Some(ref r) = redir_owned {
+        form.push(("redirect_uri", r.as_str()));
+    }
+    let resp = client
+        .post(&cfg.token_url)
+        .form(&form)
+        .send()
+        .await
+        .map_err(|e| format!("MCP OAuth token exchange failed: {e}"))?;
+    if !resp.status().is_success() {
+        return Err(format!("MCP OAuth token endpoint HTTP {}", resp.status()));
+    }
+    let body: Value = resp
+        .json()
+        .await
+        .map_err(|e| format!("invalid MCP OAuth token response: {e}"))?;
+    body.get("access_token")
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .ok_or_else(|| "MCP OAuth token response missing access_token".to_string())
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct McpServerConfig {
     pub name: String,
@@ -75,6 +190,8 @@ pub struct McpServerConfig {
     pub headers: HashMap<String, String>,
     #[serde(default)]
     pub allow_channel_events: bool,
+    #[serde(default)]
+    pub oauth: Option<McpOAuthConfig>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -431,6 +548,11 @@ fn parse_server_entry(name: &str, v: &Value, allow_env: bool) -> Option<McpServe
         .and_then(|b| b.as_bool())
         .unwrap_or(false);
 
+    let oauth = v
+        .get("oauth")
+        .and_then(|o| serde_json::from_value::<McpOAuthConfig>(o.clone()).ok())
+        .filter(|o| !o.client_id.trim().is_empty() && !o.auth_url.trim().is_empty());
+
     Some(McpServerConfig {
         name: name.to_string(),
         transport,
@@ -441,6 +563,7 @@ fn parse_server_entry(name: &str, v: &Value, allow_env: bool) -> Option<McpServe
         bearer_token,
         headers,
         allow_channel_events,
+        oauth,
     })
 }
 
@@ -677,15 +800,38 @@ enum ConnInner {
 }
 
 struct ConnectedServer {
-    _config: McpServerConfig,
+    config: McpServerConfig,
     inner: ConnInner,
     next_id: AtomicU64,
-    tools: Vec<McpToolSpec>,
-    resource_count: usize,
-    prompt_count: usize,
+    tools: std::sync::RwLock<Vec<McpToolSpec>>,
+    tools_dirty: Arc<AtomicBool>,
+    event_bus: Arc<crate::mcp_events::McpEventBus>,
+    resource_count: std::sync::atomic::AtomicUsize,
+    prompt_count: std::sync::atomic::AtomicUsize,
+}
+
+fn dispatch_unsolicited_notification(
+    server_name: &str,
+    msg: &Value,
+    tools_dirty: &AtomicBool,
+    event_bus: &crate::mcp_events::McpEventBus,
+) {
+    if let Some(ev) = crate::mcp_events::parse_unsolicited_notification(server_name, msg) {
+        if ev.method == "notifications/tools/list_changed" {
+            tools_dirty.store(true, Ordering::SeqCst);
+        }
+        let _ = event_bus.ingest(ev);
+    }
 }
 
 impl ConnectedServer {
+    fn tools_snapshot(&self) -> Vec<McpToolSpec> {
+        self.tools
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
     async fn request(&self, method: &str, params: Value) -> Result<Value, String> {
         let id = self.next_id.fetch_add(1, Ordering::SeqCst);
         let req = json!({
@@ -732,6 +878,15 @@ impl ConnectedServer {
                                 .flush()
                                 .await
                                 .map_err(|e| format!("mcp stdio flush reply: {e}"))?;
+                            continue;
+                        }
+                        if msg.get("id").is_none() && msg.get("method").is_some() {
+                            dispatch_unsolicited_notification(
+                                &self.config.name,
+                                &msg,
+                                &self.tools_dirty,
+                                &self.event_bus,
+                            );
                             continue;
                         }
                         if msg.get("id").and_then(|v| v.as_u64()) == Some(id) {
@@ -967,9 +1122,9 @@ struct McpToolIndexEntry {
 }
 
 pub struct McpManager {
-    servers: HashMap<String, Arc<ConnectedServer>>,
-    errors: HashMap<String, String>,
-    tool_index: HashMap<String, McpToolIndexEntry>,
+    servers: std::sync::RwLock<HashMap<String, Arc<ConnectedServer>>>,
+    errors: std::sync::RwLock<HashMap<String, String>>,
+    tool_index: std::sync::RwLock<HashMap<String, McpToolIndexEntry>>,
     configs: Vec<McpServerConfig>,
     event_bus: Arc<crate::mcp_events::McpEventBus>,
 }
@@ -997,9 +1152,9 @@ impl McpManager {
                 })
                 .join()
                 .unwrap_or_else(|_| Self {
-                    servers: HashMap::new(),
-                    errors: HashMap::new(),
-                    tool_index: HashMap::new(),
+                    servers: std::sync::RwLock::new(HashMap::new()),
+                    errors: std::sync::RwLock::new(HashMap::new()),
+                    tool_index: std::sync::RwLock::new(HashMap::new()),
                     configs: Vec::new(),
                     event_bus: Arc::new(crate::mcp_events::McpEventBus::new(
                         std::collections::HashSet::new(),
@@ -1017,14 +1172,26 @@ impl McpManager {
     }
 
     pub async fn connect_configs(configs: Vec<McpServerConfig>) -> Self {
+        let allowed_channels: std::collections::HashSet<String> = configs
+            .iter()
+            .filter(|c| c.allow_channel_events)
+            .map(|c| c.name.clone())
+            .collect();
+        let event_bus = Arc::new(crate::mcp_events::McpEventBus::new(
+            allowed_channels,
+            30,
+            Duration::from_secs(60),
+            128,
+        ));
+
         let mut servers = HashMap::new();
         let mut errors = HashMap::new();
         let mut tool_index = HashMap::new();
 
         for cfg in &configs {
-            match connect_one(cfg).await {
+            match connect_one(cfg, Arc::clone(&event_bus)).await {
                 Ok(conn) => {
-                    for t in &conn.tools {
+                    for t in conn.tools_snapshot() {
                         if tool_index.contains_key(&t.qualified_name) {
                             eprintln!(
                                 "champ: ignoring duplicate MCP tool registration '{}'",
@@ -1049,22 +1216,10 @@ impl McpManager {
             }
         }
 
-        let allowed_channels: std::collections::HashSet<String> = configs
-            .iter()
-            .filter(|c| c.allow_channel_events)
-            .map(|c| c.name.clone())
-            .collect();
-        let event_bus = Arc::new(crate::mcp_events::McpEventBus::new(
-            allowed_channels,
-            30,
-            Duration::from_secs(60),
-            128,
-        ));
-
         Self {
-            servers,
-            errors,
-            tool_index,
+            servers: std::sync::RwLock::new(servers),
+            errors: std::sync::RwLock::new(errors),
+            tool_index: std::sync::RwLock::new(tool_index),
             configs,
             event_bus,
         }
@@ -1078,14 +1233,176 @@ impl McpManager {
         self.event_bus.drain_pending()
     }
 
+    fn rebuild_tool_index_from_servers(&self) {
+        let servers = self.servers.read().unwrap_or_else(|e| e.into_inner());
+        let mut next_index = HashMap::new();
+        let mut names: Vec<&String> = servers.keys().collect();
+        names.sort();
+        for name in names {
+            if let Some(conn) = servers.get(name) {
+                for t in conn.tools_snapshot() {
+                    next_index.entry(t.qualified_name.clone()).or_insert_with(|| {
+                        McpToolIndexEntry {
+                            server: name.clone(),
+                            raw_name: t.name.clone(),
+                            read_only: t.is_safe_read_only(),
+                        }
+                    });
+                }
+            }
+        }
+        *self.tool_index.write().unwrap_or_else(|e| e.into_inner()) = next_index;
+    }
+
+    /// Refresh active tool lists for any server that emitted `notifications/tools/list_changed`.
+    pub async fn refresh_dirty_tools(&self) -> usize {
+        let dirty_servers: Vec<(String, Arc<ConnectedServer>)> = {
+            let servers = self.servers.read().unwrap_or_else(|e| e.into_inner());
+            servers
+                .iter()
+                .filter(|(_, conn)| conn.tools_dirty.swap(false, Ordering::SeqCst))
+                .map(|(k, v)| (k.clone(), Arc::clone(v)))
+                .collect()
+        };
+        let mut refreshed = 0usize;
+        for (name, conn) in dirty_servers {
+            if let Ok(res) = conn.request("tools/list", json!({})).await {
+                if let Some(arr) = res.get("tools").and_then(|v| v.as_array()) {
+                    let next_tools: Vec<McpToolSpec> = arr
+                        .iter()
+                        .take(MAX_MCP_TOOLS_PER_SERVER)
+                        .filter_map(|t| sanitize_remote_tool(&name, t))
+                        .collect();
+                    *conn.tools.write().unwrap_or_else(|e| e.into_inner()) = next_tools;
+                    refreshed += 1;
+                }
+            }
+        }
+        if refreshed > 0 {
+            self.rebuild_tool_index_from_servers();
+        }
+        refreshed
+    }
+
+    /// Health-check a connected MCP server via JSON-RPC `ping`.
+    pub async fn health_check(&self, server_name: &str) -> bool {
+        let conn = {
+            let servers = self.servers.read().unwrap_or_else(|e| e.into_inner());
+            servers.get(server_name).cloned()
+        };
+        let Some(conn) = conn else {
+            return false;
+        };
+        conn.request("ping", json!({})).await.is_ok()
+    }
+
+    /// Reconnect a dropped MCP server using bounded exponential backoff (up to 3 attempts).
+    pub async fn reconnect_server_with_backoff(&self, server_name: &str) -> Result<(), String> {
+        let cfg = self
+            .configs
+            .iter()
+            .find(|c| c.name == server_name)
+            .cloned()
+            .ok_or_else(|| format!("unknown MCP server: {server_name}"))?;
+        let delays_ms = [50u64, 150, 350];
+        let mut last_err = String::new();
+        for (attempt, delay) in delays_ms.iter().enumerate() {
+            if attempt > 0 {
+                tokio::time::sleep(Duration::from_millis(*delay)).await;
+            }
+            match connect_one(&cfg, Arc::clone(&self.event_bus)).await {
+                Ok(new_conn) => {
+                    {
+                        let mut servers = self.servers.write().unwrap_or_else(|e| e.into_inner());
+                        servers.insert(server_name.to_string(), Arc::new(new_conn));
+                    }
+                    self.errors
+                        .write()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .remove(server_name);
+                    self.rebuild_tool_index_from_servers();
+                    return Ok(());
+                }
+                Err(e) => {
+                    last_err = e;
+                }
+            }
+        }
+        self.errors
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(server_name.to_string(), last_err.clone());
+        Err(format!(
+            "failed to reconnect MCP server '{server_name}' after 3 attempts: {last_err}"
+        ))
+    }
+
+    /// List resources advertised by a connected MCP server (`resources/list`).
+    pub async fn list_resources(&self, server_name: &str) -> Result<Value, String> {
+        let conn = self
+            .servers
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(server_name)
+            .cloned()
+            .ok_or_else(|| format!("MCP server {server_name} not connected"))?;
+        conn.request("resources/list", json!({})).await
+    }
+
+    /// Read a resource URI from a connected MCP server (`resources/read`).
+    pub async fn read_resource(&self, server_name: &str, uri: &str) -> Result<Value, String> {
+        let conn = self
+            .servers
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(server_name)
+            .cloned()
+            .ok_or_else(|| format!("MCP server {server_name} not connected"))?;
+        conn.request("resources/read", json!({ "uri": uri })).await
+    }
+
+    /// List prompts advertised by a connected MCP server (`prompts/list`).
+    pub async fn list_prompts(&self, server_name: &str) -> Result<Value, String> {
+        let conn = self
+            .servers
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(server_name)
+            .cloned()
+            .ok_or_else(|| format!("MCP server {server_name} not connected"))?;
+        conn.request("prompts/list", json!({})).await
+    }
+
+    /// Fetch a rendered prompt from a connected MCP server (`prompts/get`).
+    pub async fn get_prompt(
+        &self,
+        server_name: &str,
+        name: &str,
+        arguments: Value,
+    ) -> Result<Value, String> {
+        let conn = self
+            .servers
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(server_name)
+            .cloned()
+            .ok_or_else(|| format!("MCP server {server_name} not connected"))?;
+        conn.request(
+            "prompts/get",
+            json!({ "name": name, "arguments": arguments }),
+        )
+        .await
+    }
+
     pub fn tool_specs(&self) -> Vec<Value> {
         self.tool_specs_for_mode(false)
     }
 
     pub fn tool_specs_for_mode(&self, read_only: bool) -> Vec<Value> {
         let mut out = Vec::new();
-        for conn in self.servers.values() {
-            for t in &conn.tools {
+        let servers = self.servers.read().unwrap_or_else(|e| e.into_inner());
+        for conn in servers.values() {
+            for t in conn.tools_snapshot() {
                 if read_only && !t.is_safe_read_only() {
                     continue;
                 }
@@ -1108,26 +1425,33 @@ impl McpManager {
     }
 
     pub fn has_tool(&self, qualified_name: &str) -> bool {
-        self.tool_index.contains_key(qualified_name)
+        self.tool_index
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .contains_key(qualified_name)
     }
 
     pub fn is_read_only_tool(&self, qualified_name: &str) -> bool {
         self.tool_index
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
             .get(qualified_name)
             .is_some_and(|e| e.read_only)
     }
 
     pub fn statuses(&self) -> Vec<McpServerStatus> {
+        let servers = self.servers.read().unwrap_or_else(|e| e.into_inner());
+        let errors = self.errors.read().unwrap_or_else(|e| e.into_inner());
         let mut out = Vec::new();
         for cfg in &self.configs {
-            if let Some(conn) = self.servers.get(&cfg.name) {
+            if let Some(conn) = servers.get(&cfg.name) {
                 out.push(McpServerStatus {
                     name: cfg.name.clone(),
                     transport: format!("{:?}", cfg.transport).to_ascii_lowercase(),
                     connected: true,
-                    tool_count: conn.tools.len(),
-                    resource_count: conn.resource_count,
-                    prompt_count: conn.prompt_count,
+                    tool_count: conn.tools_snapshot().len(),
+                    resource_count: conn.resource_count.load(Ordering::Relaxed),
+                    prompt_count: conn.prompt_count.load(Ordering::Relaxed),
                     error: None,
                 });
             } else {
@@ -1138,7 +1462,7 @@ impl McpManager {
                     tool_count: 0,
                     resource_count: 0,
                     prompt_count: 0,
-                    error: self.errors.get(&cfg.name).cloned(),
+                    error: errors.get(&cfg.name).cloned(),
                 });
             }
         }
@@ -1146,9 +1470,10 @@ impl McpManager {
     }
 
     pub fn list_tools(&self) -> Vec<McpToolSpec> {
+        let servers = self.servers.read().unwrap_or_else(|e| e.into_inner());
         let mut out = Vec::new();
-        for conn in self.servers.values() {
-            out.extend(conn.tools.iter().cloned());
+        for conn in servers.values() {
+            out.extend(conn.tools_snapshot());
         }
         out.sort_by(|a, b| a.qualified_name.cmp(&b.qualified_name));
         out
@@ -1157,21 +1482,43 @@ impl McpManager {
     pub async fn call_tool(&self, qualified_name: &str, args: &Value) -> Result<String, String> {
         let entry = self
             .tool_index
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
             .get(qualified_name)
+            .cloned()
             .ok_or_else(|| format!("unknown MCP tool: {qualified_name}"))?;
         let conn = self
             .servers
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
             .get(&entry.server)
+            .cloned()
             .ok_or_else(|| format!("MCP server {} not connected", entry.server))?;
-        let res = conn
-            .request(
-                "tools/call",
-                json!({
-                    "name": entry.raw_name,
-                    "arguments": args
-                }),
-            )
-            .await?;
+        let call_params = json!({
+            "name": entry.raw_name,
+            "arguments": args
+        });
+        let res = match conn.request("tools/call", call_params.clone()).await {
+            Ok(v) => v,
+            Err(err)
+                if err.contains("closed stdout")
+                    || err.contains("sse stream closed")
+                    || err.contains("stdio write")
+                    || err.contains("Broken pipe") =>
+            {
+                // Bounded exponential auto-reconnect on dropped transport, then retry once.
+                self.reconnect_server_with_backoff(&entry.server).await?;
+                let reconnected = self
+                    .servers
+                    .read()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .get(&entry.server)
+                    .cloned()
+                    .ok_or_else(|| format!("MCP server {} not connected after reconnect", entry.server))?;
+                reconnected.request("tools/call", call_params).await?
+            }
+            Err(e) => return Err(e),
+        };
         let is_err = res
             .get("isError")
             .and_then(|v| v.as_bool())
@@ -1206,7 +1553,13 @@ impl McpManager {
     }
 
     pub async fn shutdown(&mut self) {
-        for (_, conn) in self.servers.drain() {
+        let drained: Vec<(String, Arc<ConnectedServer>)> = self
+            .servers
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .drain()
+            .collect();
+        for (_, conn) in drained {
             match &conn.inner {
                 ConnInner::Stdio(lock) => {
                     let mut c = lock.lock().await;
@@ -1317,7 +1670,11 @@ pub fn sanitize_remote_tool(server_name: &str, raw: &Value) -> Option<McpToolSpe
     })
 }
 
-async fn connect_one(cfg: &McpServerConfig) -> Result<ConnectedServer, String> {
+async fn connect_one(
+    cfg: &McpServerConfig,
+    event_bus: Arc<crate::mcp_events::McpEventBus>,
+) -> Result<ConnectedServer, String> {
+    let tools_dirty = Arc::new(AtomicBool::new(false));
     let inner = match cfg.transport {
         McpTransport::Stdio => {
             let cmd_name = cfg
@@ -1396,6 +1753,9 @@ async fn connect_one(cfg: &McpServerConfig) -> Result<ConnectedServer, String> {
             let reply_client = client.clone();
             let reply_bearer = cfg.bearer_token.clone();
             let reply_headers = cfg.headers.clone();
+            let server_name_bg = cfg.name.clone();
+            let dirty_bg = Arc::clone(&tools_dirty);
+            let bus_bg = Arc::clone(&event_bus);
             let reader_task = tokio::spawn(async move {
                 struct AliveGuard(Arc<AtomicBool>);
                 impl Drop for AliveGuard {
@@ -1465,6 +1825,14 @@ async fn connect_one(cfg: &McpServerConfig) -> Result<ConnectedServer, String> {
                                         if let Some(tx) = pending_bg.lock().await.remove(&id) {
                                             let _ = tx.send(msg);
                                         }
+                                    } else if msg.get("id").is_none() && msg.get("method").is_some()
+                                    {
+                                        dispatch_unsolicited_notification(
+                                            &server_name_bg,
+                                            &msg,
+                                            &dirty_bg,
+                                            &bus_bg,
+                                        );
                                     }
                                 }
                             }
@@ -1511,6 +1879,14 @@ async fn connect_one(cfg: &McpServerConfig) -> Result<ConnectedServer, String> {
                                         if let Some(tx) = pending_bg.lock().await.remove(&id) {
                                             let _ = tx.send(msg);
                                         }
+                                    } else if msg.get("id").is_none() && msg.get("method").is_some()
+                                    {
+                                        dispatch_unsolicited_notification(
+                                            &server_name_bg,
+                                            &msg,
+                                            &dirty_bg,
+                                            &bus_bg,
+                                        );
                                     }
                                 }
                             }
@@ -1579,13 +1955,15 @@ async fn connect_one(cfg: &McpServerConfig) -> Result<ConnectedServer, String> {
         }
     };
 
-    let mut conn = ConnectedServer {
-        _config: cfg.clone(),
+    let conn = ConnectedServer {
+        config: cfg.clone(),
         inner,
         next_id: AtomicU64::new(1),
-        tools: Vec::new(),
-        resource_count: 0,
-        prompt_count: 0,
+        tools: std::sync::RwLock::new(Vec::new()),
+        tools_dirty,
+        event_bus,
+        resource_count: std::sync::atomic::AtomicUsize::new(0),
+        prompt_count: std::sync::atomic::AtomicUsize::new(0),
     };
 
     let _init = conn
@@ -1602,25 +1980,28 @@ async fn connect_one(cfg: &McpServerConfig) -> Result<ConnectedServer, String> {
 
     let tools_res = conn.request("tools/list", json!({})).await?;
     if let Some(arr) = tools_res.get("tools").and_then(|v| v.as_array()) {
+        let mut list = conn.tools.write().unwrap_or_else(|e| e.into_inner());
         for t in arr.iter().take(MAX_MCP_TOOLS_PER_SERVER) {
             if let Some(spec) = sanitize_remote_tool(&cfg.name, t) {
-                conn.tools.push(spec);
+                list.push(spec);
             }
         }
     }
     if let Ok(res) = conn.request("resources/list", json!({})).await {
-        conn.resource_count = res
+        let n = res
             .get("resources")
             .and_then(|v| v.as_array())
             .map(|a| a.len())
             .unwrap_or(0);
+        conn.resource_count.store(n, Ordering::Relaxed);
     }
     if let Ok(res) = conn.request("prompts/list", json!({})).await {
-        conn.prompt_count = res
+        let n = res
             .get("prompts")
             .and_then(|v| v.as_array())
             .map(|a| a.len())
             .unwrap_or(0);
+        conn.prompt_count.store(n, Ordering::Relaxed);
     }
 
     Ok(conn)
@@ -1888,6 +2269,7 @@ mod tests {
             bearer_token: None,
             headers: HashMap::new(),
             allow_channel_events: false,
+            oauth: None,
         };
         let mgr = McpManager::connect_configs(vec![cfg]).await;
         std::env::remove_var("CHAMP_ALLOW_PRIVATE_MCP");
@@ -1999,5 +2381,136 @@ mod tests {
 
         // Empty flush is None.
         assert!(parser.flush().is_none());
+    }
+
+    #[test]
+    fn oauth_pkce_generates_s256_pair_and_authorize_url() {
+        let pkce = generate_pkce_pair();
+        assert_eq!(pkce.method, "S256");
+        assert!(pkce.code_verifier.len() >= 43);
+        assert!(pkce.code_challenge.len() >= 43);
+        assert_ne!(pkce.code_verifier, pkce.code_challenge);
+        let cfg = McpOAuthConfig {
+            client_id: "champ-client".into(),
+            auth_url: "https://auth.example.com/authorize".into(),
+            token_url: "https://auth.example.com/token".into(),
+            scopes: vec!["mcp:read".into(), "mcp:tools".into()],
+            redirect_uri: Some("http://127.0.0.1:8787/cb".into()),
+        };
+        let url = build_oauth_authorize_url(&cfg, &pkce, "nonce-123").expect("auth url");
+        assert!(url.contains("code_challenge_method=S256"));
+        assert!(url.contains("client_id=champ-client"));
+        assert!(url.contains("state=nonce-123"));
+        assert!(url.contains("scope=mcp%3Aread+mcp%3Atools"));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn stdio_mcp_list_changed_refreshes_tools_and_resources_prompts_and_reconnect_work() {
+        let dir = std::env::temp_dir().join(format!("champ-mcp-dyn-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let script = dir.join("mock_mcp.py");
+        let counter = dir.join("starts.txt");
+        fs::write(
+            &script,
+            format!(
+                r#"import json, sys, os
+counter_path = {counter:?}
+starts = 0
+if os.path.exists(counter_path):
+    starts = int(open(counter_path).read().strip() or "0")
+starts += 1
+open(counter_path, "w").write(str(starts))
+list_calls = 0
+for raw in sys.stdin:
+    raw = raw.strip()
+    if not raw:
+        continue
+    msg = json.loads(raw)
+    mid = msg.get("id")
+    method = msg.get("method", "")
+    if mid is None:
+        continue
+    if method == "initialize":
+        resp = {{"jsonrpc":"2.0","id":mid,"result":{{"protocolVersion":"2024-11-05","capabilities":{{}}}}}}
+    elif method == "ping":
+        resp = {{"jsonrpc":"2.0","id":mid,"result":{{}}}}
+    elif method == "tools/list":
+        list_calls += 1
+        tools = [{{"name":"alpha","description":"Alpha tool","inputSchema":{{"type":"object","properties":{{}}}}}}]
+        if list_calls >= 2:
+            tools.append({{"name":"beta","description":"Beta tool","inputSchema":{{"type":"object","properties":{{}}}}}})
+        resp = {{"jsonrpc":"2.0","id":mid,"result":{{"tools":tools}}}}
+    elif method == "resources/list":
+        resp = {{"jsonrpc":"2.0","id":mid,"result":{{"resources":[{{"uri":"mem://doc","name":"doc"}}]}}}}
+    elif method == "resources/read":
+        uri = msg.get("params",{{}}).get("uri","")
+        resp = {{"jsonrpc":"2.0","id":mid,"result":{{"contents":[{{"uri":uri,"text":"resource-body"}}]}}}}
+    elif method == "prompts/list":
+        resp = {{"jsonrpc":"2.0","id":mid,"result":{{"prompts":[{{"name":"greet"}}]}}}}
+    elif method == "prompts/get":
+        resp = {{"jsonrpc":"2.0","id":mid,"result":{{"messages":[{{"role":"user","content":{{"type":"text","text":"hello-prompt"}}}}]}}}}
+    elif method == "tools/call":
+        name = msg.get("params",{{}}).get("name","")
+        args = msg.get("params",{{}}).get("arguments",{{}})
+        if args.get("crash_once") and starts == 1:
+            sys.exit(1)
+        if args.get("emit_changed"):
+            sys.stdout.write(json.dumps({{"jsonrpc":"2.0","method":"notifications/tools/list_changed","params":{{}}}}) + "\n")
+            sys.stdout.flush()
+        resp = {{"jsonrpc":"2.0","id":mid,"result":{{"content":[{{"type":"text","text":f"ok:{{name}}:{{starts}}"}}],"isError":False}}}}
+    else:
+        resp = {{"jsonrpc":"2.0","id":mid,"error":{{"code":-32601,"message":"not found"}}}}
+    sys.stdout.write(json.dumps(resp) + "\n")
+    sys.stdout.flush()
+"#
+            ),
+        )
+        .unwrap();
+
+        let cfg = McpServerConfig {
+            name: "dyn".into(),
+            transport: McpTransport::Stdio,
+            command: Some("python3".into()),
+            args: vec!["-u".into(), script.to_string_lossy().into_owned()],
+            env: HashMap::new(),
+            url: None,
+            bearer_token: None,
+            headers: HashMap::new(),
+            allow_channel_events: true,
+            oauth: None,
+        };
+
+        let mut mgr = McpManager::connect_configs(vec![cfg]).await;
+        assert!(mgr.health_check("dyn").await);
+        assert!(mgr.has_tool("mcp_dyn__alpha"));
+        assert!(!mgr.has_tool("mcp_dyn__beta"));
+
+        // resources/read + prompts/get round-trip
+        let res = mgr.read_resource("dyn", "mem://doc").await.expect("read_resource");
+        assert_eq!(res["contents"][0]["text"], "resource-body");
+        let pr = mgr.get_prompt("dyn", "greet", json!({})).await.expect("get_prompt");
+        assert_eq!(pr["messages"][0]["content"]["text"], "hello-prompt");
+
+        // Trigger notifications/tools/list_changed -> event bus receives it & refresh loads beta!
+        let _ = mgr
+            .call_tool("mcp_dyn__alpha", &json!({"emit_changed": true}))
+            .await
+            .expect("call alpha");
+        let events = mgr.drain_channel_events();
+        assert!(events.iter().any(|e| e.method == "notifications/tools/list_changed"));
+        assert_eq!(mgr.refresh_dirty_tools().await, 1);
+        assert!(mgr.has_tool("mcp_dyn__beta"), "beta tool should be dynamically registered");
+
+        // Simulate server crash -> bounded exponential auto-reconnect succeeds transparently!
+        let after_crash = mgr
+            .call_tool("mcp_dyn__alpha", &json!({"crash_once": true}))
+            .await
+            .expect("auto-reconnect recovers after stdio crash");
+        assert!(after_crash.contains("ok:alpha:2"), "got: {after_crash}");
+
+        mgr.shutdown().await;
+        let _ = fs::remove_dir_all(&dir);
     }
 }

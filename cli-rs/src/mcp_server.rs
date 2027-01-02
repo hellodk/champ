@@ -149,8 +149,116 @@ pub fn handle_mcp_request_with_auto_approve(
                 }
             }
         }
-        "resources/list" => Ok(json!({ "resources": [] })),
-        "prompts/list" => Ok(json!({ "prompts": [] })),
+        "resources/list" => {
+            let mut resources = Vec::new();
+            for candidate in [
+                "README.md",
+                "AGENTS.md",
+                "Cargo.toml",
+                "package.json",
+                "pyproject.toml",
+                "go.mod",
+                "docs/ARCHITECTURE.md",
+            ] {
+                let p = workspace.join(candidate);
+                if p.is_file()
+                    && !std::fs::symlink_metadata(&p)
+                        .is_ok_and(|m| m.file_type().is_symlink())
+                {
+                    resources.push(json!({
+                        "uri": format!("workspace:///{candidate}"),
+                        "name": candidate,
+                        "mimeType": "text/plain"
+                    }));
+                }
+            }
+            Ok(json!({ "resources": resources }))
+        }
+        "resources/read" => {
+            let raw_uri = params
+                .get("uri")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .unwrap_or("");
+            if raw_uri.is_empty() {
+                Err((-32602, "resources/read requires uri".into()))
+            } else {
+                let rel = raw_uri
+                    .strip_prefix("workspace:///")
+                    .or_else(|| raw_uri.strip_prefix("workspace://"))
+                    .or_else(|| raw_uri.strip_prefix("file:///"))
+                    .unwrap_or(raw_uri);
+                match crate::agent::contained_fs::ContainedPath::open_read(workspace, rel)
+                    .and_then(|c| c.read_to_string())
+                {
+                    Ok(text) => {
+                        let capped: String = text.chars().take(128 * 1024).collect();
+                        Ok(json!({
+                            "contents": [{
+                                "uri": raw_uri,
+                                "mimeType": "text/plain",
+                                "text": capped
+                            }]
+                        }))
+                    }
+                    Err(e) => Err((-32602, format!("resources/read failed: {e}"))),
+                }
+            }
+        }
+        "prompts/list" => {
+            let loaded = crate::skills::load_cli_skills(workspace, false, None);
+            let prompts: Vec<Value> = loaded
+                .skills
+                .into_iter()
+                .map(|s| {
+                    json!({
+                        "name": s.name,
+                        "description": s.description,
+                        "arguments": [
+                            { "name": "input", "description": "Optional prompt arguments", "required": false }
+                        ]
+                    })
+                })
+                .collect();
+            Ok(json!({ "prompts": prompts }))
+        }
+        "prompts/get" => {
+            let name = params
+                .get("name")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .unwrap_or("");
+            if name.is_empty() {
+                Err((-32602, "prompts/get requires name".into()))
+            } else {
+                let loaded = crate::skills::load_cli_skills(workspace, false, None);
+                if let Some(skill) = loaded
+                    .skills
+                    .into_iter()
+                    .find(|s| s.name.eq_ignore_ascii_case(name))
+                {
+                    let extra = params
+                        .get("arguments")
+                        .and_then(|a| a.get("input"))
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("");
+                    let body = if extra.is_empty() {
+                        skill.body
+                    } else {
+                        format!("{}\n\nArguments:\n{extra}", skill.body)
+                    };
+                    Ok(json!({
+                        "description": skill.description,
+                        "messages": [{
+                            "role": "user",
+                            "content": { "type": "text", "text": body }
+                        }]
+                    }))
+                } else {
+                    Err((-32602, format!("unknown prompt: {name}")))
+                }
+            }
+        }
         other => Err((-32601, format!("method not found: {other}"))),
     };
 
@@ -336,6 +444,54 @@ mod tests {
             .as_str()
             .unwrap()
             .contains("world"));
+
+        // Verify resources/list + resources/read and prompts/list + prompts/get round-trip.
+        std::fs::write(ws.join("README.md"), "# Demo Repo\n").unwrap();
+        let res_list = handle_mcp_request(
+            &ws,
+            true,
+            &json!({"jsonrpc": "2.0", "id": 4, "method": "resources/list"}),
+            &rt,
+        )
+        .unwrap();
+        let resources = res_list["result"]["resources"].as_array().unwrap();
+        assert!(resources.iter().any(|r| r["name"] == "README.md"));
+
+        let res_read = handle_mcp_request(
+            &ws,
+            true,
+            &json!({"jsonrpc": "2.0", "id": 5, "method": "resources/read", "params": {"uri": "workspace:///README.md"}}),
+            &rt,
+        )
+        .unwrap();
+        assert!(res_read["result"]["contents"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("# Demo Repo"));
+
+        let prompts_list = handle_mcp_request(
+            &ws,
+            true,
+            &json!({"jsonrpc": "2.0", "id": 6, "method": "prompts/list"}),
+            &rt,
+        )
+        .unwrap();
+        let first_prompt = prompts_list["result"]["prompts"][0]["name"]
+            .as_str()
+            .expect("built-in skill prompt")
+            .to_string();
+
+        let prompt_get = handle_mcp_request(
+            &ws,
+            true,
+            &json!({"jsonrpc": "2.0", "id": 7, "method": "prompts/get", "params": {"name": first_prompt, "arguments": {"input": "focus on auth"}}}),
+            &rt,
+        )
+        .unwrap();
+        assert!(prompt_get["result"]["messages"][0]["content"]["text"]
+            .as_str()
+            .unwrap()
+            .contains("focus on auth"));
 
         let _ = std::fs::remove_dir_all(&ws);
     }
