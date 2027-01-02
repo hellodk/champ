@@ -1,6 +1,7 @@
 pub mod agent;
 pub mod allowlist;
 pub mod args;
+pub mod ast_symbols;
 pub mod audit_bundle;
 pub mod audit_log;
 pub mod board_cmd;
@@ -10,6 +11,8 @@ pub mod diag_log;
 pub mod doctor_cmd;
 pub mod enterprise_skills;
 pub mod error;
+pub mod file_lock;
+pub mod gitignore;
 pub mod hooks;
 pub mod index_cmd;
 pub mod index_fts;
