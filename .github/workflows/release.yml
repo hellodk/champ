@@ -225,11 +225,10 @@ jobs:
           # - runner: ubuntu-24.04-arm
           #   artifact: aarch64-unknown-linux-gnu
           #   targets: aarch64-unknown-linux-gnu
-          # Build both Apple Silicon and Intel macOS binaries on a single macos-15-intel
-          # runner to avoid macos-arm64 hosted runner queue timeouts (until self-hosted
-          # runner is available post-Dec 31). Cross-compiles aarch64-apple-darwin with
-          # native Xcode SDK + codesign via scripts/package-rust-release.sh.
-          - runner: macos-15-intel
+          # Build both Apple Silicon and Intel macOS binaries on the self-hosted
+          # Mac mini runner (zero GitHub macOS billing, fast native ARM64 + Intel
+          # cross-compile via scripts/package-rust-release.sh).
+          - runner: [self-hosted, macOS, ARM64, mac-mini]
             artifact: apple-darwin
             targets: aarch64-apple-darwin x86_64-apple-darwin
           - runner: windows-latest
@@ -268,6 +267,10 @@ jobs:
           path: |
             champ-*.tar.gz
             champ-*.tar.gz.sha256
+
+      - name: Clean Rust build artifacts (macOS)
+        if: always() && runner.os == 'macOS'
+        run: bash scripts/clean-rust-artifacts.sh
 
   # Publishing runs from the version commit that auto-merged into master (or a
   # manual workflow_dispatch). Required checks have already passed on the

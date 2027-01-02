@@ -10,7 +10,7 @@ run-name: >-
 
 on:
   push:
-    branches: [develop, master]
+    branches: [master]
   pull_request:
     branches: [develop, master]
   workflow_dispatch:
@@ -44,6 +44,7 @@ jobs:
     outputs:
       ts_light: ${{ steps.resolve.outputs.ts_light }}
       ts_matrix: ${{ steps.resolve.outputs.ts_matrix }}
+      ts_docs: ${{ steps.resolve.outputs.ts_docs }}
       rust: ${{ steps.resolve.outputs.rust }}
       matrix_os: ${{ steps.resolve.outputs.matrix_os }}
       full_platform: ${{ steps.resolve.outputs.full_platform }}
@@ -63,7 +64,6 @@ jobs:
               - 'test/**'
               - 'scripts/**'
               - 'shims/**'
-              - 'docs/**'
               - 'media/**'
               - 'tsconfig.json'
               - 'esbuild*.mjs'
@@ -72,8 +72,12 @@ jobs:
               - '.nvmrc'
               - '.vscodeignore'
               - '.npmignore'
-              - '.github/**'
+              - '.github/workflows/ci.yml'
+              - '.github/actions/**'
               - 'install.sh'
+            ts_docs:
+              - 'docs/**'
+              - 'README.md'
             ts_lock:
               - 'pnpm-lock.yaml'
             ts_pkg:
@@ -82,7 +86,6 @@ jobs:
               - 'cli-rs/**'
               - 'scripts/package-rust-release.sh'
               - '.github/workflows/ci.yml'
-              - '.github/workflows/full-platform.yml'
       - name: Resolve effective flags
         id: resolve
         env:
@@ -97,9 +100,11 @@ jobs:
           if [[ "${{ github.event_name }}" == "push" || "${{ github.event_name }}" == "workflow_dispatch" ]]; then
             echo "ts_light=true" >> "$GITHUB_OUTPUT"
             echo "ts_matrix=true" >> "$GITHUB_OUTPUT"
+            echo "ts_docs=false" >> "$GITHUB_OUTPUT"
             echo "rust=true" >> "$GITHUB_OUTPUT"
           else
             echo "rust=${{ steps.filter.outputs.rust }}" >> "$GITHUB_OUTPUT"
+            echo "ts_docs=${{ steps.filter.outputs.ts_docs }}" >> "$GITHUB_OUTPUT"
             CI_SCOPE_USE_GITHUB_OUTPUT=true node scripts/ci-resolve-ts-ci-scope.mjs
           fi
 
@@ -128,6 +133,8 @@ jobs:
       - uses: actions/checkout@v7
       - uses: ./.github/actions/setup-node-pnpm
       - run: pnpm run lint
+      - name: Audit dependencies for critical advisories
+        run: pnpm audit --audit-level=critical
 
   typecheck:
     name: Type Check
@@ -148,7 +155,7 @@ jobs:
   unit-tests:
     name: Unit Tests (ubuntu-latest)
     needs: changes
-    if: needs.changes.outputs.ts_matrix == 'true' || needs.changes.outputs.rust == 'true'
+    if: needs.changes.outputs.ts_matrix == 'true' || needs.changes.outputs.rust == 'true' || needs.changes.outputs.ts_docs == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
@@ -157,21 +164,46 @@ jobs:
       - run: pnpm run build:webview
       - run: pnpm run test:unit
 
+  build-champ-release:
+    name: Build champ (release)
+    needs: changes
+    if: needs.changes.outputs.ts_matrix == 'true' || needs.changes.outputs.rust == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: cli-rs
+      - name: Build champ release binary once
+        env:
+          # Disable full LTO in CI integration/smoke builds to cut compile time;
+          # release workflows keep full LTO enabled.
+          CARGO_PROFILE_RELEASE_LTO: "false"
+          CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "16"
+        run: cargo build --release --manifest-path cli-rs/Cargo.toml --features tui
+      - uses: actions/upload-artifact@v7
+        with:
+          name: champ-linux-release
+          path: cli-rs/target/release/champ
+          retention-days: 1
+
   integration-tests:
     name: Integration Tests (ubuntu-latest)
-    needs: changes
+    needs: [changes, build-champ-release]
     if: needs.changes.outputs.ts_matrix == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@v7
       - uses: ./.github/actions/setup-node-pnpm
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
+      - name: Download champ release binary for MR-2 / P.4 integration tests
+        uses: actions/download-artifact@v8
         with:
-          workspaces: cli-rs
-      - name: Build champ for MR-2 / P.4 integration tests
-        run: cargo build --release --manifest-path cli-rs/Cargo.toml --features tui
+          name: champ-linux-release
+          path: cli-rs/target/release
+      - run: chmod +x cli-rs/target/release/champ
       - run: pnpm run test:integration
 
   integration-status:
@@ -210,6 +242,7 @@ jobs:
     timeout-minutes: 35
     steps:
       - uses: actions/checkout@v7
+        if: needs.changes.outputs.full_platform == 'true'
       - name: Check E2E results (skip queued devices > 3m)
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -223,25 +256,9 @@ jobs:
             node scripts/ci-wait-or-skip-job.mjs --job "macOS validation" --max-queue-secs 180
           fi
 
-  supply-chain:
-    name: Supply Chain
-    needs: changes
-    if: needs.changes.outputs.ts_light == 'true'
-    runs-on: ubuntu-latest
-    timeout-minutes: 10
-    steps:
-      - uses: actions/checkout@v7
-      # `pnpm audit` inspects pnpm-lock.yaml directly without needing node_modules;
-      # lockfile integrity is verified via `--frozen-lockfile` in the Node jobs.
-      - uses: ./.github/actions/setup-node-pnpm
-        with:
-          install: "false"
-      - name: Audit dependencies for critical advisories
-        run: pnpm audit --audit-level=critical
-
   rust-cli-tests:
     name: Rust CLI (ubuntu-latest)
-    needs: changes
+    needs: [changes, build-champ-release]
     if: needs.changes.outputs.rust == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 20
@@ -263,12 +280,20 @@ jobs:
         run: cargo test --manifest-path cli-rs/Cargo.toml --no-default-features -- --test-threads=1
       - name: Run cli-rs clippy lints
         run: cargo clippy --manifest-path cli-rs/Cargo.toml --all-targets
+      - name: Download champ release binary
+        uses: actions/download-artifact@v8
+        with:
+          name: champ-linux-release
+          path: cli-rs/target/release
+      - name: Routing explain CLI smoke check
+        run: |
+          chmod +x cli-rs/target/release/champ
+          ./cli-rs/target/release/champ routing explain | grep -qi routing
       - uses: ./.github/actions/setup-node-pnpm
       - name: Verify VSIX bundles staged champ binary (E.1)
         run: |
           set -euo pipefail
           chmod +x scripts/stage-vsix-champ-binaries.sh
-          cargo build --release --manifest-path cli-rs/Cargo.toml --features tui
           CHAMP_STAGE_VSIX_FROM_CARGO=1 bash scripts/stage-vsix-champ-binaries.sh
           pnpm run compile
           pnpm exec vsce package --no-dependencies --out /tmp/champ-ci-verify.vsix
@@ -283,6 +308,7 @@ jobs:
     timeout-minutes: 35
     steps:
       - uses: actions/checkout@v7
+        if: needs.changes.outputs.full_platform == 'true'
       - name: Check Rust CLI results (skip queued devices > 3m)
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -304,7 +330,7 @@ jobs:
     if: |
       needs.changes.outputs.full_platform == 'true' &&
       (needs.changes.outputs.ts_matrix == 'true' || needs.changes.outputs.rust == 'true')
-    runs-on: macos-latest
+    runs-on: [self-hosted, macOS, ARM64, mac-mini]
     timeout-minutes: 90
     steps:
       - uses: actions/checkout@v7
@@ -328,6 +354,9 @@ jobs:
         env:
           RUSTFLAGS: "-D warnings"
         run: cargo test --manifest-path cli-rs/Cargo.toml -- --test-threads=1
+      - name: Clean Rust build artifacts (macOS)
+        if: always() && needs.changes.outputs.rust == 'true'
+        run: bash scripts/clean-rust-artifacts.sh
 
   unit-tests-status:
     name: Unit Tests
@@ -337,6 +366,7 @@ jobs:
     timeout-minutes: 35
     steps:
       - uses: actions/checkout@v7
+        if: needs.changes.outputs.full_platform == 'true'
       - name: Check Unit Tests results (skip queued devices > 3m)
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -353,29 +383,3 @@ jobs:
           if [[ "$run_unit" == "true" && "${{ needs.changes.outputs.full_platform }}" == "true" ]]; then
             node scripts/ci-wait-or-skip-job.mjs --job "macOS validation" --max-queue-secs 180
           fi
-
-  terminal-daily-driver:
-    name: Terminal daily driver (Rust RPC)
-    needs: changes
-    if: needs.changes.outputs.rust == 'true'
-    runs-on: ubuntu-latest
-    timeout-minutes: 20
-    steps:
-      - uses: actions/checkout@v7
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
-        with:
-          workspaces: cli-rs
-      # Build debug (not full-LTO release) so the smoke test shares target
-      # artifacts with `cargo test` instead of compiling everything twice.
-      - name: Build champ with TUI feature
-        env:
-          RUSTFLAGS: "-D warnings"
-        run: cargo build --manifest-path cli-rs/Cargo.toml --features tui
-      - name: Approval preview integration test
-        env:
-          RUSTFLAGS: "-D warnings"
-        run: cargo test --manifest-path cli-rs/Cargo.toml terminal_approval -- --test-threads=1
-      - name: Routing explain CLI
-        run: |
-          ./cli-rs/target/debug/champ routing explain | grep -qi routing

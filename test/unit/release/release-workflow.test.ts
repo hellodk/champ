@@ -219,14 +219,16 @@ describe("release automation", () => {
     expect(rustSection).toContain("Swatinem/rust-cache@v2");
   });
 
-  it("builds both macOS targets on a single macos-15-intel runner", () => {
+  it("builds both macOS targets on the self-hosted Mac mini runner", () => {
     const rustStart = workflow.indexOf("\n  rust-binaries:");
     const publishStart = workflow.indexOf("\n  publish:");
     expect(rustStart).toBeGreaterThan(-1);
     expect(publishStart).toBeGreaterThan(rustStart);
     const rustSection = workflow.slice(rustStart, publishStart);
     const macosRunnerMatches =
-      rustSection.match(/runner:\s*macos-15-intel/g) ?? [];
+      rustSection.match(
+        /runner:\s*\[self-hosted,\s*macOS,\s*ARM64,\s*mac-mini\]/g,
+      ) ?? [];
     expect(macosRunnerMatches).toHaveLength(1);
     expect(rustSection).toContain("aarch64-apple-darwin");
     expect(rustSection).toContain("x86_64-apple-darwin");

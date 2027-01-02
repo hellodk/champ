@@ -160,7 +160,11 @@ pub fn detect_capabilities(
                     || m.contains("tool")
                     || m.contains("granite")
                     || m.contains("nemotron")
-                    || m.contains("gpt-oss"));
+                    || m.contains("gpt-oss")
+                    || m.contains("gpt-4")
+                    || m.contains("gpt-5")
+                    || m.contains("claude")
+                    || m.contains("gemini"));
             ModelCapabilities {
                 context_window,
                 max_output_tokens: 4_096,
@@ -1205,6 +1209,56 @@ pub fn list_configured_models() -> Vec<ConfiguredModel> {
     out
 }
 
+fn build_endpoint_from_registry_entry(ep: &Value, model: &str) -> LlmEndpoint {
+    let id = ep
+        .get("id")
+        .and_then(|v| v.as_str())
+        .unwrap_or("default")
+        .to_string();
+    let name = ep
+        .get("name")
+        .and_then(|v| v.as_str())
+        .unwrap_or(&id)
+        .to_string();
+    let kind = ep
+        .get("provider")
+        .and_then(|v| v.as_str())
+        .map(ProviderKind::parse)
+        .unwrap_or(ProviderKind::OpenAiCompatible);
+    let base_url = ep
+        .get("baseUrl")
+        .and_then(|v| v.as_str())
+        .map(str::to_string)
+        .unwrap_or_else(|| kind.default_base_url().to_string());
+    let api_key = resolve_credential(ep, kind);
+    let capabilities = detect_capabilities(kind, model, Some(ep));
+    LlmEndpoint {
+        id,
+        name,
+        kind,
+        base_url,
+        model: model.to_string(),
+        api_key,
+        capabilities,
+    }
+}
+
+fn find_registry_endpoint_by_id_or_name<'a>(
+    endpoints: &'a [Value],
+    token: &str,
+) -> Option<&'a Value> {
+    endpoints
+        .iter()
+        .find(|e| e.get("id").and_then(|v| v.as_str()) == Some(token))
+        .or_else(|| {
+            endpoints.iter().find(|e| {
+                e.get("name")
+                    .and_then(|v| v.as_str())
+                    .is_some_and(|n| n.eq_ignore_ascii_case(token))
+            })
+        })
+}
+
 /// Switch active endpoint/model mid-session.
 /// Accepts `endpoint_id/model`, `provider/model`, `org/model`, or `model`.
 pub fn switch_endpoint_model(current: &LlmEndpoint, target: &str) -> Result<LlmEndpoint, String> {
@@ -1212,6 +1266,12 @@ pub fn switch_endpoint_model(current: &LlmEndpoint, target: &str) -> Result<LlmE
     if trimmed.is_empty() {
         return Err("model specification cannot be empty".into());
     }
+    let reg = read_providers_document().unwrap_or_else(|_| serde_json::json!({}));
+    let endpoints = reg
+        .get("endpoints")
+        .and_then(|v| v.as_array())
+        .cloned()
+        .unwrap_or_default();
     let configured = list_configured_models();
 
     if let Some((left, right)) = trimmed.split_once('/') {
@@ -1219,20 +1279,8 @@ pub fn switch_endpoint_model(current: &LlmEndpoint, target: &str) -> Result<LlmE
         let right_t = right.trim();
         if !right_t.is_empty() {
             // 1. Explicit configured endpoint id/name prefix (supports `ep_1/meta-llama/Llama-3`).
-            let reg = read_providers_document().unwrap_or_else(|_| serde_json::json!({}));
-            let is_configured_ep =
-                reg.get("endpoints")
-                    .and_then(|v| v.as_array())
-                    .is_some_and(|eps| {
-                        eps.iter().any(|e| {
-                            e.get("id").and_then(|v| v.as_str()) == Some(left_t)
-                                || e.get("name")
-                                    .and_then(|v| v.as_str())
-                                    .is_some_and(|n| n.eq_ignore_ascii_case(left_t))
-                        })
-                    });
-            if is_configured_ep {
-                return resolve_endpoint_with_overrides(Some(left_t), Some(right_t), None, None);
+            if let Some(ep) = find_registry_endpoint_by_id_or_name(&endpoints, left_t) {
+                return Ok(build_endpoint_from_registry_entry(ep, right_t));
             }
 
             // 2. Exact match on a configured org/model (e.g. `meta-llama/Llama-3` on OpenRouter/vLLM).
@@ -1241,17 +1289,53 @@ pub fn switch_endpoint_model(current: &LlmEndpoint, target: &str) -> Result<LlmE
                 .find(|m| m.endpoint_id == current.id && m.model == trimmed)
                 .or_else(|| configured.iter().find(|m| m.model == trimmed))
             {
-                return resolve_endpoint_with_overrides(
-                    Some(&found.endpoint_id),
-                    Some(&found.model),
-                    None,
-                    None,
-                );
+                if let Some(ep) =
+                    find_registry_endpoint_by_id_or_name(&endpoints, &found.endpoint_id)
+                {
+                    return Ok(build_endpoint_from_registry_entry(ep, &found.model));
+                }
             }
 
             // 3. Explicit provider prefix (e.g. `anthropic/claude-3-7-sonnet-latest`).
             if is_known_provider_token(left_t) {
-                return resolve_endpoint_with_overrides(Some(left_t), Some(right_t), None, None);
+                let target_kind = ProviderKind::parse(left_t);
+                // Prefer a configured endpoint that explicitly lists this model under the provider.
+                if let Some(found) = configured
+                    .iter()
+                    .find(|m| {
+                        m.endpoint_id == current.id
+                            && ProviderKind::parse(&m.provider) == target_kind
+                            && m.model == right_t
+                    })
+                    .or_else(|| {
+                        configured.iter().find(|m| {
+                            ProviderKind::parse(&m.provider) == target_kind && m.model == right_t
+                        })
+                    })
+                {
+                    if let Some(ep) =
+                        find_registry_endpoint_by_id_or_name(&endpoints, &found.endpoint_id)
+                    {
+                        return Ok(build_endpoint_from_registry_entry(ep, &found.model));
+                    }
+                }
+                if let Some(ep) = endpoints
+                    .iter()
+                    .find(|e| provider_matches_override(e, left_t))
+                {
+                    return Ok(build_endpoint_from_registry_entry(ep, right_t));
+                }
+                let api_key = resolve_credential(&Value::Null, target_kind);
+                let capabilities = detect_capabilities(target_kind, right_t, None);
+                return Ok(LlmEndpoint {
+                    id: target_kind.as_str().into(),
+                    name: target_kind.as_str().into(),
+                    kind: target_kind,
+                    base_url: target_kind.default_base_url().to_string(),
+                    model: right_t.to_string(),
+                    api_key,
+                    capabilities,
+                });
             }
         }
     } else if let Some(found) = configured
@@ -1259,18 +1343,16 @@ pub fn switch_endpoint_model(current: &LlmEndpoint, target: &str) -> Result<LlmE
         .find(|m| m.endpoint_id == current.id && m.model == trimmed)
         .or_else(|| configured.iter().find(|m| m.model == trimmed))
     {
-        return resolve_endpoint_with_overrides(
-            Some(&found.endpoint_id),
-            Some(&found.model),
-            None,
-            None,
-        );
+        if let Some(ep) = find_registry_endpoint_by_id_or_name(&endpoints, &found.endpoint_id) {
+            return Ok(build_endpoint_from_registry_entry(ep, &found.model));
+        }
     }
 
     // Keep current provider/endpoint (preserving explicit provider & base_url) and switch model id.
     let mut updated = current.clone();
     updated.model = trimmed.to_string();
-    updated.capabilities = detect_capabilities(updated.kind, trimmed, None);
+    let current_ep_entry = find_registry_endpoint_by_id_or_name(&endpoints, &current.id);
+    updated.capabilities = detect_capabilities(updated.kind, trimmed, current_ep_entry);
     Ok(updated)
 }
 
@@ -1336,6 +1418,79 @@ mod tests {
         assert_eq!(switched.kind, ProviderKind::Anthropic);
         assert_eq!(switched.model, "claude-3-7-sonnet-latest");
         assert_eq!(switched.base_url, "https://api.anthropic.com");
+    }
+
+    #[test]
+    fn switch_endpoint_model_ignores_champ_base_url_and_picks_matching_provider_endpoint() {
+        let _guard = crate::security::TEST_ENV_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let prev_home = std::env::var("CHAMP_HOME").ok();
+        let prev_base = std::env::var("CHAMP_BASE_URL").ok();
+        let home = std::env::temp_dir().join(format!(
+            "champ-switch-model-home-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&home);
+        std::fs::create_dir_all(home.join(".champ")).unwrap();
+        let reg = serde_json::json!({
+            "version": 1,
+            "endpoints": [
+                {
+                    "id": "ep_vllm_a",
+                    "name": "Local Qwen",
+                    "provider": "openai-compatible",
+                    "baseUrl": "http://10.0.0.1:8000",
+                    "enabled": true,
+                    "models": [{ "id": "qwen-9b" }]
+                },
+                {
+                    "id": "ep_vllm_b",
+                    "name": "Local Gemma",
+                    "provider": "openai-compatible",
+                    "baseUrl": "http://10.0.0.2:8000",
+                    "enabled": true,
+                    "models": [{ "id": "gemma-12b" }]
+                }
+            ]
+        });
+        std::fs::write(
+            home.join(".champ/providers.json"),
+            serde_json::to_string_pretty(&reg).unwrap(),
+        )
+        .unwrap();
+        std::env::set_var("CHAMP_HOME", &home);
+        std::env::set_var("CHAMP_BASE_URL", "http://127.0.0.1:9999");
+
+        let current = LlmEndpoint {
+            id: "ep_vllm_a".into(),
+            name: "Local Qwen".into(),
+            kind: ProviderKind::OpenAiCompatible,
+            base_url: "http://10.0.0.1:8000".into(),
+            model: "qwen-9b".into(),
+            api_key: None,
+            capabilities: detect_capabilities(ProviderKind::OpenAiCompatible, "qwen-9b", None),
+        };
+
+        let by_ep = switch_endpoint_model(&current, "ep_vllm_b/gemma-12b").unwrap();
+        assert_eq!(by_ep.id, "ep_vllm_b");
+        assert_eq!(by_ep.model, "gemma-12b");
+        assert_eq!(by_ep.base_url, "http://10.0.0.2:8000");
+
+        let by_provider = switch_endpoint_model(&current, "openai-compatible/gemma-12b").unwrap();
+        assert_eq!(by_provider.id, "ep_vllm_b");
+        assert_eq!(by_provider.model, "gemma-12b");
+        assert_eq!(by_provider.base_url, "http://10.0.0.2:8000");
+
+        match prev_home {
+            Some(v) => std::env::set_var("CHAMP_HOME", v),
+            None => std::env::remove_var("CHAMP_HOME"),
+        }
+        match prev_base {
+            Some(v) => std::env::set_var("CHAMP_BASE_URL", v),
+            None => std::env::remove_var("CHAMP_BASE_URL"),
+        }
+        let _ = std::fs::remove_dir_all(&home);
     }
 
     #[test]

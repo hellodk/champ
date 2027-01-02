@@ -134,7 +134,6 @@ async fn slash_finished_does_not_clear_busy_and_mutating_slash_blocked_when_busy
         "/compact",
         "/rewind",
         "/session s1",
-        "/model qwen2.5",
         "/mode autonomous",
         "/skill deploy",
     ] {
@@ -149,7 +148,22 @@ async fn slash_finished_does_not_clear_busy_and_mutating_slash_blocked_when_busy
         .iter()
         .filter(|t| t.kind == TranscriptKind::System && t.text.contains("while a turn is active"))
         .count();
-    assert_eq!(blocked_notices, 6);
+    assert_eq!(blocked_notices, 5);
+
+    // /model while busy queues cleanly instead of blocking or dispatching mid-stream
+    st.submit_text("/model qwen2.5", &tx, &abort);
+    assert!(
+        rx.try_recv().is_err(),
+        "/model must queue rather than dispatching mid-stream while busy"
+    );
+    assert_eq!(
+        st.pending_model_switch.as_ref().map(|(_, t)| t.as_str()),
+        Some("qwen2.5")
+    );
+    assert!(st
+        .transcript
+        .iter()
+        .any(|t| t.kind == TranscriptKind::System && t.text.contains("Queued model switch")));
 
     // Non-mutating /help still dispatches cleanly
     st.submit_text("/help", &tx, &abort);
