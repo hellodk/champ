@@ -53,6 +53,7 @@ pub struct Flags {
     pub theme: Option<String>,
     pub skill: Option<String>,
     pub file: Option<String>,
+    pub images: Vec<String>,
     pub endpoint: Option<String>,
     pub preference: Option<String>,
     pub max_attempts: Option<u32>,
@@ -996,6 +997,16 @@ pub fn parse_args(argv: &[String], stdin_is_tty: bool, cwd: &str) -> ParseResult
                     Ok(v) => v,
                     Err(e) => return ParseResult::Error(e),
                 });
+            }
+            "--image" => {
+                let v = match take_value(argv, &mut i, &name, inline) {
+                    Ok(v) => v,
+                    Err(e) => return ParseResult::Error(e),
+                };
+                if v.trim().is_empty() {
+                    return ParseResult::Error("--image cannot be empty".to_string());
+                }
+                flags.images.push(v);
             }
             "--endpoint" => {
                 flags.endpoint = Some(match take_value(argv, &mut i, &name, inline) {
@@ -1948,6 +1959,26 @@ mod tests {
             ParseResult::Run(f) => {
                 assert!(f.ssh_mount);
                 assert_eq!(f.ssh_workspace.as_deref(), Some("ssh://prod-alias/srv/app"));
+            }
+            other => panic!("expected Run, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn parses_repeatable_image_flags() {
+        match parse_args(
+            &args(&[
+                "--image",
+                "shot1.png",
+                "--image=assets/shot2.webp",
+                "describe these",
+            ]),
+            true,
+            "/ws",
+        ) {
+            ParseResult::Run(f) => {
+                assert_eq!(f.images, vec!["shot1.png", "assets/shot2.webp"]);
+                assert_eq!(f.task.as_deref(), Some("describe these"));
             }
             other => panic!("expected Run, got {other:?}"),
         }

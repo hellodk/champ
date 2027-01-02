@@ -234,6 +234,15 @@ async fn handle_slash_command_with_events(
                 Some(format!("Session allow rule added for {arg}"))
             }
         }
+        "/allow-shell-prefix" => {
+            if arg.is_empty() {
+                Some("usage: /allow-shell-prefix <command>".into())
+            } else if let Some(rule) = ctx.allow_shell_prefix_for_session(arg) {
+                Some(format!("Session shell prefix allow rule added: {}", rule.target))
+            } else {
+                Some("cannot build safe session prefix rule for that command".into())
+            }
+        }
         "/model" => {
             if arg.is_empty() {
                 let models = list_configured_models();
@@ -906,6 +915,15 @@ pub fn run_tui_sync(workspace: &Path, flags: &Flags) -> i32 {
             ctx.ssh_target = Some(target);
         }
     }
+    for img_path in &flags.images {
+        match crate::multimodal::load_image_attachment_in_workspace(workspace, img_path) {
+            Ok(att) => ctx.pending_images.push(att),
+            Err(e) => {
+                eprintln!("champ: invalid --image '{img_path}': {e}");
+                return 1;
+            }
+        }
+    }
     if let Some(ref import_path) = flags.import_session {
         match crate::session::import_session_file(
             workspace,
@@ -1549,6 +1567,51 @@ pub fn run_tui_sync(workspace: &Path, flags: &Flags) -> i32 {
         state.modal_transition.tick();
         state.toasts.tick();
         state.tick = state.tick.wrapping_add(1);
+        if state.pending_external_editor {
+            state.pending_external_editor = false;
+            let _ = disable_raw_mode();
+            let _ = execute!(
+                terminal.backend_mut(),
+                DisableMouseCapture,
+                DisableBracketedPaste,
+                LeaveAlternateScreen,
+                crossterm::cursor::Show
+            );
+            let res = super::events::compose_in_external_editor(&state.input);
+            let _ = enable_raw_mode();
+            let _ = execute!(
+                terminal.backend_mut(),
+                EnterAlternateScreen,
+                EnableBracketedPaste,
+                crossterm::cursor::SetCursorStyle::BlinkingBar
+            );
+            if last_mouse_capture {
+                let _ = execute!(terminal.backend_mut(), EnableMouseCapture);
+            }
+            let _ = terminal.clear();
+            match res {
+                Ok(edited) => {
+                    let normalized = edited
+                        .replace("\r\n", "\n")
+                        .replace('\r', "\n")
+                        .trim_end_matches('\n')
+                        .to_string();
+                    if normalized != state.input {
+                        state.push_composer_undo_snapshot();
+                        state.input = normalized;
+                        state.cursor_pos = state.input.len();
+                        state.input_scroll = 0;
+                    }
+                }
+                Err(e) => {
+                    state.toasts.push(
+                        super::components::toast::ToastLevel::Warning,
+                        e,
+                        48,
+                    );
+                }
+            }
+        }
         if state.pending_terminal_clear {
             state.pending_terminal_clear = false;
             let _ = terminal.clear();
@@ -1699,6 +1762,15 @@ pub fn run_repl_sync(workspace: &Path, flags: &Flags) -> i32 {
                 target.display_uri, target.remote_path
             ));
             ctx.ssh_target = Some(target);
+        }
+    }
+    for img_path in &flags.images {
+        match crate::multimodal::load_image_attachment_in_workspace(workspace, img_path) {
+            Ok(att) => ctx.pending_images.push(att),
+            Err(e) => {
+                eprintln!("champ: invalid --image '{img_path}': {e}");
+                return 1;
+            }
         }
     }
     if let Some(ref import_path) = flags.import_session {

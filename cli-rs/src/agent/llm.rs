@@ -843,6 +843,43 @@ pub fn build_openai_request(
     stream: bool,
 ) -> Value {
     let (mut normalized_messages, _) = super::recovery::normalize_transcript_messages(messages);
+    for m in &mut normalized_messages {
+        let is_user = m.get("role").and_then(|v| v.as_str()) == Some("user");
+        let images = crate::multimodal::extract_message_images(m);
+        if let Some(obj) = m.as_object_mut() {
+            obj.remove("_images");
+        }
+        if is_user && !images.is_empty() {
+            let text = m
+                .get("content")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string();
+            if ep.capabilities.supports_vision {
+                let mut parts = Vec::with_capacity(1 + images.len());
+                if !text.is_empty() {
+                    parts.push(json!({ "type": "text", "text": text }));
+                }
+                for img in &images {
+                    parts.push(json!({
+                        "type": "image_url",
+                        "image_url": {
+                            "url": format!("data:{};base64,{}", img.media_type, img.data_base64)
+                        }
+                    }));
+                }
+                m["content"] = Value::Array(parts);
+            } else {
+                let notice = crate::multimodal::vision_fallback_notice(&ep.model, &images);
+                let combined = if text.is_empty() {
+                    notice
+                } else {
+                    format!("{text}\n\n{notice}")
+                };
+                m["content"] = Value::String(combined);
+            }
+        }
+    }
     if !ep.capabilities.supports_tools {
         normalized_messages = flatten_tool_history_for_text_model(normalized_messages);
         if !tools.is_empty() {
@@ -959,7 +996,32 @@ pub fn build_openai_responses_request(
             }
             "user" => {
                 let text = m.get("content").and_then(|v| v.as_str()).unwrap_or("");
-                input.push(json!({ "role": "user", "content": text }));
+                let images = crate::multimodal::extract_message_images(m);
+                if !images.is_empty() {
+                    if ep.capabilities.supports_vision {
+                        let mut parts = Vec::with_capacity(1 + images.len());
+                        if !text.is_empty() {
+                            parts.push(json!({ "type": "input_text", "text": text }));
+                        }
+                        for img in &images {
+                            parts.push(json!({
+                                "type": "input_image",
+                                "image_url": format!("data:{};base64,{}", img.media_type, img.data_base64)
+                            }));
+                        }
+                        input.push(json!({ "role": "user", "content": parts }));
+                    } else {
+                        let notice = crate::multimodal::vision_fallback_notice(&ep.model, &images);
+                        let combined = if text.is_empty() {
+                            notice
+                        } else {
+                            format!("{text}\n\n{notice}")
+                        };
+                        input.push(json!({ "role": "user", "content": combined }));
+                    }
+                } else {
+                    input.push(json!({ "role": "user", "content": text }));
+                }
             }
             "assistant" => {
                 if let Some(text) = m.get("content").and_then(|v| v.as_str()) {
@@ -1687,6 +1749,57 @@ pub fn build_anthropic_request(
             }
             "user" => {
                 let text = m.get("content").and_then(|v| v.as_str()).unwrap_or("");
+                let images = crate::multimodal::extract_message_images(m);
+                if !images.is_empty() {
+                    if ep.capabilities.supports_vision {
+                        let mut blocks: Vec<Value> = images
+                            .iter()
+                            .map(|img| {
+                                json!({
+                                    "type": "image",
+                                    "source": {
+                                        "type": "base64",
+                                        "media_type": img.media_type,
+                                        "data": img.data_base64
+                                    }
+                                })
+                            })
+                            .collect();
+                        if !text.is_empty() {
+                            blocks.push(json!({ "type": "text", "text": text }));
+                        }
+                        if let Some(last) = out_msgs.last_mut() {
+                            if last.get("role").and_then(|v| v.as_str()) == Some("user") {
+                                if let Some(arr) =
+                                    last.get_mut("content").and_then(|v| v.as_array_mut())
+                                {
+                                    arr.extend(blocks);
+                                    continue;
+                                }
+                                if let Some(prev) = last.get("content").and_then(|v| v.as_str()) {
+                                    let mut merged = Vec::new();
+                                    if !prev.is_empty() {
+                                        merged.push(json!({ "type": "text", "text": prev }));
+                                    }
+                                    merged.extend(blocks);
+                                    last["content"] = Value::Array(merged);
+                                    continue;
+                                }
+                            }
+                        }
+                        out_msgs.push(json!({ "role": "user", "content": blocks }));
+                        continue;
+                    } else {
+                        let notice = crate::multimodal::vision_fallback_notice(&ep.model, &images);
+                        let combined = if text.is_empty() {
+                            notice
+                        } else {
+                            format!("{text}\n\n{notice}")
+                        };
+                        out_msgs.push(json!({ "role": "user", "content": combined }));
+                        continue;
+                    }
+                }
                 // Coalesce consecutive user turns (including text notices following tool_result
                 // blocks) so Anthropic always receives strict user/assistant alternation.
                 if let Some(last) = out_msgs.last_mut() {
@@ -2314,17 +2427,44 @@ pub fn build_gemini_request(ep: &LlmEndpoint, messages: &[Value], tools: &[Value
             }
             "user" => {
                 let text = m.get("content").and_then(|v| v.as_str()).unwrap_or("");
+                let images = crate::multimodal::extract_message_images(m);
+                let mut user_parts = Vec::new();
+                if !images.is_empty() {
+                    if ep.capabilities.supports_vision {
+                        if !text.is_empty() {
+                            user_parts.push(json!({ "text": text }));
+                        }
+                        for img in &images {
+                            user_parts.push(json!({
+                                "inlineData": {
+                                    "mimeType": img.media_type,
+                                    "data": img.data_base64
+                                }
+                            }));
+                        }
+                    } else {
+                        let notice = crate::multimodal::vision_fallback_notice(&ep.model, &images);
+                        let combined = if text.is_empty() {
+                            notice
+                        } else {
+                            format!("{text}\n\n{notice}")
+                        };
+                        user_parts.push(json!({ "text": combined }));
+                    }
+                } else {
+                    user_parts.push(json!({ "text": text }));
+                }
                 if let Some(last) = contents.last_mut() {
                     if last.get("role").and_then(|v| v.as_str()) == Some("user") {
                         if let Some(parts) = last.get_mut("parts").and_then(|v| v.as_array_mut()) {
-                            parts.push(json!({ "text": text }));
+                            parts.extend(user_parts);
                             continue;
                         }
                     }
                 }
                 contents.push(json!({
                     "role": "user",
-                    "parts": [{ "text": text }]
+                    "parts": user_parts
                 }));
             }
             "assistant" => {
@@ -3271,5 +3411,112 @@ mod tests {
             )
             .unwrap();
         assert!(cost > 0.5 && cost < 1.0, "unexpected cost: {cost}");
+    }
+
+    #[test]
+    fn multimodal_image_payloads_encode_for_anthropic_openai_and_gemini_and_fallback_when_no_vision()
+    {
+        let img = crate::multimodal::ImageAttachment {
+            path: "ui.png".into(),
+            media_type: "image/png".into(),
+            data_base64: "iVBORw0KGgo=".into(),
+            byte_len: 8,
+        };
+        let msgs = vec![json!({
+            "role": "user",
+            "content": "Describe this screenshot",
+            "_images": [img.to_message_value()]
+        })];
+
+        // 1. Anthropic with supports_vision = true
+        let mut anth_caps = detect_capabilities(ProviderKind::Anthropic, "claude-sonnet-4", None);
+        anth_caps.supports_vision = true;
+        let anth_ep = LlmEndpoint {
+            id: "anth".into(),
+            name: "Anthropic".into(),
+            kind: ProviderKind::Anthropic,
+            base_url: "https://api.anthropic.com".into(),
+            model: "claude-sonnet-4".into(),
+            api_key: None,
+            capabilities: anth_caps,
+        };
+        let anth_req = build_anthropic_request(&anth_ep, &msgs, &[], true);
+        let anth_content = anth_req["messages"][0]["content"].as_array().unwrap();
+        assert_eq!(anth_content[0]["type"], "image");
+        assert_eq!(anth_content[0]["source"]["type"], "base64");
+        assert_eq!(anth_content[0]["source"]["media_type"], "image/png");
+        assert_eq!(anth_content[0]["source"]["data"], "iVBORw0KGgo=");
+        assert_eq!(anth_content[1]["type"], "text");
+        assert_eq!(anth_content[1]["text"], "Describe this screenshot");
+
+        // 2. OpenAI with supports_vision = true
+        let mut oai_caps = detect_capabilities(ProviderKind::OpenAi, "gpt-4o", None);
+        oai_caps.supports_vision = true;
+        let oai_ep = LlmEndpoint {
+            id: "oai".into(),
+            name: "OpenAI".into(),
+            kind: ProviderKind::OpenAi,
+            base_url: "https://api.openai.com".into(),
+            model: "gpt-4o".into(),
+            api_key: None,
+            capabilities: oai_caps,
+        };
+        let oai_req = build_openai_request(&oai_ep, &msgs, &[], true);
+        assert!(
+            oai_req["messages"][0].get("_images").is_none(),
+            "internal _images key must be stripped before wire send"
+        );
+        let oai_content = oai_req["messages"][0]["content"].as_array().unwrap();
+        assert_eq!(oai_content[0]["type"], "text");
+        assert_eq!(oai_content[0]["text"], "Describe this screenshot");
+        assert_eq!(oai_content[1]["type"], "image_url");
+        assert_eq!(
+            oai_content[1]["image_url"]["url"],
+            "data:image/png;base64,iVBORw0KGgo="
+        );
+
+        // 3. Gemini with supports_vision = true
+        let mut gem_caps = detect_capabilities(ProviderKind::Gemini, "gemini-2.5-pro", None);
+        gem_caps.supports_vision = true;
+        let gem_ep = LlmEndpoint {
+            id: "gem".into(),
+            name: "Gemini".into(),
+            kind: ProviderKind::Gemini,
+            base_url: "https://generativelanguage.googleapis.com".into(),
+            model: "gemini-2.5-pro".into(),
+            api_key: None,
+            capabilities: gem_caps,
+        };
+        let gem_req = build_gemini_request(&gem_ep, &msgs, &[]);
+        let gem_parts = gem_req["contents"][0]["parts"].as_array().unwrap();
+        assert_eq!(gem_parts[0]["text"], "Describe this screenshot");
+        assert_eq!(gem_parts[1]["inlineData"]["mimeType"], "image/png");
+        assert_eq!(gem_parts[1]["inlineData"]["data"], "iVBORw0KGgo=");
+
+        // 4. Non-vision model gracefully omits binary image blocks across all 3 providers
+        let mut no_vision_oai = oai_ep.clone();
+        no_vision_oai.capabilities.supports_vision = false;
+        let oai_fallback = build_openai_request(&no_vision_oai, &msgs, &[], false);
+        let oai_text = oai_fallback["messages"][0]["content"].as_str().unwrap();
+        assert!(oai_text.contains("does not advertise vision support"));
+        assert!(oai_text.contains("ui.png"));
+
+        let mut no_vision_anth = anth_ep.clone();
+        no_vision_anth.capabilities.supports_vision = false;
+        let anth_fallback = build_anthropic_request(&no_vision_anth, &msgs, &[], false);
+        let anth_fb_text = anth_fallback["messages"][0]["content"][0]["text"]
+            .as_str()
+            .unwrap();
+        assert!(anth_fb_text.contains("does not advertise vision support"));
+        assert!(!anth_fallback.to_string().contains("\"type\":\"image\""));
+
+        let mut no_vision_gem = gem_ep.clone();
+        no_vision_gem.capabilities.supports_vision = false;
+        let gem_fallback = build_gemini_request(&no_vision_gem, &msgs, &[]);
+        let gem_fb_text = gem_fallback["contents"][0]["parts"][0]["text"]
+            .as_str()
+            .unwrap();
+        assert!(gem_fb_text.contains("does not advertise vision support"));
+        assert!(!gem_fallback.to_string().contains("inlineData"));
     }
 }

@@ -404,30 +404,71 @@ fn draw_ui_inner(f: &mut Frame, state: &mut TuiState) {
     }
 
     if let Some(pending) = &state.pending_approval {
-        let popup = centered_rect(if compact { 92 } else { 70 }, 55, area);
+        let popup = centered_rect(if compact { 92 } else { 76 }, 65, area);
         f.render_widget(Clear, popup);
-        let lines = approval_ui::approval_lines_for_theme(
+        let inner_w = popup.width.saturating_sub(2).max(16);
+        let (body_lines, hint_line) = approval_ui::approval_body_and_hint_for_theme(
             &pending.request,
             &state.mode_label,
-            popup.width as usize,
+            inner_w as usize,
             t,
         );
-        let approval_border = if state.mode_label == "read-only" {
+        let high_risk = approval_ui::is_high_risk_approval(&pending.request);
+        let approval_border = if state.mode_label == "read-only" || high_risk {
             t.err()
         } else {
             t.warn()
         };
-        let modal = Paragraph::new(lines)
+        let total_rows = wrapped_line_count(&body_lines, inner_w);
+        let inner_h = popup.height.saturating_sub(2) as usize;
+        let hint_h = if inner_h >= 4 { 2usize } else { 1usize };
+        let body_viewport_h = inner_h.saturating_sub(hint_h).max(1);
+        let max_scroll = total_rows.saturating_sub(body_viewport_h);
+        let clamped_scroll = state.approval_scroll.min(max_scroll);
+        state.approval_scroll = clamped_scroll;
+
+        let title = if max_scroll > 0 {
+            format!(
+                " Approval Required (↑/↓ scroll {}/{}) ",
+                clamped_scroll + 1,
+                max_scroll + 1
+            )
+        } else if high_risk {
+            " Approval Required — High-Risk ".to_string()
+        } else {
+            " Approval Required ".to_string()
+        };
+        let block = Block::default()
+            .title(title)
+            .borders(Borders::ALL)
+            .border_style(Style::default().fg(approval_border))
+            .style(modal_surface_style(t));
+        let inner = block.inner(popup);
+        f.render_widget(block, popup);
+
+        let sections = Layout::default()
+            .direction(Direction::Vertical)
+            .constraints([
+                Constraint::Min(1),
+                Constraint::Length(hint_h as u16),
+            ])
+            .split(inner);
+
+        let body = Paragraph::new(body_lines)
             .style(modal_surface_style(t))
-            .wrap(Wrap { trim: false })
-            .block(
-                Block::default()
-                    .title(" Approval Required ")
-                    .borders(Borders::ALL)
-                    .border_style(Style::default().fg(approval_border))
-                    .style(modal_surface_style(t)),
-            );
-        f.render_widget(modal, popup);
+            .scroll((clamped_scroll.min(u16::MAX as usize) as u16, 0))
+            .wrap(Wrap { trim: false });
+        f.render_widget(body, sections[0]);
+
+        let footer_lines = if hint_h >= 2 {
+            vec![Line::from(""), hint_line]
+        } else {
+            vec![hint_line]
+        };
+        let footer = Paragraph::new(footer_lines)
+            .style(modal_surface_style(t))
+            .wrap(Wrap { trim: false });
+        f.render_widget(footer, sections[1]);
         return;
     }
 
