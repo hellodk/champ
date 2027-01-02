@@ -2,6 +2,7 @@
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc};
+use std::time::Instant;
 
 use crossterm::event::{
     KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
@@ -12,8 +13,10 @@ use super::state::{
     clamp_to_grapheme_boundary, doctor_dot_label, is_always_allow_approval_input, job_rows,
     next_grapheme_boundary, next_word_boundary, prev_grapheme_boundary, prev_word_boundary,
     ActiveInspector, EndpointModalMode, ModelPickerRow, OnboardingStep, OverlayModal, SessionRow,
-    TextSelection, TranscriptKind, TuiState, TuiTheme, WorkerCmd,
+    TextSelection, TranscriptKind, TuiState, TuiTheme, WorkerCmd, DOUBLE_ESC_EXIT_WINDOW,
 };
+
+const DOUBLE_ESC_TOAST_TICKS: u16 = 25;
 
 /// Compose or edit prompt text in an external `$VISUAL` / `$EDITOR` (or explicit `editor_override`).
 pub fn compose_in_external_editor_with(
@@ -989,9 +992,13 @@ impl TuiState {
         if key.kind == KeyEventKind::Release {
             return;
         }
+        if key.code != KeyCode::Esc {
+            self.last_esc_at = None;
+        }
         if (self.show_keybindings || matches!(self.modal, OverlayModal::KeybindingsHelp))
             && matches!(key.code, KeyCode::Esc | KeyCode::Char('?'))
         {
+            self.last_esc_at = None;
             self.show_keybindings = false;
             if matches!(self.modal, OverlayModal::KeybindingsHelp) {
                 self.modal = OverlayModal::None;
@@ -1009,6 +1016,7 @@ impl TuiState {
             && self.expanded_tool.is_none()
             && self.text_selection.is_some()
         {
+            self.last_esc_at = None;
             self.text_selection = None;
             return;
         }
@@ -1019,7 +1027,19 @@ impl TuiState {
             && self.expanded_tool.is_none()
             && self.active_inspector != ActiveInspector::Chat
         {
+            self.last_esc_at = None;
             self.active_inspector = ActiveInspector::Chat;
+            return;
+        }
+        if key.code == KeyCode::Esc
+            && self.modal == OverlayModal::None
+            && self.pending_approval.is_none()
+            && self.pending_question.is_none()
+            && self.expanded_tool.is_none()
+            && self.rail_overlay_open
+        {
+            self.last_esc_at = None;
+            self.rail_overlay_open = false;
             return;
         }
         if matches!(key.code, KeyCode::Char('r') | KeyCode::Char('R'))
@@ -1244,6 +1264,7 @@ impl TuiState {
                     }
                 }
                 KeyCode::Esc | KeyCode::Char('n') | KeyCode::Char('N') => {
+                    self.last_esc_at = None;
                     self.approval_scroll = 0;
                     let _ = pending.reply.send(false);
                     self.push_item(TranscriptKind::System, "Denied tool call.");
@@ -1258,6 +1279,7 @@ impl TuiState {
         if let Some(mut pq) = self.pending_question.take() {
             match key.code {
                 KeyCode::Esc => {
+                    self.last_esc_at = None;
                     let q = pq.question.clone();
                     let _ = pq.reply.send(None);
                     self.push_item(TranscriptKind::System, format!("Dismissed prompt: {q}"));
@@ -1353,6 +1375,7 @@ impl TuiState {
         if let Some(idx) = self.expanded_tool {
             match key.code {
                 KeyCode::Esc => {
+                    self.last_esc_at = None;
                     if self.expanded_delegated_agent.is_some() {
                         self.expanded_delegated_agent = None;
                     } else {
@@ -1820,11 +1843,66 @@ impl TuiState {
                 self.history_draft.clear();
                 self.autocomplete_cursor = 0;
             }
+            KeyCode::Esc => {
+                self.handle_chat_escape(key, cmd_tx, abort_flag);
+            }
             _ => {}
         }
     }
 
+    fn handle_chat_escape(
+        &mut self,
+        key: KeyEvent,
+        cmd_tx: &mpsc::Sender<WorkerCmd>,
+        abort_flag: &Arc<AtomicBool>,
+    ) {
+        // Require two distinct Esc presses; ignore keyboard key-repeat events.
+        if key.kind == KeyEventKind::Repeat {
+            return;
+        }
+        let now = Instant::now();
+        let within_window = self
+            .last_esc_at
+            .is_some_and(|prev| now.saturating_duration_since(prev) <= DOUBLE_ESC_EXIT_WINDOW);
+        if within_window {
+            self.last_esc_at = None;
+            abort_flag.store(true, Ordering::SeqCst);
+            self.should_quit = true;
+            let _ = cmd_tx.send(WorkerCmd::Quit);
+            return;
+        }
+        self.last_esc_at = Some(now);
+        if self.busy {
+            abort_flag.store(true, Ordering::SeqCst);
+            self.dispatch_next_queued = false;
+            if !self.queued_prompts.is_empty() {
+                let count = self.queued_prompts.len();
+                self.queued_prompts.clear();
+                self.push_item(
+                    TranscriptKind::System,
+                    format!("Aborting active turn and cleared {count} queued prompt(s)."),
+                );
+            } else {
+                self.push_item(TranscriptKind::System, "Aborting active turn…");
+            }
+            self.toasts.push(
+                super::components::toast::ToastLevel::Info,
+                "Aborting turn — press Esc again to exit Champ",
+                DOUBLE_ESC_TOAST_TICKS,
+            );
+        } else {
+            self.toasts.push(
+                super::components::toast::ToastLevel::Info,
+                "Press Esc again to exit Champ",
+                DOUBLE_ESC_TOAST_TICKS,
+            );
+        }
+    }
+
     fn handle_modal_key(&mut self, key: KeyEvent, cmd_tx: &mpsc::Sender<WorkerCmd>) {
+        if key.code == KeyCode::Esc {
+            self.last_esc_at = None;
+        }
         if let OverlayModal::ConfirmPruneStaleSessions { cursor, .. } = self.modal.clone() {
             match key.code {
                 KeyCode::Enter => {
@@ -3818,5 +3896,127 @@ impl TuiState {
             }
             _ => {}
         }
+    }
+}
+
+#[cfg(test)]
+mod double_esc_exit_tests {
+    use super::*;
+    use crate::agent::llm::LlmEndpoint;
+    use crate::agent::providers::{detect_capabilities, ProviderKind};
+    use crate::agent::AgentRuntimeContext;
+    use std::time::Duration;
+
+    fn build_chat_state(tag: &str) -> (TuiState, std::path::PathBuf) {
+        let ws = std::env::temp_dir().join(format!("champ-double-esc-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&ws);
+        std::fs::create_dir_all(&ws).unwrap();
+        let ep = LlmEndpoint {
+            id: "ep".into(),
+            name: "Ollama".into(),
+            kind: ProviderKind::Ollama,
+            base_url: "http://127.0.0.1:11434".into(),
+            model: "llama3.2".into(),
+            api_key: None,
+            capabilities: detect_capabilities(ProviderKind::Ollama, "llama3.2", None),
+        };
+        let ctx = crate::runtime::block_on(AgentRuntimeContext::new(&ws, ep, false, false));
+        let mut st = TuiState::new(&ws, &ctx, TuiTheme::Dark);
+        st.modal = OverlayModal::None;
+        (st, ws)
+    }
+
+    #[test]
+    fn double_esc_when_idle_arms_then_quits_within_window() {
+        let (mut st, ws) = build_chat_state("idle");
+        let (tx, rx) = mpsc::channel();
+        let abort = Arc::new(AtomicBool::new(false));
+        let esc = KeyEvent::from(KeyCode::Esc);
+
+        // First Esc arms exit without quitting.
+        st.handle_key(esc, &tx, &abort);
+        assert!(!st.should_quit);
+        assert!(st.last_esc_at.is_some());
+        assert!(rx.try_recv().is_err());
+        assert!(st
+            .toasts
+            .active()
+            .is_some_and(|t| t.message.contains("Press Esc again to exit")));
+
+        // Keyboard repeat does not satisfy double-Esc.
+        let mut repeat_esc = KeyEvent::from(KeyCode::Esc);
+        repeat_esc.kind = KeyEventKind::Repeat;
+        st.handle_key(repeat_esc, &tx, &abort);
+        assert!(!st.should_quit);
+
+        // Second distinct Esc within window stops Champ CLI cleanly.
+        st.handle_key(esc, &tx, &abort);
+        assert!(st.should_quit);
+        assert!(abort.load(Ordering::SeqCst));
+        assert!(matches!(rx.try_recv(), Ok(WorkerCmd::Quit)));
+
+        let _ = std::fs::remove_dir_all(&ws);
+    }
+
+    #[test]
+    fn double_esc_resets_on_timeout_other_key_or_overlay_dismissal() {
+        let (mut st, ws) = build_chat_state("reset");
+        let (tx, rx) = mpsc::channel();
+        let abort = Arc::new(AtomicBool::new(false));
+        let esc = KeyEvent::from(KeyCode::Esc);
+
+        // 1. Expired window re-arms instead of quitting.
+        st.last_esc_at = Some(Instant::now() - DOUBLE_ESC_EXIT_WINDOW - Duration::from_millis(50));
+        st.handle_key(esc, &tx, &abort);
+        assert!(!st.should_quit);
+        assert!(st.last_esc_at.is_some());
+
+        // 2. Intervening non-Esc key cancels the armed Esc timer.
+        st.handle_key(KeyEvent::from(KeyCode::Char('a')), &tx, &abort);
+        assert!(st.last_esc_at.is_none());
+        st.handle_key(esc, &tx, &abort);
+        assert!(!st.should_quit);
+
+        // 3. Closing a modal or rail overlay never arms or triggers quit.
+        st.modal = OverlayModal::Doctor;
+        st.handle_key(esc, &tx, &abort);
+        assert_eq!(st.modal, OverlayModal::None);
+        assert!(!st.should_quit);
+        assert!(st.last_esc_at.is_none());
+
+        st.rail_overlay_open = true;
+        st.handle_key(esc, &tx, &abort);
+        assert!(!st.rail_overlay_open);
+        assert!(!st.should_quit);
+        assert!(st.last_esc_at.is_none());
+        assert!(rx.try_recv().is_err());
+
+        let _ = std::fs::remove_dir_all(&ws);
+    }
+
+    #[test]
+    fn double_esc_while_busy_aborts_turn_first_then_exits_on_second_press() {
+        let (mut st, ws) = build_chat_state("busy");
+        let (tx, rx) = mpsc::channel();
+        let abort = Arc::new(AtomicBool::new(false));
+        let esc = KeyEvent::from(KeyCode::Esc);
+
+        st.busy = true;
+        st.queued_prompts.push_back("follow-up".into());
+
+        // First Esc interrupts the active turn and clears queued prompts without quitting yet.
+        st.handle_key(esc, &tx, &abort);
+        assert!(!st.should_quit);
+        assert!(abort.load(Ordering::SeqCst));
+        assert!(st.queued_prompts.is_empty());
+        assert!(st.last_esc_at.is_some());
+        assert!(rx.try_recv().is_err());
+
+        // Second Esc within window exits Champ CLI cleanly.
+        st.handle_key(esc, &tx, &abort);
+        assert!(st.should_quit);
+        assert!(matches!(rx.try_recv(), Ok(WorkerCmd::Quit)));
+
+        let _ = std::fs::remove_dir_all(&ws);
     }
 }

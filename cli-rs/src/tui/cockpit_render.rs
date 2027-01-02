@@ -4033,6 +4033,7 @@ pub fn draw_v8_layout(f: &mut Frame, state: &mut TuiState) {
             "  ^E        Expand / browse tool execution cards",
             "  ^L        Clear conversation",
             "  ^C        Abort active turn / clear input / quit",
+            "  Esc ×2    Exit Champ (Esc once to abort active turn / close overlay)",
             "  !cmd      Run local shell command (!ls or ! ls)",
             "  /cmd      Slash commands (/model, /onboard, /doctor, /tasks)",
             "  @file     Attach file or workspace context",
