@@ -429,6 +429,8 @@ pub struct AgentRuntimeContext {
     pub plan_items: Vec<tools::TodoItem>,
     pub last_file_checkpoint_id: Option<String>,
     pub last_turn_edited_paths: Vec<String>,
+    pub last_turn_pre_dirty: std::collections::HashSet<String>,
+    pub last_turn_task: String,
     pub messages: Vec<Value>,
     pub session_id: Option<String>,
     pub last_usage: Option<llm::TokenUsage>,
@@ -530,6 +532,8 @@ impl AgentRuntimeContext {
             plan_items: Vec::new(),
             last_file_checkpoint_id: None,
             last_turn_edited_paths: Vec::new(),
+            last_turn_pre_dirty: std::collections::HashSet::new(),
+            last_turn_task: String::new(),
             messages,
             session_id: None,
             last_usage: None,
@@ -1336,18 +1340,33 @@ pub async fn run_turn_with_trace(
         .get(msg_start..)
         .map(extract_turn_tool_trace)
         .unwrap_or_default();
+    let mut commit_err: Option<crate::error::ChampError> = None;
     if flags.commit {
         if let Ok((_, "success")) = &result {
             let paths: Vec<String> = ctx.last_turn_edited_paths.clone();
             if !paths.is_empty() {
-                match commit_agent_changes(workspace, &paths, task).await {
-                    Ok(hash) => {
+                let allow_dirty = flags.force
+                    || std::env::var("CHAMP_COMMIT_ALLOW_DIRTY")
+                        .ok()
+                        .is_some_and(|v| v.trim() == "1" || v.eq_ignore_ascii_case("true"));
+                match commit_agent_changes_with_options(
+                    workspace,
+                    &paths,
+                    task,
+                    &ctx.last_turn_pre_dirty,
+                    allow_dirty,
+                    None,
+                )
+                .await
+                {
+                    Ok((hash, subject)) => {
                         if jsonl.is_none() {
-                            eprintln!("champ: committed {hash}");
+                            eprintln!("champ: committed {hash} ({subject})");
                         }
                     }
                     Err(reason) => {
-                        eprintln!("champ: --commit skipped: {reason}");
+                        eprintln!("champ: --commit failed: {reason}");
+                        commit_err = Some(reason);
                     }
                 }
             }
@@ -1360,6 +1379,14 @@ pub async fn run_turn_with_trace(
     )
     .await;
     ctx.shutdown().await;
+
+    if let Some(err) = commit_err {
+        if let Some(sink) = jsonl.as_mut() {
+            let _ = sink.error(&err.to_string());
+            let _ = sink.session_completed_with_usage("error", Some(&ctx.cumulative_usage));
+        }
+        return Err(err);
+    }
 
     if let Some(sink) = jsonl.as_mut() {
         match &result {
@@ -1695,6 +1722,11 @@ pub async fn run_loop_with_ctx(
         ctx.session_id = Some(sid.to_string());
     }
     ctx.last_turn_edited_paths.clear();
+    ctx.last_turn_task = task.to_string();
+    ctx.last_turn_pre_dirty = snapshot_git_status_paths(&ctx.workspace)
+        .await
+        .map(|s| s.dirty)
+        .unwrap_or_default();
     let mut verify_attempts: u32 = 0;
     let mut stop_hook_continuations: u32 = 0;
     const MAX_STOP_HOOK_CONTINUATIONS: u32 = 2;
@@ -3076,17 +3108,229 @@ fn restore_and_consume_file_checkpoint(
     Ok((restored, keep_turns))
 }
 
-async fn commit_agent_changes(
+#[derive(Debug, Default, Clone)]
+pub struct GitStatusSnapshot {
+    pub dirty: std::collections::HashSet<String>,
+    pub untracked: std::collections::HashSet<String>,
+}
+
+fn normalize_git_rel_path(raw: &str) -> String {
+    raw.trim()
+        .replace('\\', "/")
+        .trim_start_matches("./")
+        .to_string()
+}
+
+/// Parse `git status --porcelain=v1 -z -uall` output into dirty and untracked path sets.
+pub fn parse_porcelain_z_status(raw: &[u8]) -> GitStatusSnapshot {
+    let mut snap = GitStatusSnapshot::default();
+    let parts: Vec<&[u8]> = raw.split(|&b| b == 0).collect();
+    let mut i = 0usize;
+    while i < parts.len() {
+        let entry = parts[i];
+        i += 1;
+        if entry.len() < 4 || entry[2] != b' ' {
+            continue;
+        }
+        let x = entry[0];
+        let y = entry[1];
+        let path = normalize_git_rel_path(&String::from_utf8_lossy(&entry[3..]));
+        if !path.is_empty() {
+            if x == b'?' && y == b'?' {
+                snap.untracked.insert(path.clone());
+            }
+            snap.dirty.insert(path);
+        }
+        // Renames/copies emit an additional NUL-terminated original path immediately after.
+        if matches!(x, b'R' | b'C') || matches!(y, b'R' | b'C') {
+            if let Some(orig) = parts.get(i) {
+                let orig_path = normalize_git_rel_path(&String::from_utf8_lossy(orig));
+                if !orig_path.is_empty() {
+                    snap.dirty.insert(orig_path);
+                }
+                i += 1;
+            }
+        }
+    }
+    snap
+}
+
+pub async fn snapshot_git_status_paths(workspace: &Path) -> Result<GitStatusSnapshot, String> {
+    let mut cmd = tokio::process::Command::new("git");
+    cmd.args(["status", "--porcelain=v1", "-z", "-uall"])
+        .current_dir(workspace);
+    crate::security::strip_sensitive_env_tokio(&mut cmd);
+    let out = cmd.output().await.map_err(|e| format!("git status failed: {e}"))?;
+    if !out.status.success() {
+        return Err(String::from_utf8_lossy(&out.stderr).trim().to_string());
+    }
+    Ok(parse_porcelain_z_status(&out.stdout))
+}
+
+/// Infer a Conventional Commits subject line (`<type>(<scope>): <imperative summary>`, <= 72 chars)
+/// deterministically offline from changed paths, diff stat, and the user task.
+pub fn generate_conventional_commit_message(
+    _diff_stat: &str,
+    changed_paths: &[String],
+    user_task: &str,
+) -> String {
+    let norm_paths: Vec<String> = changed_paths
+        .iter()
+        .map(|p| normalize_git_rel_path(p))
+        .filter(|p| !p.is_empty())
+        .collect();
+    let lower_task = user_task.trim().to_ascii_lowercase();
+
+    let commit_type = if !norm_paths.is_empty()
+        && norm_paths.iter().all(|p| {
+            let l = p.to_ascii_lowercase();
+            l.ends_with(".md") || l.starts_with("docs/") || l.contains("/docs/")
+        }) {
+        "docs"
+    } else if !norm_paths.is_empty()
+        && norm_paths.iter().all(|p| {
+            let l = p.to_ascii_lowercase();
+            l.starts_with("tests/")
+                || l.starts_with("test/")
+                || l.contains("/tests/")
+                || l.contains("/test/")
+                || l.contains(".test.")
+                || l.contains("_test.")
+        })
+    {
+        "test"
+    } else if !norm_paths.is_empty()
+        && norm_paths.iter().all(|p| {
+            let l = p.to_ascii_lowercase();
+            l.starts_with(".github/")
+                || l.ends_with("cargo.toml")
+                || l.ends_with("cargo.lock")
+                || l.ends_with("package.json")
+                || l.ends_with(".yaml")
+                || l.ends_with(".yml")
+                || l.ends_with(".toml")
+        })
+    {
+        "chore"
+    } else if lower_task.starts_with("fix")
+        || lower_task.contains(" fix ")
+        || lower_task.contains("bug")
+        || lower_task.contains("crash")
+        || lower_task.contains("broken")
+        || lower_task.contains("error")
+    {
+        "fix"
+    } else if lower_task.starts_with("refactor")
+        || lower_task.contains("refactor")
+        || lower_task.starts_with("clean")
+        || lower_task.starts_with("rename")
+    {
+        "refactor"
+    } else if lower_task.starts_with("perf")
+        || lower_task.contains("optimiz")
+        || lower_task.contains("faster")
+        || lower_task.contains("latency")
+    {
+        "perf"
+    } else if lower_task.starts_with("doc") || lower_task.contains("readme") {
+        "docs"
+    } else if lower_task.starts_with("test") || lower_task.contains("unit test") {
+        "test"
+    } else {
+        "feat"
+    };
+
+    // Infer a concise scope when all changed paths share a single module/directory stem.
+    let mut scopes: Vec<String> = norm_paths
+        .iter()
+        .filter_map(|p| {
+            let parts: Vec<&str> = p.split('/').collect();
+            let candidate = if parts.len() >= 3 && parts[1] == "src" {
+                parts[2]
+            } else if parts.len() >= 2 && parts[0] == "src" {
+                parts[1]
+            } else {
+                parts.last().copied().unwrap_or("")
+            };
+            let stem = candidate
+                .split('.')
+                .next()
+                .unwrap_or("")
+                .trim_end_matches("_cmd");
+            let clean: String = stem
+                .to_ascii_lowercase()
+                .chars()
+                .filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
+                .collect();
+            if clean.is_empty() || matches!(clean.as_str(), "mod" | "lib" | "main" | "index") {
+                None
+            } else {
+                Some(clean)
+            }
+        })
+        .collect();
+    scopes.sort();
+    scopes.dedup();
+    let scope_part = if scopes.len() == 1 && scopes[0].len() <= 20 {
+        format!("({})", scopes[0])
+    } else {
+        String::new()
+    };
+
+    let prefix = format!("{commit_type}{scope_part}: ");
+    let max_summary = 72usize.saturating_sub(prefix.len()).max(12);
+
+    let first_line = user_task
+        .lines()
+        .map(str::trim)
+        .find(|l| !l.is_empty())
+        .unwrap_or("");
+    let cleaned_task = first_line
+        .trim_end_matches(['.', '!', '?'])
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    let mut summary = if cleaned_task.is_empty() {
+        if norm_paths.len() == 1 {
+            format!("update {}", norm_paths[0])
+        } else {
+            format!("update {} files", norm_paths.len().max(1))
+        }
+    } else {
+        // Strip duplicate conventional prefix if user already typed one (e.g. "fix: foo").
+        let stripped = cleaned_task
+            .strip_prefix(&format!("{commit_type}:"))
+            .map(str::trim)
+            .unwrap_or(&cleaned_task);
+        let mut chars = stripped.chars();
+        match chars.next() {
+            Some(c) => format!("{}{}", c.to_ascii_lowercase(), chars.as_str()),
+            None => "apply automated changes".to_string(),
+        }
+    };
+    if summary.chars().count() > max_summary {
+        summary = summary.chars().take(max_summary).collect::<String>();
+        summary = summary.trim_end().to_string();
+    }
+    format!("{prefix}{summary}")
+}
+
+/// Commit only agent-modified paths using `git commit --only` after verifying dirty-tree isolation.
+/// Returns `(short_sha, commit_subject)`.
+pub async fn commit_agent_changes_with_options(
     workspace: &Path,
     paths: &[String],
     user_task: &str,
-) -> crate::error::ChampResult<String> {
+    pre_turn_dirty: &std::collections::HashSet<String>,
+    allow_dirty: bool,
+    explicit_message: Option<&str>,
+) -> crate::error::ChampResult<(String, String)> {
     use crate::error::ChampError;
     let mut unique: Vec<String> = Vec::new();
     for p in paths {
-        let t = p.trim();
-        if !t.is_empty() && !unique.iter().any(|x| x == t) {
-            unique.push(t.to_string());
+        let norm = normalize_git_rel_path(p);
+        if !norm.is_empty() && !unique.iter().any(|x| x == &norm) {
+            unique.push(norm);
         }
     }
     if unique.is_empty() {
@@ -3095,52 +3339,166 @@ async fn commit_agent_changes(
             "no agent-modified files to commit",
         ));
     }
-    let mut add_cmd = tokio::process::Command::new("git");
-    add_cmd
-        .arg("add")
-        .arg("--")
-        .args(&unique)
-        .current_dir(workspace);
-    crate::security::strip_sensitive_env_tokio(&mut add_cmd);
-    let add_out = add_cmd
-        .output()
-        .await
-        .map_err(|e| ChampError::io("git add failed", e))?;
-    if !add_out.status.success() {
-        return Err(ChampError::tool(
-            "git",
-            String::from_utf8_lossy(&add_out.stderr).trim().to_string(),
-            false,
-        ));
+
+    if !allow_dirty {
+        let overlap: Vec<&str> = unique
+            .iter()
+            .filter(|p| pre_turn_dirty.contains(p.as_str()))
+            .map(String::as_str)
+            .collect();
+        if !overlap.is_empty() {
+            return Err(ChampError::validation(
+                "commit",
+                format!(
+                    "refusing to commit because agent-modified path(s) overlap pre-existing dirty/staged changes ({}); commit or stash them first, or pass --force / CHAMP_COMMIT_ALLOW_DIRTY=1",
+                    overlap.join(", ")
+                ),
+            ));
+        }
     }
-    let msg_raw: String = user_task.trim().chars().take(240).collect();
-    let msg = if msg_raw.is_empty() {
-        "champ: automated commit".to_string()
-    } else {
-        msg_raw
+
+    // Detect clean agent-created untracked files that need intent-to-add (`git add -N`)
+    // before `git commit --only` will include them.
+    let current_status = snapshot_git_status_paths(workspace)
+        .await
+        .map_err(|e| ChampError::tool("git", e, false))?;
+    let new_untracked: Vec<String> = unique
+        .iter()
+        .filter(|p| current_status.untracked.contains(p.as_str()))
+        .cloned()
+        .collect();
+
+    if !new_untracked.is_empty() {
+        let mut add_n = tokio::process::Command::new("git");
+        add_n
+            .args(["add", "-N", "--"])
+            .args(&new_untracked)
+            .current_dir(workspace);
+        crate::security::strip_sensitive_env_tokio(&mut add_n);
+        let add_n_out = add_n
+            .output()
+            .await
+            .map_err(|e| ChampError::io("git add -N failed", e))?;
+        if !add_n_out.status.success() {
+            return Err(ChampError::tool(
+                "git",
+                String::from_utf8_lossy(&add_n_out.stderr)
+                    .trim()
+                    .to_string(),
+                false,
+            ));
+        }
+    }
+
+    // Compute diff stat for commit message generation (best effort).
+    let diff_stat = {
+        let mut ds = tokio::process::Command::new("git");
+        ds.args(["diff", "--stat", "--"])
+            .args(&unique)
+            .current_dir(workspace);
+        crate::security::strip_sensitive_env_tokio(&mut ds);
+        ds.output()
+            .await
+            .ok()
+            .filter(|o| o.status.success())
+            .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
+            .unwrap_or_default()
     };
-    let mut commit_cmd = tokio::process::Command::new("git");
-    commit_cmd
-        .args(["commit", "-m", &msg])
-        .current_dir(workspace);
-    crate::security::strip_sensitive_env_tokio(&mut commit_cmd);
-    let commit_out = commit_cmd
-        .output()
-        .await
-        .map_err(|e| ChampError::io("git commit failed", e))?;
+
+    let msg = match explicit_message.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(custom) => custom.to_string(),
+        None => generate_conventional_commit_message(&diff_stat, &unique, user_task),
+    };
+
+    // Check whether HEAD exists yet (unborn branch requires regular `git add` + `git commit`).
+    let has_head = {
+        let mut h = tokio::process::Command::new("git");
+        h.args(["rev-parse", "--verify", "HEAD"])
+            .current_dir(workspace);
+        crate::security::strip_sensitive_env_tokio(&mut h);
+        h.output()
+            .await
+            .map(|o| o.status.success())
+            .unwrap_or(false)
+    };
+
+    let commit_out = if has_head {
+        let mut commit_cmd = tokio::process::Command::new("git");
+        commit_cmd
+            .args(["commit", "--only", "-m", &msg, "--"])
+            .args(&unique)
+            .current_dir(workspace);
+        crate::security::strip_sensitive_env_tokio(&mut commit_cmd);
+        commit_cmd
+            .output()
+            .await
+            .map_err(|e| ChampError::io("git commit failed", e))?
+    } else {
+        if !allow_dirty && !pre_turn_dirty.is_empty() {
+            if !new_untracked.is_empty() {
+                let mut reset = tokio::process::Command::new("git");
+                reset
+                    .args(["reset", "--"])
+                    .args(&new_untracked)
+                    .current_dir(workspace);
+                crate::security::strip_sensitive_env_tokio(&mut reset);
+                let _ = reset.output().await;
+            }
+            return Err(ChampError::validation(
+                "commit",
+                "refusing to create initial commit with pre-existing dirty/staged files",
+            ));
+        }
+        let mut add_cmd = tokio::process::Command::new("git");
+        add_cmd
+            .args(["add", "--"])
+            .args(&unique)
+            .current_dir(workspace);
+        crate::security::strip_sensitive_env_tokio(&mut add_cmd);
+        let add_out = add_cmd
+            .output()
+            .await
+            .map_err(|e| ChampError::io("git add failed", e))?;
+        if !add_out.status.success() {
+            return Err(ChampError::tool(
+                "git",
+                String::from_utf8_lossy(&add_out.stderr).trim().to_string(),
+                false,
+            ));
+        }
+        let mut commit_cmd = tokio::process::Command::new("git");
+        commit_cmd
+            .args(["commit", "-m", &msg])
+            .current_dir(workspace);
+        crate::security::strip_sensitive_env_tokio(&mut commit_cmd);
+        commit_cmd
+            .output()
+            .await
+            .map_err(|e| ChampError::io("git commit failed", e))?
+    };
+
     if !commit_out.status.success() {
-        return Err(ChampError::tool(
-            "git",
-            String::from_utf8_lossy(&commit_out.stderr)
-                .trim()
-                .to_string(),
-            false,
-        ));
+        // Roll back intent-to-add on newly created untracked files so the index stays clean.
+        if !new_untracked.is_empty() {
+            let mut reset = tokio::process::Command::new("git");
+            reset
+                .args(["reset", "--"])
+                .args(&new_untracked)
+                .current_dir(workspace);
+            crate::security::strip_sensitive_env_tokio(&mut reset);
+            let _ = reset.output().await;
+        }
+        let stderr = String::from_utf8_lossy(&commit_out.stderr).trim().to_string();
+        let stdout = String::from_utf8_lossy(&commit_out.stdout).trim().to_string();
+        let detail = if !stderr.is_empty() { stderr } else { stdout };
+        return Err(ChampError::tool("git", detail, false));
     }
+
     let mut rev_cmd = tokio::process::Command::new("git");
     rev_cmd
         .args(["rev-parse", "--short", "HEAD"])
         .current_dir(workspace);
+    crate::security::strip_sensitive_env_tokio(&mut rev_cmd);
     let rev = rev_cmd
         .output()
         .await
@@ -3149,7 +3507,67 @@ async fn commit_agent_changes(
         .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
         .filter(|s| !s.is_empty())
         .unwrap_or_else(|| "HEAD".into());
-    Ok(rev)
+    Ok((rev, msg))
+}
+
+/// Format bounded `git diff` output for interactive `/diff [path]` commands.
+pub async fn git_diff_for_slash(workspace: &Path, path_arg: &str) -> String {
+    let trimmed = path_arg.trim();
+    let mut cmd = tokio::process::Command::new("git");
+    cmd.args(["diff", "HEAD"]);
+    if !trimmed.is_empty() {
+        cmd.arg("--").arg(trimmed);
+    }
+    cmd.current_dir(workspace);
+    crate::security::strip_sensitive_env_tokio(&mut cmd);
+    let out = match cmd.output().await {
+        Ok(o) if o.status.success() => String::from_utf8_lossy(&o.stdout).into_owned(),
+        Ok(_) => {
+            // Fallback when HEAD does not exist yet.
+            let mut fb = tokio::process::Command::new("git");
+            fb.arg("diff");
+            if !trimmed.is_empty() {
+                fb.arg("--").arg(trimmed);
+            }
+            fb.current_dir(workspace);
+            crate::security::strip_sensitive_env_tokio(&mut fb);
+            fb.output()
+                .await
+                .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
+                .unwrap_or_default()
+        }
+        Err(e) => return format!("git diff failed: {e}"),
+    };
+    let trimmed_out = out.trim();
+    if trimmed_out.is_empty() {
+        if let Ok(snap) = snapshot_git_status_paths(workspace).await {
+            if !snap.untracked.is_empty() {
+                let mut list: Vec<&str> = snap.untracked.iter().map(String::as_str).collect();
+                list.sort();
+                return format!(
+                    "No tracked diff. Untracked file(s):\n{}",
+                    list.into_iter()
+                        .map(|p| format!("  ?? {p}"))
+                        .collect::<Vec<_>>()
+                        .join("\n")
+                );
+            }
+        }
+        return "Working tree has no diff.".to_string();
+    }
+    const MAX_SLASH_DIFF_BYTES: usize = 32 * 1024;
+    if trimmed_out.len() > MAX_SLASH_DIFF_BYTES {
+        let mut end = MAX_SLASH_DIFF_BYTES;
+        while end > 0 && !trimmed_out.is_char_boundary(end) {
+            end -= 1;
+        }
+        format!(
+            "{}\n... (diff truncated at 32 KiB)",
+            &trimmed_out[..end]
+        )
+    } else {
+        trimmed_out.to_string()
+    }
 }
 
 fn is_mutating_file_tool(name: &str) -> bool {
@@ -6182,6 +6600,126 @@ while True:
         assert_eq!(status_b, "budget_exhausted");
         ctx_b.shutdown().await;
         let _ = srv_b.await;
+        let _ = std::fs::remove_dir_all(&ws);
+    }
+
+    #[test]
+    fn porcelain_z_parser_handles_spaces_renames_and_untracked() {
+        let raw = b" M file with spaces.rs\0R  new name.rs\0old name.rs\0?? brand_new.txt\0A  staged.rs\0";
+        let snap = parse_porcelain_z_status(raw);
+        assert!(snap.dirty.contains("file with spaces.rs"));
+        assert!(snap.dirty.contains("new name.rs"));
+        assert!(snap.dirty.contains("old name.rs"));
+        assert!(snap.dirty.contains("brand_new.txt"));
+        assert!(snap.dirty.contains("staged.rs"));
+        assert!(snap.untracked.contains("brand_new.txt"));
+        assert!(!snap.untracked.contains("staged.rs"));
+    }
+
+    #[test]
+    fn conventional_commit_message_infers_type_scope_and_length_bound() {
+        let msg1 = generate_conventional_commit_message(
+            "",
+            &["cli-rs/src/tls.rs".into()],
+            "Fix proxy credential redaction.",
+        );
+        assert_eq!(msg1, "fix(tls): fix proxy credential redaction");
+        assert!(msg1.len() <= 72);
+
+        let msg2 = generate_conventional_commit_message(
+            "",
+            &["docs/GUIDE.md".into()],
+            "Document enterprise CA bundle setup",
+        );
+        assert!(msg2.starts_with("docs"));
+        assert!(msg2.len() <= 72);
+
+        let long_task = "add ".to_string() + &"very-long-description-".repeat(8);
+        let msg3 = generate_conventional_commit_message("", &["src/app.rs".into()], &long_task);
+        assert!(msg3.len() <= 72, "msg too long: {msg3}");
+    }
+
+    #[tokio::test]
+    async fn safe_commit_isolates_pre_staged_and_dirty_files_and_commits_clean_untracked() {
+        let ws = std::env::temp_dir().join(format!(
+            "champ-safe-commit-{}-{}",
+            std::process::id(),
+            crate::security::try_random_hex(4).unwrap()
+        ));
+        let _ = std::fs::remove_dir_all(&ws);
+        std::fs::create_dir_all(&ws).unwrap();
+
+        let git = |args: &[&str]| {
+            let out = std::process::Command::new("git")
+                .args(args)
+                .current_dir(&ws)
+                .env("GIT_AUTHOR_NAME", "Test")
+                .env("GIT_AUTHOR_EMAIL", "test@example.com")
+                .env("GIT_COMMITTER_NAME", "Test")
+                .env("GIT_COMMITTER_EMAIL", "test@example.com")
+                .output()
+                .expect("git");
+            assert!(
+                out.status.success(),
+                "git {:?} failed: {}",
+                args,
+                String::from_utf8_lossy(&out.stderr)
+            );
+            String::from_utf8_lossy(&out.stdout).into_owned()
+        };
+
+        git(&["init", "-q"]);
+        git(&["config", "user.name", "Test"]);
+        git(&["config", "user.email", "test@example.com"]);
+        std::fs::write(ws.join("keep.txt"), "base\n").unwrap();
+        std::fs::write(ws.join("user_staged.txt"), "base\n").unwrap();
+        git(&["add", "keep.txt", "user_staged.txt"]);
+        git(&["commit", "-q", "-m", "chore: init"]);
+
+        // User already staged a change in user_staged.txt and dirtied keep.txt before the turn.
+        std::fs::write(ws.join("user_staged.txt"), "user staged edit\n").unwrap();
+        git(&["add", "user_staged.txt"]);
+        std::fs::write(ws.join("keep.txt"), "user unstaged edit\n").unwrap();
+
+        let pre_dirty = snapshot_git_status_paths(&ws).await.unwrap().dirty;
+        assert!(pre_dirty.contains("user_staged.txt"));
+        assert!(pre_dirty.contains("keep.txt"));
+
+        // 1. Overlapping dirty path MUST be refused without allow_dirty.
+        let refused = commit_agent_changes_with_options(
+            &ws,
+            &["keep.txt".into()],
+            "fix keep",
+            &pre_dirty,
+            false,
+            None,
+        )
+        .await;
+        assert!(refused.is_err());
+
+        // 2. Clean newly created agent file commits ONLY itself, leaving user_staged.txt staged!
+        std::fs::write(ws.join("agent_new.rs"), "pub fn hi() {}\n").unwrap();
+        let (sha, subject) = commit_agent_changes_with_options(
+            &ws,
+            &["agent_new.rs".into()],
+            "Add greeting helper",
+            &pre_dirty,
+            false,
+            None,
+        )
+        .await
+        .expect("clean new agent file should commit");
+        assert!(!sha.is_empty());
+        assert!(subject.starts_with("feat(") || subject.starts_with("feat:"));
+
+        // Verify HEAD commit contains ONLY agent_new.rs (NOT user_staged.txt or keep.txt!).
+        let committed_files = git(&["show", "--name-only", "--pretty=format:", "HEAD"]);
+        assert_eq!(committed_files.trim(), "agent_new.rs");
+
+        // Verify user_staged.txt is STILL staged in the index!
+        let cached = git(&["diff", "--cached", "--name-only"]);
+        assert_eq!(cached.trim(), "user_staged.txt");
+
         let _ = std::fs::remove_dir_all(&ws);
     }
 }

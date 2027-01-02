@@ -55,6 +55,7 @@ pub struct Flags {
     pub theme: Option<String>,
     pub skill: Option<String>,
     pub file: Option<String>,
+    pub hunk: Option<usize>,
     pub images: Vec<String>,
     pub endpoint: Option<String>,
     pub preference: Option<String>,
@@ -95,12 +96,31 @@ pub enum ConfigCommand {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ReviewCommand {
-    List { id: Option<String> },
-    Show { id: String },
-    Diff { id: String },
-    Accept { id: String, force: bool },
-    Reject { id: String, force: bool },
-    Dismiss { id: String },
+    List {
+        id: Option<String>,
+    },
+    Show {
+        id: String,
+    },
+    Diff {
+        id: String,
+        file: Option<String>,
+    },
+    Accept {
+        id: String,
+        force: bool,
+        file: Option<String>,
+        hunk: Option<usize>,
+    },
+    Reject {
+        id: String,
+        force: bool,
+        file: Option<String>,
+        hunk: Option<usize>,
+    },
+    Dismiss {
+        id: String,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -613,6 +633,12 @@ fn parse_command(head: &str, positionals: &[String], flags: &Flags) -> ParseResu
         "review" => {
             let sub = positionals.get(1).map(|s| s.as_str());
             let id = positionals.get(2).cloned();
+            if flags.hunk.is_some() && !matches!(sub, Some("accept" | "reject")) {
+                return ParseResult::Error(
+                    "--hunk is only valid with `champ review accept` or `champ review reject`"
+                        .to_string(),
+                );
+            }
             match sub {
                 Some("list") if positionals.len() <= 3 => ParseResult::Review {
                     cwd: flags.cwd.clone(),
@@ -639,7 +665,10 @@ fn parse_command(head: &str, positionals: &[String], flags: &Flags) -> ParseResu
                     }
                     ParseResult::Review {
                         cwd: flags.cwd.clone(),
-                        command: ReviewCommand::Diff { id },
+                        command: ReviewCommand::Diff {
+                            id,
+                            file: flags.file.clone(),
+                        },
                     }
                 }
                 Some("accept") => {
@@ -654,6 +683,8 @@ fn parse_command(head: &str, positionals: &[String], flags: &Flags) -> ParseResu
                         command: ReviewCommand::Accept {
                             id,
                             force: flags.force,
+                            file: flags.file.clone(),
+                            hunk: flags.hunk,
                         },
                     }
                 }
@@ -669,6 +700,8 @@ fn parse_command(head: &str, positionals: &[String], flags: &Flags) -> ParseResu
                         command: ReviewCommand::Reject {
                             id,
                             force: flags.force,
+                            file: flags.file.clone(),
+                            hunk: flags.hunk,
                         },
                     }
                 }
@@ -1110,6 +1143,20 @@ pub fn parse_args(argv: &[String], stdin_is_tty: bool, cwd: &str) -> ParseResult
                     Err(e) => return ParseResult::Error(e),
                 });
             }
+            "--hunk" => {
+                let v = match take_value(argv, &mut i, &name, inline) {
+                    Ok(v) => v,
+                    Err(e) => return ParseResult::Error(e),
+                };
+                match v.trim().parse::<usize>() {
+                    Ok(n) if n >= 1 => flags.hunk = Some(n),
+                    _ => {
+                        return ParseResult::Error(format!(
+                            "--hunk must be a positive 1-based integer (>= 1), got \"{v}\""
+                        ));
+                    }
+                }
+            }
             "--image" => {
                 let v = match take_value(argv, &mut i, &name, inline) {
                     Ok(v) => v,
@@ -1377,13 +1424,24 @@ pub fn parse_args(argv: &[String], stdin_is_tty: bool, cwd: &str) -> ParseResult
             );
         }
     }
+    if flags.hunk.is_some() && head_cmd != Some("review") {
+        return ParseResult::Error(
+            "--hunk is only valid with `champ review accept` or `champ review reject`".to_string(),
+        );
+    }
     if (flags.list_sessions || flags.list_skills || head_cmd.is_some_and(is_known_command))
-        && (flags.commit || flags.file.is_some())
+        && flags.commit
     {
-        if flags.commit {
-            return ParseResult::Error("--commit only supports one-shot agent runs".to_string());
-        }
-        return ParseResult::Error("--file only supports one-shot agent runs".to_string());
+        return ParseResult::Error("--commit only supports one-shot agent runs".to_string());
+    }
+    if (flags.list_sessions
+        || flags.list_skills
+        || (head_cmd.is_some_and(is_known_command) && head_cmd != Some("review")))
+        && flags.file.is_some()
+    {
+        return ParseResult::Error(
+            "--file only supports one-shot agent runs and `champ review`".to_string(),
+        );
     }
     if flags.commit && flags.permission_profile.as_deref() == Some("read-only") {
         return ParseResult::Error(
@@ -2143,6 +2201,41 @@ mod tests {
         ) {
             ParseResult::Error(e) => assert!(e.contains("cannot combine --global and --workspace")),
             other => panic!("expected Error, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn parses_review_file_and_hunk_flags_and_rejects_zero() {
+        match parse_args(
+            &args(&["review", "accept", "rev_1", "--file", "src/a.rs", "--hunk", "2"]),
+            true,
+            "/ws",
+        ) {
+            ParseResult::Review {
+                command:
+                    ReviewCommand::Accept {
+                        id,
+                        file,
+                        hunk,
+                        force,
+                    },
+                ..
+            } => {
+                assert_eq!(id, "rev_1");
+                assert_eq!(file.as_deref(), Some("src/a.rs"));
+                assert_eq!(hunk, Some(2));
+                assert!(!force);
+            }
+            other => panic!("expected Review Accept with hunk, got {other:?}"),
+        }
+
+        match parse_args(
+            &args(&["review", "reject", "rev_1", "--hunk", "0"]),
+            true,
+            "/ws",
+        ) {
+            ParseResult::Error(e) => assert!(e.contains("--hunk")),
+            other => panic!("expected Error for --hunk 0, got {other:?}"),
         }
     }
 }

@@ -194,6 +194,8 @@ async fn handle_slash_command_with_events(
                 "  /rewind [checkpoint-id]         Restore file/git checkpoint + conversation turn",
                 "  /plan                           Open task plan modal",
                 "  /memory [list|show|save|rm]     Inspect or manage persistent memory bank",
+                "  /commit [message]               Commit last turn's agent edits safely (Conventional Commits)",
+                "  /diff [path]                    Show working tree git diff",
                 "  /details                        Open workspace context drawer",
                 "  /skill <name>                   Inject skill instructions",
                 "  /skills                         List available skills",
@@ -236,6 +238,31 @@ async fn handle_slash_command_with_events(
             }
         }
         "/memory" => Some(crate::memory_bank::handle_memory_slash(&ctx.workspace, arg)),
+        "/diff" => Some(crate::agent::git_diff_for_slash(&ctx.workspace, arg).await),
+        "/commit" => {
+            let paths = ctx.last_turn_edited_paths.clone();
+            if paths.is_empty() {
+                Some("No agent-modified files from the last turn to commit.".into())
+            } else {
+                let allow_dirty = std::env::var("CHAMP_COMMIT_ALLOW_DIRTY")
+                    .ok()
+                    .is_some_and(|v| v.trim() == "1" || v.eq_ignore_ascii_case("true"));
+                let explicit = if arg.is_empty() { None } else { Some(arg) };
+                match crate::agent::commit_agent_changes_with_options(
+                    &ctx.workspace,
+                    &paths,
+                    &ctx.last_turn_task,
+                    &ctx.last_turn_pre_dirty,
+                    allow_dirty,
+                    explicit,
+                )
+                .await
+                {
+                    Ok((sha, subject)) => Some(format!("Committed {sha}: {subject}")),
+                    Err(e) => Some(format!("commit failed: {e}")),
+                }
+            }
+        }
         "/allow-shell-prefix" => {
             if arg.is_empty() {
                 Some("usage: /allow-shell-prefix <command>".into())
