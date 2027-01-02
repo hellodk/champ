@@ -5,6 +5,70 @@ mod platform;
 #[cfg(unix)]
 pub use platform::ContainedPath;
 
+#[cfg(any(windows, test))]
+pub(crate) mod win_path_utils {
+    /// Normalize Windows verbatim (`\\?\`, `\\?\UNC\`) and forward-slash paths to a
+    /// canonical backslash form suitable for case-insensitive containment checks.
+    pub fn normalize_win_final_path(raw: &str) -> String {
+        let trimmed = raw.trim();
+        let stripped = if let Some(rest) = trimmed
+            .strip_prefix(r"\\?\UNC\")
+            .or_else(|| trimmed.strip_prefix(r"\\?\unc\"))
+        {
+            format!(r"\\{rest}")
+        } else if let Some(rest) = trimmed.strip_prefix(r"\\?\") {
+            rest.to_string()
+        } else {
+            trimmed.to_string()
+        };
+        let replaced = stripped.replace('/', r"\");
+        replaced.trim_end_matches('\\').to_string()
+    }
+
+    /// Case-insensitive component-boundary prefix check for normalized Windows paths.
+    pub fn is_contained_win_path(workspace_root: &str, candidate: &str) -> bool {
+        let root = normalize_win_final_path(workspace_root).to_ascii_lowercase();
+        let cand = normalize_win_final_path(candidate).to_ascii_lowercase();
+        if root.is_empty() || cand.is_empty() {
+            return false;
+        }
+        if cand == root {
+            return true;
+        }
+        cand.starts_with(&root) && cand.as_bytes().get(root.len()) == Some(&b'\\')
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn normalizes_verbatim_and_unc_prefixes_case_insensitively() {
+            assert_eq!(
+                normalize_win_final_path(r"\\?\C:\Users\Dev\Repo\src/main.rs"),
+                r"C:\Users\Dev\Repo\src\main.rs"
+            );
+            assert_eq!(
+                normalize_win_final_path(r"\\?\UNC\server\share\repo\file.txt"),
+                r"\\server\share\repo\file.txt"
+            );
+            assert!(is_contained_win_path(
+                r"\\?\C:\Users\Dev\Repo",
+                r"c:\users\dev\repo\src\lib.rs"
+            ));
+            // Must enforce component boundary (`Repo2` is NOT inside `Repo`).
+            assert!(!is_contained_win_path(
+                r"\\?\C:\Users\Dev\Repo",
+                r"C:\Users\Dev\Repo2\secret.txt"
+            ));
+            assert!(!is_contained_win_path(
+                r"C:\Users\Dev\Repo",
+                r"\\?\D:\Other\file.txt"
+            ));
+        }
+    }
+}
+
 #[cfg(windows)]
 #[path = "contained_fs_windows.rs"]
 mod win_platform;

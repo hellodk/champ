@@ -276,7 +276,7 @@ pub fn load_or_create_token() -> crate::error::ChampResult<String> {
             }
         }
     }
-    let tok = crate::security::random_hex(32);
+    let tok = crate::security::try_random_hex(32).map_err(ChampError::internal)?;
     crate::security::write_atomic_secure(&path, format!("{tok}\n").as_bytes(), true)
         .map_err(ChampError::config)?;
     Ok(tok)

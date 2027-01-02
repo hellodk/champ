@@ -103,17 +103,18 @@ fn base64url_no_pad(bytes: &[u8]) -> String {
 }
 
 /// Generate a RFC 7636 PKCE (`S256`) code verifier and challenge pair for MCP OAuth 2.0.
-pub fn generate_pkce_pair() -> PkcePair {
+/// Fails closed if the OS CSPRNG is unavailable.
+pub fn generate_pkce_pair() -> Result<PkcePair, String> {
     use sha2::{Digest, Sha256};
     let mut raw = [0u8; 32];
-    let _ = getrandom::fill(&mut raw);
+    getrandom::fill(&mut raw).map_err(|e| format!("OS CSPRNG unavailable for PKCE: {e}"))?;
     let verifier = base64url_no_pad(&raw);
     let challenge = base64url_no_pad(&Sha256::digest(verifier.as_bytes()));
-    PkcePair {
+    Ok(PkcePair {
         code_verifier: verifier,
         code_challenge: challenge,
         method: "S256",
-    }
+    })
 }
 
 /// Construct an OAuth 2.0 + PKCE authorization URL for an MCP server.
@@ -2371,7 +2372,7 @@ mod tests {
 
     #[test]
     fn oauth_pkce_generates_s256_pair_and_authorize_url() {
-        let pkce = generate_pkce_pair();
+        let pkce = generate_pkce_pair().expect("pkce pair");
         assert_eq!(pkce.method, "S256");
         assert!(pkce.code_verifier.len() >= 43);
         assert!(pkce.code_challenge.len() >= 43);

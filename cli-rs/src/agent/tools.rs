@@ -10,7 +10,7 @@ use super::integrations::{
     jira_create_issue, jira_search, jira_update_issue, quay_get_security_report_with_tag,
     recall_note, save_note, summarize_trivy_json, web_fetch, web_search,
 };
-use super::jobs::{build_shell_command, JobManager};
+use super::jobs::JobManager;
 use super::sandbox::{check_command, SandboxCheck};
 use crate::hooks::{run_tool_hooks, HookEvent};
 
@@ -700,14 +700,15 @@ pub fn tool_specs(read_only: bool, mcp: Option<&crate::mcp_client::McpHub>) -> V
         ));
         tools.push(tool(
             "run_terminal_cmd",
-            "Execute a shell command in the workspace (builds, tests, installed CLI tools, runtime checks). Supports background: true, pty: true for TTY-aware CLIs, and timeout_secs; destructive patterns and privilege escalation are blocked.",
+            "Execute a shell command in the workspace (builds, tests, installed CLI tools, runtime checks). Supports cwd, background: true, pty: true for TTY-aware CLIs, and timeout_secs; destructive patterns and privilege escalation are blocked.",
             json!({
                 "type": "object",
                 "properties": {
                     "command": { "type": "string" },
+                    "cwd": { "type": "string", "description": "Optional workspace-relative working directory" },
                     "background": { "type": "boolean" },
                     "pty": { "type": "boolean", "description": "Allocate a pseudo-terminal (PTY) for TTY-aware CLIs (Unix only; falls back to streaming pipe elsewhere)" },
-                    "timeout_secs": { "type": "integer", "description": "Optional timeout in seconds (default 60, max 600)" }
+                    "timeout_secs": { "type": "integer", "description": "Optional timeout in seconds (default 120, max 600)" }
                 },
                 "required": ["command"]
             }),
@@ -1803,6 +1804,15 @@ fn entry_readable_under_policy(
     true
 }
 
+pub type OutputChunkCallback = std::sync::Arc<dyn Fn(&str) + Send + Sync>;
+
+#[derive(Default, Clone)]
+pub(super) struct ToolExecRuntimeOptions<'a> {
+    pub cancel: Option<crate::cancel::CancelHandle>,
+    pub job_owner_id: Option<&'a str>,
+    pub on_output_chunk: Option<OutputChunkCallback>,
+}
+
 struct ToolExecContext<'a> {
     workspace: &'a Path,
     auto_approve: bool,
@@ -1811,6 +1821,47 @@ struct ToolExecContext<'a> {
     pending_edits: &'a mut Vec<crate::review_cmd::PendingEdit>,
     mcp: Option<&'a crate::mcp_client::McpHub>,
     allowed_write_paths: Option<&'a [String]>,
+    cancel: Option<crate::cancel::CancelHandle>,
+    job_owner_id: Option<&'a str>,
+    on_output_chunk: Option<OutputChunkCallback>,
+}
+
+/// Validate and resolve a workspace-relative working directory for `run_terminal_cmd`.
+/// Rejects absolute paths, parent-directory escapes, symlinks along any walked
+/// component, and non-directory targets.
+pub fn resolve_in_workspace_dir(workspace: &Path, rel: &str) -> Result<PathBuf, String> {
+    let trimmed = rel.trim();
+    let ws_canon = workspace
+        .canonicalize()
+        .map_err(|e| format!("workspace error: {e}"))?;
+    if trimmed.is_empty() || trimmed == "." {
+        return Ok(ws_canon);
+    }
+    if Path::new(trimmed).is_absolute() || !is_safe_rel(trimmed) {
+        return Err(format!("cwd escapes workspace: {trimmed}"));
+    }
+    let mut walk = ws_canon.clone();
+    for comp in Path::new(trimmed).components() {
+        let std::path::Component::Normal(part) = comp else {
+            return Err(format!("invalid cwd component: {trimmed}"));
+        };
+        walk.push(part);
+        let meta = fs::symlink_metadata(&walk)
+            .map_err(|e| format!("cwd not found ({trimmed}): {e}"))?;
+        if meta.file_type().is_symlink() {
+            return Err(format!("refusing symlink in cwd: {trimmed}"));
+        }
+    }
+    let canon = walk
+        .canonicalize()
+        .map_err(|e| format!("invalid cwd ({trimmed}): {e}"))?;
+    if !canon.starts_with(&ws_canon) {
+        return Err(format!("cwd escapes workspace: {trimmed}"));
+    }
+    if !canon.is_dir() {
+        return Err(format!("cwd is not a directory: {trimmed}"));
+    }
+    Ok(canon)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1825,6 +1876,34 @@ pub(super) async fn execute_inner_with_context(
     mcp: Option<&crate::mcp_client::McpHub>,
     allowed_write_paths: Option<&[String]>,
 ) -> Result<String, String> {
+    execute_inner_with_options(
+        workspace,
+        name,
+        args,
+        auto_approve,
+        headless,
+        session_rules,
+        pending_edits,
+        mcp,
+        allowed_write_paths,
+        ToolExecRuntimeOptions::default(),
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) async fn execute_inner_with_options(
+    workspace: &Path,
+    name: &str,
+    args: &Value,
+    auto_approve: bool,
+    headless: bool,
+    session_rules: &[crate::policy_cmd::PolicyRule],
+    pending_edits: &mut Vec<crate::review_cmd::PendingEdit>,
+    mcp: Option<&crate::mcp_client::McpHub>,
+    allowed_write_paths: Option<&[String]>,
+    runtime_opts: ToolExecRuntimeOptions<'_>,
+) -> Result<String, String> {
     let mut ctx = ToolExecContext {
         workspace,
         auto_approve,
@@ -1833,6 +1912,9 @@ pub(super) async fn execute_inner_with_context(
         pending_edits,
         mcp,
         allowed_write_paths,
+        cancel: runtime_opts.cancel,
+        job_owner_id: runtime_opts.job_owner_id,
+        on_output_chunk: runtime_opts.on_output_chunk,
     };
     dispatch_tool(&mut ctx, name, args).await
 }
@@ -3269,39 +3351,77 @@ async fn exec_runtime_tool(
             if !allowed {
                 return Err(reason.unwrap_or_else(|| "blocked".into()));
             }
+            let resolved_cwd = match args.get("cwd").and_then(|v| v.as_str()) {
+                Some(raw) if !raw.trim().is_empty() => {
+                    Some(resolve_in_workspace_dir(ctx.workspace, raw)?)
+                }
+                _ => None,
+            };
             let background = args
                 .get("background")
                 .and_then(|v| v.as_bool())
                 .unwrap_or(false);
             if background {
-                let snap = JobManager::global().start(ctx.workspace, &command).await?;
+                let snap = JobManager::global()
+                    .start_owned_in_dir(
+                        ctx.workspace,
+                        resolved_cwd.as_deref(),
+                        ctx.job_owner_id,
+                        &command,
+                    )
+                    .await?;
                 return Ok(Some(format!(
                     "Started background job {} (pid={:?}): {}\nUse read_terminal_job or kill_terminal_job with jobId=\"{}\".\n",
                     snap.id, snap.pid, snap.command, snap.id
                 )));
             }
             let use_pty = args.get("pty").and_then(|v| v.as_bool()).unwrap_or(false);
-            let timeout_secs = args
+            let timeout = args
                 .get("timeout_secs")
                 .and_then(|v| v.as_u64())
-                .map(|s| s.clamp(1, 600))
-                .unwrap_or(60);
+                .map(|s| std::time::Duration::from_secs(s.clamp(1, 600)))
+                .unwrap_or_else(shell_timeout_duration);
             if use_pty {
+                let cb_ref = ctx.on_output_chunk.clone();
                 let res = super::pty::run_pty_command(
                     ctx.workspace,
+                    resolved_cwd.as_deref(),
                     &command,
-                    std::time::Duration::from_secs(timeout_secs),
-                    None,
-                    |_| {},
+                    timeout,
+                    ctx.cancel.as_ref(),
+                    move |chunk| {
+                        if let Some(ref cb) = cb_ref {
+                            cb(chunk);
+                        }
+                    },
                 )
                 .await?;
-                let mut text = format!("exit {}\n{}", res.exit_code, res.output);
-                if res.timed_out {
-                    text.push_str("\n(command timed out)\n");
+                if res.cancelled {
+                    let mut text = res.output;
+                    if !text.is_empty() && !text.ends_with('\n') {
+                        text.push('\n');
+                    }
+                    text.push_str("command cancelled and its process group was terminated\nexit=cancelled\n");
+                    Err(text)
+                } else {
+                    let mut text = format!("exit {}\n{}", res.exit_code, res.output);
+                    if res.timed_out {
+                        text.push_str("\n(command timed out)\n");
+                    }
+                    if res.exit_code == 0 && !res.timed_out {
+                        Ok(text)
+                    } else {
+                        Err(text)
+                    }
                 }
-                Ok(text)
             } else {
-                run_shell(ctx.workspace, &command).await
+                let opts = ShellExecOptions {
+                    timeout,
+                    cancel: ctx.cancel.as_ref(),
+                    on_chunk: ctx.on_output_chunk.clone(),
+                    cwd: resolved_cwd.as_deref(),
+                };
+                run_shell_with_options(ctx.workspace, &command, opts).await
             }
         }
         "list_terminal_jobs" => {
@@ -3535,52 +3655,77 @@ fn shell_timeout_duration() -> std::time::Duration {
     std::time::Duration::from_secs(secs)
 }
 
-/// Maximum bytes retained per stream (stdout/stderr) for foreground commands (matches background job cap).
-const MAX_FOREGROUND_OUTPUT_BYTES: usize = 512 * 1024;
+/// Head + tail byte budgets per stream (stdout / stderr) for foreground commands (512 KiB total).
+const FOREGROUND_HEAD_OUTPUT_BYTES: usize = 128 * 1024;
+const FOREGROUND_TAIL_OUTPUT_BYTES: usize = 384 * 1024;
+const STREAM_CHUNK_COALESCE_BYTES: usize = 4096;
+const STREAM_CHUNK_COALESCE_MS: u64 = 50;
 
-#[derive(Default)]
-struct BoundedCapture {
-    bytes: Vec<u8>,
-    total: usize,
-    truncated: bool,
+/// Options controlling foreground shell execution (timeout, cancellation, live output streaming, cwd).
+pub struct ShellExecOptions<'a> {
+    pub timeout: std::time::Duration,
+    pub cancel: Option<&'a crate::cancel::CancelHandle>,
+    pub on_chunk: Option<OutputChunkCallback>,
+    pub cwd: Option<&'a Path>,
 }
 
 async fn read_async_bounded_into<R: tokio::io::AsyncRead + Unpin>(
     mut reader: R,
-    limit: usize,
-    capture: std::sync::Arc<std::sync::Mutex<BoundedCapture>>,
+    capture: std::sync::Arc<std::sync::Mutex<super::output_buffer::BoundedOutputBuffer>>,
+    on_chunk: Option<OutputChunkCallback>,
 ) {
     use tokio::io::AsyncReadExt;
     let mut buf = [0u8; 8192];
+    let mut decoder = super::pty::Utf8StreamDecoder::default();
+    let mut pending_emit = String::new();
+    let mut last_emit = std::time::Instant::now();
     loop {
         match reader.read(&mut buf).await {
             Ok(0) => break,
             Ok(n) => {
-                let mut guard = capture.lock().unwrap_or_else(|e| e.into_inner());
-                guard.total = guard.total.saturating_add(n);
-                if guard.bytes.len() < limit {
-                    let take = (limit - guard.bytes.len()).min(n);
-                    guard.bytes.extend_from_slice(&buf[..take]);
-                    if take < n {
-                        guard.truncated = true;
+                let slice = &buf[..n];
+                {
+                    let mut guard = capture.lock().unwrap_or_else(|e| e.into_inner());
+                    guard.push(slice);
+                }
+                if let Some(ref cb) = on_chunk {
+                    let decoded = decoder.push(slice);
+                    if !decoded.is_empty() {
+                        pending_emit.push_str(&decoded);
+                        let should_flush = pending_emit.contains('\n')
+                            || pending_emit.len() >= STREAM_CHUNK_COALESCE_BYTES
+                            || last_emit.elapsed()
+                                >= std::time::Duration::from_millis(STREAM_CHUNK_COALESCE_MS);
+                        if should_flush {
+                            cb(&pending_emit);
+                            pending_emit.clear();
+                            last_emit = std::time::Instant::now();
+                        }
                     }
-                } else {
-                    guard.truncated = true;
                 }
             }
             Err(_) => break,
         }
     }
+    if let Some(ref cb) = on_chunk {
+        let tail = decoder.finish();
+        if !tail.is_empty() {
+            pending_emit.push_str(&tail);
+        }
+        if !pending_emit.is_empty() {
+            cb(&pending_emit);
+        }
+    }
 }
 
 fn take_capture(
-    capture: &std::sync::Arc<std::sync::Mutex<BoundedCapture>>,
+    capture: &std::sync::Arc<std::sync::Mutex<super::output_buffer::BoundedOutputBuffer>>,
 ) -> (String, usize, bool) {
     let guard = capture.lock().unwrap_or_else(|e| e.into_inner());
     (
-        String::from_utf8_lossy(&guard.bytes).into_owned(),
-        guard.total,
-        guard.truncated,
+        guard.render_lossy(),
+        guard.total_bytes(),
+        guard.is_truncated(),
     )
 }
 
@@ -3595,40 +3740,32 @@ pub struct ShellExecutionResult {
     pub stderr_truncated: bool,
     pub exit_code: Option<i32>,
     pub timed_out: bool,
+    pub cancelled: bool,
     pub timeout_secs: u64,
     pub isolation: super::jobs::ShellIsolationInfo,
 }
 
 impl ShellExecutionResult {
     pub fn succeeded(&self) -> bool {
-        self.exit_code == Some(0) && !self.timed_out
+        self.exit_code == Some(0) && !self.timed_out && !self.cancelled
     }
 
     pub fn format_output(&self) -> String {
         let mut text = String::new();
         text.push_str(&self.stdout);
-        if self.stdout_truncated {
-            text.push_str(&format!(
-                "\n... [stdout truncated at {} KiB; total {} bytes]",
-                MAX_FOREGROUND_OUTPUT_BYTES / 1024,
-                self.stdout_total_bytes
-            ));
-        }
         if !self.stderr.is_empty() {
             if !text.is_empty() && !text.ends_with('\n') {
                 text.push('\n');
             }
             text.push_str("stderr:\n");
             text.push_str(&self.stderr);
-            if self.stderr_truncated {
-                text.push_str(&format!(
-                    "\n... [stderr truncated at {} KiB; total {} bytes]",
-                    MAX_FOREGROUND_OUTPUT_BYTES / 1024,
-                    self.stderr_total_bytes
-                ));
-            }
         }
-        if self.timed_out {
+        if self.cancelled {
+            if !text.is_empty() && !text.ends_with('\n') {
+                text.push('\n');
+            }
+            text.push_str("command cancelled and its process group was terminated\n");
+        } else if self.timed_out {
             if !text.is_empty() && !text.ends_with('\n') {
                 text.push('\n');
             }
@@ -3660,6 +3797,7 @@ impl ShellExecutionResult {
         }
         let exit_label = match self.exit_code {
             Some(code) => code.to_string(),
+            None if self.cancelled => "cancelled".to_string(),
             None if self.timed_out => "timeout".to_string(),
             None => "-1".to_string(),
         };
@@ -3669,10 +3807,40 @@ impl ShellExecutionResult {
 }
 
 async fn run_command_structured(
-    mut cmd: tokio::process::Command,
+    cmd: tokio::process::Command,
     timeout: std::time::Duration,
     isolation: super::jobs::ShellIsolationInfo,
 ) -> Result<ShellExecutionResult, String> {
+    let opts = ShellExecOptions {
+        timeout,
+        cancel: None,
+        on_chunk: None,
+        cwd: None,
+    };
+    run_command_structured_with_options(cmd, opts, isolation).await
+}
+
+async fn run_command_structured_with_options(
+    mut cmd: tokio::process::Command,
+    opts: ShellExecOptions<'_>,
+    isolation: super::jobs::ShellIsolationInfo,
+) -> Result<ShellExecutionResult, String> {
+    if opts.cancel.is_some_and(crate::cancel::CancelHandle::is_cancelled) {
+        return Ok(ShellExecutionResult {
+            stdout: String::new(),
+            stdout_total_bytes: 0,
+            stdout_truncated: false,
+            stderr: String::new(),
+            stderr_total_bytes: 0,
+            stderr_truncated: false,
+            exit_code: None,
+            timed_out: false,
+            cancelled: true,
+            timeout_secs: opts.timeout.as_secs(),
+            isolation,
+        });
+    }
+
     cmd.kill_on_drop(true)
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::piped())
@@ -3682,25 +3850,65 @@ async fn run_command_structured(
     let stdout_pipe = child.stdout.take();
     let stderr_pipe = child.stderr.take();
 
-    let out_capture = std::sync::Arc::new(std::sync::Mutex::new(BoundedCapture::default()));
-    let err_capture = std::sync::Arc::new(std::sync::Mutex::new(BoundedCapture::default()));
+    let out_capture = std::sync::Arc::new(std::sync::Mutex::new(
+        super::output_buffer::BoundedOutputBuffer::new(
+            FOREGROUND_HEAD_OUTPUT_BYTES,
+            FOREGROUND_TAIL_OUTPUT_BYTES,
+        ),
+    ));
+    let err_capture = std::sync::Arc::new(std::sync::Mutex::new(
+        super::output_buffer::BoundedOutputBuffer::new(
+            FOREGROUND_HEAD_OUTPUT_BYTES,
+            FOREGROUND_TAIL_OUTPUT_BYTES,
+        ),
+    ));
+    let out_cb = opts.on_chunk.clone();
+    let err_cb = opts.on_chunk.clone();
     let mut out_task = stdout_pipe.map(|r| {
         let cap = std::sync::Arc::clone(&out_capture);
-        tokio::spawn(read_async_bounded_into(r, MAX_FOREGROUND_OUTPUT_BYTES, cap))
+        tokio::spawn(read_async_bounded_into(r, cap, out_cb))
     });
     let mut err_task = stderr_pipe.map(|r| {
         let cap = std::sync::Arc::clone(&err_capture);
-        tokio::spawn(read_async_bounded_into(r, MAX_FOREGROUND_OUTPUT_BYTES, cap))
+        tokio::spawn(read_async_bounded_into(r, cap, err_cb))
     });
 
-    match tokio::time::timeout(timeout, child.wait()).await {
-        Ok(status_res) => {
+    let cancel_fut = async {
+        if let Some(c) = opts.cancel {
+            c.cancelled().await;
+        } else {
+            std::future::pending::<()>().await;
+        }
+    };
+    tokio::pin!(cancel_fut);
+
+    enum WaitOutcome {
+        Exited(std::io::Result<std::process::ExitStatus>),
+        TimedOut,
+        Cancelled,
+    }
+
+    let outcome = tokio::select! {
+        res = child.wait() => WaitOutcome::Exited(res),
+        _ = tokio::time::sleep(opts.timeout) => WaitOutcome::TimedOut,
+        _ = &mut cancel_fut => WaitOutcome::Cancelled,
+    };
+
+    match outcome {
+        WaitOutcome::Exited(status_res) => {
             let status = status_res.map_err(|e| e.to_string())?;
+            let drain = std::time::Duration::from_millis(500);
             if let Some(task) = out_task.take() {
-                let _ = task.await;
+                let abort = task.abort_handle();
+                if tokio::time::timeout(drain, task).await.is_err() {
+                    abort.abort();
+                }
             }
             if let Some(task) = err_task.take() {
-                let _ = task.await;
+                let abort = task.abort_handle();
+                if tokio::time::timeout(drain, task).await.is_err() {
+                    abort.abort();
+                }
             }
             let (stdout, stdout_total_bytes, stdout_truncated) = take_capture(&out_capture);
             let (stderr, stderr_total_bytes, stderr_truncated) = take_capture(&err_capture);
@@ -3713,14 +3921,17 @@ async fn run_command_structured(
                 stderr_truncated,
                 exit_code: status.code(),
                 timed_out: false,
-                timeout_secs: timeout.as_secs(),
+                cancelled: false,
+                timeout_secs: opts.timeout.as_secs(),
                 isolation,
             })
         }
-        Err(_) => {
+        WaitOutcome::TimedOut | WaitOutcome::Cancelled => {
+            let cancelled = matches!(outcome, WaitOutcome::Cancelled);
+            let timed_out = matches!(outcome, WaitOutcome::TimedOut);
             super::jobs::terminate_process_group(child_pid);
             let _ = child.kill().await;
-            let _ = child.wait().await;
+            let _ = tokio::time::timeout(std::time::Duration::from_millis(250), child.wait()).await;
             let drain = std::time::Duration::from_millis(250);
             if let Some(task) = out_task.take() {
                 let abort = task.abort_handle();
@@ -3744,8 +3955,9 @@ async fn run_command_structured(
                 stderr_total_bytes,
                 stderr_truncated,
                 exit_code: None,
-                timed_out: true,
-                timeout_secs: timeout.as_secs(),
+                timed_out,
+                cancelled,
+                timeout_secs: opts.timeout.as_secs(),
                 isolation,
             })
         }
@@ -3781,8 +3993,18 @@ async fn run_git_args(workspace: &Path, args: &[&str]) -> Result<String, String>
     shell_result_to_tool_output(result)
 }
 
+#[cfg(test)]
 async fn run_shell(workspace: &Path, command: &str) -> Result<String, String> {
     let result = run_shell_structured(workspace, command).await?;
+    shell_result_to_tool_output(result)
+}
+
+async fn run_shell_with_options(
+    workspace: &Path,
+    command: &str,
+    opts: ShellExecOptions<'_>,
+) -> Result<String, String> {
+    let result = run_shell_structured_with_options(workspace, command, opts).await?;
     shell_result_to_tool_output(result)
 }
 
@@ -3790,9 +4012,23 @@ pub async fn run_shell_structured(
     workspace: &Path,
     command: &str,
 ) -> Result<ShellExecutionResult, String> {
-    let cmd = build_shell_command(workspace, command)?;
+    let opts = ShellExecOptions {
+        timeout: shell_timeout_duration(),
+        cancel: None,
+        on_chunk: None,
+        cwd: None,
+    };
+    run_shell_structured_with_options(workspace, command, opts).await
+}
+
+pub async fn run_shell_structured_with_options(
+    workspace: &Path,
+    command: &str,
+    opts: ShellExecOptions<'_>,
+) -> Result<ShellExecutionResult, String> {
+    let cmd = super::jobs::build_shell_command_in_dir(workspace, opts.cwd, command)?;
     let isolation = super::jobs::current_shell_isolation_info();
-    run_command_structured(cmd, shell_timeout_duration(), isolation).await
+    run_command_structured_with_options(cmd, opts, isolation).await
 }
 
 fn read_line_bounded<R: std::io::BufRead>(
@@ -4259,6 +4495,101 @@ mod tests {
         assert!(timeout_res.format_output().contains("exit=timeout"));
     }
 
+    #[tokio::test]
+    async fn run_command_structured_cancels_immediately_and_preserves_head_and_tail() {
+        let cancel = crate::cancel::CancelHandle::new();
+        let cancel_trigger = cancel.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_millis(120)).await;
+            cancel_trigger.cancel();
+        });
+        let mut slow_cmd = tokio::process::Command::new("sh");
+        slow_cmd.args(["-c", "echo before-cancel; sleep 30"]);
+        #[cfg(unix)]
+        unsafe {
+            slow_cmd.pre_exec(|| {
+                libc::setpgid(0, 0);
+                Ok(())
+            });
+        }
+        let iso = super::super::jobs::ShellIsolationInfo {
+            sandboxed: false,
+            status: "test".into(),
+            network_allowed: true,
+        };
+        let started = std::time::Instant::now();
+        let res = run_command_structured_with_options(
+            slow_cmd,
+            ShellExecOptions {
+                timeout: std::time::Duration::from_secs(30),
+                cancel: Some(&cancel),
+                on_chunk: None,
+                cwd: None,
+            },
+            iso.clone(),
+        )
+        .await
+        .unwrap();
+        assert!(!res.succeeded());
+        assert!(res.cancelled);
+        assert!(!res.timed_out);
+        assert!(res.format_output().contains("exit=cancelled"));
+        assert!(
+            started.elapsed() < std::time::Duration::from_millis(1500),
+            "cancel stalled: {:?}",
+            started.elapsed()
+        );
+
+        // Verify >512 KiB output preserves BOTH leading head banner and trailing failure line.
+        let mut big_cmd = tokio::process::Command::new("sh");
+        big_cmd.args([
+            "-c",
+            "printf 'HEAD_BANNER_START\\n'; head -c 700000 /dev/zero | tr '\\0' 'X'; printf '\\nTAIL_FAILURE_LINE\\n'",
+        ]);
+        let chunks = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let chunks_cb = std::sync::Arc::clone(&chunks);
+        let big_res = run_command_structured_with_options(
+            big_cmd,
+            ShellExecOptions {
+                timeout: std::time::Duration::from_secs(10),
+                cancel: None,
+                on_chunk: Some(std::sync::Arc::new(move |c: &str| {
+                    chunks_cb.lock().unwrap().push(c.to_string());
+                })),
+                cwd: None,
+            },
+            iso,
+        )
+        .await
+        .unwrap();
+        assert!(big_res.succeeded());
+        assert!(big_res.stdout_truncated);
+        assert!(big_res.stdout.starts_with("HEAD_BANNER_START"));
+        assert!(big_res.stdout.contains("TAIL_FAILURE_LINE"));
+        assert!(big_res.stdout.contains("output truncated:"));
+        // Ensure no duplicate legacy truncation footer.
+        let formatted = big_res.format_output();
+        assert!(!formatted.contains("stdout truncated at"));
+        assert!(!chunks.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn resolve_in_workspace_dir_allows_subdir_and_blocks_escapes() {
+        let ws = std::env::temp_dir().join(format!("champ-cwd-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&ws);
+        let sub = ws.join("nested").join("pkg");
+        fs::create_dir_all(&sub).unwrap();
+        fs::write(ws.join("plain.txt"), "hi").unwrap();
+
+        let ok = resolve_in_workspace_dir(&ws, "nested/pkg").expect("subdir allowed");
+        assert_eq!(ok, sub.canonicalize().unwrap());
+        assert!(resolve_in_workspace_dir(&ws, "../escape").is_err());
+        assert!(resolve_in_workspace_dir(&ws, "/tmp").is_err());
+        assert!(resolve_in_workspace_dir(&ws, "plain.txt").is_err());
+
+        let _ = fs::remove_dir_all(&ws);
+    }
+
     #[test]
     fn format_output_adds_network_hint_only_when_sandboxed_offline_dns_fails() {
         let offline = ShellExecutionResult {
@@ -4270,6 +4601,7 @@ mod tests {
             stderr_truncated: false,
             exit_code: Some(6),
             timed_out: false,
+            cancelled: false,
             timeout_secs: 60,
             isolation: super::super::jobs::ShellIsolationInfo {
                 sandboxed: true,

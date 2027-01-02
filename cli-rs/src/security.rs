@@ -231,17 +231,18 @@ pub fn apply_safe_subprocess_env_tokio(cmd: &mut tokio::process::Command) {
     }
 }
 
-pub fn random_hex(num_bytes: usize) -> String {
+/// Generate `num_bytes` of cryptographically secure random bytes encoded as lowercase hex.
+/// Fails closed if the OS CSPRNG is unavailable.
+pub fn try_random_hex(num_bytes: usize) -> Result<String, String> {
     let mut buf = vec![0u8; num_bytes];
-    if getrandom::fill(&mut buf).is_ok() {
-        return buf.iter().map(|b| format!("{b:02x}")).collect();
-    }
-    // Unreachable on modern Linux/macOS/Windows; avoid panicking.
-    let nanos = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_nanos())
-        .unwrap_or(0);
-    format!("{nanos:032x}")
+    getrandom::fill(&mut buf).map_err(|e| format!("OS CSPRNG unavailable: {e}"))?;
+    Ok(buf.iter().map(|b| format!("{b:02x}")).collect())
+}
+
+/// Convenience wrapper for infallible non-security ID generation; still fails closed
+/// (never falls back to predictable timestamps).
+pub fn random_hex(num_bytes: usize) -> String {
+    try_random_hex(num_bytes).expect("OS CSPRNG unavailable")
 }
 
 fn check_no_symlink_components_under(root: &Path, dest: &Path) -> Result<(), String> {
@@ -345,7 +346,7 @@ pub fn write_atomic_secure(dest: &Path, data: &[u8], secret: bool) -> Result<(),
     let tmp = dest.with_file_name(format!(
         ".{fname}.tmp-{}-{}",
         std::process::id(),
-        random_hex(8)
+        try_random_hex(8)?
     ));
 
     let mut opts = OpenOptions::new();
@@ -477,26 +478,88 @@ fn libc_o_nofollow() -> i32 {
 pub fn scrub_secrets_unbounded(input: &str) -> String {
     use regex::Regex;
 
-    static PATTERNS: OnceLock<Vec<Regex>> = OnceLock::new();
+    static PATTERNS: OnceLock<Vec<(Regex, &'static str)>> = OnceLock::new();
     let regexes = PATTERNS.get_or_init(|| {
         [
-            r"(?i)(bearer\s+)[A-Za-z0-9._\-=/+]{8,}",
-            r"(?i)(basic\s+)[A-Za-z0-9._\-=/+]{8,}",
+            // Full PEM private key blocks MUST run before standalone header rule.
+            (
+                r"(?s)-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----.*?-----END [A-Z0-9 ]*PRIVATE KEY-----",
+                "[REDACTED_PRIVATE_KEY]",
+            ),
+            (
+                r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----",
+                "[REDACTED_PRIVATE_KEY]",
+            ),
+            // Credentialed database, broker, and HTTP/SOCKS proxy URLs (preserve scheme & `@`).
+            (
+                r"(?i)\b((?:postgres(?:ql)?|mysql|mariadb|mongodb(?:\+srv)?|redis|rediss|amqp|amqps|https?|socks5h?)://)[^/\s:@]+:[^/\s@]+@",
+                "${1}[REDACTED]@",
+            ),
+            // AWS Access Key IDs (AKIA/ASIA/ABIA/ACCA/A3T*).
+            (
+                r"(^|[^A-Za-z0-9_]|\\[ntr])(?:A3T[A-Z0-9]|AKIA|ASIA|ABIA|ACCA)[A-Z0-9]{16}\b",
+                "${1}[REDACTED]",
+            ),
+            // JWTs (header.payload.signature).
+            (
+                r"(^|[^A-Za-z0-9_]|\\[ntr])eyJ[A-Za-z0-9_-]{8,}\.eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}",
+                "${1}[REDACTED]",
+            ),
+            (r"(?i)(bearer\s+)[A-Za-z0-9._\-=/+]{8,}", "${1}[REDACTED]"),
+            (r"(?i)(basic\s+)[A-Za-z0-9._\-=/+]{8,}", "${1}[REDACTED]"),
             // Match non-word boundaries as well as JSON-escaped `\n`/`\t`/`\r` prefixes.
-            r"(^|[^A-Za-z0-9_]|\\[ntr])sk-(?:ant-|proj-)?[A-Za-z0-9_\-]{12,}",
-            r"(^|[^A-Za-z0-9_]|\\[ntr])AIza[0-9A-Za-z_\-]{16,}",
-            r"(^|[^A-Za-z0-9_]|\\[ntr])gh[psou]_[A-Za-z0-9]{16,}",
-            r"(^|[^A-Za-z0-9_]|\\[ntr])xox[baprs]-[A-Za-z0-9\-]{10,}",
-            r"(^|[^A-Za-z0-9_]|\\[ntr])ATATT[A-Za-z0-9_\-=]{16,}",
+            (
+                r"(^|[^A-Za-z0-9_]|\\[ntr])sk-(?:ant-|proj-)?[A-Za-z0-9_\-]{12,}",
+                "${1}[REDACTED]",
+            ),
+            (
+                r"(^|[^A-Za-z0-9_]|\\[ntr])AIza[0-9A-Za-z_\-]{16,}",
+                "${1}[REDACTED]",
+            ),
+            (
+                r"(^|[^A-Za-z0-9_]|\\[ntr])gh[psou]_[A-Za-z0-9]{16,}",
+                "${1}[REDACTED]",
+            ),
+            (
+                r"(^|[^A-Za-z0-9_]|\\[ntr])xox[baprs]-[A-Za-z0-9\-]{10,}",
+                "${1}[REDACTED]",
+            ),
+            (
+                r"(^|[^A-Za-z0-9_]|\\[ntr])ATATT[A-Za-z0-9_\-=]{16,}",
+                "${1}[REDACTED]",
+            ),
         ]
         .iter()
-        .filter_map(|pat| Regex::new(pat).ok())
+        .filter_map(|(pat, repl)| Regex::new(pat).ok().map(|re| (re, *repl)))
         .collect()
     });
 
     let mut out = input.to_string();
-    for re in regexes {
-        out = re.replace_all(&out, "${1}[REDACTED]").into_owned();
+    for (re, repl) in regexes {
+        out = re.replace_all(&out, *repl).into_owned();
+    }
+
+    // Dynamically redact live values of known & configured sensitive environment variables
+    // (never cached in OnceLock so runtime/test env updates take effect immediately).
+    let mut env_secrets: Vec<String> = Vec::new();
+    for name in SENSITIVE_ENV_VARS
+        .iter()
+        .copied()
+        .map(str::to_string)
+        .chain(configured_secret_env_vars())
+    {
+        if let Ok(val) = std::env::var(&name) {
+            let trimmed = val.trim();
+            if trimmed.len() >= 12 && !env_secrets.iter().any(|s| s == trimmed) {
+                env_secrets.push(trimmed.to_string());
+            }
+        }
+    }
+    env_secrets.sort_by_key(|s| std::cmp::Reverse(s.len()));
+    for secret in env_secrets {
+        if out.contains(&secret) {
+            out = out.replace(&secret, "[REDACTED]");
+        }
     }
     out
 }
@@ -580,6 +643,44 @@ mod tool_output_screen_tests {
         assert!(screened.contains("[REDACTED]"));
         assert!(screened.contains("[/untrusted tool output]"));
         assert!(!screened.contains("sk-ant-abcdefghijk123456"));
+    }
+
+    #[test]
+    fn scrub_secrets_redacts_aws_pem_jwt_urls_and_live_env_vars() {
+        let _guard = super::TEST_ENV_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let prev = std::env::var_os("OPENAI_API_KEY");
+        std::env::set_var("OPENAI_API_KEY", "custom-live-secret-token-987654");
+
+        let pem = "-----BEGIN RSA PRIVATE KEY-----\nMIIEowIBAAKCAQEAsecretbody\n-----END RSA PRIVATE KEY-----";
+        let jwt = "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3OCJ9.SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJV_adQssw5c";
+        let sample = format!(
+            "aws=AKIAIOSFODNN7EXAMPLE db=postgres://admin:s3cr3t@db.internal:5432/app proxy=http://u:p@proxy.corp:8080 jwt={jwt} env=custom-live-secret-token-987654\n{pem}"
+        );
+        let out = super::scrub_secrets_unbounded(&sample);
+
+        if let Some(v) = prev {
+            std::env::set_var("OPENAI_API_KEY", v);
+        } else {
+            std::env::remove_var("OPENAI_API_KEY");
+        }
+
+        assert!(!out.contains("AKIAIOSFODNN7EXAMPLE"));
+        assert!(!out.contains("s3cr3t"));
+        assert!(out.contains("postgres://[REDACTED]@db.internal:5432/app"));
+        assert!(out.contains("http://[REDACTED]@proxy.corp:8080"));
+        assert!(!out.contains("SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJV_adQssw5c"));
+        assert!(!out.contains("MIIEowIBAAKCAQEAsecretbody"));
+        assert!(out.contains("[REDACTED_PRIVATE_KEY]"));
+        assert!(!out.contains("custom-live-secret-token-987654"));
+    }
+
+    #[test]
+    fn try_random_hex_returns_expected_length() {
+        let hex = super::try_random_hex(16).expect("CSPRNG available");
+        assert_eq!(hex.len(), 32);
+        assert!(hex.chars().all(|c| c.is_ascii_hexdigit()));
     }
 
     #[test]

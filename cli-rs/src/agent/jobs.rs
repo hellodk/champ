@@ -131,6 +131,17 @@ impl JobManager {
         owner_id: Option<&str>,
         command: &str,
     ) -> Result<JobSnapshot, String> {
+        self.start_owned_in_dir(workspace, None, owner_id, command)
+            .await
+    }
+
+    pub async fn start_owned_in_dir(
+        self: &Arc<Self>,
+        workspace: &Path,
+        cwd: Option<&Path>,
+        owner_id: Option<&str>,
+        command: &str,
+    ) -> Result<JobSnapshot, String> {
         let mut spawn_guard = {
             let map = self.lock_jobs();
             let active = count_active_locked(&map)
@@ -151,8 +162,10 @@ impl JobManager {
             }
         };
         let canon_ws = canonical_workspace(workspace);
-        let mut cmd = build_shell_command(&canon_ws, command)?;
-        cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
+        let mut cmd = build_shell_command_in_dir(&canon_ws, cwd, command)?;
+        cmd.stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
         let mut child = cmd
             .spawn()
             .map_err(|e| format!("failed to spawn job: {e}"))?;
@@ -798,7 +811,30 @@ pub fn build_shell_command_std(
     workspace: &Path,
     command: &str,
 ) -> Result<std::process::Command, String> {
+    build_shell_command_std_in_dir(workspace, None, command)
+}
+
+pub fn build_shell_command_std_in_dir(
+    workspace: &Path,
+    cwd: Option<&Path>,
+    command: &str,
+) -> Result<std::process::Command, String> {
     let canon_ws = canonical_workspace(workspace);
+    let effective_cwd = match cwd {
+        Some(dir) => {
+            let canon_dir = dir
+                .canonicalize()
+                .map_err(|e| format!("invalid cwd {}: {e}", dir.display()))?;
+            if !canon_dir.starts_with(&canon_ws) {
+                return Err(format!("cwd escapes workspace: {}", dir.display()));
+            }
+            if !canon_dir.is_dir() {
+                return Err(format!("cwd is not a directory: {}", dir.display()));
+            }
+            canon_dir
+        }
+        None => canon_ws.clone(),
+    };
     let mode = os_isolation_mode();
     let allow_network = std::env::var("CHAMP_ISOLATION_ALLOW_NETWORK")
         .ok()
@@ -829,8 +865,9 @@ pub fn build_shell_command_std(
             }
         };
         if use_seatbelt {
-            return Ok(super::seatbelt::build_seatbelt_command(
+            return Ok(super::seatbelt::build_seatbelt_command_in_dir(
                 &canon_ws,
+                Some(&effective_cwd),
                 command,
                 allow_network,
             ));
@@ -895,6 +932,7 @@ pub fn build_shell_command_std(
             }
             cmd.args(["--dev", "/dev", "--proc", "/proc", "--tmpfs", "/tmp"]);
             let ws_str = canon_ws.to_string_lossy().into_owned();
+            let cwd_str = effective_cwd.to_string_lossy().into_owned();
             cmd.args(["--bind", &ws_str, &ws_str]);
             for sub in [".champ", ".git/hooks"] {
                 let p = canon_ws.join(sub);
@@ -912,8 +950,8 @@ pub fn build_shell_command_std(
                     }
                 }
             }
-            cmd.args(["--chdir", &ws_str, "--", "sh", "-c", command]);
-            cmd.current_dir(&canon_ws);
+            cmd.args(["--chdir", &cwd_str, "--", "sh", "-c", command]);
+            cmd.current_dir(&effective_cwd);
             crate::security::strip_sensitive_env_std(&mut cmd);
             return Ok(cmd);
         }
@@ -931,7 +969,7 @@ pub fn build_shell_command_std(
         c.arg("-c").arg(command);
         c
     };
-    cmd.current_dir(&canon_ws);
+    cmd.current_dir(&effective_cwd);
     crate::security::strip_sensitive_env_std(&mut cmd);
     Ok(cmd)
 }
@@ -940,7 +978,15 @@ pub fn build_shell_command(
     workspace: &Path,
     command: &str,
 ) -> Result<tokio::process::Command, String> {
-    let std_cmd = build_shell_command_std(workspace, command)?;
+    build_shell_command_in_dir(workspace, None, command)
+}
+
+pub fn build_shell_command_in_dir(
+    workspace: &Path,
+    cwd: Option<&Path>,
+    command: &str,
+) -> Result<tokio::process::Command, String> {
+    let std_cmd = build_shell_command_std_in_dir(workspace, cwd, command)?;
     let mut cmd = tokio::process::Command::from(std_cmd);
     cmd.kill_on_drop(true);
     #[cfg(unix)]

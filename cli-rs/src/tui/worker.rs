@@ -1185,6 +1185,15 @@ pub fn run_tui_sync(workspace: &Path, flags: &Flags) -> i32 {
                                 });
                             }
                         })),
+                        on_tool_output: Some(std::sync::Arc::new({
+                            let tx = ev_tx.clone();
+                            move |tool_id, _name, chunk| {
+                                let _ = tx.send(WorkerEvent::ToolOutput {
+                                    id: tool_id.to_string(),
+                                    chunk: chunk.to_string(),
+                                });
+                            }
+                        })),
                         on_tool_result: Some(Box::new({
                             let tx = ev_tx.clone();
                             move |tool_id, name, ok, out| {

@@ -72,6 +72,15 @@ impl JsonlEventSink {
         }))
     }
 
+    pub fn tool_output(&self, id: &str, name: &str, chunk: &str) -> io::Result<()> {
+        self.emit(json!({
+            "type": "tool.output",
+            "id": id,
+            "name": name,
+            "chunk": chunk,
+        }))
+    }
+
     pub fn tool_completed(&self, id: &str, name: &str, output: &str) -> io::Result<()> {
         self.emit(json!({
             "type": "tool.completed",
