@@ -1161,6 +1161,19 @@ pub fn parse_args(argv: &[String], stdin_is_tty: bool, cwd: &str) -> ParseResult
                 // Subcommand-specific flags kept as positionals.
                 positionals.push(arg);
             }
+            "--bundle" => {
+                if let Some(v) = inline {
+                    positionals.push(format!("--bundle={v}"));
+                } else {
+                    positionals.push("--bundle".into());
+                    if let Some(next) = argv.get(i + 1) {
+                        if !next.starts_with('-') {
+                            positionals.push(next.clone());
+                            i += 1;
+                        }
+                    }
+                }
+            }
             "--port" | "--host" | "--token" | "--tail" => {
                 let v = match take_value(argv, &mut i, &name, inline) {
                     Ok(v) => v,

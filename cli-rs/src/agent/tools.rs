@@ -673,12 +673,14 @@ pub fn tool_specs(read_only: bool, mcp: Option<&crate::mcp_client::McpHub>) -> V
         ));
         tools.push(tool(
             "run_terminal_cmd",
-            "Execute a shell command in the workspace (builds, tests, installed CLI tools, runtime checks). Supports background: true; destructive patterns and privilege escalation are blocked.",
+            "Execute a shell command in the workspace (builds, tests, installed CLI tools, runtime checks). Supports background: true, pty: true for TTY-aware CLIs, and timeout_secs; destructive patterns and privilege escalation are blocked.",
             json!({
                 "type": "object",
                 "properties": {
                     "command": { "type": "string" },
-                    "background": { "type": "boolean" }
+                    "background": { "type": "boolean" },
+                    "pty": { "type": "boolean", "description": "Allocate a pseudo-terminal (PTY) for TTY-aware CLIs (Unix only; falls back to streaming pipe elsewhere)" },
+                    "timeout_secs": { "type": "integer", "description": "Optional timeout in seconds (default 60, max 600)" }
                 },
                 "required": ["command"]
             }),
@@ -3220,7 +3222,29 @@ async fn exec_runtime_tool(
                     snap.id, snap.pid, snap.command, snap.id
                 )));
             }
-            run_shell(ctx.workspace, &command).await
+            let use_pty = args.get("pty").and_then(|v| v.as_bool()).unwrap_or(false);
+            let timeout_secs = args
+                .get("timeout_secs")
+                .and_then(|v| v.as_u64())
+                .map(|s| s.clamp(1, 600))
+                .unwrap_or(60);
+            if use_pty {
+                let res = super::pty::run_pty_command(
+                    ctx.workspace,
+                    &command,
+                    std::time::Duration::from_secs(timeout_secs),
+                    None,
+                    |_| {},
+                )
+                .await?;
+                let mut text = format!("exit {}\n{}", res.exit_code, res.output);
+                if res.timed_out {
+                    text.push_str("\n(command timed out)\n");
+                }
+                Ok(text)
+            } else {
+                run_shell(ctx.workspace, &command).await
+            }
         }
         "list_terminal_jobs" => {
             let jobs = JobManager::global().list(Some(ctx.workspace));

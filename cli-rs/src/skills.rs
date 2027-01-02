@@ -381,45 +381,8 @@ fn register_skill(out: &mut LoadedSkills, skill: Skill, warn_reserved: bool) {
     }
 }
 
-fn extract_plugin_skills_dir(manifest_path: &Path) -> Option<PathBuf> {
-    let raw = fs::read_to_string(manifest_path).ok()?;
-    let val: serde_json::Value = serde_json::from_str(&raw).ok()?;
-    let rel = val
-        .get("skillsDir")
-        .or_else(|| val.get("skills_dir"))
-        .and_then(|v| v.as_str())
-        .map(str::trim)
-        .filter(|s| !s.is_empty())?;
-    let plugin_root = manifest_path.parent()?;
-    let root_canon = plugin_root.canonicalize().ok()?;
-    let target = plugin_root.join(rel).canonicalize().ok()?;
-    if target.is_dir() && target.starts_with(&root_canon) {
-        Some(target)
-    } else {
-        None
-    }
-}
-
 fn collect_plugin_skill_dirs(plugins_dir: &Path, root_manifest: Option<&Path>) -> Vec<PathBuf> {
-    let mut out = Vec::new();
-    if let Ok(entries) = fs::read_dir(plugins_dir) {
-        let mut dirs: Vec<PathBuf> = entries
-            .filter_map(|e| e.ok().map(|x| x.path()))
-            .filter(|p| p.is_dir())
-            .collect();
-        dirs.sort();
-        for dir in dirs {
-            if let Some(sdir) = extract_plugin_skills_dir(&dir.join("plugin.json")) {
-                out.push(sdir);
-            }
-        }
-    }
-    if let Some(manifest) = root_manifest {
-        if let Some(sdir) = extract_plugin_skills_dir(manifest) {
-            out.push(sdir);
-        }
-    }
-    out
+    crate::plugins::collect_plugin_skill_dirs_in(plugins_dir, root_manifest)
 }
 
 fn load_dir(dir: &Path, source: &'static str, out: &mut LoadedSkills) {

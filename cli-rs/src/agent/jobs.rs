@@ -621,15 +621,38 @@ pub fn sandbox_status() -> (bool, String) {
                 (false, "disabled (CHAMP_REQUIRE_OS_ISOLATION=0)".into())
             }
         }
-        OsIsolationMode::Required => match probe_bwrap_runtime_sandbox() {
-            Ok(ver) => (true, format!("active ({ver}, policy: required)")),
-            Err(reason) => (false, format!("unavailable (required): {reason}")),
-        },
+        OsIsolationMode::Required => {
+            #[cfg(target_os = "macos")]
+            {
+                match super::seatbelt::probe_seatbelt_isolation() {
+                    Ok(ver) => (true, format!("active ({ver}, policy: required)")),
+                    Err(reason) => (false, format!("unavailable (required): {reason}")),
+                }
+            }
+            #[cfg(not(target_os = "macos"))]
+            {
+                match probe_bwrap_runtime_sandbox() {
+                    Ok(ver) => (true, format!("active ({ver}, policy: required)")),
+                    Err(reason) => (false, format!("unavailable (required): {reason}")),
+                }
+            }
+        }
         OsIsolationMode::Auto => {
-            if auto_bwrap_available() {
-                (true, "active (bubblewrap, auto)".into())
-            } else {
-                (false, "host shell (bubblewrap unavailable)".into())
+            #[cfg(target_os = "macos")]
+            {
+                if auto_seatbelt_available() {
+                    (true, "active (macOS Seatbelt, auto)".into())
+                } else {
+                    (false, "host shell (macOS Seatbelt unavailable)".into())
+                }
+            }
+            #[cfg(not(target_os = "macos"))]
+            {
+                if auto_bwrap_available() {
+                    (true, "active (bubblewrap, auto)".into())
+                } else {
+                    (false, "host shell (bubblewrap unavailable)".into())
+                }
             }
         }
     }
@@ -667,6 +690,18 @@ pub fn sandbox_badge() -> (bool, &'static str) {
     } else {
         (false, "unconfined")
     }
+}
+
+#[cfg(target_os = "macos")]
+fn auto_seatbelt_available() -> bool {
+    if std::env::var("CHAMP_SANDBOX_EXEC_BIN")
+        .ok()
+        .is_some_and(|s| !s.trim().is_empty())
+    {
+        return super::seatbelt::probe_seatbelt_isolation().is_ok();
+    }
+    static AUTO_SEATBELT: OnceLock<bool> = OnceLock::new();
+    *AUTO_SEATBELT.get_or_init(|| super::seatbelt::probe_seatbelt_isolation().is_ok())
 }
 
 #[cfg(target_os = "linux")]
@@ -765,13 +800,57 @@ pub fn build_shell_command_std(
 ) -> Result<std::process::Command, String> {
     let canon_ws = canonical_workspace(workspace);
     let mode = os_isolation_mode();
+    let allow_network = std::env::var("CHAMP_ISOLATION_ALLOW_NETWORK")
+        .ok()
+        .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
+
+    #[cfg(target_os = "macos")]
+    {
+        let use_seatbelt = match mode {
+            OsIsolationMode::Disabled => false,
+            OsIsolationMode::Required => {
+                let _ = super::seatbelt::probe_seatbelt_isolation().map_err(|reason| {
+                    format!(
+                        "OS isolation required (CHAMP_REQUIRE_OS_ISOLATION=1), failing closed: {reason}"
+                    )
+                })?;
+                true
+            }
+            OsIsolationMode::Auto => {
+                if !auto_seatbelt_available() {
+                    let detail = super::seatbelt::probe_seatbelt_isolation()
+                        .err()
+                        .unwrap_or_else(|| "sandbox-exec unavailable".into());
+                    return Err(format!(
+                        "OS isolation unavailable in Auto mode on macOS; refusing to run shell on the host: {detail}. Set CHAMP_REQUIRE_OS_ISOLATION=0 to opt out."
+                    ));
+                }
+                true
+            }
+        };
+        if use_seatbelt {
+            return Ok(super::seatbelt::build_seatbelt_command(
+                &canon_ws,
+                command,
+                allow_network,
+            ));
+        }
+    }
+
     let use_bwrap = match mode {
         OsIsolationMode::Disabled => false,
         OsIsolationMode::Required => {
-            let _ver = probe_bwrap_isolation().map_err(|reason| {
-                format!("OS isolation required (CHAMP_REQUIRE_OS_ISOLATION=1), failing closed: {reason}")
-            })?;
-            true
+            #[cfg(target_os = "macos")]
+            {
+                false
+            }
+            #[cfg(not(target_os = "macos"))]
+            {
+                let _ver = probe_bwrap_isolation().map_err(|reason| {
+                    format!("OS isolation required (CHAMP_REQUIRE_OS_ISOLATION=1), failing closed: {reason}")
+                })?;
+                true
+            }
         }
         OsIsolationMode::Auto => {
             #[cfg(target_os = "linux")]
@@ -798,10 +877,7 @@ pub fn build_shell_command_std(
             let bwrap_bin = configured_bwrap_bin();
             let mut cmd = std::process::Command::new(bwrap_bin);
             cmd.args(["--unshare-all", "--die-with-parent", "--new-session"]);
-            if std::env::var("CHAMP_ISOLATION_ALLOW_NETWORK")
-                .ok()
-                .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"))
-            {
+            if allow_network {
                 cmd.arg("--share-net");
             }
             for ro in [

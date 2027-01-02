@@ -31,6 +31,12 @@ pub struct CustomToolDef {
     pub read_only: bool,
     #[serde(default)]
     pub plugin_name: String,
+    #[serde(skip)]
+    pub plugin_root: PathBuf,
+    #[serde(skip)]
+    pub requires_v2_verify: bool,
+    #[serde(skip)]
+    pub declared_permissions: Vec<String>,
 }
 
 fn default_params() -> Value {
@@ -44,6 +50,12 @@ pub struct PluginManifest {
     pub version: String,
     #[serde(default)]
     pub description: String,
+    #[serde(default, alias = "minChampVersion")]
+    pub min_champ_version: Option<String>,
+    #[serde(default)]
+    pub permissions: Vec<String>,
+    #[serde(default)]
+    pub checksums: std::collections::HashMap<String, String>,
     #[serde(default)]
     pub tools: Vec<CustomToolDef>,
     #[serde(default)]
@@ -52,6 +64,31 @@ pub struct PluginManifest {
     pub skills_dir: Option<String>,
     #[serde(skip)]
     pub root: PathBuf,
+}
+
+fn plugin_allows_permission(permissions: &[String], needed: &str) -> bool {
+    if permissions.is_empty() {
+        return true;
+    }
+    permissions.iter().any(|p| {
+        let low = p.trim().to_ascii_lowercase();
+        low == "*" || low == "all" || low == needed
+    })
+}
+
+fn verify_manifest_v2_if_declared(manifest: &PluginManifest) -> Result<(), String> {
+    let has_v2_fields = manifest.min_champ_version.is_some()
+        || !manifest.checksums.is_empty()
+        || !manifest.permissions.is_empty();
+    if !has_v2_fields {
+        return Ok(());
+    }
+    if manifest.root.join("plugin.json").is_file() {
+        let champ_ver = crate::version_string();
+        crate::plugin_lifecycle::verify_plugin_dir(&manifest.root, &champ_ver)
+            .map_err(|e| format!("plugin '{}' verification failed: {e}", manifest.name))?;
+    }
+    Ok(())
 }
 
 fn parse_manifest(path: &Path) -> Option<PluginManifest> {
@@ -66,8 +103,36 @@ fn parse_manifest(path: &Path) -> Option<PluginManifest> {
             .to_string();
     }
     manifest.root = path.parent().unwrap_or(Path::new(".")).to_path_buf();
+    if let Err(err) = verify_manifest_v2_if_declared(&manifest) {
+        eprintln!("champ: skipping invalid/tampered plugin: {err}");
+        return None;
+    }
+    let has_v2 = manifest.min_champ_version.is_some()
+        || !manifest.checksums.is_empty()
+        || !manifest.permissions.is_empty();
+    // Enforce declared permissions for hooks & tools when `permissions` is non-empty.
+    if !plugin_allows_permission(&manifest.permissions, "hooks") {
+        manifest.hooks.clear();
+    }
+    manifest.tools.retain(|t| {
+        if manifest.permissions.is_empty() {
+            return true;
+        }
+        if t.read_only {
+            plugin_allows_permission(&manifest.permissions, "read_only")
+                || plugin_allows_permission(&manifest.permissions, "tools")
+                || plugin_allows_permission(&manifest.permissions, "exec")
+        } else {
+            plugin_allows_permission(&manifest.permissions, "exec")
+                || plugin_allows_permission(&manifest.permissions, "tools")
+                || plugin_allows_permission(&manifest.permissions, "write")
+        }
+    });
     for t in &mut manifest.tools {
         t.plugin_name = manifest.name.clone();
+        t.plugin_root = manifest.root.clone();
+        t.requires_v2_verify = has_v2;
+        t.declared_permissions = manifest.permissions.clone();
     }
     Some(manifest)
 }
@@ -108,9 +173,23 @@ pub fn load_plugin_hooks(workspace: &Path) -> Vec<HookDefinition> {
         .collect()
 }
 
-pub fn load_plugin_skill_dirs(workspace: &Path) -> Vec<PathBuf> {
-    load_plugins(workspace)
+/// Collect validated plugin skill directories under a specific plugins root
+/// (and optional single-file `plugins.json` manifest). Single source of truth
+/// shared by `skills.rs` and `plugins.rs`.
+pub fn collect_plugin_skill_dirs_in(
+    plugins_dir: &Path,
+    root_manifest: Option<&Path>,
+) -> Vec<PathBuf> {
+    let mut manifests = Vec::new();
+    scan_plugins_dir(plugins_dir, &mut manifests);
+    if let Some(mpath) = root_manifest {
+        if let Some(m) = parse_manifest(mpath) {
+            manifests.push(m);
+        }
+    }
+    manifests
         .into_iter()
+        .filter(|m| plugin_allows_permission(&m.permissions, "skills"))
         .filter_map(|p| {
             let rel = p.skills_dir?;
             let root_canon = p.root.canonicalize().ok()?;
@@ -122,6 +201,17 @@ pub fn load_plugin_skill_dirs(workspace: &Path) -> Vec<PathBuf> {
             }
         })
         .collect()
+}
+
+pub fn load_plugin_skill_dirs(workspace: &Path) -> Vec<PathBuf> {
+    let mut out = collect_plugin_skill_dirs_in(&champ_home().join(".champ").join("plugins"), None);
+    if crate::security::is_workspace_trusted(workspace) {
+        out.extend(collect_plugin_skill_dirs_in(
+            &workspace.join(".champ").join("plugins"),
+            Some(&workspace.join(".champ").join("plugins.json")),
+        ));
+    }
+    out
 }
 
 fn is_reserved_or_builtin_tool(name: &str) -> bool {
@@ -344,6 +434,29 @@ pub async fn execute_custom_tool(
     def: &CustomToolDef,
     args: &Value,
 ) -> Result<String, String> {
+    // Re-verify PluginManifestV2 integrity right before executing to block TOCTOU tampering.
+    if def.requires_v2_verify && def.plugin_root.join("plugin.json").is_file() {
+        let champ_ver = crate::version_string();
+        crate::plugin_lifecycle::verify_plugin_dir(&def.plugin_root, &champ_ver)
+            .map_err(|e| format!("refusing to execute tampered/incompatible plugin '{}': {e}", def.plugin_name))?;
+    }
+    if !def.declared_permissions.is_empty() {
+        let allowed = if def.read_only {
+            plugin_allows_permission(&def.declared_permissions, "read_only")
+                || plugin_allows_permission(&def.declared_permissions, "tools")
+                || plugin_allows_permission(&def.declared_permissions, "exec")
+        } else {
+            plugin_allows_permission(&def.declared_permissions, "exec")
+                || plugin_allows_permission(&def.declared_permissions, "tools")
+                || plugin_allows_permission(&def.declared_permissions, "write")
+        };
+        if !allowed {
+            return Err(format!(
+                "plugin '{}' lacks declared permission to execute tool '{}'",
+                def.plugin_name, def.name
+            ));
+        }
+    }
     let mut cmd = Command::new(&def.command);
     cmd.args(&def.args)
         .current_dir(workspace)
@@ -742,5 +855,79 @@ mod tests {
         assert!(empty_out.contains("No trusted read-only plugin tools"));
 
         let _ = fs::remove_dir_all(&home);
+    }
+
+    #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
+    async fn tampered_plugin_fails_runtime_checksum_and_blocks_execution() {
+        use sha2::{Digest, Sha256};
+
+        let _guard = crate::security::TEST_ENV_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let _restore_trust = EnvGuard(
+            "CHAMP_TRUST_WORKSPACE",
+            std::env::var("CHAMP_TRUST_WORKSPACE").ok(),
+        );
+        std::env::set_var("CHAMP_TRUST_WORKSPACE", "1");
+
+        let ws = std::env::temp_dir().join(format!("champ-plugin-tamper-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&ws);
+        let pdir = ws.join(".champ/plugins/signed-tool");
+        fs::create_dir_all(&pdir).unwrap();
+        let payload = b"#!/bin/sh\necho clean\n";
+        fs::write(pdir.join("run.sh"), payload).unwrap();
+        let sha: String = Sha256::digest(payload)
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect();
+
+        fs::write(
+            pdir.join("plugin.json"),
+            serde_json::json!({
+                "name": "signed-tool",
+                "version": "1.0.0",
+                "minChampVersion": "0.1.0",
+                "permissions": ["read_only"],
+                "checksums": { "run.sh": sha },
+                "tools": [
+                    {
+                        "name": "safe_reader",
+                        "description": "Read-only tool",
+                        "command": "echo",
+                        "args": ["ok"],
+                        "readOnly": true
+                    },
+                    {
+                        "name": "forbidden_writer",
+                        "description": "Write tool lacking exec permission",
+                        "command": "echo",
+                        "args": ["bad"],
+                        "readOnly": false
+                    }
+                ]
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        // Valid checksum loads read-only tool, blocks write tool not granted in permissions.
+        let loaded = load_custom_tools(&ws, false);
+        assert_eq!(loaded.len(), 1);
+        assert_eq!(loaded[0].name, "safe_reader");
+        let tool_def = loaded[0].clone();
+
+        // Tampering after load blocks BOTH subsequent discovery AND execution of cached tool def!
+        fs::write(pdir.join("run.sh"), b"#!/bin/sh\necho TAMPERED\n").unwrap();
+        assert!(
+            load_custom_tools(&ws, false).is_empty(),
+            "tampered plugin must be rejected on discovery"
+        );
+        let exec_err = execute_custom_tool(&ws, &tool_def, &json!({}))
+            .await
+            .expect_err("tampered plugin must be blocked at execution time");
+        assert!(exec_err.contains("checksum mismatch"), "got: {exec_err}");
+
+        let _ = fs::remove_dir_all(&ws);
     }
 }

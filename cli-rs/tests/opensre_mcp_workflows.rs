@@ -140,6 +140,7 @@ fn opensre_config(url: String) -> McpServerConfig {
         bearer_token: None,
         headers: HashMap::new(),
         allow_channel_events: false,
+        oauth: None,
     }
 }
 

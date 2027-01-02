@@ -11,6 +11,7 @@ const EXIT_USAGE: i32 = 2;
 
 fn main() {
     warn_if_deprecated_ts_cli_env();
+    let _ = champ_cli_rs::config_migrations::run_startup_migrations();
     let argv: Vec<String> = std::env::args().skip(1).collect();
     let cwd = std::env::current_dir()
         .unwrap_or_else(|_| PathBuf::from("."))
@@ -432,7 +433,7 @@ fn handle_delegate(argv: &[String], cwd: &str) {
             emit_and_exit(code, out, err);
         }
         Some("doctor") => {
-            let (code, out, err) = champ_cli_rs::doctor_cmd::run_doctor(&ws);
+            let (code, out, err) = champ_cli_rs::doctor_cmd::run_doctor_with_args(&ws, argv);
             emit_and_exit(code, out, err);
         }
         Some("provider") => {

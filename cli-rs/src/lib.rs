@@ -7,6 +7,7 @@ pub mod audit_log;
 pub mod board_cmd;
 pub mod cancel;
 pub mod config_cmd;
+pub mod config_migrations;
 pub mod diag_log;
 pub mod doctor_cmd;
 pub mod enterprise_skills;
@@ -43,6 +44,7 @@ pub mod skills;
 pub mod storage;
 pub mod team_cmd;
 pub mod team_runner;
+pub mod telemetry;
 #[cfg(feature = "tui")]
 pub mod tui;
 #[cfg(feature = "tui")]

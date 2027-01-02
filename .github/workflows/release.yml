@@ -121,7 +121,21 @@ jobs:
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           pnpm version "$NEXT" --no-git-tag-version
-          git add package.json
+          node -e '
+            const fs = require("node:fs");
+            const next = process.env.NEXT;
+            const cargoPath = "cli-rs/Cargo.toml";
+            const cargo = fs.readFileSync(cargoPath, "utf8");
+            const updatedCargo = cargo.replace(/^version\s*=\s*"[^"]+"/m, `version = "${next}"`);
+            fs.writeFileSync(cargoPath, updatedCargo);
+            const lockPath = "cli-rs/Cargo.lock";
+            if (fs.existsSync(lockPath)) {
+              const lock = fs.readFileSync(lockPath, "utf8");
+              const updatedLock = lock.replace(/(name = "champ-cli-rs"\nversion = ")[^"]+"/, `$1${next}"`);
+              fs.writeFileSync(lockPath, updatedLock);
+            }
+          '
+          git add package.json cli-rs/Cargo.toml cli-rs/Cargo.lock
           git commit -m "chore(release): ${NEXT}"
           # Re-runs regenerate this branch from the latest master commit so
           # strict branch protection ("up to date with master") is always met.
