@@ -3752,6 +3752,8 @@ while True:
         std::fs::create_dir_all(&ws).unwrap();
 
         let (url, srv) = spawn_mock_openai_sse_server(vec![
+            // Reserved for proactive compaction if tool-schema overhead triggers a summarize call.
+            sse_text_reply("compaction summary"),
             sse_text_reply_with_reason("partial output", "length"),
             sse_text_reply_with_reason("blocked output", "content_filter"),
             sse_text_reply_with_reason("complete output", "end_turn"),
