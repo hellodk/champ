@@ -528,8 +528,10 @@ mod tests {
 
         let prev_iso = std::env::var_os("CHAMP_REQUIRE_OS_ISOLATION");
         let prev_bwrap = std::env::var_os("CHAMP_BWRAP_BIN");
+        let prev_sb = std::env::var_os("CHAMP_SANDBOX_EXEC_BIN");
         std::env::set_var("CHAMP_REQUIRE_OS_ISOLATION", "1");
         std::env::set_var("CHAMP_BWRAP_BIN", "/nonexistent/bwrap-missing");
+        std::env::set_var("CHAMP_SANDBOX_EXEC_BIN", "/nonexistent/sandbox-exec-missing");
         let blocked = run_verify_command(&ws, "echo should-not-run");
         match prev_iso {
             Some(v) => std::env::set_var("CHAMP_REQUIRE_OS_ISOLATION", v),
@@ -538,6 +540,10 @@ mod tests {
         match prev_bwrap {
             Some(v) => std::env::set_var("CHAMP_BWRAP_BIN", v),
             None => std::env::remove_var("CHAMP_BWRAP_BIN"),
+        }
+        match prev_sb {
+            Some(v) => std::env::set_var("CHAMP_SANDBOX_EXEC_BIN", v),
+            None => std::env::remove_var("CHAMP_SANDBOX_EXEC_BIN"),
         }
         assert!(!blocked.passed);
         assert!(blocked.output_tail.contains("failing closed"));

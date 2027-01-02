@@ -44,6 +44,8 @@ pub fn build_seatbelt_profile(
          (allow sysctl-read)\n\
          (allow mach-lookup)\n\
          (allow ipc-posix-shm*)\n\
+         ;; Allow stat/realpath traversal metadata without granting file-content reads.\n\
+         (allow file-read-metadata)\n\
          ;; Allow read-only access to standard system & toolchain directories.\n\
          (allow file-read*\n\
            (literal \"/\")\n\
@@ -52,10 +54,13 @@ pub fn build_seatbelt_profile(
            (subpath \"/bin\")\n\
            (subpath \"/sbin\")\n\
            (subpath \"/Library\")\n\
+           (subpath \"/opt\")\n\
            (subpath \"/opt/homebrew\")\n\
            (subpath \"/etc\")\n\
            (subpath \"/private/etc\")\n\
            (subpath \"/private/var/db\")\n\
+           (subpath \"/private/var/select\")\n\
+           (subpath \"/var/select\")\n\
            (subpath \"/private/var/folders\")\n\
            (subpath \"/var/folders\")\n\
            (subpath \"/dev\")\n\
