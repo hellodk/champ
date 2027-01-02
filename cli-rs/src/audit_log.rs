@@ -18,12 +18,7 @@ pub fn canonical_audit_path(workspace: &Path) -> PathBuf {
         .join("audit.jsonl")
 }
 
-fn sha256_hex(data: &[u8]) -> String {
-    crate::security::sha256_bytes(data)
-        .iter()
-        .map(|b| format!("{b:02x}"))
-        .collect()
-}
+use crate::security::sha256_hex;
 
 #[allow(clippy::too_many_arguments)]
 fn entry_hash(

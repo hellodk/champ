@@ -994,9 +994,9 @@ fn validate_explicit_endpoint_id(endpoint_id: &str) -> Result<(), String> {
     Ok(())
 }
 
-pub fn resolve_flags_endpoint(flags: &Flags) -> Result<llm::LlmEndpoint, String> {
+pub fn resolve_flags_endpoint(flags: &Flags) -> crate::error::ChampResult<llm::LlmEndpoint> {
     if let Some(ref ep_id) = flags.endpoint {
-        validate_explicit_endpoint_id(ep_id)?;
+        validate_explicit_endpoint_id(ep_id).map_err(crate::error::ChampError::from_message)?;
     }
     let ws = (!flags.cwd.trim().is_empty()).then(|| Path::new(&flags.cwd));
     let provider_or_endpoint = flags.endpoint.as_deref().or(flags.provider.as_deref());
@@ -1008,14 +1008,15 @@ pub fn resolve_flags_endpoint(flags: &Flags) -> Result<llm::LlmEndpoint, String>
         flags.base_url.as_deref(),
         flags.api_key.as_deref(),
     )
+    .map_err(crate::error::ChampError::config)
 }
 
 pub fn resolve_flags_endpoint_in_workspace(
     workspace: &Path,
     flags: &Flags,
-) -> Result<llm::LlmEndpoint, String> {
+) -> crate::error::ChampResult<llm::LlmEndpoint> {
     if let Some(ref ep_id) = flags.endpoint {
-        validate_explicit_endpoint_id(ep_id)?;
+        validate_explicit_endpoint_id(ep_id).map_err(crate::error::ChampError::from_message)?;
     }
     let provider_or_endpoint = flags.endpoint.as_deref().or(flags.provider.as_deref());
     providers::resolve_endpoint_with_workspace(
@@ -1026,6 +1027,7 @@ pub fn resolve_flags_endpoint_in_workspace(
         flags.base_url.as_deref(),
         flags.api_key.as_deref(),
     )
+    .map_err(crate::error::ChampError::config)
 }
 
 pub async fn run_from_flags(workspace: &Path, flags: &Flags, task: &str) -> i32 {
@@ -1095,12 +1097,13 @@ pub async fn run_from_flags(workspace: &Path, flags: &Flags, task: &str) -> i32 
         }
         Err(e) => {
             let _ = turn.finish(runtime_lifecycle::TerminalStatus::Failed);
+            let msg = e.to_string();
             if let Some(sink) = jsonl_sink.as_mut() {
-                let _ = sink.error(&e);
+                let _ = sink.error(&msg);
                 let _ = sink.session_completed("failed");
             }
-            eprintln!("champ: {e}");
-            crate::error::exit_code_for_error_message(&e)
+            eprintln!("champ: {msg}");
+            e.exit_code()
         }
     };
     lifecycle.close();
@@ -1151,7 +1154,7 @@ pub async fn run_turn(
     jsonl: &mut Option<jsonl::JsonlEventSink>,
     endpoint: Option<&llm::LlmEndpoint>,
     mcp: Option<&crate::mcp_client::McpHub>,
-) -> Result<(String, &'static str), String> {
+) -> crate::error::ChampResult<(String, &'static str)> {
     run_turn_with_trace(
         workspace, flags, task, headless, hooks, jsonl, endpoint, mcp,
     )
@@ -1169,11 +1172,15 @@ pub async fn run_turn_with_trace(
     jsonl: &mut Option<jsonl::JsonlEventSink>,
     endpoint: Option<&llm::LlmEndpoint>,
     _mcp: Option<&crate::mcp_client::McpHub>,
-) -> Result<(String, &'static str, Vec<Value>), String> {
-    let profile = crate::policy_cmd::resolve_permission_profile_for_flags(flags)?;
+) -> crate::error::ChampResult<(String, &'static str, Vec<Value>)> {
+    let profile = crate::policy_cmd::resolve_permission_profile_for_flags(flags)
+        .map_err(crate::error::ChampError::from_message)?;
     let read_only = profile.read_only();
     if flags.commit && read_only {
-        return Err("--commit cannot be combined with read-only permission profile".into());
+        return Err(crate::error::ChampError::validation(
+            "commit",
+            "--commit cannot be combined with read-only permission profile",
+        ));
     }
     let auto_approve = profile.auto_approve();
     let max_iter = flags.max_iterations.unwrap_or(40);
@@ -1202,7 +1209,12 @@ pub async fn run_turn_with_trace(
                 ));
                 ctx.ssh_target = Some(target);
             }
-            Err(e) => return Err(format!("invalid SSH workspace '{ssh_spec}': {e}")),
+            Err(e) => {
+                return Err(crate::error::ChampError::validation(
+                    "ssh_workspace",
+                    format!("invalid SSH workspace '{ssh_spec}': {e}"),
+                ))
+            }
         }
     }
     if let Some(ref file_path) = flags.file {
@@ -1214,7 +1226,12 @@ pub async fn run_turn_with_trace(
     for img_path in &flags.images {
         match crate::multimodal::load_image_attachment_in_workspace(workspace, img_path) {
             Ok(att) => ctx.pending_images.push(att),
-            Err(e) => return Err(format!("invalid --image '{img_path}': {e}")),
+            Err(e) => {
+                return Err(crate::error::ChampError::validation(
+                    "image",
+                    format!("invalid --image '{img_path}': {e}"),
+                ))
+            }
         }
     }
     if let Some(skill_name) = &flags.skill {
@@ -1227,14 +1244,19 @@ pub async fn run_turn_with_trace(
             workspace,
             Path::new(import_path),
             flags.session.as_deref(),
-        )?;
-        let count = ctx.load_session(&imported_id)?;
+        )
+        .map_err(crate::error::ChampError::session)?;
+        let count = ctx
+            .load_session(&imported_id)
+            .map_err(crate::error::ChampError::session)?;
         if count > 0 && jsonl.is_none() {
             eprintln!("champ: imported session {imported_id} ({count} message(s) in context)");
         }
         Some(imported_id)
     } else if let Some(id) = flags.session.as_deref() {
-        let count = ctx.load_session(id)?;
+        let count = ctx
+            .load_session(id)
+            .map_err(crate::error::ChampError::session)?;
         if count > 0 && jsonl.is_none() {
             eprintln!("champ: resumed session {id} ({count} message(s) in context)");
         }
@@ -1284,7 +1306,7 @@ pub async fn run_turn_with_trace(
         if let Ok((_, "success")) = &result {
             let paths: Vec<String> = ctx.last_turn_edited_paths.clone();
             if !paths.is_empty() {
-                match commit_agent_changes(workspace, &paths, task) {
+                match commit_agent_changes(workspace, &paths, task).await {
                     Ok(hash) => {
                         if jsonl.is_none() {
                             eprintln!("champ: committed {hash}");
@@ -1322,7 +1344,9 @@ pub async fn run_turn_with_trace(
             }
         }
     }
-    result.map(|(reply, status)| (reply, status, tool_trace))
+    result
+        .map(|(reply, status)| (reply, status, tool_trace))
+        .map_err(crate::error::ChampError::from_message)
 }
 
 pub fn permission_read_only(flags: &Flags) -> bool {
@@ -2932,11 +2956,12 @@ fn restore_and_consume_file_checkpoint(
     Ok(restored)
 }
 
-fn commit_agent_changes(
+async fn commit_agent_changes(
     workspace: &Path,
     paths: &[String],
     user_task: &str,
-) -> Result<String, String> {
+) -> crate::error::ChampResult<String> {
+    use crate::error::ChampError;
     let mut unique: Vec<String> = Vec::new();
     for p in paths {
         let t = p.trim();
@@ -2945,18 +2970,28 @@ fn commit_agent_changes(
         }
     }
     if unique.is_empty() {
-        return Err("no agent-modified files to commit".into());
+        return Err(ChampError::validation(
+            "commit",
+            "no agent-modified files to commit",
+        ));
     }
-    let mut add_cmd = std::process::Command::new("git");
+    let mut add_cmd = tokio::process::Command::new("git");
     add_cmd
         .arg("add")
         .arg("--")
         .args(&unique)
         .current_dir(workspace);
-    crate::security::strip_sensitive_env_std(&mut add_cmd);
-    let add_out = add_cmd.output().map_err(|e| e.to_string())?;
+    crate::security::strip_sensitive_env_tokio(&mut add_cmd);
+    let add_out = add_cmd
+        .output()
+        .await
+        .map_err(|e| ChampError::io("git add failed", e))?;
     if !add_out.status.success() {
-        return Err(String::from_utf8_lossy(&add_out.stderr).trim().to_string());
+        return Err(ChampError::tool(
+            "git",
+            String::from_utf8_lossy(&add_out.stderr).trim().to_string(),
+            false,
+        ));
     }
     let msg_raw: String = user_task.trim().chars().take(240).collect();
     let msg = if msg_raw.is_empty() {
@@ -2964,23 +2999,31 @@ fn commit_agent_changes(
     } else {
         msg_raw
     };
-    let mut commit_cmd = std::process::Command::new("git");
+    let mut commit_cmd = tokio::process::Command::new("git");
     commit_cmd
         .args(["commit", "-m", &msg])
         .current_dir(workspace);
-    crate::security::strip_sensitive_env_std(&mut commit_cmd);
-    let commit_out = commit_cmd.output().map_err(|e| e.to_string())?;
+    crate::security::strip_sensitive_env_tokio(&mut commit_cmd);
+    let commit_out = commit_cmd
+        .output()
+        .await
+        .map_err(|e| ChampError::io("git commit failed", e))?;
     if !commit_out.status.success() {
-        return Err(String::from_utf8_lossy(&commit_out.stderr)
-            .trim()
-            .to_string());
+        return Err(ChampError::tool(
+            "git",
+            String::from_utf8_lossy(&commit_out.stderr)
+                .trim()
+                .to_string(),
+            false,
+        ));
     }
-    let mut rev_cmd = std::process::Command::new("git");
+    let mut rev_cmd = tokio::process::Command::new("git");
     rev_cmd
         .args(["rev-parse", "--short", "HEAD"])
         .current_dir(workspace);
     let rev = rev_cmd
         .output()
+        .await
         .ok()
         .filter(|o| o.status.success())
         .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
@@ -3686,6 +3729,7 @@ async fn execute_one_tool_lifecycle(
             |effective_args| async move {
                 lsp.execute_tool_with_cancel(name, &effective_args, cancel_for_lsp.as_ref())
                     .await
+                    .map_err(String::from)
             },
         )
         .await;
@@ -4203,7 +4247,11 @@ async fn execute_one_tool_lifecycle(
             mcp_auth,
             approve_cb,
             None,
-            move |effective_args| async move { mcp.call_tool(name, &effective_args).await },
+            move |effective_args| async move {
+                mcp.call_tool(name, &effective_args)
+                    .await
+                    .map_err(String::from)
+            },
         )
         .await;
     }

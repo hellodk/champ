@@ -397,34 +397,7 @@ pub fn discover_sessions_bounded(
 }
 
 pub fn format_last_activity_ist(ms: i64) -> String {
-    // Compute IST (UTC+5:30) manually to avoid tz deps.
-    if ms <= 0 {
-        return "unknown".to_string();
-    }
-    let total_secs = ms.div_euclid(1000);
-    let ist_secs = total_secs + (5 * 3600) + (30 * 60);
-    let days = ist_secs.div_euclid(86_400);
-    let time_of_day = ist_secs.rem_euclid(86_400);
-    let hour = time_of_day / 3600;
-    let min = (time_of_day % 3600) / 60;
-    let sec = time_of_day % 60;
-    let (year, month, day) = civil_from_days(days);
-    let month_name = match month {
-        1 => "Jan",
-        2 => "Feb",
-        3 => "Mar",
-        4 => "Apr",
-        5 => "May",
-        6 => "Jun",
-        7 => "Jul",
-        8 => "Aug",
-        9 => "Sep",
-        10 => "Oct",
-        11 => "Nov",
-        12 => "Dec",
-        _ => "???",
-    };
-    format!("{day:02} {month_name} {year}, {hour:02}:{min:02}:{sec:02} IST")
+    crate::time_util::format_unix_ms_with_offset(ms, 330, "IST")
 }
 
 pub fn format_relative_age(ms: i64, now_ms: i64) -> String {
@@ -441,21 +414,6 @@ pub fn format_relative_age(ms: i64, now_ms: i64) -> String {
     } else {
         format!("{}d ago", delta_secs / 86_400)
     }
-}
-
-// Howard Hinnant civil_from_days algorithm (public domain).
-fn civil_from_days(z: i64) -> (i64, i64, i64) {
-    let z = z + 719_468;
-    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
-    let doe = z - era * 146_097;
-    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
-    let y = yoe + era * 400;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    let d = doy - (153 * mp + 2) / 5 + 1;
-    let m = if mp < 10 { mp + 3 } else { mp - 9 };
-    let year = y + if m <= 2 { 1 } else { 0 };
-    (year, m, d)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

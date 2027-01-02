@@ -1351,25 +1351,7 @@ fn now_ms() -> i64 {
 }
 
 pub fn ist(ms: i64) -> String {
-    const MONTHS: [&str; 12] = [
-        "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
-    ];
-    if ms <= 0 {
-        return "unknown".into();
-    }
-    let secs = ms / 1000;
-    let ist_secs = secs + 5 * 3600 + 30 * 60;
-    let days = ist_secs / 86_400;
-    let rem = ist_secs % 86_400;
-    let (year, month, day) = crate::agent::jsonl::civil_from_days(days);
-    let mon = MONTHS
-        .get((month - 1).clamp(0, 11) as usize)
-        .copied()
-        .unwrap_or("Jan");
-    let hour = rem / 3600;
-    let min = (rem % 3600) / 60;
-    let sec = rem % 60;
-    format!("{day:02} {mon} {year:04}, {hour:02}:{min:02}:{sec:02} IST")
+    crate::time_util::format_unix_ms_with_offset(ms, 330, "IST")
 }
 
 #[cfg(test)]

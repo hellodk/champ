@@ -152,33 +152,10 @@ impl Default for JsonlEventSink {
 }
 
 fn iso_timestamp() -> String {
-    // UTC ISO-8601 without external chrono dependency.
-    let now = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap_or_default();
-    let secs = now.as_secs();
-    let days = secs / 86_400;
-    let time = secs % 86_400;
-    let (y, m, d) = civil_from_days(days as i64);
-    let h = time / 3600;
-    let min = (time % 3600) / 60;
-    let s = time % 60;
-    format!("{y:04}-{m:02}-{d:02}T{h:02}:{min:02}:{s:02}Z")
+    crate::time_util::now_rfc3339_utc()
 }
 
-pub fn civil_from_days(z: i64) -> (i64, i64, i64) {
-    let z = z + 719_468;
-    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
-    let doe = z - era * 146_097;
-    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146_096) / 365;
-    let y = yoe + era * 400;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    let d = doy - (153 * mp + 2) / 5 + 1;
-    let m = mp + if mp < 10 { 3 } else { -9 };
-    let y = y + if m <= 2 { 1 } else { 0 };
-    (y, m, d)
-}
+pub use crate::time_util::civil_from_days;
 
 #[cfg(test)]
 mod tests {

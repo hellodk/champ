@@ -1817,8 +1817,9 @@ impl LspManager {
     }
 
     /// Close a previously synced document (`textDocument/didClose`) across matching sessions.
-    pub async fn close_document(&self, rel: &str) -> Result<(), String> {
-        let abs = crate::agent::tools::resolve_in_workspace(&self.workspace, rel)?;
+    pub async fn close_document(&self, rel: &str) -> crate::error::ChampResult<()> {
+        let abs = crate::agent::tools::resolve_in_workspace(&self.workspace, rel)
+            .map_err(|e| crate::error::ChampError::lsp("workspace", e))?;
         let key = normalize_uri_key(&path_to_uri(&abs));
         let sessions: Vec<Arc<LspSession>> = self.sessions.lock().await.values().cloned().collect();
         for sess in sessions {
@@ -2552,11 +2553,32 @@ impl LspManager {
         Ok((sessions_out, discovery.truncated_files))
     }
 
-    pub async fn execute_tool(&self, name: &str, args: &Value) -> Result<String, String> {
+    pub async fn execute_tool(
+        &self,
+        name: &str,
+        args: &Value,
+    ) -> crate::error::ChampResult<String> {
         self.execute_tool_with_cancel(name, args, None).await
     }
 
     pub async fn execute_tool_with_cancel(
+        &self,
+        name: &str,
+        args: &Value,
+        cancel: Option<&crate::cancel::CancelHandle>,
+    ) -> crate::error::ChampResult<String> {
+        self.execute_tool_with_cancel_inner(name, args, cancel)
+            .await
+            .map_err(|msg| {
+                if msg.to_ascii_lowercase().contains("cancelled") {
+                    crate::error::ChampError::Cancelled
+                } else {
+                    crate::error::ChampError::lsp(name, msg)
+                }
+            })
+    }
+
+    async fn execute_tool_with_cancel_inner(
         &self,
         name: &str,
         args: &Value,
@@ -3626,24 +3648,25 @@ pub fn run_lsp_cli(workspace: &Path, argv: &[String]) -> (i32, String, String) {
             (0, lines.join("\n") + "\n", String::new())
         }
         "diagnostics" => {
-            let rt = tokio::runtime::Runtime::new().expect("tokio");
             let args = match argv.get(2) {
                 Some(p) => json!({ "path": p }),
                 None => json!({}),
             };
-            let res = rt.block_on(mgr.execute_tool("lsp_diagnostics", &args));
-            rt.block_on(mgr.shutdown());
+            let res = crate::runtime::block_on(async {
+                let r = mgr.execute_tool("lsp_diagnostics", &args).await;
+                mgr.shutdown().await;
+                r
+            });
             match res {
                 Ok(out) => (0, out, String::new()),
-                Err(e) => (1, String::new(), format!("error: {e}\n")),
+                Err(e) => (e.exit_code(), String::new(), format!("error: {e}\n")),
             }
         }
         "doctor" => {
-            let rt = tokio::runtime::Runtime::new().expect("tokio");
             let ws_canon = workspace
                 .canonicalize()
                 .unwrap_or_else(|_| workspace.to_path_buf());
-            let (code, lines) = rt.block_on(async {
+            let (code, lines) = crate::runtime::block_on(async {
                 let mut lines = Vec::new();
                 let mut code = 0i32;
                 for def in &mgr.defs {
@@ -3689,9 +3712,9 @@ pub fn run_lsp_cli(workspace: &Path, argv: &[String]) -> (i32, String, String) {
                         }
                     }
                 }
+                mgr.shutdown().await;
                 (code, lines)
             });
-            rt.block_on(mgr.shutdown());
             (
                 code,
                 format!(
@@ -4424,7 +4447,7 @@ while True:
             .await
             .unwrap_err();
         assert!(
-            big_err.contains("exceeds LSP sync size limit"),
+            big_err.to_string().contains("exceeds LSP sync size limit"),
             "got: {big_err}"
         );
 
@@ -5029,7 +5052,7 @@ while True:
             .await
             .unwrap_err();
         assert!(
-            ws_err.contains("symbol index unavailable"),
+            ws_err.to_string().contains("symbol index unavailable"),
             "expected workspace/symbol error to surface, got: {ws_err}"
         );
 
@@ -5050,7 +5073,11 @@ while True:
             .await
             .unwrap_err();
         let elapsed = t0.elapsed();
-        assert!(hover_err.contains("cancelled"), "got: {hover_err}");
+        assert!(hover_err.is_cancelled(), "expected Cancelled, got: {hover_err}");
+        assert!(
+            hover_err.to_string().contains("cancelled"),
+            "got: {hover_err}"
+        );
         assert!(
             elapsed < Duration::from_secs(2),
             "LSP cancellation should be immediate, took {elapsed:?}"

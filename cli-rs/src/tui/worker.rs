@@ -524,7 +524,7 @@ async fn handle_slash_command_with_events(
 
 fn emit_integrations_sync(
     ctx: &AgentRuntimeContext,
-    rt: &tokio::runtime::Runtime,
+    rt: &tokio::runtime::Handle,
     ev_tx: &mpsc::Sender<WorkerEvent>,
 ) {
     let mcp_statuses = ctx.mcp.statuses();
@@ -776,9 +776,23 @@ fn default_session_id() -> String {
     format!("rust_{ms}")
 }
 
+/// Wait for a synchronous UI reply channel without starving Tokio async workers.
+fn wait_for_tui_reply<T>(rx: &mpsc::Receiver<T>, abort: &AtomicBool, fallback: T) -> T {
+    crate::runtime::block_in_place_if_multi_thread(|| loop {
+        if abort.load(Ordering::SeqCst) {
+            return fallback;
+        }
+        match rx.recv_timeout(Duration::from_millis(100)) {
+            Ok(val) => return val,
+            Err(mpsc::RecvTimeoutError::Timeout) => continue,
+            Err(mpsc::RecvTimeoutError::Disconnected) => return fallback,
+        }
+    })
+}
+
 fn run_tui_bang_shell(
     ctx: &mut AgentRuntimeContext,
-    rt_w: &tokio::runtime::Runtime,
+    rt_w: &tokio::runtime::Handle,
     ev_tx: &mpsc::Sender<WorkerEvent>,
     abort_worker: &Arc<AtomicBool>,
     shell_cmd: &str,
@@ -803,16 +817,7 @@ fn run_tui_bang_shell(
         {
             return false;
         }
-        loop {
-            if ab_app.load(Ordering::SeqCst) {
-                return false;
-            }
-            match rrx.recv_timeout(Duration::from_millis(100)) {
-                Ok(ok) => return ok,
-                Err(mpsc::RecvTimeoutError::Timeout) => continue,
-                Err(mpsc::RecvTimeoutError::Disconnected) => return false,
-            }
-        }
+        wait_for_tui_reply(&rrx, &ab_app, false)
     };
     let res = rt_w.block_on(execute_local_bang_command(
         ctx,
@@ -875,7 +880,7 @@ fn run_tui_bang_shell(
 
 /// Run the full-screen Ratatui TUI synchronously.
 pub fn run_tui_sync(workspace: &Path, flags: &Flags) -> i32 {
-    let rt = tokio::runtime::Runtime::new().expect("tokio");
+    let rt = crate::runtime::shared_handle();
     let ep = match agent::resolve_flags_endpoint_in_workspace(workspace, flags) {
         Ok(e) => e,
         Err(e) => {
@@ -1008,8 +1013,8 @@ pub fn run_tui_sync(workspace: &Path, flags: &Flags) -> i32 {
 
     let (done_tx, done_rx) = mpsc::channel::<()>();
 
+    let rt_w = rt.clone();
     let worker = std::thread::spawn(move || {
-        let rt_w = tokio::runtime::Runtime::new().expect("tokio-worker");
         emit_integrations_sync(&ctx, &rt_w, &ev_tx);
         while let Ok(cmd) = cmd_rx.recv() {
             match cmd {
@@ -1019,11 +1024,13 @@ pub fn run_tui_sync(workspace: &Path, flags: &Flags) -> i32 {
                 }
                 WorkerCmd::RunSetup => {
                     let exe = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("champ"));
-                    let output = std::process::Command::new(exe)
-                        .args(["setup", "--yes", "--ollama"])
-                        .current_dir(&ctx.workspace)
-                        .stdin(Stdio::null())
-                        .output();
+                    let output = rt_w.block_on(
+                        tokio::process::Command::new(exe)
+                            .args(["setup", "--yes", "--ollama"])
+                            .current_dir(&ctx.workspace)
+                            .stdin(Stdio::null())
+                            .output(),
+                    );
                     let info = match output {
                         Ok(out) if out.status.success() => {
                             let stdout_s = String::from_utf8_lossy(&out.stdout);
@@ -1213,16 +1220,7 @@ pub fn run_tui_sync(workspace: &Path, flags: &Flags) -> i32 {
                                 {
                                     return None;
                                 }
-                                loop {
-                                    if ab.load(Ordering::SeqCst) {
-                                        return None;
-                                    }
-                                    match rrx.recv_timeout(Duration::from_millis(100)) {
-                                        Ok(ans) => return ans,
-                                        Err(mpsc::RecvTimeoutError::Timeout) => continue,
-                                        Err(mpsc::RecvTimeoutError::Disconnected) => return None,
-                                    }
-                                }
+                                wait_for_tui_reply(&rrx, &ab, None)
                             }
                         })),
                         approve: Some(Box::new({
@@ -1239,16 +1237,7 @@ pub fn run_tui_sync(workspace: &Path, flags: &Flags) -> i32 {
                                 {
                                     return false;
                                 }
-                                loop {
-                                    if ab.load(Ordering::SeqCst) {
-                                        return false;
-                                    }
-                                    match rrx.recv_timeout(Duration::from_millis(100)) {
-                                        Ok(ok) => return ok,
-                                        Err(mpsc::RecvTimeoutError::Timeout) => continue,
-                                        Err(mpsc::RecvTimeoutError::Disconnected) => return false,
-                                    }
-                                }
+                                wait_for_tui_reply(&rrx, &ab, false)
                             }
                         })),
                         take_pending_model_switch: Some(Box::new({
@@ -1724,7 +1713,7 @@ pub fn repl_prompt_ask_user(
 
 /// Interactive line REPL (`champ --repl`) for non-alt-screen or piped interactive use.
 pub fn run_repl_sync(workspace: &Path, flags: &Flags) -> i32 {
-    let rt = tokio::runtime::Runtime::new().expect("tokio");
+    let rt = crate::runtime::shared_handle();
     let ep = match agent::resolve_flags_endpoint_in_workspace(workspace, flags) {
         Ok(e) => e,
         Err(e) => {
@@ -1980,4 +1969,74 @@ pub fn run_repl_sync(workspace: &Path, flags: &Flags) -> i32 {
     }
     rt.block_on(ctx.shutdown());
     0
+}
+
+#[cfg(test)]
+mod runtime_consolidation_tests {
+    use super::*;
+
+    #[test]
+    fn tui_worker_lifecycle_shuts_down_cleanly_on_single_shared_runtime() {
+        let ws = std::env::temp_dir().join(format!(
+            "champ-tui-single-rt-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&ws);
+        std::fs::create_dir_all(&ws).unwrap();
+
+        let rt = crate::runtime::shared_handle();
+        let ep = crate::agent::llm::LlmEndpoint {
+            id: "ep".into(),
+            name: "Ollama".into(),
+            kind: crate::agent::providers::ProviderKind::Ollama,
+            base_url: "http://127.0.0.1:11434".into(),
+            model: "llama3.2".into(),
+            api_key: None,
+            capabilities: crate::agent::providers::detect_capabilities(
+                crate::agent::providers::ProviderKind::Ollama,
+                "llama3.2",
+                None,
+            ),
+        };
+        let mut ctx = rt.block_on(AgentRuntimeContext::new(&ws, ep, true, false));
+        let (cmd_tx, cmd_rx) = mpsc::channel::<WorkerCmd>();
+        let (ev_tx, ev_rx) = mpsc::channel::<WorkerEvent>();
+        let (done_tx, done_rx) = mpsc::channel::<()>();
+
+        let rt_w = rt.clone();
+        let worker_rt_id = rt_w.id();
+        let worker = std::thread::spawn(move || {
+            emit_integrations_sync(&ctx, &rt_w, &ev_tx);
+            while let Ok(cmd) = cmd_rx.recv() {
+                if matches!(cmd, WorkerCmd::Quit) {
+                    break;
+                }
+            }
+            rt_w.block_on(ctx.shutdown());
+            let _ = done_tx.send(());
+        });
+
+        assert_eq!(rt.id(), worker_rt_id);
+        assert_eq!(crate::runtime::shared_runtime_init_count(), 1);
+        assert!(ev_rx.recv_timeout(Duration::from_secs(5)).is_ok());
+
+        cmd_tx.send(WorkerCmd::Quit).unwrap();
+        assert!(done_rx.recv_timeout(Duration::from_secs(5)).is_ok());
+        worker.join().expect("TUI worker exited cleanly");
+        assert_eq!(crate::runtime::shared_runtime_init_count(), 1);
+
+        let _ = std::fs::remove_dir_all(&ws);
+    }
+
+    #[test]
+    fn wait_for_tui_reply_returns_immediately_on_abort_or_reply() {
+        let abort = AtomicBool::new(false);
+        let (tx, rx) = mpsc::channel::<bool>();
+        tx.send(true).unwrap();
+        assert!(wait_for_tui_reply(&rx, &abort, false));
+
+        let (_tx2, rx2) = mpsc::channel::<bool>();
+        abort.store(true, Ordering::SeqCst);
+        assert!(!wait_for_tui_reply(&rx2, &abort, false));
+    }
 }

@@ -199,205 +199,17 @@ pub fn format_index_status(s: &IndexStatusReport) -> String {
         s.model.as_deref().unwrap_or("none"),
         s.files,
         s.chunks,
-        format_last_indexed_ist(s.last_indexed.as_deref()),
+        format_last_indexed_utc(s.last_indexed.as_deref()),
         if s.fresh { "fresh" } else { "stale" },
         s.reason,
     )
 }
 
-fn format_last_indexed_ist(iso: Option<&str>) -> String {
+fn format_last_indexed_utc(iso: Option<&str>) -> String {
     let Some(iso) = iso else {
         return "never".to_string();
     };
-    match format_iso_ist(iso) {
-        Ok(s) => s,
-        Err(_) => iso.to_string(),
-    }
-}
-
-/// Match `en-IN` / `Asia/Kolkata` formatting from the TS `ist()` helper.
-fn format_iso_ist(iso: &str) -> Result<String, String> {
-    let trimmed = iso.trim();
-    let dt = chrono_parse_rfc3339(trimmed)?;
-    let ist = dt + chrono::Duration::minutes(330);
-    let month = match ist.month() {
-        1 => "Jan",
-        2 => "Feb",
-        3 => "Mar",
-        4 => "Apr",
-        5 => "May",
-        6 => "Jun",
-        7 => "Jul",
-        8 => "Aug",
-        9 => "Sep",
-        10 => "Oct",
-        11 => "Nov",
-        12 => "Dec",
-        _ => "???",
-    };
-    Ok(format!(
-        "{:02} {} {}, {:02}:{:02}:{:02} IST",
-        ist.day(),
-        month,
-        ist.year(),
-        ist.hour(),
-        ist.minute(),
-        ist.second()
-    ))
-}
-
-#[derive(Debug, Clone, Copy)]
-struct ParsedDt {
-    year: i32,
-    month: u32,
-    day: u32,
-    hour: u32,
-    minute: u32,
-    second: u32,
-}
-
-impl ParsedDt {
-    fn checked_add_minutes(self, mins: i64) -> Option<Self> {
-        let utc = unix_from_utc(self)?;
-        let next = utc + mins * 60;
-        Some(unix_to_utc(next))
-    }
-}
-
-fn chrono_parse_rfc3339(s: &str) -> Result<ParsedDt, String> {
-    // Minimal parser for test + manifest ISO strings (YYYY-MM-DDTHH:MM:SS[.sss]Z).
-    let s = s.strip_suffix('Z').unwrap_or(s);
-    let (date, time) = s.split_once('T').ok_or_else(|| "bad iso".to_string())?;
-    let (y, m, d) = {
-        let mut parts = date.split('-');
-        let y: i32 = parts
-            .next()
-            .ok_or_else(|| "bad date".to_string())?
-            .parse()
-            .map_err(|_| "bad year".to_string())?;
-        let m: u32 = parts
-            .next()
-            .ok_or_else(|| "bad date".to_string())?
-            .parse()
-            .map_err(|_| "bad month".to_string())?;
-        let d: u32 = parts
-            .next()
-            .ok_or_else(|| "bad date".to_string())?
-            .parse()
-            .map_err(|_| "bad day".to_string())?;
-        (y, m, d)
-    };
-    let time = time.split('.').next().unwrap_or(time);
-    let mut tp = time.split(':');
-    let hour: u32 = tp
-        .next()
-        .ok_or_else(|| "bad time".to_string())?
-        .parse()
-        .map_err(|_| "bad hour".to_string())?;
-    let minute: u32 = tp
-        .next()
-        .ok_or_else(|| "bad time".to_string())?
-        .parse()
-        .map_err(|_| "bad minute".to_string())?;
-    let second: u32 = tp
-        .next()
-        .unwrap_or("0")
-        .parse()
-        .map_err(|_| "bad second".to_string())?;
-    Ok(ParsedDt {
-        year: y,
-        month: m,
-        day: d,
-        hour,
-        minute,
-        second,
-    })
-}
-
-impl ParsedDt {
-    fn month(self) -> u32 {
-        self.month
-    }
-    fn day(self) -> u32 {
-        self.day
-    }
-    fn year(self) -> i32 {
-        self.year
-    }
-    fn hour(self) -> u32 {
-        self.hour
-    }
-    fn minute(self) -> u32 {
-        self.minute
-    }
-    fn second(self) -> u32 {
-        self.second
-    }
-}
-
-mod chrono {
-    use super::ParsedDt;
-    pub struct Duration;
-    impl Duration {
-        pub const fn minutes(n: i64) -> i64 {
-            n
-        }
-    }
-    impl std::ops::Add<i64> for ParsedDt {
-        type Output = ParsedDt;
-        fn add(self, rhs: i64) -> Self::Output {
-            self.checked_add_minutes(rhs).unwrap_or(self)
-        }
-    }
-}
-
-fn unix_from_utc(dt: ParsedDt) -> Option<i64> {
-    let days = days_from_civil(dt.year, dt.month, dt.day)?;
-    let secs = days * 86_400 + dt.hour as i64 * 3600 + dt.minute as i64 * 60 + dt.second as i64;
-    Some(secs)
-}
-
-fn unix_to_utc(secs: i64) -> ParsedDt {
-    let days = secs.div_euclid(86_400);
-    let time = secs.rem_euclid(86_400);
-    let mut dt = civil_from_days(days);
-    dt.hour = (time / 3600) as u32;
-    dt.minute = ((time % 3600) / 60) as u32;
-    dt.second = (time % 60) as u32;
-    dt
-}
-
-fn days_from_civil(y: i32, m: u32, d: u32) -> Option<i64> {
-    let mut y = y as i64;
-    let m = m as i64;
-    let d = d as i64;
-    y -= if m <= 2 { 1 } else { 0 };
-    let era = y / 400;
-    let yoe = y - era * 400;
-    let doy = (153 * if m > 2 { m - 3 } else { m + 9 } + 2) / 5 + d - 1;
-    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
-    Some(era * 146097 + doe - 719468)
-}
-
-fn civil_from_days(z: i64) -> ParsedDt {
-    let z = z + 719468;
-    let era = z.div_euclid(146097);
-    let doe = z.rem_euclid(146097);
-    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
-    let y = yoe + era * 400;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    let d = doy - (153 * mp + 2) / 5 + 1;
-    let m = mp + if mp < 10 { 3 } else { -9 };
-    let year = y + if m <= 2 { 1 } else { 0 };
-    ParsedDt {
-        year: year as i32,
-        month: m as u32,
-        day: d as u32,
-        hour: 0,
-        minute: 0,
-        second: 0,
-    }
+    crate::time_util::format_rfc3339_human_utc(iso).unwrap_or_else(|_| iso.to_string())
 }
 
 pub fn run_index_status(workspace: &Path) -> Result<String, String> {
@@ -467,11 +279,7 @@ fn index_status(workspace: &Path) -> Result<IndexStatusReport, String> {
             if let Ok(modified) = meta.modified() {
                 if let Ok(duration) = modified.duration_since(std::time::UNIX_EPOCH) {
                     let secs = duration.as_secs() as i64;
-                    let dt = unix_to_utc(secs);
-                    last_indexed = Some(format!(
-                        "{:04}-{:02}-{:02}T{:02}:{:02}:{:02}.000Z",
-                        dt.year, dt.month, dt.day, dt.hour, dt.minute, dt.second
-                    ));
+                    last_indexed = Some(crate::time_util::format_rfc3339_utc_millis(secs * 1000));
                 }
             }
         }
@@ -1042,87 +850,7 @@ fn sha1_hex(data: &[u8]) -> String {
         .collect()
 }
 
-pub fn sha256_hex(data: &[u8]) -> String {
-    fn rotr(x: u32, n: u32) -> u32 {
-        x.rotate_right(n)
-    }
-    let mut h: [u32; 8] = [
-        0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab,
-        0x5be0cd19,
-    ];
-    let k: [u32; 64] = [
-        0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4,
-        0xab1c5ed5, 0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe,
-        0x9bdc06a7, 0xc19bf174, 0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f,
-        0x4a7484aa, 0x5cb0a9dc, 0x76f988da, 0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7,
-        0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967, 0x27b70a85, 0x2e1b2138, 0x4d2c6dfc,
-        0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85, 0xa2bfe8a1, 0xa81a664b,
-        0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070, 0x19a4c116,
-        0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
-        0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7,
-        0xc67178f2,
-    ];
-    let mut msg = data.to_vec();
-    let bit_len = (msg.len() as u64) * 8;
-    msg.push(0x80);
-    while (msg.len() % 64) != 56 {
-        msg.push(0);
-    }
-    msg.extend_from_slice(&bit_len.to_be_bytes());
-    for chunk in msg.chunks(64) {
-        let mut w = [0u32; 64];
-        for i in 0..16 {
-            w[i] = u32::from_be_bytes([
-                chunk[i * 4],
-                chunk[i * 4 + 1],
-                chunk[i * 4 + 2],
-                chunk[i * 4 + 3],
-            ]);
-        }
-        for i in 16..64 {
-            let s0 = rotr(w[i - 15], 7) ^ rotr(w[i - 15], 18) ^ (w[i - 15] >> 3);
-            let s1 = rotr(w[i - 2], 17) ^ rotr(w[i - 2], 19) ^ (w[i - 2] >> 10);
-            w[i] = w[i - 16]
-                .wrapping_add(s0)
-                .wrapping_add(w[i - 7])
-                .wrapping_add(s1);
-        }
-        let (mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut hh) =
-            (h[0], h[1], h[2], h[3], h[4], h[5], h[6], h[7]);
-        for i in 0..64 {
-            let s1 = rotr(e, 6) ^ rotr(e, 11) ^ rotr(e, 25);
-            let ch = (e & f) ^ ((!e) & g);
-            let t1 = hh
-                .wrapping_add(s1)
-                .wrapping_add(ch)
-                .wrapping_add(k[i])
-                .wrapping_add(w[i]);
-            let s0 = rotr(a, 2) ^ rotr(a, 13) ^ rotr(a, 22);
-            let maj = (a & b) ^ (a & c) ^ (b & c);
-            let t2 = s0.wrapping_add(maj);
-            hh = g;
-            g = f;
-            f = e;
-            e = d.wrapping_add(t1);
-            d = c;
-            c = b;
-            b = a;
-            a = t1.wrapping_add(t2);
-        }
-        h[0] = h[0].wrapping_add(a);
-        h[1] = h[1].wrapping_add(b);
-        h[2] = h[2].wrapping_add(c);
-        h[3] = h[3].wrapping_add(d);
-        h[4] = h[4].wrapping_add(e);
-        h[5] = h[5].wrapping_add(f);
-        h[6] = h[6].wrapping_add(g);
-        h[7] = h[7].wrapping_add(hh);
-    }
-    h.iter()
-        .flat_map(|x| x.to_be_bytes())
-        .map(|b| format!("{b:02x}"))
-        .collect()
-}
+pub use crate::security::sha256_hex;
 
 #[derive(Debug, Clone)]
 pub(crate) struct RawChunk {
@@ -1486,15 +1214,7 @@ pub(crate) fn detect_declaration(ext: &str, line: &str) -> Option<(String, &'sta
 }
 
 fn now_utc_iso() -> String {
-    let secs = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_secs() as i64)
-        .unwrap_or(0);
-    let dt = unix_to_utc(secs);
-    format!(
-        "{:04}-{:02}-{:02}T{:02}:{:02}:{:02}.000Z",
-        dt.year, dt.month, dt.day, dt.hour, dt.minute, dt.second
-    )
+    crate::time_util::now_rfc3339_utc_millis()
 }
 
 fn write_atomic_bytes(dest: &Path, bytes: &[u8]) -> Result<(), String> {
@@ -2210,7 +1930,7 @@ mod tests {
     }
 
     #[test]
-    fn format_index_status_ist_and_fields() {
+    fn format_index_status_utc_and_fields() {
         let text = format_index_status(&IndexStatusReport {
             index_path: PathBuf::from("/tmp/champ/index/abc.idx"),
             model: Some("embed-model".into()),
@@ -2225,7 +1945,7 @@ mod tests {
         assert!(text.contains("Chunks: 48"));
         assert!(text.contains("Status: stale"));
         assert!(text.contains("Reason: file content changed: src/a.ts"));
-        assert!(text.contains("02 Jun 2026, 16:30:45 IST"));
+        assert!(text.contains("02 Jun 2026, 11:00:45 UTC"));
     }
 
     #[test]
