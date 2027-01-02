@@ -6,7 +6,11 @@ on:
     - cron: "30 4 * * 1"
   push:
     # OpenSSF Scorecard only supports push events on the default branch (develop).
+    # Scope to workflow/security-policy changes; weekly cron + branch_protection_rule cover the rest.
     branches: [develop]
+    paths:
+      - ".github/**"
+      - "SECURITY.md"
   workflow_dispatch:
 
 permissions: read-all
@@ -18,13 +22,6 @@ concurrency:
 jobs:
   analysis:
     name: Scorecard analysis
-    # Skip automated version-bump release commits; weekly cron and feature pushes cover master.
-    if: >-
-      ${{
-        !(github.event_name == 'push' &&
-          github.ref == 'refs/heads/master' &&
-          startsWith(github.event.head_commit.message, 'chore(release):'))
-      }}
     runs-on: ubuntu-latest
     timeout-minutes: 15
     permissions:

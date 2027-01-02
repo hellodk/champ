@@ -5,12 +5,10 @@ run-name: >-
   ${{
     github.event_name == 'pull_request'
     && format('PR #{0} {1} → {2}', github.event.pull_request.number, github.head_ref, github.base_ref)
-    || format('Push {0}', github.ref_name)
+    || format('Manual CI ({0})', github.ref_name)
   }}
 
 on:
-  push:
-    branches: [master]
   pull_request:
     branches: [develop, master]
   workflow_dispatch:
@@ -32,13 +30,6 @@ concurrency:
 jobs:
   changes:
     name: Detect changes
-    # Release PRs already passed all required checks before squash-merge into master.
-    if: >-
-      ${{
-        !(github.event_name == 'push' &&
-          github.ref == 'refs/heads/master' &&
-          startsWith(github.event.head_commit.message, 'chore(release):'))
-      }}
     runs-on: ubuntu-latest
     timeout-minutes: 5
     outputs:
@@ -51,7 +42,7 @@ jobs:
     steps:
       - uses: actions/checkout@v7
         with:
-          fetch-depth: ${{ github.event_name == 'pull_request' && 0 || 1 }}
+          fetch-depth: 1
       - name: Filter changed paths
         id: filter
         if: github.event_name == 'pull_request'
@@ -97,7 +88,7 @@ jobs:
           TS_PKG: ${{ github.event_name == 'pull_request' && steps.filter.outputs.ts_pkg || '' }}
           BASE_SHA: ${{ github.event_name == 'pull_request' && github.event.pull_request.base.sha || '' }}
         run: |
-          if [[ "${{ github.event_name }}" == "push" || "${{ github.event_name }}" == "workflow_dispatch" ]]; then
+          if [[ "${{ github.event_name }}" == "workflow_dispatch" ]]; then
             echo "ts_light=true" >> "$GITHUB_OUTPUT"
             echo "ts_matrix=true" >> "$GITHUB_OUTPUT"
             echo "ts_docs=false" >> "$GITHUB_OUTPUT"
@@ -105,6 +96,11 @@ jobs:
           else
             echo "rust=${{ steps.filter.outputs.rust }}" >> "$GITHUB_OUTPUT"
             echo "ts_docs=${{ steps.filter.outputs.ts_docs }}" >> "$GITHUB_OUTPUT"
+            # Fetch only the base commit when package.json is the sole TS change so
+            # ci-resolve-ts-ci-scope.mjs can verify version-only release bumps on shallow clones.
+            if [[ "$TS_PKG" == "true" && "$TS_CODE" != "true" && "$TS_LOCK" != "true" && -n "$BASE_SHA" ]]; then
+              git fetch --no-tags --depth=1 origin "$BASE_SHA"
+            fi
             CI_SCOPE_USE_GITHUB_OUTPUT=true node scripts/ci-resolve-ts-ci-scope.mjs
           fi
 

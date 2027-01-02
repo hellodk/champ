@@ -1,8 +1,6 @@
 name: Security Checks
 
 on:
-  push:
-    branches: [master]
   pull_request:
     branches: [develop, master]
   schedule:
@@ -37,12 +35,9 @@ jobs:
 
   cargo-audit:
     name: Cargo Audit (Rust SCA)
-    # Skip automated release version-bump PRs and master release pushes.
+    # Skip automated release version-bump PRs; promotion PRs and weekly cron cover SCA.
     if: >-
       ${{
-        !(github.event_name == 'push' &&
-          github.ref == 'refs/heads/master' &&
-          startsWith(github.event.head_commit.message, 'chore(release):')) &&
         !(github.event_name == 'pull_request' &&
           startsWith(github.head_ref, 'release/v'))
       }}
@@ -63,12 +58,9 @@ jobs:
 
   secret-scan:
     name: Secret Scan (Gitleaks)
-    # Skip automated release version-bump PRs and master release pushes.
+    # Skip automated release version-bump PRs; promotion PRs and weekly cron cover secret scans.
     if: >-
       ${{
-        !(github.event_name == 'push' &&
-          github.ref == 'refs/heads/master' &&
-          startsWith(github.event.head_commit.message, 'chore(release):')) &&
         !(github.event_name == 'pull_request' &&
           startsWith(github.head_ref, 'release/v'))
       }}
