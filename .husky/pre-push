@@ -1,1 +1,7 @@
-CHAMP_LOCAL_CI_FAST=1 node scripts/run-local-ci.mjs
+# Local CI on every push is heavy (Rust + full Vitest). PR CI on GitHub is the gate.
+# Opt in when you want a pre-push sweep:
+#   CHAMP_ENABLE_PRE_PUSH=1 git push
+if [ "${CHAMP_ENABLE_PRE_PUSH:-}" != "1" ]; then
+  exit 0
+fi
+CHAMP_LOCAL_CI_FAST=1 CHAMP_LOCAL_CI_SCOPED=1 node scripts/run-local-ci.mjs

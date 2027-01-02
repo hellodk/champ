@@ -4,6 +4,10 @@ use std::cell::RefCell;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc;
+use std::time::{Duration, Instant};
+
+/// Time window in which two consecutive `Esc` key presses in the main chat view stop Champ CLI.
+pub const DOUBLE_ESC_EXIT_WINDOW: Duration = Duration::from_millis(1500);
 
 use crossterm::event::{KeyCode, KeyEvent};
 use ratatui::layout::Rect;
@@ -1868,6 +1872,7 @@ pub struct TuiState {
     pub session_allowed_shell_prefixes: Vec<String>,
     pub persistent_allowed_tools: HashSet<String>,
     pub should_quit: bool,
+    pub last_esc_at: Option<Instant>,
     pub available_models: Vec<String>,
     pub model_infos: Vec<ModelChoiceInfo>,
     pub available_endpoints: Vec<EndpointRow>,
@@ -2073,6 +2078,7 @@ impl TuiState {
             session_allowed_shell_prefixes: Vec::new(),
             persistent_allowed_tools: HashSet::new(),
             should_quit: false,
+            last_esc_at: None,
             available_models: models,
             model_infos,
             available_endpoints: Vec::new(),
