@@ -290,6 +290,8 @@ pub fn run_rpc_with_io<R: BufRead, W: Write + Send + 'static>(
     let ro = profile.read_only();
     let auto = profile.auto_approve();
     let mut ctx = rt.block_on(AgentRuntimeContext::new(workspace, initial_ep, ro, auto));
+    ctx.mode_lock_reason =
+        crate::policy_cmd::permission_profile_lock_reason(flags, profile);
     if let Some(id) = flags.session.as_deref() {
         let _ = ctx.load_session(id);
     } else {

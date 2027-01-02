@@ -41,7 +41,9 @@ struct ReviewDocument {
 }
 
 fn store_path(cwd: &Path) -> PathBuf {
-    cwd.join(".champ").join("reviews.json")
+    crate::remote_ssh::effective_local_state_dir(cwd)
+        .join(".champ")
+        .join("reviews.json")
 }
 
 fn read_doc(cwd: &Path) -> ReviewDocument {

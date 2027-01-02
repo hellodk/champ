@@ -19,6 +19,25 @@ pub struct TokenUsage {
     pub prompt_tokens: u64,
     pub completion_tokens: u64,
     pub total_tokens: u64,
+    pub cache_read_tokens: u64,
+    pub cache_creation_tokens: u64,
+}
+
+impl TokenUsage {
+    pub fn effective_prompt_tokens(&self) -> u64 {
+        self.prompt_tokens
+            .saturating_add(self.cache_read_tokens)
+            .saturating_add(self.cache_creation_tokens)
+    }
+}
+
+fn trim_trailing_api_prefix(base: &str, suffix: &str) -> String {
+    let mut b = base.trim_end_matches('/').to_string();
+    if b.ends_with(suffix) {
+        b.truncate(b.len().saturating_sub(suffix.len()));
+        b = b.trim_end_matches('/').to_string();
+    }
+    b
 }
 
 #[derive(Debug, Clone)]
@@ -681,6 +700,10 @@ pub fn parse_openai_json(
             .and_then(|v| v.as_u64())
             .unwrap_or(0);
         let raw_total = u.get("total_tokens").and_then(|v| v.as_u64()).unwrap_or(0);
+        let cache_read_tokens = u
+            .pointer("/prompt_tokens_details/cached_tokens")
+            .and_then(|v| v.as_u64())
+            .unwrap_or(0);
         TokenUsage {
             prompt_tokens,
             completion_tokens,
@@ -689,6 +712,8 @@ pub fn parse_openai_json(
             } else {
                 prompt_tokens + completion_tokens
             },
+            cache_read_tokens,
+            cache_creation_tokens: 0,
         }
     });
     Ok(LlmTurnResponse {
@@ -738,6 +763,10 @@ fn handle_openai_sse_line(
             .and_then(|v| v.as_u64())
             .unwrap_or(0);
         let raw_total = u.get("total_tokens").and_then(|v| v.as_u64()).unwrap_or(0);
+        let cache_read_tokens = u
+            .pointer("/prompt_tokens_details/cached_tokens")
+            .and_then(|v| v.as_u64())
+            .unwrap_or(0);
         *usage = Some(TokenUsage {
             prompt_tokens,
             completion_tokens,
@@ -746,6 +775,8 @@ fn handle_openai_sse_line(
             } else {
                 prompt_tokens + completion_tokens
             },
+            cache_read_tokens,
+            cache_creation_tokens: 0,
         });
     }
     let Some(choice) = ev
@@ -1001,7 +1032,7 @@ pub fn build_anthropic_request(
                     }
                 }
                 if blocks.is_empty() {
-                    blocks.push(json!({ "type": "text", "text": "" }));
+                    continue;
                 }
                 if let Some(last) = out_msgs.last_mut() {
                     if last.get("role").and_then(|v| v.as_str()) == Some("assistant") {
@@ -1030,6 +1061,13 @@ pub fn build_anthropic_request(
                     if last.get("role").and_then(|v| v.as_str()) == Some("user") {
                         if let Some(arr) = last.get_mut("content").and_then(|v| v.as_array_mut()) {
                             arr.push(block);
+                            continue;
+                        }
+                        if let Some(prev_text) = last.get("content").and_then(|v| v.as_str()) {
+                            last["content"] = json!([
+                                { "type": "text", "text": prev_text },
+                                block
+                            ]);
                             continue;
                         }
                     }
@@ -1082,7 +1120,8 @@ async fn send_anthropic(
     on_delta: Option<&mut (dyn FnMut(&str) + Send)>,
     abort: Option<&AtomicBool>,
 ) -> Result<LlmTurnResponse, SendErr> {
-    let url = format!("{}/v1/messages", ep.base_url.trim_end_matches('/'));
+    let root = trim_trailing_api_prefix(&ep.base_url, "/v1");
+    let url = format!("{root}/v1/messages");
     let stream = ep.capabilities.supports_streaming;
     let payload = build_anthropic_request(ep, messages, tools, stream);
     let mut req = client
@@ -1194,6 +1233,14 @@ pub fn parse_anthropic_json(
             prompt_tokens: pt,
             completion_tokens: ct,
             total_tokens: pt + ct,
+            cache_read_tokens: u
+                .get("cache_read_input_tokens")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(0),
+            cache_creation_tokens: u
+                .get("cache_creation_input_tokens")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(0),
         }
     });
     Ok(LlmTurnResponse {
@@ -1372,6 +1419,8 @@ async fn parse_anthropic_sse(
             prompt_tokens: input_tokens,
             completion_tokens: output_tokens,
             total_tokens: input_tokens + output_tokens,
+            cache_read_tokens: 0,
+            cache_creation_tokens: 0,
         }),
     })
 }
@@ -1523,12 +1572,8 @@ async fn send_gemini(
     } else {
         "generateContent"
     };
-    let url = format!(
-        "{}/v1beta/models/{}:{}",
-        ep.base_url.trim_end_matches('/'),
-        ep.model,
-        action
-    );
+    let root = trim_trailing_api_prefix(&ep.base_url, "/v1beta");
+    let url = format!("{root}/v1beta/models/{}:{}", ep.model, action);
     let payload = build_gemini_request(ep, messages, tools);
     let mut req = client.post(&url).json(&payload);
     if let Some(key) = &ep.api_key {
@@ -1667,6 +1712,11 @@ pub fn parse_gemini_chunk(
             .get("totalTokenCount")
             .and_then(|v| v.as_u64())
             .unwrap_or(0),
+        cache_read_tokens: u
+            .get("cachedContentTokenCount")
+            .and_then(|v| v.as_u64())
+            .unwrap_or(0),
+        cache_creation_tokens: 0,
     });
     let Some(cand) = body
         .get("candidates")
@@ -1691,6 +1741,9 @@ pub fn parse_gemini_chunk(
         .and_then(|p| p.as_array())
     {
         for (idx, p) in parts.iter().enumerate() {
+            if p.get("thought").and_then(|v| v.as_bool()) == Some(true) {
+                continue;
+            }
             if let Some(t) = p.get("text").and_then(|v| v.as_str()) {
                 content.push_str(t);
                 if let Some(cb) = on_delta.as_mut() {

@@ -192,6 +192,8 @@ mod tests {
             prompt_tokens: 120,
             completion_tokens: 30,
             total_tokens: 150,
+            cache_read_tokens: 0,
+            cache_creation_tokens: 0,
         };
         let msg = build_message_completed_event("hello", "completed", Some(&usage));
         assert_eq!(msg["usage"]["promptTokens"], 120);

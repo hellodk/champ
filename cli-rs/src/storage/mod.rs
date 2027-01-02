@@ -124,7 +124,9 @@ pub trait SessionStore: Send + Sync {
 
 /// Canonical SQLite database path for a workspace (`.champ/sessions.db`).
 pub fn workspace_db_path(workspace: &Path) -> PathBuf {
-    workspace.join(".champ").join("sessions.db")
+    crate::remote_ssh::effective_local_state_dir(workspace)
+        .join(".champ")
+        .join("sessions.db")
 }
 
 /// Open (and migrate) the workspace SQLite session store.

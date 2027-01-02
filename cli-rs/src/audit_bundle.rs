@@ -150,7 +150,7 @@ pub fn run_policy_test_cases(
                 false,
                 headless,
             );
-            let actual = format!("{:?}", eval.decision).to_ascii_lowercase();
+            let actual = eval.decision.to_ascii_lowercase();
             let expected = case.expected_action.trim().to_ascii_lowercase();
             PolicyTestOutcome {
                 name: case.name.clone(),

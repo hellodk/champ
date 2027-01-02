@@ -133,6 +133,9 @@ pub struct FileCheckpointRecord {
     pub id: String,
     pub created_at: i64,
     pub entries: Vec<FileSnapshotEntry>,
+    /// 1-based index of the user turn when this checkpoint was taken (for `/rewind`).
+    #[serde(default)]
+    pub user_turn_index: usize,
 }
 
 pub(crate) fn checkpoint_state_root(workspace: &Path) -> Result<std::path::PathBuf, String> {
@@ -237,6 +240,7 @@ pub fn create_file_checkpoint(
         id: id.clone(),
         created_at: now_ms(),
         entries,
+        user_turn_index: 0,
     });
     let path = checkpoints_file(workspace, session_id)?;
     let json = serde_json::to_string_pretty(&records).map_err(|e| e.to_string())?;
@@ -406,6 +410,10 @@ pub fn truncate_session_to_turn_count(
         out.join("\n") + "\n"
     };
     crate::security::write_atomic_secure(&path, body.as_bytes(), true)
+}
+
+pub(crate) fn encode_snapshot_b64(input: &[u8]) -> String {
+    encode_base64(input)
 }
 
 fn encode_base64(input: &[u8]) -> String {
