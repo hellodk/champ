@@ -429,6 +429,21 @@ pub fn pattern_matches(pattern: &str, value: &str) -> bool {
         .unwrap_or(false)
 }
 
+/// Match shell policy rules, allowing prefix patterns like `"cargo test *"` to also match
+/// the exact argument-less command `"cargo test"` (while never matching `"cargo test2"`).
+pub fn shell_pattern_matches(pattern: &str, command: &str) -> bool {
+    let trimmed = command.trim();
+    if pattern_matches(pattern, trimmed) {
+        return true;
+    }
+    if let Some(exact_prefix) = pattern.strip_suffix(" *") {
+        if trimmed == exact_prefix {
+            return true;
+        }
+    }
+    false
+}
+
 fn glob_to_regex(pattern: &str) -> String {
     let mut source = String::from("^");
     for ch in pattern.chars() {
@@ -459,6 +474,8 @@ pub fn evaluate_one(
         for rule in rules {
             let matched = if kind == "network" {
                 pattern_matches(&rule.target, id) || pattern_matches(&rule.target, extract_host(id))
+            } else if kind == "shell" {
+                shell_pattern_matches(&rule.target, id)
             } else {
                 pattern_matches(&rule.target, id)
             };
@@ -471,8 +488,13 @@ pub fn evaluate_one(
                 && layers.session.iter().any(|sr| {
                     sr.kind == kind
                         && sr.decision == "ALLOW"
-                        && (pattern_matches(&sr.target, id)
-                            || (kind == "network" && pattern_matches(&sr.target, extract_host(id))))
+                        && (if kind == "shell" {
+                            shell_pattern_matches(&sr.target, id)
+                        } else {
+                            pattern_matches(&sr.target, id)
+                                || (kind == "network"
+                                    && pattern_matches(&sr.target, extract_host(id)))
+                        })
                 })
             {
                 return PolicyEvaluation {
@@ -619,7 +641,15 @@ pub fn evaluate_tool_call_in_workspace(
     }
     if tool_name == "run_terminal_cmd" {
         if let Some(cmd) = args.get("command").and_then(|v| v.as_str()) {
-            evals.push(evaluate_one(layers, "shell", cmd, false, headless));
+            let shell_eval = evaluate_one(layers, "shell", cmd, false, headless);
+            if shell_eval.decision == "ALLOW"
+                && shell_eval.source != "default"
+                && evals[0].decision == "ASK"
+                && evals[0].source == "default"
+            {
+                evals[0] = shell_eval.clone();
+            }
+            evals.push(shell_eval);
         }
     }
     if let Some(path) = args.get("path").and_then(|v| v.as_str()) {

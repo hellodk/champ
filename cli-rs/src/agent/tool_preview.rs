@@ -961,7 +961,7 @@ pub(crate) fn apply_unified_hunks(original: &str, hunks: &[UnifiedHunk]) -> Resu
 
 /// Build a minimal unified diff via line-level LCS, bounded to avoid unbounded work.
 /// Returns `(diff, truncated)` where `truncated` reports exceeded display limits.
-fn format_unified_diff(old: &str, new: &str) -> (String, bool) {
+pub fn format_unified_diff(old: &str, new: &str) -> (String, bool) {
     const MAX_DIFF_INPUT_LINES: usize = 200;
     let old_lines: Vec<&str> = old.lines().collect();
     let new_lines: Vec<&str> = new.lines().collect();

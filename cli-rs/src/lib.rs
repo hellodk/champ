@@ -22,6 +22,7 @@ pub mod lsp_manager;
 pub mod mcp_client;
 pub mod mcp_events;
 pub mod mcp_server;
+pub mod multimodal;
 pub mod plugin_lifecycle;
 pub mod plugins;
 pub mod policy_cmd;

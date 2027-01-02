@@ -20,6 +20,9 @@ pub struct ApprovalPalette {
     pub diff_del_bg: Color,
 }
 
+/// Maximum preview lines rendered inside the scrollable approval modal to bound memory.
+pub const MAX_APPROVAL_RENDER_LINES: usize = 1000;
+
 pub fn approval_lines(
     req: &ApprovalRequest,
     permission_profile: &str,
@@ -42,6 +45,83 @@ pub fn approval_lines_for_theme(
     )
 }
 
+/// Returns `(scrollable_body_lines, pinned_hint_line)` for the interactive approval modal.
+pub fn approval_body_and_hint_for_theme(
+    req: &ApprovalRequest,
+    permission_profile: &str,
+    width: usize,
+    theme: TuiTheme,
+) -> (Vec<Line<'static>>, Line<'static>) {
+    let p = ApprovalPalette::from_theme(theme);
+    let body = approval_body_lines_themed(req, permission_profile, width, p);
+    let hint = approval_hint_line(req, permission_profile, p);
+    (body, hint)
+}
+
+/// Extract the shell command string from an approval request when applicable.
+pub fn extract_approval_shell_command(req: &ApprovalRequest) -> Option<String> {
+    if req.tool_name == "run_terminal_cmd" {
+        if let Ok(v) = serde_json::from_str::<serde_json::Value>(&req.args_json) {
+            if let Some(cmd) = v.get("command").and_then(|c| c.as_str()) {
+                if !cmd.trim().is_empty() {
+                    return Some(cmd.to_string());
+                }
+            }
+        }
+    }
+    if let Some(ref pv) = req.preview {
+        if pv.preview_type == "command" && !pv.content.trim().is_empty() {
+            return Some(pv.content.clone());
+        }
+    }
+    None
+}
+
+/// Returns `true` when an approval request is high-risk and must require explicit `y`
+/// confirmation rather than bare `Enter`.
+pub fn is_high_risk_approval(req: &ApprovalRequest) -> bool {
+    if req.tool_name == "delete_file" {
+        return true;
+    }
+    let reason_lower = req.policy_reason.to_ascii_lowercase();
+    if reason_lower.contains("high-risk") || reason_lower.contains("destructive") {
+        return true;
+    }
+    if let Some(cmd) = extract_approval_shell_command(req) {
+        if detect_command_risk(&cmd).is_some() {
+            return true;
+        }
+    }
+    if let Some(ref pv) = req.preview {
+        if !pv.trusted {
+            return true;
+        }
+        if let Some(ref w) = pv.warning {
+            let wl = w.to_ascii_lowercase();
+            if wl.contains("outside workspace")
+                || wl.contains("high-risk")
+                || wl.contains("destructive")
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Builds a session-scoped shell-prefix `ALLOW` rule when the request is a safe, cacheable
+/// `run_terminal_cmd` call suitable for prefix allowlisting (e.g. `cargo test *`).
+pub fn approval_shell_prefix_rule(req: &ApprovalRequest) -> Option<crate::policy_cmd::PolicyRule> {
+    if req.tool_name != "run_terminal_cmd"
+        || !req.allow_session_cache
+        || is_high_risk_approval(req)
+    {
+        return None;
+    }
+    let cmd = extract_approval_shell_command(req)?;
+    crate::policy_cmd::allow_shell_prefix_for_session_rule(&cmd)
+}
+
 /// Ink `approvalPolicySummary` parity (`src/tui/chrome.ts`).
 pub fn approval_policy_summary(permission_profile: &str) -> &'static str {
     match permission_profile {
@@ -57,7 +137,7 @@ fn approval_hint_line(
     p: ApprovalPalette,
 ) -> Line<'static> {
     if permission_profile == "read-only" {
-        Line::from(vec![
+        return Line::from(vec![
             Span::styled(
                 "[n] / [Esc]",
                 Style::default().fg(p.err).add_modifier(Modifier::BOLD),
@@ -66,64 +146,81 @@ fn approval_hint_line(
                 " deny · read-only policy blocks approval",
                 Style::default().fg(p.muted),
             ),
-        ])
-    } else if !req.allow_session_cache || req.tool_name.trim().is_empty() {
-        Line::from(vec![
-            Span::styled(
-                "[y]",
-                Style::default().fg(p.ok).add_modifier(Modifier::BOLD),
-            ),
-            Span::styled(" allow once  ", Style::default().fg(p.muted)),
-            Span::styled(
-                "[n/Esc]",
-                Style::default().fg(p.err).add_modifier(Modifier::BOLD),
-            ),
-            Span::styled(" deny", Style::default().fg(p.muted)),
-        ])
-    } else {
-        Line::from(vec![
-            Span::styled(
-                "[y]",
-                Style::default().fg(p.ok).add_modifier(Modifier::BOLD),
-            ),
-            Span::styled(" allow once  ", Style::default().fg(p.muted)),
-            Span::styled(
-                "[a]",
-                Style::default().fg(p.accent).add_modifier(Modifier::BOLD),
-            ),
-            Span::styled(" allow tool this session  ", Style::default().fg(p.muted)),
-            Span::styled(
-                "[A]",
-                Style::default().fg(p.accent).add_modifier(Modifier::BOLD),
-            ),
-            Span::styled(" persist allowlist  ", Style::default().fg(p.muted)),
-            Span::styled(
-                "[n/Esc]",
-                Style::default().fg(p.err).add_modifier(Modifier::BOLD),
-            ),
-            Span::styled(" deny", Style::default().fg(p.muted)),
-        ])
+        ]);
     }
+    let high_risk = is_high_risk_approval(req);
+    let allow_once_label = if high_risk {
+        " confirm high-risk (Enter disabled)  "
+    } else {
+        " allow once  "
+    };
+    let mut spans = vec![
+        Span::styled(
+            "[y]",
+            Style::default()
+                .fg(if high_risk { p.warn } else { p.ok })
+                .add_modifier(Modifier::BOLD),
+        ),
+        Span::styled(allow_once_label, Style::default().fg(p.muted)),
+    ];
+    if let Some(prefix_rule) = approval_shell_prefix_rule(req) {
+        spans.push(Span::styled(
+            "[p]",
+            Style::default().fg(p.accent).add_modifier(Modifier::BOLD),
+        ));
+        spans.push(Span::styled(
+            format!(" allow '{}'  ", prefix_rule.target),
+            Style::default().fg(p.muted),
+        ));
+    }
+    if req.allow_session_cache && !req.tool_name.trim().is_empty() && !high_risk {
+        spans.push(Span::styled(
+            "[a]",
+            Style::default().fg(p.accent).add_modifier(Modifier::BOLD),
+        ));
+        spans.push(Span::styled(
+            " allow tool this session  ",
+            Style::default().fg(p.muted),
+        ));
+        spans.push(Span::styled(
+            "[A]",
+            Style::default().fg(p.accent).add_modifier(Modifier::BOLD),
+        ));
+        spans.push(Span::styled(
+            " persist allowlist  ",
+            Style::default().fg(p.muted),
+        ));
+    }
+    spans.push(Span::styled(
+        "[n/Esc]",
+        Style::default().fg(p.err).add_modifier(Modifier::BOLD),
+    ));
+    spans.push(Span::styled(" deny", Style::default().fg(p.muted)));
+    Line::from(spans)
 }
 
 /// Detects high-risk shell/git command patterns so approval highlights them clearly.
 pub fn detect_command_risk(command: &str) -> Option<&'static str> {
     let lower = command.to_ascii_lowercase();
-    if lower.contains("rm -rf") || lower.contains("rm -fr") {
-        Some("recursive forced delete (rm -rf)")
+    if lower.contains("rm -rf") || lower.contains("rm -fr") || lower.contains("rm -r ") {
+        Some("recursive delete (rm -r/-rf)")
     } else if lower.contains("git push --force") || lower.contains("git push -f") {
         Some("force-push rewrites remote history")
     } else if lower.contains("git reset --hard") || lower.contains("git clean -fd") {
         Some("destructive git working-tree reset/clean")
-    } else if lower.contains("mkfs") || lower.contains("dd if=") {
+    } else if lower.contains("mkfs") || lower.contains("dd if=") || lower.contains("> /dev/") {
         Some("low-level disk write command")
     } else if lower.contains("drop table")
         || lower.contains("drop database")
         || lower.contains("truncate table")
     {
         Some("destructive database statement")
-    } else if lower.contains("chmod -r") {
-        Some("recursive permission change")
+    } else if lower.contains("chmod -r") || lower.contains("chown -r") {
+        Some("recursive permission/ownership change")
+    } else if (lower.contains("curl ") || lower.contains("wget "))
+        && (lower.contains("| sh") || lower.contains("| bash") || lower.contains("|sh") || lower.contains("|bash"))
+    {
+        Some("remote script piped to shell")
     } else if lower.starts_with("sudo ") || lower.contains(" sudo ") || lower.contains("&&sudo ") {
         Some("elevated privileges (sudo)")
     } else {
@@ -194,7 +291,7 @@ pub fn split_command_steps(command: &str) -> Vec<String> {
     steps
 }
 
-fn approval_lines_themed(
+fn approval_body_lines_themed(
     req: &ApprovalRequest,
     permission_profile: &str,
     width: usize,
@@ -248,6 +345,16 @@ fn approval_lines_themed(
             ),
         ]));
     }
+    lines
+}
+
+fn approval_lines_themed(
+    req: &ApprovalRequest,
+    permission_profile: &str,
+    width: usize,
+    p: ApprovalPalette,
+) -> Vec<Line<'static>> {
+    let mut lines = approval_body_lines_themed(req, permission_profile, width, p);
     lines.push(Line::from(""));
     lines.push(approval_hint_line(req, permission_profile, p));
     lines
@@ -290,7 +397,7 @@ fn push_command_preview_lines(
             .collect::<Vec<String>>()
     };
     let multi_step = is_shell && steps.len() > 1;
-    for (idx, step) in steps.into_iter().take(36).enumerate() {
+    for (idx, step) in steps.into_iter().take(MAX_APPROVAL_RENDER_LINES).enumerate() {
         let prefix = if is_shell {
             if multi_step {
                 format!(" {}. $ ", idx + 1)
@@ -367,7 +474,7 @@ fn push_preview_lines(
         push_command_preview_lines(out, pv, width, p);
         return;
     }
-    for line in pv.content.lines().take(36) {
+    for line in pv.content.lines().take(MAX_APPROVAL_RENDER_LINES) {
         let style = if line.starts_with("+++") || line.starts_with("---") {
             Style::default().fg(p.text).add_modifier(Modifier::BOLD)
         } else if line.starts_with("@@") {

@@ -415,6 +415,7 @@ pub struct AgentRuntimeContext {
     pub allowed_tools: Option<Vec<String>>,
     pub allowed_write_paths: Option<Vec<String>>,
     pub pending_edits: Vec<crate::review_cmd::PendingEdit>,
+    pub pending_images: Vec<crate::multimodal::ImageAttachment>,
     pub session_policy_rules: Vec<crate::policy_cmd::PolicyRule>,
     pub files_read: HashMap<String, Option<SystemTime>>,
     pub loaded_scoped_rules: std::collections::HashSet<String>,
@@ -507,6 +508,7 @@ impl AgentRuntimeContext {
             allowed_tools: None,
             allowed_write_paths: None,
             pending_edits: Vec::new(),
+            pending_images: Vec::new(),
             session_policy_rules: Vec::new(),
             files_read: HashMap::new(),
             loaded_scoped_rules: std::collections::HashSet::new(),
@@ -537,6 +539,21 @@ impl AgentRuntimeContext {
             self.session_policy_rules
                 .push(crate::policy_cmd::allow_tool_for_session_rule(tool));
         }
+    }
+
+    pub fn allow_shell_prefix_for_session(
+        &mut self,
+        command: &str,
+    ) -> Option<crate::policy_cmd::PolicyRule> {
+        let rule = crate::policy_cmd::allow_shell_prefix_for_session_rule(command)?;
+        if !self
+            .session_policy_rules
+            .iter()
+            .any(|r| r.kind == "shell" && r.target == rule.target && r.decision == "ALLOW")
+        {
+            self.session_policy_rules.push(rule.clone());
+        }
+        Some(rule)
     }
 
     pub fn rewind_last_turn(&mut self, cp_id: Option<&str>) -> Result<Vec<String>, String> {
@@ -1192,6 +1209,12 @@ pub async fn run_turn_with_trace(
             ctx.append_system_instruction(&format!("Target file context (--file): {trimmed}"));
         }
     }
+    for img_path in &flags.images {
+        match crate::multimodal::load_image_attachment_in_workspace(workspace, img_path) {
+            Ok(att) => ctx.pending_images.push(att),
+            Err(e) => return Err(format!("invalid --image '{img_path}': {e}")),
+        }
+    }
     if let Some(skill_name) = &flags.skill {
         if let Some(sk) = crate::skills::resolve_skill(workspace, skill_name, flags.no_skills) {
             ctx.activate_skill_with_input(&sk, Some(task));
@@ -1501,6 +1524,9 @@ pub async fn expand_at_mentions(ctx: &mut AgentRuntimeContext, prompt: &str) -> 
                 }
             }
             other => {
+                if crate::multimodal::is_image_path(other) {
+                    continue;
+                }
                 if file_count >= MAX_FILE_MENTIONS {
                     continue;
                 }
@@ -1623,12 +1649,42 @@ pub async fn run_loop_with_ctx(
         return Err(format!("Prompt blocked by policy/hooks: {reason}"));
     }
     let expanded_task = expand_at_mentions(ctx, task).await;
-    let effective_task = match prompt_hook.additional_context {
+    let mut effective_task = match prompt_hook.additional_context {
         Some(extra) => format!("{expanded_task}\n\n[Hook context]\n{extra}"),
         None => expanded_task,
     };
-    ctx.messages
-        .push(json!({ "role": "user", "content": effective_task }));
+    let mut turn_images = std::mem::take(&mut ctx.pending_images);
+    for img_ref in crate::multimodal::extract_at_image_mentions(task) {
+        if turn_images.len() >= crate::multimodal::MAX_IMAGES_PER_MESSAGE {
+            break;
+        }
+        match crate::multimodal::load_image_attachment_in_workspace(&ctx.workspace, &img_ref) {
+            Ok(att) => {
+                if !turn_images.iter().any(|existing| existing.path == att.path) {
+                    turn_images.push(att);
+                }
+            }
+            Err(e) => {
+                effective_task.push_str(&format!(
+                    "\n\n[Image attachment warning for @{img_ref}: {e}]"
+                ));
+            }
+        }
+    }
+    let user_msg = if turn_images.is_empty() {
+        json!({ "role": "user", "content": effective_task })
+    } else {
+        let img_vals: Vec<Value> = turn_images
+            .iter()
+            .map(crate::multimodal::ImageAttachment::to_message_value)
+            .collect();
+        json!({
+            "role": "user",
+            "content": effective_task,
+            "_images": img_vals
+        })
+    };
+    ctx.messages.push(user_msg);
     let mut tools = ctx.tool_specs();
     let stream_to_stdout =
         print_stdout_deltas.unwrap_or_else(|| jsonl.is_none() && hooks.on_text.is_none());
